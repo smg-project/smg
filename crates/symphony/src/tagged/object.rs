@@ -1,13 +1,13 @@
 //! The arguments object a tagged assembler writes, one `ToolCallArguments` fragment at a time.
 //!
 //! A tagged syntax writes no JSON: the assembler does, and every fragment carries as its source
-//! the output bytes it accounts for. [`Object`] keeps that bookkeeping in one place, the bytes
-//! carried for the next event's source and the members written so far, and writes what every
-//! object needs: `{` before the first member and `, ` before every other, `}` or `{}` at the
-//! close, the carried bytes dropped as the template's wrapping before a report or reported
-//! themselves. For the assemblers that type a value by the request's tools it also writes the
-//! member: a declared string streamed from its first fragment and closed with its quote, a string
-//! that may be null held until its text says, any other value written whole at its close.
+//! the output bytes it accounts for. [`Object`] keeps that bookkeeping in one place (the bytes
+//! carried for the next event's source, the members written so far) and writes what every object
+//! needs: `{` before the first member, `, ` before every other, `}` or `{}` at the close, and the
+//! carried bytes dropped as the template's wrapping before a report, or reported themselves.
+//! For assemblers that type a value by the request's tools it also writes the member: a declared
+//! string streamed from its first fragment and closed with its quote, a string that may be null
+//! held until its text says, any other value written whole at its close.
 
 use std::borrow::Cow;
 
@@ -35,9 +35,9 @@ pub(super) enum Mode {
 pub(super) struct Object {
     pub(super) index: u32,
     /// Bytes no event has accounted for yet, in order; the next event takes them as its source.
-    /// An assembler that holds a name or a value by its position in here (a whole value, up to
-    /// its close) writes or reports it before any other event takes the bytes: no position
-    /// outlives the bytes it points into.
+    /// An assembler that holds a name or value by its position in here (a whole value, up to its
+    /// close) writes or reports it before any other event takes the bytes: no position outlives
+    /// the bytes it points into.
     pub(super) carried: String,
     /// Members written so far.
     written: u32,
@@ -94,17 +94,16 @@ impl Object {
     }
 
     /// Whitespace carried before text that is reported: the template's, after a tag the syntax
-    /// read, dropped so the report holds only the text (after text released already an assembler
-    /// keeps it with the report instead); nothing when none.
+    /// read, dropped so the report holds only the text (after text already released, an
+    /// assembler keeps it with the report instead); nothing when none.
     pub(super) fn drop_carried(&mut self, out: &mut Events) {
         crate::event::drop_carried(std::mem::take(&mut self.carried), out);
     }
 
     /// The next bytes of the value under `key`, whose text starts at `start` in the carried
     /// bytes, by its `mode`: a whole value is carried to its close; a string that may be null is
-    /// carried until its text rules the null words out, then opened and streamed; a declared
-    /// string is streamed as it arrives. The bytes are the delta's (`Cow::Borrowed`, which a
-    /// streamed piece's fragment keeps) or the assembler's own (`Cow::Owned`: bytes it held).
+    /// carried until its text rules the null words out, then streamed; a declared string is
+    /// streamed as it arrives. `text` is the delta's (`Cow::Borrowed`) or held bytes (`Owned`).
     pub(super) fn value_bytes<'d>(
         &mut self,
         key: &str,
@@ -122,7 +121,6 @@ impl Object {
                 self.carried.push_str(&text);
                 let so_far = &self.carried[start..];
                 if !NULL_WORDS.iter().any(|word| word.starts_with(so_far)) {
-                    // Not null after all: open the string and stream what arrived.
                     let arrived = self.carried.split_off(start);
                     *mode = Mode::Streaming { opened: false };
                     self.stream(key, mode, Cow::Owned(arrived), out);
@@ -132,11 +130,10 @@ impl Object {
         }
     }
 
-    /// A piece of the streamed string under `key`: the member opens on the first, `{"key": "` or
-    /// `, "key": "` with the carried bytes as its source; every piece is pushed as its own
-    /// source. A piece of the delta reaches its fragment borrowed, text and source alike, as the
-    /// JSON syntax's fragments do; its text is escaped into a copy where a character needs it,
-    /// and a piece the assembler held is the fragment's own.
+    /// A piece of the streamed string under `key`: the first opens the member, `{"key": "` or
+    /// `, "key": "`, with the carried bytes as its source; every piece is pushed as its own
+    /// source. A piece of the delta reaches its fragment borrowed, text and source alike; its
+    /// text is escaped into a copy where a character needs it. A held piece is the fragment's own.
     fn stream<'d>(&mut self, key: &str, mode: &mut Mode, text: Cow<'d, str>, out: &mut Events<'d>) {
         let Mode::Streaming { opened } = mode else {
             return;

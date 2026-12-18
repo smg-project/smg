@@ -1,9 +1,8 @@
 //! DeepSeek V4: reasoning between `<think>` and `</think>`, the calls of one turn between
 //! `<｜DSML｜tool_calls>` and `</｜DSML｜tool_calls>`, each call between `<｜DSML｜invoke name="…">`
-//! and `</｜DSML｜invoke>`, an invoke written outside a block a call too, as the serving engines'
-//! own parsers read it, everything else content: the DSML spelling before V4.1's, with no space
-//! after the sentinel and `tool_calls` for the block's name, as the reference encoder of
-//! `deepseek-ai/DeepSeek-V4-Flash` renders a turn:
+//! and `</｜DSML｜invoke>`, everything else content; an invoke outside a block is a call too, as the
+//! serving engines' own parsers read it. The DSML spelling before V4.1's, as the reference encoder
+//! of `deepseek-ai/DeepSeek-V4-Flash` renders a turn:
 //!
 //! ```text
 //! <｜Assistant｜><think>The user wants the weather in Beijing.</think>
@@ -18,17 +17,15 @@
 //!
 //! The template writes `<｜Assistant｜>` and the thought's opener (`<think>`, or `</think>` in chat
 //! mode) after a user message, and after a system message that ends the conversation or that an
-//! assistant turn follows; a system message a latest reminder follows stays bare, and the
-//! checkpoint's own encoder file opens the turn after user and developer turns only, so a prompt
-//! can still leave the turn unopened, and the model, which thinks unless told not to, starts
-//! inside its thought. The table starts there too (the unopened row, `<｜end▁of▁sentence｜>` ending
-//! a turn the model wrote), so `</think>` closes the thought instead of reaching the content.
+//! assistant turn follows; one that a latest reminder follows stays bare. The checkpoint's own
+//! encoder file opens the turn after user and developer turns only, so a prompt can leave it
+//! unopened and the model, which thinks unless told not to, starts inside its thought. The table
+//! starts there too (the unopened row; `<｜end▁of▁sentence｜>` ends a turn the model wrote), so
+//! `</think>` closes the thought instead of reaching the content.
 //!
-//! The block's opener is spelled as the family's reference parser spells it: the blank line the
-//! template writes before the block and the tag, `\n\n<｜DSML｜tool_calls>`, so the blank line
-//! leaves with the tag wherever the block opens, after a text preamble, after the thought's close,
-//! at the turn's start or after a tool result, and the content ends where the model's text does.
-//! The tag alone opens the block too, for a block the model writes without the blank line.
+//! The block's opener is `\n\n<｜DSML｜tool_calls>`: the template's blank line leaves with the tag
+//! wherever the block opens, so the content ends where the model's text does. The tag alone opens
+//! the block too, for a block written without the blank line.
 //!
 //! Notes on this table, and on what it leaves open: `docs/tables.md`.
 
@@ -43,11 +40,10 @@ pub fn deepseek_v4() -> Format {
         .terminal("think_open", "<think>")
         .terminal("think_close", "</think>")
         .terminal("calls_open", "<｜DSML｜tool_calls>")
-        // The opener with the blank line the template writes before the block (the syntax's
-        // `before_block`), the spelling the reference parser looks for: the scanner takes the
-        // longer marker where the blank line stands, and holds a newline that may begin it, so a
-        // stream reads as the whole does. Its rows come after the bare opener's, which the
-        // structural tags derive the block's opener from.
+        // The opener with the template's blank line (the syntax's `before_block`), as the reference
+        // parser looks for it: the scanner takes the longer marker where the blank line stands and
+        // holds a newline that may begin it, so a stream reads as the whole does. Its rows come
+        // after the bare opener's, which the structural tags derive the block's opener from.
         .terminal("separated_calls_open", "\n\n<｜DSML｜tool_calls>")
         .terminal("calls_close", "</｜DSML｜tool_calls>")
         .terminal("invoke_open", "<｜DSML｜invoke name=\"")
@@ -63,14 +59,12 @@ pub fn deepseek_v4() -> Format {
         .transition("content", "separated_calls_open", "calls")
         .transition("reasoning", "separated_calls_open", "calls")
         .transition("calls", "invoke_open", "invoke")
-        // An invoke the model writes outside a block is the call, as the serving engines' own
-        // parsers for the family read it (their machines start a call at the invoke's opener from
-        // the content as from the block); before this row the table kept such an invoke as
-        // content, its two tags counted as markers out of place, and the call was lost. The
-        // close leads into the block's wrapping state, as a block's invoke's does, so a second
-        // bare invoke is the next call and prose after a bare call is text between calls; a
-        // block opener met there is wrapping, as it is to the engines' machines, so a call the
-        // model writes bare and then again inside a block is two calls and no markup.
+        // An invoke outside a block is the call, as the serving engines' own parsers for the family
+        // read it (their machines start a call at the invoke's opener from the content as from the
+        // block). The close leads into the block's wrapping state, as a block's invoke's does: a
+        // second bare invoke is the next call, prose after a bare call is text between calls, and a
+        // block opener met there is wrapping, as in the engines' machines, so a call written bare
+        // and again inside a block is two calls and no markup.
         .transition("content", "invoke_open", "invoke")
         .transition("calls", "calls_open", "calls")
         .transition("calls", "separated_calls_open", "calls")
@@ -222,7 +216,6 @@ mod tests {
             events.last(),
             Some(Event::Finish { tool_calls: 1, .. })
         ));
-        // A string, a number and a boolean in one invoke.
         let mixed = concat!(
             "<｜DSML｜tool_calls>\n",
             "<｜DSML｜invoke name=\"process\">\n",
@@ -439,10 +432,9 @@ mod tests {
 
     #[test]
     fn the_blank_line_between_the_thought_and_the_block_is_the_openers_whole_or_streamed() {
-        // The encoder's turn has nothing between `</think>` and the block but the template's
-        // blank line: whole, byte by byte and in a tokenizer's pieces it leaves with the tag as
-        // the block's opener, no whitespace dropped on its own, and no feed's events carry
-        // content, so a client of the stream gets what the whole answer has: no content.
+        // The encoder's turn has nothing between `</think>` and the block but the template's blank
+        // line: whole, byte by byte and in a tokenizer's pieces it leaves with the tag as the
+        // block's opener, no whitespace is dropped on its own, and no feed's events carry content.
         let prompt = "<｜Assistant｜><think>";
         let whole = run(prompt, &[OUTPUT]);
         assert_eq!(content(&whole), "");
@@ -573,10 +565,8 @@ mod tests {
     }
 
     /// The prompt the checkpoint's own encoder file writes for a conversation that ends with a
-    /// system message, as a coding agent's client sends one (its environment notes after the user
-    /// turn): that file writes the turn opener after user and developer turns only, so the prompt
-    /// opens no turn, and the model starts inside its thought as it would after
-    /// `<｜Assistant｜><think>`.
+    /// system message, as a coding agent's client sends one: that file opens the turn after user
+    /// and developer turns only, so the prompt opens none and the model starts inside its thought.
     const TRAILING_SYSTEM_PROMPT: &str = concat!(
         "<｜begin▁of▁sentence｜>You are a coding assistant. Be brief.",
         "<｜User｜>The test suite has a failing test. Find the bug under src/ and fix it.",
@@ -584,12 +574,10 @@ mod tests {
         " - Platform: linux\n\nToday's date is 2026-10-16."
     );
 
-    /// The prompt the checkpoint's own encoder file writes, with the thoughts kept, for the same
-    /// client's later request: the environment notes after the first user turn, the model's turn
-    /// after them, the tool's result merged into a user turn, and a note after that, with
-    /// `</think>` quoted in the result. That file wrote no opener before the model's earlier turn
-    /// either (a system message came before it, and it opens the turn after user and developer
-    /// turns only), so the prompt holds none.
+    /// The prompt the same encoder file writes, thoughts kept, for the client's later request: the
+    /// environment notes after the first user turn, the model's turn, the tool's result merged into
+    /// a user turn with `</think>` quoted in it, then a note. That file wrote no opener before the
+    /// model's earlier turn either (a system message came before it), so the prompt holds none.
     const AGENT_LATER_TURN_PROMPT: &str = concat!(
         "<｜begin▁of▁sentence｜>You are a coding assistant. Be brief.",
         "<｜User｜>Fix the failing test.# Environment\n - Platform: linux\n",
@@ -634,7 +622,6 @@ mod tests {
         assert_eq!(reasoning(&events), thought);
         assert_eq!(content(&events), "");
         assert_eq!(calls_of(&events), [(0, "get_weather".to_string())]);
-        // Content after the thought.
         let events = run(
             TRAILING_SYSTEM_PROMPT,
             &["The notes are context.</think>Running the suite."],
@@ -673,8 +660,7 @@ mod tests {
     #[test]
     fn what_a_table_or_its_variant_keeps_replays_as_the_whole_prompt() {
         // Every variant keeps the unopened row, which names the thought: a prompt that ends with
-        // the turn's end keeps that end alone, and any other is kept from its last opener, as
-        // before.
+        // the turn's end keeps that end alone, and any other is kept from its last opener.
         let table = deepseek_v4();
         let variants = [
             table.clone(),
@@ -813,10 +799,9 @@ mod tests {
     }
 
     /// The turns the family's reference encoder (the model repository's `encoding` module) renders
-    /// for the shapes a tool-calling conversation takes: two of the encoder's own test
-    /// conversations, then one call with a string, a number, a boolean, an array and an object,
-    /// two calls in one block, a call after content, a call with no parameters (the encoder writes
-    /// an empty line inside the invoke), and content alone, in thinking and in chat mode.
+    /// for the shapes a tool-calling conversation takes: two of its own test conversations, then
+    /// calls of each value kind, parallel, after content and with no parameters (the encoder writes
+    /// an empty line inside the invoke), and content alone; in thinking and in chat mode.
     const ENCODER_TURNS: &[EncoderTurn] = &[
         // vendor-test-1
         EncoderTurn {
@@ -1010,9 +995,8 @@ mod tests {
             .collect()
     }
 
-    /// A tag sentinel written on its own immediately before the same whole parameter opener is
-    /// counted as text between tags, but loses no parameter and therefore does not cost the call
-    /// its close. The result is the same at every stream cut.
+    /// A tag sentinel alone right before the same whole parameter opener is counted as text between
+    /// tags, loses no parameter, and so costs the call no close; the same at every stream cut.
     #[test]
     fn a_bare_sentinel_before_a_whole_parameter_opener_keeps_the_call_whole() {
         let read = |pieces: &[&str]| run("<｜Assistant｜><think>", pieces);
@@ -1042,9 +1026,9 @@ mod tests {
         ));
     }
 
-    /// Nearby malformed shapes keep the existing refusal: text after the sentinel, a damaged
-    /// opener, two sentinels, a sentinel before a closing tag, and one before the call's end.
-    /// Whole input and every stream cut produce an arguments prefix with no closing brace.
+    /// Nearby malformed shapes (text after the sentinel, a damaged opener, two sentinels, one
+    /// before a closing tag or the call's end) keep the refusal: the arguments stay a prefix
+    /// with no closing brace, whole and at every cut.
     #[test]
     fn other_bare_sentinel_shapes_still_cost_the_call_its_close() {
         let read = |pieces: &[&str]| run("<｜Assistant｜><think>", pieces);
@@ -1081,12 +1065,10 @@ mod tests {
         }
     }
 
-    /// A parameter tag the model wrote without its `<` (seen live: the third of four parallel
-    /// calls lost its `action` this way): the invoke is read without that member and gets no
-    /// close, so its arguments are no whole value and a client is told the call failed rather
-    /// than handed a closed object with the member missing; the bytes of the slip, `｜DSML｜` and
-    /// the closing tag included, are refused as the model's failed call, counted and never
-    /// content, where they reached the client as content before.
+    /// A parameter tag the model wrote without its `<` (seen live): the invoke is read without that
+    /// member and gets no close, so a client is told the call failed, not handed a closed object
+    /// missing the member; the slip's bytes are refused as the failed call's, counted, never
+    /// content.
     #[test]
     fn a_parameter_tag_without_its_angle_bracket_is_refused_never_content() {
         const OUTPUT: &str = concat!(
@@ -1161,7 +1143,7 @@ mod tests {
     fn a_preamble_ends_where_the_templates_blank_line_before_the_block_begins() {
         // The turns the encoder renders for a call after content, in thinking and in chat mode:
         // the content is the text alone, as the encoder's parser reads it, whole, a character at
-        // a time and at every cut; the call reads as before.
+        // a time and at every cut.
         let turns: Vec<&EncoderTurn> = ENCODER_TURNS
             .iter()
             .filter(|turn| turn.content == "Let me check.")
@@ -1296,15 +1278,13 @@ mod tests {
         assert!(deepseek_v4().terminal_texts().any(|text| text == spelled));
     }
 
-    /// The draw a fleet verifier saw once in several hundred answers to one prompt: an invoke
-    /// that names the tool and writes both parameter tags without their `<`, so the syntax reads
-    /// no pair (text where it has tags, then a closing tag out of its place). The engine's own
-    /// parser hands such a call out as `{}` under `tool_calls`, and so did this table: every
-    /// client read a well-formed call with no arguments, and nothing on the wire said the call had
-    /// failed. Now the call is no whole call: the syntax writes no close for it, so its arguments
-    /// are no JSON value, which a chat client's own reader refuses and the Responses item says
-    /// (`incomplete`); the refused bytes are counted and never content; the Messages block keeps
-    /// the `{}` a cut call's has, as the adapter's notes say.
+    /// An invoke that names the tool and writes both parameter tags without their `<` (a draw a
+    /// fleet verifier saw once in several hundred answers), so the syntax reads no pair. The
+    /// engine's own parser hands such a call out as `{}` under `tool_calls`; here the call is no
+    /// whole call: the syntax writes no close for it, so its arguments are no JSON value, which a
+    /// chat client's own reader refuses and the Responses item says (`incomplete`); the refused
+    /// bytes are counted and never content; the Messages block keeps the `{}` a cut call's has, as
+    /// the adapter's notes say.
     #[test]
     fn a_call_whose_every_parameter_the_syntax_refused_is_no_whole_call_to_any_client() {
         use crate::adapt;
@@ -1390,13 +1370,10 @@ mod tests {
         assert_eq!(blocks[0]["input"], serde_json::json!({}), "{blocks}");
     }
 
-    /// A call written without its block, as the serving engines' own parsers for the family read
-    /// it. The draw a fleet verifier saw once in several hundred answers to one prompt: `:tool` in
-    /// place of the block's opener and the invoke after it. Before the `content + invoke_open`
-    /// row the table kept the invoke as content, its two tags counted as markers out of place,
-    /// and a chat client read four lines of markup and no call; now the invoke is the call, whole
-    /// and at every cut, every byte in its event and nothing malformed, and no content delta
-    /// carries a byte of it.
+    /// A call written without its block, as the serving engines' own parsers for the family read it
+    /// (a draw a fleet verifier saw once in several hundred answers): `:tool` in place of the
+    /// block's opener and the invoke after it. The invoke is the call, whole and at every cut,
+    /// every byte in its event and nothing malformed, and no content delta carries a byte of it.
     const BARE_INVOKE: &str = concat!(
         "<｜DSML｜invoke name=\"add_integers\">\n",
         "<｜DSML｜parameter name=\"a\" string=\"false\">6</｜DSML｜parameter>\n",
@@ -1420,14 +1397,12 @@ mod tests {
         pieces
     }
 
-    /// An invoke whose arguments the model wrote as one JSON object in place of the parameter
-    /// tags reads as one serving engine's own parser for the family reads it: that parser takes
-    /// the object as the call's arguments, as written (its second format), and the structural tag
-    /// the engine builds for a call writes the object between the invoke tag and its close, so an
-    /// engine constraining a call that way gets this shape back. The family's reference encoder
-    /// writes parameter tags alone, and its parser refuses the shape outright ("Tool name format
-    /// error"), so it reads no call there; before, this table read the call with no arguments.
-    /// The shared [`an_invoke_whose_arguments_are_json_reads_as_the_engines_do`] lists the shapes.
+    /// An invoke whose arguments are one JSON object in place of parameter tags reads as one
+    /// serving engine's parser reads it: the object is the call's arguments, as written, which is
+    /// what the structural tag the engine builds for a call writes. The reference encoder writes
+    /// parameter tags alone and its parser refuses the shape ("Tool name format error"), so it
+    /// reads no call. The shared [`an_invoke_whose_arguments_are_json_reads_as_the_engines_do`]
+    /// lists the shapes.
     #[test]
     fn an_invoke_whose_arguments_are_one_json_object_reads_as_the_engines_own_parsers_read_it() {
         an_invoke_whose_arguments_are_json_reads_as_the_engines_do(
@@ -1537,11 +1512,9 @@ mod tests {
     }
 
     /// The recorded draw whole: the slip, the bare invoke, then the call written again inside a
-    /// block. The engines' own servers deliver two calls for it, and so does the table, with the
-    /// model's text alone as content where the first attempt streamed as 37 deltas of markup; the
-    /// block's opener after the bare call, met in the wrapping between calls, is wrapping
-    /// (`calls + calls_open`, with the blank line the template writes before it), as the engines'
-    /// machines drop it.
+    /// block. Two calls, with the model's text alone as content; the block's opener after the bare
+    /// call, met in the wrapping between calls, is wrapping (`calls + calls_open`, with the blank
+    /// line the template writes before it), as in the engines' own machines.
     #[test]
     fn an_invoke_outside_the_block_and_the_block_after_it_are_two_calls_and_the_text_is_the_models()
     {
