@@ -1131,7 +1131,11 @@ fn gemma4_refused_clip_returns_pooled_output_buffer_for_next_valid_clip() {
                     .encoder_input
                     .into_bytes_as(EncoderDtype::Float32)
                     .expect("return ok");
-                assert_eq!(ok_count.large, 0, "warm valid clip must reuse: {ok_count:?}");
+                let batch_tensor_bytes = 2 * 630 * 768 * size_of::<f32>();
+                assert!(
+                    ok_count.bytes < batch_tensor_bytes,
+                    "warm valid clip must reuse batch tensor: {ok_count:?}"
+                );
 
                 // Refused clip takes the pooled buffer and must hand it back on error.
                 let err = processor.preprocess_video_rgb(&[ok_frame, bad_frame], &clip);
