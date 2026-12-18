@@ -27,6 +27,7 @@ use wfaas::{
 use super::{
     data::{require_app_context, TokenizerWorkflowData},
     tokenizer_shares::{self, FilesRead},
+    worker_events::alternate_live_sources,
 };
 use crate::{
     app_context::AppContext,
@@ -123,9 +124,9 @@ impl TokenizerLoadFailures {
     /// Even a job that finishes immediately must find its count.
     pub fn load_started(&self, model: &str) {
         let mut state = self.by_model.entry(model.to_string()).or_default();
+        state.recheck_on_end &= state.in_flight > 0;
         state.in_flight += 1;
         state.failure = None;
-        state.recheck_on_end = false;
     }
 
     /// Returns `true` when no loads remain for this model, including when [`Self::load_started`]
@@ -136,9 +137,7 @@ impl TokenizerLoadFailures {
         };
         state.in_flight = state.in_flight.saturating_sub(1);
         let last = state.in_flight == 0;
-        if last {
-            state.recheck_on_end = false;
-        }
+        state.recheck_on_end &= !last;
         drop(state);
         self.forget_if_blank(model);
         last
@@ -173,6 +172,15 @@ impl TokenizerLoadFailures {
             .retain(|model, state| state.in_flight > 0 || workers.model_has_workers(model));
     }
 
+    /// Record an explicit removal and disarm any pending recheck.
+    pub(crate) fn mark_removed(&self, model: &str) -> bool {
+        let mut state = self.by_model.entry(model.to_string()).or_default();
+        state.recheck_on_end = false;
+        let newly = state.failure != Some(TokenizerLoadFailure::Removed);
+        state.failure = Some(TokenizerLoadFailure::Removed);
+        newly
+    }
+
     /// Decide under one shard lock whether reconciliation should act now, arm
     /// `recheck_on_end` behind an in-flight load, or skip.
     pub(crate) fn begin_reconcile(
@@ -186,7 +194,7 @@ impl TokenizerLoadFailures {
             return allow_initial;
         };
         if state.in_flight > 0 {
-            if arm_recheck {
+            if arm_recheck && state.failure != Some(TokenizerLoadFailure::Removed) {
                 state.recheck_on_end = true;
             }
             return false;
@@ -199,9 +207,8 @@ impl TokenizerLoadFailures {
         }
     }
 
-    /// End one load atomically under one shard lock so a concurrent promotion
-    /// cannot observe neither `in_flight > 0` nor `Failed(_)`. Returns whether
-    /// an armed post-failure recheck should run.
+    /// End one load atomically under one shard lock. Returns whether an armed recheck should run.
+    #[must_use]
     pub(crate) fn finish_load(
         &self,
         registry: &TokenizerRegistry,
@@ -209,39 +216,37 @@ impl TokenizerLoadFailures {
         model: &str,
         result: &Result<String, String>,
     ) -> bool {
+        let mut state = self.by_model.entry(model.to_string()).or_default();
+        state.in_flight = state.in_flight.saturating_sub(1);
+        if state.in_flight > 0 {
+            return false;
+        }
+        let should_recheck = std::mem::take(&mut state.recheck_on_end);
+        let loaded = registry.contains(model);
+        if loaded || !workers.model_has_workers(model) {
+            state.failure = None;
+            drop(state);
+            self.forget_if_blank(model);
+            if let (false, Err(error)) = (loaded, result) {
+                debug!(
+                    name = %model,
+                    error = %error,
+                    "Tokenizer load failed for a name no served model carries; nothing to record"
+                );
+            }
+            return false;
+        }
         match result {
             Ok(_) => {
-                if let Some(mut state) = self.by_model.get_mut(model) {
-                    state.in_flight = state.in_flight.saturating_sub(1);
+                let keep_removed = state.failure == Some(TokenizerLoadFailure::Removed);
+                if !keep_removed {
                     state.failure = None;
-                    state.recheck_on_end = false;
+                    drop(state);
+                    self.forget_if_blank(model);
                 }
-                self.forget_if_blank(model);
-                false
+                should_recheck && !keep_removed
             }
             Err(error) => {
-                let mut state = self.by_model.entry(model.to_string()).or_default();
-                state.in_flight = state.in_flight.saturating_sub(1);
-                if state.in_flight > 0 {
-                    return false;
-                }
-                let should_recheck = std::mem::take(&mut state.recheck_on_end);
-                if registry.contains(model) {
-                    drop(state);
-                    self.forget_if_blank(model);
-                    return false;
-                }
-                if !workers.model_has_workers(model) {
-                    state.failure = None;
-                    drop(state);
-                    self.forget_if_blank(model);
-                    debug!(
-                        name = %model,
-                        error = %error,
-                        "Tokenizer load failed for a name no served model carries; nothing to record"
-                    );
-                    return false;
-                }
                 let failure = TokenizerLoadFailure::Failed(error.clone());
                 let newly_failed = state.failure.as_ref() != Some(&failure);
                 state.failure = Some(failure);
@@ -276,6 +281,7 @@ impl TokenizerLoadFailures {
 /// Call when a worker, operator or startup registration job ends. Success clears the failure.
 /// Record a failure only for the last load in flight of a served model without a tokenizer.
 /// A failed duplicate leaves the existing registration intact.
+/// Discards any armed recheck; internal callers use `TokenizerLoadFailures::finish_load`.
 pub fn note_tokenizer_load_outcome(
     failures: &TokenizerLoadFailures,
     registry: &TokenizerRegistry,
@@ -286,13 +292,13 @@ pub fn note_tokenizer_load_outcome(
     let _ = failures.finish_load(registry, workers, model, result);
 }
 
-/// Record [`TokenizerLoadFailure::Removed`] for a still-served model unless a load is in flight.
+/// Record [`TokenizerLoadFailure::Removed`] for a still-served model and disarm pending rechecks.
 pub fn note_tokenizer_removed(
     failures: &TokenizerLoadFailures,
     workers: &WorkerRegistry,
     name: &str,
 ) {
-    if workers.model_has_workers(name) && failures.record(name, TokenizerLoadFailure::Removed) {
+    if workers.model_has_workers(name) && failures.mark_removed(name) {
         warn!(
             model = %name,
             "Tokenizer removed for a served model; its requests answer 503 tokenizer_load_failed until a tokenizer is registered"
@@ -347,6 +353,7 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                         &source,
                         chat_template.as_deref(),
                         cache_cfg,
+                        for_worker,
                     )
                     .await?;
                     // Record ownership under the per-name lock before publication so readers
@@ -399,6 +406,7 @@ async fn load_tokenizer(
     source: &str,
     chat_template: Option<&str>,
     cache_cfg: Option<TokenizerCacheConfig>,
+    for_worker: bool,
 ) -> Result<Arc<dyn Tokenizer>, String> {
     let config = &app_context.router_config;
     // Only the source selected at startup may execute checkpoint code.
@@ -415,6 +423,20 @@ async fn load_tokenizer(
             return Err(error.to_string())
         }
         Err(local_err) => {
+            if for_worker {
+                let startup = config
+                    .tokenizer_path
+                    .as_deref()
+                    .or(config.model_path.as_deref());
+                for (src, tpl) in
+                    alternate_live_sources(app_context, model_id, (source, chat_template)).await
+                {
+                    let trust = config.trust_remote_code.then(|| startup == Some(&src));
+                    if let Ok(tok) = load_from_source(&src, tpl.as_deref(), trust).await {
+                        return Ok(with_optional_cache(tok, cache_cfg));
+                    }
+                }
+            }
             debug!(
                     "Local tokenizer load failed for source '{}', attempting to fetch from worker. Error: {:?}",
                     source, local_err

@@ -650,3 +650,39 @@ async fn removing_the_last_worker_clears_a_stale_load_failure() {
     remove(&app_context, only).await;
     assert_eq!(app_context.tokenizer_load_failures.get("m"), None);
 }
+
+/// Removing the last worker serving a secondary model clears that model's failure
+/// while leaving still-served models' failures intact.
+#[tokio::test]
+async fn removing_last_multi_model_worker_clears_secondary_model_failure() {
+    use crate::workflow::TokenizerLoadFailure;
+
+    let app_context = app_context();
+    let _keeps_a = worker(&app_context, "grpc://w-a:30000", "a", "/tok/a");
+    let multi: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://w-ab:30000")
+            .models(vec![ModelCard::new("a"), ModelCard::new("b")])
+            .label("tokenizer_path", "/tok/ab")
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    app_context.worker_registry.register(Arc::clone(&multi));
+    assert!(app_context
+        .tokenizer_load_failures
+        .record("a", TokenizerLoadFailure::Removed));
+    assert!(app_context
+        .tokenizer_load_failures
+        .record("b", TokenizerLoadFailure::Removed));
+
+    remove(&app_context, multi).await;
+    assert_eq!(
+        app_context.tokenizer_load_failures.get("b"),
+        None,
+        "secondary model with no remaining workers must clear stale Removed"
+    );
+    assert_eq!(
+        app_context.tokenizer_load_failures.get("a"),
+        Some(TokenizerLoadFailure::Removed),
+        "primary model still served by another worker must keep its state"
+    );
+}

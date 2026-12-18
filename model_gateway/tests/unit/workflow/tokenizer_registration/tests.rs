@@ -436,6 +436,89 @@ fn clear_unserved_drops_idle_unserved_failures_and_keeps_in_flight_ones() {
     assert!(failures.load_ended("in_flight_gone"));
 }
 
+/// Starting another load while one is already in flight must not clear an armed recheck.
+#[test]
+fn load_started_preserves_armed_recheck_while_another_load_is_in_flight() {
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = serving("m");
+
+    failures.load_started("m");
+    assert!(!failures.begin_reconcile("m", true, true, true));
+    failures.load_started("m");
+
+    assert!(!failures.finish_load(&registry, &workers, "m", &Err("first".to_string())));
+    assert!(
+        failures.finish_load(&registry, &workers, "m", &Err("second".to_string())),
+        "a second load_started while in_flight > 0 must preserve recheck_on_end"
+    );
+}
+
+/// Auto-release on final Ok completion must still reconcile a deferred import,
+/// while an explicit DELETE before completion must keep Removed and skip recheck.
+#[test]
+fn finish_load_ok_rechecks_deferred_import_after_auto_release_but_preserves_delete() {
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = serving("m");
+
+    failures.load_started("m");
+    assert!(!failures.begin_reconcile("m", true, true, true));
+    assert!(
+        failures.finish_load(&registry, &workers, "m", &Ok("released".to_string())),
+        "final Ok completion with no registered tokenizer and an armed recheck must reconcile"
+    );
+
+    failures.load_started("m");
+    assert!(!failures.begin_reconcile("m", false, true, true));
+    note_tokenizer_removed(&failures, &workers, "m");
+    assert!(
+        !failures.finish_load(&registry, &workers, "m", &Ok("deleted".to_string())),
+        "explicit DELETE before final Ok completion must suppress recheck"
+    );
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::Removed),
+        "explicit DELETE before final Ok completion must stay Removed"
+    );
+}
+
+/// Worker autoload falls back across distinct live worker sources before gRPC bundles.
+#[tokio::test]
+async fn for_worker_load_falls_back_to_distinct_live_worker_source() {
+    let dir = test_support::tokenizer_dir();
+    let valid_source = dir.path().to_str().unwrap().to_owned();
+    let workers = WorkerRegistry::new();
+    workers
+        .register(Arc::new(
+            BasicWorkerBuilder::new("zmq://127.0.0.1:31200")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Zmq)
+                .model(ModelCard::new("m"))
+                .label("tokenizer_path", "/missing/worker-a")
+                .health_config(no_health_check())
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .expect("register worker A");
+    workers
+        .register(Arc::new(
+            BasicWorkerBuilder::new("zmq://127.0.0.1:31201")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Zmq)
+                .model(ModelCard::new("m"))
+                .label("tokenizer_path", &valid_source)
+                .health_config(no_health_check())
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .expect("register worker B");
+
+    let app_context = app_context(workers);
+    load(&app_context, "t1", "m", "/missing/worker-a", true).await;
+    assert!(app_context.tokenizer_registry.contains("m"));
+}
+
 /// The application context the step runs on, its worker registry given.
 fn app_context(workers: WorkerRegistry) -> Arc<AppContext> {
     app_context_for_tests(

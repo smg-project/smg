@@ -17,11 +17,10 @@ use super::steps::local::{
 };
 use crate::app_context::AppContext;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReconcileMode {
-    Import,
-    ReadyPromotion,
-    PostFailureRecheck,
+pub(crate) enum ReconcileMode<'a> {
+    Import(&'a WorkerId),
+    ReadyPromotion(&'a WorkerId),
+    PostLoadRecheck(Option<(&'a str, Option<&'a str>)>),
     Walk,
 }
 
@@ -56,11 +55,11 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
             match event {
                 _ if !manages_tokenizers => {}
                 None => {
-                    let models: HashSet<String> = context
-                        .worker_registry
+                    let reg = &context.worker_registry;
+                    let models: HashSet<_> = reg
                         .get_all()
                         .into_iter()
-                        .map(|worker| worker.model_id().to_string())
+                        .map(|w| w.model_id().to_string())
                         .collect();
                     for model_id in models {
                         reconcile_model_tokenizer(&context, &model_id, ReconcileMode::Walk).await;
@@ -69,41 +68,28 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                     for entry in context.tokenizer_registry.list() {
                         ReleaseTokenizerStep::release_if_unserved(&context, &entry.name);
                     }
-                    context
-                        .tokenizer_load_failures
-                        .clear_unserved(&context.worker_registry);
+                    context.tokenizer_load_failures.clear_unserved(reg);
                 }
                 Some(WorkerEvent::Registered { worker_id, worker }) => {
-                    if worker.connection_mode().uses_grpc_pipeline()
-                        && registered_by_no_workflow(&context, &worker_id)
-                    {
-                        reconcile_model_tokenizer(
-                            &context,
-                            worker.model_id(),
-                            ReconcileMode::Import,
-                        )
-                        .await;
-                    }
+                    reconcile_import(&context, &worker_id, &worker).await;
                 }
                 Some(WorkerEvent::Replaced {
                     worker_id,
                     old,
                     new,
                 }) => {
-                    if new.connection_mode().uses_grpc_pipeline()
-                        && registered_by_no_workflow(&context, &worker_id)
-                    {
-                        reconcile_model_tokenizer(&context, new.model_id(), ReconcileMode::Import)
-                            .await;
-                    }
+                    reconcile_import(&context, &worker_id, &new).await;
+                    ReleaseTokenizerStep::clear_unserved_failures(&context, &old);
                     ReleaseTokenizerStep::release_if_unserved(&context, old.model_id());
                 }
                 // A peer's tombstone runs no removal workflow, and the origin
                 // went with the worker: every removal asks as that workflow does.
                 Some(WorkerEvent::Removed { worker, .. }) => {
+                    ReleaseTokenizerStep::clear_unserved_failures(&context, &worker);
                     ReleaseTokenizerStep::release_if_unserved(&context, worker.model_id());
                 }
                 Some(WorkerEvent::StatusChanged {
+                    worker_id,
                     worker,
                     old_status,
                     new_status,
@@ -112,12 +98,8 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                     && old_status != WorkerStatus::Ready
                     && new_status == WorkerStatus::Ready =>
                 {
-                    reconcile_model_tokenizer(
-                        &context,
-                        worker.model_id(),
-                        ReconcileMode::ReadyPromotion,
-                    )
-                    .await;
+                    let mode = ReconcileMode::ReadyPromotion(&worker_id);
+                    reconcile_model_tokenizer(&context, worker.model_id(), mode).await;
                 }
                 Some(WorkerEvent::StatusChanged { .. }) => {}
             }
@@ -139,99 +121,139 @@ fn registered_by_no_workflow(context: &AppContext, worker_id: &WorkerId) -> bool
         || context.worker_registry.origin_of(worker_id) == Some(WorkerOrigin::Mesh)
 }
 
+async fn reconcile_import(context: &AppContext, worker_id: &WorkerId, worker: &Arc<dyn Worker>) {
+    if worker.connection_mode().uses_grpc_pipeline()
+        && registered_by_no_workflow(context, worker_id)
+    {
+        reconcile_model_tokenizer(context, worker.model_id(), ReconcileMode::Import(worker_id))
+            .await;
+    }
+}
+
+fn status_rank(worker: &dyn Worker) -> u8 {
+    match worker.status() {
+        WorkerStatus::Ready => 0,
+        WorkerStatus::Pending => 1,
+        _ => 2,
+    }
+}
+
+fn worker_source<'a>(context: &'a AppContext, worker: &'a dyn Worker) -> Option<&'a str> {
+    let cfg = &context.router_config;
+    tokenizer_source(
+        &worker.metadata().spec.labels,
+        cfg.tokenizer_path.as_deref(),
+        cfg.model_path.as_deref(),
+    )
+}
+
 /// Reconciles the autoloaded tokenizer of `model_id` from its live canonical
 /// gRPC-pipeline workers, never from a stale event snapshot.
 pub(crate) async fn reconcile_model_tokenizer(
     context: &AppContext,
     model_id: &str,
-    mode: ReconcileMode,
+    mode: ReconcileMode<'_>,
 ) {
     if context.router_config.disable_tokenizer_autoload
         || context.tokenizer_registry.contains(model_id)
     {
         return;
     }
+    let failures = &context.tokenizer_load_failures;
     if !context.worker_registry.model_has_workers(model_id) {
-        context.tokenizer_load_failures.clear(model_id);
+        failures.clear(model_id);
         return;
     }
     let Some(job_queue) = context.worker_job_queue.get() else {
         return;
     };
-    let live_workers = live_grpc_workers(context, model_id);
-    if live_workers.is_empty() {
+    let live = live_grpc_workers(context, model_id);
+    if live.is_empty() {
         return;
     }
-    let (allow_initial, arm_recheck, require_ready) = match mode {
-        ReconcileMode::Import => (true, true, false),
-        ReconcileMode::ReadyPromotion => (false, true, true),
-        ReconcileMode::PostFailureRecheck => (false, false, false),
-        ReconcileMode::Walk if live_workers.iter().any(|(_, imported)| *imported) => {
-            (true, true, false)
+    let (allow_initial, arm_recheck, require_ready, preferred, failed) = match mode {
+        ReconcileMode::Import(id) => (true, true, false, Some(id), None),
+        ReconcileMode::ReadyPromotion(id) => (false, true, true, Some(id), None),
+        ReconcileMode::PostLoadRecheck(failed) => (true, false, false, None, failed),
+        ReconcileMode::Walk => {
+            let imported = live.iter().any(|(_, _, imported)| *imported);
+            (imported, true, !imported, None, None)
         }
-        ReconcileMode::Walk => (false, true, true),
     };
     if require_ready
-        && !live_workers
+        && !live
             .iter()
-            .any(|(w, _)| w.status() == WorkerStatus::Ready)
+            .any(|(_, w, _)| w.status() == WorkerStatus::Ready)
     {
         return;
     }
-    let router_tok = context.router_config.tokenizer_path.as_deref();
-    let router_model = context.router_config.model_path.as_deref();
-    let picked = live_workers
+    let has_source = live
         .iter()
-        .filter(|(w, _)| {
-            tokenizer_source(&w.metadata().spec.labels, router_tok, router_model).is_some()
-        })
-        .min_by_key(|(w, imported)| {
-            let status_rank = match w.status() {
-                WorkerStatus::Ready => 0u8,
-                WorkerStatus::Pending => 1,
-                _ => 2,
-            };
-            (status_rank, u8::from(*imported))
-        });
-    if !context.tokenizer_load_failures.begin_reconcile(
-        model_id,
-        allow_initial,
-        arm_recheck,
-        picked.is_some(),
-    ) {
+        .any(|(_, w, _)| worker_source(context, w.as_ref()).is_some());
+    if !failures.begin_reconcile(model_id, allow_initial, arm_recheck, has_source) {
         return;
     }
-    let (labels, chat_template) = match picked {
-        Some((worker, imported)) => (
-            &worker.metadata().spec.labels,
-            resolve_chat_template(context, worker.as_ref(), model_id, *imported).await,
-        ),
-        None => (&live_workers[0].0.metadata().spec.labels, None),
-    };
-    submit_tokenizer_job(context, job_queue, model_id, labels, chat_template).await;
+    let mut best = None;
+    for (id, w, imported) in &live {
+        if let Some(src) = worker_source(context, w.as_ref()) {
+            let tpl = resolve_chat_template(context, w.as_ref(), model_id, *imported).await;
+            let key = (
+                require_ready && w.status() != WorkerStatus::Ready,
+                failed.is_some_and(|(fs, ft)| src == fs && tpl.as_deref() == ft),
+                preferred.is_some_and(|p| p != id),
+                status_rank(w.as_ref()),
+                *imported,
+            );
+            if best.as_ref().is_none_or(|(k, _, _)| key < *k) {
+                best = Some((key, w, tpl));
+            }
+        }
+    }
+    let (w, tpl) = best.map_or((&live[0].1, None), |(_, w, tpl)| (w, tpl));
+    submit_tokenizer_job(context, job_queue, model_id, &w.metadata().spec.labels, tpl).await;
 }
 
-fn live_grpc_workers(context: &AppContext, model_id: &str) -> Vec<(Arc<dyn Worker>, bool)> {
-    let follows_controller = context.follows_controller();
-    let mut workers = Vec::new();
-    for entry in context.worker_registry.get_by_model(model_id).iter() {
-        let Some(id) = context.worker_registry.get_id_by_url(entry.url()) else {
-            continue;
-        };
-        let Some(worker) = context.worker_registry.get(&id) else {
-            continue;
-        };
-        let serves_canonical =
-            worker.model_id() == model_id || worker.any_model(&mut |card| card.id == model_id);
-        if !serves_canonical || !worker.connection_mode().uses_grpc_pipeline() {
-            continue;
+/// Distinct live `(source, chat_template)` pairs other than `tried`.
+pub(crate) async fn alternate_live_sources(
+    context: &AppContext,
+    model_id: &str,
+    tried: (&str, Option<&str>),
+) -> Vec<(String, Option<String>)> {
+    let mut workers = live_grpc_workers(context, model_id);
+    workers.sort_by_key(|(_, w, imported)| (status_rank(w.as_ref()), *imported));
+    let mut seen = HashSet::from([(tried.0.to_owned(), tried.1.map(str::to_owned))]);
+    let mut out = Vec::new();
+    for (_, w, imported) in workers {
+        if let Some(src) = worker_source(context, w.as_ref()) {
+            let pair = (
+                src.to_owned(),
+                resolve_chat_template(context, w.as_ref(), model_id, imported).await,
+            );
+            if seen.insert(pair.clone()) {
+                out.push(pair);
+            }
         }
-        let Some(origin) = context.worker_registry.origin_of(&id) else {
-            continue;
-        };
-        workers.push((worker, follows_controller || origin == WorkerOrigin::Mesh));
     }
-    workers
+    out
+}
+
+fn live_grpc_workers(
+    context: &AppContext,
+    model_id: &str,
+) -> Vec<(WorkerId, Arc<dyn Worker>, bool)> {
+    let (reg, follows) = (&context.worker_registry, context.follows_controller());
+    reg.get_by_model(model_id)
+        .iter()
+        .filter_map(|entry| {
+            let id = reg.get_id_by_url(entry.url())?;
+            let w = reg.get(&id)?;
+            let canonical = w.model_id() == model_id || w.any_model(&mut |c| c.id == model_id);
+            (canonical && w.connection_mode().uses_grpc_pipeline()).then(|| {
+                reg.origin_of(&id)
+                    .map(|o| (id, w, follows || o == WorkerOrigin::Mesh))
+            })?
+        })
+        .collect()
 }
 
 async fn resolve_chat_template(
@@ -245,8 +267,8 @@ async fn resolve_chat_template(
         .spec
         .models
         .iter()
-        .find(|card| card.id == model_id)
-        .and_then(|card| card.chat_template.clone());
+        .find(|c| c.id == model_id)
+        .and_then(|c| c.chat_template.clone());
     if !imported {
         return card.or_else(|| context.router_config.chat_template.clone());
     }

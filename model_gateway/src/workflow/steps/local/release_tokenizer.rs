@@ -39,10 +39,7 @@ impl StepExecutor<WorkerRemovalWorkflowData> for ReleaseTokenizerStep {
             .chain(&context.data.removed_workers)
             .collect();
         for worker in &removed {
-            let model_id = worker.model_id();
-            if !app_context.worker_registry.model_has_workers(model_id) {
-                app_context.tokenizer_load_failures.clear(model_id);
-            }
+            Self::clear_unserved_failures(app_context, worker);
         }
         let mut released = 0usize;
         for (model_id, entry_id) in Self::candidates(app_context, &removed) {
@@ -148,6 +145,14 @@ impl ReleaseTokenizerStep {
                     model = %entry.name,
                     "A model registered again under the release of its tokenizer could not take it back: {error}"
                 );
+            }
+        }
+    }
+
+    pub(crate) fn clear_unserved_failures(app_context: &AppContext, worker: &Arc<dyn Worker>) {
+        for model_id in smg_worker::registry::worker_model_ids(worker) {
+            if !app_context.worker_registry.model_has_workers(&model_id) {
+                app_context.tokenizer_load_failures.clear(&model_id);
             }
         }
     }

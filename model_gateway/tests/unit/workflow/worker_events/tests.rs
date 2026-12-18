@@ -438,7 +438,14 @@ async fn last_worker_removal_clears_stale_load_failure() {
         Some(TokenizerLoadFailure::Failed(_))
     ));
 
-    // Another model with alias "model-c" must not keep canonical "model-c"'s failure alive.
+    // Remove the last canonical worker and immediately install another model
+    // aliasing "model-c" before yielding to the event listener: the cleanup
+    // must use canonical membership (`model_has_workers`), not alias-aware
+    // `contains_model`.
+    h.app
+        .worker_registry
+        .remove_remote(&WorkerId::from_string("mesh-gone".to_string()))
+        .expect("remove mesh worker");
     let aliasing: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://127.0.0.1:31099")
             .model(ModelCard::new("other-model").with_aliases(["model-c"]))
@@ -446,11 +453,14 @@ async fn last_worker_removal_clears_stale_load_failure() {
             .build(),
     );
     h.app.worker_registry.register(aliasing).expect("register");
-
-    h.app
-        .worker_registry
-        .remove_remote(&WorkerId::from_string("mesh-gone".to_string()))
-        .expect("remove mesh worker");
+    assert!(
+        h.app.worker_registry.contains_model("model-c"),
+        "alias 'model-c' must be installed"
+    );
+    assert!(
+        !h.app.worker_registry.model_has_workers("model-c"),
+        "no canonical worker serves 'model-c'"
+    );
     let _ = h.drain_tokenizer_jobs().await;
     assert_eq!(
         h.app.tokenizer_load_failures.get("model-c"),
@@ -945,4 +955,289 @@ async fn mixed_local_and_imported_ready_workers_prefer_local_template_precedence
         retried[0].chat_template_path.as_deref(),
         Some("/missing/local.jinja")
     );
+}
+
+/// A later Ready import with a valid source is tried even after an earlier Ready worker failed.
+#[tokio::test]
+async fn later_ready_import_with_valid_source_loads_after_earlier_ready_worker_failed() {
+    let mut h = Harness::new(default_config()).await;
+    let dir = tokenizer_dir();
+    let valid_source = dir.path().to_str().expect("utf8").to_owned();
+
+    h.import_mesh_worker(
+        "mesh-bad",
+        "grpc://127.0.0.1:31080",
+        "fallback-model",
+        Some("/missing/worker-a"),
+        None,
+        true,
+    );
+    let initial = h.drain_tokenizer_jobs().await;
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].source, "/missing/worker-a");
+    note_tokenizer_load_outcome(
+        &h.app.tokenizer_load_failures,
+        &h.app.tokenizer_registry,
+        &h.app.worker_registry,
+        "fallback-model",
+        &Err("worker A failed".to_string()),
+    );
+
+    h.import_mesh_worker(
+        "mesh-good",
+        "grpc://127.0.0.1:31081",
+        "fallback-model",
+        Some(&valid_source),
+        None,
+        true,
+    );
+    let retry = h.drain_tokenizer_jobs().await;
+    assert_eq!(retry.len(), 1);
+    assert_eq!(
+        retry[0].source, valid_source,
+        "later Ready import must select its usable source instead of repeating failed worker A"
+    );
+}
+
+/// An import arriving during an in-flight failure gets its distinct source on recheck.
+#[tokio::test]
+async fn in_flight_import_with_valid_source_is_picked_on_post_failure_recheck() {
+    let mut h = Harness::new(default_config()).await;
+    let dir = tokenizer_dir();
+    let valid_source = dir.path().to_str().expect("utf8").to_owned();
+
+    h.import_mesh_worker(
+        "mesh-bad-flight",
+        "grpc://127.0.0.1:31082",
+        "flight-fallback",
+        Some("/missing/worker-a"),
+        None,
+        true,
+    );
+    let initial = h.drain_tokenizer_jobs().await;
+    assert_eq!(initial.len(), 1);
+    let job1 = initial.into_iter().next().expect("job1");
+
+    // Worker B joins while worker A's load is still in flight.
+    h.import_mesh_worker(
+        "mesh-good-flight",
+        "grpc://127.0.0.1:31083",
+        "flight-fallback",
+        Some(&valid_source),
+        None,
+        true,
+    );
+    assert!(h.drain_tokenizer_jobs().await.is_empty());
+
+    assert!(h.execute_tokenizer_job(job1).await.is_err());
+    let rechecked = h.drain_tokenizer_jobs().await;
+    assert_eq!(rechecked.len(), 1);
+    assert_eq!(
+        rechecked[0].source, valid_source,
+        "post-failure recheck must avoid the source that just failed"
+    );
+}
+
+/// Removing or replacing a multi-model import clears stale Removed on secondary models.
+#[tokio::test]
+async fn removing_and_replacing_multi_model_import_clears_secondary_removed_failure() {
+    let mut h = Harness::new(default_config()).await;
+    let multi = BasicWorkerBuilder::new("grpc://127.0.0.1:31084")
+        .models(vec![
+            ModelCard::new("primary-m"),
+            ModelCard::new("secondary-m"),
+        ])
+        .label("tokenizer_path", "/worker-only/multi")
+        .connection_mode(ConnectionMode::Grpc)
+        .build();
+    h.app
+        .worker_registry
+        .on_remote_worker_state(&RemoteWorkerState {
+            worker_id: "mesh-multi".to_owned(),
+            model_id: "primary-m".to_owned(),
+            url: multi.url().to_owned(),
+            health: true,
+            version: 1,
+            spec: serde_json::to_vec(&multi.metadata().spec).expect("multi spec"),
+        });
+    let _ = h.drain_tokenizer_jobs().await;
+    note_tokenizer_removed(
+        &h.app.tokenizer_load_failures,
+        &h.app.worker_registry,
+        "secondary-m",
+    );
+    assert_eq!(
+        h.app.tokenizer_load_failures.get("secondary-m"),
+        Some(TokenizerLoadFailure::Removed)
+    );
+
+    // Replace mesh-multi (version 2) with a worker advertising only primary-m.
+    let single = BasicWorkerBuilder::new("grpc://127.0.0.1:31084")
+        .model(ModelCard::new("primary-m"))
+        .label("tokenizer_path", "/worker-only/multi")
+        .connection_mode(ConnectionMode::Grpc)
+        .build();
+    h.app
+        .worker_registry
+        .on_remote_worker_state(&RemoteWorkerState {
+            worker_id: "mesh-multi".to_owned(),
+            model_id: "primary-m".to_owned(),
+            url: single.url().to_owned(),
+            health: true,
+            version: 2,
+            spec: serde_json::to_vec(&single.metadata().spec).expect("single spec"),
+        });
+    assert!(
+        !h.app.worker_registry.model_has_workers("secondary-m"),
+        "version-2 replacement must drop secondary-m from the registry"
+    );
+    let _ = h.drain_tokenizer_jobs().await;
+    assert_eq!(
+        h.app.tokenizer_load_failures.get("secondary-m"),
+        None,
+        "replacing a multi-model import must clear stale Removed for dropped secondary models"
+    );
+
+    // Re-add a multi-model import, mark secondary-m Removed, then remove it completely.
+    let multi2 = BasicWorkerBuilder::new("grpc://127.0.0.1:31085")
+        .models(vec![
+            ModelCard::new("primary-m"),
+            ModelCard::new("secondary-m"),
+        ])
+        .label("tokenizer_path", "/worker-only/multi")
+        .connection_mode(ConnectionMode::Grpc)
+        .build();
+    h.app
+        .worker_registry
+        .on_remote_worker_state(&RemoteWorkerState {
+            worker_id: "mesh-multi-2".to_owned(),
+            model_id: "primary-m".to_owned(),
+            url: multi2.url().to_owned(),
+            health: true,
+            version: 1,
+            spec: serde_json::to_vec(&multi2.metadata().spec).expect("multi2 spec"),
+        });
+    let _ = h.drain_tokenizer_jobs().await;
+    note_tokenizer_removed(
+        &h.app.tokenizer_load_failures,
+        &h.app.worker_registry,
+        "secondary-m",
+    );
+    assert_eq!(
+        h.app.tokenizer_load_failures.get("secondary-m"),
+        Some(TokenizerLoadFailure::Removed)
+    );
+    h.app
+        .worker_registry
+        .remove_remote(&WorkerId::from_string("mesh-multi-2".to_owned()))
+        .expect("remove multi-model import");
+    let _ = h.drain_tokenizer_jobs().await;
+    assert_eq!(
+        h.app.tokenizer_load_failures.get("secondary-m"),
+        None,
+        "removing the last multi-model import must clear stale Removed for secondary models"
+    );
+
+    // A subsequent import of secondary-m must load normally.
+    h.import_mesh_worker(
+        "mesh-sec-fresh",
+        "grpc://127.0.0.1:31086",
+        "secondary-m",
+        Some("/worker-only/sec"),
+        None,
+        true,
+    );
+    let fresh = h.drain_tokenizer_jobs().await;
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].name, "secondary-m");
+}
+
+/// A fresh Registered import skips a model in Removed state while it remains served.
+#[tokio::test]
+async fn fresh_import_skips_removed_tokenizer() {
+    let mut h = Harness::new(default_config()).await;
+    h.import_mesh_worker(
+        "mesh-rem-1",
+        "grpc://127.0.0.1:31087",
+        "removed-import",
+        Some("/worker-only/rem-1"),
+        None,
+        true,
+    );
+    let initial = h.drain_tokenizer_jobs().await;
+    assert_eq!(initial.len(), 1);
+    assert!(h.app.tokenizer_load_failures.load_ended("removed-import"));
+    note_tokenizer_removed(
+        &h.app.tokenizer_load_failures,
+        &h.app.worker_registry,
+        "removed-import",
+    );
+
+    h.import_mesh_worker(
+        "mesh-rem-2",
+        "grpc://127.0.0.1:31088",
+        "removed-import",
+        Some("/worker-only/rem-2"),
+        None,
+        true,
+    );
+    assert!(
+        h.drain_tokenizer_jobs().await.is_empty(),
+        "a fresh import must not reload a tokenizer explicitly removed with DELETE"
+    );
+    assert_eq!(
+        h.app.tokenizer_load_failures.get("removed-import"),
+        Some(TokenizerLoadFailure::Removed)
+    );
+}
+
+/// An auto-released Ok load followed by a deferred import reconciles that import on completion.
+#[tokio::test]
+async fn auto_released_ok_load_reconciles_deferred_import() {
+    use super::{reconcile_model_tokenizer, ReconcileMode};
+
+    let mut h = Harness::new(default_config()).await;
+    h.import_mesh_worker(
+        "mesh-auto-1",
+        "grpc://127.0.0.1:31089",
+        "auto-rel",
+        Some("/worker-only/v1"),
+        None,
+        true,
+    );
+    assert_eq!(h.drain_tokenizer_jobs().await.len(), 1);
+
+    // Worker 1 leaves and its load auto-releases (no entry in tokenizer_registry),
+    // then worker 2 imports before finish_load runs and gets deferred behind in_flight == 1.
+    h.app
+        .worker_registry
+        .remove_remote(&WorkerId::from_string("mesh-auto-1".to_owned()))
+        .expect("remove worker 1");
+    h.import_mesh_worker(
+        "mesh-auto-2",
+        "grpc://127.0.0.1:31090",
+        "auto-rel",
+        Some("/worker-only/v2"),
+        None,
+        true,
+    );
+    assert!(
+        h.drain_tokenizer_jobs().await.is_empty(),
+        "import while in_flight == 1 must defer and arm recheck_on_end"
+    );
+
+    assert!(
+        h.app.tokenizer_load_failures.finish_load(
+            &h.app.tokenizer_registry,
+            &h.app.worker_registry,
+            "auto-rel",
+            &Ok("loaded then auto-released".to_owned()),
+        ),
+        "final Ok completion with no registered tokenizer must trigger post-load recheck"
+    );
+    reconcile_model_tokenizer(&h.app, "auto-rel", ReconcileMode::PostLoadRecheck(None)).await;
+
+    let retried = h.drain_tokenizer_jobs().await;
+    assert_eq!(retried.len(), 1);
+    assert_eq!(retried[0].source, "/worker-only/v2");
 }
