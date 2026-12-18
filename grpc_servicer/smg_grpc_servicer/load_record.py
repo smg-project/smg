@@ -52,6 +52,7 @@ __all__ = [
     "LOAD_TICK",
     "LoadRecorder",
     "LoadSource",
+    "SnapshotLoadSource",
     "core_only",
     "engine_load_from",
     "load_changed",
@@ -71,6 +72,32 @@ HEARTBEAT_BACKOFF = 5.0
 #: names none), as the record, or ``None`` while nothing is known (the engine
 #: is not up yet). ``sample`` and ``load_only`` are the recorder's to set.
 LoadSource = Callable[["int | None"], "common_pb2.EngineLoad | None"]
+
+
+class SnapshotLoadSource:
+    """A :data:`LoadSource` that also reads every rank once per tick.
+
+    Calling the object reads one rank (for :meth:`LoadRecorder.stamp` and
+    single-rank callers); calling :meth:`snapshot` reads all ranks once and
+    returns an indexed lookup for one :meth:`LoadRecorder.heartbeats` tick.
+    """
+
+    __slots__ = ("_read_one", "_read_snapshot")
+
+    def __init__(
+        self,
+        read_one: LoadSource,
+        read_snapshot: Callable[[], LoadSource],
+    ) -> None:
+        self._read_one = read_one
+        self._read_snapshot = read_snapshot
+
+    def __call__(self, rank: int | None) -> common_pb2.EngineLoad | None:
+        return self._read_one(rank)
+
+    def snapshot(self) -> LoadSource:
+        return self._read_snapshot()
+
 
 #: The optional sections the SGLang and TokenSpeed reports carry, under the
 #: same names as the record's.
@@ -261,7 +288,27 @@ class LoadRecorder:
         is checked again."""
         return min(recv_timeout, self.load_tick)
 
-    def _read(self, rank: int | None) -> common_pb2.EngineLoad | None:
+    def _log_read_failure(self, rank: int | None) -> None:
+        failed = self._failed_reads.get(rank, 0) + 1
+        self._failed_reads[rank] = failed
+        if failed == 1:
+            logger.warning(
+                "load record unavailable for %s; the KV-event stream carries cache events "
+                "only until it can be read again",
+                _rank_name(rank),
+                exc_info=True,
+            )
+        else:
+            logger.debug(
+                "load record unavailable for %s (%d in a row)",
+                _rank_name(rank),
+                failed,
+                exc_info=True,
+            )
+
+    def _read(
+        self, rank: int | None, reader: LoadSource | None = None
+    ) -> common_pb2.EngineLoad | None:
         """The source's record for ``rank``: ``None`` when it has none yet, and
         when it cannot be read, in which case the batch goes without a record.
         The first failed read of an outage is a warning with the traceback, the
@@ -271,25 +318,11 @@ class LoadRecorder:
         silence. The count is kept per rank: one recorder serves every rank of
         a relayed stream, and a rank that fails while another reads fine is one
         outage, not one per interleaved batch."""
+        source = self._source if reader is None else reader
         try:
-            record = self._source(rank)
+            record = source(rank)
         except Exception:  # noqa: BLE001 - a record that cannot be read leaves the batch without one
-            failed = self._failed_reads.get(rank, 0) + 1
-            self._failed_reads[rank] = failed
-            if failed == 1:
-                logger.warning(
-                    "load record unavailable for %s; the KV-event stream carries cache events "
-                    "only until it can be read again",
-                    _rank_name(rank),
-                    exc_info=True,
-                )
-            else:
-                logger.debug(
-                    "load record unavailable for %s (%d in a row)",
-                    _rank_name(rank),
-                    failed,
-                    exc_info=True,
-                )
+            self._log_read_failure(rank)
             return None
         failed = self._failed_reads.pop(rank, 0)
         if failed:
@@ -350,9 +383,14 @@ class LoadRecorder:
         return [None] if self.records_before_first_batch else []
 
     def _heartbeat_for(
-        self, rank: int | None, seq: int, now: float
+        self,
+        rank: int | None,
+        seq: int,
+        now: float,
+        *,
+        reader: LoadSource | None = None,
     ) -> common_pb2.KvEventBatch | None:
-        current = self._read(rank)
+        current = self._read(rank, reader)
         if current is None:
             return None
         rank_clock = self._clocks.setdefault(rank, _RankClock())
@@ -377,14 +415,27 @@ class LoadRecorder:
         return batch
 
     def _due_batches(self) -> Iterator[common_pb2.KvEventBatch]:
-        now = self._clock()
+        pending: list[tuple[int | None, int]] = []
         for rank in self._tracked_ranks():
             seq = self._last_sequence.get(rank)
             if seq is None:
                 if not self.records_before_first_batch:
                     continue
                 seq = 0
-            batch = self._heartbeat_for(rank, seq, now)
+            pending.append((rank, seq))
+        if not pending:
+            return
+        now = self._clock()
+        reader: LoadSource = self._source
+        if isinstance(self._source, SnapshotLoadSource):
+            try:
+                reader = self._source.snapshot()
+            except Exception:  # noqa: BLE001 - a snapshot that cannot be read leaves the tick without records
+                for rank, _ in pending:
+                    self._log_read_failure(rank)
+                return
+        for rank, seq in pending:
+            batch = self._heartbeat_for(rank, seq, now, reader=reader)
             if batch is not None:
                 yield batch
 
