@@ -998,7 +998,9 @@ impl Since {
         self.load_limits.size_on(self.pool, (id, first), None);
         let was = self.load.over.fetch_or(UNCOUNTED, SeqCst);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
-        self.load_limits.close(self.pool);
+        if self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0 {
+            self.load_limits.close(self.pool);
+        }
         if self.pool == 0 {
             self.sync_refused_slow(false);
         }

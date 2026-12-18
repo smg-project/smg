@@ -48,7 +48,7 @@ mod shared;
 mod signals;
 mod starting;
 mod window;
-pub(super) use interleaved::{refused_step, run_the_crossing_step};
+pub(super) use interleaved::{refused_step, run_the_crossing_step, run_the_runtime_state_step};
 
 const MODEL: &str = "model-a";
 const QUEUED: CostTerm = CostTerm::Load(LoadField::Queued);
