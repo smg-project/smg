@@ -5106,6 +5106,14 @@ pub(crate) mod tests {
         let p8_lead2 = add(b"12345678\xC3", false); // 8-byte prefix crossing 8 B min alloc
         let p8_lead3 = add(b"12345678\xE4\xB8", false);
         let p8_lead4 = add(b"12345678\xF0\x9F\x98", false);
+        // `step_deferred_multi` splits (`[1,2]`, `[1,3]`, `[2,2]`) crossing 8 B min alloc.
+        let p8_lead3_1 = add(b"12345678\xE4", false);
+        let cont3_2 = add(&[0xB8, 0xAD], false);
+        let cont3_2_with_rest = add(&[0xB8, 0xAD, b'!', b'x'], false);
+        let p8_lead4_1 = add(b"12345678\xF0", false);
+        let cont4_3 = add(&[0x9F, 0x98, 0x80], false);
+        let p8_lead4_2 = add(b"12345678\xF0\x9F", false);
+        let cont4_2 = add(&[0x98, 0x80], false);
         let cont2_with_rest = add(&[0xA9, b'!', b'x'], false);
         let cont3_with_rest = add(&[0xAD, b'!', b'x'], false);
         let sp_skip = add(b"<sp>", true);
@@ -5122,10 +5130,14 @@ pub(crate) mod tests {
                 (p8_lead2, cont2, "12345678\u{00E9}", 0),
                 (p8_lead3, cont3, "12345678\u{4E2D}", 0),
                 (p8_lead4, cont4, "12345678\u{1F600}", 0),
+                (p8_lead3_1, cont3_2, "12345678\u{4E2D}", 0),
+                (p8_lead4_1, cont4_3, "12345678\u{1F600}", 0),
+                (p8_lead4_2, cont4_2, "12345678\u{1F600}", 0),
                 (lead3, cont3_with_rest, "\u{4E2D}!x", 2),
                 (p1_lead3, cont3_with_rest, " \u{4E2D}!x", 2),
                 (p8_lead2, cont2_with_rest, "12345678\u{00E9}!x", 2),
                 (p8_lead3, cont3_with_rest, "12345678\u{4E2D}!x", 2),
+                (p8_lead3_1, cont3_2_with_rest, "12345678\u{4E2D}!x", 2),
             ] {
                 let mut dec = ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Drop);
                 let mut out1 = String::new();
