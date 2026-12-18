@@ -66,6 +66,118 @@ async fn a_refusal_block_with_a_503_leaves_the_report_to_the_access_log() {
     assert!(lines.lines().is_empty(), "{:?}", lines.lines());
 }
 
+#[tokio::test]
+async fn an_overload_shed_in_worker_selection_is_marked_and_writes_no_error_lines() {
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.set_overload_shed(true);
+    let worker = register_worker(&registry, 1, WorkerType::Regular);
+    worker.set_overloaded(true);
+    let pipeline = completion_pipeline(&registry, Mode::Regular);
+    let components = components(registry).await;
+    let lines = LinesAtWarnOrAbove::default();
+    let _subscriber = test_subscriber(lines.clone());
+
+    let response = pipeline
+        .execute_completion(
+            completion_request(false),
+            None,
+            MODEL.to_string(),
+            components,
+            None,
+            None,
+            Some(&fast_retry_config(1)),
+        )
+        .await;
+
+    assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "worker_overload_protection_shed"
+    );
+    assert!(marked(&response));
+    let lines = lines.lines();
+    assert!(
+        !lines.iter().any(|(level, _)| *level == Level::ERROR),
+        "an intentional overload shed must emit no ERROR lines: {lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_overload_shed_in_pd_decode_admission_is_marked_and_writes_no_error_lines() {
+    use crate::observability::logging::test_support::every_line;
+
+    let prefill_port = spawn_stub(GatedScheduler::default()).await;
+    let narrow_decode_port = spawn_stub(GatedScheduler::default()).await;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    register_worker(&registry, prefill_port, WorkerType::Prefill);
+    register_worker_with_labels(
+        &registry,
+        narrow_decode_port,
+        WorkerType::Decode,
+        &[("max_running_requests", "1")],
+    );
+    // Wide decode in membership keeps `widest_decode_short_of` returning `None`
+    // so `admit_decode` sheds (503) instead of refusing 400, while marking it
+    // overloaded ensures selection picks the narrow decode.
+    let wide_decode = register_worker_with_labels(
+        &registry,
+        1,
+        WorkerType::Decode,
+        &[("max_running_requests", "4")],
+    );
+    registry.set_worker_overloaded(&wide_decode, true);
+
+    let pipeline = completion_pipeline(&registry, Mode::PrefillDecode);
+    let components = components(registry).await;
+    let request: Arc<CompletionRequest> = Arc::new(
+        serde_json::from_value(serde_json::json!({
+            "model": MODEL,
+            "prompt": "Hello world",
+            "stream": false,
+            "n": 2,
+        }))
+        .expect("completion request"),
+    );
+    let captured = every_line();
+
+    let response = pipeline
+        .execute_completion(
+            request,
+            None,
+            MODEL.to_string(),
+            components,
+            None,
+            None,
+            Some(&fast_retry_config(1)),
+        )
+        .await;
+
+    assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "worker_overload_protection_shed"
+    );
+    assert!(
+        marked(&response),
+        "run_attempt shed must be marked reported"
+    );
+    captured.assert(|lines| {
+        if lines.iter().any(|line| line.contains(" ERROR ")) {
+            return Err(format!(
+                "a PD decode-admission shed must emit no ERROR lines: {lines:?}"
+            ));
+        }
+        if !lines
+            .iter()
+            .any(|line| line.contains("RequestPipeline::run_attempt"))
+        {
+            return Err(format!("expected run_attempt refusal line in {lines:?}"));
+        }
+        Ok(())
+    });
+}
+
 /// A refusal no stage writes a line for (an image to a pool whose engines run without a vision
 /// encoder) is the client's mistake, not the pipeline's ERROR: nothing is written at WARN or
 /// above here and the answer is left unmarked, so the access log's WARN line is its one line.

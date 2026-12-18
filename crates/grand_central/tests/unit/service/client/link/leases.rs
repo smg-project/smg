@@ -75,14 +75,11 @@ fn sent(lease: u64, index: u32) -> gateway_frame::Frame {
     })
 }
 
-/// What the link's next hello says at a replica whose `Leader` answer
-/// offers `offered`: the leases and the pins it counts, the leases its
-/// pages list, in the order of their ids, each without its age, and the
-/// pins they list, in the order of their keys. The frames are read as a
-/// session sends them: the hello first, each page numbered behind the
-/// frame before it, the leases' pages ahead of the pins', the last page
-/// alone saying so, and no frame past a frame's bound as encoded. The
-/// hello counts what its pages list.
+/// What the link's next hello says at a replica whose `Leader` answer offers `offered`: the leases
+/// and pins it counts, the leases its pages list by id without age, and the pins by key. The frames
+/// are read as a session sends them: the hello first, each page numbered behind the frame before
+/// it, lease pages ahead of pin pages, the last page alone saying so, none past a frame's bound as
+/// encoded. The hello counts what its pages list.
 fn paged(link: &Link, offered: u32) -> ((u32, u32), Vec<LeaseAssertion>, Vec<Pin>) {
     let mut frames = link.shared.hello(GATEWAY, LEADER_TERM, offered).into_iter();
     let first = frames.next().expect("the hello");
@@ -191,11 +188,8 @@ async fn holds(link: &Link, count: usize) {
     .await;
 }
 
-/// A single's lease is listed from the answer its asker took. It is
-/// listed waiting on the first target of its pick, and dispatched on the
-/// worker its dispatch names, by the pick's own targets. The report of its end
-/// takes it out where a session's queue takes that report. A replica
-/// that offers no protocol 3 is sent no page of it.
+/// A single's lease is listed from its asker's answer, waiting on its pick's first target, then
+/// dispatched on the target its dispatch names. A replica that offers no protocol 3 gets no page.
 #[tokio::test]
 async fn a_single_lease_is_listed_from_its_answer_to_the_report_of_its_end() {
     let mut peer = Peer::speaking(4, PAGED);
@@ -220,11 +214,8 @@ async fn a_single_lease_is_listed_from_its_answer_to_the_report_of_its_end() {
     }
 }
 
-/// A request's id is kept in place to its bound and shared past it, and
-/// the two serve alike. The ask under it holds the id against a second
-/// ask and takes its own answer. Its lease is listed under the id's own
-/// bytes to the report of its end, and the ids kept for the word of an
-/// ask sent again are read by those bytes.
+/// An id kept in place to its bound and one shared past it serve alike: the ask holds the id
+/// against a second ask, and its lease and the ids kept for an ask sent again go by the id's bytes.
 #[tokio::test]
 async fn an_id_kept_in_place_and_one_shared_past_the_bound_serve_alike() {
     for (lease, length) in (1..).zip([1, ID_KEPT, ID_KEPT + 1, MAX_REQUEST_ID]) {
@@ -273,10 +264,8 @@ async fn an_id_kept_in_place_and_one_shared_past_the_bound_serve_alike() {
     }
 }
 
-/// A single's lease ends under any side its host names: a completion can
-/// state the side its request was served under, a decode's or an encode's.
-/// Such an end takes the lease out, as one that states the single's does.
-/// No hello lists a request that ended as one in flight.
+/// A single's lease ends under any side a completion states, not only the single's. No hello
+/// lists a request that ended as one in flight.
 #[tokio::test]
 async fn a_singles_lease_ends_under_any_side_its_end_names() {
     let mut peer = Peer::speaking(4, PAGED);
@@ -295,9 +284,8 @@ async fn a_singles_lease_ends_under_any_side_its_end_names() {
     }
 }
 
-/// The table takes a lease under a pick and nothing else: no shed, no two
-/// leases that name no pair's sides, no encode's lease, no lease whose
-/// pick holds no first target, and no answer its asker did not take.
+/// The table takes a lease under a pick and nothing else: no shed, no two leases naming no pair's
+/// sides, no encode's lease, no pick without a first target, no answer its asker did not take.
 #[tokio::test]
 async fn the_table_takes_a_lease_under_a_pick_and_no_other_answer() {
     let mut peer = Peer::speaking(8, PAGED);
@@ -324,10 +312,8 @@ async fn the_table_takes_a_lease_under_a_pick_and_no_other_answer() {
     assert_eq!(said(&link, PAGED), (1, vec![asserted(16, 6, 70, false)]));
 }
 
-/// An asker can leave with no handle behind an answer it was handed: the
-/// link gives the lease back by a report, and the report takes the entry
-/// out. Two roads: an asker dropped with its answer in its channel, and
-/// a decision its host could not read.
+/// An asker that leaves with no handle behind its answer, dropped with it in its channel or on a
+/// decision its host could not read, has its lease given back by a report that removes the entry.
 #[tokio::test]
 async fn an_asker_that_leaves_with_no_handle_leaves_no_lease_listed() {
     let mut peer = Peer::speaking(4, PAGED);
@@ -356,13 +342,11 @@ async fn an_asker_that_leaves_with_no_handle_leaves_no_lease_listed() {
     }
 }
 
-/// With no session a report waits in the line. A dispatch said there
-/// marks its lease all the same: the request was sent. An end that waits
-/// leaves its lease listed, so the next session's controller holds the
-/// lease when the end comes behind its welcome. The session's start
-/// hands the line over, and the lease is listed no more.
+/// With no session a report waits in the line, and a dispatch said there still marks its lease; an
+/// end that waits leaves its lease listed for the next hello.
 #[tokio::test]
 async fn an_end_that_waits_in_the_line_leaves_its_lease_listed_for_the_next_hello() {
+    // The session's start hands the line over, and the lease is listed no more.
     let mut peer = paged_session(&Link::idle());
     let link = peer.link.clone();
     let _ = taken(&mut peer, 1, picked(7, &[70, 71])).await;
@@ -382,14 +366,8 @@ async fn an_end_that_waits_in_the_line_leaves_its_lease_listed_for_the_next_hell
     assert_eq!(said(&link, PAGED), (0, Vec::new()));
 }
 
-/// A report of a lease's end that a session's queue took has left the
-/// link, whatever becomes of that session: the lease is listed no more.
-/// Where the next hello lists another lease its controller frees the
-/// omitted one. A hello that lists none sends no page, as the last one
-/// here: it says that it states all the link holds, and its controller
-/// frees each dispatched side it still holds of the gateway. A line at
-/// its bound drops its oldest report, and an end dropped there takes its
-/// lease out the same way.
+/// A lease's end that a session's queue took, or a line at its bound dropped, takes the lease out
+/// of the table whatever becomes of that session. A hello that lists none sends no page.
 #[tokio::test]
 async fn an_end_lost_with_a_queue_or_dropped_by_the_line_is_listed_no_more() {
     let mut peer = Peer::speaking(4, PAGED);
@@ -408,6 +386,8 @@ async fn an_end_lost_with_a_queue_or_dropped_by_the_line_is_listed_no_more() {
     // The single's end 7 was handed back to the line ahead of 8: both are dropped.
     assert_eq!(link.frames_dropped(), 2);
     assert_eq!(said(&link, PAGED), (0, Vec::new()));
+    // No lease listed and no page sent: the hello states all the link holds, so its controller
+    // frees each dispatched side it still holds of the gateway.
     assert!(states_all(&link, PAGED), "the list is whole, and empty");
 }
 
@@ -437,11 +417,8 @@ fn taken_behind(link: &Link, lease: u64, reports: &[gateway_frame::Frame]) -> bo
     mark.put_out()
 }
 
-/// The wait that a host took for a request ends with the report of its
-/// lease's end. A frame's reader that read the mark ahead of that end
-/// swaps behind it in vain, under whichever side the end names. An end
-/// that waits in the line ends the wait all the same, though its lease
-/// stays listed. The mark of a lease that stands is taken.
+/// A host's wait for a request ends with its lease's end report, also one in the line: a reader
+/// that read the mark ahead of it swaps behind it in vain, under whichever side it names.
 #[tokio::test]
 async fn the_end_of_a_lease_ends_the_wait_of_its_request() {
     let mut peer = Peer::speaking(8, PAGED);
@@ -507,11 +484,8 @@ fn held(link: &Link, count: u64, id_bytes: usize) {
     }
 }
 
-/// A hello counts every lease the link holds, and its pages list each
-/// once: 512 a page at most, and no page past a frame's bound as encoded,
-/// which a request's id of 256 bytes reaches first. An entry with every
-/// field at its longest, in a frame numbered as high as a frame goes, is
-/// inside the room a page keeps for one more.
+/// A hello counts every lease the link holds; its pages list each once, 512 a page at most and none
+/// past a frame's bound as encoded, which a request's id of 256 bytes reaches first.
 #[test]
 fn the_pages_list_each_lease_once_inside_both_bounds_of_a_page() {
     let short = Link::idle();
@@ -563,9 +537,8 @@ fn the_pages_list_each_lease_once_inside_both_bounds_of_a_page() {
     assert!(frame.encoded_len() < ENTRY_MAX, "{}", frame.encoded_len());
 }
 
-/// A link that holds more leases than a hello counts lists none: a list
-/// cut short would have its controller free the leases it left out. At
-/// the bound it lists them all.
+/// A link that holds more leases than a hello counts lists none, as a list cut short would have its
+/// controller free the leases it left out; at the bound it lists them all.
 #[test]
 fn a_link_past_the_hellos_bound_lists_no_lease() {
     let link = Link::idle();
@@ -590,15 +563,12 @@ fn states_all(link: &Link, offered: u32) -> bool {
     hello.resume
 }
 
-/// A hello says that it states all its link holds where its list is
-/// whole: for a link that holds nothing, and for one within the hello's
-/// bound. Its controller releases what it holds of the gateway behind
-/// such a hello that counts nothing. The hello does not say so where its
-/// list is cut short: past the bound, for a controller that reads no
-/// page, and behind a refusal that named the pages. Such a link may hold
-/// leases that its hello does not count.
+/// A hello says that it states all its link holds where its list is whole (nothing held, or within
+/// the bound), not where cut short: past the bound, no page read, or a refusal that named pages.
 #[test]
 fn a_hello_says_that_it_states_all_only_where_its_list_is_whole() {
+    // Behind such a hello that counts nothing, its controller releases what it holds of the
+    // gateway.
     let link = Link::idle();
     assert!(states_all(&link, PAGED), "a link that holds nothing");
     held(&link, u64::from(HELLO_LEASES), 8);
@@ -627,16 +597,8 @@ fn queued(ticket: u64, wait: Duration) -> decide_answer::Answer {
     })
 }
 
-/// A request has its queue's ticket from the read of the answer. A hello
-/// made behind that read does not say that it states all the link holds,
-/// though no waiter is filed under the ticket yet: said there, the word
-/// would have its controller drop a ticket that the request is about to
-/// wait on. The hello says the word again once the host lets the ticket
-/// go. For an asker that says neither word of the ticket, it says so once
-/// its controller can hold the ticket no more: three dispatch deadlines
-/// behind the longest wait that the answer stated, since a turn told
-/// inside that wait stands behind it. A queue that no asker reads enters
-/// no ticket: the link gives it up by name.
+/// A hello behind the read of a queue's answer does not say that it states all the link holds until
+/// the host lets the ticket go or its controller can hold it no more.
 #[tokio::test(start_paused = true)]
 async fn a_hello_behind_a_queue_that_its_asker_read_does_not_say_that_it_states_all() {
     let mut peer = Peer::speaking(8, PAGED);
@@ -645,7 +607,8 @@ async fn a_hello_behind_a_queue_that_its_asker_read_does_not_say_that_it_states_
     let (budget, wait) = (Duration::from_secs(1), Duration::from_secs(30));
     assert!(states_all(&link, PAGED), "a link that holds nothing");
 
-    // Read by its asker, and let go by its host.
+    // Read by its asker, and let go by its host. A hello said here would have its controller drop a
+    // ticket that the request is about to wait on.
     let mut asked = Box::pin(link.ask(request(1), budget));
     assert!(poll(asked.as_mut()).is_pending());
     assert_eq!(within(peer.requests.next()).await, Some(request(1)));
@@ -655,9 +618,9 @@ async fn a_hello_behind_a_queue_that_its_asker_read_does_not_say_that_it_states_
     link.lets_go(9);
     assert!(states_all(&link, PAGED), "the host let the ticket go");
 
-    // Read by an asker that says no word of it: for as long as its
-    // controller can hold the ticket, three dispatch deadlines behind
-    // its own wait.
+    // Read by an asker that says no word of it: for as long as its controller can hold the ticket,
+    // three dispatch deadlines behind the longest wait the answer stated, since a turn told inside
+    // that wait stands behind it.
     let mut asked = Box::pin(link.ask(request(2), budget));
     assert!(poll(asked.as_mut()).is_pending());
     assert_eq!(within(peer.requests.next()).await, Some(request(2)));
@@ -685,12 +648,11 @@ async fn a_hello_behind_a_queue_that_its_asker_read_does_not_say_that_it_states_
     assert!(states_all(&link, PAGED), "no asker read that queue");
 }
 
-/// The link names [`TURNS`] such tickets at most. One read past that takes
-/// the place of the oldest, whose wait still holds the word. The host lets
-/// go each ticket that the list names, and a hello says the word only
-/// behind the wait of the one that left the list.
+/// The link names [`TURNS`] such tickets at most; one read past that takes the place of the oldest,
+/// whose wait still holds the word: a hello says it only behind the wait of the one that left.
 #[tokio::test(start_paused = true)]
 async fn a_ticket_that_left_the_links_list_holds_the_word_to_its_waits_end() {
+    // The host lets go each ticket that the list names.
     let link = Link::idle();
     let (wait, now) = (Duration::from_secs(30), Instant::now());
     let last = u64::try_from(TURNS).expect("the bound fits") + 1;
@@ -709,9 +671,8 @@ async fn a_ticket_that_left_the_links_list_holds_the_word_to_its_waits_end() {
     assert!(states_all(&link, PAGED), "behind it no such ticket stands");
 }
 
-/// A session's queue follows its hello's last page: a veto said ahead of
-/// the welcome is numbered behind the pages, so no frame stands between
-/// two of them.
+/// A session's queue follows its hello's last page: a veto said ahead of the welcome is numbered
+/// behind the pages, so no frame stands between two of them.
 #[tokio::test]
 async fn a_frame_queued_ahead_of_the_welcome_follows_the_last_page() {
     let link = Link::idle();
@@ -756,14 +717,11 @@ fn dial_ended(link: &Link, status: &Status) {
     link.shared.state().refused(&why);
 }
 
-/// A controller that refuses a hello's pages names the page: its status is
-/// `UNIMPLEMENTED` or `INVALID_ARGUMENT` in words that begin `HelloPage`.
-/// It would refuse the same pages at every dial. So the hello behind such
-/// an end sends none, and the welcome behind that clears the word: the
-/// hello after it pages again. The end of a hello that sent no page sets
-/// no word.
+/// A refusal that names the page (`UNIMPLEMENTED` or `INVALID_ARGUMENT`, words that begin
+/// `HelloPage`) would recur at every dial: the hello behind it sends none.
 #[tokio::test]
 async fn the_hello_behind_a_refusal_that_names_its_pages_sends_none_once() {
+    // The welcome behind that clears the word: the hello after it pages again.
     let refusals = [
         Status::unimplemented(format!("{PAGE_NAMED} is not served by this build")),
         Status::invalid_argument(format!("{PAGE_NAMED}.leases[0].worker_id is 0")),
@@ -789,15 +747,13 @@ async fn the_hello_behind_a_refusal_that_names_its_pages_sends_none_once() {
     }
 }
 
-/// A controller reads a hello's pages whole, and can refuse the hello
-/// behind them for a cause that is not theirs: a term floor above its
-/// term, a floor it does not believe, a presence table at its ceiling.
-/// Such a status names no page, under the very codes a page is refused by.
-/// Neither does a page that came late, nor an end of any other code. The
-/// hello behind such an end is often the one a new leader restores from:
-/// it lists the same leases.
+/// A refusal for a cause that is not the pages' (a term floor above its term, a floor it does not
+/// believe, a presence table at its ceiling) names no page and sets no word.
 #[test]
 fn a_refusal_behind_the_pages_that_names_none_leaves_the_next_hello_its_pages() {
+    // It comes under the very codes a page is refused by. A late page and an end of any other code
+    // set none either. The hello behind such an end is often the one a new leader restores from: it
+    // lists the same leases.
     let ends = [
         Status::failed_precondition("the gateway's term floor 7 is above this controller's term 1"),
         Status::invalid_argument("term_floor is 9: a floor is believed up to 4 above the term"),
@@ -818,18 +774,15 @@ fn a_refusal_behind_the_pages_that_names_none_leaves_the_next_hello_its_pages() 
     }
 }
 
-/// A controller that reads no page welcomes at the hello and ends the
-/// session at the first page, by the page's name: a replica of an older
-/// build, behind an address whose `Leader` answer offers protocol 3. Its
-/// welcome picks protocol 2, or protocol 3 where the build declares the
-/// pages and reads none: the end's words tell both, where the welcome's
-/// version tells the first alone. That end comes behind the welcome and
-/// is a refusal of the pages: the next hello sends none, so the link
-/// keeps a session there, and the hello after it pages again. An end that
-/// names no page refuses none, under the codes a page is refused by: a
-/// veto past the controller's count ends a session that stood so.
+/// A controller that reads no page welcomes at the hello and ends the session at the first page, by
+/// its name: the next hello sends none, and the hello after it pages again.
 #[tokio::test]
 async fn a_session_that_stood_refuses_its_pages_by_their_name_alone() {
+    // A replica of an older build, behind an address whose `Leader` answer offers protocol 3. Its
+    // welcome picks protocol 2, or 3 where the build declares the pages and reads none: the end's
+    // words tell both, the welcome's version the first alone. An end that names no page refuses
+    // none, even under the codes a page is refused by: a veto past the controller's count ends a
+    // session that stood so.
     // The protocol the welcome picks, the session's end, and what the
     // next hello counts and pages.
     let unserved = format!("{PAGE_NAMED} is not served by this build");
@@ -866,15 +819,13 @@ async fn a_session_that_stood_refuses_its_pages_by_their_name_alone() {
     }
 }
 
-/// A lease no dispatch was reported of leaves the table at a hello, once
-/// its controller can file nothing of it: 120 seconds past its dispatch
-/// deadline, the time a file remembers a lease behind that end. The
-/// table is pruned at a hello alone: the entry of a lease its host never
-/// dispatched and never reported stays until the first hello past that
-/// age. Inside that time the lease is listed. A dispatched lease is
-/// listed at any age: its end is its host's to report.
+/// A lease no dispatch was reported of leaves the table at a hello once its controller can file
+/// nothing of it: 120 seconds past its dispatch deadline. A dispatched lease is listed at any age.
 #[test]
 fn a_lease_never_dispatched_leaves_the_table_once_no_file_remembers_it() {
+    // 120 seconds is the time a file remembers a lease behind that end. The table is pruned at a
+    // hello alone: the entry of a lease its host never dispatched and never reported stays until
+    // the first hello past that age. A dispatched lease's end is its host's to report.
     let link = Link::idle();
     held(&link, 4, 8);
     let span = Duration::from_secs(5) + REMEMBERED_FOR;
@@ -901,12 +852,11 @@ fn a_lease_never_dispatched_leaves_the_table_once_no_file_remembers_it() {
     assert_eq!(link.shared.state().leases.len(), 3);
 }
 
-/// A replica that does not lead ends a session that sent pages behind a
-/// `NotLeader` frame and a status. That end sets no word: the next dial,
-/// at the replica that leads, pages again. A change of leader is what the
-/// pages are for.
+/// An end by a replica that does not lead, behind a `NotLeader` frame and a status, sets no word:
+/// the next dial, at the replica that leads, pages again.
 #[tokio::test]
 async fn a_session_ended_by_a_replica_that_does_not_lead_pages_again() {
+    // A change of leader is what the pages are for.
     let mut peer = Peer::speaking(4, PAGED);
     let link = peer.link.clone();
     let _ = taken(&mut peer, 1, picked(7, &[70])).await;
@@ -937,13 +887,12 @@ async fn a_session_ended_by_a_replica_that_does_not_lead_pages_again() {
     assert_eq!(opened_with(&mut next).await, (1, 1));
 }
 
-/// A welcome that does not come inside the dial's wait is no refusal of
-/// the pages. A welcome is late at a change of leader for causes that are
-/// not the pages, and that hello is the one the pages are for. The dial
-/// reads that end as it reads a refusal, and sets no word: the next hello
-/// lists the same leases.
+/// A welcome that does not come inside the dial's wait is no refusal of the pages: the dial sets no
+/// word.
 #[test]
 fn a_welcome_that_comes_late_behind_a_paged_hello_sets_no_word() {
+    // A welcome is late at a change of leader for causes that are not the pages, and that hello is
+    // the one the pages are for: the next hello lists the same leases.
     let link = Link::idle();
     held(&link, 3, 8);
     let listed = said(&link, PAGED);
@@ -956,16 +905,14 @@ fn a_welcome_that_comes_late_behind_a_paged_hello_sets_no_word() {
     assert_eq!(said(&link, PAGED), listed);
 }
 
-/// A keyed single's dispatch pins its session key on the worker and rank
-/// the report names, and the next hello's pages list the pin with the time
-/// since that report. The pin stays behind the request's end: a session
-/// that idles is listed. A later request of the key that goes elsewhere
-/// moves the pin. A lease with no key pins nothing, and neither does a
-/// dispatch that names no target of its pick. No pin is listed to a
-/// replica that offers no protocol 3, nor on the hello behind one whose
-/// pages a controller refused by name.
+/// A keyed single's dispatch pins its session key on the worker and rank the report names; the next
+/// hello's pages list it with the time since that report, and it stays behind the request's end.
 #[tokio::test]
 async fn a_keyed_singles_dispatch_pins_its_key_where_the_request_went() {
+    // A lease with no key pins nothing, nor does a dispatch that names no target of its pick. A
+    // later request of the key that goes elsewhere moves the pin. No pin is listed to a replica
+    // that offers no protocol 3, nor on the hello behind one whose pages a controller refused by
+    // name.
     let mut peer = Peer::speaking(8, PAGED);
     let link = peer.link.clone();
     let _ = taken(&mut peer, 1, keyed(7, 41, &[70, 71])).await;
@@ -1025,15 +972,13 @@ fn pins_of(link: &Link, keys: std::ops::RangeInclusive<u64>) {
     }
 }
 
-/// A hello counts the pins beside the leases, and pages of their own list
-/// them behind the leases' pages: 1,024 a page at most, the last page of
-/// all saying so. A link that holds pins and no lease pages the pins
-/// alone. A page of pins at their longest is inside a frame's bound as
-/// encoded. A link that holds more leases than a hello counts lists no
-/// pin either: pages of pins alone would have its controller free every
-/// lease it holds.
+/// A hello counts pins beside leases, and pages of their own list them behind the leases' pages,
+/// 1,024 a page at most. A link that holds more leases than a hello counts lists no pin either.
 #[test]
 fn the_pins_pages_follow_the_leases_and_the_last_page_of_all_says_so() {
+    // A link that holds pins and no lease pages the pins alone. A page of pins at their longest is
+    // inside a frame's bound as encoded. Pages of pins alone would have its controller free every
+    // lease it holds.
     let link = Link::idle();
     pins_of(&link, 1..=2_049);
     let frames = link.shared.hello(GATEWAY, LEADER_TERM, PAGED);
@@ -1077,15 +1022,13 @@ fn the_pins_pages_follow_the_leases_and_the_last_page_of_all_says_so() {
     assert_eq!(paged(&link, PAGED).0, (0, 0));
 }
 
-/// The link keeps the keys it sent last, in two generations of 32,768:
-/// 65,536 keys at the most, what a hello counts. A key sent while the
-/// younger generation is full turns the generations: the keys of the older
-/// one leave, those no request was sent of while a whole generation of
-/// other keys was. A key sent again is the younger generation's, by its
-/// newest dispatch, and stays through the next turn. A key of the full
-/// generation sent again turns nothing.
+/// The link keeps the keys it sent last in two generations of 32,768: 65,536 at the most, what a
+/// hello counts. A key sent while the younger is full turns them, and the older one's keys leave.
 #[test]
 fn the_link_keeps_the_keys_it_sent_last_in_two_generations() {
+    // The older generation's keys are those no request was sent of while a whole generation of
+    // other keys was. A key sent again is the younger generation's by its newest dispatch, and
+    // stays through the next turn.
     let link = Link::idle();
     let generation = u64::try_from(PIN_GENERATION).expect("a generation's size");
     let count = |link: &Link| pinned(link, PAGED).0;
@@ -1128,14 +1071,12 @@ fn keys_stated(link: &Link) -> [Vec<(u64, u64)>; 2] {
     [leases.collect(), pins.collect()]
 }
 
-/// A page states beside a worker the key its row stated, as the link's
-/// keeper told it: beside the worker of a lease, the one its dispatch
-/// named, and beside the worker of a pin. A worker the keeper told nothing
-/// of is stated with no key. A worker that left the keeper's list keeps
-/// its key, by a replacement, a removal or a snapshot that holds it no
-/// more: a request in flight and a session that idles name it still.
+/// A page states beside a worker the key its row stated, as the link's keeper told it, none if it
+/// told nothing; a worker that left the keeper's list keeps its key.
 #[tokio::test]
 async fn a_page_states_the_key_its_keeper_told_of_a_worker() {
+    // The worker leaves by a replacement, a removal or a snapshot that holds it no more; a request
+    // in flight and a session that idles name it still.
     let mut peer = Peer::speaking(8, PAGED);
     let link = peer.link.clone();
     link.key_row(None, Some((WorkerId(70), 700)));
@@ -1165,13 +1106,12 @@ async fn a_page_states_the_key_its_keeper_told_of_a_worker() {
     assert_eq!(keys_stated(&link), [both.clone(), both]);
 }
 
-/// The link keeps the keys of the workers that left its keeper's list in
-/// two generations of 4,096: of at least the 4,096 that left last, and of
-/// 8,192 at the most. A leave past a full generation turns the two, and
-/// the workers of the older one are forgotten: a page states no key of
-/// theirs. A worker of the list stands apart from both, whatever leaves.
+/// The link keeps the keys of workers that left its keeper's list in two generations of 4,096: at
+/// least the last 4,096 to leave, 8,192 at most.
 #[test]
 fn the_link_keeps_the_keys_of_the_workers_that_left_last_in_two_generations() {
+    // A leave past a full generation turns the two, and the workers of the older one are forgotten:
+    // a page states no key of theirs. A worker of the list stands apart from both, whatever leaves.
     let link = Link::idle();
     let generation = u64::try_from(KEYS_LEFT).expect("a generation's size");
     assert_eq!(generation, 4_096);

@@ -1,20 +1,16 @@
-//! The recorder of the gateway's sticky rank: each row is one grouped
-//! data-parallel worker, several engines behind one connection and no rank
-//! of its own, and the rank each request is pinned to under hash placement
-//! (`--grouped-dp-sticky hash`). A row of steps lists its requests by their
-//! sticky key and records the rank each carries after the gateway's pin,
-//! `null` where the gateway sets none and the connection places the request
-//! on any engine. A counted row asks `keys.count` keys, `key-0` upward: a
-//! pairs row asks each twice and counts the keys whose two requests took one
-//! rank, then the others; a spread row counts what each rank took, the
-//! largest count first. The Grand Central crate replays the rows over
-//! the rank rows of one worker
+//! The recorder of the gateway's sticky rank: each row is one grouped data-parallel worker
+//! (several engines behind one connection, no rank of its own) and the rank each request is
+//! pinned to under hash placement (`--grouped-dp-sticky hash`). A row of steps lists its requests
+//! by sticky key and records the rank each carries after the gateway's pin, `null` where the
+//! gateway sets none and the connection places the request on any engine. A counted row asks
+//! `keys.count` keys, `key-0` upward: a pairs row asks each twice and counts the keys whose two
+//! requests took one rank, then the others; a spread row counts what each rank took, the largest
+//! count first. The Grand Central crate replays the rows over the rank rows of one worker
 //! (`crates/grand_central/tests/classic/sticky_rank.rs`).
 //!
-//! This file is an ignored test of the gateway crate, kept beside the code
-//! it runs. It records from the checkout it is built in and writes the sheet
-//! under `CLASSIC_ROWS_OUT`, naming `CLASSIC_ROWS_COMMIT` as the commit it
-//! recorded from. The sheets the Grand Central crate replays are in
+//! This file is an ignored test of the gateway crate, kept beside the code it runs. It records
+//! from the checkout it is built in and writes the sheet under `CLASSIC_ROWS_OUT`, naming
+//! `CLASSIC_ROWS_COMMIT` as the commit it recorded from. The sheets Grand Central replays are in
 //! `crates/grand_central/tests/classic/sheets`; to record this one again:
 //!
 //! ```text

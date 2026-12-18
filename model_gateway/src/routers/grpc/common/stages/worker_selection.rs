@@ -3310,13 +3310,14 @@ impl WorkerSelectionStage {
     }
 
     /// The line and marker of a refusal the stage answers on its own: a
-    /// `no_available_workers` 503 or a `model_not_found` 404, reported once
-    /// per refusal through [`placement::report_refusal`] with the stage's
-    /// mode and the pools it draws from, under the model's allowance. Called
-    /// at the stage's entry points and by the pipeline for a refusal another
-    /// stage answered unreported (the preparation stage's 404 for a model
-    /// nobody serves). Every other response, and a refusal already marked,
-    /// passes through unchanged.
+    /// `no_available_workers` 503, a `worker_overload_protection_shed` 503, or
+    /// a `model_not_found` 404, reported once per refusal through
+    /// [`placement::report_refusal`] with the stage's mode and the pools it
+    /// draws from, under the model's allowance. Called at the stage's entry
+    /// points and by the pipeline for a refusal another stage answered
+    /// unreported (the preparation stage's 404 for a model nobody serves, or a
+    /// PD decode-admission / retry shed). Every other response, and a refusal
+    /// already marked, passes through unchanged.
     pub(crate) fn report_refusal(
         &self,
         function: &'static str,
