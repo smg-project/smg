@@ -7,8 +7,8 @@
 //! 3 ([`Pages::counted`]). The session reads them until one says `last`, each whole ahead of any
 //! write ([`Pages::page`]): a page that reads wrong ends the session by its field's path, and
 //! nothing is restored. Then:
-//! - [`release_unlisted`] releases dispatched sides the pages omit ([`release_held`] where the
-//!   `Hello` states it holds nothing);
+//! - [`release_unlisted`] releases, by its rules, dispatched sides the pages omit
+//!   ([`release_held`] where the `Hello` states it holds nothing);
 //! - [`Pages::follow_keys`] reads a worker this replica does not list by its key;
 //! - [`restore`] lays the leases ([`MemoryStore::remember`] holds how a lease returns);
 //! - [`restore_pins`] hands the pins to [`SessionTable::restored`].

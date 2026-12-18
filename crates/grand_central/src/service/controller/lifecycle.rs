@@ -13,8 +13,8 @@
 //!
 //! A frame under a gateway's own id ([`own`]) is handed to no file. Only its completion may be
 //! recorded, inside its session's bound ([`ended_own`], [`OwnFailed`]); its dispatch and release
-//! say nothing a controller counts. The two paths keep no order: a good end under a lease can be
-//! counted behind a failed end the gateway sent later under its own id.
+//! say nothing a controller counts. The two paths keep no order between them: a good end under a
+//! lease can be counted behind a failed end the gateway sent later under its own id.
 //!
 //! # Invariants
 //!
@@ -200,11 +200,11 @@ fn ended(objects: &Objects<Members>, found: &Sides, outcome: &Outcome) {
     }
 }
 
-/// Records an end under a gateway's own id ([`own`]) on the served worker's breaker, inside the
-/// session's bound in `said` ([`OwnFailed::record`], whose answer this is). With no lease, it
-/// records only where the replica holds an object for the served worker whose role is the frame's
-/// side ([`recorded_role`]). Its caller holds no file's turn; the holder's table is let go before
-/// the breaker is written.
+/// Records an end under a gateway's own id ([`own`]) on the served worker's breaker: the class
+/// first ([`recorded_as`]), then the worker's own rule, inside the session's bound in `said`
+/// ([`OwnFailed::record`], whose answer this is). With no lease, it records only where the replica
+/// holds an object for the served worker whose role is the frame's side ([`recorded_role`]). Its
+/// caller holds no file's turn; the holder's table is let go before the breaker is written.
 fn ended_own(
     objects: &Objects<Members>,
     said: &mut OwnFailed,

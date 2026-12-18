@@ -141,8 +141,8 @@ impl Listener {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Config {
-    /// The holder of the leases it takes (`controller-id@host:port`) and the name on its log
-    /// lines: one token of letters, digits, `.`, `_` and `-`.
+    /// This controller's identity, one token of letters, digits, `.`, `_` and `-`: the name on its
+    /// log lines and the id in the holder of the leases it takes (`controller-id@host:port`).
     pub controller_id: String,
     /// The gRPC listeners; the binary mounts each scope on a listener of its own.
     pub listeners: Vec<Listener>,
@@ -152,8 +152,8 @@ pub struct Config {
     /// gateways' `Leader` polls see it before a connection is refused. At most half the grace.
     pub shutdown_settle: Duration,
     /// The bound on a shutdown, settle included, after which the listeners close with their
-    /// streams (no bound if the clock cannot add it to now).
-    /// [`Controller::spec_store`](super::Controller::spec_store) waits as long for another holder.
+    /// streams (no bound if the clock cannot add it to now). It also bounds how long
+    /// [`Controller::spec_store`](super::Controller::spec_store) waits for another holder to stop.
     pub shutdown_grace: Duration,
     /// How often a worker whose stream is not serving its load is polled, and how fresh a pushed
     /// record must be to stand in for the poll (`--load-monitor-interval[-ms]`). At least 100 ms;
