@@ -49,6 +49,7 @@ use crate::{
         },
         explain::shadow::SHADOW_FLOOR,
         id_set::{needs_index, Exclusions, IdSets, NOT_TRIED_INDEX_MIN_KEPT},
+        masks::AscendingMask,
         sticky_sessions::{self, Claim, SessionRule, SessionTable, SessionVerdict},
         view::{
             mean_in_flight, AffinityRows, Candidate, Constraints, LoadReportCutoff, Phase,
@@ -5159,6 +5160,7 @@ fn side_pass_over<'r, const HELD: bool>(
     of_class: impl Fn(&Candidate) -> bool,
 ) -> bool {
     let row_tests = tests.for_tried(tried);
+    let mut stalled = AscendingMask::new(cx.stalled);
     let mut refused = 0;
     loop {
         let Some((i, c)) = rows.next() else {
@@ -5172,7 +5174,7 @@ fn side_pass_over<'r, const HELD: bool>(
             if refused == FOLD_LEAD {
                 return false;
             }
-        } else if !(masked && cx.masks(i)) {
+        } else if !(masked && stalled.contains(i)) {
             kept.push(i);
             break;
         }
@@ -5181,7 +5183,9 @@ fn side_pass_over<'r, const HELD: bool>(
     // would cost them more than it spares ([`ROOM_PAYS`]).
     if !HELD || places::count(cx) <= ROOM_PAYS {
         for (i, c) in rows {
-            if of_class(c) && row_tests.keeps_with(facts, c, cx, tried) && !(masked && cx.masks(i))
+            if of_class(c)
+                && row_tests.keeps_with(facts, c, cx, tried)
+                && !(masked && stalled.contains(i))
             {
                 kept.push(i);
             }
@@ -5202,7 +5206,10 @@ fn side_pass_over<'r, const HELD: bool>(
     );
     let mut len = 0;
     for (i, c) in rows {
-        if of_class(c) && row_tests.keeps_with(facts, c, cx, tried) && !(masked && cx.masks(i)) {
+        if of_class(c)
+            && row_tests.keeps_with(facts, c, cx, tried)
+            && !(masked && stalled.contains(i))
+        {
             let Some(slot) = room.get_mut(len) else {
                 break;
             };
@@ -5625,12 +5632,11 @@ fn leads_indexed(
 /// lead sends such a request there ([`leads`]).
 ///
 /// The host's mask is asked about a row only where a veto stands, by the
-/// row's place as the health filter's pass asks it. A mask as long as the
-/// pool is taken to name every row of it ([`Constraints::stalled`]: the
-/// pool's places, in order): the pass then asks no row and keeps none. A
-/// host that holds every worker back would else pay the pass whole, with
-/// one search of the mask for each row the fold's own tests keep, and the
-/// stages behind it.
+/// row's place ahead of the fold's own tests. A mask as long as the pool is
+/// taken to name every row of it ([`Constraints::stalled`]: the pool's
+/// places, in order): the pass then asks no row and keeps none. A host that
+/// holds every worker back would else pay the pass whole, stepping the mask
+/// cursor across every row, and the stages behind it.
 ///
 /// Out of line: the loop holds its own registers. By count, inlined into
 /// the decision it read 72 instructions more over a pool of 8 rows.
@@ -5654,8 +5660,9 @@ fn keep_folded(
     let kept = &mut buf.kept;
     if masked {
         if cx.stalled.len() < candidates.len() {
+            let mut stalled = AscendingMask::new(cx.stalled);
             for (i, c) in (0u32..).zip(candidates) {
-                if tests.keeps(facts, c, cx) && !cx.masks(i) {
+                if !stalled.contains(i) && tests.keeps(facts, c, cx) {
                     kept.push(i);
                 }
             }
@@ -5668,6 +5675,32 @@ fn keep_folded(
         }
     }
     !kept.is_empty()
+}
+
+#[inline(always)]
+fn push_folded_indexed(
+    row_tests: RowTests,
+    facts: &RequestFacts<'_>,
+    candidates: &[Candidate],
+    cx: &Constraints<'_>,
+    kept: &mut Vec<u32>,
+    masked: bool,
+    not_excluded: impl Fn(WorkerId) -> bool,
+) {
+    if masked {
+        let mut stalled = AscendingMask::new(cx.stalled);
+        for (i, c) in (0u32..).zip(candidates) {
+            if !stalled.contains(i) && row_tests.keeps(facts, c, cx) && not_excluded(c.id) {
+                kept.push(i);
+            }
+        }
+    } else {
+        for (i, c) in (0u32..).zip(candidates) {
+            if row_tests.keeps(facts, c, cx) && not_excluded(c.id) {
+                kept.push(i);
+            }
+        }
+    }
 }
 
 /// [`keep_folded`] with indexed exclusions prepared once on `buf`.
@@ -5684,21 +5717,23 @@ fn keep_folded_indexed(
         return false;
     }
     let row_tests = tests.without_tried();
-    let ids = buf.exclusions.prepare(facts.tried, cx.excluded);
-    if let IdSets::One(set) = ids {
-        for (i, c) in (0u32..).zip(candidates) {
-            if row_tests.keeps(facts, c, cx) && !set.contains(c.id) && !(masked && cx.masks(i)) {
-                buf.kept.push(i);
-            }
+    let Buffers {
+        kept, exclusions, ..
+    } = buf;
+    let ids = exclusions.prepare(facts.tried, cx.excluded);
+    match ids {
+        IdSets::One(set) => {
+            push_folded_indexed(row_tests, facts, candidates, cx, kept, masked, |id| {
+                !set.contains(id)
+            });
         }
-    } else {
-        for (i, c) in (0u32..).zip(candidates) {
-            if row_tests.keeps(facts, c, cx) && !ids.contains(c.id) && !(masked && cx.masks(i)) {
-                buf.kept.push(i);
-            }
+        ids @ IdSets::Pair { .. } => {
+            push_folded_indexed(row_tests, facts, candidates, cx, kept, masked, |id| {
+                !ids.contains(id)
+            });
         }
     }
-    !buf.kept.is_empty()
+    !kept.is_empty()
 }
 
 /// [`keep_folded`] for a request its host holds to places: the one pass
