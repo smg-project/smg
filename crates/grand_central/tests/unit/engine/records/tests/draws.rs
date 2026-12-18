@@ -1461,7 +1461,7 @@ fn a_pick_of_two_by_sessions_counts_the_keys_of_the_two_workers_it_draws() {
 fn a_refused_draw_fallback_writes_each_worker_once() {
     use crate::{
         document::spec::{BestParams, PickStage},
-        engine::view::Cap,
+        engine::{framework::DRAWN_FALLBACK_SCANS, view::Cap},
     };
 
     let clock = DecisionClock::new();
@@ -1592,17 +1592,19 @@ fn a_refused_draw_fallback_writes_each_worker_once() {
     }
     assert_eq!(widened, 64);
 
-    // `Best` with no scorer draws up to 4 slots and falls back when a later slot is refused.
+    // Sampled `best` draws up to `2 * sample` rows and falls back when none pass.
     let best_doc: PolicySpec = serde_json::from_str(
-        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"filter":["healthy"],"pick":"best"}},"bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"filter":["healthy"],"pick":{"best":{"sample":2}}}},"bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
     )
     .expect("valid policy json");
     let best_spec = applied_of(best_doc);
     let best_pool = PoolRecords::new(&sparse, &best_spec, &clock);
+    let mut best_fallbacks = 0u32;
     for seed in 0..32u64 {
         let live = Live::at(best_spec.engine(), &clock, Instant::now(), None, None);
         let mut facts = RequestFacts { seed, ..single() };
         RECORDS_WRITTEN.with(|written| written.set(0));
+        DRAWN_FALLBACK_SCANS.with(|scans| scans.set(0));
         let got = decide(
             best_spec.engine(),
             &best_pool,
@@ -1612,13 +1614,32 @@ fn a_refused_draw_fallback_writes_each_worker_once() {
             &cx,
         );
         let written = RECORDS_WRITTEN.with(Cell::get);
-        assert!(!got.trace().drew_first(), "best sparse seed {seed}");
-        assert_eq!(
-            written, DRAW_FROM as u32,
-            "best sparse seed {seed}: wrote {written} records for {DRAW_FROM} workers"
-        );
+        let scans = DRAWN_FALLBACK_SCANS.with(Cell::get);
         assert_eq!(targets(&got).first().map(|&(pos, _)| pos), Some(0));
+        if seed == 0 {
+            assert!(!got.trace().drew_first(), "sampled best sparse seed 0");
+            assert_eq!(
+                scans, 1,
+                "sampled best sparse seed 0 must take draw fallback"
+            );
+        }
+        if scans == 1 {
+            assert!(!got.trace().drew_first(), "sampled best sparse seed {seed}");
+            assert_eq!(
+                written, DRAW_FROM as u32,
+                "sampled best sparse seed {seed}: wrote {written} records for {DRAW_FROM} workers"
+            );
+            best_fallbacks += 1;
+        } else {
+            assert_eq!(scans, 0, "sampled best sparse seed {seed}");
+            assert!(got.trace().drew_first(), "sampled best sparse seed {seed}");
+            assert!(
+                written <= 4,
+                "sampled best sparse seed {seed}: wrote {written} records for sample 2"
+            );
+        }
     }
+    assert!(best_fallbacks > 0, "expected sampled best draw fallbacks");
 
     // Taken-up `decide_or_again` draw writes each worker at most once across both asks.
     let mut cache_doc = PolicySpec::preset("cache_aware").expect("a built-in preset");
