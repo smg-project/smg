@@ -39,8 +39,8 @@ struct ExternalWorkerParts<'a> {
     /// The endpoint, normalized to `https://`.
     url: &'a str,
     engine_connector: Arc<dyn EngineConnector>,
-    /// The discovered models; none for a wildcard worker, which accepts any
-    /// model and forwards the user's auth.
+    /// The worker's models (discovered or declared); none for a wildcard worker,
+    /// which accepts any model and forwards the user's auth.
     model_cards: &'a [ModelCard],
     api_key: Option<&'a str>,
     labels: &'a HashMap<String, String>,
@@ -100,7 +100,11 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
 
         let config = &context.data.config;
         let app_context = require_app_context(context.data.host.as_ref())?;
-        let model_cards = &context.data.model_cards;
+        let model_cards = if context.data.model_cards.is_empty() {
+            config.models.all()
+        } else {
+            context.data.model_cards.as_slice()
+        };
 
         // Build configs from router settings — resolve per-worker resilience
         let base_retry = app_context.router_config.effective_retry_config();
@@ -162,7 +166,7 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
             );
         } else {
             debug!(
-                "Creating one external worker with {} discovered models for {}",
+                "Creating one external worker with {} models for {}",
                 model_cards.len(),
                 Endpoint::redacted_str(&config.url)
             );
@@ -191,7 +195,7 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
             );
         } else {
             info!(
-                "Created external worker at {} with {} discovered models",
+                "Created external worker at {} with {} models",
                 Endpoint::redacted_str(&normalized_url),
                 model_cards.len()
             );

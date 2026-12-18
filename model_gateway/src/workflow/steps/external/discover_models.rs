@@ -279,12 +279,22 @@ impl StepExecutor<WorkerWorkflowData> for DiscoverModelsStep {
             resolve_discovery_api_key(provider.as_ref(), &config.url, config.api_key.as_deref());
 
         if discovery_key.is_none() {
-            info!(
-                "No API key provided for {} - using wildcard mode (accepts any model). \
-                 User's Authorization header will be forwarded to backend.",
-                Endpoint::redacted_str(&config.url)
-            );
-            // Leave model_cards empty for wildcard mode
+            let declared = config.models.all();
+            if declared.is_empty() {
+                info!(
+                    "No API key provided for {} - using wildcard mode (accepts any model). \
+                     User's Authorization header will be forwarded to backend.",
+                    Endpoint::redacted_str(&config.url)
+                );
+            } else {
+                info!(
+                    "No API key provided for {} - skipping model discovery and keeping {} \
+                     declared model(s)",
+                    Endpoint::redacted_str(&config.url),
+                    declared.len()
+                );
+                context.data.model_cards = declared.to_vec();
+            }
             return Ok(StepResult::Success);
         }
 
