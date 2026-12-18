@@ -77,8 +77,9 @@ use crate::{
         grpc::{
             common::{
                 responses::{
-                    await_stream_startup, build_sse_response, persist_response_if_needed,
-                    signal_stream_startup, stored_foreground, stream_startup_channel,
+                    await_stream_startup, background, build_sse_response,
+                    persist_response_if_needed, signal_stream_startup, stored_foreground,
+                    stream_startup_channel,
                     streaming::{
                         attach_mcp_server_label, with_issued_session, ChatChunkParts,
                         ResponseStreamEventEmitter, StreamStartupSender, ToolCallParts,
@@ -967,10 +968,7 @@ async fn execute_tool_loop_streaming_internal(
             if startup_pending {
                 return Ok(());
             }
-            return Err(format!(
-                "Pipeline execution failed with status {}",
-                response.status()
-            ));
+            break Turns::Failed(background::error_object(response).await);
         }
 
         // Until this generation reports a finish, never reuse the previous turn's finish reason.

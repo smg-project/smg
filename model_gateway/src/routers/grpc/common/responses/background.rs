@@ -511,7 +511,7 @@ async fn close_retrying(
     }
 }
 
-async fn error_object(response: Response) -> Value {
+pub(crate) async fn error_object(response: Response) -> Value {
     let status = response.status();
     let body = to_bytes(response.into_body(), 1 << 20)
         .await

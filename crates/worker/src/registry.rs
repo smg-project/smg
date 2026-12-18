@@ -814,6 +814,15 @@ impl<G: Generation> WorkerRegistry<G> {
             .unwrap_or_else(|| Arc::from(Self::EMPTY_WORKERS))
     }
 
+    /// Return workers directly serving `model_id` in `model_index`, ignoring
+    /// `model_alias_index`. O(1).
+    pub fn get_canonical_by_model(&self, model_id: &str) -> Arc<[Arc<dyn Worker>]> {
+        self.model_index
+            .get(model_id)
+            .map(|workers| Arc::clone(workers.members()))
+            .unwrap_or_else(|| Arc::clone(self.empty_generation.members()))
+    }
+
     /// One generation for a model (alias-aware). A selection of several
     /// roles derives every role from the one value it took: two separate
     /// lookups could straddle a concurrent membership change.

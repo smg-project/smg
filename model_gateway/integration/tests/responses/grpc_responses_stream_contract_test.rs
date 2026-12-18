@@ -1669,7 +1669,7 @@ async fn mcp_tool_loop_fails_explicitly_when_canonical_model_is_repointed() {
             "model": PROD,
             "input": "Hello",
             "stream": stream,
-            "store": false,
+            "store": true,
             "tools": [{
                 "type": "mcp",
                 "server_label": "test-tools",
@@ -1689,21 +1689,58 @@ async fn mcp_tool_loop_fails_explicitly_when_canonical_model_is_repointed() {
         mcp.stop().await;
 
         assert_eq!(
+            mcp.call_count(),
+            1,
+            "turn 1 must execute the MCP tool call before turn 2 sees the swap (stream={stream}, body={text})"
+        );
+        assert_eq!(
             backup_requests.lock().unwrap().len(),
             0,
             "backup worker must never receive prod's token IDs (stream={stream}, status={status}, body={text})"
         );
         if stream {
             assert!(
-                text.contains("response.failed") || text.contains("tool_loop_error"),
-                "stream must fail explicitly when canonical model disappears: {text}"
+                !text.contains("tool_loop_error"),
+                "stream must emit response.failed instead of a bare tool_loop_error: {text}"
             );
+            let events: Vec<Value> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|data| {
+                    serde_json::from_str(data).expect("every Responses SSE payload must be JSON")
+                })
+                .collect();
+            let failed_events: Vec<&Value> = events
+                .iter()
+                .filter(|event| event["type"] == "response.failed")
+                .collect();
+            assert_eq!(
+                failed_events.len(),
+                1,
+                "stream must emit exactly one response.failed terminal event: {text}"
+            );
+            assert_eq!(events.last().unwrap()["type"], "response.failed");
+            let wire = &failed_events[0]["response"];
+            assert_eq!(wire["status"], "failed", "{wire}");
+            assert_eq!(wire["error"]["code"], "model_not_found", "{wire}");
+            let stored = context
+                .response_storage
+                .get_response(&smg_data_connector::ResponseId::from(
+                    wire["id"].as_str().unwrap(),
+                ))
+                .await
+                .unwrap()
+                .expect("failed streamed response must be persisted when store=true");
+            assert_eq!(stored.raw_response["status"], "failed");
+            assert_eq!(stored.raw_response["error"]["code"], "model_not_found");
         } else {
             assert_eq!(
                 status,
                 StatusCode::NOT_FOUND,
                 "sync loop must fail with 404 when canonical model disappears: {text}"
             );
+            let parsed: Value = serde_json::from_str(&text).expect("json error response");
+            assert_eq!(parsed["error"]["code"], "model_not_found", "{parsed}");
         }
     }
 }

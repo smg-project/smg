@@ -28,6 +28,7 @@ use openai_protocol::{
     generate::GenerateFinishReason,
     profile::ProviderProfile,
     responses::ReasoningEffort,
+    UNKNOWN_MODEL_ID,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -144,19 +145,26 @@ pub(crate) fn resolve_tokenizer(
     stage_name: &str,
 ) -> Result<Arc<dyn Tokenizer>, Box<Response>> {
     let model_id = ctx.input.model_id.as_str();
+    if ctx.input.model_resolved
+        && model_id != UNKNOWN_MODEL_ID
+        && !ctx
+            .components
+            .worker_registry
+            .contains_canonical_model(model_id)
+    {
+        debug!(function = %stage_name, model = %model_id, "Unknown model");
+        return Err(Box::new(error::model_not_found(model_id)));
+    }
 
     let tokenizer = ctx
         .components
         .tokenizer_registry
         .get(model_id)
         .ok_or_else(|| {
-            let served = if ctx.input.model_resolved {
-                ctx.components
-                    .worker_registry
-                    .contains_canonical_model(model_id)
-            } else {
-                ctx.components.worker_registry.contains_model(model_id)
-            };
+            let served = ctx
+                .components
+                .worker_registry
+                .contains_canonical_model(model_id);
             let failure = ctx.components.tokenizer_load_failures.get(model_id);
             Box::new(missing_tokenizer_response(
                 stage_name,

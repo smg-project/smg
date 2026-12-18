@@ -3369,6 +3369,7 @@ impl WorkerSelectionStage {
             function,
             mode,
             pools,
+            canonical: true,
         }
     }
 
@@ -21056,6 +21057,73 @@ mod tests {
             errors.load(Ordering::Relaxed),
             0,
             "a refusal is not an error of the gateway"
+        );
+    }
+
+    #[test]
+    fn refusal_line_describes_canonical_pool_not_repointed_alias() {
+        use std::fmt::Write as _;
+
+        use tracing_subscriber::Layer;
+
+        struct WarnLines(Arc<Mutex<Vec<String>>>);
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                let _ = write!(self.0, " {}={value:?}", field.name());
+            }
+        }
+        impl<S: tracing::Subscriber> Layer<S> for WarnLines {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    let mut fields = Fields(String::new());
+                    event.record(&mut fields);
+                    self.0.lock().push(fields.0);
+                }
+            }
+        }
+
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let _subscriber = test_subscriber(WarnLines(Arc::clone(&lines)));
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let backup = BasicWorkerBuilder::new("grpc://127.0.0.1:30099")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("backup").with_alias("prod"))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build();
+        registry.register(Arc::new(backup)).unwrap();
+
+        let stage = regular_stage(Arc::clone(&registry));
+        let throttle = KeyedLogThrottle::new(
+            placement::REFUSAL_LINES_PER_SECOND,
+            Duration::from_secs(60),
+            placement::REFUSAL_LOG_MODELS,
+        );
+        let reported = stage.report_refusal_with(
+            &throttle,
+            "WorkerSelectionStage::execute",
+            None,
+            "prod",
+            error::model_not_found("prod"),
+        );
+        assert_eq!(reported.status(), StatusCode::NOT_FOUND);
+        let recorded = lines.lock();
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        assert!(
+            recorded[0].contains("workers=0")
+                && recorded[0].contains("available=0")
+                && recorded[0].contains("regular 0/0 available (0 healthy)"),
+            "canonical refusal line must not report the alias target's pool: {:?}",
+            recorded[0]
         );
     }
 

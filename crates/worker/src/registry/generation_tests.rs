@@ -816,9 +816,11 @@ fn canonical_generation_ignores_model_aliases() {
     assert!(registry.model_generation("prod").is_some());
     assert!(registry.canonical_model_generation("prod").is_none());
     assert!(registry.canonical_generation("prod").members().is_empty());
+    assert!(registry.get_canonical_by_model("prod").is_empty());
     assert!(!registry.contains_canonical_model("prod"));
 
     assert!(registry.canonical_model_generation("backup").is_some());
     assert_eq!(registry.canonical_generation("backup").members().len(), 1);
+    assert_eq!(registry.get_canonical_by_model("backup").len(), 1);
     assert!(registry.contains_canonical_model("backup"));
 }

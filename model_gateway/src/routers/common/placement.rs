@@ -2734,6 +2734,8 @@ pub(crate) struct RefusalSite<'a> {
     pub mode: &'static str,
     /// The pools the router draws from for the model, named per role.
     pub pools: &'a [(&'static str, RoutingPool)],
+    /// Read `model_index` only (never aliases), matching pre-resolved gRPC selection.
+    pub canonical: bool,
 }
 
 /// A refusal the gateway answers on its own, with the line it gets and the
@@ -2864,17 +2866,22 @@ pub(crate) fn report_refusal_under(
     };
     let message = kind.message();
     refusal.extensions_mut().insert(ReportedRefusal);
+    let snapshot = if site.canonical {
+        registry.get_canonical_routing_snapshot(model_id)
+    } else {
+        registry.get_routing_snapshot(model_id)
+    };
     // Whether some role has workers for the model (see `Refusal::key`): one
-    // pool lookup per role, no walk over the workers; the 404 needs none.
+    // snapshot lookup per refusal, no walk over the workers; the 404 needs none.
     let registered = matches!(
         kind,
         Refusal::NoAvailableWorkers | Refusal::NoMediaRefCapableWorker | Refusal::NoPlanBound
     ) && site
         .pools
         .iter()
-        .any(|(_, pool)| !registry.get_routing_pool(model_id, *pool).is_empty());
+        .any(|(_, pool)| !snapshot.pool(*pool).is_empty());
     if let Some(admitted) = throttle.admit(kind.key(model_id, registered)) {
-        let pool = PoolState::of(registry, model_id, site.pools);
+        let pool = PoolState::of(&snapshot, site.pools);
         let reason = refusal_reason(&refusal);
         // The request's span carries the id too; the field is for a line
         // written outside it (a retry's re-selection) and is omitted when
@@ -2912,16 +2919,12 @@ struct RoleState {
 }
 
 impl PoolState {
-    fn of(
-        registry: &WorkerRegistry,
-        model_id: &str,
-        pools: &[(&'static str, RoutingPool)],
-    ) -> Self {
+    fn of(snapshot: &ModelWorkerSnapshot, pools: &[(&'static str, RoutingPool)]) -> Self {
         PoolState {
             roles: pools
                 .iter()
                 .map(|(role, pool)| {
-                    let workers = registry.get_routing_pool(model_id, *pool);
+                    let workers = snapshot.pool(*pool);
                     RoleState {
                         role,
                         workers: workers.len(),

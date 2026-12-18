@@ -89,7 +89,10 @@ pub(crate) struct RequestInput {
     /// Canonical model ID used after aliases are resolved at request entry.
     pub model_id: String,
     /// True when the caller already resolved `model_id` once (gRPC Chat /
-    /// Responses), pinning worker and tokenizer lookups to `model_index` only.
+    /// Responses): `new_inner` skips alias re-resolution, and
+    /// `resolve_tokenizer` rejects unserved canonical models even on a
+    /// tokenizer cache hit. Worker selection and tokenizer-miss checks read
+    /// `model_index` only for every request.
     pub model_resolved: bool,
     /// Captured at construction so it survives the request drop at build.
     pub streaming: bool,

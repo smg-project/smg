@@ -276,7 +276,7 @@ async fn media_of_a_model_whose_config_is_found_nowhere_keeps_the_answer_it_had(
     assert_eq!(lines.first(), stage_line.first(), "{lines:?}");
 }
 
-/// The chat and the Messages pipelines over `tokenizer` and no worker: both render the
+/// The chat and the Messages pipelines over `tokenizer` and one served worker: both render the
 /// conversation through the tokenizer's chat template in their preparation stage.
 async fn both_doors_over(
     tokenizer: Arc<dyn Tokenizer>,
@@ -292,6 +292,7 @@ async fn both_doors_over(
         .await
         .expect("load the tokenizer");
     let worker_registry = Arc::new(WorkerRegistry::new());
+    register_worker(&worker_registry, 1, WorkerType::Regular);
     let components = shared_components(tokenizer_registry, worker_registry.clone(), false);
     let deps = PipelineDeps::new(
         worker_registry,

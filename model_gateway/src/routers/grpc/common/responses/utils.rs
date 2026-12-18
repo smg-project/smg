@@ -21,8 +21,6 @@ use smg_mcp::{McpOrchestrator, McpServerBinding};
 use tracing::{debug, error, warn};
 
 use super::background;
-#[cfg(test)]
-use crate::routers::common::snapshot::WorkerRegistry;
 use crate::{
     observability::metrics::Metrics,
     routers::{
@@ -269,24 +267,6 @@ pub(crate) fn refuse_tools_without_a_direct_caller(
             "Invalid '{at}.allowed_callers': this backend runs no programmatic tool calls, so a tool must allow the 'direct' caller."
         ),
     ))
-}
-
-/// Validate that workers are available for the requested model.
-///
-/// Runs on the client-supplied name, before the pipeline canonicalizes it, so
-/// it has to accept aliases as well as canonical model IDs. `contains_model`
-/// covers both; listing `get_models()` and testing membership would reject
-/// every alias here.
-#[cfg(test)]
-pub(crate) fn validate_worker_availability(
-    worker_registry: &Arc<WorkerRegistry>,
-    model: &str,
-) -> Option<Response> {
-    if !worker_registry.contains_model(model) {
-        return Some(error::model_not_found(model));
-    }
-
-    None
 }
 
 /// Extract function tools from ResponseTools
