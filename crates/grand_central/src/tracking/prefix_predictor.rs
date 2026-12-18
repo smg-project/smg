@@ -526,8 +526,8 @@ impl PrefixPredictor {
                         self.link_newest(before);
                     }
                 }
-                // Such a block may wait: the write gives it a worker, so it leaves that list. The
-                // write's end left it above.
+                // Such a block may wait: the write gives it a worker, so it leaves the list of
+                // those that wait first. The write's end left that list above.
                 if block != end && self.block(block).waits() {
                     self.unlink_waiting(block);
                 }
@@ -559,6 +559,7 @@ impl PrefixPredictor {
         self.places.contains_key(&worker)
     }
 
+    /// The workers the record holds a place for.
     pub fn held(&self) -> impl Iterator<Item = WorkerId> + '_ {
         self.places.keys().copied()
     }
@@ -735,8 +736,8 @@ impl PrefixPredictor {
     }
 
     /// The block of `key` and whether the call made it: a new block of one worker behind `before`,
-    /// made at `tick`, where the key had none. `None` past the entries a link can name. In line in
-    /// each body of a write.
+    /// made at `tick`, where the key had none. `None` past the entries a link can name, never for
+    /// a key that stands: it takes no entry. In line in each body of a write.
     #[inline(always)]
     fn take(&mut self, key: u64, before: u32, place: u16, tick: u16) -> Option<(u32, bool)> {
         let vacant = match self.maps[map_of(key)].entry(Halves::of(key)) {

@@ -39,7 +39,7 @@ impl KeyRead {
 /// encode request states where its walk makes the guard
 /// ([`Placement::taken`](super::Placement::taken)). The guard keeps them in [`Told`]. A request
 /// with no key states nothing. The guard of a single request is made with no word: it is told
-/// its key's source alone, and the placement reads its word off that byte and its decision.
+/// its key's source alone, and the placement reads its word off [`Told`] and its decision.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct KeyReads(u8);
 
@@ -62,8 +62,8 @@ impl KeyReads {
 /// What the call that places a request states of its leased placement, in one byte its guard
 /// keeps ([`Placement::taken`](super::Placement::taken)). Two words are the deciding profile's,
 /// kept beside its label ([`Loaded::told_at`](crate::engine::in_process::Loaded::told_at)):
-/// whether the document takes an end, and whether its picker picks by itself. The call adds its
-/// word on the routing key: a single request's source kind
+/// whether the document takes an end, and whether its picker picks by itself. The call joins its
+/// word on the routing key: the kind of source a single request's key came from
 /// ([`DecisionGuard::tell_key_from`](crate::tracking::DecisionGuard::tell_key_from)), or both
 /// sides' words from a call that judges its sides
 /// ([`DecisionGuard::set_key_read`](crate::tracking::DecisionGuard::set_key_read)).
