@@ -25,6 +25,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeSet,
     fmt, hint,
     sync::{
         atomic::{
@@ -43,7 +44,7 @@ use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::Worker,
-    load::state::LoadSnapshot,
+    load::state::{LoadCursor, LoadSnapshot},
     runtime::{LoadObserverGuard, WorkerLoadObserver, WorkerRuntime},
 };
 
@@ -1706,6 +1707,7 @@ impl Held {
         wake_sized: bool,
     ) -> bool {
         let worker = &self.worker;
+        let ready = object_stated(&**worker).0.routable_ignoring_overload();
         let (ranks, report) = ((first, self.ranks), self.report);
         let cells = self.cells.row(0).unwrap_or_default();
         let mut reopened_for_waiters = false;
@@ -1735,8 +1737,6 @@ impl Held {
             #[cfg(test)]
             tests::look::run_the_look_step();
             // Read `sent.in_flight` live at judgment when required. It stays out of the part.
-            let (health, _) = object_stated(&**worker);
-            let ready = health.routable_ignoring_overload();
             let mut is = if ready { 0 } else { NOT_READY };
             let mut near = (i64::MAX, i64::MAX, i64::MAX);
             let mut next_parts = [None; put_out::RULES];
@@ -1860,6 +1860,13 @@ impl Held {
             }
         }
         reopened_for_waiters
+    }
+
+    fn readiness_changed(&self) -> bool {
+        let ready = object_stated(&*self.worker).0.routable_ignoring_overload();
+        self.of
+            .iter()
+            .any(|member| (member.since.load.over.load(Relaxed) & NOT_READY == 0) != ready)
     }
 
     fn holds(&self, worker: &Arc<dyn Worker>) -> bool {
@@ -2073,8 +2080,88 @@ struct Known {
 #[derive(Debug, Default)]
 struct Kept {
     latest: Option<Arc<LoadSnapshot>>,
+    last_cursor: LoadCursor,
     known: Vec<Known>,
     workers: FxHashMap<Key, Held>,
+    by_url: FxHashMap<Box<str>, FxHashSet<Key>>,
+    expiries: BTreeSet<(u64, Key)>,
+    share_changed: bool,
+}
+
+fn update_expiry(expiries: &mut BTreeSet<(u64, Key)>, key: Key, old: u64, new: u64) {
+    if old == new {
+        return;
+    }
+    if old != u64::MAX {
+        expiries.remove(&(old, key));
+    }
+    if new != u64::MAX {
+        expiries.insert((new, key));
+    }
+}
+
+fn next_live_expiry(workers: &FxHashMap<Key, Held>, expiries: &mut BTreeSet<(u64, Key)>) -> u64 {
+    while let Some(&(at, key)) = expiries.first() {
+        let current = workers.get(&key).map(|h| h.valid_through);
+        if current == Some(at) {
+            return at;
+        }
+        expiries.pop_first();
+        if let Some(until) = current.filter(|&u| u != u64::MAX) {
+            expiries.insert((until, key));
+        }
+    }
+    u64::MAX
+}
+
+fn index_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key: Key) {
+    if let Some(keys) = by_url.get_mut(url) {
+        keys.insert(key);
+    } else {
+        by_url.insert(url.into(), FxHashSet::from_iter([key]));
+    }
+}
+
+fn unindex_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key: Key) {
+    if let Some(keys) = by_url.get_mut(url) {
+        keys.remove(&key);
+        if keys.is_empty() {
+            by_url.remove(url);
+        }
+    }
+}
+
+fn rebind_held(
+    held: &mut Held,
+    worker: &Arc<dyn Worker>,
+    key: Key,
+    wake: Option<&InFlightWake>,
+    sync: (bool, Option<&Arc<LoadLimits>>, &mut Vec<Arc<Since>>),
+    index: (
+        &mut FxHashMap<Box<str>, FxHashSet<Key>>,
+        &mut BTreeSet<(u64, Key)>,
+    ),
+) -> Option<Option<Arc<WorkerRuntime>>> {
+    let (also_reads_in_flight, skip_sync, to_sync) = sync;
+    let (by_url, expiries) = index;
+    let old_valid = held.valid_through;
+    let new_url = worker.url();
+    let old_worker = (held.worker.url() != new_url).then(|| Arc::clone(&held.worker));
+    let runtime = held.stand_as(
+        worker,
+        key,
+        wake,
+        also_reads_in_flight,
+        skip_sync,
+        to_sync,
+    );
+    if let Some(old) = old_worker {
+        unindex_url(by_url, old.url(), key);
+        index_url(by_url, new_url, key);
+    }
+    held.valid_through = 0;
+    update_expiry(expiries, key, old_valid, 0);
+    runtime
 }
 
 enum Update<'a> {
@@ -2138,6 +2225,8 @@ pub(crate) struct Admitted {
     reads_sends: bool,
     /// Only `sent.in_flight` needs notifications for extra guards on a single placement.
     reads_in_flight: bool,
+    /// Any load limit derives its capacity from `Worker::running_window`.
+    reads_window: bool,
     /// Worker IDs selected by pools after label filtering survive list drops and spec changes.
     /// See [`Self::unlisted`] for removals and [`Self::lists_one`] for first entry.
     listed: ArcSwap<FxHashSet<WorkerId>>,
@@ -2180,6 +2269,7 @@ impl Admitted {
             sized: false,
             reads_sends: false,
             reads_in_flight: false,
+            reads_window: false,
             listed: ArcSwap::default(),
             listed_born: AtomicU64::new(0),
             keeps: false,
@@ -2442,6 +2532,9 @@ impl Admitted {
         self.sized |= rules.iter().any(|rule| rule.left.is_some());
         self.reads_sends |= rules.iter().any(LoadLimitRule::reads_sends);
         self.reads_in_flight |= rules.iter().any(|rule| rule.terms.in_flight != 0.0);
+        self.reads_window |= rules
+            .iter()
+            .any(|rule| matches!(rule.capacity, Some(OwnLimit::RunningWindow)));
         self.keeps |= hold.keeps();
         self.follows |= hold.follows();
         self.admissions.push(Admission {
@@ -2519,9 +2612,18 @@ impl Admitted {
         for known in &kept.known {
             known.load_limits.hear_no_report();
         }
-        for held in kept.workers.values_mut() {
+        let Kept {
+            workers,
+            expiries,
+            last_cursor,
+            ..
+        } = &mut *kept;
+        expiries.clear();
+        for (&key, held) in workers.iter_mut() {
             held.forget_report();
+            expiries.insert((0, key));
         }
+        *last_cursor = LoadCursor::default();
         self.valid_through.store(0, Release);
     }
 
@@ -2628,6 +2730,8 @@ impl Admitted {
         let Kept {
             known,
             workers: held,
+            by_url,
+            expiries,
             ..
         } = &mut *kept;
         let Some(known) = known
@@ -2684,6 +2788,7 @@ impl Admitted {
                     s.add_refused(Arc::downgrade(r), std::iter::once(first).chain(extra));
                     to_sync.push(Arc::clone(s));
                 }
+                index_url(by_url, worker.url(), key);
                 held.insert(key, next);
                 continue;
             };
@@ -2691,7 +2796,16 @@ impl Admitted {
             // does not count. After its list drops, a whole pass can restore the current
             // object. A sweep reads no report, so a later snapshot must supply it.
             let runtime = (!held.holds(worker))
-                .then(|| held.stand_as(worker, key, wake, needs_runtime, skip_sync, &mut to_sync))
+                .then(|| {
+                    rebind_held(
+                        held,
+                        worker,
+                        key,
+                        wake,
+                        (needs_runtime, skip_sync, &mut to_sync),
+                        (by_url, expiries),
+                    )
+                })
                 .flatten();
             held.join(load_limits, pool, key, wake, runtime.as_ref());
             if let Some((r, s)) = list_refused.as_ref().zip(held.single_member(load_limits)) {
@@ -2821,7 +2935,8 @@ impl Admitted {
         }
         let among = f64::from(hosts).to_bits();
         {
-            let kept = self.kept.lock();
+            let mut kept = self.kept.lock();
+            kept.share_changed = true;
             for worker in kept.workers.values() {
                 worker.new_share();
             }
@@ -2871,13 +2986,22 @@ impl Admitted {
         now: Instant,
     ) -> bool {
         let now_micros = clock.micros(now);
-        let (known, workers) = (&mut kept.known, &mut kept.workers);
-        let latest = kept.latest.as_deref();
-        let (whole, given, published, mut to_sync) = match update {
-            Update::Join(loads, to_sync) => (true, loads, latest, to_sync),
-            Update::Publication => (false, None, latest, Vec::new()),
-            Update::Refresh => (false, None, None, Vec::new()),
-            Update::Sweep => (true, None, None, Vec::new()),
+        let Kept {
+            latest,
+            last_cursor,
+            known,
+            workers,
+            by_url,
+            expiries,
+            share_changed,
+        } = kept;
+        let latest = latest.as_deref();
+        let refresh = matches!(update, Update::Refresh);
+        let (whole, given, published, is_sweep, mut to_sync) = match update {
+            Update::Join(loads, to_sync) => (true, loads, latest, false, to_sync),
+            Update::Publication => (false, None, latest, false, Vec::new()),
+            Update::Refresh => (false, None, None, false, Vec::new()),
+            Update::Sweep => (true, None, None, true, Vec::new()),
         };
         if whole {
             let mut standing = FxHashSet::default();
@@ -2939,18 +3063,29 @@ impl Admitted {
                         list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
-                        let _ = held.stand_as(
+                        let _ = rebind_held(
+                            held,
                             stands,
                             *key,
                             self.in_flight_wake.get(),
-                            false,
-                            None,
-                            &mut to_sync,
+                            (false, None, &mut to_sync),
+                            (by_url, expiries),
                         );
+                        if published.is_none() {
+                            *last_cursor = LoadCursor::default();
+                        }
                     }
                 }
             }
             workers.retain(|_, held| held.in_a_pool());
+            if is_sweep {
+                by_url.retain(|url, keys| {
+                    keys.retain(|key| workers.get(key).is_some_and(|h| h.worker.url() == &**url));
+                    !keys.is_empty()
+                });
+                expiries
+                    .retain(|&(at, key)| workers.get(&key).is_some_and(|h| h.valid_through == at));
+            }
             for (at, key) in prune_members {
                 if let Some(since) = workers
                     .get(&key)
@@ -2973,7 +3108,6 @@ impl Admitted {
         } else {
             (given, published)
         };
-        let mut through = u64::MAX;
         let mut reopened = false;
         let stale_gens: Vec<u64> = if whole
             && known
@@ -2987,18 +3121,77 @@ impl Admitted {
         } else {
             Vec::new()
         };
-        for (key, held) in workers.iter_mut() {
-            let new = held.read(given, published, clock, &self.columns);
-            let (until, woke) = held.refresh_until(
-                *key,
-                now_micros,
-                self.max_age_micros,
-                &self.columns,
-                new || whole,
-            );
-            through = through.min(until);
-            reopened |= woke;
-        }
+        let incremental = if whole {
+            None
+        } else {
+            published.and_then(|loads| loads.changed_since(*last_cursor))
+        };
+        let through = if let Some(changed_urls) = incremental {
+            for url in changed_urls {
+                if let Some(keys) = by_url.get(url) {
+                    for &key in keys {
+                        if let Some(held) = workers.get_mut(&key) {
+                            let old = held.valid_through;
+                            let new = held.read(None, published, clock, &self.columns);
+                            let (until, woke) = held.refresh_until(
+                                key,
+                                now_micros,
+                                self.max_age_micros,
+                                &self.columns,
+                                new,
+                            );
+                            update_expiry(expiries, key, old, until);
+                            reopened |= woke;
+                        }
+                    }
+                }
+            }
+            if let Some(loads) = published {
+                *last_cursor = loads.cursor();
+            }
+            reopened |= self.restate_expired(workers, expiries, now_micros);
+            next_live_expiry(workers, expiries)
+        } else if !whole && !refresh && published.is_none() {
+            reopened |= self.restate_expired(workers, expiries, now_micros);
+            next_live_expiry(workers, expiries)
+        } else {
+            let force_all = whole
+                && (!is_sweep
+                    || *share_changed
+                    || !stale_gens.is_empty()
+                    || self.reads_sends
+                    || self.reads_window);
+            if force_all {
+                *share_changed = false;
+            }
+            let mut through = u64::MAX;
+            for (&key, held) in workers.iter_mut() {
+                let old = held.valid_through;
+                let new = held.read(given, published, clock, &self.columns);
+                let changed = new || force_all || (is_sweep && held.readiness_changed());
+                let (until, woke) = held.refresh_until(
+                    key,
+                    now_micros,
+                    self.max_age_micros,
+                    &self.columns,
+                    changed,
+                );
+                if whole || published.is_some() {
+                    update_expiry(expiries, key, old, until);
+                    if is_sweep && old == until && until != u64::MAX {
+                        expiries.insert((until, key));
+                    }
+                }
+                through = through.min(until);
+                reopened |= woke;
+            }
+            if !whole {
+                if let Some(loads) = published {
+                    *last_cursor = loads.cursor();
+                }
+            }
+            through
+        };
         for (known, stale_gen) in known.iter().zip(stale_gens) {
             if stale_gen != 0 && known.load_limits.clear_unobservable_stale(stale_gen) {
                 reopened = true;
@@ -3010,6 +3203,36 @@ impl Admitted {
         }
         self.valid_through.store(through, Release);
         reopened | self.takes_owed()
+    }
+
+    fn restate_expired(
+        &self,
+        workers: &mut FxHashMap<Key, Held>,
+        expiries: &mut BTreeSet<(u64, Key)>,
+        now_micros: u64,
+    ) -> bool {
+        let mut reopened = false;
+        let mut reinsert_zero = Vec::new();
+        while let Some(&(at, key)) = expiries.first() {
+            if at != 0 && now_micros <= at {
+                break;
+            }
+            expiries.pop_first();
+            if let Some(held) = workers.get_mut(&key) {
+                let (until, woke) =
+                    held.refresh_until(key, now_micros, self.max_age_micros, &self.columns, false);
+                if until == 0 {
+                    reinsert_zero.push(key);
+                } else if until != u64::MAX {
+                    expiries.insert((until, key));
+                }
+                reopened |= woke;
+            }
+        }
+        for key in reinsert_zero {
+            expiries.insert((0, key));
+        }
+        reopened
     }
 
     /// Keep the restate lock through logging to preserve transition order.
