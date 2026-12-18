@@ -802,3 +802,101 @@ fn a_superseded_model_less_value_falls_at_the_next_membership_change() {
         .expect("second");
     assert!(previous.upgrade().is_none());
 }
+
+#[test]
+fn publish_again_uses_generation_again_while_membership_and_card_refreshes_use_of() {
+    thread_local! {
+        static OF: Cell<usize> = const { Cell::new(0) };
+        static AGAIN: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[derive(Debug)]
+    struct Split {
+        members: Arc<[Arc<dyn Worker>]>,
+        shared: Arc<()>,
+    }
+
+    impl Generation for Split {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            OF.set(OF.get() + 1);
+            Self {
+                members,
+                shared: Arc::new(()),
+            }
+        }
+
+        fn again(&self) -> Self {
+            AGAIN.set(AGAIN.get() + 1);
+            Self {
+                members: Arc::clone(&self.members),
+                shared: Arc::clone(&self.shared),
+            }
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.members
+        }
+    }
+
+    let (of0, again0) = (OF.get(), AGAIN.get());
+    let registry = WorkerRegistry::<Split>::new();
+    let first = ready_worker("http://a:8000", "m");
+    let first_id = registry.register(Arc::clone(&first)).expect("first");
+    registry
+        .register(ready_worker("http://b:8000", "n"))
+        .expect("second");
+    assert_eq!(AGAIN.get() - again0, 0, "registration uses of");
+
+    let m1 = registry.model_generation("m").expect("model m");
+    let n1 = registry.model_generation("n").expect("model n");
+    let g1 = registry.global_generation();
+    let of_before = OF.get();
+    registry.publish_again();
+    assert_eq!(OF.get() - of_before, 0, "publish_again does not call of");
+    assert_eq!(
+        AGAIN.get() - again0,
+        3,
+        "two models and unchanged global use again"
+    );
+    let m2 = registry.model_generation("m").expect("model m");
+    let n2 = registry.model_generation("n").expect("model n");
+    let g2 = registry.global_generation();
+    assert!(!Arc::ptr_eq(&m1, &m2) && Arc::ptr_eq(&m1.shared, &m2.shared));
+    assert!(!Arc::ptr_eq(&n1, &n2) && Arc::ptr_eq(&n1.shared, &n2.shared));
+    assert!(!Arc::ptr_eq(&g1, &g2) && Arc::ptr_eq(&g1.shared, &g2.shared));
+
+    // Card refresh must build via `of` so host card projections rebuild.
+    let (of_before, again_before) = (OF.get(), AGAIN.get());
+    assert!(registry.refresh_models(&first, a_changed_card()));
+    assert_eq!(
+        AGAIN.get() - again_before,
+        0,
+        "refresh_models never uses again"
+    );
+    assert_eq!(OF.get() - of_before, 2, "model and global rebuilt via of");
+    let m3 = registry.model_generation("m").expect("model m");
+    let g3 = registry.global_generation();
+    assert!(!Arc::ptr_eq(&m2.shared, &m3.shared));
+    assert!(!Arc::ptr_eq(&g2.shared, &g3.shared));
+
+    // `publish_again` during an unpublished batch uses `again` on models and `of` on changed global.
+    registry.batch_membership(2, || {
+        registry.remove(&first_id).expect("remove first");
+        let (of_before, again_before) = (OF.get(), AGAIN.get());
+        registry.publish_again();
+        assert_eq!(
+            AGAIN.get() - again_before,
+            1,
+            "remaining model n uses again"
+        );
+        assert_eq!(
+            OF.get() - of_before,
+            1,
+            "changed global builds fresh via of"
+        );
+        let g4 = registry.global_generation();
+        assert_eq!(g4.members().len(), 1);
+        assert!(!Arc::ptr_eq(&g3.shared, &g4.shared));
+    });
+    assert!(OF.get() > of0);
+}

@@ -1,9 +1,13 @@
 //! Controller validation and the effect of each generation's overload switch on worker objects.
 
-use std::{sync::Arc, time::Duration};
+use std::{ptr, sync::Arc, time::Duration};
 
+use openai_protocol::model_card::ModelCard;
 use smg_worker::{
-    health::overload::OverloadThresholds, identity::basic::Worker, registry::WorkerRegistry,
+    health::overload::OverloadThresholds,
+    identity::basic::Worker,
+    registry::{Generation, WorkerRegistry},
+    test_support::ready_worker,
     worker::WorkerStatus as ObjectStatus,
 };
 
@@ -18,12 +22,15 @@ use crate::{
             test_support::{standing, stock},
             DocumentManager, Format, SpecRejected,
         },
-        spec::AppliedSpec,
+        spec::{AppliedSpec, Pairing},
     },
     engine::{framework::admission::edges::tests::logged, view::WorkerId, ListCell, Role},
     service::{controller::Controller, elector::Fence},
     stages::registry::StageRegistry,
-    store::{MemoryStore, Registrant, WorkerFacts, WorkerStatus},
+    store::{
+        pairing::PairingDescriptor, EncodeHandoff, EncodeOffer, MemoryStore, Registrant,
+        WorkerFacts, WorkerStatus,
+    },
     worker_host::{Members, Objects},
 };
 
@@ -365,4 +372,197 @@ fn controller_applies_republish_worker_lists_with_fresh_cells() {
         0,
         "controller republish emits no chain-growth warning: {said}"
     );
+}
+
+fn register_role(
+    store: &MemoryStore,
+    holder: &Objects<Members>,
+    model: &str,
+    url: &str,
+    role: Role,
+) {
+    let mut facts = WorkerFacts {
+        key: url.to_owned(),
+        engine: url.to_owned(),
+        role,
+        models: vec![model.to_owned()],
+        dp_size: 1,
+        engine_kind: "vllm".to_owned(),
+        ..WorkerFacts::default()
+    };
+    if matches!(role, Role::Prefill | Role::Decode) {
+        facts.pairing = Some(Arc::new(PairingDescriptor {
+            transport: Some("t".to_owned()),
+            ..PairingDescriptor::default()
+        }));
+    }
+    if matches!(role, Role::Encode | Role::Prefill) {
+        facts.encode = EncodeOffer {
+            handoff: EncodeHandoff::Rendezvous,
+            ..EncodeOffer::default()
+        };
+    }
+    holder
+        .upsert(store, facts, Registrant::Control)
+        .expect("the store takes the registration");
+}
+
+/// Policy-only controller reloads keep already-cut role lists, reach and ring without re-running
+/// `fixed_facts`, skip idle models, and still rotate list cells; overload-switch replacement cuts
+/// anew.
+#[test]
+fn policy_only_controller_reload_does_not_rescan_fixed_facts() {
+    let (store, holder, door) = stating();
+    register_role(&store, &holder, "m", "http://single:8000", Role::Single);
+    register_role(&store, &holder, "idle", "http://idle:8000", Role::Single);
+    // One stray worker per model makes every `Objects::fixed_facts` pass add 1 to `unstated()`.
+    assert!(holder
+        .registry()
+        .register(ready_worker("http://stray-m:8000", "m"))
+        .is_some());
+    assert!(holder
+        .registry()
+        .register(ready_worker("http://stray-idle:8000", "idle"))
+        .is_some());
+
+    yaml(&door, switched_by("random", None, None)).expect("first policy");
+    let gen1 = holder.registry().model_generation("m").expect("model m");
+    let global1 = holder.registry().global_generation();
+    let idle1 = holder
+        .registry()
+        .model_generation("idle")
+        .expect("idle model");
+
+    let lent1 = holder.lent(&gen1, Role::Single);
+    let reach1 = holder.reach(&gen1, Role::Single);
+    let ring1 = holder.ring(&gen1, "m");
+    let _ = store.snapshot().front().members_of(lent1);
+    assert_eq!(holder.unstated(), 1, "one fixed_facts pass for model m");
+
+    let global_lent1 = holder.lent(&global1, Role::Single);
+    let _ = store.snapshot().front().members_of(global_lent1);
+    assert_eq!(holder.unstated(), 3, "global generation saw both strays");
+
+    // Policy-only reload: overload switch unchanged, membership unchanged.
+    yaml(&door, switched_by("round-robin", None, None)).expect("policy-only reload");
+    let gen2 = holder.registry().model_generation("m").expect("model m");
+    let global2 = holder.registry().global_generation();
+    let idle2 = holder
+        .registry()
+        .model_generation("idle")
+        .expect("idle model");
+    assert!(!Arc::ptr_eq(&gen1, &gen2));
+    assert!(!Arc::ptr_eq(&global1, &global2));
+    assert!(!Arc::ptr_eq(&idle1, &idle2));
+    assert_eq!(
+        holder.unstated(),
+        3,
+        "publish_again does not scan idle models"
+    );
+
+    let lent2 = holder.lent(&gen2, Role::Single);
+    let reach2 = holder.reach(&gen2, Role::Single);
+    let ring2 = holder.ring(&gen2, "m");
+    let global_lent2 = holder.lent(&global2, Role::Single);
+    assert_eq!(
+        holder.unstated(),
+        3,
+        "first frame after policy-only reload must not re-run fixed_facts"
+    );
+    assert!(Arc::ptr_eq(lent1.workers, lent2.workers));
+    assert!(ptr::eq(reach1, reach2));
+    assert!(ptr::eq(ring1, ring2));
+    assert!(Arc::ptr_eq(global_lent1.workers, global_lent2.workers));
+    assert!(!ptr::eq(lent1.cell, lent2.cell), "model cell rotated");
+    assert!(
+        !ptr::eq(global_lent1.cell, global_lent2.cell),
+        "global cell rotated"
+    );
+    let world = store.snapshot();
+    let _ = world.front().members_of(lent2);
+    let _ = world.front().members_of(global_lent2);
+    assert_eq!(cell_values(lent2.cell), 1);
+    assert_eq!(cell_values(global_lent2.cell), 1);
+
+    // Idle model was never scanned until first asked.
+    let _ = holder.lent(&idle2, Role::Single);
+    assert_eq!(holder.unstated(), 4, "idle model cut only on first ask");
+
+    // Turning off the overload switch replaces workers in the registry, so the next ask cuts anew.
+    yaml(&door, switched_by("random", Some(false), Some(false))).expect("switch off");
+    let gen3 = holder.registry().model_generation("m").expect("model m");
+    let lent3 = holder.lent(&gen3, Role::Single);
+    assert!(!Arc::ptr_eq(lent2.workers, lent3.workers));
+    assert_eq!(holder.unstated(), 5, "overload-switch replacement re-cuts");
+}
+
+/// Policy-only controller reloads keep PD pair classes and EPD encode columns without re-running
+/// `Objects::remainders`, while `refresh_models` and membership changes derive them anew.
+#[test]
+fn policy_only_controller_reload_reuses_pd_pairs_and_epd_encode_columns() {
+    let (store, holder, door) = stating();
+    register_role(&store, &holder, "m", "http://prefill:8000", Role::Prefill);
+    register_role(&store, &holder, "m", "http://decode:8000", Role::Decode);
+    register_role(&store, &holder, "m", "http://encode:8000", Role::Encode);
+
+    yaml(&door, switched_by("random", None, None)).expect("first policy");
+    let gen1 = holder.registry().model_generation("m").expect("model m");
+    let pairs1 = holder.pair_classes(&gen1, Pairing::Lenient);
+    let encode1 = holder.encode_columns(&gen1);
+    assert_eq!((pairs1.prefills(), pairs1.decodes()), (&[1][..], &[1][..]));
+    assert_eq!(encode1.prefill_classes(), [1]);
+    let prefill1 = holder.lent(&gen1, Role::Prefill);
+    let decode1 = holder.lent(&gen1, Role::Decode);
+    let encode_list1 = holder.lent(&gen1, Role::Encode);
+    let world1 = store.snapshot();
+    for list in [prefill1, decode1, encode_list1] {
+        let _ = world1.front().members_of(list);
+    }
+
+    yaml(&door, switched_by("round-robin", None, None)).expect("policy-only reload");
+    let gen2 = holder.registry().model_generation("m").expect("model m");
+    assert!(!Arc::ptr_eq(&gen1, &gen2));
+    let pairs2 = holder.pair_classes(&gen2, Pairing::Lenient);
+    let encode2 = holder.encode_columns(&gen2);
+    assert!(
+        ptr::eq(pairs1, pairs2),
+        "PD pair classes must be reused across policy-only reload without re-running remainders"
+    );
+    assert!(
+        ptr::eq(encode1, encode2),
+        "EPD encode columns must be reused across policy-only reload without re-running remainders"
+    );
+
+    let prefill2 = holder.lent(&gen2, Role::Prefill);
+    let decode2 = holder.lent(&gen2, Role::Decode);
+    let encode_list2 = holder.lent(&gen2, Role::Encode);
+    let world2 = store.snapshot();
+    for (before, after) in [
+        (prefill1, prefill2),
+        (decode1, decode2),
+        (encode_list1, encode_list2),
+    ] {
+        assert!(Arc::ptr_eq(before.workers, after.workers));
+        assert!(!ptr::eq(before.cell, after.cell));
+        let _ = world2.front().members_of(after);
+        assert_eq!(cell_values(after.cell), 1);
+    }
+
+    // A pairing mode first derived after one reload is inherited by the next reload too.
+    let strict2 = holder.pair_classes(&gen2, Pairing::Strict);
+    yaml(&door, switched_by("random", None, None)).expect("second policy-only reload");
+    let gen3 = holder.registry().model_generation("m").expect("model m");
+    let strict3 = holder.pair_classes(&gen3, Pairing::Strict);
+    assert!(ptr::eq(strict2, strict3));
+
+    // Card refresh builds via `Generation::of`, dropping the shared cut so pairs/encode re-derive.
+    let worker = Arc::clone(&gen3.members()[0]);
+    let cards = vec![ModelCard::new("m"), ModelCard::new("other")];
+    assert!(holder.registry().refresh_models(&worker, cards));
+    let gen4 = holder.registry().model_generation("m").expect("model m");
+    assert!(!ptr::eq(
+        pairs2,
+        holder.pair_classes(&gen4, Pairing::Lenient)
+    ));
+    assert!(!ptr::eq(encode2, holder.encode_columns(&gen4)));
 }

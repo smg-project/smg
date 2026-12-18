@@ -169,6 +169,15 @@ pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
     /// Take no lock and call nothing of the registry.
     fn of(members: Arc<[Arc<dyn Worker>]>) -> Self;
 
+    /// Build a replacement for [`WorkerRegistry::publish_again`] over unchanged members and cards.
+    /// Called under the same guard rules as [`Self::of`].
+    fn again(&self) -> Self
+    where
+        Self: Sized,
+    {
+        Self::of(Arc::clone(self.members()))
+    }
+
     /// The generation's members, as [`Self::of`] took them.
     fn members(&self) -> &Arc<[Arc<dyn Worker>]>;
 }
@@ -2310,8 +2319,8 @@ impl<G: Generation> WorkerRegistry<G> {
 
     /// Publishes every model's snapshot again over the same list, with the
     /// global one: what a host's value of a generation keeps beside its
-    /// lists starts anew, and the next request reads it again. No worker is
-    /// written and no list changes.
+    /// lists starts anew, and the next request reads it again. Uses
+    /// [`Generation::again`]. No worker is written and no list changes.
     ///
     /// For a host that changes what its values keep, with no membership
     /// change at hand. The cost is the host's value built again for every
@@ -2325,10 +2334,11 @@ impl<G: Generation> WorkerRegistry<G> {
         // its shard guard, not under it.
         let mut previous = Vec::with_capacity(self.model_index.len());
         for mut entry in self.model_index.iter_mut() {
-            previous.push(Self::published_again(&mut entry));
+            let next = Arc::new(entry.again());
+            previous.push(std::mem::replace(&mut *entry, next));
         }
         drop(previous);
-        self.publish_global(self.global_routing_update.lock());
+        self.publish_global_again(self.global_routing_update.lock());
     }
 
     /// One model's snapshot published again over the list it holds. Answers
@@ -2941,6 +2951,20 @@ impl<G: Generation> WorkerRegistry<G> {
                 self.unpublished_body_edit.store(true, Ordering::SeqCst);
             }
         }
+    }
+
+    fn publish_global_again(&self, mut update: MutexGuard<'_, FleetUpdate>) {
+        if update.changed {
+            return self.publish_global(update);
+        }
+        let next = Arc::new(self.global_routing_snapshot.load().again());
+        let previous = self.global_routing_snapshot.swap(next);
+        #[cfg(any(test, feature = "test-util"))]
+        {
+            update.builds += 1;
+        }
+        drop(update);
+        drop(previous);
     }
 
     fn publish_global(&self, mut update: MutexGuard<'_, FleetUpdate>) {

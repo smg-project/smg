@@ -3,7 +3,7 @@
 
 use std::sync::OnceLock;
 
-use super::Members;
+use super::Cut;
 use crate::{
     document::spec::Pairing,
     engine::{PairAdmission, PartnerClasses},
@@ -24,7 +24,7 @@ const fn place(mode: Pairing) -> usize {
     }
 }
 
-impl Members {
+impl Cut {
     /// The pair classes of the generation's prefill and decode lists under
     /// the pairing mode `mode`. `derive` derives them where no set stands
     /// under the mode. Asks that meet there wait for the one that derives,

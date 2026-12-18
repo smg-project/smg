@@ -1872,7 +1872,8 @@ impl Objects<Members> {
     /// entry's lock let go, and kept as the lists are.
     #[must_use]
     pub fn pair_classes<'a>(&self, generation: &'a Members, mode: Pairing) -> &'a PartnerClasses {
-        generation.pair_classes(mode, || self.derive_pairs(generation, mode))
+        let cut = generation.cut_or_init(|members| self.fixed_facts(members));
+        cut.pair_classes(mode, || self.derive_pairs(generation, mode))
     }
 
     /// The classes of `generation`'s two lists as lent, derived now.
@@ -1942,7 +1943,8 @@ impl Objects<Members> {
     /// no prefill lent, an encoder keeps its end's class.
     #[must_use]
     pub fn encode_columns<'a>(&self, generation: &'a Members) -> &'a EncodeColumns {
-        generation.encode_columns(|| self.derive_encode(generation))
+        let cut = generation.cut_or_init(|members| self.fixed_facts(members));
+        cut.encode_columns(|| self.derive_encode(generation))
     }
 
     /// The encode columns of `generation`'s two lists as lent, derived now.
