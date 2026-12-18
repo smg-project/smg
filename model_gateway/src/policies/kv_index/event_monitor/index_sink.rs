@@ -17,7 +17,7 @@ use rustc_hash::FxBuildHasher;
 use smg_grpc_client::common_proto::{kv_cache_event, KvEventBatch};
 use smg_worker::{
     identity::endpoint::Endpoint,
-    kv_events::apply::{store_width, WorkerIndexCounters, WorkerIndexState},
+    kv_events::apply::{apply_cleared, store_width, WorkerIndexCounters, WorkerIndexState},
     metrics::writers::Metrics,
 };
 use tracing::{debug, error, info, warn};
@@ -285,8 +285,11 @@ impl IndexSink {
         }) else {
             return (false, None);
         };
+        let mixed = state.targets.is_none() && state.saw_unranked && primary != 0;
         let targets = state.targets.get_or_insert_with(|| {
-            if state.saw_unranked && primary != 0 {
+            if mixed {
+                apply_cleared(row.worker_id, row.index.as_ref(), &mut state.index);
+                Metrics::set_kv_index_blocks(&row.worker_url, 0);
                 let deg = state
                     .ranks
                     .get(&primary)
@@ -303,10 +306,7 @@ impl IndexSink {
                 },
             )])
         });
-        let seen = state
-            .ranks
-            .get(&dp_rank)
-            .is_some_and(RankState::has_admitted);
+        let seen = mixed || state.ranks.contains_key(&dp_rank);
         let old = targets.insert(
             dp_rank,
             RankTarget {
@@ -347,8 +347,8 @@ impl IndexSink {
         resync
     }
 
-    /// Detach one rank worker and purge its blocks from `KvIndex`, keeping its
-    /// stream cursor so an immediate rejoin requests a resync.
+    /// Detach one rank worker and purge its blocks from `KvIndex`, resetting its
+    /// stream cursor in place so an immediate rejoin still sees the rank and requests a resync.
     pub(super) fn remove_member(&self, engine_key: &str, worker_url: &str) {
         let open_id = match self.engine_rows.lock().get_mut(engine_key) {
             Some(EngineRow::Pending(members)) => {
@@ -368,7 +368,7 @@ impl IndexSink {
                     .iter()
                     .find_map(|(&r, t)| (t.worker_url == worker_url).then_some(r))?;
                 if let Some(cursor) = ranks.get_mut(&rank) {
-                    cursor.clear_pending_replay();
+                    cursor.reset();
                 }
                 targets.remove(&rank)
             })

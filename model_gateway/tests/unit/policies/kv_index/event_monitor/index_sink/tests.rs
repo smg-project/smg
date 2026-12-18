@@ -479,9 +479,10 @@ fn open_holds_row_state_before_publishing_open_so_concurrent_remove_member_canno
     );
     assert!(index.worker_id(&rank1).is_none());
     let state = row.state.lock();
-    let targets = state.targets.as_ref().expect("promoted to shared row");
-    assert!(!targets.contains_key(&1));
-    assert!(targets.contains_key(&0));
+    assert!(
+        state.targets.as_ref().is_none_or(|t| !t.contains_key(&1)),
+        "rank 1 is left unattached whichever thread takes engine_rows first"
+    );
 }
 
 fn series_value(
@@ -622,8 +623,12 @@ fn a_rank_rejoining_immediately_after_removal_requests_resync() {
             "immediate rejoin after a seq-0 batch must request resync"
         );
 
-        // Detach rank 2 again with a pending gap; a subsequent stream resync must not
-        // fold rank 2's dropped replay onto rank 0.
+        // Establish a new live cursor and pending gap on rank 2, then detach it again;
+        // a subsequent stream resync must not fold rank 2's dropped replay onto rank 0.
+        assert_eq!(
+            admit(&sink, id, &stored(1, 3_500, Some(2))),
+            BatchOutcome::Applied
+        );
         assert_eq!(
             admit(&sink, id, &stored(6, 4_000, Some(2))),
             BatchOutcome::Gap {
@@ -814,6 +819,150 @@ fn an_unranked_restart_does_not_charge_sibling_pending_gap_to_carrier() {
                 &[&rank0_label],
             ),
             Some(0.0)
+        );
+    });
+}
+
+/// Promoting a nonzero carrier after unranked batches clears the carrier's mixed index
+/// and requests a resync even when an upper rank joins.
+#[test]
+fn promoting_a_nonzero_carrier_after_unranked_batches_clears_and_requests_resync() {
+    let engine = "grpc://dp-nonzero-unranked:9000";
+    let rank1 = format!("{engine}@1");
+    let rank2 = format!("{engine}@2");
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+
+    sink.prepare_engine(engine);
+    let _row = sink
+        .open(Arc::clone(&index), "m", engine, &rank1, Some(1))
+        .expect("intern rank 1");
+    assert_eq!(
+        admit(&sink, _row.id, &stored(1, 1_000, None)),
+        BatchOutcome::Applied
+    );
+    let rank1_id = index.worker_id(&rank1).unwrap();
+    assert_eq!(index.worker_block_count(rank1_id), 1);
+
+    assert!(
+        sink.enroll_member(engine, &rank2, Some(2)),
+        "promoting a nonzero carrier with saw_unranked must request resync"
+    );
+    assert_eq!(
+        index.worker_block_count(rank1_id),
+        0,
+        "unranked blocks must not remain stranded under rank 1 after promotion"
+    );
+}
+
+/// A rank whose batch arrived while standalone still requests a resync when it joins
+/// after another rank's cleared gap reset its cursor.
+#[test]
+fn a_late_joining_rank_still_requests_resync_after_standalone_cursor_reset() {
+    let engine = "grpc://dp-cleared-seen:9000";
+    let rank0 = format!("{engine}@0");
+    let rank1 = format!("{engine}@1");
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+
+    sink.prepare_engine(engine);
+    let _row = sink
+        .open(Arc::clone(&index), "m", engine, &rank0, Some(0))
+        .expect("intern rank 0");
+    let id = _row.id;
+
+    assert_eq!(
+        admit(&sink, id, &stored(1, 1_000, Some(1))),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        admit(&sink, id, &stored(1, 2_000, Some(0))),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        admit(&sink, id, &stored(1_027, 3_000, Some(0))),
+        BatchOutcome::Gap {
+            expected: 2,
+            received: 1_027
+        }
+    );
+    assert_eq!(
+        admit(&sink, id, &stored(1_027, 3_000, Some(0))),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        sink.cursor(id, 1),
+        Some(KvCursor::default()),
+        "rank 0's cleared gap reset rank 1's cursor"
+    );
+
+    assert!(
+        sink.enroll_member(engine, &rank1, Some(1)),
+        "late-joining rank 1 must still request resync after cursor reset"
+    );
+}
+
+/// Detaching a rank with a pending gap must not cause the retried or later skipped
+/// batches of that rank to request another engine-wide replay or charge the carrier.
+#[test]
+fn a_detached_rank_with_pending_gap_does_not_request_another_replay() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let engine = "grpc://dp-detach-gap:9000";
+        let rank0 = format!("{engine}@0");
+        let rank1 = format!("{engine}@1");
+        let rank0_label = format!("worker=\"{rank0}\"");
+        Metrics::init_kv_event_series(&rank0);
+
+        let index = Arc::new(KvIndex::chain());
+        let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+
+        sink.prepare_engine(engine);
+        let _row = sink
+            .open(Arc::clone(&index), "m", engine, &rank0, Some(0))
+            .expect("intern rank 0");
+        let id = _row.id;
+        assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+
+        assert_eq!(
+            admit(&sink, id, &stored(1, 1_000, Some(1))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            admit(&sink, id, &stored(4, 2_000, Some(1))),
+            BatchOutcome::Gap {
+                expected: 2,
+                received: 4
+            }
+        );
+
+        sink.remove_member(engine, &rank1);
+
+        assert_eq!(
+            admit(&sink, id, &stored(4, 2_000, Some(1))),
+            BatchOutcome::Applied,
+            "detached rank must not request a second replay for the same gap"
+        );
+        assert_eq!(
+            admit(&sink, id, &stored(8, 3_000, Some(1))),
+            BatchOutcome::Applied,
+            "detached rank must not request a replay for a later gap either"
+        );
+        assert_eq!(
+            series_value(
+                &handle,
+                "smg_kv_event_gaps_total",
+                &[&rank0_label, "outcome=\"replay_requested\""],
+            ),
+            Some(0.0),
+            "detached rank gaps must not be recorded against the carrier"
+        );
+        assert!(
+            sink.enroll_member(engine, &rank1, Some(1)),
+            "rejoining after detach still requests resync"
         );
     });
 }

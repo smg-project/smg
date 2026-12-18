@@ -37,14 +37,14 @@ pub(super) struct WorkerStreamState {
     pub(super) index: WorkerIndexState<WorkerBlocks>,
     /// A relay snapshot whose chunks are still arriving on the stream.
     pub(super) snapshot: Option<SnapshotProgress>,
-    /// The rank this worker stands for; `None` for a worker standing for its whole engine.
-    /// An engine's stream names every rank's batches: all move their rank's cursor and the
-    /// snapshot bookkeeping; only this rank's (and unranked ones, every rank's) enter or
-    /// clear the index.
+    /// The carrier's rank; `None` for a worker standing for its whole engine.
+    /// On a standalone row (`targets` is `None`), only this rank's batches (and unranked
+    /// ones, every rank's) enter or clear `index`. On a shared row (`targets` is `Some`),
+    /// every batch routes strictly to `dp_rank.unwrap_or(0)` when attached in `targets`.
     pub(super) rank: Option<i32>,
-    /// Whether a batch naming no rank has ridden rank 0's cursor. Such a batch is every
-    /// rank's and indexed here, so that cursor then counts toward this worker's degraded
-    /// ranks even when the worker stands for another rank.
+    /// Standalone rows only (never set once `targets` is `Some`): whether an unranked batch
+    /// has ridden rank 0's cursor, so that cursor counts toward this worker's degraded ranks
+    /// even when the worker stands for another rank.
     pub(super) saw_unranked: bool,
     /// Shared rows only: every attached rank (carrier and siblings) by DP rank.
     pub(super) targets: Option<HashMap<i32, RankTarget>>,
@@ -184,6 +184,12 @@ impl KvEventMonitor {
         // another rank's restart or cleared gap says nothing about this worker's blocks.
         let indexed = state.indexes(batch);
         let cursor = state.ranks.entry(rank).or_default();
+        if state.targets.is_some() && !indexed {
+            cursor.resync_to(seq);
+            on_batch(batch);
+            Metrics::record_kv_event_batch(worker_url, "other_rank");
+            return BatchOutcome::Skipped;
+        }
         // Read before `admit` can drop a pending replay: a restart noticed here loses the
         // replay's batches as a refused resume does.
         let pending = cursor.pending_gap();
@@ -205,9 +211,9 @@ impl KvEventMonitor {
                     received = seq,
                     "KV event publisher restarted; clearing the worker's index state"
                 );
-                // A replay pending on this rank, or on another whose cursor the clear
-                // reset, went with the old publisher: its batches count as missed here,
-                // once, as when the relay reports the restart as `DATA_LOSS` (`reset_worker`).
+                // A replay pending on this rank (and on a standalone row, on another rank
+                // whose cursor `clear_worker` reset; shared rows reset no other cursor) went
+                // with the old publisher and counts as missed once, as in `reset_worker`.
                 Metrics::record_kv_event_missed_batches(url, pending + dropped);
                 Metrics::record_kv_event_resync(url, ResyncReason::PublisherRestart.as_str());
                 degraded_changed = true;
@@ -273,7 +279,7 @@ impl KvEventMonitor {
             // Another rank's batch: its cursor moved, but its blocks are that rank's
             // cache, not this worker's. Counted, not indexed.
             Metrics::record_kv_event_batch(worker_url, "other_rank");
-            if degraded_changed && state.targets.is_none() {
+            if degraded_changed {
                 Metrics::set_kv_event_degraded_ranks(worker_url, state.degraded_ranks());
             }
             return BatchOutcome::Skipped;
@@ -431,10 +437,10 @@ impl KvEventMonitor {
     }
 
     /// One rank's publisher lost its history (a restart, or an unreplayable gap too large
-    /// to keep): the worker's pooled index state goes with it, and the other ranks' cursors
-    /// start over so their next batch is taken as a first one instead of clearing the index
-    /// again. A replay pending on one of them goes with its cursor; the batches it was asked
-    /// for are returned for the caller to count as missed.
+    /// to keep). On a shared row (`targets` is `Some`), clears only `rank`'s target, keeps
+    /// every other cursor and its pending replay, and returns `0`. On a standalone row,
+    /// clears the pooled index state, resets the other ranks' cursors so their next batch
+    /// starts fresh, and returns their dropped pending-replay batches to count as missed.
     fn clear_worker(
         worker_id: u32,
         indexer: &KvIndex,
