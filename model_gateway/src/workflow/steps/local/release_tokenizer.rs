@@ -118,28 +118,27 @@ impl ReleaseTokenizerStep {
     /// Try to restore the original ID. A fresh load may have claimed the name after removal,
     /// in which case its entry wins and the old ID's config and ownership record can go.
     async fn put_back(app_context: Arc<AppContext>, entry: TokenizerEntry) {
-        let tokenizer = Arc::clone(&entry.tokenizer);
+        let entry_id = entry.id.clone();
+        let entry_name = entry.name.clone();
         match app_context
             .tokenizer_registry
-            .load(&entry.id, &entry.name, &entry.source, || async {
-                Ok(tokenizer)
-            })
+            .restore_if_absent(entry)
             .await
         {
-            Ok(LoadOutcome::Loaded { .. }) => {
-                Self::release_if_unserved(&app_context, &entry.name);
+            Ok(LoadOutcome::Loaded { .. } | LoadOutcome::Replaced { .. }) => {
+                Self::release_if_unserved(&app_context, &entry_name);
             }
-            Ok(LoadOutcome::AlreadyExists { id }) if id == entry.id => {
-                Self::release_if_unserved(&app_context, &entry.name);
+            Ok(LoadOutcome::AlreadyExists { id }) if id == entry_id => {
+                Self::release_if_unserved(&app_context, &entry_name);
             }
             Ok(LoadOutcome::AlreadyExists { .. }) => {
-                app_context.multimodal_config_registry.remove(&entry.id);
-                app_context.worker_loaded_tokenizers.remove(&entry.id);
-                Self::release_if_unserved(&app_context, &entry.name);
+                app_context.multimodal_config_registry.remove(&entry_id);
+                app_context.worker_loaded_tokenizers.remove(&entry_id);
+                Self::release_if_unserved(&app_context, &entry_name);
             }
             Err(error) => {
                 warn!(
-                    model = %entry.name,
+                    model = %entry_name,
                     "A model registered again under the release of its tokenizer could not take it back: {error}"
                 );
             }

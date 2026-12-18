@@ -139,6 +139,7 @@ fn test_tokenizer_config_request_serialization() {
         cache_config: None,
         fail_on_duplicate: false,
         for_worker: false,
+        inferred_from_model_id: false,
     };
 
     let json = serde_json::to_string(&config).unwrap();
@@ -174,6 +175,7 @@ fn test_tokenizer_config_request_fail_on_duplicate_true() {
         cache_config: None,
         fail_on_duplicate: true,
         for_worker: false,
+        inferred_from_model_id: false,
     };
 
     let json = serde_json::to_string(&config).unwrap();
@@ -197,6 +199,7 @@ fn test_tokenizer_config_request_with_cache() {
         }),
         fail_on_duplicate: false,
         for_worker: false,
+        inferred_from_model_id: false,
     };
 
     let json = serde_json::to_string(&config).unwrap();
@@ -406,6 +409,7 @@ async fn load(app_context: &Arc<AppContext>, id: &str, name: &str, source: &str,
         cache_config: None,
         fail_on_duplicate: false,
         for_worker,
+        inferred_from_model_id: false,
     };
     let mut context = WorkflowContext::new(
         WorkflowInstanceId::new(),
@@ -460,6 +464,61 @@ async fn a_workers_load_that_publishes_after_its_last_worker_left_releases_the_e
     assert!(!app_context.worker_loaded_tokenizers.contains("t1"));
 }
 
+#[tokio::test]
+async fn a_superseding_worker_load_that_publishes_after_the_last_worker_left_releases_both_ids() {
+    let dir = test_support::tokenizer_dir();
+    let source = dir.path().to_str().unwrap();
+    let app_context = app_context(serving("m"));
+
+    let inferred = TokenizerConfigRequest {
+        id: "t-inferred".to_string(),
+        for_worker: true,
+        inferred_from_model_id: true,
+        ..request("m", dir.path())
+    };
+    let entry = registered(&app_context, inferred).await;
+    assert_eq!(entry.id, "t-inferred");
+    assert!(app_context.worker_loaded_tokenizers.contains("t-inferred"));
+
+    // All workers leave before the superseding explicit worker load finishes.
+    for worker in app_context.worker_registry.get_by_model("m").iter() {
+        app_context.worker_registry.remove_by_url(worker.url());
+    }
+    load(&app_context, "t-explicit", "m", source, true).await;
+
+    assert!(app_context.tokenizer_registry.get_by_name("m").is_none());
+    assert_eq!(app_context.tokenizer_registry.len(), 0);
+    assert!(!app_context.worker_loaded_tokenizers.contains("t-inferred"));
+    assert!(!app_context.worker_loaded_tokenizers.contains("t-explicit"));
+}
+
+#[tokio::test]
+async fn an_operator_load_superseding_a_worker_inferred_entry_clears_worker_ownership() {
+    let dir = test_support::tokenizer_dir();
+    let app_context = app_context(serving("m"));
+
+    let inferred = TokenizerConfigRequest {
+        id: "t-inferred".to_string(),
+        for_worker: true,
+        inferred_from_model_id: true,
+        ..request("m", dir.path())
+    };
+    registered(&app_context, inferred).await;
+    assert!(app_context.worker_loaded_tokenizers.contains("t-inferred"));
+
+    let operator = TokenizerConfigRequest {
+        id: "t-operator".to_string(),
+        for_worker: false,
+        inferred_from_model_id: false,
+        fail_on_duplicate: true,
+        ..request("m", dir.path())
+    };
+    let entry = registered(&app_context, operator).await;
+    assert_eq!(entry.id, "t-operator");
+    assert!(!app_context.worker_loaded_tokenizers.contains("t-inferred"));
+    assert!(!app_context.worker_loaded_tokenizers.contains("t-operator"));
+}
+
 /// A failed job keeps the fetch error: it names the first failure, not
 /// one for every worker tried.
 #[tokio::test]
@@ -505,6 +564,7 @@ fn request(name: &str, source: &std::path::Path) -> TokenizerConfigRequest {
         cache_config: None,
         fail_on_duplicate: false,
         for_worker: false,
+        inferred_from_model_id: false,
     }
 }
 

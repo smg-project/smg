@@ -9,7 +9,7 @@ use llm_tokenizer::{
     cache::{CacheConfig, CachedTokenizer},
     chat_template::ChatTemplateLoadError,
     factory,
-    registry::{LoadOutcome, TokenizerRegistry},
+    registry::{LoadOutcome, TokenizerProvenance, TokenizerRegistry},
     traits::Tokenizer,
 };
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,10 @@ pub struct TokenizerConfigRequest {
     /// Startup and operator requests leave it false.
     #[serde(skip)]
     pub for_worker: bool,
+    /// Worker registration sets this when `source` came from the inferred `model_id` fallback
+    /// rather than an explicit path or router flag.
+    #[serde(skip)]
+    pub inferred_from_model_id: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -255,10 +259,15 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         let chat_template = config.chat_template_path.clone();
         let cache_config = config.cache_config.clone();
         let for_worker = config.for_worker;
+        let provenance = if for_worker && config.inferred_from_model_id {
+            TokenizerProvenance::WorkerInferred
+        } else {
+            TokenizerProvenance::Explicit
+        };
 
         let result = app_context
             .tokenizer_registry
-            .load(&id, &name, &source, || {
+            .load_with_provenance(&id, &name, &source, provenance, || {
                 let source = source.clone();
                 let chat_template = chat_template.clone();
                 let cache_cfg = cache_config.clone();
@@ -287,10 +296,14 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
 
         match result {
             Ok(outcome) => {
+                if let Some(replaced_id) = outcome.replaced_id() {
+                    app_context.multimodal_config_registry.remove(replaced_id);
+                    app_context.worker_loaded_tokenizers.remove(replaced_id);
+                }
                 let vocab_size = note_load_outcome(&app_context, config, &outcome)?;
                 // Recheck after publication. If the last worker left mid-load, its removal
                 // could not release the unpublished entry.
-                if for_worker && matches!(outcome, LoadOutcome::Loaded { .. }) {
+                if for_worker && outcome.is_newly_loaded() {
                     ReleaseTokenizerStep::release_if_unserved(&app_context, &name);
                 }
 
@@ -403,6 +416,13 @@ fn note_load_outcome(
             info!(
                 "Successfully loaded tokenizer '{}' (id: {}) with vocab_size: {:?}",
                 name, id, vocab_size
+            );
+            hint_response_template(app_context, name, id);
+        }
+        LoadOutcome::Replaced { id, replaced_id } => {
+            info!(
+                "Replaced inferred tokenizer '{}' (old id: {}, new id: {}) with vocab_size: {:?}",
+                name, replaced_id, id, vocab_size
             );
             hint_response_template(app_context, name, id);
         }

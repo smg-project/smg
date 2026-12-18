@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use llm_tokenizer::TokenizerProvenance;
 use smg_worker::{
     identity::basic::Worker,
     registry::{event::WorkerEvent, WorkerId, WorkerOrigin},
@@ -11,7 +12,8 @@ use smg_worker::{
 use tokio::sync::broadcast::error::RecvError;
 
 use super::steps::local::{
-    submit_tokenizer_job::submit_tokenizer_job, ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
+    submit_tokenizer_job::{submit_tokenizer_job, tokenizer_source},
+    ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
 };
 use crate::app_context::AppContext;
 
@@ -101,14 +103,27 @@ async fn load_tokenizer_of_import(
     let model_id = worker.model_id();
     if !worker.connection_mode().uses_grpc_pipeline()
         || !registered_by_no_workflow(context, worker_id)
-        || context.tokenizer_registry.contains(model_id)
     {
         return;
+    }
+    let spec = &worker.metadata().spec;
+    match context.tokenizer_registry.provenance_of(model_id) {
+        Some(TokenizerProvenance::Explicit) => return,
+        Some(TokenizerProvenance::WorkerInferred)
+            if !tokenizer_source(
+                &spec.labels,
+                context.router_config.tokenizer_path.as_deref(),
+                context.router_config.model_path.as_deref(),
+            )
+            .is_some_and(|resolved| !resolved.inferred_from_model_id) =>
+        {
+            return;
+        }
+        Some(TokenizerProvenance::WorkerInferred) | None => {}
     }
     let Some(job_queue) = context.worker_job_queue.get() else {
         return;
     };
-    let spec = &worker.metadata().spec;
     // The card's template is a path on the owner's node: it is the model's own
     // where the file stands here too; where not, this node's template is first.
     let card = spec
@@ -121,3 +136,7 @@ async fn load_tokenizer_of_import(
     };
     submit_tokenizer_job(context, job_queue, model_id, &spec.labels, chat_template).await;
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/workflow/worker_events/tests.rs"]
+mod tests;

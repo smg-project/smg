@@ -50,7 +50,7 @@ pub use factory::{
 };
 pub use huggingface::HuggingFaceTokenizer;
 pub use mock::MockTokenizer;
-pub use registry::{LoadError, LoadOutcome, TokenizerRegistry};
+pub use registry::{LoadError, LoadOutcome, TokenizerProvenance, TokenizerRegistry};
 pub use sequence::Sequence;
 pub use stop::{
     SequenceDecoderOutput, SequenceDecoderStep, StopRules, StopSequenceConfig, StopSequenceDecoder,
