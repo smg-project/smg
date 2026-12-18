@@ -2475,7 +2475,6 @@ impl Loaded<'_, '_> {
         profile: AloneProfile,
         facts: &mut super::view::RequestFacts<'_>,
         now: Instant,
-        headers: &dyn request::HeaderRead,
     ) -> Result<(Target, LiftedVeto), unplaced::Unplaced> {
         let spec = &self.document.spec;
         let engine = spec.engine();
@@ -2495,14 +2494,6 @@ impl Loaded<'_, '_> {
             if let Some(target) = target {
                 return Ok((target, LiftedVeto::None));
             }
-        }
-        if facts.headers.is_empty() && spec.view_headers().next().is_some() {
-            let shown_headers = request::shown(spec, headers, |_| None);
-            let mut with_headers = super::view::RequestFacts {
-                headers: shown_headers.as_slice(),
-                ..*facts
-            };
-            return self.first_decided(records, workers, live, &mut with_headers);
         }
         self.first_decided(records, workers, live, facts)
     }

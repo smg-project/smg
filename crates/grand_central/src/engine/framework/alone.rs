@@ -768,9 +768,12 @@ impl Engine {
         })
     }
 
-    /// Binding index whose target header every single-phase request of any model must read.
+    /// First single-phase binding index when every single-phase binding up to a catch-all `*`
+    /// binding that asks nothing honors the target ([`NumberHolds::Every`]). Returns `None` unless
+    /// such a catch-all ends the scan. Callers rely on `spec.names_target()` and on all bindings
+    /// sharing the spec-wide `view.routing_key` target header.
     #[cfg(feature = "in-process")]
-    pub(crate) fn every_single_target(&self, names_target_at: impl Fn(u32) -> bool) -> Option<u32> {
+    pub(crate) fn every_single_target(&self) -> Option<u32> {
         let mut first = None;
         for (at, entry) in (0_u32..).zip(&self.bindings) {
             if !entry.covers(Phase::Single) {
@@ -779,8 +782,7 @@ impl Engine {
             if !matches!(
                 self.names_worker_alone_at(at, Phase::Single),
                 NumberHolds::Every
-            ) || !names_target_at(at)
-            {
+            ) {
                 return None;
             }
             first.get_or_insert(at);

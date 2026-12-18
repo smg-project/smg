@@ -9,6 +9,7 @@ use super::{
     sessions::{keyed_by_binding, Host},
     *,
 };
+use crate::engine::LiftedVeto;
 
 /// A lent ring whose one owner is `owner`, with a count of its walks.
 pub(super) fn owned_by(owner: &Arc<dyn Worker>) -> Walked {
@@ -373,7 +374,8 @@ fn header_matched_pick_and_draw_specs_stay_on_short_paths() {
           "gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"passthrough"},
           "base":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
         "bindings":[
-          {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"gold"},
+          {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"gold",
+           "overload":{"shed_when_all_vetoed":true}},
           {"match":{"model":"*"},"profile":"base"}]}"#;
     let pick_doc: PolicySpec = serde_json::from_str(pick_spec).expect("valid spec");
     let pick_engine = hosted(engine_of(&pick_doc));
@@ -470,22 +472,116 @@ fn header_matched_pick_and_draw_specs_stay_on_short_paths() {
         w.set_overloaded(true);
     }
     let ov_members = PublishedList::new(overloaded);
+    let pick_shed = pick_engine
+        .place(&PlaceRequest {
+            headers: &gold,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(ov_members.lent()))
+        })
+        .expect_err("gold pick sheds when all overloaded");
     assert!(
-        draw_engine
-            .place(&PlaceRequest {
-                headers: &gold,
-                ..PlaceRequest::of(MODEL, WorkerLists::Single(ov_members.lent()))
-            })
-            .is_err(),
-        "gold sheds when all overloaded"
+        matches!(
+            pick_shed,
+            Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                emptied_by: "not-overloaded",
+                ..
+            }
+        ),
+        "unexpected pick refusal: {pick_shed:?}"
     );
-    let lifted = draw_engine
-        .place(&PlaceRequest::of(
-            MODEL,
-            WorkerLists::Single(ov_members.lent()),
-        ))
-        .expect("base lifts veto");
+    let pick_lifted = Cell::new(LiftedVeto::None);
+    let pick_base_req = PlaceRequest {
+        lifted_veto_kept: Some(&pick_lifted),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(ov_members.lent()))
+    };
+    let pick_base = pick_engine.place(&pick_base_req).expect("base pick lifts");
+    assert_eq!(pick_base.profile, "base");
+    assert_eq!(pick_base_req.lifted_veto(), LiftedVeto::Overload);
+
+    let draw_shed = draw_engine
+        .place(&PlaceRequest {
+            headers: &gold,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(ov_members.lent()))
+        })
+        .expect_err("gold sheds when all overloaded");
+    assert!(
+        matches!(
+            draw_shed,
+            Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                emptied_by: "not-overloaded",
+                ..
+            }
+        ),
+        "unexpected draw refusal: {draw_shed:?}"
+    );
+    let draw_lifted = Cell::new(LiftedVeto::None);
+    let draw_base_req = PlaceRequest {
+        lifted_veto_kept: Some(&draw_lifted),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(ov_members.lent()))
+    };
+    let lifted = draw_engine.place(&draw_base_req).expect("base lifts veto");
     assert_eq!(lifted.profile, "base");
+    assert_eq!(draw_base_req.lifted_veto(), LiftedVeto::Overload);
+
+    // Draw fallback keeps the single header snapshot read for profile lookup.
+    struct FlipHeader {
+        first: Option<&'static [u8]>,
+        second: Option<&'static [u8]>,
+        reads: Cell<u32>,
+    }
+    impl HeaderRead for FlipHeader {
+        fn header(&self, _name: &str) -> Option<&[u8]> {
+            let n = self.reads.get();
+            self.reads.set(n + 1);
+            if n == 0 {
+                self.first
+            } else {
+                self.second
+            }
+        }
+    }
+    let gold_then_none = FlipHeader {
+        first: Some(b"gold"),
+        second: None,
+        reads: Cell::new(0),
+    };
+    let flip_shed = draw_engine
+        .place(&PlaceRequest {
+            headers: &gold_then_none,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(ov_members.lent()))
+        })
+        .expect_err("gold snapshot sheds even if reader flips on a second read");
+    assert!(
+        matches!(
+            flip_shed,
+            Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                emptied_by: "not-overloaded",
+                ..
+            }
+        ),
+        "unexpected flip refusal: {flip_shed:?}"
+    );
+    assert_eq!(gold_then_none.reads.get(), 1);
+
+    let none_then_gold = FlipHeader {
+        first: None,
+        second: Some(b"gold"),
+        reads: Cell::new(0),
+    };
+    let flip_lifted = Cell::new(LiftedVeto::None);
+    let flip_base_req = PlaceRequest {
+        headers: &none_then_gold,
+        lifted_veto_kept: Some(&flip_lifted),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(ov_members.lent()))
+    };
+    let flip_base = draw_engine
+        .place(&flip_base_req)
+        .expect("empty snapshot stays on base even if reader flips");
+    assert_eq!(flip_base.profile, "base");
+    assert_eq!(flip_base_req.lifted_veto(), LiftedVeto::Overload);
+    assert_eq!(none_then_gold.reads.get(), 1);
 
     // `every_single_target` is set on consistent_hashing and unset when a binding omits targets.
     let mut ring_doc = PolicySpec::preset("consistent_hashing").expect("preset");
