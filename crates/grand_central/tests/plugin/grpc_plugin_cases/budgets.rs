@@ -547,11 +547,17 @@ fn filters_of(plugins: &[&Arc<Plugin>]) -> Profile {
     profile
 }
 
-/// Three overlapping 7 ms misses can spend 20 ms in about 7 ms, cutting the last wait short.
+/// Six overlapping 10.5 ms misses spend 60 ms in about 10.5 ms, cutting the last wait short.
+/// The window reads slow above a median of 30 ms, so a busy runner can wake the thread 19 ms late.
 #[test]
 fn a_wait_the_remainder_ended_first_is_the_decisions_spend_at_what_the_frame_was_given() {
+    const DECISION_MICROS: u32 = 60_000;
+    const FRONTS: u32 = 6;
+    const FRONT_MICROS: u32 = 10_500;
+    const { assert!(FRONTS * FRONT_MICROS > DECISION_MICROS) };
+
     let runtime = runtime();
-    let fronts: Vec<TestPlugin> = (0..3).map(|_| TestPlugin::serve()).collect();
+    let fronts: Vec<TestPlugin> = (0..FRONTS).map(|_| TestPlugin::serve()).collect();
     let front: Vec<Arc<Plugin>> = fronts
         .iter()
         .enumerate()
@@ -559,7 +565,7 @@ fn a_wait_the_remainder_ended_first_is_the_decisions_spend_at_what_the_frame_was
             served.behave(Behaviour::Silent);
             // Full-frame misses can open on latency. Zero cooldown keeps the filters in play.
             let mut spec = spec(served, &format!("front-{i}"));
-            spec.budget_micros = 7_000;
+            spec.budget_micros = FRONT_MICROS;
             spec.breaker = BreakerSpec::default();
             spec.breaker.failures = u32::MAX;
             spec.breaker.cooldown_micros = 0;
@@ -569,10 +575,11 @@ fn a_wait_the_remainder_ended_first_is_the_decisions_spend_at_what_the_frame_was
     let served = TestPlugin::serve();
     served.behave(Behaviour::Silent);
     let last = load(&runtime, &served, "starved");
-    let engine = single_engine(filters_of(&[&front[0], &front[1], &front[2], &last]));
+    let plugins: Vec<&Arc<Plugin>> = front.iter().chain([&last]).collect();
+    let engine = single_engine(filters_of(&plugins));
     let candidates = pool(4);
     let mut short = facts(1);
-    short.budget_micros = SHORT_MICROS;
+    short.budget_micros = DECISION_MICROS;
     // A held I/O thread can fill the window. Refusals cost microseconds and add no
     // sample, so a round limit could expire before the thread runs again.
     let started = Instant::now();
@@ -600,10 +607,10 @@ fn a_wait_the_remainder_ended_first_is_the_decisions_spend_at_what_the_frame_was
             quickest = quickest.min(took);
         }
     }
-    // When the remainder ends the wait, only about 7 ms of the 20 ms sent should
-    // enter the sample. Charging all 20 ms would make the window read slow.
+    // When the remainder ends the wait, only about 10.5 ms of the 60 ms sent should
+    // enter the sample. Charging all 60 ms would make the window read slow.
     assert!(
-        quickest < Duration::from_micros(u64::from(SHORT_MICROS) / 4 * 3),
+        quickest < Duration::from_micros(u64::from(DECISION_MICROS) / 4 * 3),
         "a wait outlasts what its decision had left: the quickest of {rounds} rounds took {quickest:?}"
     );
     let stats = last.stats();

@@ -619,10 +619,10 @@ impl<'a> Asks<'a> {
     /// outside the tools the choice leaves callable ([`callable`]); none under `auto`. The table
     /// keeps its calls, so a call the model writes anyway is read whole, and the reader drops
     /// it, as the engine's own server reads a call under `none` and withholds it. Under `none`
-    /// the prompt declares the tools as under `auto` (`utils::request_as_rendered`), so the
-    /// model may well write one. `provider` is the chat model's profile as the request's
-    /// preparation derived it once, `table_reads` the word of the table at hand, as for
-    /// [`Asks::no_calls_for`].
+    /// the prompt declares the tools as under `auto` (`utils::request_as_rendered`; a DeepSeek
+    /// prompt declares none, `ProviderProfile::prompt_tools`), so the model may well write one.
+    /// `provider` is the chat model's profile as the request's preparation derived it once,
+    /// `table_reads` the word of the table at hand, as for [`Asks::no_calls_for`].
     pub(super) fn forbids_for(self, provider: ProviderProfile, table_reads: bool) -> Forbids {
         let choice = self.choice();
         let forbids = match choice.as_deref() {

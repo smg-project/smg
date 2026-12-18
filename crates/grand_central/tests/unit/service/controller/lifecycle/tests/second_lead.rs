@@ -4,6 +4,8 @@
 
 use std::{sync::Arc, time::Instant};
 
+use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
+
 use super::{
     super::{dispatched, tells},
     a_completed, a_dispatched, completed, counting, issued_on, state, A, COUNTED,
@@ -40,12 +42,13 @@ fn passes(objects: &Objects<Members>, worker: WorkerId) -> bool {
     object.routing_state().can_execute
 }
 
-/// A ready worker on `store`, with five requests the controller placed
-/// on it failing in a row: its breaker opens.
+/// A ready worker on `store`, with enough requests the controller placed
+/// on it failing in a row to open its breaker.
 fn held_back(store: &MemoryStore, objects: &Objects<Members>) -> WorkerId {
     let worker = ready(store, objects, "a", COUNTED, Role::Single, WireModes::HTTP);
     drop(counting(store, 1));
-    for id in 1..=5 {
+    let open = u64::from(CircuitBreakerConfig::DEFAULT.failure_threshold);
+    for id in 1..=open {
         let t0 = Instant::now();
         issued_on(store, id, 1, worker, t0);
         let hand = Hand::new(A);
@@ -58,7 +61,7 @@ fn held_back(store: &MemoryStore, objects: &Objects<Members>) -> WorkerId {
         completed(store, &hand, &frame).expect("the frame reads");
         assert_eq!(state(store, A, id), None, "the lease {id} ended");
     }
-    assert!(!passes(objects, worker), "five failures in a row");
+    assert!(!passes(objects, worker), "{open} failures in a row");
     worker
 }
 
