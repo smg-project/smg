@@ -51,7 +51,7 @@ use std::{
 
 use openai_protocol::worker::WorkerStatus;
 use parking_lot::Mutex;
-use smg_grpc_client::{is_transport_failure, require_tls, set_tls_dial, unset_tls_dial, TLS_ALPN};
+use smg_grpc_client::{require_tls, set_tls_dial, unset_tls_dial, TLS_ALPN};
 use smg_peer_tls::{Names, PeerTrust, Watch, POST_QUANTUM};
 use smg_worker::{
     health::liveness,
@@ -71,7 +71,10 @@ use tracing::{debug, info, warn};
 
 use crate::{
     config::RouterConfig,
-    routers::{common::snapshot::WorkerRegistry, grpc::backend_client::refused_backs},
+    routers::{
+        common::snapshot::WorkerRegistry,
+        grpc::backend_client::{is_no_health_answer, refused_backs},
+    },
 };
 
 /// The waits that run, each under its worker's id.
@@ -880,11 +883,13 @@ fn says_no_answer(worker: &Arc<dyn Worker>, why: &NoAnswer, every: Duration, sai
 ///
 /// No answer is a call that ended with its connection: a dial that failed
 /// or that this side refused, a connection the engine closed under the
-/// call, a call that ran out of time. The code tells a connection that is
-/// gone ([`liveness::is_connection_code`]): an engine that answers
-/// `UNAVAILABLE` itself reads as gone too, as it does for its polls and
-/// its streams. The status's source tells a failure below gRPC that tonic
-/// gave a code of the engine's own ([`is_transport_failure`]).
+/// call, a call that ran out of time. The status tells the first three
+/// ([`is_no_health_answer`]).
+///
+/// A worker behind a host's connection is asked over the gateway's own
+/// client behind it first, by the same rule: its requests go through that
+/// client, and the host's connection may read healthy while the engine
+/// serves that client no call.
 async fn engine_answers(worker: &Arc<dyn Worker>) -> Result<(), NoAnswer> {
     let engine = match worker.engine_connection().await {
         Ok(Some(engine)) => engine,
@@ -893,11 +898,7 @@ async fn engine_answers(worker: &Arc<dyn Worker>) -> Result<(), NoAnswer> {
     };
     let within = Duration::from_secs(worker.metadata().health_config.timeout_secs.max(1));
     match timeout(within, engine.health_answer()).await {
-        Ok(Err(status))
-            if liveness::is_connection_code(status.code()) || is_transport_failure(&status) =>
-        {
-            Err(NoAnswer::Ended(status))
-        }
+        Ok(Err(status)) if is_no_health_answer(&status) => Err(NoAnswer::Ended(status)),
         Ok(_) => Ok(()),
         Err(_) => Err(NoAnswer::TimedOut(within)),
     }

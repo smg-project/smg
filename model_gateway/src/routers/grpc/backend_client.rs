@@ -36,6 +36,7 @@ use smg_worker::{
         AdminAnswer, ConnectorDefault, EngineConnection, EngineConnector, FailedConnects,
         HealthAnswer, LoadRecordStream, LoadSource, ZmqLink,
     },
+    health::liveness,
     identity::{
         basic::{RuntimeType, Worker},
         builder,
@@ -628,6 +629,23 @@ pub(crate) fn refused_backs() -> watch::Receiver<()> {
     REFUSED_BACKS.subscribe()
 }
 
+/// Whether `status`, of a health call, is no answer of the engine's: the
+/// call ended with its connection.
+///
+/// The code tells a connection that is gone
+/// ([`liveness::is_connection_code`]): an engine that answers `UNAVAILABLE`
+/// itself reads as gone too, as it does for its polls and its streams. The
+/// status's source tells a failure below gRPC that tonic gave a code of the
+/// engine's own, as the request path reads it
+/// ([`TonicStatusExt::is_no_answer`]).
+///
+/// One rule for the two that ask an engine whether it serves the gateway
+/// after this side refused it: the wait of a worker whose health checks are
+/// off, and the dial of a back behind a host's connection ([`Rear::dial`]).
+pub(crate) fn is_no_health_answer(status: &tonic::Status) -> bool {
+    liveness::is_connection_code(status.code()) || status.is_no_answer()
+}
+
 /// A host's connection in front of the gateway's client.
 ///
 /// A host's connector can answer the worker runtime on the host's own
@@ -658,6 +676,10 @@ struct Rear {
     models: Mutex<Option<Vec<String>>>,
     /// The dial of a back this side refuses, where one runs.
     redial: Redial,
+    /// Whether the back's engine owes the gateway an answer: this side's
+    /// refusal of the back was read ([`Self::refusal`]), and no dial of it
+    /// ended with the engine's answer since ([`Self::dial`]).
+    unanswered: AtomicBool,
 }
 
 impl Rear {
@@ -666,6 +688,7 @@ impl Rear {
             back,
             models: Mutex::default(),
             redial: Redial::default(),
+            unanswered: AtomicBool::new(false),
         })
     }
 }
@@ -734,9 +757,10 @@ impl Fronted {
         self.rear.make().await
     }
 
-    /// Whether the back passes the rules for its engine's certificate, once
-    /// it was dialled again where this side refuses it: `Err` while it
-    /// still does.
+    /// Whether the back passes the rules for its engine's certificate and
+    /// its engine answered over it, once it was dialled again where this
+    /// side refuses it: `Err` while this side still does, or the engine
+    /// has yet to answer.
     ///
     /// The requests go through the back, and the worker runtime's health
     /// call is the one call that dials for a worker out of service. The
@@ -745,15 +769,22 @@ impl Fronted {
     /// healthy with no way for a request to reach its engine.
     ///
     /// The dial is the back's own ([`Rear::dial`]), and a handshake that
-    /// passes clears the refusal whatever the engine then answers. This
-    /// call waits for the dial's end under the bound of the back's first
-    /// ask. The dial runs in a task of its own and outlasts the call
+    /// passes clears the refusal whatever the engine then answers. That
+    /// handshake is not enough. In TLS 1.3 this side's handshake is over
+    /// before the engine has read the gateway's certificate, and an engine
+    /// that refuses the gateway ends the connection under the first call.
+    /// So a back whose refusal was read owes an answer of its engine from
+    /// then on ([`Rear::owes_answer`]), and is dialled again here until a
+    /// dial ends with one, also where no refusal stands any more.
+    ///
+    /// This call waits for the dial's end under the bound of the back's
+    /// first ask. The dial runs in a task of its own and outlasts the call
     /// ([`Redial`]): a handshake may take longer than this call's bound, or
     /// than its caller's, and a dial cut there each time would never pass.
-    /// The call that finds the refusal cleared answers for the back.
+    /// The call that finds the back answered answers for the back.
     async fn back_passes(&self) -> Result<(), tonic::Status> {
         let rear = &self.rear;
-        if rear.refusal().is_none() {
+        if !rear.owes_answer() {
             return Ok(());
         }
         let dial = || {
@@ -761,14 +792,16 @@ impl Fronted {
             async move { rear.dial().await }
         };
         let ended = rear.redial.ended_within(ASK_BOUND, dial).await;
-        let Some(refusal) = rear.refusal() else {
-            return Ok(());
+        let why = match rear.refusal() {
+            Some(refusal) => format!("the engine's certificate is refused: {refusal}"),
+            None if rear.owes_answer() => "the engine has not answered the gateway's own \
+                                           client since its certificate passed"
+                .to_string(),
+            None => return Ok(()),
         };
         match ended {
             Some(Some(status)) => Err(status),
-            Some(None) | None => Err(tonic::Status::unavailable(format!(
-                "the engine's certificate is refused: {refusal}"
-            ))),
+            Some(None) | None => Err(tonic::Status::unavailable(why)),
         }
     }
 }
@@ -807,26 +840,66 @@ impl Rear {
 
     /// This side's refusal of the back's engine: the standing back's own,
     /// and before a back stands the one its making last ended with.
+    ///
+    /// A refusal read is an answer owed ([`Self::owes_answer`]): the one
+    /// who read it took the worker out of service, and the handshake that
+    /// clears it does not say the engine serves the gateway.
     fn refusal(&self) -> Option<&'static str> {
-        match self.standing() {
+        let refusal = match self.standing() {
             Some(back) => back.and_then(|back| back.peer_refusal()),
             None => self.making_refused(),
+        };
+        if refusal.is_some() {
+            self.unanswered.store(true, Ordering::Release);
         }
+        refusal
+    }
+
+    /// Whether the back's engine owes the gateway an answer: this side
+    /// refuses the back, or its refusal was read and no dial ended with
+    /// the engine's answer since ([`Self::dial`]).
+    fn owes_answer(&self) -> bool {
+        self.refusal().is_some() || self.unanswered.load(Ordering::Acquire)
     }
 
     /// One dial of the back under the rules in use, with the status it
-    /// failed with where it did. A back that stands is asked its health,
-    /// and the call dials its channel. A back whose making was refused does
-    /// not stand: it is made again.
+    /// failed with where it did. A back whose making was refused does not
+    /// stand: it is made again. The back that stands is then asked its
+    /// health, and the call dials its channel.
+    ///
+    /// A dial fails where this side refuses the engine still, and where
+    /// the call got no answer of the engine's ([`is_no_health_answer`]).
+    /// An error of the engine's own is its answer: a method list with no
+    /// health check for the gateway answers over a connection that serves.
+    /// So does an engine that does not speak the gateway's wire, which has
+    /// no back to ask. A dial that does not fail leaves nothing owed
+    /// ([`Self::owes_answer`]). One whose call the engine has not answered
+    /// when its task ends it ([`REDIAL_BOUND`]) leaves the answer owed:
+    /// the next call dials again.
+    ///
+    /// A back made here is asked once more than its making asked it
+    /// ([`asked`]). The making reads one verdict under a short bound, for
+    /// a request that waits on it, and takes a call that still runs there
+    /// for an engine that speaks. This dial waits for the answer itself.
     async fn dial(&self) -> Redialled {
-        match self.standing() {
-            Some(Some(back)) => back.health_check().await.err(),
-            Some(None) => None,
-            None => {
-                let made = Box::pin(self.make()).await;
-                made.err().map(tonic::Status::unavailable)
+        let back = match self.standing() {
+            Some(back) => back,
+            None => match Box::pin(self.make()).await {
+                Ok(back) => back,
+                Err(reason) => return Some(tonic::Status::unavailable(reason)),
+            },
+        };
+        let failed = match back {
+            Some(back) => {
+                let failed = back.health_check().await.err();
+                failed.filter(|status| self.refusal().is_some() || is_no_health_answer(status))
             }
+            None => None,
+        };
+        if failed.is_none() && self.refusal().is_none() {
+            self.unanswered.store(false, Ordering::Release);
         }
+        failed
     }
 
     /// The back, made where it is not: the gateway's client connected to
@@ -1011,8 +1084,8 @@ async fn asked<T>(ask: impl Future<Output = Result<T, tonic::Status>>) -> Asked 
 }
 
 // Forward the worker runtime's calls to the host, including provided methods.
-// The two health calls first dial a back that stands refused
-// (`Fronted::back_passes`).
+// The two health calls first dial a back that stands refused, or whose
+// engine has not answered since (`Fronted::back_passes`).
 #[async_trait]
 impl EngineConnection for Fronted {
     fn carries_admin_calls(&self) -> bool {

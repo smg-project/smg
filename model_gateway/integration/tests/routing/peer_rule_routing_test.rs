@@ -154,8 +154,10 @@ struct Engine {
     /// How long the engine waits before it takes a connection's handshake,
     /// in milliseconds ([`Self::take_handshakes_after`]).
     handshake_wait: Arc<AtomicU64>,
-    /// The engine's own files, for as long as it serves.
-    _files: PlainFiles,
+    /// The engine's own rules, and the files they are read from, for as
+    /// long as it serves.
+    trust: PeerTrust,
+    files: PlainFiles,
 }
 
 impl Engine {
@@ -182,8 +184,8 @@ impl Engine {
             &issued,
             &[&rules.gateway.serial, &issued.serial],
         );
-        let acceptor = files
-            .trust()
+        let trust = files.trust();
+        let acceptor = trust
             .acceptor(Names::one_of([ROUTER]).expect("a name rule"), H2)
             .expect("an acceptor");
         let engine = serve_canned_worker(Canned {
@@ -210,8 +212,24 @@ impl Engine {
             port,
             issued,
             handshake_wait,
-            _files: files,
+            trust,
+            files,
         }
+    }
+
+    /// From here on the engine's own rules refuse the gateway's
+    /// certificate, or admit it again. The gateway's handshake passes all
+    /// the same: in TLS 1.3 it is over before the engine has read the
+    /// gateway's certificate. An engine that refuses the gateway ends the
+    /// connection there, and serves it no call.
+    fn refuse_the_gateway(&self, refuses: bool) {
+        let denied: &[&str] = if refuses {
+            &[&rules().gateway.serial]
+        } else {
+            &[]
+        };
+        self.files.put("deny.txt", &lines(denied));
+        self.trust.reload();
     }
 
     /// From here on the engine takes each connection's handshake `wait`
@@ -626,9 +644,9 @@ async fn a_worker_without_health_checks_is_chosen_again_after_a_handshake_that_p
 /// engine, and the gateway's client is refused: the worker is out for as
 /// long, though the host's connection reads healthy all the while. Off the
 /// list, the worker's health call dials the gateway's client again, the
-/// handshake passes, and the worker is chosen again. So it is with the
-/// worker's health checks on, by its probes, and off, by the rules'
-/// follower.
+/// handshake passes, the engine answers the call, and the worker is chosen
+/// again. So it is with the worker's health checks on, by its probes, and
+/// off, by the rules' follower.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_worker_behind_a_hosts_connection_is_chosen_again_once_its_back_passes() {
     for checked in [true, false] {
@@ -705,6 +723,67 @@ async fn a_worker_behind_a_hosts_connection_refused_at_its_first_request_leaves_
         promoted(&worker).await;
         assert_eq!(worker.peer_refusal(), None, "checked: {checked}");
         assert_eq!(status_of(router.as_ref()).await, 200, "checked: {checked}");
+    }
+}
+
+/// A worker behind a host's connection comes off the gateway's deny list
+/// while its engine's own rules refuse the gateway. The handshake of the
+/// gateway's client passes this side's rules, and the engine ends that
+/// connection under the call. The host's connection reads healthy all the
+/// while. The worker stays out: its requests go through the gateway's
+/// client, and the engine serves that client no call. Once the engine
+/// admits the gateway, the client's next call is answered, and the worker
+/// is chosen again. So it is for the client a host hands over, with the
+/// worker's health checks off, by the rules' follower, and for the one the
+/// gateway makes, with them on, by the worker's probes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_behind_a_hosts_connection_stays_out_until_its_engine_answers_the_back() {
+    for handed in [true, false] {
+        let engine = Engine::start(MODEL).await;
+        let worker = if handed {
+            engine.hosted_worker(false)
+        } else {
+            rules().deny(&engine);
+            engine.fronted_worker(true)
+        };
+        let (router, _registry, _probes) = router_over(&[Arc::clone(&worker)]).await;
+        promoted(&worker).await;
+        if handed {
+            assert_eq!(status_of(router.as_ref()).await, 200);
+            rules().deny(&engine);
+        } else {
+            assert_ne!(status_of(router.as_ref()).await, 200);
+        }
+        common::wait_until("the refused worker's way out", PROMOTION_BOUND, || {
+            worker.status() == WorkerStatus::NotReady
+        })
+        .await;
+        assert_eq!(worker.peer_refusal(), Some("denied"), "handed: {handed}");
+
+        // The engine's rules refuse the gateway, and this side's pass the
+        // engine again.
+        engine.refuse_the_gateway(true);
+        rules().deny_no_more(&engine);
+        let watched = tokio::time::Instant::now();
+        while watched.elapsed() < WATCHED {
+            assert_ne!(
+                worker.status(),
+                WorkerStatus::Ready,
+                "handed: {handed}: a worker whose engine serves the gateway's client no call \
+                 was put back"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            worker.peer_refusal(),
+            None,
+            "handed: {handed}: this side's handshake passed"
+        );
+        assert_eq!(status_of(router.as_ref()).await, 503, "handed: {handed}");
+
+        engine.refuse_the_gateway(false);
+        promoted(&worker).await;
+        assert_eq!(status_of(router.as_ref()).await, 200, "handed: {handed}");
     }
 }
 
