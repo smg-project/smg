@@ -104,12 +104,26 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
          of smg-project/smg#4280)",
     ),
     (
+        "deepseek-v3.2-exp/render/tools-history-results-reordered",
+        "the vendor `encoding_dsv32.py` reference renders tool messages in request order without \
+         call IDs; the gateway aligns consecutive tool results to the preceding assistant turn's \
+         `tool_calls` order by `tool_call_id` so out-of-order results pair with the right calls \
+         (smg-project/smg#13104)",
+    ),
+    (
         "deepseek-v3.2/render/continue-final-message",
         "the checkpoint's own prompt encoder, which the gateway ports (smg-project/smg#1373), \
          reads no `continue_final_message`: the vendor-code reference renders the final \
          assistant message closed (the thought's closer, the response, the end of the \
          message), while the gateway appends the prefill after the generation prompt as the \
          serving engine's prefill path does; the same class as kimi-k3's entry",
+    ),
+    (
+        "deepseek-v3.2/render/tools-history-results-reordered",
+        "the vendor `encoding_dsv32.py` reference renders tool messages in request order without \
+         call IDs; the gateway aligns consecutive tool results to the preceding assistant turn's \
+         `tool_calls` order by `tool_call_id` so out-of-order results pair with the right calls \
+         (smg-project/smg#13104)",
     ),
     (
         "deepseek-v4-flash/render/continue-final-message",

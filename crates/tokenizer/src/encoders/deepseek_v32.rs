@@ -355,10 +355,13 @@ fn tool_call_id(tc: &Value) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
-// V3.2 emits `<result>` without call IDs, so out-of-order runs must be sorted
-// into the preceding assistant turn's `tool_calls` order before rendering.
+// V3.2 emits `<result>` without call IDs, so each uniquely matched result
+// reserves its call's slot and remaining results fill free slots in arrival
+// order. This departs from `encoding_dsv32.py` (which uses request order);
+// `rendered_tool_result_order` is omitted because V3.2 is text-only.
 fn ordered_tool_run(run_start: usize, run_end: usize, messages: &[Value]) -> Option<Vec<usize>> {
-    if run_end - run_start <= 1 {
+    let run_len = run_end - run_start;
+    if run_len <= 1 {
         return None;
     }
     let calls = messages
@@ -366,28 +369,60 @@ fn ordered_tool_run(run_start: usize, run_end: usize, messages: &[Value]) -> Opt
         .filter(|m| text(m, "role") == "assistant")?
         .get("tool_calls")?
         .as_array()?;
-    let mut call_pos = HashMap::new();
+    let mut call_slot: HashMap<&str, Option<usize>> = HashMap::with_capacity(calls.len());
     for (pos, tc) in calls.iter().enumerate() {
         if let Some(id) = tool_call_id(tc) {
-            call_pos.entry(id).or_insert(pos);
+            call_slot
+                .entry(id)
+                .and_modify(|s| *s = None)
+                .or_insert(Some(pos));
         }
     }
-    if call_pos.is_empty() {
+    if !call_slot.values().any(Option::is_some) {
         return None;
     }
-    let rank = |idx: usize| {
-        messages[idx]
+    // `None` = empty, `Some(usize::MAX)` = duplicate result ID for that call.
+    let mut slots: Vec<Option<usize>> = vec![None; calls.len()];
+    let mut reserved = vec![false; run_len];
+    for (offset, msg) in messages[run_start..run_end].iter().enumerate() {
+        let Some(pos) = msg
             .get("tool_call_id")
             .and_then(Value::as_str)
-            .and_then(|id| call_pos.get(id).copied())
-            .unwrap_or(usize::MAX)
-    };
-    if (run_start..run_end).map(rank).is_sorted() {
-        return None;
+            .and_then(|id| call_slot.get(id).copied().flatten())
+        else {
+            continue;
+        };
+        match slots[pos] {
+            None => {
+                slots[pos] = Some(run_start + offset);
+                reserved[offset] = true;
+            }
+            Some(prev) => {
+                if prev != usize::MAX {
+                    reserved[prev - run_start] = false;
+                }
+                slots[pos] = Some(usize::MAX);
+            }
+        }
     }
-    let mut order: Vec<usize> = (run_start..run_end).collect();
-    order.sort_by_key(|&idx| rank(idx));
-    Some(order)
+    let mut remaining = (0..run_len)
+        .filter(|&i| !reserved[i])
+        .map(|i| run_start + i);
+    let mut order = Vec::with_capacity(run_len);
+    for slot in slots {
+        if let Some(idx) = slot
+            .filter(|&i| i != usize::MAX)
+            .or_else(|| remaining.next())
+        {
+            order.push(idx);
+        }
+    }
+    order.extend(remaining);
+    order
+        .iter()
+        .enumerate()
+        .any(|(i, &idx)| idx != run_start + i)
+        .then_some(order)
 }
 
 /// A tool message: the block's opener before its first result, the result
@@ -1092,9 +1127,12 @@ mod tests {
             tool_result(Some("c2"), "second"),
             tool_result(Some("c1"), "first"),
         ];
-        let out =
-            encode_messages(&results_with_ids, ThinkingMode::Chat, &EncodeParams::default())
-                .unwrap();
+        let out = encode_messages(
+            &results_with_ids,
+            ThinkingMode::Chat,
+            &EncodeParams::default(),
+        )
+        .unwrap();
         assert!(
             out.contains("<result>second</result>\n<result>first</result>"),
             "{out}"
@@ -1145,5 +1183,137 @@ mod tests {
         ];
         let err = encode_messages(&msgs, ThinkingMode::Chat, &EncodeParams::default()).unwrap_err();
         assert!(matches!(err, DsEncodingError::NoToolCalls), "{err}");
+    }
+
+    #[test]
+    fn non_one_to_one_ids_preserve_aligned_slots() {
+        let abc = json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                tool_call(Some("a"), "f1", "{}"),
+                tool_call(Some("b"), "f2", "{}"),
+                tool_call(Some("c"), "f3", "{}"),
+            ]
+        });
+
+        let unknown_middle = [
+            user("unknown in middle"),
+            abc.clone(),
+            tool_result(Some("a"), "ra"),
+            tool_result(Some("unknown"), "ru"),
+            tool_result(Some("c"), "rc"),
+        ];
+        let out = encode_messages(
+            &unknown_middle,
+            ThinkingMode::Chat,
+            &EncodeParams::default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains("<result>ra</result>\n<result>ru</result>\n<result>rc</result>"),
+            "{out}"
+        );
+
+        let reversed_around_unknown = [
+            user("reversed around unknown"),
+            abc.clone(),
+            tool_result(Some("c"), "rc"),
+            tool_result(Some("unknown"), "ru"),
+            tool_result(Some("a"), "ra"),
+        ];
+        let out = encode_messages(
+            &reversed_around_unknown,
+            ThinkingMode::Chat,
+            &EncodeParams::default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains("<result>ra</result>\n<result>ru</result>\n<result>rc</result>"),
+            "{out}"
+        );
+
+        let empty_first_id = [
+            user("empty first"),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    tool_call(Some("c1"), "f1", "{}"),
+                    tool_call(Some("c2"), "f2", "{}"),
+                ]
+            }),
+            tool_result(Some(""), "first"),
+            tool_result(Some("c2"), "second"),
+        ];
+        let out = encode_messages(
+            &empty_first_id,
+            ThinkingMode::Chat,
+            &EncodeParams::default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains("<result>first</result>\n<result>second</result>"),
+            "{out}"
+        );
+
+        let dup_call_id = json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                tool_call(Some("a"), "f1", "{}"),
+                tool_call(Some("b"), "f2", "{}"),
+                tool_call(Some("a"), "f3", "{}"),
+            ]
+        });
+        let aligned_dup_call = [
+            user("aligned dup call"),
+            dup_call_id.clone(),
+            tool_result(Some("a"), "a1"),
+            tool_result(Some("b"), "rb"),
+            tool_result(Some("a"), "a2"),
+        ];
+        let out = encode_messages(
+            &aligned_dup_call,
+            ThinkingMode::Chat,
+            &EncodeParams::default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains("<result>a1</result>\n<result>rb</result>\n<result>a2</result>"),
+            "{out}"
+        );
+
+        let shuffled_dup_call = [
+            user("shuffled dup call"),
+            dup_call_id,
+            tool_result(Some("b"), "rb"),
+            tool_result(Some("a"), "a1"),
+            tool_result(Some("a"), "a2"),
+        ];
+        let out = encode_messages(
+            &shuffled_dup_call,
+            ThinkingMode::Chat,
+            &EncodeParams::default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains("<result>a1</result>\n<result>rb</result>\n<result>a2</result>"),
+            "{out}"
+        );
+
+        let dup_result_id = [
+            user("dup result id"),
+            abc,
+            tool_result(Some("a"), "a1"),
+            tool_result(Some("b"), "rb"),
+            tool_result(Some("a"), "a2"),
+        ];
+        let out =
+            encode_messages(&dup_result_id, ThinkingMode::Chat, &EncodeParams::default()).unwrap();
+        assert!(
+            out.contains("<result>a1</result>\n<result>rb</result>\n<result>a2</result>"),
+            "{out}"
+        );
     }
 }
