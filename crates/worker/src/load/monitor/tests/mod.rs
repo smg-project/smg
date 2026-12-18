@@ -4558,6 +4558,54 @@ async fn an_eviction_leaves_every_series_of_a_rank_its_successors_row_names_twic
     assert!(capacity.ends_with(" 1000"), "{rendered}");
 }
 
+#[tokio::test]
+async fn a_polled_annotated_rollup_sums_shared_ranks_and_updates_when_it_shrinks() {
+    let row = |worker: &str, running: i32, waiting: i32| SchedulerLoadSnapshot {
+        worker: Some(worker.to_string()),
+        dp_rank: 0,
+        num_running_reqs: running,
+        num_waiting_reqs: waiting,
+        ..Default::default()
+    };
+    let two_rows = WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![row("http://a:1", 5, 2), row("http://b:1", 7, 3)],
+        ..Default::default()
+    };
+    let shrunk = WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![row("http://a:1", 5, 2)],
+        ..Default::default()
+    };
+
+    let before_shrink = render_with_recorder(|| {
+        let (registry, monitor) = build_monitor();
+        let gw = ready_worker("http://w:1", "m");
+        registry.register(Arc::clone(&gw)).unwrap();
+        polled(&monitor, &gw, two_rows.clone());
+    });
+    assert!(
+        running_series(&before_shrink).ends_with(" 12"),
+        "{before_shrink}"
+    );
+    let waiting = series_with(&before_shrink, "smg_engine_waiting_requests", "model=\"m\"");
+    assert!(waiting.ends_with(" 5"), "{before_shrink}");
+
+    let after_shrink = render_with_recorder(|| {
+        let (registry, monitor) = build_monitor();
+        let gw = ready_worker("http://w:1", "m");
+        registry.register(Arc::clone(&gw)).unwrap();
+        polled(&monitor, &gw, two_rows);
+        polled(&monitor, &gw, shrunk);
+    });
+    assert!(
+        running_series(&after_shrink).ends_with(" 5"),
+        "{after_shrink}"
+    );
+    let waiting = series_with(&after_shrink, "smg_engine_waiting_requests", "model=\"m\"");
+    assert!(waiting.ends_with(" 2"), "{after_shrink}");
+}
+
 /// A rollup's row names a rank once for each downstream worker that holds
 /// it. The sentinel walks a rank once, however often the ended row names
 /// it: a rank past the width is asked about as often as the width's own.

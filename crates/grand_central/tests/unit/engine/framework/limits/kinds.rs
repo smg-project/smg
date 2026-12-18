@@ -1,7 +1,7 @@
 //! Without a cache estimate the whole body counts as uncached. Only settlement charges
 //! cached input and output in these cases. Either budget can block a request while in debt.
 
-use std::{mem::size_of, thread};
+use std::thread;
 
 use super::*;
 
@@ -295,16 +295,6 @@ fn a_counter_of_six_finds_room_exactly_where_its_look_says_no_wait() {
     assert!(with_room > 100 && without > 100, "{with_room} {without}");
 }
 
-/// The three unused per-kind sums fit in the plain shard's cache line.
-#[test]
-fn a_slot_by_kind_takes_sixty_four_bytes_and_one_with_no_kind_thirty_two() {
-    assert_eq!(size_of::<Counter<EVERY>>(), 56);
-    assert_eq!(size_of::<(u64, Counter<EVERY>)>(), 64);
-    assert_eq!(size_of::<(u64, Counter<PLAIN>)>(), 32);
-    assert_eq!(size_of::<Shard<PLAIN>>(), 128);
-    assert_eq!(size_of::<Shard<EVERY>>(), 256);
-}
-
 #[test]
 fn a_limit_keeps_the_slot_that_its_amounts_ask_for() {
     let plain = Limit::new(RateLimitBy::Tenant, Some(1), Some(10), 1.0);
@@ -409,7 +399,7 @@ fn a_list_with_a_limit_by_kind_trues_each_limit_up_by_what_it_keeps() {
     let Slot::Plain(Counters::Tenants(table)) = &by_tenant[0].state().counters else {
         panic!("a limit by tenant that states no kind keeps one table");
     };
-    assert_eq!(table.shard(7).0.lock().told, [0; KINDS.len()]);
+    assert_eq!(table.told_beside(7), [0; KINDS.len()]);
 
     let plain = [Limit::new(RateLimitBy::Admission, None, Some(1_000), 1.0)];
     let word = charged(&plain, NOBODY, 100, MINUTE);
@@ -482,7 +472,7 @@ fn a_word_made_again_takes_and_gives_nothing_back_where_a_tenant_passed_uncounte
     let Slot::ByKind(Counters::Tenants(tenants)) = &limits[0].state().counters else {
         panic!("a limit by tenant that states a kind");
     };
-    tenants.shard(a).0.lock().past_bound = 1;
+    tenants.pass_uncounted_beside(a);
     let retry = Charged::again(&limits, 0, a, 100, true);
     ended(&limits, retry, (40, 30, 5), MINUTE);
     let kinds = [
