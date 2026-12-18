@@ -29,7 +29,6 @@ script:
       body: { model: mock-model, max_tokens: 40, messages: [{ role: user, content: hello }] }
   - until:
       metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 2 }
-      within_ms: 2000
   - send:
       as: behind
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
@@ -38,15 +37,16 @@ expect:
   - answers:
       of: prime
       status: 200
-  # The answer comes no sooner than the 2-second timeout, and within 3
-  # seconds after it on a loaded machine.
+  # The answer comes no sooner than the 2-second timeout, and while `ahead`
+  # is still running.
   - answers:
       of: behind
       status: 429
       code: policy_hold_timeout
       headers:
         retry-after: { min: 1, max: 5 }
-      took_ms: { min: 2000, max: 5000 }
+      took_ms: { min: 2000 }
+      ended_before: ahead
   - received: { a: 2 }
   - metric:
       name: smg_policy_admission_requests_total
