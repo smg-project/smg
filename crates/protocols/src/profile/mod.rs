@@ -546,18 +546,24 @@ impl ProviderProfile {
     /// result whose call did not survive the reload (a chain cut at a depth
     /// cap, at an expired or deleted record or at another tenant's; a
     /// conversation window), so a result with no call before it is the
-    /// client's. The chat endpoint's own history gets the full pairing rule,
-    /// unanswered calls included, through [`Self::validate_chat`].
+    /// client's. A stored chain that already holds a duplicate result (from
+    /// before this check or from a non-contract profile) is not rewritten on
+    /// reload and is refused here as well. The chat endpoint's own history
+    /// gets the full pairing rule, unanswered calls included, through
+    /// [`Self::validate_chat`].
     pub fn unanswerable_tool_result(self, messages: &[ChatMessage]) -> Option<&str> {
         if !matches!(self, ProviderProfile::OpenAi | ProviderProfile::DeepSeek) {
             return None;
         }
         // Unanswered call ids of the assistant turn right before the current
-        // message: empty when it issued none or another role spoke since.
+        // message, for a turn of up to `SCANNED_CALL_IDS` calls: empty when
+        // it issued none, when another role spoke since, or when `index`
+        // holds them.
         let mut pending: Vec<&str> = Vec::new();
-        // The same ids as a set, for a turn of more than `SCANNED_CALL_IDS`
-        // calls: each of its results costs one probe, not a search of the
-        // list, so a turn of many calls is read in proportion to its size.
+        // The unanswered ids as a set instead, for a turn of more than
+        // `SCANNED_CALL_IDS` calls: each of its results costs one probe, not
+        // a search of the list, so a turn of many calls is read in
+        // proportion to its size.
         let mut index: Option<HashSet<&str>> = None;
         for message in messages {
             match message {
