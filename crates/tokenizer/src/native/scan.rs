@@ -7,8 +7,8 @@
 //! - the Basic Multilingual Plane: one entry per code point, built from the classes when the
 //!   scanner is recognized and kept in 64-code-point blocks, blocks with the same bits sharing one
 //!   row, so the table a text touches stays in the first-level cache (a flat table of the plane is
-//!   128 KiB and missed it on every character of such a run; measured: a seventh of the encode's
-//!   instructions on a corpus with such scripts);
+//!   128 KiB and missed it on every character of a run of ideographs, kana, Cyrillic or Thai;
+//!   measured: a seventh of the encode's instructions on a corpus with such scripts);
 //! - above the plane: the runs of code points the classes read alike, one binary search per
 //!   character (asking the classes is a search per category table per class; measured: two thirds
 //!   of an encode's cycles on a text with one emoji per 134 bytes).

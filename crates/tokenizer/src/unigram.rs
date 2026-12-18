@@ -57,7 +57,7 @@ const _: () = assert!(SPLIT_UNITS >= 1);
 #[cfg(test)]
 thread_local! {
     /// Bytes passed to [`UnigramEncoder::map_taken`] on this thread; tests check `mapped` against
-    /// `taken` with it, except for a stretch that opens with a kept line feed before a stop.
+    /// `taken` with it, except for a stretch that opens with a kept line feed right before a stop.
     static TAKEN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Double-array unit reads by [`Charsmap::unit`] on this thread; tests bound load-time trie
     /// work on hostile cyclic maps with it, not wall-clock time.
