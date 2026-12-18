@@ -1244,8 +1244,10 @@ impl<G: Generation> WorkerRegistry<G> {
     ) {
         let pause = slot(&mut self.transition_test_hooks.lock()).take();
         if let Some((reached, resume)) = pause {
-            let _ = reached.send(());
-            let _ = resume.recv_timeout(std::time::Duration::from_secs(10));
+            reached.send(()).expect("pause observer is listening");
+            resume
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("test releases the paused registry operation");
         }
     }
 

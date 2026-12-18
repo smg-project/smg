@@ -2532,6 +2532,11 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
+    /// Groups an event about `worker` may have changed, deduplicated across
+    /// three non-redundant sources: `extra_models` (pre-unlink canonical IDs
+    /// carried on `Removed`/`Replaced`), live index entries (`indexed_group_keys`),
+    /// and current cards (`group_keys_for_worker`), since `refresh_models` can
+    /// leave the cards naming none of the groups the index held.
     fn collect_worker_group_keys(
         &self,
         worker: &Arc<dyn Worker>,
@@ -2556,7 +2561,7 @@ impl<G: Generation> WorkerMonitor<G> {
     /// ticks. Publish its queued push or start before waking existing loops.
     /// A new loop asks its workers at its first tick.
     fn ask_joined(&self, worker: &Arc<dyn Worker>) {
-        if worker.status() != WorkerStatus::Ready {
+        if !self.load_state.is_current_incarnation(worker) {
             return;
         }
         if self.loads_wanted(std::slice::from_ref(worker)) {
@@ -3932,9 +3937,10 @@ async fn poll_group<G: Generation>(
     ends: Option<tokio::time::Instant>,
     joined: Option<&[Arc<dyn Worker>]>,
 ) {
-    // Only poll Ready workers — Pending/NotReady/Failed do not
-    // serve traffic and should not contribute load samples. A worker its
-    // host asks for no load is no member of the tick.
+    // Only poll current, Ready workers — Pending/NotReady/Failed do not
+    // serve traffic, and a retired handle still in `model_index` mid-replace
+    // shares its runtime with its successor. A worker its host asks for no
+    // load is no member of the tick.
     let listed = || -> Vec<Arc<dyn Worker>> {
         monitor
             .worker_registry
@@ -3946,7 +3952,9 @@ async fn poll_group<G: Generation>(
                 false,
             )
             .into_iter()
-            .filter(|w| w.status() == WorkerStatus::Ready && monitor.sink.polls(w.as_ref()))
+            .filter(|w| {
+                monitor.load_state.is_current_incarnation(w) && monitor.sink.polls(w.as_ref())
+            })
             .collect()
     };
     let mut workers = listed();

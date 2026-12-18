@@ -3,11 +3,15 @@ mod joined;
 mod prom_scrape;
 mod worker_load_manager;
 
-use std::{collections::HashMap, sync::mpsc};
+use std::{
+    collections::HashMap,
+    sync::{atomic::AtomicUsize, mpsc},
+};
 
 use super::*;
 use crate::{
     common_proto as common,
+    connection::engine::{AdminAnswer, EngineConnection, HealthAnswer, LoadRecordStream},
     health::{manager::WorkerManager, overload::OverloadThresholds},
     identity::basic::{ConnectionMode, WorkerType},
     model_card::ModelCard,
@@ -18,7 +22,7 @@ use crate::{
     },
     worker::{
         EngineMemoryMetricsSnapshot, EngineQueueMetricsSnapshot, HealthCheckConfig, NamedValue,
-        WorkerStatus,
+        ProfileOptions, WorkerStatus,
     },
 };
 
@@ -5995,5 +5999,320 @@ async fn release_reservation_same_url_prefill_race_stops_regular_group() {
             .map(|s| s.interval),
         Some(Duration::from_secs(6))
     );
+    monitor.stop().await;
+}
+
+#[derive(Debug)]
+struct CountingLoadsConnection {
+    polls: Arc<AtomicUsize>,
+    answer: Result<WorkerLoadResponse, tonic::Code>,
+}
+
+impl CountingLoadsConnection {
+    fn answering(polls: Arc<AtomicUsize>, load: WorkerLoadResponse) -> Self {
+        Self {
+            polls,
+            answer: Ok(load),
+        }
+    }
+
+    fn failing(polls: Arc<AtomicUsize>, code: tonic::Code) -> Self {
+        Self {
+            polls,
+            answer: Err(code),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl EngineConnection for CountingLoadsConnection {
+    fn carries_admin_calls(&self) -> bool {
+        false
+    }
+
+    fn is_alive(&self) -> bool {
+        true
+    }
+
+    async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+        Err(tonic::Status::unimplemented("not scripted"))
+    }
+
+    async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+        self.polls.fetch_add(1, Ordering::SeqCst);
+        match &self.answer {
+            Ok(load) => Ok(load.clone()),
+            Err(code) => Err(tonic::Status::new(*code, "scripted load failure")),
+        }
+    }
+
+    async fn flush_cache(&self, _timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
+        Err(tonic::Status::unimplemented("not scripted"))
+    }
+
+    async fn start_profile(&self, _options: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
+        Err(tonic::Status::unimplemented("not scripted"))
+    }
+
+    async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+        Err(tonic::Status::unimplemented("not scripted"))
+    }
+
+    async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not scripted"))
+    }
+
+    async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not scripted"))
+    }
+
+    async fn subscribe_kv_events(
+        &self,
+        _start_seq: u64,
+    ) -> Result<tonic::Streaming<common::KvEventBatch>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not scripted"))
+    }
+
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+        Err(tonic::Status::unimplemented("not scripted"))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rebuild_during_grpc_replacement_gap_does_not_poll_retired_worker() {
+    let key = |model: &str| WorkerGroupKey {
+        model_id: model.to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Grpc,
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        30,
+        true,
+        false,
+    ));
+
+    let old_polls = Arc::new(AtomicUsize::new(0));
+    let old_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://gap-rep-grpc:9100")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m-alt"))
+            .engine_connection(CountingLoadsConnection::failing(
+                Arc::clone(&old_polls),
+                tonic::Code::Unavailable,
+            ))
+            .build(),
+    );
+    old_worker.set_status(WorkerStatus::Ready);
+    let id = registry.register(Arc::clone(&old_worker)).unwrap();
+
+    let new_polls = Arc::new(AtomicUsize::new(0));
+    let new_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://gap-rep-grpc:9100")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m-next"))
+            .engine_connection(CountingLoadsConnection::answering(
+                Arc::clone(&new_polls),
+                answer_of(0, 3),
+            ))
+            .build(),
+    );
+
+    let mut events_rx = registry.subscribe_monitor_events();
+    let (reached_rx, resume_tx) = registry.arm_before_model_deindex_pause();
+    let reg_thread = Arc::clone(&registry);
+    let id_thread = id.clone();
+    let new_thread = Arc::clone(&new_worker);
+    let handle = std::thread::spawn(move || assert!(reg_thread.replace(&id_thread, new_thread)));
+
+    reached_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("replacement paused before model deindex");
+
+    // Rebuild starts the still-indexed `m-alt` loop while `new_worker` is
+    // already the current handle sharing `old_worker`'s Ready runtime.
+    monitor.reconcile_from_registry();
+    assert!(monitor.group_handles.lock().contains_key(&key("m-alt")));
+
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+
+    liveness::sweep_with(
+        &new_worker,
+        Duration::ZERO,
+        Duration::from_secs(600),
+        Duration::from_secs(600),
+    );
+    let gap_polls = old_polls.load(Ordering::SeqCst);
+    let gap_transport_failed = new_worker
+        .runtime_state()
+        .unwrap()
+        .transport_failure_pending();
+    let gap_stall = new_worker.stall_reason();
+
+    resume_tx.send(()).expect("resume replacement");
+    handle.join().expect("replacement completes");
+
+    assert_eq!(
+        (gap_polls, gap_transport_failed, gap_stall),
+        (0, false, None),
+        "retired gRPC handle must not be polled or mark successor unreachable during replacement gap"
+    );
+
+    let replaced_event = events_rx.try_recv().expect("Replaced event emitted");
+    let (tx, rx) = broadcast::channel(4);
+    tx.send(replaced_event).unwrap();
+    drop(tx);
+    run_event_loop(Arc::downgrade(&monitor), rx).await;
+
+    assert!(!monitor.group_handles.lock().contains_key(&key("m-alt")));
+    assert!(monitor.group_handles.lock().contains_key(&key("m-next")));
+
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        new_polls.load(Ordering::SeqCst) >= 1,
+        "successor gRPC handle should be polled once m-next starts"
+    );
+    assert_eq!(new_worker.stall_reason(), None);
+    monitor.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn ask_joined_wakes_indexed_group_after_refresh_models_on_ready_promotion() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        60,
+        true,
+        false,
+    ));
+
+    let polls = Arc::new(AtomicUsize::new(0));
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://refresh-join:9100")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m-orig"))
+            .engine_connection(CountingLoadsConnection::answering(
+                Arc::clone(&polls),
+                answer_of(0, 4),
+            ))
+            .build(),
+    );
+    assert_eq!(worker.status(), WorkerStatus::Pending);
+    let id = registry.register(Arc::clone(&worker)).unwrap();
+
+    monitor.start_event_loop();
+    // Let the initial beat complete while the worker is still Pending.
+    tokio::time::advance(Duration::from_millis(10)).await;
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+
+    // Refresh cards away from the indexed group, then promote to Ready well
+    // before the 60s beat: `ask_joined` must wake `m-orig` from the index.
+    assert!(registry.refresh_models(&worker, vec![ModelCard::new("m-refreshed")]));
+    registry.transition_status(&id, WorkerStatus::Ready);
+
+    tokio::time::advance(Duration::from_millis(50)).await;
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+
+    assert!(
+        polls.load(Ordering::SeqCst) >= 1,
+        "Pending->Ready after refresh_models must wake indexed group m-orig before the next beat"
+    );
+    let snapshot = monitor.load_snapshot();
+    let sample = snapshot
+        .sample_for(&worker)
+        .expect("load sample published on join wake");
+    assert!(!sample.starting);
+    assert_eq!(sample.load.total_running_reqs(), 4);
+    monitor.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn batched_removal_and_replacement_of_refreshed_workers_reconcile_original_groups() {
+    let key = |model: &str| WorkerGroupKey {
+        model_id: model.to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
+    let make = |url: &str, model: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new(model))
+                .build(),
+        )
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        30,
+        true,
+        false,
+    ));
+
+    let worker_a = make("http://batch-a:8000", "m-orig");
+    let id_a = registry.register(Arc::clone(&worker_a)).unwrap();
+    monitor.reconcile_from_registry();
+    assert!(monitor.group_handles.lock().contains_key(&key("m-orig")));
+
+    assert!(registry.refresh_models(&worker_a, vec![ModelCard::new("m-new")]));
+    let mut events_rx = registry.subscribe_monitor_events();
+
+    let worker_b = make("http://batch-b:8000", "m-other");
+    let id_b = registry.batch_membership(2, || {
+        registry.remove(&id_a).unwrap();
+        registry.register(Arc::clone(&worker_b)).unwrap()
+    });
+
+    let (tx, rx) = broadcast::channel(8);
+    while let Ok(ev) = events_rx.try_recv() {
+        tx.send(ev).unwrap();
+    }
+    drop(tx);
+    run_event_loop(Arc::downgrade(&monitor), rx).await;
+
+    assert!(
+        !monitor.group_handles.lock().contains_key(&key("m-orig")),
+        "batched Removed must flush pre-unlink models and stop m-orig"
+    );
+    assert!(monitor.group_handles.lock().contains_key(&key("m-other")));
+
+    // Also pin batched Replaced flushing pre-unlink models for a refreshed worker.
+    assert!(registry.refresh_models(&worker_b, vec![ModelCard::new("m-stale")]));
+    let worker_c = make("http://batch-b:8000", "m-next");
+    registry.batch_membership(1, || {
+        assert!(registry.replace(&id_b, Arc::clone(&worker_c)));
+    });
+
+    let (tx, rx) = broadcast::channel(8);
+    while let Ok(ev) = events_rx.try_recv() {
+        tx.send(ev).unwrap();
+    }
+    drop(tx);
+    run_event_loop(Arc::downgrade(&monitor), rx).await;
+
+    assert!(
+        !monitor.group_handles.lock().contains_key(&key("m-other")),
+        "batched Replaced must flush pre-unlink models and stop m-other"
+    );
+    assert!(!monitor.group_handles.lock().contains_key(&key("m-stale")));
+    assert!(monitor.group_handles.lock().contains_key(&key("m-next")));
     monitor.stop().await;
 }
