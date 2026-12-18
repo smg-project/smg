@@ -8,27 +8,23 @@ use std::fmt::Write;
 
 use minijinja::{
     machinery::{
-        ast::{BinOpKind, Expr, Stmt},
+        ast::{BinOpKind, Expr},
         parse, WhitespaceConfig,
     },
     syntax::SyntaxConfig,
     Environment, Value,
 };
 
-use super::spelled_by_python;
+use super::{spelled_by_python, Nodes};
 
 const CONCAT_FILTER: &str = "__smg_cat";
 
 /// Registers only the internal emit-split filter when referenced by a lowered `"chat"` template.
 pub(super) fn register_filters(env: &mut Environment<'_>) {
-    let source = env
+    let needs_filter = env
         .get_template("chat")
-        .ok()
-        .map(|template| template.source().to_owned());
-    let Some(source) = source else {
-        return;
-    };
-    if source.contains(CONCAT_FILTER) {
+        .is_ok_and(|template| template.source().contains(CONCAT_FILTER));
+    if needs_filter {
         env.add_filter(CONCAT_FILTER, |value: Value| {
             if spelled_by_python(&value) {
                 Value::from(value.to_string())
@@ -39,67 +35,38 @@ pub(super) fn register_filters(env: &mut Environment<'_>) {
     }
 }
 
-/// Walks every `Stmt` variant explicitly (no wildcard arms), failing closed on unsupported blocks.
-fn collect_stmt<'a>(stmt: &'a Stmt<'a>, emits: &mut Vec<(usize, &'a Expr<'a>)>) -> bool {
-    let mut all = |stmts: &'a [Stmt<'a>]| stmts.iter().all(|child| collect_stmt(child, emits));
-    match stmt {
-        Stmt::Template(template) => all(&template.children),
-        Stmt::EmitExpr(emit) => {
-            if matches!(
-                &emit.expr,
-                Expr::BinOp(binop) if matches!(binop.op, BinOpKind::Concat)
-            ) {
-                emits.push((emit.span().start_offset as usize, &emit.expr));
-            }
-            true
-        }
-        Stmt::EmitRaw(_) | Stmt::Set(_) | Stmt::Continue(_) | Stmt::Break(_) => true,
-        Stmt::SetBlock(set_block) => all(&set_block.body),
-        Stmt::ForLoop(for_loop) if !for_loop.recursive => {
-            all(&for_loop.body) && all(&for_loop.else_body)
-        }
-        Stmt::IfCond(if_cond) => all(&if_cond.true_body) && all(&if_cond.false_body),
-        Stmt::Macro(macro_decl) => all(&macro_decl.body),
-        Stmt::FilterBlock(filter_block) => all(&filter_block.body),
-        Stmt::ForLoop(_)
-        | Stmt::AutoEscape(_)
-        | Stmt::WithBlock(_)
-        | Stmt::CallBlock(_)
-        | Stmt::Do(_)
-        | Stmt::Block(_)
-        | Stmt::Import(_)
-        | Stmt::FromImport(_)
-        | Stmt::Extends(_)
-        | Stmt::Include(_) => false,
-    }
-}
-
 enum Piece<'a> {
     Lit(String),
-    Expr(&'a str, Option<&'static str>),
+    Expr(&'a str),
 }
 
-/// Rewrites eligible `EmitExpr` `~` chains using an already-parsed AST.
-pub(super) fn split_emit_concats_from_ast(source: &str, ast: &Stmt<'_>) -> Option<String> {
-    rewrite_from_ast(source, ast).0
+struct EmitTag {
+    start: usize,
+    end: usize,
+    expr_start: usize,
+    expr_end: usize,
+    strip_open: bool,
+    strip_close: bool,
 }
 
-pub(super) fn rewrite_from_ast(source: &str, ast: &Stmt<'_>) -> (Option<String>, usize) {
+/// Rewrites eligible `EmitExpr` `~` chains collected by [`Nodes`], returning `(rewritten, count)`.
+pub(super) fn split_emit_concats_from_nodes(
+    source: &str,
+    nodes: &Nodes<'_>,
+) -> (Option<String>, usize) {
     #[cfg(test)]
     if DISABLE_FOR_TEST.with(std::cell::Cell::get) {
         return (None, 0);
     }
-    let mut emits = Vec::new();
-    if source.contains("__smg_") || !collect_stmt(ast, &mut emits) || emits.is_empty() {
+    if nodes.emit_split_blocked || source.contains("__smg_") || nodes.concat_emits.is_empty() {
         return (None, 0);
     }
     let mut edits = Vec::new();
-    for &(emit_start, expr) in &emits {
-        if let Some((start, end, strip_open, strip_close)) =
-            verify_emit_tag(source, emit_start, expr)
-        {
-            if let Some(pieces) = build_pieces(source, expr) {
-                edits.push((start, end, format_tag(strip_open, strip_close, &pieces)));
+    for &(emit_start, expr) in &nodes.concat_emits {
+        if let Some(tag) = verify_emit_tag(source, emit_start, expr) {
+            if let Some(pieces) = build_pieces(source, tag.expr_start, tag.expr_end, expr) {
+                let replacement = format_tag(tag.strip_open, tag.strip_close, &pieces);
+                edits.push((tag.start, tag.end, replacement));
             }
         }
     }
@@ -129,15 +96,11 @@ pub(super) fn split_emit_concats(source: &str) -> Option<String> {
     }
     parse(source, "chat", SyntaxConfig {}, WhitespaceConfig::default())
         .ok()
-        .and_then(|ast| split_emit_concats_from_ast(source, &ast))
+        .and_then(|ast| split_emit_concats_from_nodes(source, &Nodes::of(&ast)).0)
 }
 
-/// Verifies `emit` is single-line with no outer parens, returning tag bounds and strip flags.
-fn verify_emit_tag(
-    source: &str,
-    emit_start: usize,
-    expr: &Expr<'_>,
-) -> Option<(usize, usize, bool, bool)> {
+/// Verifies `emit` is single-line with no outer parens, returning tag and root expression bounds.
+fn verify_emit_tag(source: &str, emit_start: usize, expr: &Expr<'_>) -> Option<EmitTag> {
     let (expr_start, expr_end) = balanced_expr_bounds(source, expr)?;
     let head = source.get(emit_start..expr_start)?;
     if head.contains('\n') || source.get(expr_start..expr_end)?.contains('\n') {
@@ -149,10 +112,7 @@ fn verify_emit_tag(
         None if open.starts_with('+') => return None,
         None => (false, open),
     };
-    if !rest
-        .bytes()
-        .all(|byte| matches!(byte, b' ' | b'\t' | b'\r'))
-    {
+    if !rest.trim_start_matches([' ', '\t', '\r']).is_empty() {
         return None;
     }
     let tail = source[expr_end..].trim_start_matches([' ', '\t', '\r']);
@@ -162,7 +122,14 @@ fn verify_emit_tag(
         _ => return None,
     };
     let end = source.len() - tail.len() + close_len;
-    Some((emit_start, end, strip_open, strip_close))
+    Some(EmitTag {
+        start: emit_start,
+        end,
+        expr_start,
+        expr_end,
+        strip_open,
+        strip_close,
+    })
 }
 
 /// Computes `(start, end)` from `expr`'s leftmost child to its end, expanding over matched `(...)`.
@@ -198,7 +165,10 @@ fn raw_expr_bounds(expr: &Expr<'_>) -> (usize, usize) {
         Expr::GetItem(get_item) => Some(&get_item.expr),
         Expr::Slice(slice) => Some(&slice.expr),
         Expr::Call(call) => Some(&call.expr),
-        Expr::Var(_) | Expr::Const(_) | Expr::UnaryOp(_) | Expr::List(_) | Expr::Map(_) => None,
+        // `x is not t` is `UnaryOp(Not, Test)` spanned from `t`, so its operand starts before it;
+        // prefix `-x` and `not x` start at the operator so `min` preserves the operator.
+        Expr::UnaryOp(unary) => Some(&unary.expr),
+        Expr::Var(_) | Expr::Const(_) | Expr::List(_) | Expr::Map(_) => None,
     };
     if let Some(child) = left {
         start = start.min(raw_expr_bounds(child).0);
@@ -232,10 +202,12 @@ fn paren_imbalance(fragment: &str) -> (usize, usize) {
 
 fn push_operand<'a>(
     pieces: &mut Vec<Piece<'a>>,
+    ranges: &mut Vec<(usize, usize)>,
     source: &'a str,
     expr: &Expr<'_>,
-    guard_filter: &'static str,
 ) -> Option<()> {
+    let (start, end) = balanced_expr_bounds(source, expr)?;
+    ranges.push((start, end));
     if let Expr::Const(constant) = expr {
         if let Some(literal) = constant.value.as_str() {
             match pieces.last_mut() {
@@ -245,29 +217,66 @@ fn push_operand<'a>(
             return Some(());
         }
     }
-    let (start, end) = balanced_expr_bounds(source, expr)?;
-    pieces.push(Piece::Expr(source.get(start..end)?, Some(guard_filter)));
+    pieces.push(Piece::Expr(source.get(start..end)?));
     Some(())
 }
 
-fn push_concat<'a>(pieces: &mut Vec<Piece<'a>>, source: &'a str, expr: &Expr<'_>) -> Option<()> {
+fn push_concat<'a>(
+    pieces: &mut Vec<Piece<'a>>,
+    ranges: &mut Vec<(usize, usize)>,
+    source: &'a str,
+    expr: &Expr<'_>,
+) -> Option<()> {
     match expr {
         Expr::BinOp(binop) if matches!(binop.op, BinOpKind::Concat) => {
-            push_concat(pieces, source, &binop.left)?;
-            push_concat(pieces, source, &binop.right)
+            push_concat(pieces, ranges, source, &binop.left)?;
+            push_concat(pieces, ranges, source, &binop.right)
         }
-        _ => push_operand(pieces, source, expr, CONCAT_FILTER),
+        _ => push_operand(pieces, ranges, source, expr),
     }
 }
 
-fn build_pieces<'a>(source: &'a str, expr: &Expr<'_>) -> Option<Vec<Piece<'a>>> {
-    let Expr::BinOp(root) = expr else {
-        return None;
+/// Verifies every byte outside operand ranges holds only whitespace, parens, and one `~` per gap.
+fn verify_operand_gaps(
+    source: &str,
+    expr_start: usize,
+    expr_end: usize,
+    ranges: &[(usize, usize)],
+) -> bool {
+    let is_ws_or_paren = |byte: u8| matches!(byte, b' ' | b'\t' | b'\r' | b'(' | b')');
+    let (Some(&(first_start, _)), Some(&(_, last_end))) = (ranges.first(), ranges.last()) else {
+        return false;
     };
+    if expr_start > first_start
+        || last_end > expr_end
+        || !source[expr_start..first_start].bytes().all(is_ws_or_paren)
+        || !source[last_end..expr_end].bytes().all(is_ws_or_paren)
+    {
+        return false;
+    }
+    ranges.windows(2).all(|pair| {
+        let prev_end = pair[0].1;
+        let next_start = pair[1].0;
+        if prev_end > next_start {
+            return false;
+        }
+        let gap = &source[prev_end..next_start];
+        let tildes = gap.bytes().filter(|&byte| byte == b'~').count();
+        tildes == 1 && gap.bytes().all(|byte| byte == b'~' || is_ws_or_paren(byte))
+    })
+}
+
+fn build_pieces<'a>(
+    source: &'a str,
+    expr_start: usize,
+    expr_end: usize,
+    expr: &Expr<'_>,
+) -> Option<Vec<Piece<'a>>> {
     let mut pieces = Vec::new();
-    match root.op {
-        BinOpKind::Concat => push_concat(&mut pieces, source, expr)?,
-        _ => return None,
+    let mut ranges = Vec::new();
+    push_concat(&mut pieces, &mut ranges, source, expr)?;
+    if !verify_operand_gaps(source, expr_start, expr_end, &ranges) {
+        return None;
     }
     if pieces.len() > 1 {
         pieces.retain(|piece| !matches!(piece, Piece::Lit(literal) if literal.is_empty()));
@@ -302,8 +311,7 @@ fn format_tag(strip_open: bool, strip_close: bool, pieces: &[Piece<'_>]) -> Stri
                     ),
                 }
             }
-            Piece::Expr(raw, Some(filter)) => write!(out, "{open}({raw})|{filter}{close}"),
-            Piece::Expr(raw, None) => write!(out, "{open}({raw}){close}"),
+            Piece::Expr(raw) => write!(out, "{open}({raw})|{CONCAT_FILTER}{close}"),
         };
     }
     out

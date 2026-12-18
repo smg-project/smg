@@ -311,6 +311,10 @@ struct Nodes<'a> {
     /// `extends`, `import`, `from`), as the expression that names it (see
     /// `spells_its_templates`).
     templates: Vec<&'a Expr<'a>>,
+    /// Single-statement `~` concatenation `EmitExpr` nodes collected during the AST walk.
+    concat_emits: Vec<(usize, &'a Expr<'a>)>,
+    /// Whether any disallowed block or dynamic filter/test lookup blocks emit-split lowering.
+    emit_split_blocked: bool,
 }
 
 impl<'a> Nodes<'a> {
@@ -327,11 +331,37 @@ impl<'a> Nodes<'a> {
     }
 
     fn stmt(&mut self, stmt: &'a Stmt<'a>, macros: &mut Vec<&'a Macro<'a>>) {
+        if matches!(
+            stmt,
+            Stmt::WithBlock(_)
+                | Stmt::AutoEscape(_)
+                | Stmt::Block(_)
+                | Stmt::Import(_)
+                | Stmt::FromImport(_)
+                | Stmt::Extends(_)
+                | Stmt::Include(_)
+                | Stmt::CallBlock(_)
+                | Stmt::Do(_)
+        ) {
+            self.emit_split_blocked = true;
+        }
         match stmt {
             Stmt::Template(t) => self.stmts(&t.children, macros),
-            Stmt::EmitExpr(e) => self.expr(&e.expr),
+            Stmt::EmitExpr(e) => {
+                if matches!(
+                    &e.expr,
+                    Expr::BinOp(binop) if matches!(binop.op, BinOpKind::Concat)
+                ) {
+                    self.concat_emits
+                        .push((e.span().start_offset as usize, &e.expr));
+                }
+                self.expr(&e.expr);
+            }
             Stmt::EmitRaw(_) | Stmt::Continue(_) | Stmt::Break(_) => {}
             Stmt::ForLoop(fl) => {
+                if fl.recursive {
+                    self.emit_split_blocked = true;
+                }
                 self.loops.push((fl, macros.clone()));
                 self.expr(&fl.target);
                 self.expr(&fl.iter);
@@ -467,12 +497,21 @@ impl<'a> Nodes<'a> {
                 }
             }
             Expr::Filter(f) => {
+                if matches!(
+                    f.name,
+                    "map" | "select" | "reject" | "selectattr" | "rejectattr"
+                ) {
+                    self.emit_split_blocked = true;
+                }
                 if let Some(e) = &f.expr {
                     self.expr(e);
                 }
                 self.args(&f.args);
             }
             Expr::Test(t) => {
+                if t.name == "filter" {
+                    self.emit_split_blocked = true;
+                }
                 self.expr(&t.expr);
                 self.args(&t.args);
             }
@@ -992,7 +1031,7 @@ fn detect_all_with_ast(
     let namespaces = namespaces(&sets);
     let writes_built_constants =
         built_values_read_plainly(&ast, &computed_statements(sets).0, &namespaces);
-    let lowered = emit_split::split_emit_concats_from_ast(&template, &ast);
+    let lowered = emit_split::split_emit_concats_from_nodes(&template, &nodes).0;
     (
         content_format,
         think_in_prefill,
@@ -3112,7 +3151,13 @@ fn build_environment_with_lowered(
     let (compiled, was_lowered) = match lowered {
         Some(rewritten) => match env.add_template_owned("chat".to_owned(), rewritten) {
             Ok(()) => (Ok(()), true),
-            Err(_) => (env.add_template_owned("chat".to_owned(), template), false),
+            Err(error) => {
+                tracing::debug!(
+                    error = %error,
+                    "emit_split rewrite did not compile; using the template as written"
+                );
+                (env.add_template_owned("chat".to_owned(), template), false)
+            }
         },
         None => (env.add_template_owned("chat".to_owned(), template), false),
     };
