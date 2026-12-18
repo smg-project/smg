@@ -814,12 +814,12 @@ impl PushedFile {
             if row.is_placeholder || row.verdict_excluded || row.max_running_requests <= 0 {
                 return;
             }
+            confirmed &= limit.ceiling.is_some();
             // A conflicting rank contributes its original value to both sums.
             if !matches_width(sample) {
                 conflict = true;
                 continue;
             }
-            confirmed &= limit.ceiling.is_some();
             known &= limit.newest > 0;
             newest += i64::from(limit.newest);
             ceiling += i64::from(limit.ceiling.unwrap_or(row.max_running_requests));
@@ -827,21 +827,24 @@ impl PushedFile {
         }
         // With a conflicting peer, only a tied redistribution can establish
         // a baseline. An established one can cap, never raise, the subtotal.
-        if conflict && ((!confirmed && newest != incoming) || newest.min(ceiling) > incoming) {
+        if (!confirmed && conflict && newest != incoming)
+            || ((!confirmed || conflict) && newest.min(ceiling) > incoming)
+        {
             return;
         }
         // Choose one whole set of contributions. Per-rank minima would
         // turn a redistribution from [16, 4] to [4, 16] into eight slots.
         for (row, sample) in load.loads.iter_mut().zip(&mut self.samples) {
-            if !matches_width(sample) {
-                continue;
-            }
+            let matching = matches_width(sample);
             if let Some(limit) = &mut sample.pushed_limit {
-                if newest <= ceiling || limit.newest == 0 {
-                    row.max_running_requests = limit.newest;
-                } else if let Some(ceiling) = limit.ceiling {
-                    row.max_running_requests = ceiling;
+                if matching {
+                    if newest <= ceiling || limit.newest == 0 {
+                        row.max_running_requests = limit.newest;
+                    } else if let Some(ceiling) = limit.ceiling {
+                        row.max_running_requests = ceiling;
+                    }
                 }
+                // Remember the whole publication, including unchanged rows.
                 if known {
                     limit.ceiling = Some(row.max_running_requests);
                 }
@@ -1840,6 +1843,13 @@ impl<G: Generation> WorkerMonitor<G> {
                 if !newer && (leaving || !sample.unpublished) {
                     return !leaving;
                 }
+            }
+            // A push that won by receipt time may itself be a replay.
+            // Bound the next push by what this merge actually published.
+            if row.is_placeholder {
+                sample.pushed_limit = None;
+            } else if let Some(limit) = &mut sample.pushed_limit {
+                limit.ceiling = Some(row.max_running_requests);
             }
             sample.unpublished = false;
             row.verdict_excluded = sample.verdict_excluded;

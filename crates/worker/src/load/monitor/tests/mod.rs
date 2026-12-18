@@ -624,14 +624,62 @@ async fn a_grpc_replay_does_not_promote_a_stale_limit_in_a_lower_total() {
 
 #[tokio::test]
 async fn a_grpc_replay_of_a_tied_redistribution_is_repeatable() {
+    for flush in [false, true] {
+        let (monitor, worker) = window_worker();
+        let at = Instant::now();
+        push_window(&monitor, &worker, at, 50, &[4, 16]);
+        if flush {
+            check_window(&monitor, &worker, 20);
+        }
+        monitor.apply_pushed_load(&worker, 1, &window_record(3, 16, 25), at);
+        for _ in 0..2 {
+            push_window(&monitor, &worker, at, 100, &[16, 4]);
+            check_window(&monitor, &worker, 20);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_grpc_replay_cannot_combine_partial_confirmations() {
     let (monitor, worker) = window_worker();
     let at = Instant::now();
-    push_window(&monitor, &worker, at, 50, &[4, 16]);
-    monitor.apply_pushed_load(&worker, 1, &window_record(3, 16, 25), at);
-    for _ in 0..2 {
-        push_window(&monitor, &worker, at, 100, &[16, 4]);
-        check_window(&monitor, &worker, 20);
+    for (rank, width, limit, age) in [(0, 2, 16, 50), (0, 1, 4, 100), (1, 2, 16, 0)] {
+        monitor.apply_pushed_load(&worker, rank, &window_record(width, limit, age), at);
     }
+    check_window(&monitor, &worker, 20);
+    push_window(&monitor, &worker, at, 150, &[16, 4]);
+    check_window(&monitor, &worker, 20);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_published_by_a_poll_keeps_the_lower_limit() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() + Duration::from_secs(1);
+    push_window(&monitor, &worker, at, 0, &[16]);
+    check_window(&monitor, &worker, 16);
+    push_window(&monitor, &worker, at, 50, &[4]);
+    poll_window(&monitor, &worker, 1, &[(0, 4)]);
+    assert_eq!(worker.max_running_requests(), Some(4));
+    push_window(&monitor, &worker, at, 50, &[4]);
+    check_window(&monitor, &worker, 4);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_after_a_polled_placeholder_drops_the_old_limit() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() - Duration::from_secs(1);
+    push_window(&monitor, &worker, at, 0, &[16, 4]);
+    check_window(&monitor, &worker, 20);
+    monitor.apply_pushed_load(
+        &worker,
+        0,
+        &window_record(0, 0, 3000),
+        at + Duration::from_secs(2),
+    );
+    monitor.flush_pushed();
+    poll_window(&monitor, &worker, 2, &[(0, 4), (1, 8)]);
+    push_window(&monitor, &worker, at, 50, &[4, 8]);
+    check_window(&monitor, &worker, 12);
 }
 
 #[tokio::test]
