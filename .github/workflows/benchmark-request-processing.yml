@@ -55,9 +55,15 @@ permissions:
   contents: read
 
 jobs:
+  comment-only:
+    uses: ./.github/workflows/_comment-only.yml
+
   benchmark:
     name: Request Processing
-    if: github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true'
+    needs: comment-only
+    if: >-
+      !cancelled() && needs.comment-only.outputs.comment-only != 'true'
+      && (github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true')
     runs-on: ubuntu-latest
     env:
       # Every bench binary of this job, the gate's pair and the summary run's,
