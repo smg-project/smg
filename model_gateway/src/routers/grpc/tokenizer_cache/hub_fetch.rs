@@ -11,22 +11,17 @@ use std::{
     time::Duration,
 };
 
-/// How many times a GET the hub rate-limits (HTTP 429) is sent, waiting between
-/// tries what the answer says ([`rate_limit_wait`]): a run on a cold cache fetches
-/// a few files of several hundred models without a token, more than the hub
-/// serves one address in one window.
+/// Tries at a GET the hub rate-limits (HTTP 429), waiting as the answer says ([`rate_limit_wait`]):
+/// a cold-cache run without a token fetches more than the hub serves one address per window.
 pub const RATE_LIMITED_TRIES: u32 = 6;
 /// The hub's rate-limit window (`ratelimit-policy: "fixed window";...;w=300`):
 /// the longest wait between two tries.
 pub const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(300);
-/// How many times a GET that broke below HTTP (no connection, a timeout, the
-/// request or the body cut short: `error sending request`, `error decoding
-/// response body`) is sent again: a run on a cold cache opens thousands of
-/// connections, and the hub breaks some of them for several seconds running.
+/// Retries of a GET that broke below HTTP (no connection, timeout, request or body cut short):
+/// a cold-cache run opens thousands of connections, and the hub breaks some for seconds running.
 pub const TRANSPORT_ERROR_RETRIES: u32 = 6;
-/// The wait before the first of those, doubled before each later one up to
-/// [`TRANSPORT_ERROR_LONGEST_WAIT`] (1, 2, 4, 8, 8, 8 s): 31 seconds of waiting
-/// at most for a GET that never lands.
+/// The wait before the first retry, doubled each time up to [`TRANSPORT_ERROR_LONGEST_WAIT`]
+/// (1, 2, 4, 8, 8, 8 s): 31 seconds at most for a GET that never lands.
 pub const TRANSPORT_ERROR_WAIT: Duration = Duration::from_secs(1);
 /// The longest wait between two tries of a GET that broke below HTTP.
 pub const TRANSPORT_ERROR_LONGEST_WAIT: Duration = Duration::from_secs(8);
@@ -68,10 +63,9 @@ fn attempt(client: &reqwest::blocking::Client, url: &str) -> reqwest::Result<Att
     Ok(Attempt::Answered(Answer { status, body }))
 }
 
-/// Whether a GET failed below HTTP: no connection, a timeout, the request or
-/// the body cut short. A malformed URL or a redirect loop is not sent again.
-/// Every such error is sent again; [`answered`] tells a caller afterwards
-/// whether the hub ever answered.
+/// Whether a GET failed below HTTP: no connection, a timeout, the request or the body cut short.
+/// Every such error is sent again; a malformed URL or a redirect loop is not. [`answered`] tells
+/// a caller afterwards whether the hub ever answered.
 fn is_transport_error(error: &reqwest::Error) -> bool {
     error.is_connect()
         || error.is_timeout()
