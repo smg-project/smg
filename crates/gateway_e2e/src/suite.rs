@@ -26,6 +26,7 @@ use crate::{
     files::{self, new_folder},
     http, invariants,
     script::{self, Seen},
+    trace,
 };
 
 /// How long one cell may take, from the start of its bed to its last check.
@@ -550,18 +551,60 @@ async fn findings(
     files::make_way(&dir.join(SEEN_FILE))?;
     let mut bed =
         Bed::start_reporting(cell, &settings.programs, dir, client, cleanup_errors).await?;
-    let seen = script::run(&cell.cell, &mut bed, client).await;
-    let findings = match seen.and_then(|seen| write_seen(dir, &seen).map(|()| seen)) {
-        Ok(seen) => {
-            let fill = |text: &str| script::fill(text, None, &bed);
-            let mut findings = expect::check(&cell.cell.expect, &seen, &fill);
-            findings.extend(invariants::check(cell, &seen, &bed, client).await);
-            Ok(findings)
-        }
-        Err(error) => Err(error),
-    };
+    let findings = run_on_bed(cell, &mut bed, dir, client).await;
     bed.stop().await;
     findings
+}
+
+/// Runs `cell`'s script and checks on an already started `bed`, writing `seen.json`
+/// even when the script fails.
+async fn run_on_bed(
+    cell: &Loaded,
+    bed: &mut Bed,
+    dir: &Path,
+    client: &Client,
+) -> Result<Vec<String>> {
+    let (mut seen, ran) = script::run_to_end(&cell.cell, bed, client).await;
+    match ran {
+        Ok(()) => {
+            write_seen(dir, &seen)?;
+            let fill = |text: &str| script::fill(text, None, bed);
+            let mut findings = expect::check(&cell.cell.expect, &seen, &fill);
+            let (invariant_findings, at_rest) =
+                invariants::check_with_page(cell, &seen, bed, client).await;
+            findings.extend(invariant_findings);
+            let gateway_names = cell.cell.gateway_names();
+            let first_gateway = gateway_names.first().map_or("gateway", String::as_str);
+            let pages: Vec<(&str, &[crate::metrics::Sample])> = match at_rest.as_deref() {
+                Some(pages) => pages
+                    .iter()
+                    .map(|(name, page)| (name.as_str(), page.as_slice()))
+                    .collect(),
+                None if seen.gateways.is_empty() => {
+                    vec![(first_gateway, seen.metrics.as_slice())]
+                }
+                None => seen
+                    .gateways
+                    .iter()
+                    .filter_map(|name| seen.page(name).map(|page| (name.as_str(), page)))
+                    .collect(),
+            };
+            let (trace, trace_findings) =
+                trace::check(cell, &seen.receipts, bed, client, &pages).await;
+            findings.extend(trace_findings);
+            if trace.is_some() {
+                seen.trace = trace;
+                write_seen(dir, &seen)?;
+            }
+            Ok(findings)
+        }
+        Err(error) => match write_seen(dir, &seen) {
+            Ok(()) => Err(error),
+            Err(why) => Err(anyhow!(
+                "{error:#}; also failed to write {SEEN_FILE}: {why:#}"
+            )),
+        },
+    }
 }
 
 /// Writes what the run saw into the cell's run folder, for a reader of a
