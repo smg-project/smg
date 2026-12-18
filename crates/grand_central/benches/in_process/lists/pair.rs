@@ -57,7 +57,7 @@ use smg_worker::{
 use super::{
     conversations, encode, end_tokens, handed, labelled, lend, mix, place, plain, preset,
     published, reports, ruled, signals, stretch, Cell, Host, Run, Shadowed, Stated, CALLER_WARM,
-    MODEL, RING,
+    MODEL, RING, RUNTIMES,
 };
 
 /// Name the first worker on each side via the hash ring's header. Compare the same cell
@@ -910,13 +910,17 @@ pub(super) fn runs(run: &Run) -> bool {
         capacities > 0 || (run.refused == Refused::No && !run.flips && run.cell.caller.is_none()),
         "--no-capacity closing every prefill measures its own refusal and cannot combine with --refused, --flips or conversations"
     );
+    let demands = request(0).constraints.demands;
+    let runtimes = RUNTIMES.load(Ordering::Relaxed);
     let admits_open_prefill = (0..capacities).any(|at| {
         let by_rule = match run.entry.as_str() {
             ruled::HELD => at + 1 == prefills.len(),
             ruled::BUT_FIRST | ruled::BUT_FIRST_KEPT => at != 0,
             _ => true,
         };
-        by_rule && (run.labels == 0 || at.is_multiple_of(run.labels))
+        let by_runtime = demands.runtime == 0
+            || (runtimes != 0 && 1 + (at as u32) % runtimes == demands.runtime);
+        by_rule && (run.labels == 0 || at.is_multiple_of(run.labels)) && by_runtime
     });
     assert!(
         no_capacity == 0 || capacities == 0 || admits_open_prefill,
@@ -975,7 +979,7 @@ pub(super) fn runs(run: &Run) -> bool {
         } else {
             run.refused
         },
-        demands: request(0).constraints.demands,
+        demands,
         idle_out: rule.map(|rule| {
             let ends = u64::from(rule.ttl_s) + u64::from(rule.sweep_s);
             Duration::from_secs(ends + 1)
