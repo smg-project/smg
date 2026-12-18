@@ -118,9 +118,9 @@ async fn load_tokenizer_of_import(
         .is_some_and(|r| !r.inferred_from_model_id)
     };
     match context.tokenizer_registry.provenance_of(model_id) {
-        Some(TokenizerProvenance::Explicit) => return,
         Some(TokenizerProvenance::WorkerInferred) if !allow_supersede || !is_explicit() => return,
         Some(TokenizerProvenance::WorkerInferred) | None => {}
+        Some(_) => return,
     }
     let Some(job_queue) = context.worker_job_queue.get() else {
         return;
@@ -135,7 +135,15 @@ async fn load_tokenizer_of_import(
         Some(path) if tokio::fs::try_exists(&path).await.unwrap_or(false) => Some(path),
         card => context.router_config.chat_template.clone().or(card),
     };
-    submit_tokenizer_job(context, job_queue, model_id, &spec.labels, chat_template).await;
+    submit_tokenizer_job(
+        context,
+        job_queue,
+        model_id,
+        &spec.labels,
+        chat_template,
+        allow_supersede,
+    )
+    .await;
 }
 
 #[cfg(test)]

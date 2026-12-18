@@ -68,6 +68,9 @@ pub struct TokenizerConfigRequest {
     /// Set by worker registration when `source` came from the inferred `model_id` fallback.
     #[serde(skip)]
     pub inferred_from_model_id: bool,
+    /// Set when an explicit load may supersede an existing `WorkerInferred` entry.
+    #[serde(skip)]
+    pub supersede_inferred: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -265,15 +268,17 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
             TokenizerProvenance::Explicit
         };
 
+        let supersede = config.supersede_inferred;
+
         let result = app_context
             .tokenizer_registry
-            .load_with_provenance(&id, &name, &source, provenance, || {
+            .load_with_provenance(&id, &name, &source, provenance, supersede, || {
                 let source = source.clone();
                 let chat_template = chat_template.clone();
                 let cache_cfg = cache_config.clone();
-                let app_context = Arc::clone(&app_context);
-                let id = id.clone();
+                let app_context = app_context.clone();
                 let name = name.clone();
+                let id = id.clone();
                 async move {
                     let tokenizer = load_tokenizer(
                         &app_context,
@@ -447,6 +452,7 @@ fn note_load_outcome(
                 name, id
             );
         }
+        _ => {}
     }
 
     Ok(vocab_size)
@@ -568,11 +574,18 @@ fn tokenizer_worker_key(worker: &dyn Worker) -> TokenizerWorkerKey {
 /// runtime, and effective dial authentication (all identically configured DP ranks of one engine
 /// dial the same address with a rankless `GetTokenizer` request).
 /// A newly registered worker can serve its tokenizer before health checks promote it.
-fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn Worker>> {
+fn tokenizer_workers(
+    registry: &WorkerRegistry,
+    model_id: &str,
+    matching_source: Option<&str>,
+) -> Vec<Arc<dyn Worker>> {
     let mut ready = Vec::new();
     let mut pending = Vec::new();
     for worker in registry.get_by_model(model_id).iter() {
         if *worker.connection_mode() != ConnectionMode::Grpc {
+            continue;
+        }
+        if matching_source.is_some_and(|s| !worker_matches_explicit_source(worker.as_ref(), s)) {
             continue;
         }
         match worker.status() {
@@ -600,10 +613,7 @@ async fn fetch_tokenizer_from_worker(
     chat_template_path: Option<&str>,
     matching_source: Option<&str>,
 ) -> Result<Arc<dyn Tokenizer>, String> {
-    let mut workers = tokenizer_workers(&app_context.worker_registry, model_id);
-    if let Some(source) = matching_source {
-        workers.retain(|w| worker_matches_explicit_source(w.as_ref(), source));
-    }
+    let workers = tokenizer_workers(&app_context.worker_registry, model_id, matching_source);
 
     if workers.is_empty() {
         return Err(format!(

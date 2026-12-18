@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use llm_tokenizer::chat_template::ChatTemplateParams;
+use llm_tokenizer::{chat_template::ChatTemplateParams, TokenizerProvenance};
 use openai_protocol::model_card::ModelCard;
 use smg_worker::{
     identity::basic::ConnectionMode,
@@ -116,14 +116,9 @@ async fn imported_worker_replacement_does_not_supersede_inferred_entry() {
         &[("model_id", inferred_path)],
     );
     run_tokenizer_job(&app_context, wait_for_job(&mut next_job).await).await;
-    assert_eq!(
-        app_context
-            .tokenizer_registry
-            .get_by_name("m")
-            .unwrap()
-            .source,
-        inferred_path
-    );
+    let inferred_entry = app_context.tokenizer_registry.get_by_name("m").unwrap();
+    let inferred_id = inferred_entry.id.clone();
+    assert_eq!(inferred_entry.source, inferred_path);
 
     // Replacing w1 in place with an explicit tokenizer_path must not supersede m's entry;
     // follow with a sentinel registration on another model so we observe broadcast order.
@@ -163,6 +158,30 @@ async fn imported_worker_replacement_does_not_supersede_inferred_entry() {
         inferred_path
     );
 
+    // A newly registered imported worker for m with explicit tokenizer_path supersedes m while
+    // m's WorkerInferred entry is still live (tests allow_supersede = true on Registered).
+    assert_eq!(
+        app_context.tokenizer_registry.provenance_of("m"),
+        Some(TokenizerProvenance::WorkerInferred)
+    );
+    import_remote_worker(
+        &app_context,
+        "w2",
+        "grpc://127.0.0.1:9002",
+        "m",
+        1,
+        &[("tokenizer_path", explicit_path)],
+    );
+    run_tokenizer_job(&app_context, wait_for_job(&mut next_job).await).await;
+    let entry = app_context.tokenizer_registry.get_by_name("m").unwrap();
+    assert_eq!(entry.source, explicit_path);
+    assert_eq!(render_user_hi(entry.tokenizer.as_ref()), "from-explicit");
+    assert_eq!(
+        app_context.tokenizer_registry.provenance_of("m"),
+        Some(TokenizerProvenance::Explicit)
+    );
+    assert!(!app_context.tokenizer_registry.contains_id(&inferred_id));
+
     // Replacing w1 onto an unseeded model still loads that model's tokenizer.
     import_remote_worker(
         &app_context,
@@ -186,20 +205,6 @@ async fn imported_worker_replacement_does_not_supersede_inferred_entry() {
             .source,
         explicit_path
     );
-
-    // A newly registered imported worker for m with explicit tokenizer_path supersedes m.
-    import_remote_worker(
-        &app_context,
-        "w2",
-        "grpc://127.0.0.1:9002",
-        "m",
-        1,
-        &[("tokenizer_path", explicit_path)],
-    );
-    run_tokenizer_job(&app_context, wait_for_job(&mut next_job).await).await;
-    let entry = app_context.tokenizer_registry.get_by_name("m").unwrap();
-    assert_eq!(entry.source, explicit_path);
-    assert_eq!(render_user_hi(entry.tokenizer.as_ref()), "from-explicit");
 }
 
 #[tokio::test]
@@ -388,5 +393,66 @@ async fn imported_worker_events_skip_inferred_and_protect_explicit_entries() {
     assert!(
         next_job().is_none(),
         "import must not submit a job when an explicit entry is already registered"
+    );
+}
+
+#[tokio::test]
+async fn imported_replacement_queued_while_inferred_load_is_in_flight_does_not_supersede() {
+    let dir_inferred = tokenizer_dir_with_template("from-inferred");
+    let dir_explicit = tokenizer_dir_with_template("from-explicit");
+    let inferred_path = dir_inferred.path().to_str().unwrap();
+    let explicit_path = dir_explicit.path().to_str().unwrap();
+
+    let app_context = app_context_for_tests(
+        RouterConfig::builder()
+            .round_robin_policy()
+            .build_unchecked(),
+        Arc::new(WorkerRegistry::new()),
+    );
+    let (queue, mut next_job) = QueueTest::recording(&app_context);
+    app_context.worker_job_queue.set(queue).ok();
+
+    import_remote_worker(
+        &app_context,
+        "w1",
+        "grpc://127.0.0.1:9005",
+        "m",
+        1,
+        &[("model_id", inferred_path)],
+    );
+    let wid1 = app_context
+        .worker_registry
+        .get_id_by_url("grpc://127.0.0.1:9005")
+        .unwrap();
+    let w1 = app_context.worker_registry.get(&wid1).unwrap();
+    load_tokenizer_of_import(&app_context, &wid1, &w1, true).await;
+    let inferred_job = next_job().expect("inferred job queued");
+
+    // While the inferred load has not published yet, the peer receives Replaced with an explicit path.
+    import_remote_worker(
+        &app_context,
+        "w1",
+        "grpc://127.0.0.1:9005",
+        "m",
+        2,
+        &[
+            ("model_id", inferred_path),
+            ("tokenizer_path", explicit_path),
+        ],
+    );
+    let w1_v2 = app_context.worker_registry.get(&wid1).unwrap();
+    load_tokenizer_of_import(&app_context, &wid1, &w1_v2, false).await;
+    let replacement_job = next_job().expect("replacement job queued while registry is empty");
+
+    // Inferred finishes first, then the queued replacement runs; it must end AlreadyExists.
+    run_tokenizer_job(&app_context, inferred_job).await;
+    run_tokenizer_job(&app_context, replacement_job).await;
+
+    let entry = app_context.tokenizer_registry.get_by_name("m").unwrap();
+    assert_eq!(entry.source, inferred_path);
+    assert_eq!(render_user_hi(entry.tokenizer.as_ref()), "from-inferred");
+    assert_eq!(
+        app_context.tokenizer_registry.provenance_of("m"),
+        Some(TokenizerProvenance::WorkerInferred)
     );
 }

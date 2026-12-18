@@ -354,6 +354,7 @@ async fn an_operator_post_supersedes_a_worker_inferred_entry_and_then_rejects_du
             "inferred-model",
             "/inferred/source",
             TokenizerProvenance::WorkerInferred,
+            false,
             || async { Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>) },
         )
         .await

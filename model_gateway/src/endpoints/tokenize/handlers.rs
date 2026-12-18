@@ -224,9 +224,10 @@ pub async fn add_tokenizer(context: &Arc<AppContext>, request: AddTokenizerReque
         );
     }
 
-    if let Some((entry, TokenizerProvenance::Explicit)) = context
+    if let Some((entry, _)) = context
         .tokenizer_registry
         .get_by_name_with_provenance(&request.name)
+        .filter(|(_, provenance)| *provenance != TokenizerProvenance::WorkerInferred)
     {
         return refusal(
             StatusCode::CONFLICT,
@@ -259,6 +260,7 @@ pub async fn add_tokenizer(context: &Arc<AppContext>, request: AddTokenizerReque
         fail_on_duplicate: true,
         for_worker: false,
         inferred_from_model_id: false,
+        supersede_inferred: true,
     };
 
     let job = Job::AddTokenizer {

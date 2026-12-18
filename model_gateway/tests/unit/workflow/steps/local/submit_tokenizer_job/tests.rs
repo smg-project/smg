@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use llm_multimodal::PreProcessorConfig;
-use llm_tokenizer::chat_template::ChatTemplateParams;
+use llm_tokenizer::{chat_template::ChatTemplateParams, TokenizerProvenance};
 use openai_protocol::model_card::ModelCard;
 use smg_worker::{
     identity::basic::{ConnectionMode, Worker},
@@ -172,6 +172,7 @@ async fn explicit_worker_source_supersedes_inferred_model_id_entry() {
         "m",
         &labels_of(&[("model_id", inferred_path)]),
         None,
+        true,
     )
     .await;
     run_submitted_tokenizer_job(&app_context, next_job().expect("inferred job submitted")).await;
@@ -206,6 +207,7 @@ async fn explicit_worker_source_supersedes_inferred_model_id_entry() {
             ("tokenizer_path", explicit_path),
         ]),
         None,
+        true,
     )
     .await;
     run_submitted_tokenizer_job(&app_context, next_job().expect("explicit job submitted")).await;
@@ -235,6 +237,7 @@ async fn explicit_worker_source_supersedes_inferred_model_id_entry() {
         "m",
         &labels_of(&[("model_id", inferred_path)]),
         None,
+        true,
     )
     .await;
     run_submitted_tokenizer_job(&app_context, next_job().expect("job submitted")).await;
@@ -280,6 +283,7 @@ async fn explicit_worker_source_does_not_supersede_startup_or_operator_entry() {
                 fail_on_duplicate: false,
                 for_worker: false,
                 inferred_from_model_id: false,
+                supersede_inferred: true,
             }),
         },
     )
@@ -292,6 +296,7 @@ async fn explicit_worker_source_does_not_supersede_startup_or_operator_entry() {
         "m",
         &labels_of(&[("tokenizer_path", worker_path)]),
         None,
+        true,
     )
     .await;
     run_submitted_tokenizer_job(&app_context, next_job().expect("worker job submitted")).await;
@@ -333,6 +338,7 @@ async fn replace_by_id_does_not_supersede_existing_inferred_entry() {
         "m",
         &labels_of(&[("model_id", inferred_path)]),
         None,
+        true,
     )
     .await;
     run_submitted_tokenizer_job(&app_context, next_job().expect("inferred job submitted")).await;
@@ -345,7 +351,7 @@ async fn replace_by_id_does_not_supersede_existing_inferred_entry() {
         inferred_path
     );
 
-    // PUT /workers/{id} (ReplaceById) on the same model must not submit a superseding job.
+    // PUT /workers/{id} (ReplaceById) on the same model submits a non-superseding job.
     let mut data = create_worker_workflow_data(
         WorkerSpec::new("grpc://127.0.0.1:8003"),
         WorkerRegistrationMode::ReplaceById {
@@ -367,18 +373,35 @@ async fn replace_by_id_does_not_supersede_existing_inferred_entry() {
         SubmitTokenizerJobStep.execute(&mut step_ctx).await.unwrap(),
         StepResult::Success
     );
-    assert!(
-        next_job().is_none(),
-        "ReplaceById must not submit a superseding job when m already has a tokenizer"
+    let replacement_job = next_job().expect("ReplaceById submits a non-superseding job");
+    let Job::AddTokenizer { config } = &replacement_job else {
+        panic!("expected Job::AddTokenizer");
+    };
+    assert!(!config.supersede_inferred);
+    run_submitted_tokenizer_job(&app_context, replacement_job).await;
+    assert_eq!(
+        app_context
+            .tokenizer_registry
+            .get_by_name("m")
+            .unwrap()
+            .source,
+        inferred_path
+    );
+    assert_eq!(
+        app_context.tokenizer_registry.provenance_of("m"),
+        Some(TokenizerProvenance::WorkerInferred)
     );
 
-    // ReplaceById switching to an unseeded model still submits its tokenizer job.
+    // ReplaceById switching to an unseeded model still loads its tokenizer.
     let worker_m2: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://127.0.0.1:8003")
             .model(ModelCard::new("m2"))
             .connection_mode(ConnectionMode::Grpc)
             .build(),
     );
+    app_context
+        .worker_registry
+        .register_or_replace_clearing_drain(Arc::clone(&worker_m2));
     let mut data_m2 = create_worker_workflow_data(
         WorkerSpec::new("grpc://127.0.0.1:8003"),
         WorkerRegistrationMode::ReplaceById {
@@ -400,9 +423,166 @@ async fn replace_by_id_does_not_supersede_existing_inferred_entry() {
             .unwrap(),
         StepResult::Success
     );
-    let Job::AddTokenizer { config } = next_job().expect("ReplaceById loads unseeded model") else {
+    let job_m2 = next_job().expect("ReplaceById loads unseeded model");
+    let Job::AddTokenizer { config } = &job_m2 else {
         panic!("expected Job::AddTokenizer");
     };
     assert_eq!(config.name, "m2");
     assert_eq!(config.source, explicit_path);
+    assert!(!config.supersede_inferred);
+    run_submitted_tokenizer_job(&app_context, job_m2).await;
+    assert_eq!(
+        app_context
+            .tokenizer_registry
+            .get_by_name("m2")
+            .unwrap()
+            .source,
+        explicit_path
+    );
+}
+
+#[tokio::test]
+async fn replace_by_id_submitted_while_inferred_load_is_queued_does_not_supersede() {
+    let dir_inferred = tokenizer_dir_with_template("from-inferred");
+    let dir_explicit = tokenizer_dir_with_template("from-explicit");
+    let inferred_path = dir_inferred.path().to_str().unwrap();
+    let explicit_path = dir_explicit.path().to_str().unwrap();
+
+    let workers = WorkerRegistry::new();
+    let worker_m: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:8004")
+            .model(ModelCard::new("m"))
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    let worker_id = workers.register(Arc::clone(&worker_m)).unwrap();
+    let app_context = app_context_for_tests(
+        RouterConfig::builder()
+            .round_robin_policy()
+            .build_unchecked(),
+        Arc::new(workers),
+    );
+    let (queue, mut next_job) = QueueTest::recording(&app_context);
+    app_context.worker_job_queue.set(queue).ok();
+
+    submit_tokenizer_job(
+        &app_context,
+        app_context.worker_job_queue.get().unwrap(),
+        "m",
+        &labels_of(&[("model_id", inferred_path)]),
+        None,
+        true,
+    )
+    .await;
+    let inferred_job = next_job().expect("inferred job queued");
+
+    // ReplaceById submits while the inferred load has not published yet.
+    let mut data = create_worker_workflow_data(
+        WorkerSpec::new("grpc://127.0.0.1:8004"),
+        WorkerRegistrationMode::ReplaceById {
+            worker_id: worker_id.as_str().to_string(),
+            expected_revision: 1,
+        },
+        Arc::clone(&app_context),
+        WorkerJobAsker::Api,
+    );
+    data.worker_kind = Some(WorkerKind::Local);
+    data.connection_mode = Some(ConnectionMode::Grpc);
+    data.actual_workers = Some(vec![Arc::clone(&worker_m)]);
+    data.final_labels = labels_of(&[
+        ("model_id", inferred_path),
+        ("tokenizer_path", explicit_path),
+    ]);
+    let mut step_ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        SubmitTokenizerJobStep.execute(&mut step_ctx).await.unwrap(),
+        StepResult::Success
+    );
+    let replacement_job = next_job().expect("replacement job queued while registry is empty");
+
+    run_submitted_tokenizer_job(&app_context, inferred_job).await;
+    run_submitted_tokenizer_job(&app_context, replacement_job).await;
+
+    let entry = app_context.tokenizer_registry.get_by_name("m").unwrap();
+    assert_eq!(entry.source, inferred_path);
+    assert_eq!(render_user_hi(entry.tokenizer.as_ref()), "from-inferred");
+    assert_eq!(
+        app_context.tokenizer_registry.provenance_of("m"),
+        Some(TokenizerProvenance::WorkerInferred)
+    );
+}
+
+#[tokio::test]
+async fn in_place_upsert_does_not_supersede_inferred_entry() {
+    let dir_inferred = tokenizer_dir_with_template("from-inferred");
+    let dir_explicit = tokenizer_dir_with_template("from-explicit");
+    let inferred_path = dir_inferred.path().to_str().unwrap();
+    let explicit_path = dir_explicit.path().to_str().unwrap();
+
+    let workers = WorkerRegistry::new();
+    let w1: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:8005")
+            .model(ModelCard::new("m"))
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    workers.register(w1).unwrap();
+    let w2: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:8005")
+            .model(ModelCard::new("m"))
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    workers.register_or_replace_clearing_drain(Arc::clone(&w2));
+    assert!(w2.revision() > 0, "in-place upsert bumps revision");
+
+    let app_context = app_context_for_tests(
+        RouterConfig::builder()
+            .round_robin_policy()
+            .build_unchecked(),
+        Arc::new(workers),
+    );
+    let (queue, mut next_job) = QueueTest::recording(&app_context);
+    app_context.worker_job_queue.set(queue).ok();
+
+    submit_tokenizer_job(
+        &app_context,
+        app_context.worker_job_queue.get().unwrap(),
+        "m",
+        &labels_of(&[("model_id", inferred_path)]),
+        None,
+        true,
+    )
+    .await;
+    let inferred_job = next_job().expect("inferred job queued");
+
+    let mut data = create_worker_workflow_data(
+        WorkerSpec::new("grpc://127.0.0.1:8005"),
+        WorkerRegistrationMode::Upsert,
+        Arc::clone(&app_context),
+        WorkerJobAsker::Discovery,
+    );
+    data.worker_kind = Some(WorkerKind::Local);
+    data.connection_mode = Some(ConnectionMode::Grpc);
+    data.actual_workers = Some(vec![w2]);
+    data.final_labels = labels_of(&[
+        ("model_id", inferred_path),
+        ("tokenizer_path", explicit_path),
+    ]);
+    let mut step_ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        SubmitTokenizerJobStep.execute(&mut step_ctx).await.unwrap(),
+        StepResult::Success
+    );
+    let replacement_job = next_job().expect("upsert job queued");
+
+    run_submitted_tokenizer_job(&app_context, inferred_job).await;
+    run_submitted_tokenizer_job(&app_context, replacement_job).await;
+
+    let entry = app_context.tokenizer_registry.get_by_name("m").unwrap();
+    assert_eq!(entry.source, inferred_path);
+    assert_eq!(
+        app_context.tokenizer_registry.provenance_of("m"),
+        Some(TokenizerProvenance::WorkerInferred)
+    );
 }

@@ -38,7 +38,7 @@ fn tokenizer_sources_prefer_ready_and_skip_unhealthy_workers() {
             .build();
         registry.register(Arc::new(worker)).unwrap();
     }
-    let workers = tokenizer_workers(&registry, "m");
+    let workers = tokenizer_workers(&registry, "m", None);
     let statuses: Vec<_> = workers.iter().map(|worker| worker.status()).collect();
     assert_eq!(statuses, [Ready, Pending]);
 }
@@ -153,6 +153,7 @@ fn test_tokenizer_config_request_serialization() {
         fail_on_duplicate: false,
         for_worker: false,
         inferred_from_model_id: false,
+        supersede_inferred: true,
     };
 
     let json = serde_json::to_string(&config).unwrap();
@@ -189,6 +190,7 @@ fn test_tokenizer_config_request_fail_on_duplicate_true() {
         fail_on_duplicate: true,
         for_worker: false,
         inferred_from_model_id: false,
+        supersede_inferred: true,
     };
 
     let json = serde_json::to_string(&config).unwrap();
@@ -213,6 +215,7 @@ fn test_tokenizer_config_request_with_cache() {
         fail_on_duplicate: false,
         for_worker: false,
         inferred_from_model_id: false,
+        supersede_inferred: true,
     };
 
     let json = serde_json::to_string(&config).unwrap();
@@ -423,6 +426,7 @@ async fn load(app_context: &Arc<AppContext>, id: &str, name: &str, source: &str,
         fail_on_duplicate: false,
         for_worker,
         inferred_from_model_id: false,
+        supersede_inferred: true,
     };
     let mut context = WorkflowContext::new(
         WorkflowInstanceId::new(),
@@ -578,6 +582,7 @@ fn request(name: &str, source: &std::path::Path) -> TokenizerConfigRequest {
         fail_on_duplicate: false,
         for_worker: false,
         inferred_from_model_id: false,
+        supersede_inferred: true,
     }
 }
 
@@ -1223,6 +1228,7 @@ async fn an_unreadable_explicit_source_does_not_promote_an_inferred_workers_bund
         fail_on_duplicate: false,
         for_worker: true,
         inferred_from_model_id: true,
+        supersede_inferred: false,
     };
     let entry = registered(&app_context, inferred_req).await;
     assert_eq!(entry.id, "tok-inferred");
@@ -1244,6 +1250,7 @@ async fn an_unreadable_explicit_source_does_not_promote_an_inferred_workers_bund
             fail_on_duplicate: !for_worker,
             for_worker,
             inferred_from_model_id: false,
+            supersede_inferred: true,
         };
         let mut ctx = WorkflowContext::new(
             WorkflowInstanceId::new(),
@@ -1286,6 +1293,7 @@ async fn an_unreadable_explicit_source_does_not_promote_an_inferred_workers_bund
         fail_on_duplicate: false,
         for_worker: true,
         inferred_from_model_id: false,
+        supersede_inferred: true,
     };
     let replaced = registered(&app_context, matching_explicit).await;
     assert_eq!(replaced.id, "tok-worker-b");
@@ -1326,6 +1334,7 @@ async fn an_unreadable_non_worker_source_never_falls_back_to_worker_bundles() {
         fail_on_duplicate: true,
         for_worker: false,
         inferred_from_model_id: false,
+        supersede_inferred: true,
     };
 
     // Seed an inferred entry, fail the first attempt, then delete the inferred entry before
@@ -1340,6 +1349,7 @@ async fn an_unreadable_non_worker_source_never_falls_back_to_worker_bundles() {
         fail_on_duplicate: false,
         for_worker: true,
         inferred_from_model_id: true,
+        supersede_inferred: false,
     };
     registered(&app_context, inferred).await;
 
@@ -1529,7 +1539,7 @@ fn dp_ranks_of_one_engine_deduplicate_to_one_tokenizer_worker_preserving_ready_p
         workers.register(Arc::new(worker)).unwrap();
     }
 
-    let selected = tokenizer_workers(&workers, "m");
+    let selected = tokenizer_workers(&workers, "m", None);
     let summary: Vec<_> = selected
         .iter()
         .map(|worker| (worker.base_url().to_owned(), worker.status()))
@@ -1615,7 +1625,7 @@ fn dp_ranks_with_distinct_runtime_or_api_key_remain_separate_tokenizer_workers()
         workers.register(Arc::new(worker)).unwrap();
     }
 
-    let selected = tokenizer_workers(&workers, "m");
+    let selected = tokenizer_workers(&workers, "m", None);
     let summary: Vec<_> = selected
         .iter()
         .map(|worker| {
@@ -1674,4 +1684,51 @@ async fn dp_ranks_with_different_api_keys_fail_over_to_working_rank() {
 
     assert_eq!(tokenizer.token_to_id("hello"), Some(0));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_matching_pending_dp_rank_is_not_discarded_by_a_non_matching_ready_sibling() {
+    let dir = test_support::tokenizer_dir();
+    let bundle = bundle_of([(
+        "tokenizer.json",
+        std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap(),
+    )]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (addr, server) =
+        spawn_tokenizer_engine(Arc::clone(&calls), Some(Arc::new(bundle)), None).await;
+
+    let workers = WorkerRegistry::new();
+    let ready_rank = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .dp_config(0, 2)
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new("m"))
+        .label("model_id", "m")
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    let matching_pending_rank = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .dp_config(1, 2)
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new("m"))
+        .label("model_id", "m")
+        .label("tokenizer_path", "/explicit/tok")
+        .health_config(no_health_check())
+        .status(WorkerStatus::Pending)
+        .build();
+    workers.register(Arc::new(ready_rank)).unwrap();
+    workers.register(Arc::new(matching_pending_rank)).unwrap();
+
+    let tokenizer =
+        fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None, Some("/explicit/tok"))
+            .await
+            .expect("matching pending DP rank must be fetched instead of discarded by dedup");
+
+    server.abort();
+
+    assert_eq!(tokenizer.token_to_id("hello"), Some(0));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

@@ -64,20 +64,19 @@ impl StepExecutor<WorkerWorkflowData> for SubmitTokenizerJobStep {
             .and_then(|m| m.chat_template.clone())
             .or_else(|| app_context.router_config.chat_template.clone());
 
-        let replace = matches!(
-            context.data.registration_mode,
-            WorkerRegistrationMode::ReplaceById { .. }
-        );
         for worker in workers {
-            if replace && app_context.tokenizer_registry.contains(worker.model_id()) {
-                continue;
-            }
+            let allow_supersede = match context.data.registration_mode {
+                WorkerRegistrationMode::CreateOnly => true,
+                WorkerRegistrationMode::ReplaceById { .. } => false,
+                WorkerRegistrationMode::Upsert => worker.revision() == 0,
+            };
             submit_tokenizer_job(
                 app_context,
                 job_queue,
                 worker.model_id(),
                 labels,
                 chat_template.clone(),
+                allow_supersede,
             )
             .await;
         }
@@ -97,6 +96,7 @@ pub(crate) async fn submit_tokenizer_job(
     model_id: &str,
     labels: &HashMap<String, String>,
     chat_template: Option<String>,
+    allow_supersede: bool,
 ) {
     let resolved = if let Some(resolved) = tokenizer_source(
         labels,
@@ -138,6 +138,7 @@ pub(crate) async fn submit_tokenizer_job(
         fail_on_duplicate: false,
         for_worker: true,
         inferred_from_model_id: resolved.inferred_from_model_id,
+        supersede_inferred: allow_supersede && !resolved.inferred_from_model_id,
     };
 
     if let Err(e) = job_queue

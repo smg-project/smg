@@ -2437,6 +2437,7 @@ async fn start_workflow_engines(
             fail_on_duplicate: false,
             for_worker: false,
             inferred_from_model_id: false,
+            supersede_inferred: true,
         };
 
         let job = Job::AddTokenizer {

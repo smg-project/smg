@@ -30,9 +30,12 @@ use crate::traits::Tokenizer;
 
 /// Provenance of a registered tokenizer entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum TokenizerProvenance {
+    /// Startup, operator, or explicitly labeled source; never superseded in place.
     #[default]
     Explicit,
+    /// Worker fallback inferred from `model_id`; an explicit load may supersede it.
     WorkerInferred,
 }
 
@@ -61,6 +64,7 @@ impl LoadOutcome {
 
 /// Outcome of a provenance-aware tokenizer load operation.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum ProvenanceLoadOutcome {
     Loaded { id: String },
     Replaced { id: String, replaced_id: String },
@@ -194,25 +198,9 @@ impl TokenizerRegistry {
         Fut: std::future::Future<Output = Result<Arc<dyn Tokenizer>, String>>,
     {
         let prov = TokenizerProvenance::Explicit;
-        self.load_inner(id, name, source, prov, false, loader)
+        self.load_with_provenance(id, name, source, prov, false, loader)
             .await
             .map(ProvenanceLoadOutcome::into_load_outcome)
-    }
-
-    /// Load and register a tokenizer with provenance; explicit loads supersede `WorkerInferred`.
-    pub async fn load_with_provenance<Fut>(
-        &self,
-        id: &str,
-        name: &str,
-        source: &str,
-        provenance: TokenizerProvenance,
-        loader: impl FnOnce() -> Fut,
-    ) -> Result<ProvenanceLoadOutcome, LoadError>
-    where
-        Fut: std::future::Future<Output = Result<Arc<dyn Tokenizer>, String>>,
-    {
-        self.load_inner(id, name, source, provenance, true, loader)
-            .await
     }
 
     /// Restore a removed entry with its provenance under the per-name lock only if `name` is absent.
@@ -223,7 +211,7 @@ impl TokenizerRegistry {
     ) -> Result<LoadOutcome, LoadError> {
         let (id, name, source) = (&entry.id, &entry.name, &entry.source);
         let tok = Arc::clone(&entry.tokenizer);
-        self.load_inner(id, name, source, provenance, false, || async { Ok(tok) })
+        self.load_with_provenance(id, name, source, provenance, false, || async { Ok(tok) })
             .await
             .map(ProvenanceLoadOutcome::into_load_outcome)
     }
@@ -238,13 +226,16 @@ impl TokenizerRegistry {
         (!replaces).then(|| id.clone())
     }
 
-    async fn load_inner<Fut>(
+    /// Load and register a tokenizer with `provenance`. When `supersede_inferred` is true and
+    /// `provenance` is [`TokenizerProvenance::Explicit`], replaces an existing
+    /// [`TokenizerProvenance::WorkerInferred`] entry under the per-name lock.
+    pub async fn load_with_provenance<Fut>(
         &self,
         id: &str,
         name: &str,
         source: &str,
         provenance: TokenizerProvenance,
-        supersede: bool,
+        supersede_inferred: bool,
         loader: impl FnOnce() -> Fut,
     ) -> Result<ProvenanceLoadOutcome, LoadError>
     where
@@ -257,7 +248,7 @@ impl TokenizerRegistry {
             return Err(LoadError::EmptySource);
         }
 
-        let supersede = supersede && provenance == TokenizerProvenance::Explicit;
+        let supersede = supersede_inferred && provenance == TokenizerProvenance::Explicit;
         // Fast path: already loaded by name
         if let Some(existing_id) = self.existing_id(name, supersede) {
             debug!("Tokenizer already registered for name: {}", name);
@@ -928,6 +919,7 @@ mod tests {
                 "model1",
                 "inferred",
                 TokenizerProvenance::WorkerInferred,
+                false,
                 || async { Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>) },
             )
             .await
@@ -960,6 +952,7 @@ mod tests {
                         "model1",
                         "explicit",
                         TokenizerProvenance::Explicit,
+                        true,
                         || async move {
                             loaded_tx.send(()).unwrap();
                             publish_rx.await.unwrap();
@@ -1011,6 +1004,7 @@ mod tests {
                     "model1",
                     "inferred",
                     TokenizerProvenance::WorkerInferred,
+                    false,
                     || async { Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>) },
                 )
                 .await
@@ -1043,6 +1037,7 @@ mod tests {
                             "model1",
                             "explicit",
                             TokenizerProvenance::Explicit,
+                            true,
                             || async move {
                                 barrier.wait();
                                 Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>)
@@ -1280,6 +1275,7 @@ mod tests {
                 "model1",
                 "inferred-source",
                 TokenizerProvenance::WorkerInferred,
+                false,
                 || {
                     let tok = Arc::clone(&inferred_tok);
                     async move { Ok(tok) }
@@ -1296,7 +1292,7 @@ mod tests {
             Some(TokenizerProvenance::WorkerInferred)
         );
 
-        // Plain `load` keeps its non-superseding `LoadOutcome` contract.
+        // Plain `load` and non-superseding `load_with_provenance` keep the inferred entry.
         let plain_id = TokenizerRegistry::generate_id();
         let plain = registry
             .load(&plain_id, "model1", "plain-source", || async {
@@ -1308,6 +1304,21 @@ mod tests {
             plain,
             LoadOutcome::AlreadyExists { ref id } if id == &inferred_id
         ));
+        let non_superseding = registry
+            .load_with_provenance(
+                &plain_id,
+                "model1",
+                "non-superseding-explicit",
+                TokenizerProvenance::Explicit,
+                false,
+                || async {
+                    panic!("supersede_inferred = false must not supersede inferred entries");
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!non_superseding.is_newly_loaded());
+        assert_eq!(non_superseding.id(), inferred_id);
 
         let in_flight = registry.get("model1").unwrap();
         assert!(Arc::ptr_eq(&in_flight, &inferred_tok));
@@ -1320,6 +1331,7 @@ mod tests {
                 "model1",
                 "explicit-source",
                 TokenizerProvenance::Explicit,
+                true,
                 || {
                     let tok = Arc::clone(&explicit_tok);
                     async move { Ok(tok) }
@@ -1366,7 +1378,7 @@ mod tests {
         ] {
             let other_id = TokenizerRegistry::generate_id();
             let outcome = registry
-                .load_with_provenance(&other_id, "model1", source, provenance, || async {
+                .load_with_provenance(&other_id, "model1", source, provenance, true, || async {
                     panic!("loader must not run when an explicit entry already exists");
                 })
                 .await
@@ -1394,6 +1406,7 @@ mod tests {
                 "model1",
                 "inferred-1",
                 TokenizerProvenance::WorkerInferred,
+                false,
                 || async { Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>) },
             )
             .await
@@ -1405,6 +1418,7 @@ mod tests {
                 "model1",
                 "inferred-2",
                 TokenizerProvenance::WorkerInferred,
+                true,
                 || async { panic!("second inferred load must not call loader") },
             )
             .await
@@ -1425,6 +1439,7 @@ mod tests {
                 "model1",
                 "inferred-source",
                 TokenizerProvenance::WorkerInferred,
+                false,
                 || async { Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>) },
             )
             .await
@@ -1437,6 +1452,7 @@ mod tests {
                 "model1",
                 "bad-explicit",
                 TokenizerProvenance::Explicit,
+                true,
                 || async { Err("path not found".to_string()) },
             )
             .await;
@@ -1466,6 +1482,7 @@ mod tests {
                         "model1",
                         "inferred-source",
                         TokenizerProvenance::WorkerInferred,
+                        false,
                         || async move {
                             inferred_started_tx.send(()).unwrap();
                             inferred_finish_rx.await.unwrap();
@@ -1488,6 +1505,7 @@ mod tests {
                         "model1",
                         "explicit-source",
                         TokenizerProvenance::Explicit,
+                        true,
                         || async { Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>) },
                     )
                     .await
@@ -1533,6 +1551,7 @@ mod tests {
                         "model1",
                         "explicit-source",
                         TokenizerProvenance::Explicit,
+                        true,
                         || async move {
                             explicit_started_tx.send(()).unwrap();
                             explicit_finish_rx.await.unwrap();
@@ -1555,6 +1574,7 @@ mod tests {
                         "model1",
                         "inferred-source",
                         TokenizerProvenance::WorkerInferred,
+                        false,
                         || async {
                             panic!("waiting inferred load must not run after explicit publishes");
                         },
@@ -1585,6 +1605,7 @@ mod tests {
                 "model1",
                 "inferred-source",
                 TokenizerProvenance::WorkerInferred,
+                false,
                 || async { Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>) },
             )
             .await
@@ -1603,6 +1624,7 @@ mod tests {
                         "model1",
                         "explicit-1",
                         TokenizerProvenance::Explicit,
+                        true,
                         || async move {
                             first_started_tx.send(()).unwrap();
                             first_finish_rx.await.unwrap();
@@ -1625,6 +1647,7 @@ mod tests {
                         "model1",
                         "explicit-2",
                         TokenizerProvenance::Explicit,
+                        true,
                         || async {
                             panic!("second explicit load must see the first explicit entry");
                         },
@@ -1659,6 +1682,7 @@ mod tests {
                 "model1",
                 "inferred-source",
                 TokenizerProvenance::WorkerInferred,
+                false,
                 || async { Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>) },
             )
             .await
@@ -1698,6 +1722,7 @@ mod tests {
                 "model2",
                 "fresh-inferred",
                 TokenizerProvenance::WorkerInferred,
+                false,
                 || async { Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>) },
             )
             .await

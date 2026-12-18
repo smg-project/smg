@@ -660,6 +660,7 @@ async fn put_back_preserves_inferred_provenance_for_later_explicit_supersede() {
             "m",
             "/tok/inferred",
             TokenizerProvenance::WorkerInferred,
+            false,
             || async { Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>) },
         )
         .await
@@ -690,6 +691,7 @@ async fn put_back_preserves_inferred_provenance_for_later_explicit_supersede() {
             "m",
             "/tok/explicit",
             TokenizerProvenance::Explicit,
+            true,
             || async { Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>) },
         )
         .await
