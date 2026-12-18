@@ -311,8 +311,9 @@ fn a_veto_holds_its_workers_position_back_over_a_lent_list() {
     let generation = registry.model_generation(MODEL).expect("a generation");
     let engine = engine("round_robin");
     let lent = objects.lent(&generation, Role::Single);
-    let members = engine.members_of(lent);
-    let records = members.records(engine.standing_spec(), engine.clock());
+    let records = engine
+        .members_of(lent)
+        .records(engine.standing_spec(), engine.clock());
     assert_eq!(records.ids(), [first, second, third]);
     let reach = objects.reach(&generation, Role::Single);
     let stated = [any(HTTP), local(ASKER, HTTP), any(HTTP)];
@@ -459,8 +460,9 @@ fn over_a_lent_list(
     let generation = registry.model_generation(MODEL).expect("a generation");
     let engine = engine("round_robin");
     let lent = objects.lent(&generation, Role::Single);
-    let members = engine.members_of(lent);
-    let records = members.records(engine.standing_spec(), engine.clock());
+    let records = engine
+        .members_of(lent)
+        .records(engine.standing_spec(), engine.clock());
     assert_eq!(records.ids().len(), workers);
     let reach = objects.reach(&generation, Role::Single);
     let list = Listed {

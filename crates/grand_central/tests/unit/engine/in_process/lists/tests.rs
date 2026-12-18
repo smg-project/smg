@@ -21,6 +21,7 @@ use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
         decision_engine::Decided,
+        framework::admission::edges::tests::logged,
         in_process::task::tests::{asks, publish_reports, stock},
     },
 };
@@ -163,7 +164,7 @@ fn a_cell_is_filled_once_beside_its_own_list() {
     assert!(size_of::<ListCell>() <= CELL_WORDS * size_of::<usize>());
 
     let together = Barrier::new(4);
-    let asked: Vec<Members<'_>> = thread::scope(|scope| {
+    let asked: Vec<&PoolMembers> = thread::scope(|scope| {
         let ask = || {
             together.wait();
             engine.members_of(lists.all())
@@ -172,11 +173,11 @@ fn a_cell_is_filled_once_beside_its_own_list() {
         let joined = asks.into_iter().map(|ask| ask.join());
         joined.map(|ask| ask.expect("an ask ends")).collect()
     });
-    let first: &PoolMembers = &asked[0];
+    let first = asked[0];
     assert_eq!(engine.values_made(), 1, "one ask fills, the others wait");
     assert!(Arc::ptr_eq(first.workers(), &lists.all), "over the list");
-    assert!(asked.iter().all(|members| ptr::eq(&**members, first)));
-    assert!(ptr::eq(&*engine.members_of(lists.all()), first));
+    assert!(asked.iter().all(|members| ptr::eq(*members, first)));
+    assert!(ptr::eq(engine.members_of(lists.all()), first));
     let filled = first_of(&lists.all_cell).expect("a filled cell");
     assert!(ptr::eq(filled, first), "the cell's value");
 }
@@ -263,17 +264,17 @@ fn the_facts_lent_with_a_list_are_in_its_records_by_place() {
         facts: None,
         ..told
     };
-    assert_eq!(take_images(&engine, &engine.members_of(told)), named);
-    assert_eq!(take_images(&engine, &engine.members_of(silent)), [false; 5]);
+    assert_eq!(take_images(&engine, engine.members_of(told)), named);
+    assert_eq!(take_images(&engine, engine.members_of(silent)), [false; 5]);
     let again = engine.members_of(told);
-    assert_eq!(take_images(&engine, &again), named, "each cell its own");
+    assert_eq!(take_images(&engine, again), named, "each cell its own");
     let unsaid = LentList {
         facts: None,
         ..told
     };
     let filled = engine.members_of(unsaid);
     assert_eq!(
-        take_images(&engine, &filled),
+        take_images(&engine, filled),
         named,
         "read at the fill alone"
     );
@@ -292,13 +293,13 @@ fn a_cell_holds_a_value_for_each_engine_that_asks_its_list() {
         facts: Some(&facts),
     };
     let (ones, twos) = (one.members_of(lent), two.members_of(lent));
-    assert!(!ptr::eq(&*ones, &*twos), "a value for each engine");
-    assert!(ptr::eq(first_of(&cell).expect("a filled cell"), &*ones));
-    assert!(ptr::eq(&*one.members_of(lent), &*ones), "where it stood");
-    assert!(ptr::eq(&*two.members_of(lent), &*twos));
+    assert!(!ptr::eq(ones, twos), "a value for each engine");
+    assert!(ptr::eq(first_of(&cell).expect("a filled cell"), ones));
+    assert!(ptr::eq(one.members_of(lent), ones), "where it stood");
+    assert!(ptr::eq(two.members_of(lent), twos));
     assert!(Arc::ptr_eq(ones.workers(), &list) && Arc::ptr_eq(twos.workers(), &list));
-    assert_eq!(take_images(&one, &ones), take_images(&two, &twos));
-    assert_eq!(take_images(&two, &twos), [false, true, true, false, false]);
+    assert_eq!(take_images(&one, ones), take_images(&two, twos));
+    assert_eq!(take_images(&two, twos), [false, true, true, false, false]);
     assert!(size_of::<ListCell>() <= CELL_WORDS * size_of::<usize>());
 }
 
@@ -314,7 +315,7 @@ fn engines_that_ask_an_empty_cell_at_once_each_get_one_value() {
         facts: None,
     };
     let together = Barrier::new(6);
-    let asked: Vec<Members<'_>> = thread::scope(|scope| {
+    let asked: Vec<&PoolMembers> = thread::scope(|scope| {
         let ask = |engine: &'_ InProcess| {
             together.wait();
             engine.members_of(lent)
@@ -326,37 +327,31 @@ fn engines_that_ask_an_empty_cell_at_once_each_get_one_value() {
         joined.map(|ask| ask.expect("an ask ends")).collect()
     });
     for (at, engine) in engines.iter().enumerate() {
-        assert!(ptr::eq(&*asked[at], &*asked[at + 3]), "one value an engine");
-        assert!(ptr::eq(&*engine.members_of(lent), &*asked[at]));
+        assert!(ptr::eq(asked[at], asked[at + 3]), "one value an engine");
+        assert!(ptr::eq(engine.members_of(lent), asked[at]));
         assert_eq!(engine.values_made(), 1, "made once by its engine");
     }
-    assert!(!ptr::eq(&*asked[0], &*asked[1]) && !ptr::eq(&*asked[1], &*asked[2]));
-    assert!(!ptr::eq(&*asked[0], &*asked[2]), "no two engines share one");
+    assert!(!ptr::eq(asked[0], asked[1]) && !ptr::eq(asked[1], asked[2]));
+    assert!(!ptr::eq(asked[0], asked[2]), "no two engines share one");
 }
 
 #[test]
 fn a_cell_of_many_values_falls_on_a_small_stack() {
     let (engine, list): (_, Arc<[Arc<dyn Worker>]>) = (engine(), Arc::new([]));
-    let mut entries = Vec::with_capacity(20_000);
-    for under in 1..=20_000 {
-        entries.push(Arc::new(Entry {
+    let mut cell = ListCell::default();
+    for under in 0..20_000 {
+        // A value with no records made: the fall reads none.
+        let made = Box::new(Made {
             under,
-            alive: Weak::new(),
             members: engine.pool_members(&list),
-        }));
+            next: cell,
+        });
+        cell = ListCell(
+            OnceLock::from(made),
+            #[cfg(feature = "follower")]
+            OnceLock::new(),
+        );
     }
-    let later = Later::default();
-    later.slot.store(Some(Arc::new(entries)));
-    let made = Box::new(Made {
-        under: 0,
-        members: engine.pool_members(&list),
-        later: OnceLock::from(Box::new(later)),
-    });
-    let cell = ListCell(
-        OnceLock::from(made),
-        #[cfg(feature = "follower")]
-        OnceLock::new(),
-    );
     let small = thread::Builder::new().stack_size(64 * 1024);
     let fall = small.spawn(move || drop(cell)).expect("a thread starts");
     fall.join().expect("the values fall");
@@ -387,7 +382,7 @@ fn facts_of_another_count_than_the_list_are_refused() {
         assert!(first_of(&cell).is_none(), "the cell stays empty");
     }
     let members = engine.members_of(lent(&facts[..]));
-    assert_eq!(take_images(&engine, &members), [false, true, true]);
+    assert_eq!(take_images(&engine, members), [false, true, true]);
 }
 
 /// Debug assertions check list identity even for a second engine adding its own value.
@@ -473,11 +468,11 @@ fn a_published_list_lends_its_cell_and_its_facts_with_it() {
         let at = |lent: LentList<'_>| lent.facts.map(<[FixedFacts]>::as_ptr);
         assert!(at(first).is_some() && at(first) == at(again));
         let members = engine.members_of(first);
-        assert_eq!(take_images(&engine, &members), named);
-        assert!(list.filled() && ptr::eq(&*engine.members_of(again), &*members));
+        assert_eq!(take_images(&engine, members), named);
+        assert!(list.filled() && ptr::eq(engine.members_of(again), members));
     }
     let unsaid = engine.members_of(silent.lent());
-    assert_eq!(take_images(&engine, &unsaid), [false; 5]);
+    assert_eq!(take_images(&engine, unsaid), [false; 5]);
 }
 
 /// Publication checks the facts count even without debug assertions.
@@ -655,108 +650,36 @@ fn picked_place(engine: &InProcess, list: &PublishedList, seed: u64) -> (u32, u6
     }
 }
 
-/// Repeated spec applies without republishing the list must not grow the cell unboundedly.
+/// Under the same document, picks after N applies followed by republishing match picks over a
+/// freshly published list: order, ties, random stream, pools-made and conversions counts.
 #[test]
-fn a_cell_stays_bounded_across_many_spec_applies_without_republish() {
-    let engine = InProcess::new(stock("round_robin", 1));
-    let list = PublishedList::new((0..4).map(regular).collect());
-    let _ = picked_place(&engine, &list, 1);
-
-    for generation in 2..=1_001 {
-        engine
-            .apply(stock("round_robin", generation))
-            .expect("the next generation applies");
-        let (_, decided_gen) = picked_place(&engine, &list, generation);
-        assert_eq!(decided_gen, generation);
-    }
-
-    let values = cell_values(list.lent().cell);
-    assert!(
-        values <= 2,
-        "cell chain grew across applies without republish: {values} values"
-    );
-}
-
-/// Decisions after many applies without republishing must follow the newest spec.
-#[test]
-fn decisions_after_many_applies_read_the_newest_spec() {
-    let engine = InProcess::new(stock("round_robin", 1));
-    let list = PublishedList::new((0..4).map(regular).collect());
-    let _ = picked_place(&engine, &list, 1);
-
-    for generation in 2..=1_000 {
-        engine
-            .apply(stock("round_robin", generation))
-            .expect("applies");
-        let _ = picked_place(&engine, &list, generation);
-    }
-
-    let mut newest = PolicySpec::preset("power_of_two").expect("power_of_two preset");
-    newest.generation = 1_001;
-    let profile = newest
-        .profiles
-        .remove("power_of_two")
-        .expect("preset profile");
-    newest.profiles.insert("newest".into(), profile);
-    for binding in &mut newest.bindings {
-        binding.profile = Some("newest".into());
-    }
-    engine
-        .apply(AppliedSpec::validate(&newest).expect("newest validates"))
-        .expect("newest applies");
-
-    let reports: HashMap<String, WorkerLoadResponse> = (0..4)
-        .map(|at| {
-            let queued = if at == 2 { 0 } else { 90_000 };
-            (
-                format!("http://worker-{at}:8000"),
-                one_rank_load(queued, 0.1, 1_000.0),
-            )
-        })
-        .collect();
-    publish_reports(&engine, &reports);
-
-    let mut seen_two = false;
-    for seed in 1..=64 {
-        let (place, generation) = picked_place(&engine, &list, seed);
-        assert_eq!(generation, 1_001);
-        if place == 2 {
-            seen_two = true;
-        }
-    }
-    assert!(
-        seen_two,
-        "newest power_of_two spec prefers unloaded worker 2"
-    );
-    assert!(engine.conversions(list.lent()) >= 1);
-}
-
-/// Picks after N applies on one list must match picks over a freshly published list:
-/// order, ties, random stream, pools-made and conversions counts.
-#[test]
-fn picks_after_many_applies_match_a_freshly_published_list() {
+fn picks_after_applies_and_republish_match_a_freshly_published_list() {
     for preset in ["round_robin", "power_of_two"] {
         let workers: Arc<[Arc<dyn Worker>]> = (0..8).map(regular).collect();
-        let reused_engine = InProcess::new(stock(preset, 1));
+        let republished_engine = InProcess::new(stock(preset, 1));
         let fresh_engine = InProcess::new(stock(preset, 1));
-        let reused_list = PublishedList::new(Arc::clone(&workers));
-        let _ = reused_engine.members_of(reused_list.lent());
+        let mut republished_list = PublishedList::new(Arc::clone(&workers));
+        let _ = republished_engine.members_of(republished_list.lent());
         let _ = fresh_engine.members_of(PublishedList::new(Arc::clone(&workers)).lent());
+
         for generation in 2..=100 {
-            reused_engine
+            republished_engine
                 .apply(stock(preset, generation))
                 .expect("applies");
             fresh_engine
                 .apply(stock(preset, generation))
                 .expect("applies");
-            let _ = reused_engine.members_of(reused_list.lent());
+            republished_list = PublishedList::new(Arc::clone(&workers));
+            let _ = republished_engine.members_of(republished_list.lent());
             let _ = fresh_engine.members_of(PublishedList::new(Arc::clone(&workers)).lent());
         }
-        reused_engine.apply(stock(preset, 101)).expect("applies");
+        republished_engine
+            .apply(stock(preset, 101))
+            .expect("applies");
         fresh_engine.apply(stock(preset, 101)).expect("applies");
+        republished_list = PublishedList::new(Arc::clone(&workers));
         let fresh_list = PublishedList::new(Arc::clone(&workers));
 
-        // Publish loads with ties (workers 0,1,2 tied at 500; 3,4 tied at 2000; 5,6,7 tied at 0).
         let loads = [500, 500, 500, 2000, 2000, 0, 0, 0];
         let reports: HashMap<String, WorkerLoadResponse> = loads
             .iter()
@@ -768,78 +691,119 @@ fn picks_after_many_applies_match_a_freshly_published_list() {
                 )
             })
             .collect();
-        publish_reports(&reused_engine, &reports);
+        publish_reports(&republished_engine, &reports);
         publish_reports(&fresh_engine, &reports);
 
         for seed in 1..=128 {
-            let reused = picked_place(&reused_engine, &reused_list, seed);
+            let republished = picked_place(&republished_engine, &republished_list, seed);
             let fresh = picked_place(&fresh_engine, &fresh_list, seed);
-            assert_eq!(reused, fresh, "{preset} seed {seed}");
+            assert_eq!(republished, fresh, "{preset} seed {seed}");
         }
         assert_eq!(
-            reused_engine.values_made(),
+            republished_engine.values_made(),
             fresh_engine.values_made(),
             "{preset}: pools-made count"
         );
         assert_eq!(
-            reused_engine.conversions(reused_list.lent()),
+            republished_engine.conversions(republished_list.lent()),
             fresh_engine.conversions(fresh_list.lent()),
             "{preset}: conversions count"
         );
-        assert!(
-            cell_values(reused_list.lent().cell) <= 2,
-            "{preset}: reused cell stays bounded"
+        assert_eq!(
+            cell_values(republished_list.lent().cell),
+            1,
+            "{preset}: republished cell holds only the standing document's value"
         );
     }
 }
 
-/// A value still borrowed by an in-flight decision must stay intact across later applies,
-/// and be reclaimed once no decision holds its document.
+/// A value still borrowed by an in-flight decision over an older published list stays intact
+/// across newer applies and republishes, and is freed when that older list drops.
 #[test]
-fn a_borrowed_value_survives_later_applies_until_released() {
+fn a_borrowed_value_survives_republish_and_newer_applies_until_dropped() {
     let engine = InProcess::new(stock("round_robin", 1));
-    let list = PublishedList::new((0..4).map(regular).collect());
-    let _ = engine.members_of(list.lent());
+    let workers: Arc<[Arc<dyn Worker>]> = (0..4).map(regular).collect();
+    let old_list = PublishedList::new(Arc::clone(&workers));
+    let _ = engine.members_of(old_list.lent());
 
     engine.apply(stock("round_robin", 2)).expect("applies");
     let doc2 = engine.in_force();
     let loaded2 = engine.under(&doc2);
-    let borrowed = loaded2.members_of(list.lent());
+    let borrowed = loaded2.members_of(old_list.lent());
     let borrowed_ptr = ptr::from_ref(borrowed);
-    let made_after_two = engine.values_made();
+    let strong_while_borrowed = Arc::strong_count(&workers);
 
     for generation in 3..=102 {
         engine
             .apply(stock("round_robin", generation))
             .expect("applies");
-        let _ = picked_place(&engine, &list, generation);
+        let fresh = PublishedList::new(Arc::clone(&workers));
+        let (_, decided_gen) = picked_place(&engine, &fresh, generation);
+        assert_eq!(decided_gen, generation);
+        assert_eq!(cell_values(fresh.lent().cell), 1);
     }
 
-    assert!(Arc::ptr_eq(borrowed.workers(), list.workers()));
+    assert!(Arc::ptr_eq(borrowed.workers(), old_list.workers()));
     let made_before_recheck = engine.values_made();
-    let again = loaded2.members_of(list.lent());
+    let again = loaded2.members_of(old_list.lent());
     assert!(
         ptr::eq(again, borrowed_ptr),
-        "in-flight decision keeps its value"
+        "in-flight decision keeps its borrowed value"
     );
     assert_eq!(
         engine.values_made(),
         made_before_recheck,
         "re-reading a live borrowed value does not remake it"
     );
-    assert!(made_before_recheck > made_after_two);
-    assert!(
-        cell_values(list.lent().cell) <= 3,
-        "only first, borrowed, and newest remain: {}",
-        cell_values(list.lent().cell)
-    );
 
     drop(doc2);
-    engine.apply(stock("round_robin", 103)).expect("applies");
-    let _ = picked_place(&engine, &list, 103);
+    drop(old_list);
     assert!(
-        cell_values(list.lent().cell) <= 2,
-        "released value is reclaimed on next fill: {}",
-        cell_values(list.lent().cell)
+        Arc::strong_count(&workers) < strong_while_borrowed,
+        "dropping the superseded list frees the old cell's cached values"
+    );
+}
+
+/// Reusing one cell across too many applies warns once; republishing after each apply stays quiet.
+#[test]
+fn an_unrepublished_cell_warns_once_past_the_chain_bound() {
+    let workers: Arc<[Arc<dyn Worker>]> = (0..4).map(regular).collect();
+    let count_warnings = |said: &str| {
+        said.lines()
+            .filter(|line| line.contains("republish lists after InProcess::apply"))
+            .count()
+    };
+
+    let republished = logged(|| {
+        let engine = InProcess::new(stock("round_robin", 1));
+        for generation in 2..=22 {
+            engine
+                .apply(stock("round_robin", generation))
+                .expect("applies");
+            let fresh = PublishedList::new(Arc::clone(&workers));
+            let _ = engine.members_of(fresh.lent());
+        }
+    });
+    assert_eq!(
+        count_warnings(&republished),
+        0,
+        "republishing after each apply emits no warning: {republished}"
+    );
+
+    let unrepublished = logged(|| {
+        let engine = InProcess::new(stock("round_robin", 1));
+        let reused = PublishedList::new(Arc::clone(&workers));
+        let _ = engine.members_of(reused.lent());
+        for generation in 2..=22 {
+            engine
+                .apply(stock("round_robin", generation))
+                .expect("applies");
+            let _ = engine.members_of(reused.lent());
+        }
+    });
+    assert_eq!(
+        count_warnings(&unrepublished),
+        1,
+        "reusing one cell across many applies warns once: {unrepublished}"
     );
 }

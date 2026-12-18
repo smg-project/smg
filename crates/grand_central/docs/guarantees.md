@@ -1287,8 +1287,8 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 `InProcess::apply` puts a spec in force on an engine that stays.
 
-- A worker list's cell keeps one value for each spec that asked the list, until the host publishes the list again.
-  A read passes the values made ahead of its spec's: as a rule the newest spec's read passes the older ones.
+- A host must publish each worker list again after `InProcess::apply`, as the gateway does with `WorkerRegistry::publish_again`.
+  Without republishing, each apply appends a value to the cell's chain, and old values stay allocated and walked past until the list is published again.
 
 - A dispatch can be said behind a new spec for a decision made under an earlier one.
   Where that decision holds a lease, every tally of sends in force counts it once, whether the tally stands since that spec or was built since.

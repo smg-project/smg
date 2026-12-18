@@ -443,7 +443,7 @@ impl<'d> Loaded<'_, 'd> {
     reason = "matched where it is returned: the refusal is the pair's decision, and a boxed one would allocate at each refused pair"
 )]
 pub(super) fn pair<'m>(
-    own: Loaded<'_, 'm>,
+    own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
     lists: &PairLists<'m>,
     wires: WireModes,
@@ -492,7 +492,7 @@ pub(super) fn pair<'m>(
     reason = "matched where it is returned: the refusal is the pair's decision, and a boxed one would allocate at each refused pair"
 )]
 pub(super) fn pair_keeping<'m>(
-    own: Loaded<'_, 'm>,
+    own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
     lists: &PairLists<'m>,
     wires: WireModes,
@@ -1118,7 +1118,7 @@ pub(super) fn pair_unleased_keeping(
 /// lists are dialed on a wire the request does not state.
 #[inline(always)]
 fn pair_sides<'m>(
-    own: Loaded<'_, 'm>,
+    own: Loaded<'_, '_>,
     lists: &PairLists<'m>,
     wires: WireModes,
 ) -> Option<[&'m PoolMembers; 2]> {

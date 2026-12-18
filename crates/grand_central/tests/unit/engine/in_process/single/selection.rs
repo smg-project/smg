@@ -385,8 +385,9 @@ fn a_list_names_each_worker_by_the_id_its_host_states() {
         id: place(worker).map(|at| wide(at as u64)),
         ..FixedFacts::default()
     });
-    let own = engine.members_of(members.lent());
-    let records = own.records(engine.standing_spec(), &engine.clock);
+    let records = engine
+        .members_of(members.lent())
+        .records(engine.standing_spec(), &engine.clock);
     let stated: Vec<WorkerId> = (0..4).map(wide).collect();
     assert_eq!(records.ids(), stated);
     for (row, worker) in records.fixed().iter().zip(list.iter()) {
@@ -435,8 +436,9 @@ fn a_list_names_a_worker_by_its_address_where_its_host_states_zero() {
         .iter()
         .map(|worker| worker_id(worker.as_ref()))
         .collect();
-    let own = engine.members_of(members.lent());
-    let records = own.records(engine.standing_spec(), &engine.clock);
+    let records = engine
+        .members_of(members.lent())
+        .records(engine.standing_spec(), &engine.clock);
     assert_eq!(records.ids(), prints);
 
     // Dispatch establishes the pin.

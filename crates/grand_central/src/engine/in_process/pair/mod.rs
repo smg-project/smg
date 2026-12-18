@@ -2050,7 +2050,7 @@ enum Road<'m> {
 #[cold]
 #[inline(never)]
 fn judged_first<'m>(
-    own: Loaded<'_, 'm>,
+    own: Loaded<'_, '_>,
     lists: &PairLists<'m>,
     request: &Request<'_>,
     loads: Option<&Arc<LoadSnapshot>>,

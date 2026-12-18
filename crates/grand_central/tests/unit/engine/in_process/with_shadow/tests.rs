@@ -732,7 +732,7 @@ fn what_a_shadow_said_names_its_binding_its_kind_and_its_first_target() {
     let (decision, said) = super::decide(
         engine.loaded(),
         &mut asked,
-        &made,
+        made,
         &maker,
         None,
         None,

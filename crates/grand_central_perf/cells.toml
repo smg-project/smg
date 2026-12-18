@@ -539,7 +539,7 @@ counts = [5000, 15000]
 
 [[cell]]
 name = "spec-apply"
-part = "Validate and apply the next generation with an unchanged profile, then decide on a fresh list. Subtract `spec-validate` for application, including registry reads without new worker joins."
+part = "Validate and apply the next generation with an unchanged profile, then publish the list again with a fresh cell before deciding, as the gateway does. Subtract `spec-validate` for application, including registry reads without new worker joins."
 program = "in_process"
 args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --upkeep-thread 0 --rebuild apply'
 control = "spec-validate"

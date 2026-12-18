@@ -21,30 +21,27 @@
 
 use std::{
     fmt,
-    mem::ManuallyDrop,
-    ops::Deref,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, OnceLock, Weak,
-    },
+    sync::{Arc, OnceLock},
 };
 
-use arc_swap::ArcSwapOption;
-use parking_lot::Mutex;
 #[cfg(feature = "follower")]
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker};
+use tracing::warn;
 
 use super::{InProcess, PoolMembers};
 use crate::engine::view::FixedFacts;
 
 /// A worker list's cache, empty when the list is published.
 ///
-/// - The first document to read the list fills the cell's inline slot. Later or concurrent
-///   documents (another engine, a named profile, or a spec applied without republishing) live in
-///   a bounded tail that prunes superseded documents once no decision holds them.
+/// - One value per applied spec under which any engine reads the list. Values stay in place for
+///   ongoing decisions while the list lives.
+/// - After [`InProcess::apply`], a host must publish each worker list again with a fresh cell (as
+///   the gateway does via `WorkerRegistry::publish_again` in `model_gateway/src/policies/registry.rs`).
+///   Without republishing, each apply appends another value to the cell's chain that stays
+///   allocated and walked past until the list is published again.
 /// - The first read per spec pays for a fill that grows with the list. [`InProcess::set_lists`]
-///   can move it off the request path.
+///   can move it off the request path. Later reads compare spec numbers up to the match.
 /// - With `follower`, the second field maps worker object addresses to first positions.
 ///   Built on first lookup only for lists over 21 workers, it uses under 40 bytes per worker.
 #[derive(Default)]
@@ -55,74 +52,6 @@ pub struct ListCell(
     #[cfg(feature = "follower")] OnceLock<Box<Places>>,
 );
 
-/// Borrowed or reference-counted handle to a cell's [`PoolMembers`].
-#[derive(Debug)]
-pub(crate) enum Members<'a> {
-    First(&'a PoolMembers),
-    Later(Arc<Entry>),
-}
-
-impl Deref for Members<'_> {
-    type Target = PoolMembers;
-
-    #[inline(always)]
-    fn deref(&self) -> &PoolMembers {
-        match self {
-            Self::First(members) => members,
-            Self::Later(entry) => &entry.members,
-        }
-    }
-}
-
-/// Per-decision pin list keeping any borrowed tail [`Entry`] alive until the decision ends.
-/// `ManuallyDrop` keeps the empty-pin drop inline to one state check with no out-of-line glue.
-#[derive(Debug, Default)]
-pub(crate) struct Pins(ManuallyDrop<OnceLock<Box<Pin>>>);
-
-#[derive(Debug)]
-struct Pin {
-    entry: Arc<Entry>,
-    next: OnceLock<Box<Pin>>,
-}
-
-impl Drop for Pins {
-    #[inline(always)]
-    fn drop(&mut self) {
-        if self.0.get_mut().is_some() {
-            self.drop_cold();
-        }
-    }
-}
-
-impl Pins {
-    #[cold]
-    #[inline(never)]
-    fn drop_cold(&mut self) {
-        let mut next = self.0.take();
-        while let Some(mut pin) = next {
-            next = pin.next.take();
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub(super) fn pin(&self, entry: Arc<Entry>) -> &PoolMembers {
-        let mut node: &OnceLock<Box<Pin>> = &self.0;
-        loop {
-            let pin = node.get_or_init(|| {
-                Box::new(Pin {
-                    entry: Arc::clone(&entry),
-                    next: OnceLock::new(),
-                })
-            });
-            if Arc::ptr_eq(&pin.entry, &entry) {
-                return &pin.entry.members;
-            }
-            node = &pin.next;
-        }
-    }
-}
-
 impl fmt::Debug for ListCell {
     /// How many values the cell holds and the number of the document each
     /// was made under, in the order they were made. No worker's record is
@@ -130,17 +59,26 @@ impl fmt::Debug for ListCell {
     /// cells, and a cell's values hold every record of its list.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut under = Vec::new();
-        if let Some(made) = self.0.get() {
+        let mut cell = self;
+        while let Some(made) = cell.0.get() {
             under.push(made.under);
-            if let Some(later) = made.later.get() {
-                if let Some(tail) = &*later.slot.load() {
-                    under.extend(tail.iter().map(|entry| entry.under));
-                }
-            }
+            cell = &made.next;
         }
         let mut shown = f.debug_struct("ListCell");
         shown.field("values", &under.len()).field("under", &under);
         shown.finish()
+    }
+}
+
+impl Drop for ListCell {
+    /// The cell's values fall one behind the other, and not each inside the
+    /// fall of the one made before it. A cell holds as many values as
+    /// documents asked its list, and their fall takes no deeper a stack.
+    fn drop(&mut self) {
+        let mut next = self.0.take();
+        while let Some(mut made) = next {
+            next = made.next.0.take();
+        }
     }
 }
 
@@ -156,31 +94,58 @@ impl ListCell {
         }
     }
 
-    /// The value under `number`, found in the inline first slot or bounded tail, or made by `make`.
+    /// The value under the document `number`, found along the cell's chain,
+    /// or made by `make` into the chain's first empty cell. Several may
+    /// come here at once for one empty cell: one of them makes the value
+    /// and the others wait for it. `workers` is the list the cell is lent
+    /// with: a build with debug assertions holds each value the walk
+    /// passes to it.
     pub(super) fn found_or_made<'a>(
         &'a self,
         number: u64,
-        alive: impl FnOnce() -> Weak<AtomicBool>,
         workers: &Arc<[Arc<dyn Worker>]>,
         make: impl Fn() -> PoolMembers,
-    ) -> Members<'a> {
-        let made = self.0.get_or_init(|| {
-            Box::new(Made {
-                under: number,
-                members: make(),
-                later: OnceLock::new(),
-            })
-        });
-        if made.under == number {
-            return Members::First(&made.members);
+    ) -> &'a PoolMembers {
+        let mut cell = self;
+        let mut depth = 0usize;
+        loop {
+            let made = cell.0.get_or_init(|| {
+                if depth == UNREPUBLISHED_WARN_DEPTH {
+                    warn_chain_growth(depth);
+                }
+                Box::new(Made {
+                    under: number,
+                    members: make(),
+                    next: Self::default(),
+                })
+            });
+            if made.under == number {
+                return &made.members;
+            }
+            // A value made under another document is of the same list:
+            // asked of each one the walk passes, so a cell lent with
+            // another list is refused whichever engine asks it.
+            debug_assert!(
+                Arc::ptr_eq(made.members.workers(), workers),
+                "a cell is lent with the list it stands beside"
+            );
+            depth += 1;
+            cell = &made.next;
         }
-        debug_assert!(
-            Arc::ptr_eq(made.members.workers(), workers),
-            "a cell is lent with the list it stands beside"
-        );
-        let later = made.later.get_or_init(Box::default);
-        Members::Later(later.found_or_made(number, alive, workers, make))
     }
+}
+
+/// Depth at which a cell warns once that a host is applying specs without republishing lists.
+const UNREPUBLISHED_WARN_DEPTH: usize = 16;
+
+#[cold]
+#[inline(never)]
+fn warn_chain_growth(depth: usize) {
+    warn!(
+        values = depth + 1,
+        "worker list cell chain grew past {UNREPUBLISHED_WARN_DEPTH} documents; \
+         republish lists after InProcess::apply so lookups stay O(1) and old spec values are freed"
+    );
 }
 
 #[cfg(feature = "follower")]
@@ -220,114 +185,13 @@ impl ListCell {
     }
 }
 
+/// One value of a list in its cell: the engine's value, the number of the
+/// applied document it was made under, and the cell of the value made
+/// behind it.
 struct Made {
     under: u64,
     members: PoolMembers,
-    later: OnceLock<Box<Later>>,
-}
-
-#[derive(Debug)]
-pub(crate) struct Entry {
-    under: u64,
-    alive: Weak<AtomicBool>,
-    members: PoolMembers,
-}
-
-#[derive(Default)]
-struct Later {
-    slot: ArcSwapOption<Vec<Arc<Entry>>>,
-    fill: Mutex<()>,
-}
-
-fn find_entry(
-    tail: &[Arc<Entry>],
-    number: u64,
-    workers: Option<&Arc<[Arc<dyn Worker>]>>,
-) -> Option<Arc<Entry>> {
-    for entry in tail {
-        if entry.under == number {
-            return Some(Arc::clone(entry));
-        }
-        if let Some(workers) = workers {
-            debug_assert!(
-                Arc::ptr_eq(entry.members.workers(), workers),
-                "a cell is lent with the list it stands beside"
-            );
-        }
-    }
-    None
-}
-
-fn entry_status(entry: &Entry) -> Option<bool> {
-    entry
-        .alive
-        .upgrade()
-        .map(|flag| flag.load(Ordering::Acquire))
-}
-
-impl Later {
-    fn found_or_made(
-        &self,
-        number: u64,
-        alive: impl FnOnce() -> Weak<AtomicBool>,
-        workers: &Arc<[Arc<dyn Worker>]>,
-        make: impl FnOnce() -> PoolMembers,
-    ) -> Arc<Entry> {
-        if let Some(tail) = &*self.slot.load() {
-            if let Some(entry) = find_entry(tail, number, Some(workers)) {
-                return entry;
-            }
-        }
-        self.fill_or_find(number, alive, make)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn fill_or_find(
-        &self,
-        number: u64,
-        alive: impl FnOnce() -> Weak<AtomicBool>,
-        make: impl FnOnce() -> PoolMembers,
-    ) -> Arc<Entry> {
-        let _held = self.fill.lock();
-        let current = self.slot.load_full();
-        if let Some(entry) = current.as_deref().and_then(|t| find_entry(t, number, None)) {
-            return entry;
-        }
-        let alive = alive();
-        let added_in_force = alive
-            .upgrade()
-            .is_some_and(|flag| flag.load(Ordering::Acquire));
-        let entry = Arc::new(Entry {
-            under: number,
-            alive,
-            members: make(),
-        });
-        let mut kept: Vec<_> = current
-            .as_deref()
-            .into_iter()
-            .flatten()
-            .filter(|e| entry_status(e).is_some())
-            .cloned()
-            .collect();
-        let keep_head = current
-            .as_deref()
-            .and_then(|t| t.first())
-            .is_some_and(|e| entry_status(e) == Some(true));
-        if keep_head {
-            kept.push(Arc::clone(&entry));
-        } else if added_in_force {
-            kept.insert(0, Arc::clone(&entry));
-        } else {
-            if let Some(idx) = kept.iter().position(|e| entry_status(e) == Some(true)) {
-                let head = kept.remove(idx);
-                kept.insert(0, head);
-            }
-            kept.push(Arc::clone(&entry));
-        }
-        self.slot.store(Some(Arc::new(kept)));
-        entry
-    }
+    next: ListCell,
 }
 
 /// A list this long or shorter is walked for a worker's place and gets no
@@ -466,6 +330,12 @@ pub const fn wire_number(runtime: RuntimeType, connection: ConnectionMode) -> u3
 /// A worker list as a program publishes it: the list, its cell and its
 /// workers' facts, lent together by [`Self::lent`] so the cell goes out with
 /// no other list.
+///
+/// Publish a fresh [`PublishedList`] after each [`InProcess::apply`] (as the
+/// gateway does with `WorkerRegistry::publish_again`). Reusing an old list
+/// across applies appends a value to its [`ListCell`] chain per document,
+/// leaving older values allocated and walked past until the list is published
+/// again.
 ///
 /// [`Self::new`] reads no worker and takes no lock, so it fits under a
 /// registry's guard. A list with facts reads its workers, so it is built
@@ -606,19 +476,12 @@ impl InProcess {
     #[doc(hidden)]
     #[must_use]
     pub fn conversions(&self, lent: LentList<'_>) -> u64 {
-        let number = self.applied();
-        let Some(made) = lent.cell.0.get() else {
-            return 0;
-        };
-        if made.under == number {
-            return made.members.conversions();
-        }
-        if let Some(later) = made.later.get() {
-            if let Some(tail) = &*later.slot.load() {
-                if let Some(entry) = find_entry(tail, number, None) {
-                    return entry.members.conversions();
-                }
+        let (number, mut cell) = (self.applied(), lent.cell);
+        while let Some(made) = cell.0.get() {
+            if made.under == number {
+                return made.members.conversions();
             }
+            cell = &made.next;
         }
         0
     }

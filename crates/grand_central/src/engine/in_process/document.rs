@@ -16,17 +16,14 @@ use std::{
     num::NonZeroU16,
     ops::Deref,
     rc::Rc,
-    sync::{
-        atomic::{fence, AtomicBool, Ordering},
-        Arc, OnceLock,
-    },
+    sync::{atomic::Ordering, Arc, OnceLock},
     time::Instant,
 };
 
 use parking_lot::Mutex;
 use tracing::{info, warn};
 
-use super::{first_ask::FirstAsk, labels, lists::Pins, loaded::Loaded, next_applied, InProcess};
+use super::{first_ask::FirstAsk, labels, loaded::Loaded, next_applied, InProcess};
 use crate::{
     document::spec::{AppliedSpec, Pairing},
     engine::{
@@ -86,11 +83,6 @@ pub(in crate::engine) struct InForce {
     /// The document's number, unique in the process ([`InProcess::applied`]). A list's value is
     /// made under it and read under it alone ([`Loaded::members_of`]).
     pub(in crate::engine) applied: u64,
-    /// True while this document stands in force; cleared on replacement so list cells promote the
-    /// newest document and reclaim entries once [`Self::alive`] drops.
-    in_force: AtomicBool,
-    /// Lazily allocated liveness flag shared as a `Weak` with list-cell tail entries.
-    alive: OnceLock<Arc<AtomicBool>>,
     /// The event kinds the document takes as under no limit of tokens, as is each word read of them
     /// ([`hears_untrued`](crate::engine::Engine::hears_untrued)); ends go by [`Self::tells_ends`].
     hears: EventSet,
@@ -621,8 +613,6 @@ impl InForce {
             kept: Mutex::default(),
             spec,
             applied,
-            in_force: AtomicBool::new(true),
-            alive: OnceLock::new(),
             shadow_tables: OnceLock::new(),
             named,
             thread_keeps_under: applied,
@@ -799,35 +789,6 @@ impl InForce {
         }
         let at = find(allowed).ok_or(NoSuchProfile)?;
         Ok(Some(&allowed[at]))
-    }
-
-    fn retire(&self) {
-        self.in_force.store(false, Ordering::Release);
-        fence(Ordering::SeqCst);
-        if let Some(flag) = self.alive.get() {
-            flag.store(false, Ordering::Release);
-        }
-        for named in self.named_documents() {
-            named.retire();
-        }
-    }
-
-    pub(super) fn alive_token(&self) -> &Arc<AtomicBool> {
-        let flag = self.alive.get_or_init(|| Arc::new(AtomicBool::new(true)));
-        fence(Ordering::SeqCst);
-        if !self.in_force.load(Ordering::Acquire) {
-            flag.store(false, Ordering::Release);
-        }
-        flag
-    }
-
-    pub(super) fn alive_for(&self, number: u64) -> Option<&Arc<AtomicBool>> {
-        if self.applied == number {
-            return Some(self.alive_token());
-        }
-        self.named_documents()
-            .find(|named| named.applied == number)
-            .map(Self::alive_token)
     }
 
     /// The documents held for the profiles a request may name
@@ -1062,8 +1023,8 @@ impl SpecHandle {
         not(any(test, feature = "controller")),
         expect(dead_code, reason = "a store's world asks it for a deciding thread")
     )]
-    pub(crate) fn under_in<'a>(&'a self, engine: &'a InProcess, pins: &'a Pins) -> Loaded<'a, 'a> {
-        engine.under_in(&self.0, pins)
+    pub(crate) fn under<'a>(&'a self, engine: &'a InProcess) -> Loaded<'a, 'a> {
+        engine.under(&self.0)
     }
 }
 
@@ -1083,20 +1044,7 @@ struct Kept(Arc<InForce>);
 /// spawned on no runtime that moves its tasks, so every entry, and the engine's task
 /// ([`InProcess::run`]), reads the document in plain functions.
 #[derive(Debug)]
-pub(in crate::engine) struct KeptEntry(Rc<Kept>);
-
-impl Deref for KeptEntry {
-    type Target = InForce;
-
-    #[inline(always)]
-    fn deref(&self) -> &InForce {
-        let Kept(document) = &*self.0;
-        document
-    }
-}
-
-#[derive(Debug)]
-pub(in crate::engine) struct AtEntry(Rc<Kept>, pub(super) Pins);
+pub(in crate::engine) struct AtEntry(Rc<Kept>);
 
 impl Deref for AtEntry {
     type Target = InForce;
@@ -1161,10 +1109,16 @@ impl InProcess {
     /// other count is built new and takes a copy ([`Engine::succeed`]); a load limit's count can go
     /// on with another standing count (`Engine::keep_from`). Every other stage, a registered one
     /// too, starts empty and hears no word of a lease issued under the standing document; a plugin
-    /// hears on through its stage built anew ([`say`]). A list keeps its value under each document
-    /// until it falls ([`LentList`]). While the task ([`Self::run`]) tells a snapshot, a call reads
-    /// the one before. A joining list reads each worker's latest publication, including withdrawals.
+    /// hears on through its stage built anew ([`say`]). A host must publish each worker list again
+    /// with a fresh [`ListCell`] after `apply` (as the gateway does via
+    /// `WorkerRegistry::publish_again`). Without republishing, each apply adds another value to
+    /// the list's cell chain that stays allocated and walked past until the list is published again
+    /// ([`LentList`]). While the task ([`Self::run`]) tells a snapshot, a call reads the one
+    /// before. A joining list reads each worker's latest publication, including withdrawals.
     /// # Invariants
+    /// - After `apply` succeeds, the host publishes each worker list again with a fresh
+    ///   [`PublishedList`] or [`ListCell`] so lookups hit the cell's first slot and superseded
+    ///   values are freed once ongoing decisions finish.
     /// - On return, on this thread, the stages built new have heard every worker standing in the
     ///   registry the program handed ([`Self::set_registry`]): the first decision finds them told.
     /// - A program that hands no registry says each join again behind the call ([`Self::joined`]).
@@ -1183,6 +1137,8 @@ impl InProcess {
     ///
     /// [`say`]: crate::engine::DecisionEngine::say
     /// [`LentList`]: crate::engine::LentList
+    /// [`ListCell`]: crate::engine::ListCell
+    /// [`PublishedList`]: crate::engine::PublishedList
     /// [`Members::standing`]: super::membership::Members::standing
     /// [`Members::facts_of`]: super::membership::Members::facts_of
     /// [`Engine::succeed`]: crate::engine::Engine::succeed
@@ -1287,7 +1243,6 @@ impl InProcess {
             self.reads_in_flight.store(true, Ordering::Release);
         }
         self.document.store(next);
-        standing.retire();
         // A case's step runs here, behind the store.
         #[cfg(test)]
         tests::run_behind_the_store();
@@ -1331,7 +1286,7 @@ impl InProcess {
     /// - An entry made inside another on one thread, as by a stage or a request's maker that asks
     ///   the engine, takes its count like any other.
     #[inline(always)]
-    pub(in crate::engine) fn kept_in_force(&self) -> KeptEntry {
+    pub(in crate::engine) fn in_force(&self) -> AtEntry {
         let applied = self.applied.load(Ordering::Acquire);
         let kept = KEPT.try_with(|slot| {
             let kept = match slot.take() {
@@ -1341,12 +1296,7 @@ impl InProcess {
             slot.set(Some(Rc::clone(&kept)));
             kept
         });
-        KeptEntry(kept.unwrap_or_else(|_| self.read_anew()))
-    }
-
-    #[inline(always)]
-    pub(in crate::engine) fn in_force(&self) -> AtEntry {
-        AtEntry(self.kept_in_force().0, Pins::default())
+        AtEntry(kept.unwrap_or_else(|_| self.read_anew()))
     }
 
     /// The document in force read of the engine's cell, as a reference a thread keeps: one counted
@@ -1360,21 +1310,10 @@ impl InProcess {
 
     /// The engine with `document`, as one decision reads it.
     #[inline(always)]
-    pub(in crate::engine) fn under<'d>(&self, document: &'d AtEntry) -> Loaded<'_, 'd> {
-        self.under_in(document, &document.1)
-    }
-
-    /// The engine with `document`, pinning any tail cell reads in `pins`.
-    #[inline(always)]
-    pub(in crate::engine) fn under_in<'d>(
-        &self,
-        document: &'d InForce,
-        pins: &'d Pins,
-    ) -> Loaded<'_, 'd> {
+    pub(in crate::engine) fn under<'d>(&self, document: &'d InForce) -> Loaded<'_, 'd> {
         Loaded {
             object: self,
             document,
-            pins,
             reserved: None,
         }
     }

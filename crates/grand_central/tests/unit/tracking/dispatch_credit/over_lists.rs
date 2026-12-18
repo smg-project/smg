@@ -276,8 +276,9 @@ fn a_released_send_stays_retired_when_an_older_report_arrives() {
     let sent = Arc::clone(&readers.lock()[0]);
     let url = "http://first:8000";
     let time = engine.clock();
-    let own = engine.members_of(members.lent());
-    let records = own.records(engine.standing_spec(), time);
+    let records = engine
+        .members_of(members.lent())
+        .records(engine.standing_spec(), time);
     let stages = engine.standing_spec().engine();
 
     let issued = Instant::now();

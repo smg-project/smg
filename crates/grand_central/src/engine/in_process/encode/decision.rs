@@ -167,7 +167,7 @@ pub(super) fn left_to_its_pair(cx: &Constraints<'_>) -> bool {
 /// admission ([`declined_ahead`]).
 #[inline(always)]
 fn on_its_wires<'m>(
-    own: Loaded<'_, 'm>,
+    own: Loaded<'_, '_>,
     lists: &EncodeLists<'m>,
     (prefill, decode): (&PoolMembers, &PoolMembers),
     items: &EncodeItems<'_>,
@@ -259,7 +259,7 @@ fn declined_ahead(
     reason = "the asker's word stands beside the request as its call made it"
 )]
 pub(super) fn asked_of_its_admission<'m>(
-    own: Loaded<'_, 'm>,
+    own: Loaded<'_, '_>,
     lists: &EncodeLists<'m>,
     request: &Request<'_>,
     asked: (&EncodeItems<'_>, Entry),
@@ -288,7 +288,7 @@ pub(super) fn asked_of_its_admission<'m>(
     reason = "the ask's inputs, with the room for a sized request's road"
 )]
 pub(super) fn asked_sizing<'m>(
-    own: Loaded<'_, 'm>,
+    own: Loaded<'_, '_>,
     lists: &EncodeLists<'m>,
     request: &Request<'_>,
     asked: (&EncodeItems<'_>, Entry),
@@ -312,7 +312,7 @@ pub(super) fn asked_sizing<'m>(
     reason = "the ask's inputs, with the room of the entry that can size its request"
 )]
 fn asked_or_sized<'m>(
-    own: Loaded<'_, 'm>,
+    own: Loaded<'_, '_>,
     lists: &EncodeLists<'m>,
     request: &Request<'_>,
     (items, by): (&EncodeItems<'_>, Entry),
@@ -399,7 +399,7 @@ pub(super) fn asks_its_admission(
 /// pays only the tests ahead of the call.
 #[inline(never)]
 fn asked_with_encoders<'m>(
-    own: Loaded<'_, 'm>,
+    own: Loaded<'_, '_>,
     lists: &EncodeLists<'m>,
     facts: &RequestFacts<'_>,
     (pair, item): (&[&'m PoolMembers; 2], bool),
@@ -500,7 +500,7 @@ pub(super) type SizedRoad<'m> = (&'m Arc<LoadLimits>, u8);
 #[cold]
 #[inline(never)]
 fn sized_over<'m>(
-    own: Loaded<'_, 'm>,
+    own: Loaded<'_, '_>,
     lists: &EncodeLists<'m>,
     request: &Request<'_>,
     (pair, gated, item): ([&'m PoolMembers; 2], bool, bool),
