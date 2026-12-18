@@ -149,9 +149,20 @@ pub(super) struct Booking<'m> {
     /// Whether the request took its ticket's turn up: that turn is out on
     /// `pools` until this value's drop.
     turn: bool,
+    /// Whether the ticket's turn booked starved on `load_limits`.
+    aged: bool,
 }
 
 impl Booking<'_> {
+    #[inline(always)]
+    pub(super) fn loaded<'e, 'd>(&self, own: Loaded<'e, 'd>) -> Loaded<'e, 'd> {
+        if self.turn && self.aged {
+            own.with_reserved(self.load_limits.number())
+        } else {
+            own
+        }
+    }
+
     fn release_turn(&mut self) {
         if self.turn {
             self.turn = false;
@@ -645,6 +656,13 @@ impl<'m> Unfiled<'m> {
         (booking.is_some() || word.any()).then_some(Self { booking, word })
     }
 
+    #[inline(always)]
+    pub(super) fn loaded<'e, 'd>(&self, own: Loaded<'e, 'd>) -> Loaded<'e, 'd> {
+        self.booking
+            .as_ref()
+            .map_or(own, |booking| booking.loaded(own))
+    }
+
     /// Behind the pair's `decision`: the booking is kept under the request's seed, as under any
     /// document ([`Booking::keep_unfiled`]), and the word waits with the calling thread under no key,
     /// as a single request's does ([`charged_unfiled`]). The thread files the lease in the same turn
@@ -893,6 +911,7 @@ fn passed<'m>(
         part,
         pools,
         turn,
+        aged: false,
     };
     if load_limits.prices_sends() {
         return Step::Booked(booking);
@@ -1016,7 +1035,8 @@ fn filed<'m>(
     // Under an entry that says an order other than `fifo` the order may
     // choose a ticket at its filing: the ask's own pass, out of line.
     let room = &**load_limits;
-    match own.tickets.admit(&asked, room, own.document, now) {
+    let (admitted, aged) = own.tickets.admit_with_aged(&asked, room, own.document, now);
+    match admitted {
         // A new arrival's pass is counted, whatever ticket it stated but
         // one its host minted itself.
         tickets::Admitted::Arrived {
@@ -1041,7 +1061,13 @@ fn filed<'m>(
         // A turn's pass is its ticket's, and so is the pass of an earlier
         // document's request that states one.
         tickets::Admitted::Passed { booked } => {
-            passed(load_limits, facts, asker.ticket.is_none(), booked, true)
+            match passed(load_limits, facts, asker.ticket.is_none(), booked, true) {
+                Step::Booked(mut b) => {
+                    b.aged = aged;
+                    Step::Booked(b)
+                }
+                other => other,
+            }
         }
         tickets::Admitted::Held {
             id,
@@ -1185,6 +1211,7 @@ pub(super) fn single<'a>(
         Step::Answer(decision) => return decision,
         Step::Booked(booking) => Some(booking),
     };
+    let own = booking.as_ref().map_or(own, |booking| booking.loaded(own));
     let unstepped = single::Unstepped;
     let mut decision = binding_labels::decide(
         own, request, members, maker, late, loads, now, said, unstepped,
@@ -1386,6 +1413,14 @@ fn single_sized<'a>(
             own, request, members, maker, late, loads, now, said, unstepped,
         );
     }
+    let own = if let Some(load_limits) = load_limits.filter(|_| owing.is_none()) {
+        match prepare_ticket(own, load_limits, &request.facts, FIRST, late, asker, now) {
+            Ok(own) => own,
+            Err(answer) => return answer,
+        }
+    } else {
+        own
+    };
     let mut taken = None;
     let stepped = single::SteppedBy(|facts: &RequestFacts<'_>, cx: &Constraints<'_>| {
         once(&mut taken, || {
@@ -1574,6 +1609,7 @@ pub(super) fn single_charged<'a>(
         }
         Step::Booked(booking) => Some(booking),
     };
+    let own = booking.as_ref().map_or(own, |booking| booking.loaded(own));
     let unstepped = single::Unstepped;
     let mut decision = binding_labels::decide(
         own, request, members, maker, late, loads, now, said, unstepped,
@@ -1746,6 +1782,66 @@ pub(super) fn pair_estimate(
     let blocks = facts.blocks(own.document.spec.block_size());
     let deepest = overlap::deepest(Feed::Column(prefills), cx.places, blocks);
     load_limits.left(stated, deepest.share().held_of(stated))
+}
+
+/// Pool mask for a pair's two pools (`FIRST | DECODES`).
+pub(super) const PAIR: u8 = FIRST | DECODES;
+
+/// Inspects a returning ticket ahead of a sized decision without consuming a granted turn.
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::result_large_err,
+    reason = "returns the queue decision directly"
+)]
+pub(super) fn prepare_ticket<'e, 'd>(
+    own: Loaded<'e, 'd>,
+    load_limits: &Arc<LoadLimits>,
+    facts: &RequestFacts<'_>,
+    road: u8,
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    now: Instant,
+) -> Result<Loaded<'e, 'd>, Decision> {
+    let enforce = load_limits.hold().keeps() && load_limits.hold().enforce;
+    if facts.attempt != 0
+        || !first_ask(late)
+        || own.reserved.is_some()
+        || (unjudged(late) && load_limits.needs_reports_to_hold())
+    {
+        return Ok(own);
+    }
+    let Some(id) = stated(late, asker, enforce) else {
+        return Ok(own);
+    };
+    let who = asker.map_or((GatewayId::LOCAL, LeaseId::OWN), |a| {
+        (a.gateway, a.minted_under)
+    });
+    match own.tickets.inspect_ticket(
+        (id, who.0, who.1),
+        (load_limits.name(), facts.model, road & PAIR),
+        &**load_limits,
+        own.document,
+        now,
+    ) {
+        tickets::TicketState::Continue => Ok(own),
+        tickets::TicketState::Reserved(room) => Ok(own.with_reserved(room)),
+        tickets::TicketState::Held(ticket, max_wait_micros) => {
+            if let Some(made) = late {
+                made.held_by(own, load_limits.name());
+            }
+            let trace = Trace {
+                seed: facts.seed,
+                generation: own.document.spec.generation(),
+                ..Trace::default()
+            };
+            Err(Decision::Queue(Queue {
+                ticket,
+                max_wait_micros,
+                trace,
+            }))
+        }
+    }
 }
 
 /// The admission step of a pair that is sized by its prefills' column
