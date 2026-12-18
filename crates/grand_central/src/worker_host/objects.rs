@@ -915,7 +915,11 @@ impl<G: Generation> Objects<G> {
     #[cfg(feature = "controller")]
     pub(crate) fn row_lent(&self, list: LentList<'_>, id: WorkerId, place: Option<u32>) -> RowLent {
         let facts = list.facts.unwrap_or_default();
-        let lent = |fact: &FixedFacts| fact.id == Some(id);
+        let lent = |fact: &FixedFacts| {
+            #[cfg(test)]
+            ROW_LENT_READS.with(|reads| reads.set(reads.get() + 1));
+            fact.id == Some(id)
+        };
         let stated = place.map(|place| place as usize);
         let stated = stated.filter(|&place| facts.get(place).is_some_and(lent));
         let place = stated.or_else(|| facts.iter().position(lent));
@@ -1995,6 +1999,16 @@ impl Objects<Members> {
             list.workers.iter().zip(facts).map(row).collect()
         })
     }
+}
+
+#[cfg(all(test, feature = "controller"))]
+thread_local! {
+    static ROW_LENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "controller"))]
+pub(crate) fn take_row_lent_reads() -> usize {
+    ROW_LENT_READS.with(|reads| reads.replace(0))
 }
 
 #[cfg(test)]
