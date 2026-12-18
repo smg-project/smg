@@ -585,10 +585,13 @@ impl Cell {
             }
             Ok(())
         };
-        // The sends whose answers are read, and the ones that stay open.
+        // The sends whose answers are read, the ones that stay open, and the
+        // step indices of sends and marks.
         let mut read = BTreeSet::new();
         let mut open = BTreeSet::new();
         let mut at_once = BTreeSet::new();
+        let mut send_at: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut marks: BTreeMap<&str, usize> = BTreeMap::new();
         // The first held send: its requests may reach a worker at any step
         // after it.
         let mut held_at = None;
@@ -618,6 +621,7 @@ impl Cell {
                         "{}: two sends are named `{name}`",
                         at()
                     );
+                    send_at.insert(name, index);
                     if send.open {
                         open.insert(name);
                     } else {
@@ -692,6 +696,18 @@ impl Cell {
                     spec.check().with_context(at)?;
                 }
                 Step::Wait(_) => {}
+                Step::Mark(name) => {
+                    ensure!(
+                        is_plain_name(name),
+                        "{}: the mark name `{name}` is not small letters, digits and dashes",
+                        at()
+                    );
+                    ensure!(
+                        marks.insert(name.as_str(), index).is_none(),
+                        "{}: two marks are named `{name}`",
+                        at()
+                    );
+                }
                 Step::Join(worker) => membership.join(worker, &known).with_context(at)?,
                 Step::Leave(worker) => membership.leave(worker, &known).with_context(at)?,
                 Step::Restart(process) => {
@@ -766,6 +782,45 @@ impl Cell {
                         "{}: `took_ms` holds of every time",
                         at()
                     );
+                    for (word, order) in [
+                        ("ended_before", &answers.ended_before),
+                        ("ended_after", &answers.ended_after),
+                    ] {
+                        let Some(order) = order else {
+                            continue;
+                        };
+                        let Some(target) = order else {
+                            bail!(
+                                "{}: `answers.{word}` is null: name a send, or leave the key out",
+                                at()
+                            );
+                        };
+                        let other = target.send();
+                        ensure!(
+                            read.contains(other) || open.contains(other),
+                            "{}: `answers.{word}` names no send `{other}`",
+                            at()
+                        );
+                        if let Some(status) = target.status() {
+                            ensure!(
+                                !open.contains(other),
+                                "{}: `answers.{word}` reads status {status} of `{other}`, \
+                                 which stays open",
+                                at()
+                            );
+                            ensure!(
+                                other != of || answers.only.is_some_and(|only| only != status),
+                                "{}: `answers.{word}` compares `{of}` with itself",
+                                at()
+                            );
+                        } else {
+                            ensure!(
+                                other != of,
+                                "{}: `answers.{word}` compares `{of}` with itself",
+                                at()
+                            );
+                        }
+                    }
                     for (name, rule) in &answers.headers {
                         ensure!(
                             HeaderName::from_bytes(name.as_bytes()).is_ok(),
@@ -796,6 +851,28 @@ impl Cell {
                             "{}: the header `{name}` is bound by a value that is no number",
                             at()
                         );
+                        if let Some(since) = &loose.less_seconds_since {
+                            let Some(mark) = since else {
+                                bail!(
+                                    "{}: `less_seconds_since` of the header `{name}` is null: \
+                                     name a mark, or leave the key out",
+                                    at()
+                                );
+                            };
+                            ensure!(
+                                loose.min.is_some(),
+                                "{}: the header `{name}` names `less_seconds_since` without `min`",
+                                at()
+                            );
+                            let Some(&mark_at) = marks.get(mark.as_str()) else {
+                                bail!("{}: no mark is named `{mark}`", at());
+                            };
+                            ensure!(
+                                mark_at < send_at[of],
+                                "{}: the mark `{mark}` stands after the send `{of}`",
+                                at()
+                            );
+                        }
                     }
                 }
                 Expectation::Received(received) => {

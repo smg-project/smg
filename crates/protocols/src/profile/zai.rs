@@ -1,28 +1,27 @@
-//! z.ai (GLM) contract rules, from the providers-verifier golden set recorded
-//! against GLM-5.3-Flash and docs.z.ai.
+//! z.ai (GLM) contract rules, from the providers-verifier golden set recorded against
+//! GLM-5.3-Flash and docs.z.ai.
 //!
-//! The GLM-5.3 series cannot switch thinking off. It takes the efforts
-//! low, high and max. It reads minimal as low, medium as high and xhigh as
-//! max, as z.ai does. It refuses `none`. Other GLM generations keep their
-//! thinking switch and the documented wider set (GLM-5-Next is not pinned: its contract is not
-//! recorded, and the registry's media grouping says nothing about it). The
-//! sampling defaults go to the models docs.z.ai lists them for. GLM-5.3-Flash
-//! also applies its sampling switch and accepts zero top-p as top-1. Everything
-//! else is z.ai-wide: `thinking.clear_thinking` reaches the chat template,
-//! `tool_stream` is consumed, unknown tool types and `file_url` blocks are
-//! 400s. `file_url` is refused at ingress on every backend, deliberately:
-//! the vendor fetches the file itself and no self-hosted engine does, and
-//! validation runs before the backend is known; a pass-through for an
-//! upstream z.ai proxy would need the backend at validation time.
-//! The output budget is the backend's to bound. z.ai's hosted API takes at
-//! most 131,072 output tokens a call (docs.z.ai, `max_tokens`), the same for
-//! every GLM model it lists: a limit of that service, not of the model.
-//! GLM-5.3-Flash's window is 1,048,576 tokens and its model card reports HLE at
-//! a 163,840-token generation length. Validation runs before the backend is
-//! known, so the profile does not claim the hosted limit: a self-hosted worker
-//! bounds a budget by its window (the gateway's window check, else the
-//! engine), and the hosted API refuses a larger one by itself. An omitted
-//! budget stays unset so the backend can fit it to the remaining window.
+//! - The GLM-5.3 series cannot switch thinking off. It takes the efforts low, high and max, reads
+//!   minimal as low, medium as high and xhigh as max, as z.ai does, and refuses `none`.
+//! - Other GLM generations keep their thinking switch and the documented wider set. GLM-5-Next is
+//!   not pinned: its contract is not recorded, and the registry's media grouping says nothing
+//!   about it.
+//! - The sampling defaults go to the models docs.z.ai lists them for. GLM-5.3-Flash also applies
+//!   its sampling switch and accepts zero top-p as top-1.
+//! - Everything else is z.ai-wide: `thinking.clear_thinking` reaches the chat template,
+//!   `tool_stream` is consumed, unknown tool types and `file_url` blocks are 400s.
+//! - `file_url` is refused at ingress on every backend, deliberately: the vendor fetches the file
+//!   itself and no self-hosted engine does, and validation runs before the backend is known; a
+//!   pass-through for an upstream z.ai proxy would need the backend at validation time.
+//!
+//! The output budget is the backend's to bound. z.ai's hosted API takes at most 131,072 output
+//! tokens a call (docs.z.ai, `max_tokens`), the same for every GLM model it lists: a limit of
+//! that service, not of the model. GLM-5.3-Flash's window is 1,048,576 tokens and its model card
+//! reports HLE at a 163,840-token generation length. Validation runs before the backend is
+//! known, so the profile does not claim the hosted limit: a self-hosted worker bounds a budget by
+//! its window (the gateway's window check, else the engine), and the hosted API refuses a larger
+//! one by itself. An omitted budget stays unset so the backend can fit it to the remaining
+//! window.
 
 use serde_json::Value;
 
@@ -381,9 +380,8 @@ mod tests {
         assert_eq!(validate(&request(json!({}))), Ok(()));
     }
 
-    /// The three levels pass as sent. The three mapped names pass too, and
-    /// normalization writes their levels into both fields. `none` and
-    /// unknown names are refused.
+    /// The three levels pass as sent; the three mapped names pass too, and normalization writes
+    /// their levels into both fields. `none` and unknown names are refused.
     #[test]
     fn glm53_takes_its_three_levels_and_the_names_zai_maps_to_them() {
         for effort in ["low", "high", "max"] {
@@ -526,10 +524,8 @@ mod tests {
         assert_eq!(validate(&image), Ok(()));
     }
 
-    /// Only the GLM-5.3 series cannot switch thinking off (docs.z.ai: "can
-    /// only be enabled", efforts low/high/max); GLM-5.2 takes `disabled`
-    /// and maps the other efforts, earlier generations take everything,
-    /// while the vendor-level rules apply to all of them.
+    /// GLM-5.3's thinking rules (no `disabled`, efforts low/high/max; docs.z.ai: "can only be
+    /// enabled") do not reach GLM-5.2 or earlier generations; the vendor-level rules apply to all.
     #[test]
     fn glm53_thinking_rules_do_not_reach_other_generations() {
         let with_model = |model: &str, fields: Value| {
@@ -583,8 +579,7 @@ mod tests {
             let mut req = with_model(model, json!({"tool_stream": true}));
             ProviderProfile::Zai.normalize_chat(&mut req);
             assert!(!req.other.contains_key(TOOL_STREAM), "{model}");
-            // The name mapping is for GLM-5.3 only. These models keep the
-            // name as sent.
+            // The name mapping is for GLM-5.3 only; these models keep the name as sent.
             let mut req = with_model(
                 model,
                 json!({"reasoning_effort": "medium", "thinking": {"effort": "xhigh"}}),
@@ -664,10 +659,9 @@ mod tests {
 
     #[test]
     fn a_registered_alias_of_a_glm53_model_takes_its_rules() {
-        // The series is read from the names the served model is served
-        // under, not from the name as sent: an opaque alias of a GLM-5.3
-        // model gets its sampling defaults, its thinking rule and its effort
-        // set. Names unique to this test: the alias table is process-wide.
+        // The series is read from the names the served model is served under, not from the name as
+        // sent: an opaque alias of a GLM-5.3 model gets its sampling defaults, thinking rule and
+        // effort set. Names unique to this test: the alias table is process-wide.
         const ALIAS: &str = "chat-under-an-opaque-alias-of-glm53";
         ProviderProfile::register_model_aliases([(ALIAS, "zai-org/GLM-5.3-Flash")]);
         assert_eq!(ProviderProfile::for_model(ALIAS), ProviderProfile::Zai);
@@ -702,9 +696,8 @@ mod tests {
 
     #[test]
     fn another_vendors_name_for_a_glm53_model_takes_its_rules() {
-        // A Kimi-named alias of a GLM-5.3 model takes the z.ai profile from
-        // the model it reaches, and the series with it: its own name carries
-        // no contract here.
+        // A Kimi-named alias of a GLM-5.3 model takes the z.ai profile (and the series) from the
+        // model it reaches: its own name carries no contract here.
         const ALIAS: &str = "kimi-k2-name-of-a-glm53-model";
         ProviderProfile::register_model_aliases([(ALIAS, "zai-org/GLM-5.3-Flash")]);
         assert_eq!(ProviderProfile::for_model(ALIAS), ProviderProfile::Zai);
