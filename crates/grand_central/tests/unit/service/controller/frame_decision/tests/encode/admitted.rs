@@ -149,7 +149,7 @@ fn filed((store, objects): &Bed, frame: proto::DecideRequest) -> Lease {
     let filed = store.deciding(|world| {
         let decided = decide_encode(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
-        issue_pair(store, world, &taken, 1, &decision, booked)
+        issue_pair(store, world, objects, &taken, 1, &decision, booked)
     });
     let filed = filed.expect("the store files the leases");
     filed.expect("a pick").0
