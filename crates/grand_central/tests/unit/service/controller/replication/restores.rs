@@ -61,7 +61,7 @@ async fn a_queued_charge_survives_promotion_and_another_gateway_cannot_claim_the
         store.deciding(|world| {
             let answer = decide(store, world, objects, &call, &mut frames, &loads, &own);
             let (decision, booked) = answer.expect("the controller decides");
-            issue(store, world, &call, term, &decision, booked).expect("file any pick");
+            issue(store, world, objects, &call, term, &decision, booked).expect("file any pick");
             decision
         })
     };

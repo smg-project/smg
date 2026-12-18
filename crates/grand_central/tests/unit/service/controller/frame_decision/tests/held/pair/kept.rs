@@ -70,7 +70,7 @@ fn filed_keyed((store, objects): &Bed, (n, later): (u8, bool)) -> (Lease, Option
     let filed = store.deciding(|world| {
         let decided = decide_pair(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
-        issue_pair(store, world, &taken, 1, &decision, booked)
+        issue_pair(store, world, objects, &taken, 1, &decision, booked)
     });
     filed.expect("the store files the leases").expect("a pick")
 }
