@@ -111,7 +111,8 @@ const NAMES: [&str; 2] = ["", "lookup_the_current_weather_in_a_city "];
 const OPENERS: usize = 1024;
 
 /// The bytes an answer may allocate for each byte fed. Measured at most: 63.6 for `muse_spark`,
-/// 30 for `gpt_oss`; an opener that handed its header's bytes back allocated 1,314 to 3,313.
+/// 30 for `gpt_oss`; when every opener handed its header's bytes back for the next to copy and
+/// read again, a run allocated 1,314 to 3,313 for each byte fed.
 const BOUND: usize = 64;
 
 #[test]

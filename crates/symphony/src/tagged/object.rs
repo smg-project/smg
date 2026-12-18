@@ -132,8 +132,9 @@ impl Object {
 
     /// A piece of the streamed string under `key`: the first opens the member, `{"key": "` or
     /// `, "key": "`, with the carried bytes as its source; every piece is pushed as its own
-    /// source. A piece of the delta reaches its fragment borrowed, text and source alike; its
-    /// text is escaped into a copy where a character needs it. A held piece is the fragment's own.
+    /// source. A piece of the delta reaches its fragment borrowed, text and source alike, as the
+    /// JSON syntax's fragments do; its text is escaped into a copy where a character needs it. A
+    /// held piece is the fragment's own.
     fn stream<'d>(&mut self, key: &str, mode: &mut Mode, text: Cow<'d, str>, out: &mut Events<'d>) {
         let Mode::Streaming { opened } = mode else {
             return;

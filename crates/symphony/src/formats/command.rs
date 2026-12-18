@@ -10,15 +10,16 @@
 //! ]<|END_ACTION|>
 //! ```
 //!
-//! The format of the gateway's older `cohere` and `cohere_cmd` parsers:
+//! The format of the gateway's older `cohere` and `cohere_cmd` parsers, which this table reads so:
 //! - the turn starts in the content state and the answer's markers move nothing, so an unmarked
 //!   answer (Command R v01 writes its own so) reads as a marked one;
-//! - `<|START_TEXT|>` and `<|END_TEXT|>` move nothing either and are dropped from the answer;
-//! - between the action markers one object alone is one call; text in place of the calls is
-//!   malformed, as between Llama Nemotron's markers.
+//! - `<|START_TEXT|>` and `<|END_TEXT|>` move nothing either and are dropped from the answer, as
+//!   the `cohere` parser dropped them;
+//! - between the action markers one object alone is one call, as the `cohere` parser read it;
+//!   text in place of the calls is malformed, as between Llama Nemotron's markers.
 //!
 //! Recorded as `command-a-reasoning-08-2025` and `c4ai-command-r-v01`. Where this table reads
-//! otherwise than the older parser, and what it leaves open: `docs/tables.md`.
+//! otherwise than the older parsers, and what it leaves open: `docs/tables.md`.
 
 use crate::format::{CallSyntax, Emits, Format};
 
@@ -97,8 +98,8 @@ mod tests {
     #[test]
     fn without_its_thought_the_answer_reads_bare_and_the_call_still_reads() {
         // The answer's markers frame the answer, not the thought: where the thought's own are
-        // shown they stay dropped. With no tool declared the call's bytes follow the bare answer
-        // as content.
+        // shown they stay dropped, as the legacy tool parser strips them. With no tool declared the
+        // call's bytes follow the bare answer as content.
         let call = "<|START_ACTION|>[{\"tool_call_id\": \"0\", \"tool_name\": \"get_weather\", \
                     \"parameters\": {\"city\": \"Paris\"}}]<|END_ACTION|>";
         let output = format!(

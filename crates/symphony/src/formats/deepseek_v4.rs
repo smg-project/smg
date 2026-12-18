@@ -1,8 +1,9 @@
 //! DeepSeek V4: reasoning between `<think>` and `</think>`, the calls of one turn between
 //! `<｜DSML｜tool_calls>` and `</｜DSML｜tool_calls>`, each call between `<｜DSML｜invoke name="…">`
 //! and `</｜DSML｜invoke>`, everything else content; an invoke outside a block is a call too, as the
-//! serving engines' own parsers read it. The DSML spelling before V4.1's, as the reference encoder
-//! of `deepseek-ai/DeepSeek-V4-Flash` renders a turn:
+//! serving engines' own parsers read it. The DSML spelling before V4.1's, with no space after the
+//! sentinel and `tool_calls` for the block's name, as the reference encoder of
+//! `deepseek-ai/DeepSeek-V4-Flash` renders a turn:
 //!
 //! ```text
 //! <｜Assistant｜><think>The user wants the weather in Beijing.</think>
@@ -1280,11 +1281,12 @@ mod tests {
 
     /// An invoke that names the tool and writes both parameter tags without their `<` (a draw a
     /// fleet verifier saw once in several hundred answers), so the syntax reads no pair. The
-    /// engine's own parser hands such a call out as `{}` under `tool_calls`; here the call is no
-    /// whole call: the syntax writes no close for it, so its arguments are no JSON value, which a
-    /// chat client's own reader refuses and the Responses item says (`incomplete`); the refused
-    /// bytes are counted and never content; the Messages block keeps the `{}` a cut call's has, as
-    /// the adapter's notes say.
+    /// engine's own parser hands such a call out as `{}` under `tool_calls`: a well-formed call
+    /// with no arguments, and nothing on the wire says it failed. Here the call is no whole call:
+    /// the syntax writes no close for it, so its arguments are no JSON value, which a chat
+    /// client's own reader refuses and the Responses item says (`incomplete`); the refused bytes
+    /// are counted and never content; the Messages block keeps the `{}` a cut call's has, as the
+    /// adapter's notes say.
     #[test]
     fn a_call_whose_every_parameter_the_syntax_refused_is_no_whole_call_to_any_client() {
         use crate::adapt;
@@ -1401,8 +1403,8 @@ mod tests {
     /// serving engine's parser reads it: the object is the call's arguments, as written, which is
     /// what the structural tag the engine builds for a call writes. The reference encoder writes
     /// parameter tags alone and its parser refuses the shape ("Tool name format error"), so it
-    /// reads no call. The shared [`an_invoke_whose_arguments_are_json_reads_as_the_engines_do`]
-    /// lists the shapes.
+    /// reads no call there. The shared
+    /// [`an_invoke_whose_arguments_are_json_reads_as_the_engines_do`] lists the shapes.
     #[test]
     fn an_invoke_whose_arguments_are_one_json_object_reads_as_the_engines_own_parsers_read_it() {
         an_invoke_whose_arguments_are_json_reads_as_the_engines_do(
