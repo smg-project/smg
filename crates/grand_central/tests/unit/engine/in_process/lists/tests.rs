@@ -805,7 +805,7 @@ fn a_borrowed_value_survives_republish_and_newer_applies_until_dropped() {
 
 fn count_republish_warnings(said: &str) -> usize {
     said.lines()
-        .filter(|line| line.contains("republish lists after InProcess::apply"))
+        .filter(|line| line.contains("worker list cell chain holds"))
         .count()
 }
 
@@ -868,10 +868,15 @@ fn an_unrepublished_cell_warns_once_past_the_chain_bound() {
         1,
         "reusing one cell across many applies warns once: {unrepublished}"
     );
+    assert!(
+        unrepublished.contains("if a host reuses lists across InProcess::apply")
+            && !unrepublished.contains("stale"),
+        "chain-growth warning makes republish advice conditional without claiming staleness: {unrepublished}"
+    );
 }
 
 /// Named profile overrides under one publication do not warn; un-republished applies with
-/// overrides still warn exactly once even when stale entries jump past the threshold.
+/// overrides still warn exactly once even when earlier-document entries jump past the threshold.
 #[test]
 fn named_profiles_under_one_publication_do_not_warn_of_chain_growth() {
     let workers: Arc<[Arc<dyn Worker>]> = (0..4).map(regular).collect();
@@ -881,13 +886,20 @@ fn named_profiles_under_one_publication_do_not_warn_of_chain_growth() {
         let list = PublishedList::new(Arc::clone(&workers));
         let doc = engine.in_force();
         let _ = engine.under(&doc).members_of(list.lent());
-        for i in 0..18 {
-            let name = format!("p{i}");
+        let mut names: Vec<String> = (0..18).map(|i| format!("p{i}")).collect();
+        names.sort();
+        let mut prev_applied = doc.applied;
+        for (i, name) in names.iter().enumerate() {
             let named = doc
                 .named(0, name.as_bytes())
                 .expect("allowed")
                 .and_then(|(named, _)| named)
                 .expect("named profile");
+            assert!(
+                named.applied > prev_applied,
+                "sorted override names must visit applied numbers in ascending order"
+            );
+            prev_applied = named.applied;
             if i % 2 == 0 {
                 let _ = engine.members_under(&named.spec, list.lent());
             } else {

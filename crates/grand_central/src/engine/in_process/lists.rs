@@ -108,11 +108,11 @@ impl ListCell {
         make: impl Fn() -> PoolMembers,
     ) -> &'a PoolMembers {
         let mut cell = self;
-        let mut stale = 0usize;
+        let mut older = 0usize;
         let mut warned = false;
         loop {
             let mut filled = false;
-            let warn = !warned && stale >= UNREPUBLISHED_WARN_DEPTH;
+            let warn = !warned && older >= CHAIN_WARN_DEPTH;
             let made = cell.0.get_or_init(|| {
                 filled = true;
                 Box::new(Made {
@@ -123,7 +123,7 @@ impl ListCell {
                 })
             });
             if filled && warn {
-                warn_chain_growth(stale);
+                warn_chain_growth(older);
             }
             if made.under == number {
                 return &made.members;
@@ -137,23 +137,23 @@ impl ListCell {
             );
             warned |= made.warned;
             if made.under < base {
-                stale += 1;
+                older += 1;
             }
             cell = &made.next;
         }
     }
 }
 
-/// Stale-value threshold at which a cell warns once that a host is not republishing lists.
-const UNREPUBLISHED_WARN_DEPTH: usize = 16;
+/// Earlier-document value threshold at which a cell warns once about chain growth.
+const CHAIN_WARN_DEPTH: usize = 16;
 
 #[cold]
 #[inline(never)]
-fn warn_chain_growth(stale: usize) {
+fn warn_chain_growth(older: usize) {
     warn!(
-        stale,
-        "worker list cell chain holds {stale} stale values from earlier documents; \
-         republish lists after InProcess::apply so lookups stay O(1) and old spec values are freed"
+        older,
+        "worker list cell chain holds {older} values from earlier documents; \
+         if a host reuses lists across InProcess::apply, republish them so lookups stay O(1) and old spec values are freed"
     );
 }
 

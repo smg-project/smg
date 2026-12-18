@@ -360,7 +360,7 @@ fn controller_applies_republish_worker_lists_with_fresh_cells() {
     });
     assert_eq!(
         said.lines()
-            .filter(|line| line.contains("republish lists after InProcess::apply"))
+            .filter(|line| line.contains("worker list cell chain holds"))
             .count(),
         0,
         "controller republish emits no chain-growth warning: {said}"
