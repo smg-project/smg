@@ -3695,16 +3695,24 @@ fn muse_spark_invalid_clips_refuse_without_large_allocations() {
         samples: vec![0.0_f32; 1_610],
         sample_rate: 161,
     };
+    // 48,000 samples at 23,999 Hz reach resample_kernel_size inside
+    // bandlimited_resample_exact with 3 blocks (72,011-i64 strip = 576,088 B >= LARGE).
     let impractical_23999 = DecodedAudio {
-        samples: vec![0.0_f32; 16_000],
+        samples: vec![0.0_f32; 48_000],
         sample_rate: 23_999,
     };
+    // 40,000 samples at 1 Hz reach ensure_resampled_within_cap with a 32,783-i64
+    // strip (262,264 B >= LARGE) and 960M outputs.
     let over_cap = DecodedAudio {
-        samples: vec![0.0_f32; 16_000],
+        samples: vec![0.0_f32; 40_000],
         sample_rate: 1,
     };
+    // 65,536 samples at 16 kHz (rejected by preprocess_decoded before resampling;
+    // would also require a 32,782-i64 = 262,256 B strip and 393,216 B output).
+    let mut nan_samples = vec![0.0_f32; 65_536];
+    nan_samples[65_535] = f32::NAN;
     let nan_clip = DecodedAudio {
-        samples: vec![0.0_f32, f32::NAN, 0.25],
+        samples: nan_samples,
         sample_rate: 16_000,
     };
     let zero_rate = DecodedAudio {
@@ -3749,6 +3757,10 @@ fn muse_spark_invalid_clips_refuse_without_large_allocations() {
         assert_eq!(
             count.large, 0,
             "{label}: expected 0 large allocations before refusal, got {count:?}"
+        );
+        assert!(
+            count.bytes <= 4_096,
+            "{label}: expected <= 4 KiB allocated before refusal, got {count:?}"
         );
     }
 }
