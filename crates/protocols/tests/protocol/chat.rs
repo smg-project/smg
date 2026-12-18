@@ -392,11 +392,10 @@ fn a_json_schema_response_formats_description_is_written_back() {
 /// sends `tools` and the matching `tool_choice`. That holds with one tool, an
 /// empty list or none, and for `none`, `auto`, a named function or no choice.
 /// `normalize` migrates the deprecated fields before the profile's rewrites,
-/// so a profile rule reads the tools and the choice in one spelling.
-/// DeepSeek V4.1's rule that puts the tools on a system message at the
-/// start reads them: under the old order, the migration after the profile, a
-/// V4.1 request that sends `functions` gets no such message and this test
-/// fails. It pins the order that profile rules reading the tools rely on.
+/// so a profile rule reads the tools and the choice in one spelling. No
+/// profile reads these fields yet, so the old order, the migration after the
+/// profile, passes too. It pins the order that profile rules reading the
+/// tools rely on.
 #[test]
 fn deprecated_tool_fields_normalize_as_their_replacements_under_every_profile() {
     let get_time = json!({"name": "get_time", "parameters": {"type": "object", "properties": {}}});

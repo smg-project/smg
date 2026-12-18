@@ -5711,7 +5711,9 @@ fn a_v4_checkpoint_with_a_parts_template_keeps_a_text_part_messages_text() {
 /// DeepSeek's API does: deepseek-flash counted 267 prompt tokens for this
 /// request on 2026-12-15, the count of this prompt under the checkpoint's
 /// tokenizer. The system message after the user message stays a turn of its
-/// own, without the tools.
+/// own, without the tools. The encoder puts the empty message there, not
+/// `normalize`: the request keeps the messages as sent, so validation names
+/// the client's positions and an HTTP engine receives them unchanged.
 #[test]
 fn a_deepseek_v41_prompt_writes_the_tools_on_a_system_message_at_the_start() {
     let dir = tempfile::tempdir().unwrap();
@@ -5732,7 +5734,7 @@ fn a_deepseek_v41_prompt_writes_the_tools_on_a_system_message_at_the_start() {
         dir.path().join("tokenizer.json").to_str().unwrap(),
     )
     .unwrap();
-    let mut request: ChatCompletionRequest = serde_json::from_value(json!({
+    let body = json!({
         "model": "deepseek-flash",
         "thinking": {"type": "disabled"},
         "tools": [{"type": "function", "function": {"name": "get_weather",
@@ -5744,9 +5746,14 @@ fn a_deepseek_v41_prompt_writes_the_tools_on_a_system_message_at_the_start() {
             {"role": "system", "content": "S"},
             {"role": "user", "content": "b"}
         ]
-    }))
-    .unwrap();
+    });
+    let mut request: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
     openai_protocol::validated::Normalizable::normalize(&mut request);
+    assert_eq!(
+        serde_json::to_value(&request.messages).unwrap(),
+        body["messages"],
+        "normalizing keeps the messages as sent"
+    );
     let text = process_chat_messages(&request_as_rendered(&request), &tokenizer, None)
         .unwrap_or_else(|e| panic!("{request:?}: {e}"))
         .text;
