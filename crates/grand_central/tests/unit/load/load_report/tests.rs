@@ -772,7 +772,7 @@ async fn pushed_grpc_complete_rank_set_satisfies_queue_complete_and_backlog_spil
         (holder_row, peer_row, out)
     };
 
-    // Incomplete pushed rank sets stay unverified and must not spill.
+    // Partial 1-of-2 pushed rank sets fail lists_every_rank() and must not spill.
     monitor.apply_pushed_load(&holder, 0, &backlogged_rank, now);
     monitor.apply_pushed_load(&peer, 0, &idle_rank, now);
     monitor.flush_pushed_for_test();
@@ -781,9 +781,40 @@ async fn pushed_grpc_complete_rank_set_satisfies_queue_complete_and_backlog_spil
     assert_eq!(partial_peer.complete_queue_tokens(), None);
     assert_eq!(partial_scores, [1.0, 0.5]);
 
-    // Once both workers complete their 2-rank pushed sets, backlog spill activates.
-    monitor.apply_pushed_load(&holder, 1, &idle_rank, now);
-    monitor.apply_pushed_load(&peer, 1, &idle_rank, now);
+    // Complete 2-of-2 legacy pushes (dp_rank_count: None) satisfy lists_every_rank(),
+    // so only dp_rank_count_unverified keeps complete_queue_tokens() at None and blocks spill.
+    let legacy_backlogged = EngineLoad {
+        dp_rank_count: None,
+        ..backlogged_rank.clone()
+    };
+    let legacy_idle = EngineLoad {
+        dp_rank_count: None,
+        ..idle_rank.clone()
+    };
+    for (w, r0, r1) in [
+        (&holder, &legacy_backlogged, &legacy_idle),
+        (&peer, &legacy_idle, &legacy_idle),
+    ] {
+        monitor.apply_pushed_load(w, 0, r0, now);
+        monitor.apply_pushed_load(w, 1, r1, now);
+    }
+    monitor.flush_pushed_for_test();
+    let snap = monitor.subscribe().borrow().clone();
+    assert!(snap.report(holder.url()).unwrap().0.lists_every_rank());
+    assert!(snap.report(peer.url()).unwrap().0.lists_every_rank());
+    let (legacy_holder, legacy_peer, legacy_scores) = score_pushed();
+    assert_eq!(legacy_holder.complete_queue_tokens(), None);
+    assert_eq!(legacy_peer.complete_queue_tokens(), None);
+    assert_eq!(legacy_scores, [1.0, 0.5]);
+
+    // Once both workers complete verified 2-rank pushed sets, backlog spill activates.
+    for (w, r0, r1) in [
+        (&holder, &backlogged_rank, &idle_rank),
+        (&peer, &idle_rank, &idle_rank),
+    ] {
+        monitor.apply_pushed_load(w, 0, r0, now);
+        monitor.apply_pushed_load(w, 1, r1, now);
+    }
     monitor.flush_pushed_for_test();
     let (full_holder, full_peer, full_scores) = score_pushed();
     assert_eq!(
