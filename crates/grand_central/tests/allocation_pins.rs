@@ -8,7 +8,8 @@
 
 mod common;
 
-/// Bytes a full table holds, each against its bound in `docs/guarantees.md`.
+/// Bytes a full table holds. `docs/guarantees.md` states the bound on remembered leases and
+/// `docs/rate-limit.md` the one on tenant counters; the tests alone state the other two.
 #[path = "allocation_pins/byte_bounds.rs"]
 mod byte_bounds;
 
