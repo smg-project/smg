@@ -27,6 +27,7 @@ mod request_match;
 mod ring_owner;
 mod ruled_figures;
 mod ruled_ring;
+mod ruled_sticky;
 mod target;
 mod unleased;
 
