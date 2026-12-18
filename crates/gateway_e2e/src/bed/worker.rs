@@ -44,9 +44,13 @@ pub struct Worker {
     pub(super) place: WorkerPlace,
     /// Whether the worker is currently listed on the gateways.
     pub(super) listed: bool,
-    /// Generation requests counted before earlier restarts of this worker.
+    /// Whether the worker's process is running.
+    pub(super) alive: bool,
+    /// Generation requests counted before earlier stops of this worker.
     pub(super) prior_received: u64,
-    /// Generation-request receipts collected before earlier restarts of this worker.
+    /// Snapshot of `prior_received` taken at the worker's latest `replace`.
+    pub(super) prior_received_at_replace: u64,
+    /// Generation-request receipts collected before earlier stops of this worker.
     pub(super) prior_receipts: Vec<Receipt>,
 }
 
@@ -54,6 +58,21 @@ impl Worker {
     /// Whether the worker is currently listed on the gateways.
     pub(crate) fn is_listed(&self) -> bool {
         self.listed
+    }
+
+    /// Generation requests counted before the worker's current registration.
+    pub(crate) fn prior_before_registration(&self) -> u64 {
+        self.prior_received_at_replace
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_prior_before_registration(&mut self, count: u64) {
+        self.prior_received_at_replace = count;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_prior_received_for_test(&mut self, count: u64) {
+        self.prior_received = count;
     }
 }
 
@@ -78,7 +97,9 @@ impl Bed {
                 listener: format!("{scheme}:{worker_port}"),
                 place: place.clone(),
                 listed: true,
+                alive: true,
                 prior_received: 0,
+                prior_received_at_replace: 0,
                 prior_receipts: Vec::new(),
             });
         }
@@ -138,8 +159,11 @@ impl Bed {
     }
 
     /// How many generation requests a worker says it received, whoever sent
-    /// them, across any restarts in this bed.
+    /// them, across any restarts or kills in this bed.
     pub async fn received(&self, client: &Client, worker: &Worker) -> Result<u64> {
+        if !worker.alive {
+            return Ok(worker.prior_received);
+        }
         let url = format!("{}/admin/ops/all", worker.admin);
         let ops = http::get_json(client, &url).await?;
         let count = rows(&ops)
@@ -150,9 +174,12 @@ impl Bed {
         Ok(worker.prior_received + current)
     }
 
-    /// Generation-request receipts recorded by `worker` across any restarts in
-    /// this bed, mapped to the cell's worker name.
+    /// Generation-request receipts recorded by `worker` across any restarts or
+    /// kills in this bed, mapped to the cell's worker name.
     pub async fn receipts(&self, client: &Client, worker: &Worker) -> Result<Vec<Receipt>> {
+        if !worker.alive {
+            return Ok(worker.prior_receipts.clone());
+        }
         let mut since = 0_u64;
         let mut all = worker.prior_receipts.clone();
         loop {
