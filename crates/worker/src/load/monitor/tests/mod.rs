@@ -5088,6 +5088,7 @@ async fn replayed_predecessor_events_over_snapshot_do_not_corrupt_group() {
         worker_id: id.clone(),
         old: worker_a,
         new: Arc::clone(&worker_b),
+        old_indexed_models: Arc::from([String::from("m1")]),
     })
     .unwrap();
     drop(tx);
@@ -5107,6 +5108,7 @@ async fn replayed_predecessor_events_over_snapshot_do_not_corrupt_group() {
     tx.send(WorkerEvent::Removed {
         worker_id: id,
         worker: worker_b,
+        indexed_models: Arc::from([String::from("m1")]),
     })
     .unwrap();
     drop(tx);
@@ -5140,6 +5142,7 @@ async fn replayed_predecessor_events_over_snapshot_do_not_corrupt_group() {
     tx.send(WorkerEvent::Removed {
         worker_id: id.clone(),
         worker: worker_a,
+        indexed_models: Arc::from([String::from("m1")]),
     })
     .unwrap();
     tx.send(WorkerEvent::Registered {
@@ -5200,17 +5203,13 @@ async fn refresh_before_replace_keeps_indexed_group_polled() {
     );
 
     assert!(registry.refresh_models(&worker_a, vec![ModelCard::new("m-refreshed")]));
+    let mut events_rx = registry.subscribe_events();
     let worker_b = make("http://ref-rep:8000", "m-orig", Some(2));
     assert!(registry.replace(&id, Arc::clone(&worker_b)));
     assert!(registry.refresh_models(&worker_b, vec![ModelCard::new("m-refreshed")]));
 
     let (tx, rx) = broadcast::channel(16);
-    tx.send(WorkerEvent::Replaced {
-        worker_id: id.clone(),
-        old: worker_a,
-        new: Arc::clone(&worker_b),
-    })
-    .unwrap();
+    tx.send(events_rx.try_recv().unwrap()).unwrap();
     drop(tx);
     run_event_loop(Arc::downgrade(&monitor), rx).await;
 
@@ -5238,12 +5237,7 @@ async fn refresh_before_replace_keeps_indexed_group_polled() {
     assert!(registry.refresh_models(&worker_c, vec![ModelCard::new("m-other")]));
 
     let (tx, rx) = broadcast::channel(16);
-    tx.send(WorkerEvent::Replaced {
-        worker_id: id.clone(),
-        old: worker_b,
-        new: Arc::clone(&worker_c),
-    })
-    .unwrap();
+    tx.send(events_rx.try_recv().unwrap()).unwrap();
     drop(tx);
     run_event_loop(Arc::downgrade(&monitor), rx).await;
 
@@ -5260,11 +5254,7 @@ async fn refresh_before_replace_keeps_indexed_group_polled() {
 
     registry.remove(&id).unwrap();
     let (tx, rx) = broadcast::channel(16);
-    tx.send(WorkerEvent::Removed {
-        worker_id: id,
-        worker: worker_c,
-    })
-    .unwrap();
+    tx.send(events_rx.try_recv().unwrap()).unwrap();
     drop(tx);
     run_event_loop(Arc::downgrade(&monitor), rx).await;
     assert!(!monitor.group_handles.lock().contains_key(&key("m-alt")));
@@ -5358,6 +5348,7 @@ async fn half_indexed_multi_model_registration_reconciles_all_groups() {
     tx.send(WorkerEvent::Removed {
         worker_id: peer_id,
         worker: peer_removed,
+        indexed_models: Arc::from([String::from("m-second")]),
     })
     .unwrap();
     drop(tx);
@@ -5377,6 +5368,7 @@ async fn half_indexed_multi_model_registration_reconciles_all_groups() {
     tx.send(WorkerEvent::Removed {
         worker_id: multi_id,
         worker: multi,
+        indexed_models: Arc::from([String::from("m-first"), String::from("m-second")]),
     })
     .unwrap();
     drop(tx);
@@ -5645,6 +5637,7 @@ async fn stale_remove_for_reused_worker_id_does_not_drop_successor() {
     tx.send(WorkerEvent::Removed {
         worker_id: shared_id,
         worker: w1,
+        indexed_models: Arc::from([String::from("m1")]),
     })
     .unwrap();
 
@@ -5661,6 +5654,7 @@ async fn stale_remove_for_reused_worker_id_does_not_drop_successor() {
     tx.send(WorkerEvent::Removed {
         worker_id: split_id,
         worker: old_split,
+        indexed_models: Arc::from([String::from("m-a")]),
     })
     .unwrap();
 
@@ -5674,5 +5668,124 @@ async fn stale_remove_for_reused_worker_id_does_not_drop_successor() {
     assert!(!monitor.group_handles.lock().contains_key(&key("m-a")));
     assert!(monitor.group_handles.lock().contains_key(&key("m-b")));
 
+    monitor.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rebuild_during_removal_and_replacement_stops_pre_register_model_group() {
+    let key = |model: &str| WorkerGroupKey {
+        model_id: model.to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
+    let make = |url: &str, model: &str, interval: Option<u64>| -> Arc<dyn Worker> {
+        let mut spec = crate::worker::WorkerSpec::new(url);
+        spec.load_monitor_interval_secs = interval;
+        Arc::new(
+            BasicWorkerBuilder::from_spec(spec)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new(model))
+                .build(),
+        )
+    };
+
+    // Removal gap: worker left `workers`, rebuild sees `m-alt` in `load_group_keys`.
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        30,
+        true,
+        false,
+    ));
+    let worker = make("http://gap-rem:8000", "m-spec", Some(4));
+    worker.set_models(vec![ModelCard::new("m-alt")]);
+    let id = registry.register(Arc::clone(&worker)).unwrap();
+    assert!(registry.refresh_models(&worker, vec![ModelCard::new("m-refreshed")]));
+
+    let mut events_rx = registry.subscribe_events();
+    let (reached_rx, resume_tx) = registry.arm_before_model_deindex_pause();
+    let reg_thread = Arc::clone(&registry);
+    let id_thread = id.clone();
+    let handle = std::thread::spawn(move || reg_thread.remove(&id_thread).unwrap());
+
+    reached_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("removal paused before model deindex");
+
+    monitor.reconcile_from_registry();
+    assert!(
+        monitor.group_handles.lock().contains_key(&key("m-alt")),
+        "rebuild during removal gap starts m-alt while model_index still holds it"
+    );
+
+    resume_tx.send(()).expect("resume removal");
+    handle.join().expect("removal completes");
+
+    let removed_event = events_rx.try_recv().expect("Removed event emitted");
+    let (tx, rx) = broadcast::channel(4);
+    tx.send(removed_event).unwrap();
+    drop(tx);
+    run_event_loop(Arc::downgrade(&monitor), rx).await;
+
+    assert!(
+        !monitor.group_handles.lock().contains_key(&key("m-alt")),
+        "Removed must stop m-alt even after rebuild during removal gap"
+    );
+    monitor.stop().await;
+
+    // Replacement gap: old left `workers`, rebuild sees `m-alt` before deindex.
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        30,
+        true,
+        false,
+    ));
+    let old_worker = make("http://gap-rep:8000", "m-spec", Some(4));
+    old_worker.set_models(vec![ModelCard::new("m-alt")]);
+    let id = registry.register(Arc::clone(&old_worker)).unwrap();
+    assert!(registry.refresh_models(&old_worker, vec![ModelCard::new("m-refreshed")]));
+
+    let mut events_rx = registry.subscribe_events();
+    let (reached_rx, resume_tx) = registry.arm_before_model_deindex_pause();
+    let new_worker = make("http://gap-rep:8000", "m-next", Some(6));
+    let reg_thread = Arc::clone(&registry);
+    let id_thread = id.clone();
+    let new_thread = Arc::clone(&new_worker);
+    let handle = std::thread::spawn(move || assert!(reg_thread.replace(&id_thread, new_thread)));
+
+    reached_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("replacement paused before model deindex");
+
+    monitor.reconcile_from_registry();
+    assert!(
+        monitor.group_handles.lock().contains_key(&key("m-alt")),
+        "rebuild during replacement gap starts m-alt while model_index still holds it"
+    );
+
+    resume_tx.send(()).expect("resume replacement");
+    handle.join().expect("replacement completes");
+
+    let replaced_event = events_rx.try_recv().expect("Replaced event emitted");
+    let (tx, rx) = broadcast::channel(4);
+    tx.send(replaced_event).unwrap();
+    drop(tx);
+    run_event_loop(Arc::downgrade(&monitor), rx).await;
+
+    assert!(
+        !monitor.group_handles.lock().contains_key(&key("m-alt")),
+        "Replaced must stop m-alt even after rebuild during replacement gap"
+    );
+    assert_eq!(
+        monitor
+            .group_handles
+            .lock()
+            .get(&key("m-next"))
+            .map(|s| s.interval),
+        Some(Duration::from_secs(6))
+    );
     monitor.stop().await;
 }

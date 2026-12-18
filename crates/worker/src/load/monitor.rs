@@ -333,8 +333,6 @@ fn dp_rank_token_loads(report: &WorkerLoadResponse) -> HashMap<isize, isize> {
         .collect()
 }
 
-type WorkerGroupHints = FxHashMap<usize, (Weak<dyn Worker>, Vec<WorkerGroupKey>)>;
-
 /// Per-group polling loop state.
 struct GroupState {
     handle: JoinHandle<()>,
@@ -1080,9 +1078,6 @@ pub struct WorkerMonitor<G> {
     /// memo as it is, whenever they begin and end.
     native_loads_memo: Arc<DashMap<String, NativeLoadsFile>>,
     group_handles: Mutex<HashMap<WorkerGroupKey, GroupState>>,
-    /// Non-authoritative hint of indexed groups per handle so `Removed` and
-    /// `Replaced` reconcile original groups after in-place `refresh_models`.
-    worker_group_hints: Mutex<WorkerGroupHints>,
     polls: Mutex<PollOrder>,
     delivered: Condvar,
     /// The workers with a fetch open in a loop, with its run ([`FetchClaims`]).
@@ -1261,7 +1256,6 @@ impl<G: Generation> WorkerMonitor<G> {
             load_state,
             native_loads_memo: Arc::new(DashMap::new()),
             group_handles: Mutex::new(HashMap::new()),
-            worker_group_hints: Mutex::new(FxHashMap::default()),
             polls: Mutex::new(PollOrder::default()),
             delivered: Condvar::new(),
             fetching: Arc::new(Mutex::new(FxHashMap::default())),
@@ -2384,7 +2378,6 @@ impl<G: Generation> WorkerMonitor<G> {
             let mut handles = self.group_handles.lock();
             ending.extend(handles.drain().map(|(_, state)| state.handle));
         }
-        self.worker_group_hints.lock().clear();
         // Each is told to end ahead of the first wait: a stop dropped there
         // drops handles of tasks that are ending.
         for task in &ending {
@@ -2430,7 +2423,6 @@ impl<G: Generation> WorkerMonitor<G> {
             let mut handles = self.group_handles.lock();
             handles.drain().collect()
         };
-        self.worker_group_hints.lock().clear();
 
         if !drained.is_empty() {
             info!("Stopping all {} load monitor groups", drained.len());
@@ -2486,25 +2478,11 @@ impl<G: Generation> WorkerMonitor<G> {
     /// seeds new registrations, then starts fresh loops for each group.
     fn reconcile_from_registry(self: &Arc<Self>) {
         let mut workers = self.worker_registry.get_all();
-        let hints: Vec<_> = workers
-            .iter()
-            .filter_map(|worker| {
-                let keys = self.worker_registry.indexed_group_keys(worker);
-                (!keys.is_empty())
-                    .then(|| (Arc::as_ptr(worker).addr(), (Arc::downgrade(worker), keys)))
-            })
-            .collect();
         workers.retain(|worker| {
             worker.status() == WorkerStatus::Ready
                 && self.loads_wanted(std::slice::from_ref(worker))
         });
         self.reset_groups(Some(workers));
-        {
-            let mut stored = self.worker_group_hints.lock();
-            for (ptr, entry) in hints {
-                stored.insert(ptr, entry);
-            }
-        }
         for key in self.worker_registry.load_group_keys() {
             self.reconcile_group(&key);
         }
@@ -2794,76 +2772,22 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
-    fn remember_worker_group_hint(&self, worker: &Arc<dyn Worker>, keys: &[WorkerGroupKey]) {
-        let ptr = Arc::as_ptr(worker).addr();
-        let mut hints = self.worker_group_hints.lock();
-        if let Some((stored, existing)) = hints.get_mut(&ptr) {
-            if same_worker_weak(stored, worker) {
-                for key in keys {
-                    if !existing.contains(key) {
-                        existing.push(key.clone());
-                    }
-                }
-                return;
-            }
-        }
-        hints.insert(ptr, (Arc::downgrade(worker), keys.to_vec()));
-    }
-
-    fn take_worker_group_hint(&self, worker: &Arc<dyn Worker>) -> Vec<WorkerGroupKey> {
-        let ptr = Arc::as_ptr(worker).addr();
-        let mut hints = self.worker_group_hints.lock();
-        let matches = hints
-            .get(&ptr)
-            .is_some_and(|(stored, _)| same_worker_weak(stored, worker));
-        if matches {
-            hints.remove(&ptr).map(|(_, keys)| keys).unwrap_or_default()
-        } else {
-            Vec::new()
-        }
-    }
-
     fn collect_worker_group_keys(
         &self,
         worker: &Arc<dyn Worker>,
-        take_hint: bool,
+        extra_models: &[String],
     ) -> Vec<WorkerGroupKey> {
-        let indexed = self.worker_registry.indexed_group_keys(worker);
-        let hint = if take_hint {
-            self.take_worker_group_hint(worker)
-        } else {
-            if !indexed.is_empty() {
-                self.remember_worker_group_hint(worker, &indexed);
-            }
-            Vec::new()
-        };
-
         let worker_type = *worker.worker_type();
         let connection_mode = *worker.connection_mode();
-        let spec_models = worker.metadata().spec.models.all();
-        let spec_keys: Vec<WorkerGroupKey> = if spec_models.is_empty() {
-            vec![WorkerGroupKey {
-                model_id: worker.metadata().model_id().to_string(),
-                worker_type,
-                connection_mode,
-            }]
-        } else {
-            spec_models
-                .iter()
-                .map(|card| WorkerGroupKey {
-                    model_id: card.id.clone(),
-                    worker_type,
-                    connection_mode,
-                })
-                .collect()
-        };
-
+        let extra_keys = extra_models.iter().map(|model_id| WorkerGroupKey {
+            model_id: model_id.clone(),
+            worker_type,
+            connection_mode,
+        });
         let mut seen = FxHashSet::default();
-        indexed
-            .into_iter()
-            .chain(hint)
+        extra_keys
+            .chain(self.worker_registry.indexed_group_keys(worker))
             .chain(group_keys_for_worker(worker))
-            .chain(spec_keys)
             .filter(|key| seen.insert(key.clone()))
             .collect()
     }
@@ -3619,7 +3543,6 @@ impl<G> Drop for WorkerMonitor<G> {
         if let Some(handle) = self.liveness_sweep_task.get_mut().take() {
             handle.abort();
         }
-        self.worker_group_hints.get_mut().clear();
         for (_, state) in self.group_handles.get_mut().drain() {
             state.handle.abort();
         }
@@ -3788,26 +3711,35 @@ async fn run_event_loop<G: Generation>(
                 // A loop that stands is told of the worker ahead of the
                 // reconcile: a loop the reconcile starts asks the worker
                 // at its own first beat.
-                let keys = monitor.collect_worker_group_keys(&worker, false);
+                let keys = monitor.collect_worker_group_keys(&worker, &[]);
                 monitor.ask_joined(&worker);
                 for key in &keys {
                     monitor.reconcile_group(key);
                 }
             }
-            Ok(WorkerEvent::Removed { worker, .. }) => {
+            Ok(WorkerEvent::Removed {
+                worker,
+                indexed_models,
+                ..
+            }) => {
                 // Evict the worker from both caches BEFORE reconciling
                 // the group. If this was the last worker in its group,
                 // `reconcile_group` will stop the polling loop, and a
                 // stopped loop cannot prune the stale entry on a later
                 // tick — it would persist forever otherwise.
-                let keys = monitor.collect_worker_group_keys(&worker, true);
+                let keys = monitor.collect_worker_group_keys(&worker, &indexed_models);
                 monitor.evict_worker_loads(&worker);
                 monitor.forget_joined(&worker, &keys);
                 for key in &keys {
                     monitor.reconcile_group(key);
                 }
             }
-            Ok(WorkerEvent::Replaced { old, new, .. }) => {
+            Ok(WorkerEvent::Replaced {
+                old,
+                new,
+                old_indexed_models,
+                ..
+            }) => {
                 // Registry guarantees `old.url() == new.url()` (replace
                 // rejects URL changes), but the model list may have
                 // shrunk so some old groups disappear. Evict the URL
@@ -3815,8 +3747,8 @@ async fn run_event_loop<G: Generation>(
                 // groups do not leak the entry. A surviving group asks the
                 // successor at once and repopulates it, a new group at
                 // its first beat.
-                let old_keys = monitor.collect_worker_group_keys(&old, true);
-                let new_keys = monitor.collect_worker_group_keys(&new, false);
+                let old_keys = monitor.collect_worker_group_keys(&old, &old_indexed_models);
+                let new_keys = monitor.collect_worker_group_keys(&new, &[]);
                 monitor.evict_worker_loads(&old);
                 monitor.forget_joined(&old, &old_keys);
                 monitor.ask_joined(&new);

@@ -5484,3 +5484,108 @@ fn load_group_summary_tracks_membership_overrides_replaces_and_refreshes() {
     assert!(registry.model_group_summaries.is_empty());
     assert!(registry.worker_indexed_models.is_empty());
 }
+
+#[test]
+fn group_summary_stays_aligned_when_generation_build_panics() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static PANIC_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    #[derive(Debug)]
+    struct PanickingGen(Arc<[Arc<dyn Worker>]>);
+
+    impl Generation for PanickingGen {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            if let Some(remaining) = PANIC_AFTER.get() {
+                if remaining == 0 {
+                    PANIC_AFTER.set(None);
+                    panic!("injected generation build failure");
+                }
+                PANIC_AFTER.set(Some(remaining - 1));
+            }
+            Self(members)
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.0
+        }
+    }
+
+    let make = |url: &str, model: &str, interval: Option<u64>| -> Arc<dyn Worker> {
+        let mut spec = crate::worker::WorkerSpec::new(url);
+        spec.load_monitor_interval_secs = interval;
+        Arc::new(
+            BasicWorkerBuilder::from_spec(spec)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .model(ModelCard::new(model))
+                .build(),
+        )
+    };
+    let key = |model: &str| WorkerGroupKey {
+        model_id: model.to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
+
+    let registry = super::WorkerRegistry::<PanickingGen>::new();
+
+    // Vacant add unwind (2nd `G::of`, after `publish_global`) must not record a ghost summary.
+    let w_vacant = make("http://panic-vacant:8000", "m-vacant", Some(2));
+    PANIC_AFTER.set(Some(1));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        registry.register(Arc::clone(&w_vacant))
+    }));
+    assert!(res.is_err(), "vacant generation build must unwind");
+    assert!(registry.get_by_url("http://panic-vacant:8000").is_some());
+    assert!(registry.get_by_model("m-vacant").is_empty());
+    assert_eq!(
+        registry.load_group_summary(&key("m-vacant")),
+        WorkerGroupSummary::default(),
+        "vacant add unwind must leave summary empty"
+    );
+    assert!(
+        registry.indexed_group_keys(&w_vacant).is_empty(),
+        "vacant add unwind must leave reverse index empty"
+    );
+
+    // Occupied add unwind must keep the prior summary intact.
+    let w_ok = make("http://panic-ok:8000", "m-occ", Some(10));
+    let id_ok = registry.register(Arc::clone(&w_ok)).unwrap();
+    let w_fail = make("http://panic-fail:8000", "m-occ", Some(2));
+    PANIC_AFTER.set(Some(1));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        registry.register(Arc::clone(&w_fail))
+    }));
+    assert!(res.is_err(), "occupied generation build must unwind");
+    assert_eq!(registry.get_by_model("m-occ").len(), 1);
+    assert_eq!(
+        registry.load_group_summary(&key("m-occ")),
+        WorkerGroupSummary {
+            member_count: 1,
+            min_load_monitor_interval_secs: Some(10),
+        },
+        "occupied add unwind must keep summary aligned with model_index"
+    );
+    assert!(
+        registry.indexed_group_keys(&w_fail).is_empty(),
+        "occupied add unwind must not track failed worker"
+    );
+
+    // Remove unwind must not decrement summary while model_index still holds the worker.
+    PANIC_AFTER.set(Some(1));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| registry.remove(&id_ok)));
+    assert!(res.is_err(), "remove generation build must unwind");
+    assert_eq!(registry.get_by_model("m-occ").len(), 1);
+    assert_eq!(
+        registry.load_group_summary(&key("m-occ")),
+        WorkerGroupSummary {
+            member_count: 1,
+            min_load_monitor_interval_secs: Some(10),
+        },
+        "remove unwind must keep summary aligned with model_index"
+    );
+    assert_eq!(registry.indexed_group_keys(&w_ok), vec![key("m-occ")]);
+}
