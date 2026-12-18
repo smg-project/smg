@@ -5,7 +5,7 @@
 //! byte-equal to the Python reference; gated by golden tests in
 //! `tests/render/kimi_k25_renderer_detection.rs`.
 
-use std::{collections::HashMap, fmt::Write};
+use std::{borrow::Cow, collections::HashMap, fmt::Write};
 
 use anyhow::Result;
 use serde_json::Value;
@@ -63,7 +63,7 @@ pub fn encode_tools_to_typescript(tools: &[Value]) -> Option<String> {
 /// which also says whether the prompt continues the final message.
 pub(crate) fn apply_kimi_k25_tools(
     chat_template: &ChatTemplateState,
-    messages: &[Value],
+    messages: Cow<'_, [Value]>,
     params: ChatTemplateParams,
 ) -> Result<(String, bool)> {
     let ts_str = params.tools.and_then(encode_tools_to_typescript);
@@ -86,7 +86,7 @@ pub(crate) fn apply_kimi_k25_tools(
         template_kwargs: owned.as_ref().or(params.template_kwargs),
         ..params
     };
-    chat_template.apply_with_continuation(messages, new_params)
+    chat_template.apply_messages(messages, new_params)
 }
 
 // ---------------------------------------------------------------------------

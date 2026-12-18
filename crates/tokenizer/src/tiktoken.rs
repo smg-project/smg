@@ -1149,7 +1149,7 @@ impl TiktokenTokenizer {
     /// final message (see `ChatTemplateState::apply_with_continuation`).
     fn apply_with_continuation(
         &self,
-        messages: &[serde_json::Value],
+        messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
     ) -> Result<(String, bool)> {
         let (text, continued_final_message) = self.render(messages, params)?;
@@ -1168,7 +1168,7 @@ impl TiktokenTokenizer {
     /// message.
     fn render(
         &self,
-        messages: &[serde_json::Value],
+        messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
     ) -> Result<(String, bool)> {
         // A marked template writes its control tokens between marks, the
@@ -1177,7 +1177,7 @@ impl TiktokenTokenizer {
         // removed, so no request can forge one; else the tokenizer's special
         // tokens stand in when the caller passed none.
         let (messages, inputs) = marks::TemplateInputs::new(
-            Cow::Borrowed(messages),
+            messages,
             &params,
             self.special_tokens_marked
                 .as_ref()
@@ -1211,7 +1211,7 @@ impl TiktokenTokenizer {
         };
         match self.renderer {
             Renderer::Jinja => self.chat_template.apply_messages(messages, params),
-            Renderer::KimiK25Tools => apply_kimi_k25_tools(&self.chat_template, &messages, params),
+            Renderer::KimiK25Tools => apply_kimi_k25_tools(&self.chat_template, messages, params),
             // This is the layer the checkpoint's own `apply_chat_template` sits
             // at, so it applies that wrapper's `thinking_effort` default. K3 does
             // not continue a final message (its prefill is the assistant prefix).
@@ -1241,7 +1241,7 @@ impl TiktokenTokenizer {
     /// encode of the segments, the text between two controls as plain BPE.
     fn apply_marked_with_encoding(
         &self,
-        messages: &[serde_json::Value],
+        messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
         assistant_prefix: Option<&str>,
     ) -> Result<ChatTemplateOutput> {
@@ -1282,6 +1282,75 @@ impl TiktokenTokenizer {
             unbilled_prompt_tokens: 0,
             continued_final_message,
             generation_prompt: generation_prompt_unless_continued && !continued_final_message,
+        })
+    }
+    /// Renders chat messages (borrowed or owned) with segment-aware prompt encoding.
+    fn apply_with_encoding(
+        &self,
+        messages: Cow<'_, [serde_json::Value]>,
+        params: ChatTemplateParams,
+        assistant_prefix: Option<&str>,
+    ) -> Result<ChatTemplateOutput> {
+        let Renderer::KimiXtml(model) = self.renderer else {
+            // A marked template or native marked renderer (see `controls`):
+            // the prompt is encoded by segments, so that a control spelling
+            // typed in a message stays text.
+            if self.uses_marked_render() {
+                return self.apply_marked_with_encoding(messages, params, assistant_prefix);
+            }
+            let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
+            let (mut text, continued_final_message) =
+                self.apply_with_continuation(messages, params)?;
+            if let Some(prefix) = assistant_prefix {
+                text.push_str(prefix);
+            }
+            return Ok(ChatTemplateOutput {
+                text,
+                encoding: PromptEncoding::FromText,
+                unbilled_prompt_tokens: 0,
+                continued_final_message,
+                generation_prompt: generation_prompt_unless_continued && !continued_final_message,
+            });
+        };
+        // K3's ids are not a function of the flat text: render the reference's
+        // segments and hand the caller the piecewise encode to run where it
+        // would have encoded the text. The renderer reads none of
+        // `params.special_tokens`, so the injection `apply_chat_template`
+        // performs is a no-op here.
+        let RenderedXtml { segments, pending } =
+            render_kimi_k3_xtml_prompt(model, &messages, &params, assistant_prefix)?;
+        let text = join_segments(&segments);
+        // Piecewise encoding makes the stub's own count its share of the full
+        // encode: its ids, encoded once here for the count, are kept for the
+        // job, which writes the segments before and after them around them.
+        let checkpoint_pieces = self.checkpoint_pieces;
+        let pending_ids = encode_segments(
+            &self.tokenizer,
+            self.native.as_deref(),
+            &segments[pending.clone()],
+            checkpoint_pieces,
+        )?;
+        let unbilled_prompt_tokens = pending_ids.len() as u32;
+        let bpe = Arc::clone(&self.tokenizer);
+        let native = self.native.clone();
+        let job = EncodeJob::new(move || {
+            let native = native.as_deref();
+            let allowed = bpe.special_tokens();
+            let mut ids = Vec::with_capacity(ids_capacity(&segments));
+            let (before, after) = (&segments[..pending.start], &segments[pending.end..]);
+            encode_segments_into(&bpe, native, &allowed, before, checkpoint_pieces, &mut ids)?;
+            ids.extend_from_slice(&pending_ids);
+            encode_segments_into(&bpe, native, &allowed, after, checkpoint_pieces, &mut ids)?;
+            Ok(Encoding::Tiktoken(ids))
+        });
+        Ok(ChatTemplateOutput {
+            text,
+            encoding: PromptEncoding::Deferred(job),
+            unbilled_prompt_tokens,
+            continued_final_message: false,
+            // K3 writes the generation header under the flag and never
+            // continues a message (its prefill is the assistant prefix).
+            generation_prompt: params.add_generation_prompt,
         })
     }
 }
@@ -1998,7 +2067,7 @@ impl TokenizerTrait for TiktokenTokenizer {
         messages: &[serde_json::Value],
         params: ChatTemplateParams,
     ) -> Result<String> {
-        self.apply_with_continuation(messages, params)
+        self.apply_with_continuation(Cow::Borrowed(messages), params)
             .map(|(text, _)| text)
     }
 
@@ -2016,67 +2085,16 @@ impl TokenizerTrait for TiktokenTokenizer {
         params: ChatTemplateParams,
         assistant_prefix: Option<&str>,
     ) -> Result<ChatTemplateOutput> {
-        let Renderer::KimiXtml(model) = self.renderer else {
-            // A marked template or native marked renderer (see `controls`):
-            // the prompt is encoded by segments, so that a control spelling
-            // typed in a message stays text.
-            if self.uses_marked_render() {
-                return self.apply_marked_with_encoding(messages, params, assistant_prefix);
-            }
-            let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
-            let (mut text, continued_final_message) =
-                self.apply_with_continuation(messages, params)?;
-            if let Some(prefix) = assistant_prefix {
-                text.push_str(prefix);
-            }
-            return Ok(ChatTemplateOutput {
-                text,
-                encoding: PromptEncoding::FromText,
-                unbilled_prompt_tokens: 0,
-                continued_final_message,
-                generation_prompt: generation_prompt_unless_continued && !continued_final_message,
-            });
-        };
-        // K3's ids are not a function of the flat text: render the reference's
-        // segments and hand the caller the piecewise encode to run where it
-        // would have encoded the text. The renderer reads none of
-        // `params.special_tokens`, so the injection `apply_chat_template`
-        // performs is a no-op here.
-        let RenderedXtml { segments, pending } =
-            render_kimi_k3_xtml_prompt(model, messages, &params, assistant_prefix)?;
-        let text = join_segments(&segments);
-        // Piecewise encoding makes the stub's own count its share of the full
-        // encode: its ids, encoded once here for the count, are kept for the
-        // job, which writes the segments before and after them around them.
-        let checkpoint_pieces = self.checkpoint_pieces;
-        let pending_ids = encode_segments(
-            &self.tokenizer,
-            self.native.as_deref(),
-            &segments[pending.clone()],
-            checkpoint_pieces,
-        )?;
-        let unbilled_prompt_tokens = pending_ids.len() as u32;
-        let bpe = Arc::clone(&self.tokenizer);
-        let native = self.native.clone();
-        let job = EncodeJob::new(move || {
-            let native = native.as_deref();
-            let allowed = bpe.special_tokens();
-            let mut ids = Vec::with_capacity(ids_capacity(&segments));
-            let (before, after) = (&segments[..pending.start], &segments[pending.end..]);
-            encode_segments_into(&bpe, native, &allowed, before, checkpoint_pieces, &mut ids)?;
-            ids.extend_from_slice(&pending_ids);
-            encode_segments_into(&bpe, native, &allowed, after, checkpoint_pieces, &mut ids)?;
-            Ok(Encoding::Tiktoken(ids))
-        });
-        Ok(ChatTemplateOutput {
-            text,
-            encoding: PromptEncoding::Deferred(job),
-            unbilled_prompt_tokens,
-            continued_final_message: false,
-            // K3 writes the generation header under the flag and never
-            // continues a message (its prefill is the assistant prefix).
-            generation_prompt: params.add_generation_prompt,
-        })
+        self.apply_with_encoding(Cow::Borrowed(messages), params, assistant_prefix)
+    }
+
+    fn apply_chat_template_with_encoding_owned(
+        &self,
+        messages: Vec<serde_json::Value>,
+        params: ChatTemplateParams,
+        assistant_prefix: Option<&str>,
+    ) -> Result<ChatTemplateOutput> {
+        self.apply_with_encoding(Cow::Owned(messages), params, assistant_prefix)
     }
 
     fn chat_template_content_format(&self) -> ChatTemplateContentFormat {
