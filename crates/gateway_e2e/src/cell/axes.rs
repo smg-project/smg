@@ -25,13 +25,24 @@ pub enum Mode {
     Controller,
 }
 
-/// Cases the cell is not run in: those with every value named.
+/// A neighbouring spec the cell must fail under, or an axis case the cell is
+/// not run in (not supported yet).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NotUnder {
+    /// A plain file name in the cell's folder holding a neighbouring spec
+    /// under which the cell's expectations must fail.
+    pub file: Option<String>,
     pub mode: Option<Mode>,
     pub wire: Option<Wire>,
     pub gateways: Option<u32>,
-    /// Why the cell does not mean the same in those cases.
-    pub why: String,
+    /// Why the cell must fail under that spec, or does not mean the same in
+    /// those cases.
+    pub why: Option<String>,
+}
+
+impl NotUnder {
+    pub(super) fn has_axes(&self) -> bool {
+        self.mode.is_some() || self.wire.is_some() || self.gateways.is_some()
+    }
 }

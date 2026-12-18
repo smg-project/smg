@@ -21,7 +21,7 @@ The [README](../README.md) shows a whole cell, and how to write and run one.
 | `controller.copies` | `false`: the standbys copy nothing of the leader. Unwritten, they do. Not supported yet. |
 | `controller.dial` | The replica the gateways dial. Unwritten, the last one. Not supported yet. |
 | `gateways` | The gateways' names, each a process of its own. Unwritten, one gateway named `gateway`. No gateway or controller replica is named `each`. |
-| `not_under` | Cases the cell is not run in: each names values of `mode`, `wire` and `gateways`, and a `why`. Not supported yet. |
+| `not_under` | Neighbouring spec files in the cell's folder under which the cell's expectations must fail: each names `file` (a plain file name other than `cell.yaml` and `spec.yaml`, differing from `spec.yaml`) and an optional `why`. Refused alongside `spec` steps. Entries with axis keys (`mode`, `wire`, `gateways`) are not supported yet. |
 | `script` | The traffic, step by step. |
 | `expect` | The expected answers. |
 

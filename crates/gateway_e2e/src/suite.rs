@@ -29,6 +29,8 @@ use crate::{
 const CELL_TIMEOUT: Duration = Duration::from_secs(120);
 /// The file of a cell's run folder that holds what the run saw.
 const SEEN_FILE: &str = "seen.json";
+/// Subfolder of a cell's run folder holding runs of its `not_under` specs.
+const NOT_UNDER_DIR: &str = "not-under";
 /// How many links the way to a cell's file may hold: a system the harness
 /// runs on follows no more on one path.
 const LINKS: usize = 40;
@@ -177,9 +179,10 @@ fn inside(name: &str, out: &Path) -> Result<()> {
 /// name and its run folder, made already: only a folder that stands says
 /// what it is on the file system. Each is read once, and a read that fails
 /// ends the run: a folder that was not read is not taken for the cell's own.
-fn unshared(made: &[(&str, PathBuf)]) -> Result<()> {
+fn unshared<S: AsRef<str>>(made: &[(S, PathBuf)]) -> Result<()> {
     let mut read = HashMap::new();
     for (name, dir) in made {
+        let name = name.as_ref();
         let gone = || format!("the run folder {} does not stand", dir.display());
         if let Some(twin) = read.insert(identity(dir)?.with_context(gone)?, name) {
             let dir = dir.display();
@@ -187,6 +190,14 @@ fn unshared(made: &[(&str, PathBuf)]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn not_under_rel(cell_name: &str, file: &str) -> String {
+    format!("{cell_name}/{NOT_UNDER_DIR}/{file}")
+}
+
+fn not_under_dir(cell_dir: &Path, file: &str) -> PathBuf {
+    cell_dir.join(NOT_UNDER_DIR).join(file)
 }
 
 /// Refuses a run in which a cell's file, or a link on the way to it, stands
@@ -354,6 +365,9 @@ pub async fn run(
         let of = || format!("the cell {}", cell.name);
         inside(&cell.name, &settings.out).with_context(of)?;
         cell.check().with_context(of)?;
+        for file in cell.cell.not_under_files() {
+            inside(&not_under_rel(&cell.name, file), &settings.out).with_context(of)?;
+        }
     }
     // Each named cell's run folder is made, or taken as the harness's own,
     // here, ahead of every cell: two names are one where the file system of
@@ -366,7 +380,13 @@ pub async fn run(
     for cell in by_depth {
         let dir = settings.out.join(&cell.name);
         bed::own_run_folder(&dir).with_context(|| format!("the cell {}", cell.name))?;
-        made.push((cell.name.as_str(), dir));
+        made.push((cell.name.clone(), dir.clone()));
+        for file in cell.cell.not_under_files() {
+            let sub = not_under_dir(&dir, file);
+            bed::own_run_folder(&sub)
+                .with_context(|| format!("the cell {} (`not_under` `{file}`)", cell.name))?;
+            made.push((not_under_rel(&cell.name, file), sub));
+        }
     }
     unshared(&made)?;
     let client = http::client()?;
@@ -396,7 +416,7 @@ pub async fn run(
 async fn one(cell: &Loaded, settings: &Settings, client: &Client) -> Outcome {
     let start = Instant::now();
     let dir = settings.out.join(&cell.name);
-    let findings = match timeout(CELL_TIMEOUT, findings(cell, settings, &dir, client)).await {
+    let mut findings = match timeout(CELL_TIMEOUT, findings(cell, settings, &dir, client)).await {
         Ok(Ok(findings)) => findings,
         Ok(Err(error)) => vec![format!("the cell did not run to its end: {error:#}")],
         // The cell's programs end with the bed, which the timeout dropped.
@@ -405,11 +425,89 @@ async fn one(cell: &Loaded, settings: &Settings, client: &Client) -> Outcome {
             CELL_TIMEOUT.as_secs()
         )],
     };
+    if findings.is_empty() {
+        for file in cell.cell.not_under_files() {
+            let sub = not_under_dir(&dir, file);
+            let finding = match timeout(
+                CELL_TIMEOUT,
+                not_under_finding(cell, file, settings, &sub, client),
+            )
+            .await
+            {
+                Ok(Ok(finding)) => finding,
+                Ok(Err(error)) => Some(format!(
+                    "`not_under` `{file}`: did not run to its end: {error:#}"
+                )),
+                Err(_) => Some(format!(
+                    "`not_under` `{file}`: did not end within {} s",
+                    CELL_TIMEOUT.as_secs()
+                )),
+            };
+            if let Some(finding) = finding {
+                findings.push(finding);
+            }
+        }
+    }
     Outcome {
         name: cell.name.clone(),
         findings,
         took: start.elapsed(),
         dir,
+    }
+}
+
+/// Builds a copy of `cell` running one `not_under` neighbouring spec.
+fn neighbor_cell(cell: &Loaded, file: &str) -> Result<Loaded> {
+    let spec_text = cell
+        .specs
+        .get(file)
+        .with_context(|| format!("the cell loaded no `not_under` spec `{file}`"))?
+        .clone();
+    let mut neighbor = cell.clone();
+    neighbor.cell.not_under = None;
+    neighbor.spec_text = spec_text;
+    neighbor.specs.clear();
+    Ok(neighbor)
+}
+
+/// Runs `cell` under one `not_under` neighbouring spec and requires its
+/// expectations to fail.
+async fn not_under_finding(
+    cell: &Loaded,
+    file: &str,
+    settings: &Settings,
+    dir: &Path,
+    client: &Client,
+) -> Result<Option<String>> {
+    let neighbor = neighbor_cell(cell, file)?;
+    bed::own_run_folder(dir)?;
+    files::make_way(&dir.join(SEEN_FILE))?;
+    let mut bed = Bed::start(&neighbor, &settings.programs, dir, client).await?;
+    let result = eval_not_under_on_bed(&neighbor, file, dir, &mut bed, client).await;
+    bed.stop().await;
+    result
+}
+
+/// Runs the script and expectations on an already-started neighbouring bed.
+/// Fails the cell when every expectation passes; returns `Ok(None)` when at
+/// least one expectation fails as required.
+async fn eval_not_under_on_bed(
+    neighbor: &Loaded,
+    file: &str,
+    dir: &Path,
+    bed: &mut Bed,
+    client: &Client,
+) -> Result<Option<String>> {
+    let seen = script::run(&neighbor.cell, bed, client).await?;
+    write_seen(dir, &seen)?;
+    let fill = |text: &str| script::fill(text, None, bed);
+    let expect_findings = expect::check(&neighbor.cell.expect, &seen, &fill);
+    if expect_findings.is_empty() {
+        Ok(Some(format!(
+            "`not_under` `{file}`: the cell passed under this neighbouring spec, where it must fail"
+        )))
+    } else {
+        Ok(None)
     }
 }
 

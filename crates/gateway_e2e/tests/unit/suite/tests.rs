@@ -669,3 +669,163 @@ expect: [{ answers: { of: one, status: 200 } }]
         "{text}"
     );
 }
+
+#[tokio::test]
+async fn a_not_under_spec_linking_into_the_run_folder_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let cells = root.path().join("cells");
+    let dir = cells.join("scorers/linked");
+    fs::create_dir_all(&dir).unwrap();
+    let out = root.path().join("out");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(
+        out.join("target.yaml"),
+        b"apiVersion: smg.policy/v1\nprofiles: { default: { pick: round-robin } }\n",
+    )
+    .unwrap();
+    let cell_yaml = "
+shows: A linked not_under spec.
+not_under: [{ file: other.yaml }]
+workers: [{ name: only }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    fs::write(dir.join(CELL_FILE), cell_yaml).unwrap();
+    fs::write(dir.join(SPEC_FILE), b"apiVersion: smg.policy/v1\n").unwrap();
+    symlink(out.join("target.yaml"), dir.join("other.yaml")).unwrap();
+    let loaded = cell::load(&cells, &dir).unwrap();
+    let refused = run(vec![loaded], &[], stand_ins(out)).await.unwrap_err();
+    let text = format!("{refused:#}");
+    assert!(
+        text.contains("other.yaml") && text.contains("leads into the run folder"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_not_under_run_folder_symlink_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let cells = root.path().join("cells");
+    let dir = cells.join("scorers/linked-out");
+    fs::create_dir_all(&dir).unwrap();
+    let cell_yaml = "
+shows: A cell with not_under.
+not_under: [{ file: other.yaml }]
+workers: [{ name: only }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    fs::write(dir.join(CELL_FILE), cell_yaml).unwrap();
+    fs::write(dir.join(SPEC_FILE), b"apiVersion: smg.policy/v1\n").unwrap();
+    fs::write(
+        dir.join("other.yaml"),
+        b"apiVersion: smg.policy/v1\nprofiles: { default: { pick: round-robin } }\n",
+    )
+    .unwrap();
+    let out = root.path().join("out");
+    let cell_out = out.join("scorers/linked-out");
+    fs::create_dir_all(&cell_out).unwrap();
+    let elsewhere = root.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    symlink(&elsewhere, cell_out.join(NOT_UNDER_DIR)).unwrap();
+
+    let loaded = cell::load(&cells, &dir).unwrap();
+    let refused = run(vec![loaded], &[], stand_ins(out)).await.unwrap_err();
+    let text = format!("{refused:#}");
+    assert!(text.contains("is a link"), "{text}");
+}
+
+#[tokio::test]
+async fn eval_not_under_requires_expectations_to_fail_and_rejects_passing_neighbor() {
+    use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+
+    let root = tempfile::tempdir().unwrap();
+    let cells = root.path().join("cells");
+    let dir = cells.join("scorers/check");
+    fs::create_dir_all(&dir).unwrap();
+    let cell_yaml = "
+shows: Expects worker b to serve the probe.
+not_under: [{ file: other.yaml }]
+workers: [{ name: a }, { name: b }]
+script: [{ send: { as: probe } }]
+expect: [{ answers: { of: probe, status: 200, worker: { b: 1 } } }]
+";
+    fs::write(dir.join(CELL_FILE), cell_yaml).unwrap();
+    fs::write(dir.join(SPEC_FILE), b"apiVersion: smg.policy/v1\n").unwrap();
+    fs::write(
+        dir.join("other.yaml"),
+        b"apiVersion: smg.policy/v1\nprofiles: { default: { pick: round-robin } }\n",
+    )
+    .unwrap();
+    let loaded = cell::load(&cells, &dir).unwrap();
+    let neighbor = neighbor_cell(&loaded, "other.yaml").unwrap();
+    assert!(neighbor.cell.not_under.is_none());
+    assert!(neighbor.specs.is_empty());
+
+    let client = http::client().unwrap();
+    let run_with_routed = |routed_to: &'static str, sub: PathBuf| {
+        let neighbor = neighbor.clone();
+        let client = client.clone();
+        async move {
+            bed::own_run_folder(&sub).unwrap();
+            let admin_a =
+                serving(|_| serde_json::json!({ "workers": [{ "worker": "a", "requests": 0 }] }));
+            let admin_b =
+                serving(|_| serde_json::json!({ "workers": [{ "worker": "b", "requests": 0 }] }));
+            let mut bed = bed_of(&[
+                ("a", "http://127.0.0.1:7101"),
+                ("b", "http://127.0.0.1:7102"),
+            ]);
+            with_admin(&mut bed, "a", &admin_a, "a");
+            with_admin(&mut bed, "b", &admin_b, "b");
+            let gw_header = format!(
+                "http://127.0.0.1:{}",
+                if routed_to == "a" { 7101 } else { 7102 }
+            );
+            *gateway_of(&mut bed) = writing(move |_| {
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-smg-routed-worker-id: {gw_header}\r\ncontent-length: 2\r\n\r\n{{}}"
+                )
+            });
+            *metrics_of(&mut bed) = writing(|_| {
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 0\r\n\r\n"
+                    .to_string()
+            });
+            eval_not_under_on_bed(&neighbor, "other.yaml", &sub, &mut bed, &client).await
+        }
+    };
+
+    // Neighbor routes to `a`, violating `worker: { b: 1 }`: required failure -> Ok(None).
+    let fail_dir = root.path().join("out-fail");
+    let res = run_with_routed("a", fail_dir.clone()).await.unwrap();
+    assert_eq!(res, None);
+    assert!(fail_dir.join(SEEN_FILE).is_file());
+
+    // Neighbor routes to `b`, satisfying every expectation: caught -> Ok(Some(finding)).
+    let pass_dir = root.path().join("out-pass");
+    let finding = run_with_routed("b", pass_dir.clone())
+        .await
+        .unwrap()
+        .expect("passing under `not_under` spec must produce a finding");
+    assert!(
+        finding.contains("`not_under` `other.yaml`: the cell passed under this neighbouring spec"),
+        "{finding}"
+    );
+    assert!(pass_dir.join(SEEN_FILE).is_file());
+
+    // Script/harness error does not count as an expected failure: returns Err.
+    let err_dir = root.path().join("out-err");
+    bed::own_run_folder(&err_dir).unwrap();
+    let mut broken_bed = bed_of(&[
+        ("a", "http://127.0.0.1:7101"),
+        ("b", "http://127.0.0.1:7102"),
+    ]);
+    let err = eval_not_under_on_bed(&neighbor, "other.yaml", &err_dir, &mut broken_bed, &client)
+        .await
+        .unwrap_err();
+    assert!(!format!("{err:#}").is_empty());
+}

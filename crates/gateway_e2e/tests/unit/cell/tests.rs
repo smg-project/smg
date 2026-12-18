@@ -1389,6 +1389,50 @@ fn a_cell_under_a_leading_controller_with_named_gateways_is_accepted() {
         // A null run word is told apart from a word the harness cannot run.
         (top("gateways: ~"), "`gateways` is null"),
         (top("controller:"), "`controller` is null"),
+        (top("not_under: null"), "`not_under` is null"),
+        (top("not_under: []"), "`not_under` names no spec"),
+        (
+            top("not_under: [{}]"),
+            "entry 1 of `not_under`: `not_under` entry must name `file`",
+        ),
+        (
+            top("not_under: [{ why: Only a reason. }]"),
+            "entry 1 of `not_under`: `not_under` entry must name `file`",
+        ),
+        (
+            top("not_under: [{ file: other.yaml, mode: controller }]"),
+            "entry 1 of `not_under`: cannot combine `file` with axis keys",
+        ),
+        (
+            top("not_under: [{ file: ../other.yaml }]"),
+            "entry 1 of `not_under`: `not_under.file` must be a plain file name",
+        ),
+        (
+            top("not_under: [{ file: sub/other.yaml }]"),
+            "entry 1 of `not_under`: `not_under.file` must be a plain file name",
+        ),
+        (
+            top("not_under: [{ file: cell.yaml }]"),
+            "entry 1 of `not_under`: `not_under.file` cannot name `cell.yaml`",
+        ),
+        (
+            top("not_under: [{ file: spec.yaml }]"),
+            "entry 1 of `not_under`: `not_under.file` cannot name `spec.yaml`",
+        ),
+        (
+            top("not_under: [{ file: dup.yaml }, { file: dup.yaml }]"),
+            "entry 2 of `not_under`: `dup.yaml` is listed twice in `not_under`",
+        ),
+        (
+            top("not_under: [{ file: other.yaml, why: \"   \" }]"),
+            "entry 1 of `not_under`: `why` says nothing",
+        ),
+        (
+            edited(REPORT_READ, "")
+                .replacen("- wait: { ms: 5 }", "- spec: { file: spec-2.yaml }", 1)
+                .replacen("workers:", "not_under: [{ file: other.yaml }]\nworkers:", 1),
+            "`not_under` cannot be combined with `spec` steps",
+        ),
     ];
     for (text, says) in refused {
         let refused = refusal(&text);
@@ -1479,7 +1523,7 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         ),
         (
             top("not_under: [{ mode: controller, why: A reason. }]"),
-            "`not_under`",
+            "entry 1 of `not_under`: `not_under` with axis keys",
         ),
         (worker("wire: grpc"), "workers of two wires"),
         (
@@ -1635,7 +1679,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "entry 2 of the expected answers: `received.fleet`",
         ),
         // Written as `null`, a key is still written.
-        (top("not_under: null"), "`not_under`"),
         (worker("role: ~"), "the worker `idle`: `workers[].role`"),
         (worker("ranks: ~"), "the worker `idle`: `workers[].ranks`"),
         (
@@ -2358,4 +2401,71 @@ fn a_cells_gateway_args_must_start_with_a_flag() {
         );
         assert!(refused.contains(&expected), "{args}: {refused}");
     }
+}
+
+#[test]
+fn not_under_accepts_neighbouring_spec_files() {
+    let text = edited(
+        "workers:",
+        "not_under:\n  - file: least-requests.yaml\n    why: Counts requests in flight rather than sessions.\n  - file: round-robin.yaml\nworkers:",
+    );
+    let cell = parse(&text).expect("`not_under` with a neighbouring spec file should parse");
+    let files: Vec<&str> = cell.not_under_files().collect();
+    assert_eq!(files, vec!["least-requests.yaml", "round-robin.yaml"]);
+    let entries = cell.not_under.flatten().expect("`not_under` entries");
+    assert_eq!(
+        entries[0].why.as_deref(),
+        Some("Counts requests in flight rather than sessions.")
+    );
+    assert_eq!(entries[1].why, None);
+}
+
+#[test]
+fn not_under_specs_are_loaded_and_checked_against_spec_yaml() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("scorers/demo");
+    fs::create_dir_all(&dir).unwrap();
+    let cell_yaml = "
+shows: A scorer cell.
+not_under:
+  - file: neighbor.yaml
+    why: Uses a sibling scorer.
+workers: [{ name: a }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    let primary = "apiVersion: smg.policy/v1\nprofiles: { default: { score: [fewest-sessions], pick: best } }\n";
+    let neighbor = "apiVersion: smg.policy/v1\nprofiles: { default: { score: [least-requests], pick: best } }\n";
+    fs::write(dir.join(CELL_FILE), cell_yaml).unwrap();
+    fs::write(dir.join(SPEC_FILE), primary).unwrap();
+    fs::write(dir.join("neighbor.yaml"), neighbor).unwrap();
+
+    let mut loaded = load(root.path(), &dir).unwrap();
+    assert_eq!(loaded.specs["neighbor.yaml"], neighbor.as_bytes());
+    assert!(loaded.files().contains(&dir.join("neighbor.yaml")));
+    loaded.check().unwrap();
+
+    // Missing from loaded specs is refused by `Loaded::check`.
+    loaded.specs.remove("neighbor.yaml");
+    let err = format!("{:#}", loaded.check().unwrap_err());
+    assert!(err.contains("loaded no spec file `neighbor.yaml`"), "{err}");
+
+    // Identical to spec.yaml (even with extra comment) is refused at load.
+    fs::write(dir.join("neighbor.yaml"), format!("# comment\n{primary}")).unwrap();
+    let err = format!("{:#}", load(root.path(), &dir).unwrap_err());
+    assert!(err.contains("matches `spec.yaml`"), "{err}");
+
+    // Malformed YAML is refused at load.
+    fs::write(
+        dir.join("neighbor.yaml"),
+        "apiVersion: !bad smg.policy/v1\n",
+    )
+    .unwrap();
+    let err = format!("{:#}", load(root.path(), &dir).unwrap_err());
+    assert!(err.contains("not a valid YAML spec"), "{err}");
+
+    // Missing file on disk is refused at load.
+    fs::remove_file(dir.join("neighbor.yaml")).unwrap();
+    let err = format!("{:#}", load(root.path(), &dir).unwrap_err());
+    assert!(err.contains("neighbor.yaml"), "{err}");
 }
