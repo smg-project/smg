@@ -1182,6 +1182,8 @@ struct Workers {
     gone: HashMap<String, Gone>,
     epoch: u64,
     list_epoch: u64,
+    #[cfg(feature = "controller")]
+    unsynced_term: u64,
     /// The store's journal: every membership write goes through [`Writing::tell`], and every
     /// status write through [`Writing::write_status`].
     journal: Option<Arc<dyn Journal>>,
