@@ -36,7 +36,8 @@ pub(crate) const MAX_INTERNED_PROFILES: usize = 1024;
 #[cfg(feature = "in-process")]
 const MAX_PROFILE_LABEL_BYTES: usize = 256;
 
-/// Fallback label when custom profile names exceed [`MAX_INTERNED_PROFILES`] or byte limit.
+/// Fallback label when custom profile names exceed [`MAX_INTERNED_PROFILES`] or the
+/// 256-byte limit. Overflow shares this label with any profile literally named `other`.
 #[cfg(feature = "in-process")]
 pub(crate) const PROFILE_OTHER: &str = "other";
 
@@ -48,6 +49,7 @@ fn known_profile_label(name: &str) -> Option<&'static str> {
     match name {
         "" => Some(""),
         CONTROLLER => Some(CONTROLLER),
+        "encode" => Some("encode"),
         "prefill" => Some("prefill"),
         "decode" => Some("decode"),
         PROFILE_OTHER => Some(PROFILE_OTHER),
@@ -55,15 +57,17 @@ fn known_profile_label(name: &str) -> Option<&'static str> {
     }
 }
 
-/// `name` as a `&'static str` profile label: built-in names return static literals,
-/// custom names are interned up to [`MAX_INTERNED_PROFILES`], and overflow collapses to `other`.
+/// `name` as a `&'static str` profile label: built-in presets and side names return static
+/// literals without taking a slot, custom names up to 256 bytes are interned up to
+/// [`MAX_INTERNED_PROFILES`] per process, and overflow or oversized names collapse to
+/// [`PROFILE_OTHER`] (sharing that label with a profile literally named `other`).
 #[cfg(feature = "in-process")]
 pub(crate) fn intern_profile(name: &str) -> &'static str {
     if let Some(known) = known_profile_label(name) {
         return known;
     }
     #[cfg(test)]
-    if let Some(label) = test_profile_table::intern(name) {
+    if let Some(label) = tests::intern_test_profile(name) {
         return label;
     }
     let names = PROFILE_NAMES.get_or_init(|| Mutex::new(HashSet::new()));
@@ -80,43 +84,24 @@ fn intern_profile_among(names: &mut HashSet<&'static str>, name: &str, cap: usiz
         return known;
     }
     if name.len() > MAX_PROFILE_LABEL_BYTES || names.len() >= cap {
+        let mut end = name.len().min(64);
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        tracing::warn!(
+            profile_prefix = &name[..end],
+            name_bytes = name.len(),
+            interned = names.len(),
+            cap,
+            max_bytes = MAX_PROFILE_LABEL_BYTES,
+            fallback = PROFILE_OTHER,
+            "profile label collapsed to fallback"
+        );
         return PROFILE_OTHER;
     }
     let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
     names.insert(leaked);
     leaked
-}
-
-#[cfg(all(test, feature = "in-process"))]
-pub(crate) mod test_profile_table {
-    use std::{cell::RefCell, collections::HashSet};
-
-    use super::intern_profile_among;
-
-    thread_local! {
-        static LOCAL: RefCell<Option<(HashSet<&'static str>, usize)>> = const { RefCell::new(None) };
-    }
-
-    pub(super) fn intern(name: &str) -> Option<&'static str> {
-        LOCAL.with_borrow_mut(|slot| {
-            let (names, cap) = slot.as_mut()?;
-            Some(intern_profile_among(names, name, *cap))
-        })
-    }
-
-    pub(crate) fn with_cap<R>(cap: usize, f: impl FnOnce() -> R) -> (R, usize) {
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                LOCAL.set(None);
-            }
-        }
-        LOCAL.set(Some((HashSet::new(), cap)));
-        let _reset = Reset;
-        let out = f();
-        let len = LOCAL.with_borrow(|slot| slot.as_ref().map_or(0, |(names, _)| names.len()));
-        (out, len)
-    }
 }
 
 /// The number of `name` among the names numbered in this process, from

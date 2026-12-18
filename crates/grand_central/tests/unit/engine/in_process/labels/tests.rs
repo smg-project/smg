@@ -4,6 +4,7 @@ use super::{super::InProcess, *};
 use crate::{
     document::spec::{BindingSpec, Match, PolicySpec},
     engine::{decision::Trace, Phase},
+    names::{tests::with_profile_cap, PROFILE_OTHER},
 };
 
 /// The last pair in `bound` comes first, ahead of the preset's catch-all.
@@ -58,25 +59,31 @@ fn a_profiles_label_is_read_by_its_position_in_the_document() {
 }
 
 /// For a nonempty model id, a `preset:model` profile placing that model's single requests
-/// uses the preset's own string across models, bypassing `intern`.
+/// uses the preset's own string across models without taking a slot in the bounded profile table.
 #[test]
 fn a_labelled_models_profile_bears_its_policy() {
-    for preset in PRESETS {
-        let own = |model: &str| RoutingSettings::label_profile(preset, model);
-        let (first, second) = (own("m-a"), own("m-b"));
-        let document = document(&[(&first, "m-a"), (&second, "m-b")]);
-        let spec = AppliedSpec::validate(&document).expect("the document validates");
-        let labels = of(&spec);
-        let label = |name: &str| labels[position_of(&spec, name)];
-        let (one, other) = (label(&first), label(&second));
-        assert_eq!((one, other), (preset, preset));
-        assert_eq!(label("round_robin"), "round_robin", "{preset}");
-        assert!(ptr::eq(one, other), "{preset}: one label a policy");
-        assert!(
-            !ptr::eq(one, crate::names::intern(preset)),
-            "{preset}: no kept name"
-        );
-    }
+    let ((), interned) = with_profile_cap(16, || {
+        for preset in PRESETS {
+            let own = |model: &str| RoutingSettings::label_profile(preset, model);
+            let (first, second) = (own("m-a"), own("m-b"));
+            let document = document(&[(&first, "m-a"), (&second, "m-b")]);
+            let spec = AppliedSpec::validate(&document).expect("the document validates");
+            let labels = of(&spec);
+            let label = |name: &str| labels[position_of(&spec, name)];
+            let (one, other) = (label(&first), label(&second));
+            assert_eq!((one, other), (preset, preset));
+            assert_eq!(label("round_robin"), "round_robin", "{preset}");
+            assert!(ptr::eq(one, other), "{preset}: one label a policy");
+            assert!(
+                !ptr::eq(one, crate::names::intern(preset)),
+                "{preset}: no kept name"
+            );
+        }
+    });
+    assert_eq!(
+        interned, 0,
+        "preset:model labels must take no slot in the custom profile table"
+    );
 }
 
 #[test]
@@ -134,8 +141,6 @@ fn a_name_that_ends_at_its_colon_bears_its_name() {
 /// reuses entries when admitted names return, and leaves presets uncounted.
 #[test]
 fn reloading_distinct_profile_names_keeps_interned_names_bounded() {
-    use crate::names::{test_profile_table, PROFILE_OTHER};
-
     let spec_named = |name: &str, generation: u64| {
         let mut doc = PolicySpec::preset("round_robin").expect("preset");
         let profile = doc.profiles.remove("round_robin").expect("profile");
@@ -145,7 +150,7 @@ fn reloading_distinct_profile_names_keeps_interned_names_bounded() {
         AppliedSpec::validate(&doc).expect("valid spec")
     };
     let cap = 16;
-    let ((), interned) = test_profile_table::with_cap(cap, || {
+    let ((), interned) = with_profile_cap(cap, || {
         let engine = InProcess::new(spec_named("reload_profile_1", 1));
         let first = engine.loaded().label_at(0);
         assert_eq!(first, "reload_profile_1");

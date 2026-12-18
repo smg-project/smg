@@ -875,11 +875,14 @@ pub struct Placement<'a> {
     pub routing_key: Option<&'a str>,
     /// The profile whose picker picked, by its label: a labelled model's
     /// policy, and for any other profile its name as the document writes
-    /// it. A string that lives as long as the process: what a host counts
-    /// the decision under. The call that decided writes it, so it names
-    /// the profile of the document that decided, whatever document is in
-    /// force later. The empty label for a decision made ahead of every
-    /// profile.
+    /// it. Custom names beyond 1,024 distinct names per process or longer
+    /// than 256 bytes collapse to `other` (sharing that label with a
+    /// profile named `other`); built-in presets and standard side names
+    /// (`encode`, `prefill`, `decode`) take no custom slot. A string that
+    /// lives as long as the process: what a host counts the decision under.
+    /// The call that decided writes it, so it names the profile of the
+    /// document that decided, whatever document is in force later. The
+    /// empty label for a decision made ahead of every profile.
     pub profile: &'static str,
     /// The label of the profile that picks a pair's decode side: the
     /// binding's decode profile, and its one profile where it names no

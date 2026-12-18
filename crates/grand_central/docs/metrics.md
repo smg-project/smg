@@ -327,6 +327,10 @@ An untraced request has none, nor has a decode picked behind its prefill.
 
 - Under a supplied policy document a single request and a pair's side are counted under their profile's own name.
 
+- Custom profile names are capped at 1,024 distinct names per process and 256 bytes each.
+  Overflow or longer names share the label `other` with a profile named `other`.
+  Built-in presets, `encode`, `prefill` and `decode` take no custom slot.
+
 - A request that a controller placed is counted under `controller`, and so is each side of a pair it placed, under any policy document.
 
 - An encoder of an encode request is counted under the name the settings give the encode side's policy, under any policy document.
