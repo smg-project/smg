@@ -1323,6 +1323,105 @@ mod tests {
         assert_eq!(kept[1]["content"].as_str().map(str::as_ptr), answer);
         assert_eq!(kept[1].get("reasoning_content"), None);
     }
+
+    /// `merge_tool_messages_would_change` triggers on tools, mergeable consecutive users, and
+    /// `IncomingBlocks::Rebuilt` extra keys, and moves user content without copying on merge.
+    #[test]
+    fn merge_tool_messages_would_change_matches_all_shapes() {
+        let plain = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "user", "content": "hi" }),
+            json!({ "role": "assistant", "content": "ok" }),
+        ];
+        assert!(!merge_tool_messages_would_change(
+            &plain,
+            IncomingBlocks::Kept
+        ));
+        assert!(!merge_tool_messages_would_change(
+            &plain,
+            IncomingBlocks::Rebuilt
+        ));
+
+        // Tool message anywhere triggers merge.
+        for with_tool in [
+            vec![json!({ "role": "tool", "tool_call_id": "1", "content": "r" })],
+            vec![
+                json!({ "role": "user", "content": "u" }),
+                json!({ "role": "tool", "tool_call_id": "1", "content": "r" }),
+                json!({ "role": "assistant", "content": "a" }),
+            ],
+        ] {
+            assert!(merge_tool_messages_would_change(
+                &with_tool,
+                IncomingBlocks::Kept
+            ));
+            assert!(merge_tool_messages_would_change(
+                &with_tool,
+                IncomingBlocks::Rebuilt
+            ));
+        }
+
+        // Consecutive users merge unless `prev["task"]` is non-null.
+        let two_users = vec![
+            json!({ "role": "user", "content": "a" }),
+            json!({ "role": "user", "content": "b" }),
+        ];
+        assert!(merge_tool_messages_would_change(
+            &two_users,
+            IncomingBlocks::Kept
+        ));
+        let null_task = vec![
+            json!({ "role": "user", "content": "a", "task": null }),
+            json!({ "role": "user", "content": "b" }),
+        ];
+        assert!(merge_tool_messages_would_change(
+            &null_task,
+            IncomingBlocks::Kept
+        ));
+        let with_task = vec![
+            json!({ "role": "user", "content": "a", "task": "query" }),
+            json!({ "role": "user", "content": "b" }),
+        ];
+        assert!(!merge_tool_messages_would_change(
+            &with_task,
+            IncomingBlocks::Kept
+        ));
+        assert!(!merge_tool_messages_would_change(
+            &with_task,
+            IncomingBlocks::Rebuilt
+        ));
+
+        // Existing `content_blocks` triggers rebuild under `Rebuilt`, stays kept under `Kept`.
+        let with_blocks = vec![json!({
+            "role": "user",
+            "content": "ignored",
+            "content_blocks": [{ "type": "text", "text": "blk" }],
+        })];
+        assert!(!merge_tool_messages_would_change(
+            &with_blocks,
+            IncomingBlocks::Kept
+        ));
+        assert!(merge_tool_messages_would_change(
+            &with_blocks,
+            IncomingBlocks::Rebuilt
+        ));
+
+        // Merging moves user content's buffer into `content_blocks[0]["text"]` without cloning.
+        let big = "x".repeat(4096);
+        let conv = vec![
+            json!({ "role": "user", "content": big }),
+            json!({ "role": "tool", "tool_call_id": "1", "content": "res" }),
+        ];
+        let ptr_before = conv[0]["content"].as_str().map(str::as_ptr);
+        let merged = merge_tool_messages(conv, IncomingBlocks::Kept);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(
+            merged[0]["content_blocks"][0]["text"]
+                .as_str()
+                .map(str::as_ptr),
+            ptr_before
+        );
+    }
     /// Pins `drop_thinking_would_change` against `drop_thinking_messages` over 1- and 2-message
     /// exhaustive lists plus 300 generated multi-turn lists.
     #[test]
