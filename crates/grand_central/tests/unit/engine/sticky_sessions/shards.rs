@@ -84,13 +84,23 @@ fn a_full_table_records_no_further_key_and_answers_the_keys_it_holds() {
     let none = [WorkerId(0); 2];
     assert_eq!(table.lookup(fresh, 20, &RULE), none);
     assert_eq!(table.turned_away(), 1);
+    assert_eq!(table.room.instant.load(Ordering::Relaxed), 20);
+    // A guarded lookup counts once and still advances `room.instant` on repeats.
+    let mut counted = false;
+    assert_eq!(table.lookup_once(fresh, 30, &RULE, &mut counted), none);
+    assert!(counted);
+    assert_eq!(table.turned_away(), 2);
+    assert_eq!(table.room.instant.load(Ordering::Relaxed), 30);
+    assert_eq!(table.lookup_once(fresh, 40, &RULE, &mut counted), none);
+    assert_eq!(table.turned_away(), 2);
+    assert_eq!(table.room.instant.load(Ordering::Relaxed), 40);
     assert_eq!(
         table.claim(fresh, none, WorkerId(2), 0, &RULE),
         Claim::NoRoom
     );
-    assert_eq!(table.turned_away(), 1);
+    assert_eq!(table.turned_away(), 2);
     table.dispatched(fresh, SessionVerdict::Pinned, WorkerId(2), 0);
-    assert_eq!(table.turned_away(), 1);
+    assert_eq!(table.turned_away(), 2);
     #[cfg(feature = "controller")]
     {
         assert!(!table.restored(
@@ -100,19 +110,19 @@ fn a_full_table_records_no_further_key_and_answers_the_keys_it_holds() {
             20,
             (RULE.ttl_micros, RULE.sweep_micros)
         ));
-        assert_eq!(table.turned_away(), 1);
+        assert_eq!(table.turned_away(), 2);
     }
     assert_eq!(table.pins(fresh), None);
     // A key the table holds is read and renewed as before, with no refusal counted.
     assert_eq!(table.lookup(s(1), 500, &RULE), [WorkerId(1), WorkerId(0)]);
-    assert_eq!(table.turned_away(), 1);
+    assert_eq!(table.turned_away(), 2);
     // The other eight end at 1 100 and leave at the pass.
     let capacity = table.shards[0].0.lock().capacity();
     table.sweep_due(1_200);
     assert_eq!(table.room.keys.load(Ordering::Relaxed), KEYS - 8);
     assert!(table.shards[0].0.lock().capacity() < capacity);
     assert_eq!(table.lookup(fresh, 1_200, &RULE), none);
-    assert_eq!(table.turned_away(), 1);
+    assert_eq!(table.turned_away(), 2);
     assert_eq!(
         table.claim(fresh, none, WorkerId(2), 0, &RULE),
         Claim::Made(WorkerId(2))

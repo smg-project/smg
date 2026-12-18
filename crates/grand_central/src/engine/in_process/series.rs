@@ -233,7 +233,7 @@ impl InProcess {
         render_hosts(self.hosts_stated(), waited, out);
     }
 
-    /// Keyed decisions the session table turned away when full; starts at zero across specs.
+    /// Keyed decisions a full session table turned away; starts at zero and survives spec changes.
     pub(crate) fn render_sessions(&self, out: &mut String) {
         render_session_table_full(self.sessions.turned_away(), out);
     }

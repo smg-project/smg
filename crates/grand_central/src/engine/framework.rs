@@ -14584,14 +14584,14 @@ impl Engine {
             // the lifted run leaves nobody is put to the liveness tier.
             return Some(match rule {
                 Some(rule) => self.decide_with_session::<true, false, false, false>(
-                    profile, index, rule, placing, facts, pool, set, cx, scratch,
+                    profile, index, rule, placing, facts, pool, set, cx, None, scratch,
                 ),
                 None => self.keep::<false>(profile, index, None, facts, pool, set, cx, scratch),
             });
         }
         if let Some(rule) = rule {
             return Some(self.decide_with_session::<false, false, false, false>(
-                profile, index, rule, placing, facts, pool, set, cx, scratch,
+                profile, index, rule, placing, facts, pool, set, cx, None, scratch,
             ));
         }
         let buf = &mut scratch.single;
@@ -14836,7 +14836,7 @@ impl Engine {
         scratch: &mut Scratch,
     ) -> Decision {
         self.decide_with_session::<KEPT, true, true, KEEPS>(
-            profile, index, rule, placing, facts, pool, set, cx, scratch,
+            profile, index, rule, placing, facts, pool, set, cx, None, scratch,
         )
     }
 
@@ -14901,6 +14901,7 @@ impl Engine {
         pool: &PoolFacts<'_>,
         set: Set<'_>,
         cx: &Constraints<'_>,
+        counted_full: Option<&mut bool>,
         scratch: &mut Scratch,
     ) -> Decision {
         let candidates = set.candidates;
@@ -14929,7 +14930,12 @@ impl Engine {
             "the shadow takes a reading behind a plain decision"
         );
         let pins = if WRITE_SESSIONS {
-            self.sessions.lookup(key, facts.now_micros, rule)
+            match counted_full {
+                Some(counted) => self
+                    .sessions
+                    .lookup_once(key, facts.now_micros, rule, counted),
+                None => self.sessions.lookup(key, facts.now_micros, rule),
+            }
         } else if handed {
             found.pins
         } else {
@@ -15663,6 +15669,7 @@ impl Engine {
         set: Set<'_>,
         cx: &Constraints<'_>,
         keeps: bool,
+        counted_full: Option<&mut bool>,
         scratch: &mut Scratch,
     ) -> Decision {
         // The assignment that places, as the build writes it for a binding
@@ -15685,7 +15692,7 @@ impl Engine {
             Some(rule) if !facts.session_key.is_none() => {
                 if SHADOW {
                     self.decide_with_session::<false, false, false, false>(
-                        profile, index, rule, placing, facts, pool, set, cx, scratch,
+                        profile, index, rule, placing, facts, pool, set, cx, None, scratch,
                     )
                 } else if keeps {
                     // A debug build holds a shadow to a reading that its
@@ -15699,11 +15706,29 @@ impl Engine {
                     // of its read keeps none.
                     scratch.sessions_found.forget();
                     self.decide_with_session::<false, true, DECODE, true>(
-                        profile, index, rule, placing, facts, pool, set, cx, scratch,
+                        profile,
+                        index,
+                        rule,
+                        placing,
+                        facts,
+                        pool,
+                        set,
+                        cx,
+                        counted_full,
+                        scratch,
                     )
                 } else {
                     self.decide_with_session::<false, true, DECODE, false>(
-                        profile, index, rule, placing, facts, pool, set, cx, scratch,
+                        profile,
+                        index,
+                        rule,
+                        placing,
+                        facts,
+                        pool,
+                        set,
+                        cx,
+                        counted_full,
+                        scratch,
                     )
                 }
             }
@@ -15746,6 +15771,7 @@ impl Engine {
         pool: &PoolFacts<'_>,
         prefills: &[Candidate],
         cx: &Constraints<'_>,
+        counted_full: Option<&mut bool>,
         scratch: &mut Scratch,
     ) -> Decision {
         let shown = if firsts {
@@ -15756,7 +15782,16 @@ impl Engine {
         let classes = std::mem::take(shown);
         let set = Set::side(prefills, None, Some(&classes));
         let decision = self.placed_side::<false, SHADOW>(
-            binding, index, profile, facts, pool, set, cx, keeps, scratch,
+            binding,
+            index,
+            profile,
+            facts,
+            pool,
+            set,
+            cx,
+            keeps,
+            counted_full,
+            scratch,
         );
         if firsts {
             scratch.firsts = classes;

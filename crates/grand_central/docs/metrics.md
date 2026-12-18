@@ -453,7 +453,8 @@ It is read from the engine at each scrape.
 `smg_policy_session_table_full_total` is an unlabelled counter of keyed decisions a full session table turned away at lookup.
 Both an embedded gateway and a standalone controller write it at each scrape.
 
-- Each live keyed decision, or covered side of a pair, counts once at lookup when the table is full, whether placed or shed.
+- Each live keyed decision counts once at lookup when the table is full, whether placed or shed.
+  A pair counts each side its rule covers once per decision, and a decode call, which decides the decode side again, counts that side again.
 
 - The series stands at 0 from the first scrape and keeps its count across policy specs for the process's life.
 

@@ -499,3 +499,70 @@ fn a_full_session_table_counts_turned_away_keys_in_the_rendered_series() {
     ));
     assert_full(3);
 }
+
+#[test]
+fn a_full_session_table_counts_both_covered_pair_sides_and_a_decode_call() {
+    use crate::{
+        document::spec::DecodePick,
+        engine::{PairAdmission, PairLists, PartnerClasses},
+    };
+
+    #[derive(Debug)]
+    struct Open;
+    impl PairAdmission for Open {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+
+        fn has_room(&self, _: usize) -> bool {
+            true
+        }
+    }
+
+    let mut document = PolicySpec::pair_presets("manual", "manual").expect("presets");
+    document.generation = 1;
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let manual = PolicySpec::preset("manual").expect("a built-in preset");
+    document.set_rule(0, manual.rule(0).cloned());
+    let applied = AppliedSpec::validate_in(&document, &StageRegistry::builtin(), &[])
+        .expect("the document validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    let assert_full = |count: u64| {
+        let told = appended(engine);
+        let row = format!("smg_policy_session_table_full_total {count}");
+        assert_eq!(times(&told, &row), 1, "expected {row}: {told}");
+    };
+
+    let prefills = PublishedList::new(Arc::from([ready_worker(&url(0), MODEL)]));
+    let decodes = PublishedList::new(Arc::from([ready_worker(&url(1), MODEL)]));
+    let classes = PartnerClasses::number(1, [&[0][..]]);
+    let pair = PairLists::of(prefills.lent(), decodes.lent(), &classes, &Open);
+
+    // Fill the table to its bound: the prefill side takes the last slot, decode is turned away once.
+    engine.standing_spec().engine().sessions().one_room_left();
+    let fill_headers = [("x-smg-routing-key", "talk-fill")];
+    let fill_request = PlaceRequest {
+        headers: &fill_headers,
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
+    };
+    let mut filled = engine.place(&fill_request).expect("fill pair places");
+    filled.sent(Side::Prefill);
+    filled.sent(Side::Decode);
+    drop(filled);
+    assert_full(1);
+
+    // On a full table a pair counts both covered sides, and a decode call counts the decode side again.
+    let headers = [("x-smg-routing-key", "talk-pair")];
+    let request = PlaceRequest {
+        decode_again: true,
+        headers: &headers,
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
+    };
+    let mut placement = engine.place(&request).expect("full pair places");
+    assert_full(3);
+    placement.sent(Side::Prefill);
+    placement
+        .decode_again(&request)
+        .expect("decode call places");
+    assert_full(4);
+}

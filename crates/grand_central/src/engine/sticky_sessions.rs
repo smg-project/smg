@@ -849,11 +849,14 @@ impl SessionTable {
         }
     }
 
-    /// Records a keyed decision turned away by a full table at `now_micros`. Cold: rare.
+    /// Records a keyed decision turned away by a full table at `now_micros`.
+    /// Increments [`Room::turned_away`] when `count` is true. Cold: rare.
     #[cold]
     #[inline(never)]
-    fn note_full(&self, now_micros: u64) {
-        self.room.turned_away.fetch_add(1, Ordering::Relaxed);
+    fn note_full(&self, now_micros: u64, count: bool) {
+        if count {
+            self.room.turned_away.fetch_add(1, Ordering::Relaxed);
+        }
         // No row records this read: a life begun later at this instant is another's.
         if self.room.instant.load(Ordering::Relaxed) < now_micros {
             self.room.instant.fetch_max(now_micros, Ordering::Relaxed);
@@ -866,13 +869,28 @@ impl SessionTable {
     /// free. Always inlined: a second caller would push it out of line.
     #[inline(always)]
     pub(crate) fn lookup(&self, key: Session, now_micros: u64, rule: &SessionRule) -> SessionPins {
+        let mut counted = false;
+        self.lookup_once(key, now_micros, rule, &mut counted)
+    }
+
+    /// [`Self::lookup`], counting a full-table refusal in [`Room::turned_away`] only while
+    /// `*counted` is `false`, then marking it `true`. Always updates [`Room::instant`].
+    #[inline(always)]
+    pub(crate) fn lookup_once(
+        &self,
+        key: Session,
+        now_micros: u64,
+        rule: &SessionRule,
+        counted: &mut bool,
+    ) -> SessionPins {
         let key = key.get();
         if !self.swept_by_pass.load(Ordering::Relaxed) {
             self.sweep_if_due(now_micros);
         }
         let mut shard = self.shard(key).lock();
         let Some(entry) = self.slot(&mut shard, key) else {
-            self.note_full(now_micros);
+            let count = !std::mem::replace(counted, true);
+            self.note_full(now_micros, count);
             return [WorkerId(0); 2];
         };
         if entry.expires_at_micros <= now_micros {

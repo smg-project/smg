@@ -115,7 +115,8 @@ const HOSTS_WAIT: Family = Family {
     kind: "gauge",
     help: "How long the policy spec in force waited, or has waited so far, for a first count of hosts (0: it never waited).",
 };
-/// Counted once per keyed decision or pair side turned away at lookup, placed or shed.
+/// Counted once per live keyed decision or covered pair side turned away at lookup, placed or
+/// shed; a decode call decides the decode side again and counts it again.
 const SESSION_TABLE_FULL: Family = Family {
     name: "smg_policy_session_table_full_total",
     kind: "counter",
