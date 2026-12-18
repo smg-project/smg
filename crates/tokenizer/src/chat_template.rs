@@ -9,7 +9,7 @@ use std::{
     fs, io, iter,
     ops::Range,
     sync::{
-        atomic::{AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock, PoisonError,
     },
 };
@@ -1118,27 +1118,20 @@ impl PreparedTools {
     pub fn new(tools: Vec<JsonValue>) -> Self {
         let budget = Arc::new(TojsonBudget {
             tools,
-            min_compact_len: AtomicUsize::new(0),
             limit: OnceLock::new(),
             used: AtomicUsize::new(0),
-            render_stage: AtomicU8::new(0),
         });
-        let mut min_len = 2usize.saturating_add(budget.tools.len().saturating_sub(1));
         let items = budget
             .tools
             .iter()
             .map(|tool| {
-                let mut builder = ToolValueBuilder {
+                ToolValueBuilder {
                     budget: &budget,
                     map_slots: MAX_CACHED_MAPS_PER_TOOL,
-                    min_len: 0,
-                };
-                let value = builder.build(tool, 0);
-                min_len = min_len.saturating_add(builder.min_len);
-                value
+                }
+                .build(tool, 0)
             })
             .collect();
-        budget.min_compact_len.store(min_len, Ordering::Relaxed);
         let value = Value::from_object(PreparedToolList {
             items,
             cache: TojsonCache::new(&budget, CacheKind::List),
@@ -1196,25 +1189,9 @@ impl PreparedTools {
     }
 
     /// The render's value of `tools`, when they are the values this was made
-    /// of (the same slice). Advances `render_stage` (`0 -> 1 -> 2`) so large
-    /// single-request sets skip nested retention until a second render proves reuse.
+    /// of (the same slice).
     fn value_of(&self, tools: &[JsonValue]) -> Option<Value> {
-        if !self.is_of(tools) {
-            return None;
-        }
-        let mut stage = self.budget.render_stage.load(Ordering::Relaxed);
-        while stage < 2 {
-            match self.budget.render_stage.compare_exchange_weak(
-                stage,
-                stage + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => stage = actual,
-            }
-        }
-        Some(self.value.clone())
+        self.is_of(tools).then(|| self.value.clone())
     }
 }
 
@@ -1222,24 +1199,15 @@ impl PreparedTools {
 /// option keys so added list/nested texts cannot starve standard tool indents.
 const RESERVED_TOOL_KEY_BYTES: usize = 8;
 
-/// Lower-bound byte size up to which nested maps cache on the first render;
-/// larger sets wait for a second render so request-only oversized sets pay no
-/// nested retention or sizing work.
-const FIRST_RENDER_NESTED_CACHE_MAX_BYTES: usize = 4 * 1024;
-
 /// Shared byte budget for one [`PreparedTools`] set, sized lazily on the first
-/// cold store that needs exact sizing so construction pays no extra pass.
+/// cold store that reserves against it so construction pays no pass.
 struct TojsonBudget {
     tools: Vec<JsonValue>,
-    /// Sound lower bound on `compact_json_len(&self.tools)` accumulated during `new`.
-    min_compact_len: AtomicUsize,
-    /// Exact lazy byte cap: `KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len(&self.tools)`.
+    /// Lazy byte cap: `KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len(&self.tools)`.
     limit: OnceLock<usize>,
     /// Capped bytes reserved by list/nested texts and every entry's owned option
     /// keys (never exceeds `limit`); top-level tool texts sit outside this cap.
     used: AtomicUsize,
-    /// Saturated render count (`0` unrendered, `1` first render, `2` reused).
-    render_stage: AtomicU8,
 }
 
 /// Which cache node owns a [`TojsonCache`], deciding what bytes reserve budget.
@@ -1255,18 +1223,23 @@ enum CacheKind {
 }
 
 impl TojsonBudget {
-    fn reserve_for(&self, kind: CacheKind) -> usize {
-        match kind {
-            CacheKind::Tool => 0,
-            CacheKind::List | CacheKind::Nested => self
-                .tools
-                .len()
-                .saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL * RESERVED_TOOL_KEY_BYTES),
+    fn try_charge(
+        &self,
+        kind: CacheKind,
+        text_bytes: usize,
+        key_bytes: usize,
+        compact_list_len: Option<usize>,
+    ) -> bool {
+        let Some(charge) = (match kind {
+            CacheKind::Tool => Some(key_bytes),
+            CacheKind::List | CacheKind::Nested => text_bytes.checked_add(key_bytes),
+        }) else {
+            return false;
+        };
+        if charge == 0 {
+            return true;
         }
-    }
-
-    fn exact_limit(&self, compact_list_len: Option<usize>) -> usize {
-        *self.limit.get_or_init(|| {
+        let limit = *self.limit.get_or_init(|| {
             let len = compact_list_len
                 .filter(|_| !self.tools.iter().any(has_float))
                 .unwrap_or_else(|| {
@@ -1275,64 +1248,26 @@ impl TojsonBudget {
                     compact_json_len(&self.tools)
                 });
             len.saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL)
-        })
-    }
-
-    /// Reserves `charge` bytes under `kind`'s cap, returning `Some(charge)` on success.
-    /// Uses `min_compact_len` first so normal stores never run a full sizing pass.
-    fn try_charge(
-        &self,
-        kind: CacheKind,
-        text_bytes: usize,
-        key_bytes: usize,
-        compact_list_len: Option<usize>,
-    ) -> Option<usize> {
-        let charge = match kind {
-            CacheKind::Tool => Some(key_bytes),
-            CacheKind::List | CacheKind::Nested => text_bytes.checked_add(key_bytes),
-        }?;
-        if charge == 0 {
-            return Some(0);
-        }
-        if compact_list_len.is_some() && self.limit.get().is_none() {
-            let _ = self.exact_limit(compact_list_len);
-        }
-        let reserve = self.reserve_for(kind);
-        let fast_limit = self.limit.get().copied().unwrap_or_else(|| {
-            self.min_compact_len
-                .load(Ordering::Relaxed)
-                .saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL)
         });
-        let mut cap = fast_limit.saturating_sub(reserve);
-        let mut exact_checked = self.limit.get().is_some();
+        let cap = match kind {
+            CacheKind::Tool => limit,
+            CacheKind::List | CacheKind::Nested => limit.saturating_sub(
+                self.tools
+                    .len()
+                    .saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL * RESERVED_TOOL_KEY_BYTES),
+            ),
+        };
         let mut cur = self.used.load(Ordering::Relaxed);
-        loop {
-            if let Some(next) = cur.checked_add(charge).filter(|&n| n <= cap) {
-                match self.used.compare_exchange_weak(
-                    cur,
-                    next,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => return Some(charge),
-                    Err(actual) => {
-                        cur = actual;
-                        continue;
-                    }
-                }
+        while let Some(next) = cur.checked_add(charge).filter(|&n| n <= cap) {
+            match self
+                .used
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
             }
-            if exact_checked {
-                return None;
-            }
-            cap = self.exact_limit(compact_list_len).saturating_sub(reserve);
-            exact_checked = true;
         }
-    }
-
-    fn refund(&self, charge: usize) {
-        if charge > 0 {
-            self.used.fetch_sub(charge, Ordering::Relaxed);
-        }
+        false
     }
 }
 
@@ -1356,27 +1291,13 @@ fn has_float(value: &JsonValue) -> bool {
     }
 }
 
-fn is_default_tojson_args(
-    indent: Option<&[u8]>,
-    separators: &JsonSeparators,
-    ensure_ascii: bool,
-) -> bool {
-    indent.is_none()
-        && !ensure_ascii
-        && separators.item.as_ref() == b", "
-        && separators.key.as_ref() == b": "
-}
-
-type TojsonEntries = Mutex<Vec<(TojsonArgs, Value)>>;
-
 /// Per-node `tojson` text cache sharing one lazily sized byte budget.
-/// Default-argument renders use the lock-free inline slot with zero allocations.
+/// Nested nodes stay dormant on the first use (`seen` fits in tail padding).
 struct TojsonCache {
-    default_text: OnceLock<Value>,
-    other: OnceLock<Box<TojsonEntries>>,
+    texts: Mutex<Vec<(TojsonArgs, Value)>>,
     budget: Arc<TojsonBudget>,
-    slots: AtomicU8,
     kind: CacheKind,
+    seen: AtomicBool,
 }
 
 /// Compact JSON byte length of `tools`, matching the gateway's `serialized_len`.
@@ -1468,35 +1389,27 @@ impl Serialize for PreparedMapInner {
     }
 }
 
-/// Per-tool conversion state holding the shared budget, shallow cache slots,
-/// and a sound lower bound on compact JSON byte length.
+/// Per-tool conversion state holding the shared budget and shallow cache slots.
 struct ToolValueBuilder<'a> {
     budget: &'a Arc<TojsonBudget>,
     map_slots: usize,
-    min_len: usize,
 }
 
 impl ToolValueBuilder<'_> {
     fn build(&mut self, json: &JsonValue, depth: u8) -> Value {
         let next_depth = depth.saturating_add(1);
         match json {
-            JsonValue::Array(items) => {
-                self.min_len = self
-                    .min_len
-                    .saturating_add(2)
-                    .saturating_add(items.len().saturating_sub(1));
-                Value::from_object(
-                    items
-                        .iter()
-                        .map(|item| self.build(item, next_depth))
-                        .collect::<Vec<_>>(),
-                )
-            }
+            JsonValue::Array(items) => Value::from_object(
+                items
+                    .iter()
+                    .map(|item| self.build(item, next_depth))
+                    .collect::<Vec<_>>(),
+            ),
             JsonValue::Object(map) => {
-                self.min_len = self
-                    .min_len
-                    .saturating_add(2)
-                    .saturating_add(map.len().saturating_sub(1));
+                // Wide nested maps stay unwrapped hashed maps as on `main` (0 extra alloc).
+                if map.len() > LINEAR_MAP_MAX && depth > 0 {
+                    return Value::from_serialize(json);
+                }
                 // Reserve shallow cache slot before recursing so parents precede siblings.
                 let cache = (depth <= MAX_CACHED_MAP_DEPTH && self.map_slots > 0).then(|| {
                     self.map_slots -= 1;
@@ -1508,42 +1421,17 @@ impl ToolValueBuilder<'_> {
                     TojsonCache::new(self.budget, kind)
                 });
                 let inner = if map.len() > LINEAR_MAP_MAX {
-                    // Sound lower bound: each entry is at least `"":0` (4 bytes).
-                    self.min_len = self.min_len.saturating_add(map.len().saturating_mul(4));
-                    let hashed = Value::from_serialize(json);
-                    if cache.is_none() {
-                        return hashed;
-                    }
-                    PreparedMapInner::Hashed(hashed)
+                    PreparedMapInner::Hashed(Value::from_serialize(json))
                 } else {
                     PreparedMapInner::Linear(
                         map.iter()
-                            .map(|(key, val)| {
-                                self.min_len =
-                                    self.min_len.saturating_add(key.len()).saturating_add(3);
-                                (key.as_str().into(), self.build(val, next_depth))
-                            })
+                            .map(|(key, val)| (key.as_str().into(), self.build(val, next_depth)))
                             .collect(),
                     )
                 };
                 Value::from_object(PreparedMap { inner, cache })
             }
-            JsonValue::String(s) => {
-                self.min_len = self.min_len.saturating_add(s.len()).saturating_add(2);
-                OwnedMessage::convert(json)
-            }
-            JsonValue::Null | JsonValue::Bool(true) => {
-                self.min_len = self.min_len.saturating_add(4);
-                OwnedMessage::convert(json)
-            }
-            JsonValue::Bool(false) => {
-                self.min_len = self.min_len.saturating_add(5);
-                OwnedMessage::convert(json)
-            }
-            JsonValue::Number(_) => {
-                self.min_len = self.min_len.saturating_add(1);
-                OwnedMessage::convert(json)
-            }
+            other => OwnedMessage::convert(other),
         }
     }
 }
@@ -1579,63 +1467,33 @@ const KEPT_TOJSON_TEXTS_PER_TOOL: usize = 4;
 impl TojsonCache {
     fn new(budget: &Arc<TojsonBudget>, kind: CacheKind) -> Self {
         Self {
-            default_text: OnceLock::new(),
-            other: OnceLock::new(),
+            texts: Mutex::new(Vec::new()),
             budget: Arc::clone(budget),
-            slots: AtomicU8::new(0),
             kind,
+            seen: AtomicBool::new(false),
         }
-    }
-
-    fn try_reserve_slot(&self) -> bool {
-        let max = KEPT_TOJSON_TEXTS_PER_TOOL as u8;
-        let mut cur = self.slots.load(Ordering::Relaxed);
-        while cur < max {
-            match self.slots.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => cur = actual,
-            }
-        }
-        false
-    }
-
-    fn release_slot(&self) {
-        self.slots.fetch_sub(1, Ordering::Relaxed);
     }
 
     fn get_or_store<T: Serialize>(
         &self,
         value: &T,
         indent: Option<&[u8]>,
-        separators: &JsonSeparators,
+        separators: JsonSeparators,
         ensure_ascii: bool,
     ) -> std::result::Result<Value, MinijinjaError> {
-        if self.kind == CacheKind::Nested
-            && self.budget.render_stage.load(Ordering::Relaxed) < 2
-            && self.budget.min_compact_len.load(Ordering::Relaxed)
-                > FIRST_RENDER_NESTED_CACHE_MAX_BYTES
-        {
-            return serialize_with_python_json(value, indent, separators.clone(), ensure_ascii)
+        if self.kind == CacheKind::Nested && !self.seen.load(Ordering::Relaxed) {
+            self.seen.store(true, Ordering::Relaxed);
+            return serialize_with_python_json(value, indent, separators, ensure_ascii)
                 .map(Value::from_safe_string);
         }
-        if is_default_tojson_args(indent, separators, ensure_ascii) {
-            if let Some(text) = self.default_text.get() {
-                return Ok(text.clone());
-            }
-        } else if let Some(mutex) = self.other.get() {
-            let texts = mutex.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some((_, text)) = texts
-                .iter()
-                .find(|(args, _)| args.matches(indent, separators, ensure_ascii))
-            {
-                return Ok(text.clone());
-            }
+        let texts = self.texts.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, text)) = texts
+            .iter()
+            .find(|(args, _)| args.matches(indent, &separators, ensure_ascii))
+        {
+            return Ok(text.clone());
         }
+        drop(texts);
         self.store(value, indent, separators, ensure_ascii)
     }
 
@@ -1645,70 +1503,41 @@ impl TojsonCache {
         &self,
         value: &T,
         indent: Option<&[u8]>,
-        separators: &JsonSeparators,
+        separators: JsonSeparators,
         ensure_ascii: bool,
     ) -> std::result::Result<Value, MinijinjaError> {
         #[cfg(test)]
         TOJSON_STORE_CALLS.with(|c| c.set(c.get() + 1));
         let rendered = serialize_with_python_json(value, indent, separators.clone(), ensure_ascii)?;
         let text_bytes = rendered.len();
-        let text = Value::from_safe_string(rendered);
-        if is_default_tojson_args(indent, separators, ensure_ascii) {
-            if self.default_text.get().is_none() && self.try_reserve_slot() {
-                if let Some(charge) = self.budget.try_charge(self.kind, text_bytes, 0, None) {
-                    if self.default_text.set(text.clone()).is_err() {
-                        self.budget.refund(charge);
-                        self.release_slot();
-                    }
-                } else {
-                    self.release_slot();
-                }
-            }
-            return Ok(text);
-        }
-        let key_bytes = option_bytes(indent, separators);
+        let key_bytes = option_bytes(indent, &separators);
         let compact_list = (self.kind == CacheKind::List
             && indent.is_none()
             && !ensure_ascii
             && separators.item.as_ref() == b","
             && separators.key.as_ref() == b":")
             .then_some(text_bytes);
-        let mutex = self.other.get_or_init(|| Box::new(Mutex::new(Vec::new())));
-        let mut texts = mutex.lock().unwrap_or_else(PoisonError::into_inner);
-        if !texts
-            .iter()
-            .any(|(args, _)| args.matches(indent, separators, ensure_ascii))
-            && self.try_reserve_slot()
+        let text = Value::from_safe_string(rendered);
+        let mut texts = self.texts.lock().unwrap_or_else(PoisonError::into_inner);
+        if texts.len() < KEPT_TOJSON_TEXTS_PER_TOOL
+            && !texts
+                .iter()
+                .any(|(args, _)| args.matches(indent, &separators, ensure_ascii))
+            && key_bytes.is_some_and(|kb| {
+                self.budget
+                    .try_charge(self.kind, text_bytes, kb, compact_list)
+            })
         {
-            if key_bytes
-                .and_then(|kb| {
-                    self.budget
-                        .try_charge(self.kind, text_bytes, kb, compact_list)
-                })
-                .is_some()
-            {
-                texts.push((
-                    TojsonArgs {
-                        indent: indent.map(<[u8]>::to_vec),
-                        separators: separators.clone(),
-                        ensure_ascii,
-                    },
-                    text.clone(),
-                ));
-            } else {
-                self.release_slot();
-            }
+            texts.push((
+                TojsonArgs {
+                    indent: indent.map(<[u8]>::to_vec),
+                    separators,
+                    ensure_ascii,
+                },
+                text.clone(),
+            ));
         }
         Ok(text)
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        let base = usize::from(self.default_text.get().is_some());
-        let extra = self.other.get().map_or(0, |m| {
-            m.lock().unwrap_or_else(PoisonError::into_inner).len()
-        });
-        base + extra
     }
 }
 
@@ -1750,7 +1579,9 @@ impl PreparedMap {
 
     #[cfg(test)]
     fn kept_texts(&self) -> usize {
-        self.cache.as_ref().map_or(0, TojsonCache::len)
+        self.cache.as_ref().map_or(0, |c| {
+            c.texts.lock().unwrap_or_else(PoisonError::into_inner).len()
+        })
     }
 }
 
@@ -2289,14 +2120,14 @@ fn tojson_filter(value: Value, kwargs: Kwargs) -> std::result::Result<Value, Min
         if let Some(obj) = value.as_object() {
             if let Some(map) = obj.downcast_ref::<PreparedMap>() {
                 if let Some(c) = &map.cache {
-                    return c.get_or_store(&map.inner, ind, &separators, ensure_ascii);
+                    return c.get_or_store(&map.inner, ind, separators, ensure_ascii);
                 }
                 return serialize_with_python_json(&map.inner, ind, separators, ensure_ascii)
                     .map(Value::from_safe_string);
             } else if let Some(list) = obj.downcast_ref::<PreparedToolList>() {
                 return list
                     .cache
-                    .get_or_store(&list.items, ind, &separators, ensure_ascii);
+                    .get_or_store(&list.items, ind, separators, ensure_ascii);
             }
         }
     }
@@ -2306,12 +2137,19 @@ fn tojson_filter(value: Value, kwargs: Kwargs) -> std::result::Result<Value, Min
     // the tree is built only when the keys are to be sorted, which needs
     // the value as a whole.
     let json_str = if sort_keys.unwrap_or(false) {
-        let json_value: serde_json::Value = serde_json::to_value(&value).map_err(|e| {
-            MinijinjaError::new(
-                ErrorKind::InvalidOperation,
-                format!("Failed to convert to JSON value: {e}"),
+        let json_value: serde_json::Value = value
+            .as_object()
+            .and_then(|obj| obj.downcast_ref::<PreparedMap>())
+            .map_or_else(
+                || serde_json::to_value(&value),
+                |map| serde_json::to_value(&map.inner),
             )
-        })?;
+            .map_err(|e| {
+                MinijinjaError::new(
+                    ErrorKind::InvalidOperation,
+                    format!("Failed to convert to JSON value: {e}"),
+                )
+            })?;
         serialize_with_python_json(
             &sort_json_keys(&json_value),
             indent.as_deref(),
