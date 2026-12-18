@@ -9,11 +9,11 @@ use thiserror::Error;
 
 use crate::{
     audio::{
-        decode::{audio_max_decoded_bytes, ensure_audio_byte_limit},
+        decode::audio_max_decoded_bytes,
         reserve_refused,
         transforms::{
-            bandlimited_resample_exact_into, exact_resample_kernel_bounds, peak_abs_if_finite,
-            resampled_len,
+            bandlimited_resample_exact_into, ensure_resampled_within, exact_resample_kernel_bounds,
+            peak_abs_if_finite,
         },
         AudioPreProcessor, DecodedAudio,
     },
@@ -214,14 +214,10 @@ impl MuseSparkAudioProcessor {
             let resampled = if clip.sample_rate == self.params.sample_rate {
                 clip.samples.len()
             } else {
-                let len = resampled_len(
+                let len = ensure_resampled_within(
                     clip.samples.len(),
                     clip.sample_rate,
                     self.params.sample_rate,
-                )?;
-                ensure_audio_byte_limit(
-                    "resampled",
-                    len.saturating_mul(size_of::<f32>()),
                     max_decoded_bytes,
                 )?;
                 exact_resample_kernel_bounds(clip.sample_rate, self.params.sample_rate)?;
