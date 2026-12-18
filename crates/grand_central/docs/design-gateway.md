@@ -308,7 +308,8 @@ request ──> route (HTTP or gRPC, any family)
   The engine's counts of sends take a send at its dispatch, and a pair's decode where its side is issued.
   So of a pair that a route refuses between its selection and its send, classic's count keeps both sides and the engine's keeps the decode alone.
   Decision 16 settles that the engine's count stays, and that a request that is never sent is not counted.
-  That decision was turned for a pair's decode alone.
+  That decision was turned for a pair's decode, and for a single a controller places, whose dispatch it hears a round trip late.
+  A single placed in the gateway's own process stays under it: its guard tells the dispatch with no round trip.
 
   The regular HTTP router's typed route and its streamed pass-through tell the engine that end's outcome, through the handle of section 8.2: the status the route records on the worker, and its class by the gateway's one mapping.
   An answer read whole is reported through the answer the route keeps, where the route records its status.

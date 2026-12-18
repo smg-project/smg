@@ -534,7 +534,7 @@ fn a_pairs_side_is_decided_once_more_over_the_rows_its_live_side_saw() {
         phase: Phase::Decode,
         ..facts
     };
-    let mut later = |engine: &Engine, held: WorkerId| {
+    let mut later = |engine: &Engine, held: (WorkerId, u32)| {
         let shadow = engine.shadow_decode_later(
             0,
             &call,
@@ -548,11 +548,43 @@ fn a_pairs_side_is_decided_once_more_over_the_rows_its_live_side_saw() {
         );
         shadow.map(|shadow| lead(&shadow))
     };
-    assert_eq!(later(&both, prefills[0].id), Some(Some(1)));
-    assert_eq!(later(&both, prefills[1].id), Some(Some(2)));
-    assert_eq!(later(&both, WorkerId::default()), None, "the prefill left");
+    assert_eq!(later(&both, (prefills[0].id, 0)), Some(Some(1)));
+    assert_eq!(later(&both, (prefills[1].id, 1)), Some(Some(2)));
+    assert_eq!(
+        later(&both, (prefills[1].id, 99)),
+        Some(Some(2)),
+        "stale position falls back by id"
+    );
+    assert_eq!(
+        later(&both, (WorkerId::default(), 0)),
+        None,
+        "the prefill left"
+    );
     let prefill_alone = engine(Some(1), None);
-    assert_eq!(later(&prefill_alone, prefills[0].id), None, "not named");
+    assert_eq!(
+        later(&prefill_alone, (prefills[0].id, 0)),
+        None,
+        "not named"
+    );
+    // A duplicate prefill ID at row 0 must not hide the held prefill at row 1.
+    let mut dup_prefills = prefills;
+    dup_prefills[0].id = dup_prefills[1].id;
+    let dup_pools = PairPools {
+        prefills: &dup_prefills,
+        ..pools
+    };
+    let dup = both.shadow_decode_later(
+        0,
+        &call,
+        &pool,
+        dup_pools,
+        (dup_prefills[1].id, 1),
+        None,
+        &cx,
+        &mut scratch,
+        &|_| None,
+    );
+    assert_eq!(dup.map(|shadow| lead(&shadow)), Some(Some(2)));
     assert_eq!(engine(None, None).shadow_for("m", Phase::Prefill), None);
 }
 
