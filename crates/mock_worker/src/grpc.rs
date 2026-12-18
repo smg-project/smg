@@ -2753,7 +2753,10 @@ impl RankLoadSource {
                 .num_resident_tokens
                 .map(|held| u64::try_from(held).unwrap_or(0));
         }
-        if matches!(self.wire, SchedulerWire::TokenSpeed | SchedulerWire::Vllm) {
+        if matches!(
+            self.wire,
+            SchedulerWire::TokenSpeed | SchedulerWire::Vllm | SchedulerWire::Sglang
+        ) {
             record.active_token_usage = fields.active_token_usage.flatten();
         }
         record.engine_reports_steps = Some(self.step_reports);
@@ -4229,6 +4232,57 @@ mod tests {
                 .map(|load| load.max_total_num_tokens)
                 .collect();
             assert_eq!(pools, vec![tokens, tokens], "{}", service.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn sglang_mock_preserves_optional_active_kv_on_poll_and_push() {
+        use smg_grpc_client::sglang_proto::sglang_scheduler_server::SglangScheduler;
+
+        let (mut service, _stop) = MockScheduler::for_tests(
+            Config {
+                grpc_wire: SchedulerWire::Sglang,
+                ..Default::default()
+            },
+            65_198,
+        );
+        let registration = stated_load::register(&service.name, 1);
+        service.stated = registration.source();
+        for active in [None, Some(0.0)] {
+            let mut stated = serde_json::json!({ "token_usage": 0.95 });
+            if let Some(active) = active {
+                stated["active_token_usage"] = serde_json::json!(active);
+            }
+            stated_load::replace(&service.name, Some(stated))
+                .unwrap()
+                .expect("registered worker");
+            let poll = SglangScheduler::get_loads(&service, Request::new(Default::default()))
+                .await
+                .expect("polled")
+                .into_inner();
+            let mut records = SglangScheduler::subscribe_kv_events(
+                &service,
+                Request::new(common::SubscribeKvEventsRequest {
+                    loads_only: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("subscribed")
+            .into_inner();
+            let record = tokio::time::timeout(Duration::from_secs(2), records.next())
+                .await
+                .expect("initial tick")
+                .expect("an item")
+                .expect("a batch")
+                .load
+                .expect("a load record");
+            assert_eq!(poll.loads[0].token_usage, 0.95);
+            assert_eq!(record.token_usage, 0.95);
+            assert_eq!(
+                [poll.loads[0].active_token_usage, record.active_token_usage],
+                [active; 2]
+            );
         }
     }
 
