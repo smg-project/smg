@@ -516,8 +516,20 @@ impl F16Formula {
         None
     }
 
+    #[inline]
+    pub(crate) fn reproducing(_: &PixelNorm, _: &[[[u8; 2]; 256]; 3]) -> Option<Self> {
+        #[cfg(test)]
+        tests::f16_formula_probe::record_for_norm();
+        None
+    }
+
     #[inline(always)]
     pub(crate) fn write_run(self, _: &mut [u8], _: &[u8], _: usize) {
+        match self {}
+    }
+
+    #[inline(always)]
+    pub(crate) fn write_patches(self, _: &mut [u8], _: &[u8], _: &PatchGrid, _: [[u8; 2]; 3]) {
         match self {}
     }
 }
@@ -1186,6 +1198,17 @@ mod formula {
             })?
         }
 
+        /// Returns a validated `float16` formula when every byte matches `levels`.
+        #[inline(never)]
+        pub(crate) fn reproducing(norm: &PixelNorm, levels: &[[[u8; 2]; 256]; 3]) -> Option<Self> {
+            #[cfg(test)]
+            super::tests::f16_formula_probe::record_for_norm();
+            vector::detected_f16c().then(|| {
+                let tables = levels.map(|ch| ch.map(u16::from_le_bytes));
+                Self::check(norm, &tables, true)
+            })?
+        }
+
         pub(super) fn check(
             norm: &PixelNorm,
             tables: &[[u16; 256]; 3],
@@ -1212,6 +1235,20 @@ mod formula {
             #[cfg(test)]
             super::tests::f16_formula_probe::record();
             vector::write_f16_affine(dst, src, self.slope[channel], self.intercept[channel]);
+        }
+
+        /// Writes `layout`'s patches from interleaved RGB `rgb` as `float16` bytes.
+        #[inline(always)]
+        pub(crate) fn write_patches(
+            self,
+            dst: &mut [u8],
+            rgb: &[u8],
+            layout: &PatchGrid,
+            pad: [[u8; 2]; 3],
+        ) {
+            #[cfg(test)]
+            super::tests::f16_formula_probe::record();
+            vector::write_f16_patches_affine(dst, rgb, layout, pad, (self.slope, self.intercept));
         }
     }
 
@@ -2130,6 +2167,124 @@ mod avx2 {
         for (out, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
             *out = super::f32_to_f16_bits(f32::from(v) * slope + intercept).to_le_bytes();
         }
+    }
+
+    /// Sixteen interleaved RGB pixels gathered and converted to three 32-byte `float16` runs.
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    macro_rules! f16_patch_words {
+        ($pixels:expr, $masks:expr, $slope:expr, $intercept:expr, $mul_add:ident) => {{
+            [0, 1, 2].map(|ch| {
+                let bytes = gathered($pixels, $masks[ch]);
+                f16_words!(bytes, $slope[ch], $intercept[ch], $mul_add)
+            })
+        }};
+    }
+
+    /// Walks `layout`'s rows converting interleaved RGB pixels to `float16` patch words.
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    macro_rules! write_f16_patches_body {
+        (
+            $dst:expr,
+            $rgb:expr,
+            $layout:expr,
+            $pad:expr,
+            $slope:expr,
+            $intercept:expr,
+            $mul_add:ident
+        ) => {{
+            let masks: [[__m128i; 3]; 3] = bytemuck::must_cast(GATHER);
+            let slope = $slope.map(|v| _mm256_set1_ps(v));
+            let intercept = $intercept.map(|v| _mm256_set1_ps(v));
+            $layout.rows($dst, $rgb, $pad, |cells, pixels| 'done: {
+                let [red, green, blue]: [&mut [u8]; 3] = cells;
+                let (red_steps, red_tail) = red.as_chunks_mut::<32>();
+                let (green_steps, green_tail) = green.as_chunks_mut::<32>();
+                let (blue_steps, blue_tail) = blue.as_chunks_mut::<32>();
+                let mut rest = pixels;
+                for ((r, g), b) in red_steps.iter_mut().zip(green_steps).zip(blue_steps) {
+                    let Some((window, after)) = rest.split_first_chunk::<48>() else {
+                        break 'done;
+                    };
+                    [*r, *g, *b] = f16_patch_words!(*window, masks, slope, intercept, $mul_add);
+                    rest = after;
+                }
+                if red_tail.is_empty() {
+                    break 'done;
+                }
+                let window = match rest.first_chunk::<48>() {
+                    Some(window) => *window,
+                    None => load_head::<48>(rest),
+                };
+                let [r, g, b] = f16_patch_words!(window, masks, slope, intercept, $mul_add);
+                store_head(red_tail, &r);
+                store_head(green_tail, &g);
+                store_head(blue_tail, &b);
+            });
+        }};
+    }
+
+    /// Writes `layout`'s patches from interleaved RGB `rgb` via AVX2+F16C affine math.
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    #[cfg_attr(
+        not(target_feature = "fma"),
+        multiversion(targets("x86_64+avx2+fma+f16c", "x86_64+avx2+f16c"))
+    )]
+    #[cfg_attr(target_feature = "fma", multiversion(targets("x86_64+avx2+fma+f16c")))]
+    pub(super) fn write_f16_patches_affine(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        pad: [[u8; 2]; 3],
+        affine: ([f32; 3], [f32; 3]),
+    ) {
+        multiversion::target::match_target! {
+            "x86_64+avx2+fma+f16c" => write_f16_patches_fma_f16c(dst, rgb, layout, pad, affine),
+            "x86_64+avx2+f16c" => write_f16_patches_avx2_f16c(dst, rgb, layout, pad, affine),
+            _ => write_f16_patches_scalar(dst, rgb, layout, pad, affine),
+        }
+    }
+
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    #[target_feature(enable = "avx2,fma,f16c")]
+    fn write_f16_patches_fma_f16c(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        pad: [[u8; 2]; 3],
+        (slope, intercept): ([f32; 3], [f32; 3]),
+    ) {
+        write_f16_patches_body!(dst, rgb, layout, pad, slope, intercept, fma_op);
+    }
+
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    #[target_feature(enable = "avx2,f16c")]
+    fn write_f16_patches_avx2_f16c(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        pad: [[u8; 2]; 3],
+        (slope, intercept): ([f32; 3], [f32; 3]),
+    ) {
+        write_f16_patches_body!(dst, rgb, layout, pad, slope, intercept, mul_add_op);
+    }
+
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    fn write_f16_patches_scalar(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        pad: [[u8; 2]; 3],
+        (slope, intercept): ([f32; 3], [f32; 3]),
+    ) {
+        layout.rows(dst, rgb, pad, |cells, pixels| {
+            let pixels = pixels.as_chunks::<3>().0;
+            for (ch, cells) in cells.into_iter().enumerate() {
+                for (out, px) in cells.as_chunks_mut::<2>().0.iter_mut().zip(pixels) {
+                    let v = f32::from(px[ch]) * slope[ch] + intercept[ch];
+                    *out = super::f32_to_f16_bits(v).to_le_bytes();
+                }
+            }
+        });
     }
 
     #[cfg(all(test, not(all(target_feature = "avx2", target_feature = "f16c"))))]

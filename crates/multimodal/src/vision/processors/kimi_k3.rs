@@ -4,7 +4,7 @@
 use image::DynamicImage;
 use serde_json::Value;
 
-use super::moonvit::{self, MoonVitF32Road, MoonVitParams};
+use super::moonvit::{self, MoonVitF16Road, MoonVitF32Road, MoonVitParams};
 use crate::{
     encoder_inputs::EncoderDtype,
     vision::{
@@ -45,6 +45,7 @@ pub struct KimiK3Processor {
     params: MoonVitParams,
     transparent_bg: Option<TransparentBg>,
     f32_road: MoonVitF32Road,
+    f16_road: MoonVitF16Road,
 }
 
 impl Default for KimiK3Processor {
@@ -55,26 +56,32 @@ impl Default for KimiK3Processor {
 
 impl KimiK3Processor {
     pub(crate) fn new() -> Self {
+        let params = MoonVitParams {
+            patch_size: DEFAULT_PATCH_SIZE,
+            merge_size: DEFAULT_MERGE_SIZE,
+            in_patch_limit: DEFAULT_IN_PATCH_LIMIT,
+            patch_limit_on_one_side: DEFAULT_PATCH_LIMIT_ON_ONE_SIDE,
+            mean: KIMI_K3_MEAN,
+            std: KIMI_K3_STD,
+        };
+        let f16_road = MoonVitF16Road::for_params(&params);
         Self {
-            params: MoonVitParams {
-                patch_size: DEFAULT_PATCH_SIZE,
-                merge_size: DEFAULT_MERGE_SIZE,
-                in_patch_limit: DEFAULT_IN_PATCH_LIMIT,
-                patch_limit_on_one_side: DEFAULT_PATCH_LIMIT_ON_ONE_SIDE,
-                mean: KIMI_K3_MEAN,
-                std: KIMI_K3_STD,
-            },
+            params,
             transparent_bg: Some(default_transparent_bg()),
             f32_road: MoonVitF32Road::default(),
+            f16_road,
         }
     }
 
     pub fn from_preprocessor_config(config: &PreProcessorConfig) -> Self {
         let base = Self::new();
+        let params = base.params.resolved(config);
+        let f16_road = MoonVitF16Road::for_params(&params);
         Self {
-            params: base.params.resolved(config),
+            params,
             transparent_bg: base.resolved_transparent_bg(config),
             f32_road: MoonVitF32Road::default(),
+            f16_road,
         }
     }
 
@@ -133,6 +140,7 @@ impl VisionPreProcessor for KimiK3Processor {
             self.transparent_bg,
             dtype,
             &self.f32_road,
+            self.f16_road,
         )
     }
 
