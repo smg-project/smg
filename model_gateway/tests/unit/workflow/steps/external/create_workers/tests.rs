@@ -18,6 +18,7 @@ fn parts<'a>(
 ) -> ExternalWorkerParts<'a> {
     ExternalWorkerParts {
         url: "https://api.example.com",
+        provider: None,
         engine_connector: BackendConnector::shared(),
         model_cards: cards,
         api_key: Some("key"),
@@ -65,83 +66,7 @@ fn the_worker_is_built_the_same_way_with_and_without_model_cards() {
     }
 }
 
-#[tokio::test]
-async fn create_external_worker_step_preserves_declared_models_without_discovery() {
-    let app_ctx = app_context_for_tests(RouterConfig::default(), Arc::new(WorkerRegistry::new()));
-    let declared = ModelCard::new("proxied-ant").with_provider(ProviderType::Anthropic);
-
-    let mut spec = WorkerSpec::new("http://proxy.internal:8080");
-    spec.runtime_type = RuntimeType::External;
-    spec.models = WorkerModels::Single(Box::new(declared.clone()));
-    let mut data = create_worker_workflow_data(
-        spec,
-        WorkerRegistrationMode::Upsert,
-        Arc::clone(&app_ctx),
-        WorkerJobAsker::Api,
-    );
-    data.worker_kind = Some(WorkerKind::External);
-    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
-    assert_eq!(
-        CreateExternalWorkersStep.execute(&mut ctx).await.unwrap(),
-        StepResult::Success
-    );
-    let worker = &ctx.data.actual_workers.as_ref().unwrap()[0];
-    assert!(!worker.metadata().is_wildcard());
-    assert_eq!(worker.models(), vec![declared]);
-    assert_eq!(
-        worker.provider_for_model("proxied-ant"),
-        Some(&ProviderType::Anthropic)
-    );
-    assert!(worker.supports_model("proxied-ant"));
-    assert!(!worker.supports_model("other-provider-model"));
-
-    let mut wildcard_spec = WorkerSpec::new("http://wildcard.internal:8080");
-    wildcard_spec.runtime_type = RuntimeType::External;
-    let mut wildcard_data = create_worker_workflow_data(
-        wildcard_spec,
-        WorkerRegistrationMode::Upsert,
-        Arc::clone(&app_ctx),
-        WorkerJobAsker::Api,
-    );
-    wildcard_data.worker_kind = Some(WorkerKind::External);
-    let mut wildcard_ctx = WorkflowContext::new(WorkflowInstanceId::new(), wildcard_data);
-    assert_eq!(
-        CreateExternalWorkersStep
-            .execute(&mut wildcard_ctx)
-            .await
-            .unwrap(),
-        StepResult::Success
-    );
-    let wildcard_worker = &wildcard_ctx.data.actual_workers.as_ref().unwrap()[0];
-    assert!(wildcard_worker.metadata().is_wildcard());
-    assert!(wildcard_worker.models().is_empty());
-
-    let discovered = vec![ModelCard::new("discovered-m").with_provider(ProviderType::OpenAI)];
-    let mut keyed_spec = WorkerSpec::new("http://keyed.internal:8080");
-    keyed_spec.runtime_type = RuntimeType::External;
-    keyed_spec.api_key = Some("secret".to_owned());
-    keyed_spec.models = WorkerModels::Single(Box::new(ModelCard::new("declared-ignored")));
-    let mut keyed_data = create_worker_workflow_data(
-        keyed_spec,
-        WorkerRegistrationMode::Upsert,
-        app_ctx,
-        WorkerJobAsker::Api,
-    );
-    keyed_data.worker_kind = Some(WorkerKind::External);
-    keyed_data.model_cards = discovered.clone();
-    let mut keyed_ctx = WorkflowContext::new(WorkflowInstanceId::new(), keyed_data);
-    assert_eq!(
-        CreateExternalWorkersStep
-            .execute(&mut keyed_ctx)
-            .await
-            .unwrap(),
-        StepResult::Success
-    );
-    let keyed_worker = &keyed_ctx.data.actual_workers.as_ref().unwrap()[0];
-    assert_eq!(keyed_worker.models(), discovered);
-}
-
-#[cfg(any(feature = "provider-anthropic", feature = "provider-openai"))]
+#[cfg(feature = "provider-anthropic")]
 async fn register_via_workflow(spec: WorkerSpec, registry: Arc<WorkerRegistry>) -> Arc<dyn Worker> {
     use smg_worker::workflow::WORKER_REGISTRATION_WORKFLOW;
     use wfaas::{WorkflowEngine, WorkflowId, WorkflowStatus};
@@ -175,38 +100,35 @@ async fn register_via_workflow(spec: WorkerSpec, registry: Arc<WorkerRegistry>) 
     registry.get_by_url(&url).unwrap()
 }
 
-#[cfg(any(feature = "provider-anthropic", feature = "provider-openai"))]
+#[cfg(feature = "provider-anthropic")]
 async fn start_recording_proxy() -> (
     String,
     Arc<std::sync::Mutex<Vec<Vec<String>>>>,
     tokio::task::JoinHandle<()>,
 ) {
-    use axum::{http::HeaderMap, routing::get, Json, Router};
+    use axum::{http::HeaderMap, Json, Router};
     use tokio::net::TcpListener;
 
     let seen = Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
-    let app = Router::new().route(
-        "/proxy/v1/models",
-        get({
+    let app = Router::new().fallback({
+        let seen = Arc::clone(&seen);
+        move |headers: HeaderMap| {
             let seen = Arc::clone(&seen);
-            move |headers: HeaderMap| {
-                let seen = Arc::clone(&seen);
-                async move {
-                    let creds: Vec<String> = ["authorization", "x-api-key", "x-goog-api-key"]
-                        .into_iter()
-                        .filter_map(|name| {
-                            headers
-                                .get(name)
-                                .and_then(|v| v.to_str().ok())
-                                .map(|v| format!("{name}={v}"))
-                        })
-                        .collect();
-                    seen.lock().unwrap().push(creds);
-                    Json(serde_json::json!({"data": []}))
-                }
+            async move {
+                let creds: Vec<String> = ["authorization", "x-api-key", "x-goog-api-key"]
+                    .into_iter()
+                    .filter_map(|name| {
+                        headers
+                            .get(name)
+                            .and_then(|v| v.to_str().ok())
+                            .map(|v| format!("{name}={v}"))
+                    })
+                    .collect();
+                seen.lock().unwrap().push(creds);
+                Json(serde_json::json!({"data": []}))
             }
-        }),
-    );
+        }
+    });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     #[expect(
@@ -221,111 +143,239 @@ async fn start_recording_proxy() -> (
 
 #[cfg(feature = "provider-anthropic")]
 #[tokio::test]
-async fn keyless_external_workflow_keeps_declared_cards_and_blocks_other_provider_selection() {
-    use axum::http::{header::AUTHORIZATION, HeaderMap, HeaderValue, StatusCode};
-    use smg_external_router::known;
-
-    use crate::routers::common::worker_selection::{SelectWorkerRequest, WorkerSelector};
+async fn keyless_external_workflow_preserves_declared_cards_and_inherited_provider() {
+    use smg_external_router::{ids, spec_for_provider};
 
     let (proxy_url, seen, server) = start_recording_proxy().await;
-    let spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+    let registry = Arc::new(WorkerRegistry::new());
+
+    // 1. Per-card provider on a generic proxy URL.
+    let card_spec: WorkerSpec = serde_json::from_value(serde_json::json!({
         "url": proxy_url,
         "runtime_type": "external",
         "models": [{"id": "proxied-ant", "provider": "anthropic"}],
     }))
     .unwrap();
-    let registry = Arc::new(WorkerRegistry::new());
-    let worker = register_via_workflow(spec, Arc::clone(&registry)).await;
-
-    assert!(!worker.metadata().is_wildcard());
+    let card_worker = register_via_workflow(card_spec, Arc::clone(&registry)).await;
+    assert!(!card_worker.metadata().is_wildcard());
     assert_eq!(
-        worker.models(),
+        card_worker.models(),
         vec![ModelCard::new("proxied-ant").with_provider(ProviderType::Anthropic)]
     );
     assert_eq!(
-        worker.provider_for_model("proxied-ant"),
+        card_worker.provider_for_model("proxied-ant"),
         Some(&ProviderType::Anthropic)
     );
-    assert!(seen.lock().unwrap().is_empty());
-
-    let selector = WorkerSelector::new(&registry);
-    let matched = selector
-        .select_worker(&SelectWorkerRequest {
-            model_id: "proxied-ant",
-            router: Some(known::ANTHROPIC),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(matched.url(), proxy_url);
-
-    let mut other_headers = HeaderMap::new();
-    other_headers.insert(
-        AUTHORIZATION,
-        HeaderValue::from_static("Bearer caller-other-provider-secret"),
+    assert!(card_worker.supports_model("proxied-ant"));
+    assert!(!card_worker.supports_model("other-provider-model"));
+    assert_eq!(
+        spec_for_provider(card_worker.provider_for_model("proxied-ant")).map(|s| s.router_id),
+        Some(ids::ANTHROPIC)
     );
-    let refused = selector
-        .select_worker(&SelectWorkerRequest {
-            model_id: "other-provider-model",
-            headers: Some(&other_headers),
-            router: Some(known::GEMINI),
-            ..Default::default()
-        })
-        .await
-        .expect_err("other provider selection must not match card-scoped proxy");
+
+    // 2. Worker-level provider inherited by a providerless declared card.
+    let inherited_url = format!("{proxy_url}-inherited");
+    let inherited_spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+        "url": inherited_url,
+        "runtime_type": "external",
+        "provider": "anthropic",
+        "models": [{"id": "inherited-ant"}],
+    }))
+    .unwrap();
+    let inherited_worker = register_via_workflow(inherited_spec, Arc::clone(&registry)).await;
+    assert!(!inherited_worker.metadata().is_wildcard());
+    assert_eq!(
+        inherited_worker.default_provider(),
+        Some(&ProviderType::Anthropic)
+    );
+    assert_eq!(
+        inherited_worker.provider_for_model("inherited-ant"),
+        Some(&ProviderType::Anthropic)
+    );
+    assert_eq!(
+        spec_for_provider(inherited_worker.provider_for_model("inherited-ant"))
+            .map(|s| s.router_id),
+        Some(ids::ANTHROPIC)
+    );
+
+    // 3. Keyless wildcard keeps its worker-level provider and remains wildcard.
+    let wildcard_url = format!("{proxy_url}-wildcard");
+    let wildcard_spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+        "url": wildcard_url,
+        "runtime_type": "external",
+        "provider": "anthropic",
+    }))
+    .unwrap();
+    let wildcard_worker = register_via_workflow(wildcard_spec, registry).await;
+    assert!(wildcard_worker.metadata().is_wildcard());
+    assert!(wildcard_worker.models().is_empty());
+    assert_eq!(
+        wildcard_worker.default_provider(),
+        Some(&ProviderType::Anthropic)
+    );
+
     server.abort();
-
-    assert_eq!(refused.status(), StatusCode::NOT_FOUND);
-    assert!(
-        seen.lock().unwrap().is_empty(),
-        "other provider credentials must not reach the card-scoped proxy"
-    );
+    assert!(seen.lock().unwrap().is_empty());
 }
 
-#[cfg(feature = "provider-openai")]
+#[cfg(all(feature = "provider-anthropic", feature = "provider-openai"))]
 #[tokio::test]
-async fn keyless_openai_card_workflow_blocks_anthropic_selection_and_credentials() {
+async fn keyless_spec_provider_workers_isolate_overlap_and_openai_miss_refresh() {
     use axum::http::{header::AUTHORIZATION, HeaderMap, HeaderValue, StatusCode};
     use smg_external_router::known;
 
     use crate::routers::common::worker_selection::{SelectWorkerRequest, WorkerSelector};
 
-    let (proxy_url, seen, server) = start_recording_proxy().await;
-    let spec: WorkerSpec = serde_json::from_value(serde_json::json!({
-        "url": proxy_url,
+    let (ant_url, ant_seen, ant_server) = start_recording_proxy().await;
+    let (openai_url, openai_seen, openai_server) = start_recording_proxy().await;
+    let registry = Arc::new(WorkerRegistry::new());
+
+    let ant_spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+        "url": ant_url,
         "runtime_type": "external",
-        "models": [{"id": "proxied-gpt", "provider": "openai"}],
+        "provider": "anthropic",
+        "models": [
+            {"id": "shared-model"},
+            {"id": "override-gpt", "provider": "openai"},
+        ],
     }))
     .unwrap();
-    let registry = Arc::new(WorkerRegistry::new());
-    let worker = register_via_workflow(spec, Arc::clone(&registry)).await;
-
-    assert!(!worker.metadata().is_wildcard());
+    let ant_worker = register_via_workflow(ant_spec, Arc::clone(&registry)).await;
     assert_eq!(
-        worker.provider_for_model("proxied-gpt"),
+        ant_worker.provider_for_model("shared-model"),
+        Some(&ProviderType::Anthropic)
+    );
+    assert_eq!(
+        ant_worker.provider_for_model("override-gpt"),
         Some(&ProviderType::OpenAI)
     );
-    assert!(seen.lock().unwrap().is_empty());
 
-    let mut ant_headers = HeaderMap::new();
-    ant_headers.insert(
-        AUTHORIZATION,
-        HeaderValue::from_static("Bearer caller-ant-secret"),
-    );
-    let refused = WorkerSelector::new(&registry)
+    let openai_spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+        "url": openai_url,
+        "runtime_type": "external",
+        "provider": "openai",
+        "models": [{"id": "shared-model"}],
+    }))
+    .unwrap();
+    let openai_worker = register_via_workflow(openai_spec, Arc::clone(&registry)).await;
+    for _ in 0..4 {
+        ant_worker.increment_load();
+    }
+
+    let selector = WorkerSelector::new(&registry);
+    let picked_ant = selector
         .select_worker(&SelectWorkerRequest {
-            model_id: "other-ant-model",
-            headers: Some(&ant_headers),
+            model_id: "shared-model",
             router: Some(known::ANTHROPIC),
             ..Default::default()
         })
         .await
-        .expect_err("anthropic selection must not match openai card-scoped proxy");
-    server.abort();
+        .unwrap();
+    assert_eq!(picked_ant.url(), ant_url);
 
-    assert_eq!(refused.status(), StatusCode::NOT_FOUND);
-    assert!(
-        seen.lock().unwrap().is_empty(),
-        "anthropic caller credentials must not reach the openai card-scoped proxy"
+    let picked_openai = selector
+        .select_worker(&SelectWorkerRequest {
+            model_id: "shared-model",
+            router: Some(known::OPENAI),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(picked_openai.url(), openai_worker.url());
+
+    let mut openai_headers = HeaderMap::new();
+    openai_headers.insert(
+        AUTHORIZATION,
+        HeaderValue::from_static("Bearer caller-openai-secret"),
     );
+    let miss = selector
+        .select_worker(&SelectWorkerRequest {
+            model_id: "missing-openai-model",
+            headers: Some(&openai_headers),
+            router: Some(known::OPENAI),
+            ..Default::default()
+        })
+        .await
+        .expect_err("unknown OpenAI model must miss");
+    ant_server.abort();
+    openai_server.abort();
+
+    assert_eq!(miss.status(), StatusCode::NOT_FOUND);
+    assert!(
+        ant_seen.lock().unwrap().is_empty(),
+        "OpenAI miss must not forward caller credentials to an Anthropic-provider proxy"
+    );
+    assert_eq!(
+        *openai_seen.lock().unwrap(),
+        vec![vec!["authorization=Bearer caller-openai-secret".to_owned()]]
+    );
+}
+
+#[tokio::test]
+async fn create_external_worker_step_preserves_provider_of_config_and_card_precedence() {
+    let app_ctx = app_context_for_tests(RouterConfig::default(), Arc::new(WorkerRegistry::new()));
+
+    // URL-derived provider (no explicit spec.provider, providerless card).
+    let mut url_spec = WorkerSpec::new("https://api.anthropic.com");
+    url_spec.runtime_type = RuntimeType::External;
+    let mut url_data = create_worker_workflow_data(
+        url_spec,
+        WorkerRegistrationMode::Upsert,
+        Arc::clone(&app_ctx),
+        WorkerJobAsker::Api,
+    );
+    url_data.worker_kind = Some(WorkerKind::External);
+    url_data.model_cards = vec![
+        ModelCard::new("url-inherited-ant"),
+        ModelCard::new("card-override-gpt").with_provider(ProviderType::OpenAI),
+    ];
+    let mut url_ctx = WorkflowContext::new(WorkflowInstanceId::new(), url_data);
+    assert_eq!(
+        CreateExternalWorkersStep
+            .execute(&mut url_ctx)
+            .await
+            .unwrap(),
+        StepResult::Success
+    );
+    let url_worker = &url_ctx.data.actual_workers.as_ref().unwrap()[0];
+    assert_eq!(
+        url_worker.default_provider(),
+        Some(&ProviderType::Anthropic)
+    );
+    assert_eq!(
+        url_worker.provider_for_model("url-inherited-ant"),
+        Some(&ProviderType::Anthropic)
+    );
+    assert_eq!(
+        url_worker.provider_for_model("card-override-gpt"),
+        Some(&ProviderType::OpenAI)
+    );
+
+    // Explicit spec.provider overrides URL host, and empty data.model_cards stays wildcard
+    // (DiscoverModelsStep is the sole owner of populating model_cards).
+    let mut explicit_spec = WorkerSpec::new("https://api.openai.com");
+    explicit_spec.runtime_type = RuntimeType::External;
+    explicit_spec.provider = Some(ProviderType::Anthropic);
+    explicit_spec.models = WorkerModels::Single(Box::new(ModelCard::new("not-populated")));
+    let mut explicit_data = create_worker_workflow_data(
+        explicit_spec,
+        WorkerRegistrationMode::Upsert,
+        app_ctx,
+        WorkerJobAsker::Api,
+    );
+    explicit_data.worker_kind = Some(WorkerKind::External);
+    let mut explicit_ctx = WorkflowContext::new(WorkflowInstanceId::new(), explicit_data);
+    assert_eq!(
+        CreateExternalWorkersStep
+            .execute(&mut explicit_ctx)
+            .await
+            .unwrap(),
+        StepResult::Success
+    );
+    let explicit_worker = &explicit_ctx.data.actual_workers.as_ref().unwrap()[0];
+    assert_eq!(
+        explicit_worker.default_provider(),
+        Some(&ProviderType::Anthropic)
+    );
+    assert!(explicit_worker.metadata().is_wildcard());
 }
