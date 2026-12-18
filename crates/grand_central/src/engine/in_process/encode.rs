@@ -28,7 +28,7 @@ use std::{
     time::Instant,
 };
 
-use smg_worker::load::state::LoadSnapshot;
+use smg_worker::{load::state::LoadSnapshot, runtime::published_word};
 
 pub(super) use self::decision::decided;
 use self::decision::{
@@ -534,21 +534,21 @@ impl EncodeLists<'_> {
             // pair's word.
             let laid = || items.lays_a_pass(facts.media.holds_pixels());
             let stands = spec.engine().rows_stand_under(facts, laid);
-            // The word the lists were asked under is kept for the encoders, which are written
-            // behind the host's admission.
+            // The word read before the lists are checked is kept for the encoders, which are
+            // written behind the host's admission.
             let mut asked_under = 0;
             // Rows are filled with no read of a worker object where all three lists stand and no
             // veto is stated, except for a request the pass may spread (several items, a
             // prepared-input encoder): the spread reads each encoder's count, which such rows lack.
-            let live = live.rested_where(stands, |word| {
-                asked_under = word;
+            let live = live.rested_where(stands, || {
                 (items.keys.len() < 2 || !self.prepared_input)
                     && pair.prefill_stalled.is_empty()
                     && pair.decode_stalled.is_empty()
                     && self.encoders_stalled.is_empty()
-                    && prefill_records.stands(workers, word)
-                    && decode_records.stands(decode_workers, word)
-                    && records.stands(encode_workers, word)
+                    && {
+                        asked_under = published_word();
+                        prefill_records.all_three_stand(decode_records, records)
+                    }
             });
             let (prefills, pool) = prefill_records.write_kept(workers, &live, prefills);
             // The decodes' records read the key's count under their own name and the encoders'

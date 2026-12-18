@@ -759,17 +759,11 @@ impl<'a> PairLists<'a> {
             let (workers, prefill_records) = (prefill.workers(), prefill.records(spec, clock));
             let (decode_workers, decode_records) = (decode.workers(), decode.records(spec, clock));
             // At rest, fill rows without reading worker objects (see `Live::rested_where`).
-            // A later decode checks only saved prefill availability under the same
-            // published state, since it normally needs just one prefill.
             let stands = spec.engine().pair_rows_stand(facts);
-            let mut live = live.rested_where(stands, |word| {
+            let mut live = live.rested_where(stands, || {
                 self.prefill_stalled.is_empty()
                     && self.decode_stalled.is_empty()
-                    && match held {
-                        Some(_) => prefill_records.stood(word),
-                        None => prefill_records.stands(workers, word),
-                    }
-                    && decode_records.stands(decode_workers, word)
+                    && prefill_records.both_stand(decode_records)
             });
             let mut decode_live = live.for_side(Role::Decode, decode_key);
             // Check `PoolRecords::pair_drawn_now` before asking for sets. Draws require
@@ -849,10 +843,8 @@ impl<'a> PairLists<'a> {
                 if buffers.gates.asked() {
                     read = Some(&buffers.gates);
                     // Gate calls can change availability on either list.
-                    live = live.rested_where(live.rests(), |word| {
-                        prefill_records.stands(workers, word)
-                            && decode_records.stands(decode_workers, word)
-                    });
+                    live = live
+                        .rested_where(live.rests(), || prefill_records.both_stand(decode_records));
                     decode_live = live.for_side(Role::Decode, decode_key);
                     if buffers.gates.refused() {
                         prefill_records.refused_draw(&fallback, facts.now_micros);

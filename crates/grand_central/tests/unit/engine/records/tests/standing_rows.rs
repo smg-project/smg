@@ -55,10 +55,7 @@ fn a_standing_list_is_written_by_its_states_alone_where_no_session_is_counted() 
     document.rule_mut(0).expect("the preset's rule").assignment = Assignment::MinGroup;
     let (grouped, plain) = (applied_of(document), applied("least_load"));
     let pool = PoolRecords::new(&workers, &grouped, &clock);
-    assert!(
-        pool.counted(&workers).is_some(),
-        "the list hands its states"
-    );
+    assert!(pool.counted().is_some(), "the list hands its states");
     let (loads, _) = reports(&[10, 20, 30], Duration::from_millis(5));
     let at = Instant::now();
     let counting = Live::at(grouped.engine(), &clock, at, Some(&loads), None);

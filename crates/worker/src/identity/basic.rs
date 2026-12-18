@@ -696,17 +696,14 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
 
     /// Whether the routing state this worker published last says that no
     /// routing veto holds: the one case [`Self::routing_state`] answers
-    /// without a read of the worker's facts. Every write that changes a
-    /// published state moves the process's word
-    /// ([`published_word`](crate::runtime::published_word)), so a caller
-    /// that read the word before it asked, and reads the same value later,
-    /// knows the answer still stands.
+    /// without reading the worker's facts. Every write that changes a
+    /// published state moves
+    /// [`published_word`](crate::runtime::published_word).
     ///
-    /// `false` for a worker that publishes no routing state, the default:
-    /// what such a worker says is read from its facts at every decision.
-    /// A worker type that answers `true` moves the process's word at every
-    /// change of this answer, behind the change: a caller keeps a `true`
-    /// for as long as the word stands.
+    /// Returns `false` by default for a worker that publishes no routing state.
+    /// Pool-level availability checks read
+    /// [`PoolRoutingSummary`](crate::runtime::PoolRoutingSummary) rather than
+    /// scanning workers through this method.
     fn published_available(&self) -> bool {
         false
     }

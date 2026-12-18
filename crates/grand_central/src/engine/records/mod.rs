@@ -51,7 +51,7 @@ use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
     load::state::LoadSnapshot,
-    runtime::{published_word, WorkerRuntime},
+    runtime::{published_word, PoolRoutingSummary, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
 
@@ -362,22 +362,19 @@ impl<'a> Live<'a> {
     /// only without role verdicts and when both conditions hold.
     /// - `stands`: no stage the decision runs reads a count only a worker
     ///   object holds, by its binding's word ([`Engine::rows_stand_under`]);
-    /// - `stand`, asked of the process's word of published states
-    ///   ([`published_word`]), says every list of the decision stands under
-    ///   it ([`PoolRecords::stands`]) and its host states no veto beside the
-    ///   rows. An encode request's caller also says no for a request its
-    ///   pass may spread: the spread reads each encoder's count under every
-    ///   profile.
+    /// - `stand`: every list of the decision stands ([`PoolRecords::stands`])
+    ///   and its host states no veto beside the rows. An encode request's
+    ///   caller also says no for a request its pass may spread: the spread
+    ///   reads each encoder's count under every profile.
     ///
-    /// The word is read here, before any list asks its workers under it and
-    /// before any record is written. Every list must stand because the
-    /// engine's rule for an emptied pool picks by the in-flight count, also
-    /// of rows with no veto; it steers only where a row carries a veto or
-    /// its host masks one, and then no record is written at rest.
+    /// Every list must stand because the engine's rule for an emptied pool
+    /// picks by the in-flight count, also of rows with no veto; it steers
+    /// only where a row carries a veto or its host masks one, and then no
+    /// record is written at rest.
     #[must_use]
-    pub(crate) fn rested_where(self, stands: bool, stand: impl FnOnce(u64) -> bool) -> Self {
+    pub(crate) fn rested_where(self, stands: bool, stand: impl FnOnce() -> bool) -> Self {
         Self {
-            rest: stands && self.can_rest(|| stand(published_word())),
+            rest: stands && self.can_rest(stand),
             ..self
         }
     }
@@ -390,9 +387,10 @@ impl<'a> Live<'a> {
 
     /// Whether a list the decision writes after a call of its host is
     /// written by these reads as they are, where `word` is the process's
-    /// word as [`Self::rested_where`] read it: yes where they are not at
-    /// rest (no load), or where the word has not moved. Otherwise a veto
-    /// published during the host's call is read ([`Self::read_whole`]).
+    /// word read ahead of the standing check ([`published_word`]): yes where
+    /// they are not at rest (no load), or where the word has not moved.
+    /// Otherwise a veto published during the host's call is read
+    /// ([`Self::read_whole`]).
     #[must_use]
     pub(crate) fn stands_still(&self, word: u64) -> bool {
         !self.rest || published_word() == word
@@ -953,15 +951,9 @@ pub struct PoolRecords {
     conversions: AtomicU64,
     /// The number the list's fixed rows are known by ([`serial`]).
     serial: NonZeroU64,
-    /// The process's word of published routing states the list's workers
-    /// were last asked under, shifted left by one, and in the low bit
-    /// whether every one of them said available ([`Self::stands`]). Zero
-    /// before the first question: the word starts at one. A word of two
-    /// to the 63rd or more equals no kept value: every decision asks.
-    standing: AtomicU64,
-    /// The claim to ask the list's workers ([`Self::ask`]): taken by one
-    /// compare and exchange and never waited for, as the conversion's is.
-    asking: Mutex<()>,
+    /// Per-pool routing-state summary owned by `smg-worker`; `None` for empty or
+    /// non-`BasicWorker` lists.
+    summary: Option<Arc<PoolRoutingSummary>>,
     /// The process's word of published routing states under which the
     /// pass of a pick ahead of a whole decision last kept nobody of the
     /// list, shifted left by eight, and in the low eight bits how many
@@ -992,19 +984,18 @@ pub struct PoolRecords {
     /// rows a pass kept: made once, here, and said to the engine's scratch
     /// with the rows a decision wrote whole ([`Self::say_whole`]).
     whole_key: u64,
-    /// Each worker's own state, by position, as its object handed it when
-    /// the list was made ([`Worker::runtime_state`]): a handle, and no
-    /// value read of it. A worker's state is not swapped once the worker
-    /// can take a request, so a handle taken here is that worker's for as
-    /// long as the list holds it ([`Self::counted`]).
+    /// Each worker's own state, by position, loaded from [`BasicWorker::runtime`]
+    /// when the list was made: a handle, and no value read of it. A worker's
+    /// state is not swapped once the worker can take a request, so a handle
+    /// taken here is that worker's for as long as the list holds it
+    /// ([`Self::counted`]).
     ///
     /// Empty where a worker of the list is not of the worker crate's own
-    /// type or keeps no state. That type reads its count of requests in
-    /// flight on the state it hands. What an object of a host's own type
-    /// says of its count is that object's to say, so such a list is read
-    /// object by object. The object itself says its type: a host's type
-    /// around a worker of the crate's is the host's own here, whatever its
-    /// [`Worker::as_any`] answers.
+    /// type. That type reads its count of requests in flight on the state it
+    /// holds. What an object of a host's own type says of its count is that
+    /// object's to say, so such a list is read object by object. The object
+    /// itself says its type: a host's type around a worker of the crate's is
+    /// the host's own here, whatever its [`Worker::as_any`] answers.
     states: Box<[Arc<WorkerRuntime>]>,
 }
 
@@ -1106,13 +1097,20 @@ impl PoolRecords {
         let number = clock.next_pool();
         // The worker crate's own type alone, asked of the object itself:
         // the `states` field says why.
-        let states: Option<Box<[Arc<WorkerRuntime>]>> = workers
-            .iter()
-            .map(|worker| {
-                let object: &dyn Any = &**worker;
-                object.downcast_ref::<BasicWorker>()?.runtime_state()
+        let mut collected = Vec::with_capacity(workers.len());
+        let all_basic = workers.iter().all(|worker| {
+            let object: &dyn Any = &**worker;
+            object.downcast_ref::<BasicWorker>().is_some_and(|basic| {
+                collected.push(basic.runtime.load_full());
+                true
             })
-            .collect();
+        });
+        let states: Box<[Arc<WorkerRuntime>]> = if all_basic {
+            collected.into()
+        } else {
+            Box::default()
+        };
+        let summary = (!states.is_empty()).then(|| PoolRoutingSummary::from_runtimes(&states));
         // What every worker states at the least: a demand it meets is
         // judged once for the list.
         let column = demand_facts.as_deref().unwrap_or_default();
@@ -1131,7 +1129,8 @@ impl PoolRecords {
             RoundRobin::set_key(&fixed, places)
         });
         Self {
-            states: states.unwrap_or_default(),
+            states,
+            summary,
             whole_key: RoundRobin::whole_key(&fixed),
             regular: fixed.iter().all(|row| row.role == Role::Single),
             fixed,
@@ -1154,8 +1153,6 @@ impl PoolRecords {
             converting: Mutex::new(LookUps::default()),
             conversions: AtomicU64::new(0),
             serial: serial(),
-            standing: AtomicU64::new(0),
-            asking: Mutex::new(()),
             #[cfg(feature = "in-process")]
             lost: AtomicU64::new(0),
             no_draw_before: AtomicU64::new(0),
@@ -1167,67 +1164,48 @@ impl PoolRecords {
     /// it is available, so each row reads ready as its object would say,
     /// and the count is one load of the worker's own state
     /// ([`Live::object_as`]). `None` where the list keeps no states or does
-    /// not stand: each object is read. The process's word is read here,
-    /// before the question and every row, so a state published after it is
-    /// read by the next write, as one published after an object's read is.
+    /// not stand: each object is read.
     #[inline]
-    fn counted(&self, workers: &[Arc<dyn Worker>]) -> Option<&[Arc<WorkerRuntime>]> {
-        if self.states.is_empty() {
-            return None;
-        }
-        self.stands(workers, published_word())
+    fn counted(&self) -> Option<&[Arc<WorkerRuntime>]> {
+        self.summary
+            .as_ref()?
+            .all_available()
             .then_some(&*self.states)
     }
 
-    /// Whether every worker of the list, `workers`, says that its published
-    /// routing state is available ([`Worker::published_available`]), as
-    /// asked under `word`, a value of the process's word of published
-    /// states the caller read before this call ([`published_word`]).
-    ///
-    /// The list keeps the last answer with the word it was asked under,
-    /// and a decision that reads the same word takes it by one load: no
-    /// published state has moved since. The first decision under another
-    /// word takes the list's claim, asks every worker once and leaves the
-    /// answer. The claim is never waited for: a decision that finds it
-    /// taken is answered no, and reads its workers' objects as it always
-    /// did. So is every decision over a list with a worker whose published
-    /// state is not available, or that publishes none.
+    /// Whether every worker of the list reports an `Available` published
+    /// routing state in `smg-worker`'s per-pool summary.
     #[inline]
-    pub(crate) fn stands(&self, workers: &[Arc<dyn Worker>], word: u64) -> bool {
-        let standing = self.standing.load(Ordering::Acquire);
-        if standing >> 1 == word {
-            return standing & 1 == 1;
+    pub(crate) fn stands(&self) -> bool {
+        self.summary
+            .as_ref()
+            .map_or(self.fixed.is_empty(), |summary| summary.all_available())
+    }
+
+    /// Whether both lists report all workers `Available` in a coherent pair read.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn both_stand(&self, other: &Self) -> bool {
+        match (&self.summary, &other.summary) {
+            (Some(a), Some(b)) => PoolRoutingSummary::coherent_pair(a, b)
+                .is_some_and(|(a, b)| a.all_available() && b.all_available()),
+            _ => self.stands() && other.stands(),
         }
-        self.ask(workers, word)
     }
 
-    /// [`Self::stands`] by the list's kept answer alone: no worker is
-    /// asked, and a list last asked under another word answers no. For
-    /// the decision that writes one record of the list, a decode's asked
-    /// again: a question a worker would cost it more than the one read
-    /// of its held prefill's object.
+    /// Whether all three lists report all workers `Available` coherently.
+    #[cfg(feature = "in-process")]
     #[inline]
-    pub(crate) fn stood(&self, word: u64) -> bool {
-        let standing = self.standing.load(Ordering::Acquire);
-        standing >> 1 == word && standing & 1 == 1
-    }
-
-    /// Asks every worker of the list whether its published state is
-    /// available, under the list's claim, and leaves the answer with
-    /// `word` ([`Self::stands`]). The word was read before the workers are
-    /// asked, so an answer left under it is never newer than it says: a
-    /// state that moves behind a worker's answer moves the process's word
-    /// past it.
-    #[cold]
-    #[inline(never)]
-    fn ask(&self, workers: &[Arc<dyn Worker>], word: u64) -> bool {
-        let Some(_claim) = self.asking.try_lock() else {
-            return false;
-        };
-        let available = workers.iter().all(|worker| worker.published_available());
-        self.standing
-            .store(word << 1 | u64::from(available), Ordering::Release);
-        available
+    pub(crate) fn all_three_stand(&self, second: &Self, third: &Self) -> bool {
+        match (&self.summary, &second.summary, &third.summary) {
+            (Some(a), Some(b), Some(c)) => PoolRoutingSummary::coherent_triple(a, b, c)
+                .is_some_and(|(a, b, c)| {
+                    a.all_available() && b.all_available() && c.all_available()
+                }),
+            (Some(_), None, Some(_)) => second.stands() && self.both_stand(third),
+            (None, Some(_), Some(_)) => self.stands() && second.both_stand(third),
+            _ => self.both_stand(second) && third.stands(),
+        }
     }
 
     /// How many picks ahead of a whole decision leave their pass out
@@ -1791,7 +1769,7 @@ impl PoolRecords {
         );
         // Asked once a list: a list that stands is read for its counts
         // alone.
-        let counted = if REST { None } else { self.counted(workers) };
+        let counted = if REST { None } else { self.counted() };
         // A row at rest carries the copy's counts whatever the request
         // counts: its word names none.
         let of = |source| Standing {
@@ -2030,7 +2008,7 @@ impl PoolRecords {
         let stamps = live.loads.is_some() && live.stamps();
         // Asked once a list, ahead of every row, as the whole write asks:
         // neither loop asks it of a row.
-        match self.counted(workers) {
+        match self.counted() {
             Some(states) => {
                 for &place in places {
                     let at = place as usize;
@@ -2411,21 +2389,31 @@ impl<'a> Singly<'a> {
     /// The writer over `workers`, the list `records` was made from, as
     /// `live` reads them: with the list's rows where they are of the
     /// decision's snapshot, and with its states where the list stands and
-    /// the decision's records do not rest ([`PoolRecords::counted`]). A
-    /// draw's: it asks the list's workers where the process's word moved.
+    /// the decision's records do not rest ([`PoolRecords::counted`]).
     fn new(records: &'a PoolRecords, workers: &'a [Arc<dyn Worker>], live: &'a Live<'a>) -> Self {
-        let states = if live.rest {
+        let states = if live.rest { None } else { records.counted() };
+        Self::with(states, records, workers, live)
+    }
+
+    /// [`Self::new`] where the caller has already checked [`PoolRecords::stands`].
+    #[inline(always)]
+    fn standing(
+        records: &'a PoolRecords,
+        workers: &'a [Arc<dyn Worker>],
+        live: &'a Live<'a>,
+    ) -> Self {
+        let states = if live.rest || records.states.is_empty() {
             None
         } else {
-            records.counted(workers)
+            Some(&*records.states)
         };
         Self::with(states, records, workers, live)
     }
 
     /// [`Self::new`] for the read of one record ([`PoolRecords::read`]):
-    /// with no states of the list, so that no worker is asked whether the
-    /// list stands. The record is read of its worker's object, or written
-    /// ready where the decision's records rest.
+    /// with no states of the list, skipping the summary check. The record is
+    /// read of its worker's object, or written ready where the decision's
+    /// records rest.
     #[inline(always)]
     fn of_one(
         records: &'a PoolRecords,

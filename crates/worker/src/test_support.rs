@@ -41,7 +41,7 @@ use crate::{
     },
     health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
     identity::{
-        basic::{ConnectionMode, Worker, WorkerMetadata},
+        basic::{ConnectionMode, RoutingState, Worker, WorkerMetadata},
         builder,
         error::WorkerResult,
     },
@@ -813,18 +813,34 @@ impl EngineConnector for ScriptedConnector {
 /// observer). Used to exercise fallback paths for non-`BasicWorker`
 /// implementations.
 #[derive(Debug)]
-struct UnobservableWorker {
+struct WrappedWorker {
     inner: Arc<dyn Worker>,
+    hide_runtime_state: bool,
+    reads: Option<Arc<AtomicUsize>>,
 }
 
 /// Wraps `worker` in a [`Worker`] implementation whose
 /// [`Worker::runtime_state`] returns `None`.
 pub fn without_runtime_state(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
-    Arc::new(UnobservableWorker { inner: worker })
+    Arc::new(WrappedWorker {
+        inner: worker,
+        hide_runtime_state: true,
+        reads: None,
+    })
+}
+
+/// Wraps `worker` in a [`Worker`] that counts calls to `published_available`,
+/// `routing_state`, and `load` while delegating to `worker`.
+pub fn count_worker_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> Arc<dyn Worker> {
+    Arc::new(WrappedWorker {
+        inner: worker,
+        hide_runtime_state: false,
+        reads: Some(reads),
+    })
 }
 
 #[async_trait]
-impl Worker for UnobservableWorker {
+impl Worker for WrappedWorker {
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -854,10 +870,38 @@ impl Worker for UnobservableWorker {
     }
 
     fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
-        None
+        (!self.hide_runtime_state)
+            .then(|| self.inner.runtime_state())
+            .flatten()
+    }
+
+    fn routing_state(&self) -> RoutingState {
+        if let Some(reads) = &self.reads {
+            reads.fetch_add(1, Ordering::Relaxed);
+            return self.inner.routing_state();
+        }
+        RoutingState {
+            healthy: self.is_healthy(),
+            can_execute: self.circuit_breaker_can_execute(),
+            load: self.load(),
+            processed: self.processed_requests(),
+            overloaded: self.is_overloaded(),
+            stalled: self.stall_reason().is_some(),
+        }
+    }
+
+    fn published_available(&self) -> bool {
+        if let Some(reads) = &self.reads {
+            reads.fetch_add(1, Ordering::Relaxed);
+            return self.inner.published_available();
+        }
+        false
     }
 
     fn load(&self) -> usize {
+        if let Some(reads) = &self.reads {
+            reads.fetch_add(1, Ordering::Relaxed);
+        }
         self.inner.load()
     }
 
