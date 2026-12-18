@@ -3,7 +3,7 @@ use std::sync::mpsc;
 use serde_json::json;
 
 use super::*;
-use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+use crate::bed::tests::{bed_of, gateway_of, idle_admin, metrics_of, serving, with_admin, writing};
 
 pub(super) fn bed() -> Bed {
     bed_of(&[
@@ -133,7 +133,7 @@ async fn a_stated_load_goes_to_the_workers_admin_api_and_a_refusal_fails_it() {
     let mut bed = bed();
     let load = json!({ "num_waiting_reqs": 8 });
     let client = http::client().unwrap();
-    with_admin(&mut bed, "busy", &serving(|_| json!({})), "http:7002");
+    with_admin(&mut bed, "busy", &idle_admin("http:7002", 0), "http:7002");
     let busy = bed.worker("busy").unwrap().clone();
     bed.state_load(&client, &busy, &load).await.unwrap();
     let refusing = writing(|_| {
@@ -290,13 +290,7 @@ expect: [{ answers: { of: one, status: 200 } }]
 #[tokio::test]
 async fn generated_id_skips_later_sends_explicit_x_request_id() {
     let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
-    let admin = serving(|_| {
-        json!({
-            "workers": [{ "worker": "http:7001", "requests": 2 }],
-            "records": [],
-            "next": 0
-        })
-    });
+    let admin = idle_admin("http:7001", 2);
     with_admin(&mut bed, "a", &admin, "http:7001");
     *gateway_of(&mut bed) = serving(|_| json!({ "ok": true }));
     *metrics_of(&mut bed) = format!(
