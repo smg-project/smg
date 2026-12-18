@@ -1,0 +1,30 @@
+shows: A canary of 100 percent decides every request, and the binding's own profile decides none.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # One after the other, so the canary's turns alternate.
+  - send: { as: all, count: 10 }
+
+expect:
+  - answers:
+      of: all
+      status: 200
+      worker: { a: 5, b: 5 }
+      in_turn: true
+  - received: { a: 5, b: 5 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: next }
+      is: 10
+  # Every pick is next's, so stable made none.
+  - metric:
+      name: smg_worker_selection_total
+      is: 10
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 10

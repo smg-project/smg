@@ -44,7 +44,13 @@ fn a_life_refused_between_two_rows_leaves_the_row_before() {
         .collect();
     let turn = OneLife(&store, std::cell::Cell::new(false));
     assert_eq!(
-        lay(&turn, &Registrant::Control, Precondition::Any, &rows),
+        lay(
+            &turn,
+            &Registrant::Control,
+            Precondition::Any,
+            &rows,
+            |_| Ok(())
+        ),
         Err(MembershipWriteRefused::NotLeading(
             "the term moved".to_owned()
         ))
@@ -102,7 +108,7 @@ fn lay_as(
             state,
         })
         .collect();
-    lay(turn, &Registrant::Control, expect, &rows)
+    lay(turn, &Registrant::Control, expect, &rows, |_| Ok(()))
 }
 
 /// The term is asked ahead of every write, whatever the write makes of

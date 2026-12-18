@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use engine_zmq_adapter::ZmqEngineClient;
+use engine_zmq_adapter::{zmq_handshake_address, ZmqEngineClient};
 
 use crate::{
     ServicerError, DEFAULT_ENGINE_PREFILL_TOKENS_PER_SEC, DEFAULT_ENGINE_SILENCE_TIMEOUT,
@@ -20,13 +20,16 @@ use crate::{
 pub struct ServicerConfig {
     /// `host:port` for the gRPC listener.
     pub bind_address: String,
-    /// `ipc://<path>` base for the data-plane sockets (`<path>-in.sock` and
-    /// `<path>-out.sock`), owned by this process's uid.
+    /// `ipc://<path>` base for same-host data-plane sockets (`<path>-in.sock`
+    /// and `<path>-out.sock`, owned by this process's uid), or
+    /// `tcp://<host>:<port>` for engines spanning hosts (the handshake binds at
+    /// that address and the data plane binds ephemeral ports on `<host>`, so
+    /// `<host>` must be reachable and not a wildcard).
     pub ipc_base_url: String,
     /// `tcp://host:port` the headless engine dials for the handshake, as the
-    /// launcher hands it to the engine. An `ipc://<path>` endpoint is
-    /// accepted too: one per test, so parallel tests never share a probed
-    /// TCP port.
+    /// launcher hands it to the engine. Must match `ipc_base_url` when
+    /// `ipc_base_url` is `tcp://`. An `ipc://<path>` endpoint is accepted too:
+    /// one per test, so parallel tests never share a probed TCP port.
     pub handshake_address: String,
     /// Engines that will dial in: the engine's data-parallel size as the
     /// launcher started it.
@@ -112,10 +115,17 @@ impl ServicerConfig {
         if self.bind_address.rsplit_once(':').is_none() {
             return Err(invalid("bind_address must be host:port"));
         }
-        if !self.ipc_base_url.starts_with("ipc://") {
-            return Err(invalid("ipc_base_url must be ipc://<path>"));
-        }
-        if !self.handshake_address.starts_with("tcp://")
+        if self.ipc_base_url.starts_with("tcp://") {
+            zmq_handshake_address(&self.ipc_base_url, None)
+                .map_err(ServicerError::InvalidConfig)?;
+            if self.handshake_address != self.ipc_base_url {
+                return Err(invalid("handshake_address must match tcp:// ipc_base_url"));
+            }
+        } else if !self.ipc_base_url.starts_with("ipc://") {
+            return Err(invalid(
+                "ipc_base_url must be ipc://<path> or tcp://<host>:<port>",
+            ));
+        } else if !self.handshake_address.starts_with("tcp://")
             && !self.handshake_address.starts_with("ipc://")
         {
             return Err(invalid(

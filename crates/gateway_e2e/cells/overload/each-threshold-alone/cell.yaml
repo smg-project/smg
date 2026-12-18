@@ -1,0 +1,40 @@
+shows: The waiting count and the KV usage each veto a worker alone, the KV usage read as the active usage where a report states one.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Eight waiting requests, the spec's queue limit, and no KV usage.
+  - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a, waiting: 8 }
+  - send: { as: waiting, count: 4 }
+  - state_load: { worker: a, load: { num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: a, waiting: 0 }
+  - send: { as: clear-after-waiting, count: 4 }
+  # A KV usage of 0.8, the spec's KV limit, and one request waiting.
+  - state_load: { worker: a, load: { num_waiting_reqs: 1, token_usage: 0.8 } }
+  - until:
+      report_read: { worker: a, waiting: 1 }
+  - send: { as: usage, count: 4 }
+  # The active usage stands in for the usage where a report states it: a
+  # usage of 0.9 under an active usage of 0.1 vetoes nothing. The waiting
+  # count of two tells this report apart.
+  - state_load: { worker: a, load: { num_waiting_reqs: 2, token_usage: 0.9, active_token_usage: 0.1 } }
+  - until:
+      report_read: { worker: a, waiting: 2 }
+  - send: { as: active-under, count: 4 }
+  - state_load: { worker: a, load: { num_waiting_reqs: 3, token_usage: 0.1, active_token_usage: 0.8 } }
+  - until:
+      report_read: { worker: a, waiting: 3 }
+  - send: { as: active, count: 4 }
+
+expect:
+  - answers: { of: waiting, status: 200, worker: { b: 4 } }
+  - answers: { of: clear-after-waiting, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
+  - answers: { of: usage, status: 200, worker: { b: 4 } }
+  - answers: { of: active-under, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
+  - answers: { of: active, status: 200, worker: { b: 4 } }
+  - received: { a: 4, b: 16 }

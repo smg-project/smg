@@ -1,0 +1,18 @@
+# Each tenant has a binding of its own, and each binding takes only the
+# workers that carry its label: gold the long context, silver the short.
+apiVersion: smg.policy/v1
+view:
+  labels: [max_model_len=65536, max_model_len=32768]
+tenants:
+  "header:gold": {}
+  "header:silver": {}
+profiles:
+  rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*", tenant: "header:gold" }
+    labels: [max_model_len=65536]
+    profile: rr
+  - match: { model: "*", tenant: "header:silver" }
+    labels: [max_model_len=32768]
+    profile: rr

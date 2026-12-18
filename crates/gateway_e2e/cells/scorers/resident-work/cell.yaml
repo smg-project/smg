@@ -1,0 +1,34 @@
+shows: At equal queue cost, resident-work picks the worker with fewer resident tokens even though it has more requests in flight.
+
+workers:
+  - name: a
+  - name: b
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+
+script:
+  - state_load: { worker: a, load: { num_running_reqs: 4, num_resident_tokens: 100000 } }
+  - until:
+      gateway_reads: { worker: a, running: 4, waiting: 0 }
+  # Set b's queue last so every snapshot with it also counts a's tokens.
+  - state_load: { worker: b, load: { num_running_reqs: 4, num_waiting_reqs: 1, num_resident_tokens: 1000 } }
+  - until:
+      gateway_reads: { worker: b, running: 4, waiting: 1 }
+  - send:
+      as: local
+      open: true
+      headers: { x-pin: b }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # Even eleven dispatches at 1,024 tokens each leave b below 100,000.
+  - send: { as: burst, count: 10 }
+
+expect:
+  - answers:
+      of: burst
+      status: 200
+      worker: { b: 10 }
+  - received: { a: 0, b: 11 }
+  # An open request turns off retries, so the gateway streams each body.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: streamed }
+      is: 11

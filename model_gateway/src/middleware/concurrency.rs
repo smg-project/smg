@@ -1,11 +1,4 @@
-//! Per-request concurrency limiting via a token bucket, with optional
-//! queuing for backpressure.
-//!
-//! `AdmissionQueue` caps concurrent waiters at `queue_size`; a request
-//! that finds every slot taken sheds immediately. Waiters park directly
-//! on the token bucket, which serves them in FIFO order. The token rides on
-//! the response body (the edge's one body wrapper, see `edge_body`), so it
-//! is only released after the entire stream has been delivered.
+//! Token bucket admission with optional queuing. Queued request bodies stay unread until admission.
 
 use std::{
     convert::Infallible,
@@ -44,7 +37,6 @@ use crate::{
     server::AppState,
 };
 
-/// Standard error body plus `Retry-After` for admission sheds.
 fn shed_response(status: StatusCode, code: &'static str, message: &'static str) -> Response {
     let mut response = create_error(status, code, message);
     response
@@ -53,10 +45,9 @@ fn shed_response(status: StatusCode, code: &'static str, message: &'static str) 
     response
 }
 
-/// Returns an acquired token when the request is cancelled or the response body is dropped.
+/// Holds a bucket slot until cancellation or until the response body finishes or is dropped.
 pub struct TokenPermit {
     token_bucket: Arc<TokenBucket>,
-    /// Number of tokens to return.
     tokens: f64,
 }
 
@@ -90,17 +81,16 @@ impl Drop for TokenPermit {
             "TokenPermit: request ended, returning {} tokens to bucket",
             self.tokens
         );
-        // Use lock-free sync return - no runtime needed, guaranteed token return
+        // Drop must return the slot synchronously even outside a runtime.
         self.token_bucket.return_tokens_sync(self.tokens);
         Metrics::record_admission_inflight_released();
     }
 }
 
-/// On the response body: every frame passes; the drop returns the token.
+/// Use the default hook so the permit never blocks a frame.
 impl Permit for TokenPermit {}
 
-/// Holds one slot of the queue-depth gauge; drop covers admit, reject, and
-/// request cancellation.
+/// Drop updates queue depth on admission, rejection and cancellation alike.
 struct QueueDepthGuard;
 
 impl QueueDepthGuard {
@@ -116,9 +106,8 @@ impl Drop for QueueDepthGuard {
     }
 }
 
-/// Bounded admission queue: at most `queue_size` requests wait for a token;
-/// the next arrival sheds immediately. FIFO order comes from the token
-/// bucket's waiter queue.
+/// At most `queue_size` requests can wait. The bucket serves waiters in FIFO order.
+/// A full queue rejects new waiters immediately.
 pub struct AdmissionQueue {
     slots: Arc<Semaphore>,
     queue_timeout: Duration,
@@ -133,13 +122,9 @@ impl AdmissionQueue {
     }
 }
 
-/// The legacy admission as a route layer: the token bucket bounds the
-/// requests in flight, the optional queue parks the overflow. A request that
-/// finds a token takes the route's own future, the permit handed to its
-/// response on the way out: no clone of the route service, no boxed future.
-/// The wait for a token is the one path that runs before the route, and the
-/// one that is boxed; a shed for queuing disabled or a full queue is answered
-/// at once, a wait that times out is answered from the boxed path.
+/// The bucket bounds requests in flight. Immediate admission uses the route's own future.
+/// Only queued requests clone the route and box the wait. Without a token, a request that
+/// cannot queue is rejected immediately.
 #[derive(Clone)]
 pub struct ConcurrencyLimitLayer {
     app_state: Arc<AppState>,
@@ -162,10 +147,6 @@ impl<S> Layer<S> for ConcurrencyLimitLayer {
     }
 }
 
-/// The service [`ConcurrencyLimitLayer`] wraps a route in. The token rides
-/// on the response body (the edge's one body wrapper, see `edge_body`), so it
-/// is released only after the entire stream has been delivered; a request
-/// parked at admission keeps its body unread.
 #[derive(Clone)]
 pub struct ConcurrencyLimitService<S> {
     inner: S,
@@ -186,7 +167,6 @@ where
     }
 
     fn call(&mut self, request: Request<Body>) -> Self::Future {
-        // Rate limiting disabled: the route's own future, untouched.
         let Some(token_bucket) = &self.app_state.context.rate_limiter else {
             return ConcurrencyLimitFuture::Through {
                 inner: self.inner.call(request),
@@ -195,9 +175,7 @@ where
         if let Ok(permit) = TokenPermit::try_acquire(Arc::clone(token_bucket), 1.0) {
             debug!("Acquired token immediately");
             Metrics::record_http_rate_limit(metrics_labels::RATE_LIMIT_ALLOWED);
-            // Granted at once: the acceptance stamped at tenant resolution a
-            // moment ago stands (no wait in the queue to leave out, no second
-            // clock read).
+            // Keep tenant resolution's timestamp when there was no queue wait to exclude.
             return ConcurrencyLimitFuture::Admitted {
                 inner: self.inner.call(request),
                 permit: Some(permit),
@@ -212,8 +190,7 @@ where
                 message: "concurrency limit reached and queuing is disabled",
             };
         };
-        // The queue's slot is taken here, before the route is cloned and the
-        // wait boxed: a request a full queue turns away costs neither.
+        // Reserve first so a full queue costs neither a route clone nor a boxed wait.
         let Ok(slot) = Arc::clone(&queue.slots).try_acquire_owned() else {
             warn!("Request queue is full, returning 429");
             Metrics::record_http_rate_limit(metrics_labels::RATE_LIMIT_REJECTED);
@@ -224,8 +201,7 @@ where
                 message: "admission queue is at capacity",
             };
         };
-        // The route service a queued request is handed to is the one that
-        // reported ready, as tower's contract has it; the clone stays here.
+        // Tower requires calling the instance that reported ready. Leave the clone here.
         let clone = self.inner.clone();
         let route = std::mem::replace(&mut self.inner, clone);
         ConcurrencyLimitFuture::Queued {
@@ -240,9 +216,7 @@ where
     }
 }
 
-/// The wait in the admission queue (its slot taken by the caller), then the
-/// route: a wait longer than the queue's timeout sheds. Waiters park on the
-/// token bucket, which serves them in FIFO order.
+/// The caller must reserve a queue slot. A wait that exceeds `queue_timeout` sheds.
 async fn admit_from_queue<S>(
     mut route: S,
     mut request: Request<Body>,
@@ -260,14 +234,11 @@ where
     };
     match permit_result {
         Ok(permit) => {
-            // Free the queue slot before running the request: admitted
-            // requests are bounded by the bucket, not the queue.
+            // Release the slot before routing so admitted requests don't count as waiters.
             drop(slot);
             debug!("Acquired token from queue");
             Metrics::record_http_rate_limit(metrics_labels::RATE_LIMIT_ALLOWED);
-            // The wait for the permit was the admission queue's, bounded by
-            // its own timeout; the bound ahead of worker selection counts
-            // from here.
+            // The limit on waiting before worker selection starts here, excluding queue time.
             restamp_accepted_at(request.extensions_mut());
             let Ok(mut response) = route.call(request).await;
             hand_permit(&mut response, permit);
@@ -286,8 +257,6 @@ where
     }
 }
 
-/// The permit on the response: held until the response body is fully
-/// consumed or dropped, by the edge's one body wrapper.
 fn hand_permit(response: &mut Response, permit: TokenPermit) {
     BodyDuties::hand(response, |duties| {
         duties.permit = Some(Box::new(permit));
@@ -295,19 +264,12 @@ fn hand_permit(response: &mut Response, permit: TokenPermit) {
 }
 
 pin_project! {
-    /// The admission layer's future: the route's own future where a token was
-    /// there (the permit handed to the response when it is ready), the boxed
-    /// wait where it was not, the shed built when it is polled.
     #[project = ConcurrencyLimitProj]
     pub enum ConcurrencyLimitFuture<F> {
-        /// Rate limiting disabled: the route's future as it is.
         Through { #[pin] inner: F },
-        /// A token at once: the route's future, the permit for its response.
         Admitted { #[pin] inner: F, permit: Option<TokenPermit> },
-        /// No token: the wait in the admission queue, then the route.
         Queued { #[pin] inner: BoxFuture<'static, Result<Response, Infallible>> },
-        /// Shed at once (queuing disabled, or the queue full): the answer is
-        /// built when polled.
+        /// Build the rejection only when polled.
         Shed { status: StatusCode, code: &'static str, message: &'static str },
     }
 }

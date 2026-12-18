@@ -1,0 +1,68 @@
+shows: A streamed request held behind a full worker is placed in its turn, its body passed on unread, and answered by that worker.
+
+workers:
+  # One decode pass every 250 ms: a request of 12 output tokens runs 3 seconds.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  - send:
+      as: ahead
+      open: true
+      body: { model: mock-model, max_tokens: 12, messages: [{ role: user, content: hello }] }
+  # The engine's own count, not the worker's report, says the limit is full.
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 1
+  # Not open: the script reads this stream to its end, so it reached the worker.
+  - send:
+      as: streamed
+      body: { model: mock-model, max_tokens: 4, stream: true, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  - answers:
+      of: streamed
+      status: 200
+      worker: { a: 1 }
+      headers:
+        content-type: "text/event-stream"
+  - received: { a: 3 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: passed }
+      is: 1
+  # `ahead` ended, and the held stream took its turn.
+  - metric:
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "0", end: turn }
+      is: 1
+  # `ahead` stays open, which turns the retries off, so every body is
+  # streamed unread: `prime`, `ahead`, then the held stream once placed.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: streamed }
+      is: 3

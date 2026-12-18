@@ -4,37 +4,78 @@
 use std::sync::Arc;
 
 use llm_tokenizer::{
-    stop::{StopSequenceConfig, StopSequenceDecoder},
+    stop::{StopRules, StopSequenceConfig, StopSequenceDecoder},
     traits::Tokenizer,
 };
 use tonic::Status;
 
-/// The string-stop matcher for a request, or `None` when it carries no
-/// string stops. Visible (included-in-output) stops only change the text
-/// the Router trims; the servicer only needs the match itself.
-pub(crate) fn stop_decoder(
-    tokenizer: Option<&Arc<dyn Tokenizer>>,
-    stops: &[String],
+/// A request's string stops, built once: every choice gets a matcher of its
+/// own over them ([`Self::decoder`]). Visible (included-in-output) stops only
+/// change the text the Router trims; the servicer only needs the match itself.
+pub(crate) struct RequestStops {
+    tokenizer: Arc<dyn Tokenizer>,
+    rules: StopRules,
     skip_special_tokens: bool,
-) -> Result<Option<StopSequenceDecoder>, Status> {
-    if stops.is_empty() {
-        return Ok(None);
+}
+
+impl RequestStops {
+    /// The rules of `stops`, or `None` when the request carries no string
+    /// stops.
+    pub(crate) fn new(
+        tokenizer: Option<&Arc<dyn Tokenizer>>,
+        stops: &[String],
+        skip_special_tokens: bool,
+    ) -> Result<Option<Self>, Status> {
+        if stops.is_empty() {
+            return Ok(None);
+        }
+        let Some(tokenizer) = tokenizer else {
+            return Err(Status::failed_precondition(
+                "string `stop` sequences need the model tokenizer, which this servicer could not \
+                 load; start it with a local tokenizer directory",
+            ));
+        };
+        let mut config = StopSequenceConfig::default();
+        for stop in stops {
+            config = config.with_stop_sequence(stop.clone());
+        }
+        #[cfg(test)]
+        RULE_BUILDS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(stops.to_vec());
+        Ok(Some(Self {
+            tokenizer: Arc::clone(tokenizer),
+            rules: StopRules::new(config),
+            skip_special_tokens,
+        }))
     }
-    let Some(tokenizer) = tokenizer else {
-        return Err(Status::failed_precondition(
-            "string `stop` sequences need the model tokenizer, which this servicer could not \
-             load; start it with a local tokenizer directory",
-        ));
-    };
-    let mut config = StopSequenceConfig::default();
-    for stop in stops {
-        config = config.with_stop_sequence(stop.clone());
+
+    /// One choice's matcher: a decode state of its own over the request's
+    /// rules, which it copies, not rebuilds.
+    pub(crate) fn decoder(&self) -> StopSequenceDecoder {
+        StopSequenceDecoder::for_stop_matching_with_rules(
+            Arc::clone(&self.tokenizer),
+            self.rules.clone(),
+            self.skip_special_tokens,
+        )
     }
-    Ok(Some(StopSequenceDecoder::for_stop_matching(
-        Arc::clone(tokenizer),
-        config,
-        skip_special_tokens,
-    )))
+}
+
+/// Every stop list this test binary built rules for, one entry a build: a
+/// case counts its own request's builds by a stop list no other case sends.
+#[cfg(test)]
+static RULE_BUILDS: std::sync::Mutex<Vec<Vec<String>>> = std::sync::Mutex::new(Vec::new());
+
+/// How many times this test binary built the rules of `stops`.
+#[cfg(test)]
+pub(crate) fn rule_builds(stops: &[String]) -> usize {
+    RULE_BUILDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|built| built.as_slice() == stops)
+        .count()
 }
 
 /// One choice's stop matcher: feeds generated tokens to the decoder and

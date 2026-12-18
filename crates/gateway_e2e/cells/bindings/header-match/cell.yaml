@@ -1,0 +1,42 @@
+shows: A binding that matches a header with values takes only the requests whose header equals one of them; the others fall to the next binding.
+
+workers:
+  - name: a
+
+script:
+  # Counts of 1, 2, 4 and 8: a value list that took the wrong values would
+  # move a total.
+  - send:
+      as: gold
+      count: 1
+      headers: { x-tier: gold }
+  - send:
+      as: silver
+      count: 2
+      headers: { x-tier: silver }
+  # A value not listed, and no header at all: both pass over the first
+  # binding.
+  - send:
+      as: bronze
+      count: 4
+      headers: { x-tier: bronze }
+  - send: { as: bare, count: 8 }
+
+expect:
+  - answers: { of: gold, status: 200 }
+  - answers: { of: silver, status: 200 }
+  - answers: { of: bronze, status: 200 }
+  - answers: { of: bare, status: 200 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: listed }
+      is: 3
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: rest }
+      is: 12
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 15

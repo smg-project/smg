@@ -111,13 +111,13 @@ fn probe_lengths_at_three_quarters_load() {
     let mut hit = [0usize; 65];
     let mut miss = [0usize; 65];
     for key in &keys {
-        let home = table.home(key.0);
+        let home = table.home(table.mixed(key.0));
         let found = table.probe(key.0).expect("present");
         hit[(found.wrapping_sub(home) & mask).min(64)] += 1;
     }
     for _ in 0..24_000 {
         let key = rng.next();
-        let home = table.home(key);
+        let home = table.home(table.mixed(key));
         let empty = table.probe(key).expect_err("absent");
         miss[(empty.wrapping_sub(home) & mask).min(64)] += 1;
     }
@@ -159,4 +159,34 @@ fn empty_map_answers_without_slots() {
     assert!(table.insert(SequenceHash(1), at(1)).is_none());
     assert_eq!(table.capacity(), MIN_SLOTS);
     assert_eq!(table.len(), 1);
+}
+
+/// Keys whose product with the multiplier of the unkeyed home slot is small share every top bit
+/// of that product, so they would share one home slot at every table size. Under each of a
+/// fixed set of map words the keyed mix spreads them over the table, and every one stays
+/// findable.
+#[test]
+fn a_home_slot_does_not_follow_from_the_key_alone() {
+    let inv = keyed::cases::inverse(0x9E37_79B9_7F4A_7C15);
+    let keys: Vec<u64> = (1..=512u64).map(|j| j.wrapping_mul(inv)).collect();
+    for word in keyed::cases::words(16) {
+        let mut map = ChainBlockMap {
+            key_xor: word,
+            ..ChainBlockMap::default()
+        };
+        for (index, &key) in keys.iter().enumerate() {
+            assert_eq!(map.insert(SequenceHash(key), at(index as u64)), None);
+        }
+        let homes: std::collections::HashSet<usize> =
+            keys.iter().map(|&key| map.home(map.mixed(key))).collect();
+        assert!(
+            homes.len() * 2 > keys.len(),
+            "{} homes for {} keys",
+            homes.len(),
+            keys.len()
+        );
+        for (index, &key) in keys.iter().enumerate() {
+            assert_eq!(map.get(SequenceHash(key)), Some(at(index as u64)));
+        }
+    }
 }

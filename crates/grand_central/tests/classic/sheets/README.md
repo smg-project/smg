@@ -89,6 +89,7 @@ crates/grand_central/tests/classic/sheets/
   constraint_decider.json
 model_gateway/src/         the gateway's recorders, each a test module beside the code it runs
   policies/classic_rows.rs                                                  power_of_two.json
+  policies/classic_rows/classic_least_load_rows.rs                          least_load.json
   policies/classic_manual_rows.rs                                           manual.json
   policies/classic_prefix_hash_rows.rs                                      prefix_hash.json
   policies/classic_all_vetoed_rows.rs                                       all_vetoed.json
@@ -120,7 +121,9 @@ under `model_gateway/tests/unit/`, and its parent mounts it from there.
 
 ## A sheet
 
-A sheet is one JSON object: `recorded_from` (the commit its recorder ran in), `policy`, and `rows`. A row is a
+A sheet is one JSON object: `recorded_from` (the commit of main its recorder ran on), `policy`, and `rows`. A
+change that gives a recorder new rows runs that recorder on the main under it: the sheet names that main, where
+the recorder does not hold the new rows yet. A row is a
 pool of workers, what a router knows of each one (the requests it holds on it, and the worker's load report or its
 routing keys), one request shape and what the policy picked for it. There are two kinds of row:
 
@@ -155,7 +158,11 @@ gateway's own spelling: the two parts of its balance rule and the interval of it
 prefill workers the policy lists (`prefill`), or regular workers nobody listed (`regular`), which the policy draws
 from. A step is a pick, which workers are ready from here on (`ready`), a prefill worker that registers (`join`: it
 takes the next number, and the policy is handed every listed worker again, as the registration does) or a worker
-that leaves (`leave`). A request carries the row's clock at its placement in milliseconds (`at_ms`) and its size as
+that leaves (`leave`). Two steps more are a worker's update. One takes the row's model from the worker (`unserve`):
+it stays registered, the policy is handed nothing, and its callers offer it no longer. The other gives the model
+back (`serve`): its callers offer it again, behind the model's other workers, and the registry's list of prefill
+workers, which a later `join` hands the policy, keeps the worker's place.
+A request carries the row's clock at its placement in milliseconds (`at_ms`) and its size as
 the policy reads it: the count of its token ids (`tokens`), else the characters of its text (`text`), else zero,
 with the workers an earlier attempt `tried`. An answer is the worker's number: its place in the row's first listing,
 or the number it joined under. The policy reads two clocks, and the recorder stands for both. The window dates each
@@ -361,13 +368,14 @@ pool, which is the pool's order and no rule of the policy.
 
 - **pair row:** a prefill pool and a decode pool, with what each worker offers a partner as the gateway derives it
   from the worker's registration (its runtime, an operator's protocol, the KV transport, the engine version, the KV
-  layout facts) and the pairing key the gateway names the worker's group by. For each of the gateway's two pair
-  wires and each of its three pairing modes the row records the verdict on every prefill and decode (the component
-  the pair is refused on, or none), each prefill's partners by index in the decode pool, and the refusal the gateway
-  reports when no pair is left. Nothing in a row draws: the recorder builds each row twice and stops if the two
-  builds differ, so a pair row is the same in every recording of one commit and replays whole or not at all. The
-  replay holds a row's refusal to the row's own keys and verdicts, which replay against the crate: the crate keeps no
-  refusal of its own.
+  layout facts) and the pairing key the gateway names the worker's group by. A worker that states a prepared-input
+  contract has it under `prepared`; the field is left out for a worker that states none. For each of the gateway's
+  two pair wires and each of its three pairing modes the row records the verdict on every prefill and decode (the
+  component the pair is refused on, or none), each prefill's partners by index in the decode pool, and the refusal
+  the gateway reports when no pair is left. Nothing in a row draws: the recorder builds each row twice and stops if
+  the two builds differ, so a pair row is the same in every recording of one commit and replays whole or not at all.
+  The replay holds a row's refusal to the row's own keys and verdicts, which replay against the crate: the crate
+  keeps no refusal of its own.
 
 `overload.json` holds a fourth kind, which picks nothing either:
 
@@ -474,11 +482,12 @@ directory. The sha256 is of the file as committed.
 
 | sheet | policy | recorded from (commit) | rows | sha256 | recorder |
 |---|---|---|---|---|---|
-| `power_of_two.json` | power of two, under each of its four load metrics | `1b141d03b5ca9097f54f0ebc4b95d72e810a62c3` | 44: 24 sequence, 20 drawn | `602e1fe790cc5368ad05de2297b6e482b7a8893704ee448699ec467df9e0d87c` | `classic_rows.rs` |
+| `power_of_two.json` | power of two, under each of its four load metrics | `7b281d51c3970c29bbd040dd318e3aa50d4c540d` | 44: 24 sequence, 20 drawn | `d1410a107ca5d9ebbd700af5097e46d3a0f5964957b98b9c654e7ba25296290e` | `classic_rows.rs` |
+| `least_load.json` | least load, by its tally of sends: what the requests sent to a worker since its last report weigh, held or ended, behind a report that omits them or shows them, by their size, beside another queue and a faster worker; two rows past the 8,192 sends the tally keeps one by one | `7b281d51c3970c29bbd040dd318e3aa50d4c540d` | 10: 10 sequence, 0 drawn | `f25b635d0de20a5f1da978c4f4540e425ffffa69c7702d5d12aa148890c84483` | `classic_least_load_rows.rs` |
 | `manual.json` | manual, under each of its assignment modes | `1b141d03b5ca9097f54f0ebc4b95d72e810a62c3` | 14: 9 sequence, 5 drawn | `d34189025a50a7a31f925c632ce1964a09dac0baab89370e6e87c5c842db9a5a` | `classic_manual_rows.rs` |
 | `prefix_hash.json` | prefix hash: a key from a prompt's prefix, from a routing key and from nothing; the load bound and where a passed key goes; how deep the key reads; the boundaries a prompt is keyed at and the hand-down between their workers | `d92647556e91a3601ef647f12ae5784df2080dc3` | 47: 31 sequence, 16 drawn | `7f64bde829f86aed7615d46a82332eaa4cd55b0cdbf1fff59ef1163b59679296` | `classic_prefix_hash_rows.rs` |
 | `all_vetoed.json` | every policy, over a pool whose every usable worker is over its overload thresholds or doubted by the liveness tracker; a routing key under consistent hashing whose own worker is over them or doubted; a pool behind open circuit breakers | `342e02185362a5f7fc3b1c2faff76e15233b3ae2` | 104: 98 sequence, 6 drawn | `c0d252e295e893e49490172a4a8db218d3800c9c4e684481653261670e015e9f` | `classic_all_vetoed_rows.rs` |
-| `pair_index.json` | the prefill and decode pair index, on both pair wires under each pairing mode | `64ff5a437b5007af5079f0492b46f4e5a712b66f` | 23 pair rows | `383783a8a28bdc3d0753111fbb84df4be2713fe332b448938b9cb75f44dec694` | `classic_pair_rows.rs` |
+| `pair_index.json` | the prefill and decode pair index, on both pair wires under each pairing mode; workers that state a prepared-input contract, another or none | `7b5a2d3dfde8ac24adc01c9a3ad84e39c487f49f` | 31 pair rows | `b6355a4204d2587b2408b0cf55932c16a3c4fef304d08eeb80ab40a9ee063a54` | `classic_pair_rows.rs` |
 | `encode_pair.json` | a request with encode items: the pair, the encoders offered and each item's encoder | `2142b16e83d8fff75dd16c478bb460a24dbb2ed4` | 75: 75 sequence, 0 drawn | `ecc5dcb2549b24e83ee08abd4f661d6d54e58abc9e1a81b777945820c0a5a9bc` | `classic_encode_pair_rows.rs` |
 | `pair_select.json` | the placement of a prefill and decode pair: each side under its policy, a side over its overload thresholds or doubted whole, a decode's rooms, the prefill admission's bound, the least-loaded default's own rules, a role with no worker | `4ba2a6431357be5411a2383cdc4916b41471d722` | 40: 23 sequence, 17 drawn | `bd8426316ae7337ede82b5a931c1d00cd9dee1aca22c528278f32b2671846eb8` | `classic_pair_select_rows.rs` |
 | `pair_bound.json` | the placement of a pair behind the prefill admission's bound: every prefill at its bound with no decode ready, the prefill at its bound with the only open partner, a decode pool over its thresholds or doubted on every worker, with shedding on and off, a prefill with room and an open partner | `7526c6664e4916620fad715f204d35968568e3ee` | 8: 8 sequence, 0 drawn | `a0af115d810052da2c48dc44fdb4bb5961a6c8e24dfb189f5cbdf0714d7ed426` | `classic_pair_bound_rows.rs` |
@@ -487,7 +496,7 @@ directory. The sha256 is of the file as committed.
 | `pair_sticky.json` | the routing-key override on the two sides of a pair: a key's pair and its two pins, a key from a request's id, a key's turns and retries, a key seen first under the map's modes, each side's cap, each side's pinned worker down and the worker placed next down in its turn, a pinned decode that is no partner of the new prefill, a retry, a side under the hash policy | `0a3b3bfdf5b4a5789fc5b4b7e4ee216f84996318` | 25: 24 sequence, 1 drawn | `a5a522ce1d715fb25c0220e8d7f197e81dc9105e48893d76a8b3262541518994` | `classic_pair_sticky_rows.rs` |
 | `sticky_families.json` | the routing-key override on one key in a gateway of many routers: a key's single request and its pair under their own pins, its token count under the single request's, a key from a single request's id, a token count beside the single request and apart from the pair's prefill, a prefill's one count of the key, a single worker's cap, a single worker and a prefill down, a key seen first under the map's modes | `670e901da5fa6592a748534ef9c52c40753ff733` | 14: 13 sequence, 1 drawn | `1cad6b998e945ba9da0ad3a49d4415167b9c71d2c2489fcbba090edf5165fc86` | `classic_sticky_families_rows.rs` |
 | `overload.json` | the overload verdict of one worker: the gateway's thresholds and the worker's own, a poll's answer, a poll with no report, a pushed record, an eviction | `436f0c8c5725b0a408b990003d76eaddc72c4be4` | 25 verdict rows | `29c10ee8876e53d23a824a3b7bd0481efd118e8ac5a0d2822477729f6e21283a` | `classic_overload_rows.rs` |
-| `bucket.json` | bucket: a size's range and its worker, the hand-down when that worker is not offered, the two parts of the balance rule, the window a booking leaves, the adjustment's cut, a worker that joins or leaves, a pool nobody listed | `d92647556e91a3601ef647f12ae5784df2080dc3` | 19: 18 sequence, 1 drawn | `71a533017809566486335bb9f212ea49712a833bbe5ebcbde7c5d6319ee764e4` | `classic_bucket_rows.rs` |
+| `bucket.json` | bucket: a size's range and its worker, the hand-down when that worker is not offered, the two parts of the balance rule, the window a booking leaves, the adjustment's cut, a worker that joins or leaves, a worker an update takes off its model and gives back, a model whose workers all left, a pool nobody listed | `972991f5a960b3161eef854921aefb27cd661b29` | 23: 22 sequence, 1 drawn | `ce0afcbbb54ba0de47db0c39d98c98c02a72f3ce1c428093f8266565ff311209` | `classic_bucket_rows.rs` |
 | `minimum_tokens.json` | the minimum-tokens rank of one worker: a poll's answer, a rank it omits, an answer with no token capacity or no entry, a failed poll, an eviction, a worker that stands for one rank, used tokens beside context tokens | `615542c4c69bb28fb3cb3e9e4ee29a8e2be0a7bc` | 18: 18 sequence, 0 drawn | `1ab41e023fa4f9b507860655a3d917aee68686479d09eaa3b1e9cf8e71d56139` | `classic_minimum_tokens_rows.rs` |
 | `sticky_rank.json` | the rank of a sticky key on one grouped worker under hash placement: a key's rank, a request with no key, a worker of one engine or of no count, the ranks a connection places a pin on, how the keys keep and spread | `615542c4c69bb28fb3cb3e9e4ee29a8e2be0a7bc` | 8: 6 sequence, 2 drawn | `d8663087d143cb6d8f46777b2abf6b38e16153fb738c33240c8c7473c86805af` | `classic_sticky_rank_rows.rs` |
 | `retry_wire.json` | the wire of a retry: the runtime and the transport its retained plan was built for, a wire whose workers are down or over their thresholds, a wire no worker is on | `a4935a5acd15151641b1988e234016a95fd172da` | 8 demand rows | `5ab9e99211e10b2fd8e0d3fd8400fe207cfc9adc8e7b1603dd13c70177d7128c` | `classic_hard_demand_rows.rs` |
@@ -516,6 +525,7 @@ The overload and minimum-tokens sheets' recorders are tests of the worker crate:
 | sheet | test path |
 |---|---|
 | `power_of_two.json` | `policies::classic_rows` |
+| `least_load.json` | `classic_rows::classic_least_load_rows` |
 | `manual.json` | `policies::classic_manual_rows` |
 | `prefix_hash.json` | `policies::classic_prefix_hash_rows` |
 | `all_vetoed.json` | `policies::classic_all_vetoed_rows` |
@@ -604,8 +614,11 @@ A limit is a recorded row the replay does not decide as recorded, with the reaso
 fails once the reason no longer holds.
 
 - `power_of_two.json`: none. All 44 rows replay.
+- `least_load.json`: none. All 10 rows replay, two of them past the 8,192 sends a tally keeps one by one. No
+  row records the far bound: a rank with 49,152 folded sends folds no more and lets go the oldest sends
+  outside its folds, where the gateway counts on.
 - `all_vetoed.json`: none. All 104 rows replay.
-- `pair_index.json`: none. All 23 rows replay.
+- `pair_index.json`: none. All 31 rows replay.
 - `encode_pair.json`: all 75 rows replay. In the twenty-six that place items by consistent hashing a key's
   encoder is not held to the recorded one on the engine's own ring: two rings place no key alike. There the replay
   holds each key to the encoders it was offered, equal keys to one encoder and the chunks of a spread to an encoder
@@ -668,7 +681,13 @@ fails once the reason no longer holds.
   outside the key (`the-last-token-of-a-prompt-under-256-tokens-is-in-the-key`), and a request under one block has
   no key and is placed as one with nothing to hash, on the fewest requests
   (`a-ten-token-prompt-keeps-its-key-s-worker-over-the-fewest-requests`). The other 45 rows replay.
-- `bucket.json`: none. All 19 rows replay.
+- `bucket.json`: one row is decided apart, and the replay names it with the outcome the crate gives. The gateway
+  lists a worker in a model's bucket at a registration alone. A worker that serves its model again behind a
+  registration it missed is offered by its callers, and the gateway places no size on it until another worker
+  registers. The crate lists it at the first decision whose view shows it, behind the others, and splits the sizes
+  evenly again (`a-worker-away-at-a-registration-is-listed-no-longer`). The other 22 rows replay. The replay
+  reports a `join` to the engine as a host in process reports a registration, and an `unserve` as the model that
+  left the worker's id.
 - `cache_aware.json`: one row is decided apart, and the replay names it with the outcome the crate gives. Under
   the uncached credit the gateway books a remainder for a pick among the deepest holders its count gate keeps,
   and the whole prompt for every other pick. The crate counts a send by what its worker holds of the prompt,
@@ -732,5 +751,6 @@ fails once the reason no longer holds.
   The rule of every row takes a worker of each pool. The sheet records no rule that takes no worker of a
   pool, no request held to a wire, and no worker over its thresholds.
 - `context_window.json`: every row replays.
-- `constraint_decider.json`: owed whole. No module replays this sheet yet, and the replay names it as owed
-  until the change that brings its module.
+- `constraint_decider.json`: every row replays. A worker states its decoding class as a number, and a retry
+  demands its first worker's number. The gateway judges overload over every ready worker of the pool, whatever the
+  engine's reason. So a retry whose class alone is over its thresholds is unavailable where shedding is on.

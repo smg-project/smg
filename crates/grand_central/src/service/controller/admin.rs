@@ -40,7 +40,7 @@ pub struct Version {
 }
 
 /// This build's version.
-pub const VERSION: Version = Version {
+pub(crate) const VERSION: Version = Version {
     name: "smg-grand-central",
     version: env!("CARGO_PKG_VERSION"),
     protocol: PROTOCOL_PACKAGE,
@@ -56,7 +56,8 @@ pub(crate) struct Admin {
     /// The decide call's counts, rendered with the metrics.
     pub(crate) decides: Arc<DecideStats>,
     /// The store, whose counts the metrics render reads, and its engine's
-    /// shadow counts with them.
+    /// shadow counts with them. The page ends with the series that engine
+    /// keeps itself.
     pub(crate) store: Arc<MemoryStore>,
     /// The reader of the members outside the standing generation's lists,
     /// `engines` then `zones`: the holder of the rows counts them at each
@@ -83,19 +84,22 @@ async fn liveness() -> Response {
 
 async fn readiness(AxumState(admin): AxumState<Admin>) -> Response {
     let state = admin.readiness.state();
-    if state.is_ready() {
+    let (status, mut body) = if state.is_ready() {
         (
             StatusCode::OK,
-            Json(json!({ "status": "ready", "role": state.as_str() })),
+            json!({ "status": "ready", "role": state.as_str() }),
         )
-            .into_response()
     } else {
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "status": "not ready", "reason": state.as_str() })),
+            json!({ "status": "not ready", "reason": state.as_str() }),
         )
-            .into_response()
+    };
+    let count = admin.metrics.settings_mismatches();
+    if count != 0 {
+        body["settings_mismatches"] = count.into();
     }
+    (status, Json(body)).into_response()
 }
 
 async fn version() -> Json<Version> {
@@ -103,12 +107,8 @@ async fn version() -> Json<Version> {
 }
 
 async fn metrics(AxumState(admin): AxumState<Admin>) -> Response {
-    (
-        [(
-            header::CONTENT_TYPE,
-            "text/plain; version=0.0.4; charset=utf-8",
-        )],
-        admin.metrics.render(
+    let start = admin.metrics.start_scrape(move |metrics| {
+        let mut page = metrics.render(
             || admin.readiness.sample(),
             &(admin.loads)(),
             &admin.decides,
@@ -117,7 +117,25 @@ async fn metrics(AxumState(admin): AxumState<Admin>) -> Response {
                 outside: (admin.outside)(),
                 shadows: Some(&admin.store),
             },
-        ),
+        );
+        // Only the store's engine holds the admission families and host count.
+        admin
+            .store
+            .deciding(|world| world.applied().render_series(&mut page));
+        page
+    });
+    let Some(render) = start.await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(page) = render.await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        page,
     )
         .into_response()
 }

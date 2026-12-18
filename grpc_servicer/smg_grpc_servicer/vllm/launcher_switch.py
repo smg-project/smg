@@ -160,6 +160,7 @@ def with_servicer_switch(
             SERVICER_IMPL_ENV,
             configure_logging,
             default_kv_events_config,
+            engine_handshake_ports,
             require_python_media_mode,
             serve_rust,
             servicer_impl_source,
@@ -181,8 +182,11 @@ def with_servicer_switch(
             # builds the engine from it, so SubscribeKvEvents relays the
             # events a cache-aware router routes by (the rule, the opt-out
             # and the log line of `RustLauncher.serve`); a host with no free
-            # block of ports is refused here as on the Rust path.
-            if default_kv_events_config(args) is not None:
+            # block of ports is refused here as on the Rust path. The
+            # publishers' ports are drawn clear of the TCP engine handshake
+            # vLLM's frontend binds after the draw too; the gRPC port is
+            # kept clear by the draw itself.
+            if default_kv_events_config(args, exclude=engine_handshake_ports(args)) is not None:
                 configure_logging()
                 announce_kv_events_default("vLLM", KV_EVENTS_ENV, logger)
         except ServicerConfigError as error:

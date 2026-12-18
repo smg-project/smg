@@ -1,5 +1,5 @@
 {
-  "recorded_from": "64ff5a437b5007af5079f0492b46f4e5a712b66f",
+  "recorded_from": "7b5a2d3dfde8ac24adc01c9a3ad84e39c487f49f",
   "policy": "pair-index",
   "rows": [
     {
@@ -3831,6 +3831,1447 @@
                 2,
                 3,
                 4
+              ]
+            ],
+            "refusal": null
+          }
+        }
+      }
+    },
+    {
+      "name": "pair-a-prepared-contract-pairs-with-its-own-alone",
+      "prefills": [
+        {
+          "runtime": "sglang",
+          "protocol": null,
+          "prepared": "one",
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "sglang/nixl/?+prepared=one"
+        },
+        {
+          "runtime": "sglang",
+          "protocol": null,
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "sglang/nixl/?"
+        }
+      ],
+      "decodes": [
+        {
+          "runtime": "sglang",
+          "protocol": null,
+          "prepared": "one",
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "sglang/nixl/?+prepared=one"
+        },
+        {
+          "runtime": "sglang",
+          "protocol": null,
+          "prepared": "two",
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "sglang/nixl/?+prepared=two"
+        },
+        {
+          "runtime": "sglang",
+          "protocol": null,
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "sglang/nixl/?"
+        }
+      ],
+      "outcome": {
+        "grpc": {
+          "strict": {
+            "verdicts": [
+              [
+                null,
+                "prepared_input",
+                "prepared_input"
+              ],
+              [
+                "prepared_input",
+                "prepared_input",
+                null
+              ]
+            ],
+            "partners": [
+              [
+                0
+              ],
+              [
+                2
+              ]
+            ],
+            "refusal": null
+          },
+          "lenient": {
+            "verdicts": [
+              [
+                null,
+                "prepared_input",
+                "prepared_input"
+              ],
+              [
+                "prepared_input",
+                "prepared_input",
+                null
+              ]
+            ],
+            "partners": [
+              [
+                0
+              ],
+              [
+                2
+              ]
+            ],
+            "refusal": null
+          },
+          "off": {
+            "verdicts": [
+              [
+                null,
+                "prepared_input",
+                "prepared_input"
+              ],
+              [
+                "prepared_input",
+                "prepared_input",
+                null
+              ]
+            ],
+            "partners": [
+              [
+                0
+              ],
+              [
+                2
+              ]
+            ],
+            "refusal": null
+          }
+        },
+        "http": {
+          "strict": {
+            "verdicts": [
+              [
+                null,
+                "prepared_input",
+                "prepared_input"
+              ],
+              [
+                "prepared_input",
+                "prepared_input",
+                null
+              ]
+            ],
+            "partners": [
+              [
+                0
+              ],
+              [
+                2
+              ]
+            ],
+            "refusal": null
+          },
+          "lenient": {
+            "verdicts": [
+              [
+                null,
+                "prepared_input",
+                "prepared_input"
+              ],
+              [
+                "prepared_input",
+                "prepared_input",
+                null
+              ]
+            ],
+            "partners": [
+              [
+                0
+              ],
+              [
+                2
+              ]
+            ],
+            "refusal": null
+          },
+          "off": {
+            "verdicts": [
+              [
+                null,
+                "prepared_input",
+                "prepared_input"
+              ],
+              [
+                "prepared_input",
+                "prepared_input",
+                null
+              ]
+            ],
+            "partners": [
+              [
+                0
+              ],
+              [
+                2
+              ]
+            ],
+            "refusal": null
+          }
+        }
+      }
+    },
+    {
+      "name": "pair-a-blank-prepared-contract-states-none",
+      "prefills": [
+        {
+          "runtime": "sglang",
+          "protocol": null,
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "sglang/nixl/?"
+        }
+      ],
+      "decodes": [
+        {
+          "runtime": "sglang",
+          "protocol": null,
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "sglang/nixl/?"
+        },
+        {
+          "runtime": "sglang",
+          "protocol": null,
+          "prepared": "one",
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "sglang/nixl/?+prepared=one"
+        }
+      ],
+      "outcome": {
+        "grpc": {
+          "strict": {
+            "verdicts": [
+              [
+                null,
+                "prepared_input"
+              ]
+            ],
+            "partners": [
+              [
+                0
+              ]
+            ],
+            "refusal": null
+          },
+          "lenient": {
+            "verdicts": [
+              [
+                null,
+                "prepared_input"
+              ]
+            ],
+            "partners": [
+              [
+                0
+              ]
+            ],
+            "refusal": null
+          },
+          "off": {
+            "verdicts": [
+              [
+                null,
+                "prepared_input"
+              ]
+            ],
+            "partners": [
+              [
+                0
+              ]
+            ],
+            "refusal": null
+          }
+        },
+        "http": {
+          "strict": {
+            "verdicts": [
+              [
+                null,
+                "prepared_input"
+              ]
+            ],
+            "partners": [
+              [
+                0
+              ]
+            ],
+            "refusal": null
+          },
+          "lenient": {
+            "verdicts": [
+              [
+                null,
+                "prepared_input"
+              ]
+            ],
+            "partners": [
+              [
+                0
+              ]
+            ],
+            "refusal": null
+          },
+          "off": {
+            "verdicts": [
+              [
+                null,
+                "prepared_input"
+              ]
+            ],
+            "partners": [
+              [
+                0
+              ]
+            ],
+            "refusal": null
+          }
+        }
+      }
+    },
+    {
+      "name": "pair-two-prepared-contracts-are-refused-in-every-mode",
+      "prefills": [
+        {
+          "runtime": "sglang",
+          "protocol": null,
+          "prepared": "one",
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "sglang/nixl/?+prepared=one"
+        }
+      ],
+      "decodes": [
+        {
+          "runtime": "sglang",
+          "protocol": null,
+          "prepared": "two",
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "sglang/nixl/?+prepared=two"
+        }
+      ],
+      "outcome": {
+        "grpc": {
+          "strict": {
+            "verdicts": [
+              [
+                "prepared_input"
+              ]
+            ],
+            "partners": [
+              []
+            ],
+            "refusal": {
+              "prefill": [
+                "sglang/nixl/?+prepared=one"
+              ],
+              "decode": [
+                "sglang/nixl/?+prepared=two"
+              ],
+              "mismatches": [
+                "prepared_input"
+              ]
+            }
+          },
+          "lenient": {
+            "verdicts": [
+              [
+                "prepared_input"
+              ]
+            ],
+            "partners": [
+              []
+            ],
+            "refusal": {
+              "prefill": [
+                "sglang/nixl/?+prepared=one"
+              ],
+              "decode": [
+                "sglang/nixl/?+prepared=two"
+              ],
+              "mismatches": [
+                "prepared_input"
+              ]
+            }
+          },
+          "off": {
+            "verdicts": [
+              [
+                "prepared_input"
+              ]
+            ],
+            "partners": [
+              []
+            ],
+            "refusal": {
+              "prefill": [
+                "sglang/nixl/?+prepared=one"
+              ],
+              "decode": [
+                "sglang/nixl/?+prepared=two"
+              ],
+              "mismatches": [
+                "prepared_input"
+              ]
+            }
+          }
+        },
+        "http": {
+          "strict": {
+            "verdicts": [
+              [
+                "prepared_input"
+              ]
+            ],
+            "partners": [
+              []
+            ],
+            "refusal": {
+              "prefill": [
+                "sglang/nixl/?+prepared=one"
+              ],
+              "decode": [
+                "sglang/nixl/?+prepared=two"
+              ],
+              "mismatches": [
+                "prepared_input"
+              ]
+            }
+          },
+          "lenient": {
+            "verdicts": [
+              [
+                "prepared_input"
+              ]
+            ],
+            "partners": [
+              []
+            ],
+            "refusal": {
+              "prefill": [
+                "sglang/nixl/?+prepared=one"
+              ],
+              "decode": [
+                "sglang/nixl/?+prepared=two"
+              ],
+              "mismatches": [
+                "prepared_input"
+              ]
+            }
+          },
+          "off": {
+            "verdicts": [
+              [
+                "prepared_input"
+              ]
+            ],
+            "partners": [
+              []
+            ],
+            "refusal": {
+              "prefill": [
+                "sglang/nixl/?+prepared=one"
+              ],
+              "decode": [
+                "sglang/nixl/?+prepared=two"
+              ],
+              "mismatches": [
+                "prepared_input"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "pair-equal-prepared-contracts-leave-the-mode-its-checks",
+      "prefills": [
+        {
+          "runtime": "vllm",
+          "protocol": null,
+          "prepared": "one",
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "vllm/nixl/?+prepared=one"
+        }
+      ],
+      "decodes": [
+        {
+          "runtime": "vllm",
+          "protocol": null,
+          "prepared": "one",
+          "transport": "mooncake",
+          "version": null,
+          "kv_layout": [],
+          "key": "vllm/mooncake/?+prepared=one"
+        },
+        {
+          "runtime": "vllm",
+          "protocol": null,
+          "prepared": "one",
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "vllm/nixl/?+prepared=one"
+        }
+      ],
+      "outcome": {
+        "grpc": {
+          "strict": {
+            "verdicts": [
+              [
+                "transport",
+                null
+              ]
+            ],
+            "partners": [
+              [
+                1
+              ]
+            ],
+            "refusal": null
+          },
+          "lenient": {
+            "verdicts": [
+              [
+                "transport",
+                null
+              ]
+            ],
+            "partners": [
+              [
+                1
+              ]
+            ],
+            "refusal": null
+          },
+          "off": {
+            "verdicts": [
+              [
+                null,
+                null
+              ]
+            ],
+            "partners": [
+              [
+                0,
+                1
+              ]
+            ],
+            "refusal": null
+          }
+        },
+        "http": {
+          "strict": {
+            "verdicts": [
+              [
+                "transport",
+                null
+              ]
+            ],
+            "partners": [
+              [
+                1
+              ]
+            ],
+            "refusal": null
+          },
+          "lenient": {
+            "verdicts": [
+              [
+                "transport",
+                null
+              ]
+            ],
+            "partners": [
+              [
+                1
+              ]
+            ],
+            "refusal": null
+          },
+          "off": {
+            "verdicts": [
+              [
+                null,
+                null
+              ]
+            ],
+            "partners": [
+              [
+                0,
+                1
+              ]
+            ],
+            "refusal": null
+          }
+        }
+      }
+    },
+    {
+      "name": "pair-a-prepared-contract-is-judged-before-the-protocol",
+      "prefills": [
+        {
+          "runtime": "vllm",
+          "protocol": "blue",
+          "prepared": "one",
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "blue+prepared=one"
+        }
+      ],
+      "decodes": [
+        {
+          "runtime": "vllm",
+          "protocol": "blue",
+          "prepared": "two",
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "blue+prepared=two"
+        },
+        {
+          "runtime": "vllm",
+          "protocol": "blue",
+          "prepared": "one",
+          "transport": "mooncake",
+          "version": null,
+          "kv_layout": [],
+          "key": "blue+prepared=one"
+        },
+        {
+          "runtime": "vllm",
+          "protocol": "red",
+          "prepared": "one",
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "red+prepared=one"
+        }
+      ],
+      "outcome": {
+        "grpc": {
+          "strict": {
+            "verdicts": [
+              [
+                "prepared_input",
+                null,
+                "pairing_protocol"
+              ]
+            ],
+            "partners": [
+              [
+                1
+              ]
+            ],
+            "refusal": null
+          },
+          "lenient": {
+            "verdicts": [
+              [
+                "prepared_input",
+                null,
+                "pairing_protocol"
+              ]
+            ],
+            "partners": [
+              [
+                1
+              ]
+            ],
+            "refusal": null
+          },
+          "off": {
+            "verdicts": [
+              [
+                "prepared_input",
+                null,
+                null
+              ]
+            ],
+            "partners": [
+              [
+                1,
+                2
+              ]
+            ],
+            "refusal": null
+          }
+        },
+        "http": {
+          "strict": {
+            "verdicts": [
+              [
+                "prepared_input",
+                null,
+                "pairing_protocol"
+              ]
+            ],
+            "partners": [
+              [
+                1
+              ]
+            ],
+            "refusal": null
+          },
+          "lenient": {
+            "verdicts": [
+              [
+                "prepared_input",
+                null,
+                "pairing_protocol"
+              ]
+            ],
+            "partners": [
+              [
+                1
+              ]
+            ],
+            "refusal": null
+          },
+          "off": {
+            "verdicts": [
+              [
+                "prepared_input",
+                null,
+                null
+              ]
+            ],
+            "partners": [
+              [
+                1,
+                2
+              ]
+            ],
+            "refusal": null
+          }
+        }
+      }
+    },
+    {
+      "name": "pair-the-wire-is-judged-before-a-prepared-contract",
+      "prefills": [
+        {
+          "runtime": "vllm",
+          "protocol": null,
+          "prepared": "one",
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "vllm/nixl/?+prepared=one"
+        }
+      ],
+      "decodes": [
+        {
+          "runtime": "sglang",
+          "protocol": null,
+          "prepared": "two",
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "sglang/nixl/?+prepared=two"
+        },
+        {
+          "runtime": "sglang",
+          "protocol": null,
+          "prepared": "one",
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "sglang/nixl/?+prepared=one"
+        }
+      ],
+      "outcome": {
+        "grpc": {
+          "strict": {
+            "verdicts": [
+              [
+                "runtime",
+                "runtime"
+              ]
+            ],
+            "partners": [
+              []
+            ],
+            "refusal": {
+              "prefill": [
+                "vllm/nixl/?+prepared=one"
+              ],
+              "decode": [
+                "sglang/nixl/?+prepared=one",
+                "sglang/nixl/?+prepared=two"
+              ],
+              "mismatches": [
+                "runtime"
+              ]
+            }
+          },
+          "lenient": {
+            "verdicts": [
+              [
+                "runtime",
+                "runtime"
+              ]
+            ],
+            "partners": [
+              []
+            ],
+            "refusal": {
+              "prefill": [
+                "vllm/nixl/?+prepared=one"
+              ],
+              "decode": [
+                "sglang/nixl/?+prepared=one",
+                "sglang/nixl/?+prepared=two"
+              ],
+              "mismatches": [
+                "runtime"
+              ]
+            }
+          },
+          "off": {
+            "verdicts": [
+              [
+                "runtime",
+                "runtime"
+              ]
+            ],
+            "partners": [
+              []
+            ],
+            "refusal": {
+              "prefill": [
+                "vllm/nixl/?+prepared=one"
+              ],
+              "decode": [
+                "sglang/nixl/?+prepared=one",
+                "sglang/nixl/?+prepared=two"
+              ],
+              "mismatches": [
+                "runtime"
+              ]
+            }
+          }
+        },
+        "http": {
+          "strict": {
+            "verdicts": [
+              [
+                "prepared_input",
+                "runtime"
+              ]
+            ],
+            "partners": [
+              []
+            ],
+            "refusal": {
+              "prefill": [
+                "vllm/nixl/?+prepared=one"
+              ],
+              "decode": [
+                "sglang/nixl/?+prepared=one",
+                "sglang/nixl/?+prepared=two"
+              ],
+              "mismatches": [
+                "prepared_input",
+                "runtime"
+              ]
+            }
+          },
+          "lenient": {
+            "verdicts": [
+              [
+                "prepared_input",
+                "runtime"
+              ]
+            ],
+            "partners": [
+              []
+            ],
+            "refusal": {
+              "prefill": [
+                "vllm/nixl/?+prepared=one"
+              ],
+              "decode": [
+                "sglang/nixl/?+prepared=one",
+                "sglang/nixl/?+prepared=two"
+              ],
+              "mismatches": [
+                "prepared_input",
+                "runtime"
+              ]
+            }
+          },
+          "off": {
+            "verdicts": [
+              [
+                "prepared_input",
+                null
+              ]
+            ],
+            "partners": [
+              [
+                1
+              ]
+            ],
+            "refusal": null
+          }
+        }
+      }
+    },
+    {
+      "name": "pair-a-key-names-a-prepared-contract-by-twelve-bytes",
+      "prefills": [
+        {
+          "runtime": "sglang",
+          "protocol": null,
+          "prepared": "abcdefghijkl-one",
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "sglang/nixl/?+prepared=abcdefghijkl"
+        }
+      ],
+      "decodes": [
+        {
+          "runtime": "sglang",
+          "protocol": null,
+          "prepared": "abcdefghijkl-two",
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "sglang/nixl/?+prepared=abcdefghijkl"
+        },
+        {
+          "runtime": "sglang",
+          "protocol": null,
+          "prepared": "abcdefghijkl-one",
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "sglang/nixl/?+prepared=abcdefghijkl"
+        },
+        {
+          "runtime": "sglang",
+          "protocol": null,
+          "prepared": "aééééééé",
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "sglang/nixl/?+prepared=aééééé"
+        }
+      ],
+      "outcome": {
+        "grpc": {
+          "strict": {
+            "verdicts": [
+              [
+                "prepared_input",
+                null,
+                "prepared_input"
+              ]
+            ],
+            "partners": [
+              [
+                1
+              ]
+            ],
+            "refusal": null
+          },
+          "lenient": {
+            "verdicts": [
+              [
+                "prepared_input",
+                null,
+                "prepared_input"
+              ]
+            ],
+            "partners": [
+              [
+                1
+              ]
+            ],
+            "refusal": null
+          },
+          "off": {
+            "verdicts": [
+              [
+                "prepared_input",
+                null,
+                "prepared_input"
+              ]
+            ],
+            "partners": [
+              [
+                1
+              ]
+            ],
+            "refusal": null
+          }
+        },
+        "http": {
+          "strict": {
+            "verdicts": [
+              [
+                "prepared_input",
+                null,
+                "prepared_input"
+              ]
+            ],
+            "partners": [
+              [
+                1
+              ]
+            ],
+            "refusal": null
+          },
+          "lenient": {
+            "verdicts": [
+              [
+                "prepared_input",
+                null,
+                "prepared_input"
+              ]
+            ],
+            "partners": [
+              [
+                1
+              ]
+            ],
+            "refusal": null
+          },
+          "off": {
+            "verdicts": [
+              [
+                "prepared_input",
+                null,
+                "prepared_input"
+              ]
+            ],
+            "partners": [
+              [
+                1
+              ]
+            ],
+            "refusal": null
+          }
+        }
+      }
+    },
+    {
+      "name": "pair-prepared-contracts-list-apart",
+      "prefills": [
+        {
+          "runtime": "sglang",
+          "protocol": null,
+          "prepared": "one",
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "sglang/nixl/?+prepared=one"
+        },
+        {
+          "runtime": "sglang",
+          "protocol": null,
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "sglang/nixl/?"
+        },
+        {
+          "runtime": "sglang",
+          "protocol": null,
+          "prepared": "two",
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "sglang/nixl/?+prepared=two"
+        },
+        {
+          "runtime": "sglang",
+          "protocol": null,
+          "prepared": "one",
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "sglang/nixl/?+prepared=one"
+        }
+      ],
+      "decodes": [
+        {
+          "runtime": "sglang",
+          "protocol": null,
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "sglang/nixl/?"
+        },
+        {
+          "runtime": "sglang",
+          "protocol": null,
+          "prepared": "one",
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "sglang/nixl/?+prepared=one"
+        },
+        {
+          "runtime": "sglang",
+          "protocol": null,
+          "prepared": "two",
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "sglang/nixl/?+prepared=two"
+        },
+        {
+          "runtime": "sglang",
+          "protocol": null,
+          "prepared": "one",
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "sglang/nixl/?+prepared=one"
+        },
+        {
+          "runtime": "sglang",
+          "protocol": null,
+          "transport": "nixl",
+          "version": null,
+          "kv_layout": [],
+          "key": "sglang/nixl/?"
+        }
+      ],
+      "outcome": {
+        "grpc": {
+          "strict": {
+            "verdicts": [
+              [
+                "prepared_input",
+                null,
+                "prepared_input",
+                null,
+                "prepared_input"
+              ],
+              [
+                null,
+                "prepared_input",
+                "prepared_input",
+                "prepared_input",
+                null
+              ],
+              [
+                "prepared_input",
+                "prepared_input",
+                null,
+                "prepared_input",
+                "prepared_input"
+              ],
+              [
+                "prepared_input",
+                null,
+                "prepared_input",
+                null,
+                "prepared_input"
+              ]
+            ],
+            "partners": [
+              [
+                1,
+                3
+              ],
+              [
+                0,
+                4
+              ],
+              [
+                2
+              ],
+              [
+                1,
+                3
+              ]
+            ],
+            "refusal": null
+          },
+          "lenient": {
+            "verdicts": [
+              [
+                "prepared_input",
+                null,
+                "prepared_input",
+                null,
+                "prepared_input"
+              ],
+              [
+                null,
+                "prepared_input",
+                "prepared_input",
+                "prepared_input",
+                null
+              ],
+              [
+                "prepared_input",
+                "prepared_input",
+                null,
+                "prepared_input",
+                "prepared_input"
+              ],
+              [
+                "prepared_input",
+                null,
+                "prepared_input",
+                null,
+                "prepared_input"
+              ]
+            ],
+            "partners": [
+              [
+                1,
+                3
+              ],
+              [
+                0,
+                4
+              ],
+              [
+                2
+              ],
+              [
+                1,
+                3
+              ]
+            ],
+            "refusal": null
+          },
+          "off": {
+            "verdicts": [
+              [
+                "prepared_input",
+                null,
+                "prepared_input",
+                null,
+                "prepared_input"
+              ],
+              [
+                null,
+                "prepared_input",
+                "prepared_input",
+                "prepared_input",
+                null
+              ],
+              [
+                "prepared_input",
+                "prepared_input",
+                null,
+                "prepared_input",
+                "prepared_input"
+              ],
+              [
+                "prepared_input",
+                null,
+                "prepared_input",
+                null,
+                "prepared_input"
+              ]
+            ],
+            "partners": [
+              [
+                1,
+                3
+              ],
+              [
+                0,
+                4
+              ],
+              [
+                2
+              ],
+              [
+                1,
+                3
+              ]
+            ],
+            "refusal": null
+          }
+        },
+        "http": {
+          "strict": {
+            "verdicts": [
+              [
+                "prepared_input",
+                null,
+                "prepared_input",
+                null,
+                "prepared_input"
+              ],
+              [
+                null,
+                "prepared_input",
+                "prepared_input",
+                "prepared_input",
+                null
+              ],
+              [
+                "prepared_input",
+                "prepared_input",
+                null,
+                "prepared_input",
+                "prepared_input"
+              ],
+              [
+                "prepared_input",
+                null,
+                "prepared_input",
+                null,
+                "prepared_input"
+              ]
+            ],
+            "partners": [
+              [
+                1,
+                3
+              ],
+              [
+                0,
+                4
+              ],
+              [
+                2
+              ],
+              [
+                1,
+                3
+              ]
+            ],
+            "refusal": null
+          },
+          "lenient": {
+            "verdicts": [
+              [
+                "prepared_input",
+                null,
+                "prepared_input",
+                null,
+                "prepared_input"
+              ],
+              [
+                null,
+                "prepared_input",
+                "prepared_input",
+                "prepared_input",
+                null
+              ],
+              [
+                "prepared_input",
+                "prepared_input",
+                null,
+                "prepared_input",
+                "prepared_input"
+              ],
+              [
+                "prepared_input",
+                null,
+                "prepared_input",
+                null,
+                "prepared_input"
+              ]
+            ],
+            "partners": [
+              [
+                1,
+                3
+              ],
+              [
+                0,
+                4
+              ],
+              [
+                2
+              ],
+              [
+                1,
+                3
+              ]
+            ],
+            "refusal": null
+          },
+          "off": {
+            "verdicts": [
+              [
+                "prepared_input",
+                null,
+                "prepared_input",
+                null,
+                "prepared_input"
+              ],
+              [
+                null,
+                "prepared_input",
+                "prepared_input",
+                "prepared_input",
+                null
+              ],
+              [
+                "prepared_input",
+                "prepared_input",
+                null,
+                "prepared_input",
+                "prepared_input"
+              ],
+              [
+                "prepared_input",
+                null,
+                "prepared_input",
+                null,
+                "prepared_input"
+              ]
+            ],
+            "partners": [
+              [
+                1,
+                3
+              ],
+              [
+                0,
+                4
+              ],
+              [
+                2
+              ],
+              [
+                1,
+                3
               ]
             ],
             "refusal": null

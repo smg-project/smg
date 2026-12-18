@@ -111,8 +111,7 @@ mod tests {
         vec![json!({"role": "user", "content": "Hi"}), assistant]
     }
 
-    /// What the gateway rendered for a continued message before: the other
-    /// messages with a generation prompt, then the message's text.
+    /// The other messages with a generation prompt, then the message's text.
     fn prompt_then_text(template: &str, messages: &[Value], text: &str) -> String {
         let (_, head) = messages.split_last().unwrap();
         render(template, head, true, false, None).unwrap() + text
@@ -199,9 +198,8 @@ mod tests {
         );
     }
 
-    /// Where transformers raises (the text never reaches the prompt, or there is
-    /// no text to continue) the text follows the generation prompt, as it did
-    /// before continuation was rendered by the template.
+    /// Where transformers raises (the text never reaches the prompt, or there is no text to
+    /// continue) the text follows the generation prompt.
     #[test]
     fn appends_after_the_generation_prompt_where_transformers_raises() {
         let prefill = chat(json!({"content": "language English"}));
@@ -230,10 +228,8 @@ mod tests {
         assert!(both.is_err());
     }
 
-    /// Only the text can follow the generation prompt, so where the template
-    /// cannot continue a message that also has reasoning, the message is
-    /// refused (transformers raises for each of these) rather than continued
-    /// without its reasoning.
+    /// A message with reasoning that the template cannot continue is refused (transformers raises
+    /// for each) rather than continued without it, since only the text can follow the prompt.
     #[test]
     fn refuses_to_drop_the_reasoning_where_only_the_text_could_follow() {
         for (template, assistant) in [
@@ -258,7 +254,7 @@ mod tests {
                 "{rendered:?}"
             );
         }
-        // An empty reasoning has nothing to lose: the text follows as before.
+        // An empty reasoning has nothing to lose: the text follows the generation prompt.
         let messages = chat(json!({"content": "language English", "reasoning_content": ""}));
         assert_eq!(
             continue_final(NO_ASSISTANT_TURNS, &messages),
@@ -266,12 +262,8 @@ mod tests {
         );
     }
 
-    /// The prompt is cut only at the final message's own marker, right after
-    /// its text. An earlier message with the marker's words and that text
-    /// does not change that: where the template leaves the final message out
-    /// or changes its text, the text follows the generation prompt, as it does
-    /// without that earlier message. transformers instead cuts inside the
-    /// earlier message, or after the changed text.
+    /// The prompt is cut only at the final message's own marker, right after its text; an earlier
+    /// message with the marker's words and that text does not move the cut.
     #[test]
     fn an_earlier_message_does_not_take_the_cut() {
         let quoting = |user: &str, assistant: &str| {
@@ -282,6 +274,9 @@ mod tests {
         };
         let user = "Say language English CONTINUE_FINAL_MESSAGE_TAG_ or language English \
                     CONTINUE_FINAL_MESSAGE_TAG back";
+        // Where the template leaves the final message out or changes its text, the text follows
+        // the generation prompt; transformers cuts inside the earlier message or after the changed
+        // text.
         let messages = quoting(user, "language English");
         assert_eq!(
             continue_final(NO_ASSISTANT_TURNS, &messages),
@@ -303,10 +298,8 @@ mod tests {
         );
     }
 
-    /// A tokenizer with a Jinja template declares native continuation and
-    /// continues through its template when asked to, and says whether it did:
-    /// where the template cannot continue the message, the text follows the
-    /// generation prompt instead.
+    /// A tokenizer with a Jinja template declares native continuation, continues through it when
+    /// asked, and says whether it did; where the template cannot, the text follows the prompt.
     #[test]
     fn a_jinja_tokenizer_continues_through_its_template() {
         let dir = TempDir::new().unwrap();

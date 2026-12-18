@@ -616,6 +616,9 @@ pub(crate) struct ImageWireFacts {
     /// workers in the pools mix runtimes, or has none there, keeps the frame
     /// as decoded, which is the behaviour before this policy existed.
     pub(crate) transparency: TransparencyPolicy,
+    /// The one runtime of those workers, under the same rule; `None` for
+    /// mixed runtimes or none: the configs then stand as loaded.
+    pub(crate) runtime: Option<RuntimeType>,
 }
 
 /// [`ImageWireFacts`] for a request to `model_id` over `pools`.
@@ -692,6 +695,7 @@ fn image_wire_facts_over(
         transparency: runtime
             .flatten()
             .map_or(TransparencyPolicy::KeepAlpha, runtime_transparency_policy),
+        runtime: runtime.flatten(),
     }
 }
 

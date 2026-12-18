@@ -4641,21 +4641,28 @@ impl GenerationRequest for ResponsesRequest {
         Some(self.model.as_str())
     }
 
+    /// The worker renders `instructions` as the system message ahead of
+    /// `input`, so the text starts with them, as a chat request's starts with
+    /// its system message: two requests that share instructions share a prefix.
     fn extract_text_for_routing(&self) -> String {
+        let mut result = String::with_capacity(256);
+        let mut has_parts = false;
+
+        let mut append_text = |text: &str| {
+            if has_parts {
+                result.push(' ');
+            }
+            has_parts = true;
+            result.push_str(text);
+        };
+
+        if let Some(instructions) = self.instructions.as_deref().filter(|s| !s.is_empty()) {
+            append_text(instructions);
+        }
+
         match &self.input {
-            ResponseInput::Text(text) => text.clone(),
+            ResponseInput::Text(text) => append_text(text),
             ResponseInput::Items(items) => {
-                let mut result = String::with_capacity(256);
-                let mut has_parts = false;
-
-                let mut append_text = |text: &str| {
-                    if has_parts {
-                        result.push(' ');
-                    }
-                    has_parts = true;
-                    result.push_str(text);
-                };
-
                 for item in items {
                     match item {
                         ResponseInputOutputItem::Message { content, .. } => content
@@ -4711,10 +4718,10 @@ impl GenerationRequest for ResponsesRequest {
                         | ResponseInputOutputItem::ProgramOutput { .. } => {}
                     }
                 }
-
-                result
             }
         }
+
+        result
     }
 }
 
@@ -7157,6 +7164,38 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(text.extract_text_for_routing(), "plain");
+    }
+
+    /// The instructions lead the routing text, as the worker renders them
+    /// ahead of the input; empty instructions add nothing.
+    #[test]
+    fn routing_text_starts_with_the_instructions() {
+        let text = ResponsesRequest {
+            instructions: Some("You are terse.".to_string()),
+            input: ResponseInput::Text("hi".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(text.extract_text_for_routing(), "You are terse. hi");
+        assert_eq!(text.routing_text(), "You are terse. hi");
+
+        let items = ResponsesRequest {
+            instructions: Some("You are terse.".to_string()),
+            input: ResponseInput::Items(vec![ResponseInputOutputItem::SimpleInputMessage {
+                content: StringOrContentParts::String("hi".to_string()),
+                role: "user".to_string(),
+                r#type: None,
+                phase: None,
+            }]),
+            ..Default::default()
+        };
+        assert_eq!(items.extract_text_for_routing(), "You are terse. hi");
+
+        let empty = ResponsesRequest {
+            instructions: Some(String::new()),
+            input: ResponseInput::Text("hi".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(empty.extract_text_for_routing(), "hi");
     }
 
     /// Text-only content takes the text parts and refuses any other part,

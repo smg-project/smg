@@ -18,40 +18,63 @@ use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, Wo
 
 use super::{
     data::{WorkerKind, WorkerRegistrationWorkflowData},
-    host::{require_host, WorkflowHost},
+    host::{is_pool_tls_superseded, require_host, WorkflowHost, POOL_TLS_SUPERSEDED},
     model_list::ModelsResponse,
-    reach::{grpc_health_answer, http_base_url},
+    reach::{grpc_health_answer_guarded, http_base_url},
     registration::DETECT_RUNTIME_STEP,
     runtimes::{listed, runtime_of_owner, HttpRuntime, GRPC_DETECTION_ORDER, HTTP_RUNTIMES},
 };
 use crate::{
-    connection::engine::EngineConnector,
+    connection::{
+        backend_tls::PoolTlsPolicyGuard, engine::EngineConnector,
+        http_client::STALE_POOL_TLS_POLICY,
+    },
     identity::{
         basic::{ConnectionMode, RuntimeType},
-        endpoint::{grpc_base_url, Endpoint},
+        endpoint::Endpoint,
+        metadata::http_route_url,
     },
+    worker::EngineDial,
 };
+
+fn ensure_policy_current(policy_guard: Option<&PoolTlsPolicyGuard>) -> Result<(), String> {
+    if policy_guard.is_some_and(|guard| !guard.is_current()) {
+        return Err(format!("{STALE_POOL_TLS_POLICY} ({POOL_TLS_SUPERSEDED})"));
+    }
+    Ok(())
+}
 
 // ─── gRPC runtime detection ────────────────────────────────────────────────
 
-/// Detect a gRPC worker's runtime by asking each runtime's health service in
-/// turn, through `connector`, in the order of [`GRPC_DETECTION_ORDER`].
-///
-/// A runtime that answers its health RPC identifies itself whatever the
-/// answer says about the engine: an engine still loading, or draining, is
-/// that runtime all the same. Whether the engine is healthy enough to admit
-/// is the connection-mode detection's question, asked before this step.
+/// [`detect_grpc_runtime_with`] with no key.
+#[cfg(test)]
 async fn detect_grpc_runtime(
     connector: &dyn EngineConnector,
     url: &str,
     timeout_secs: u64,
+    policy_guard: Option<&PoolTlsPolicyGuard>,
 ) -> Result<RuntimeType, String> {
-    let grpc_url = grpc_base_url(url);
+    let dial = EngineDial::default().with_policy_guard(policy_guard.cloned());
+    detect_grpc_runtime_with(connector, url, timeout_secs, &dial).await
+}
+
+/// Ask the health services in [`GRPC_DETECTION_ORDER`] with the worker's key.
+/// Even an engine still loading or draining identifies its runtime by answering.
+/// Connection detection already checked whether the engine was healthy.
+async fn detect_grpc_runtime_with(
+    connector: &dyn EngineConnector,
+    url: &str,
+    timeout_secs: u64,
+    dial: &EngineDial,
+) -> Result<RuntimeType, String> {
+    dial.check_grpc(url)?;
     let mut errors = Vec::new();
 
     for runtime in GRPC_DETECTION_ORDER {
-        match grpc_health_answer(connector, &grpc_url, timeout_secs, runtime).await {
+        let answer = grpc_health_answer_guarded(connector, url, timeout_secs, runtime, dial);
+        match answer.await {
             Ok(_) => return Ok(runtime),
+            Err(error) if error.contains(POOL_TLS_SUPERSEDED) => return Err(error),
             Err(error) => errors.push(format!("{runtime}: {error}")),
         }
     }
@@ -86,7 +109,7 @@ async fn probe_models_endpoint(
     client: &Client,
     api_key: Option<&str>,
 ) -> ModelsProbe {
-    let models_url = format!("{}/v1/models", http_base_url(url));
+    let models_url = http_route_url(&http_base_url(url), "/v1/models");
     // The address as the probe's failures name it: a userinfo in it masked
     // (they end in the step's failure message and its lines).
     let shown = Endpoint::redacted_str(&models_url);
@@ -138,7 +161,7 @@ async fn probe_path(
     client: &Client,
     api_key: Option<&str>,
 ) -> Result<(), String> {
-    let probe_url = format!("{}{path}", http_base_url(url));
+    let probe_url = http_route_url(&http_base_url(url), path);
 
     let mut req = client
         .get(&probe_url)
@@ -176,7 +199,9 @@ async fn detect_http_runtime(
     timeout_secs: u64,
     client: &Client,
     api_key: Option<&str>,
+    policy_guard: Option<&PoolTlsPolicyGuard>,
 ) -> Result<RuntimeType, String> {
+    ensure_policy_current(policy_guard)?;
     // Strategy 1: /v1/models owned_by
     let models_probe = probe_models_endpoint(url, timeout_secs, client, api_key).await;
     match &models_probe {
@@ -197,6 +222,11 @@ async fn detect_http_runtime(
             );
         }
     }
+
+    // Re-check before Strategy 2 fallback probes so a pool policy update that
+    // arrived while `/v1/models` was in flight cannot send additional probes
+    // (including bearer credentials) over a superseded client or plaintext.
+    ensure_policy_current(policy_guard)?;
 
     // Strategy 2: probe every row's path in parallel. A later row's path is
     // not its runtime's alone: an earlier row's runtime may serve it too. So
@@ -325,21 +355,32 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
 
         let detected = match connection_mode {
             ConnectionMode::Http => {
-                let client = context.data.http_client(DETECT_RUNTIME_STEP)?;
-                detect_http_runtime(&config.url, timeout, &client, config.api_key.as_deref())
-                    .await
-                    .map_err(|e| WorkflowError::StepFailed {
-                        step_id: StepId::new(DETECT_RUNTIME_STEP),
-                        message: format!(
-                            "HTTP backend detection failed for {}: {}",
-                            Endpoint::redacted_str(&config.url),
-                            e
-                        ),
-                    })?
+                let (client, request_base_url, policy_guard) =
+                    context.data.http_target_with_guard(DETECT_RUNTIME_STEP)?;
+                let request_url = request_base_url.as_deref().unwrap_or(&config.url);
+                detect_http_runtime(
+                    request_url,
+                    timeout,
+                    &client,
+                    config.api_key.as_deref(),
+                    policy_guard.as_ref(),
+                )
+                .await
+                .map_err(|e| WorkflowError::StepFailed {
+                    step_id: StepId::new(DETECT_RUNTIME_STEP),
+                    message: format!(
+                        "HTTP backend detection failed for {}: {}",
+                        Endpoint::redacted_str(&config.url),
+                        e
+                    ),
+                })?
             }
             ConnectionMode::Grpc => {
+                let policy_guard = context.data.check_pool_tls_guard(DETECT_RUNTIME_STEP)?;
                 let connector = host.engine_connector();
-                detect_grpc_runtime(connector.as_ref(), &config.url, timeout)
+                let dial =
+                    EngineDial::for_key(config.api_key.as_deref()).with_policy_guard(policy_guard);
+                detect_grpc_runtime_with(connector.as_ref(), &config.url, timeout, &dial)
                     .await
                     .map_err(|e| WorkflowError::StepFailed {
                         step_id: StepId::new(DETECT_RUNTIME_STEP),
@@ -371,6 +412,10 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
         );
         context.data.detected_runtime_type = Some(detected.to_string());
         Ok(StepResult::Success)
+    }
+
+    fn is_retryable(&self, error: &WorkflowError) -> bool {
+        !is_pool_tls_superseded(error)
     }
 }
 

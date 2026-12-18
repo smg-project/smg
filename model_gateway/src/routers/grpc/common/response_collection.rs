@@ -295,17 +295,23 @@ fn stream_failed(
     if let Some(response) = status.constraint_failure_response() {
         return response;
     }
+    if let Some(response) = status.constraint_refusal_response() {
+        return response;
+    }
     match (rendezvous, side) {
         (Some(rendezvous), _) => status.to_http_error(
             "pd_rendezvous_failed",
             format!(
                 "{worker_name} stream failed: {}; {rendezvous}",
-                status.message()
+                status.client_message()
             ),
         ),
         (None, Some(side)) if !is_request_timeout(status) => {
-            let mut response =
-                side.answer(SidePhase::Stream, status.http_status(), status.message());
+            let mut response = side.answer(
+                SidePhase::Stream,
+                status.http_status(),
+                status.client_message(),
+            );
             // An answer above the receive bound is as large from any
             // worker: final, as `to_http_error` makes it for a single one.
             if is_receive_bound_refusal(status) {
@@ -318,7 +324,7 @@ fn stream_failed(
         // timeout cut: `to_http_error` gives that timeout its one answer.
         (None, _) => status.to_http_error(
             "worker_stream_failed",
-            format!("{worker_name} stream failed: {}", status.message()),
+            format!("{worker_name} stream failed: {}", status.client_message()),
         ),
     }
 }

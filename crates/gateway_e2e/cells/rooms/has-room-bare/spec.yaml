@@ -1,0 +1,8 @@
+# Bare, has-room reads its host's bit for a room in a decode's running
+# window. A worker that answers a request alone has no such window: the
+# gateway leaves the bit open on every worker.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [has-room]
+    pick: round-robin

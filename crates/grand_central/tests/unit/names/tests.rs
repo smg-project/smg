@@ -1,18 +1,5 @@
 use super::intern;
 
-thread_local! {
-    /// How many names this thread asked [`intern`] for: a case reads it
-    /// around a call to show that the call takes no name from the table,
-    /// and so not the table's lock.
-    pub(crate) static ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-
-    /// Whether this thread's asks for a name's number find the numbers
-    /// spent: a case sets it around the build of an engine, to hold what a
-    /// request that names a profile with no number is answered.
-    #[cfg(feature = "in-process")]
-    pub(crate) static SPENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 #[test]
 fn a_name_is_interned_once() {
     let a = intern("plugin-a");

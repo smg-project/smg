@@ -1,6 +1,4 @@
-//! Shared streaming machinery: the per-request token accounting the dialects
-//! accumulate, the mapped-stream trait, the merged per-choice stream and the
-//! request deadline that ends it.
+//! Shared ZMQ stream mapping, token accounting and request deadlines.
 
 use std::{
     future::Future,
@@ -20,45 +18,29 @@ use crate::{
     trtllm::TrtllmGenerateStream, vllm::VllmGenerateStream,
 };
 
-/// Streaming generate output over ZMQ, presented as vLLM-proto
-/// `GenerateResponse`. One sub-stream per fanned-out engine request (n>1);
-/// they are polled together and yield as ready (interleaved), each tagging its
-/// responses with its choice `index`. The merged stream ends when every sub
-/// has delivered its terminal `Complete`. Dropping it before that aborts all
-/// still-running engine-side sub-requests, so no explicit abort or
-/// `mark_completed` is required. Which variant is active is fixed by the
-/// backend protocol chosen at connect time. A request deadline
-/// (`Self::with_deadline`) ends a stream still waiting on the engine the
-/// same way from the inside.
+/// One engine request per choice, using the dialect selected at connect time.
+/// Responses use the vLLM proto and carry the choice index. For `n > 1` they interleave
+/// as ready. Normal completion follows every choice's terminal `Complete`.
+/// Dropping the stream early tries to abort outstanding requests without an explicit
+/// abort or `mark_completed`. A configured request deadline can also end a waiting stream.
 pub struct ZmqGenerateStream {
     subs: SubStreams,
-    /// The request's deadline and its timer, when the connection bounds its
-    /// requests (see [`Self::with_deadline`]).
     deadline: Option<StreamDeadline>,
 }
 
-/// The merged per-choice sub-streams of one dialect.
 enum SubStreams {
-    /// vLLM EngineCore outputs.
     Vllm(Subs<VllmGenerateStream>),
-    /// TokenSpeed outputs.
     TokenSpeed(Subs<TokenSpeedGenerateStream>),
-    /// SGLang outputs.
     Sglang(Subs<SglangGenerateStream>),
-    /// TensorRT-LLM outputs (the shim's slim records).
+    /// TensorRT-LLM uses the shim's slim records.
     Trtllm(Subs<TrtllmGenerateStream>),
 }
 
-/// The subs of one request: the one sub of a request without fan-out, polled
-/// directly, or the `SelectAll` merge of an `n > 1` fan-out. The merge
-/// re-queues a sub behind every item it yields (a task node allocated and the
-/// sub moved out and back in per output), which a single sub never needs. The
-/// one sub is boxed once at the start (a dialect stream is about 1 KB) so the
-/// merged stream, and every wrapper holding it, stays the size it was.
+/// Poll a single stream directly to avoid `SelectAll` allocating a task node and
+/// moving the stream on each requeue. Box it once so its roughly 1 KB stays out
+/// of the merged stream and its wrappers.
 enum Subs<S> {
-    /// The one sub of a request without fan-out; `None` once it ended.
     One(Option<Box<S>>),
-    /// The `n > 1` fan-out, polled together and yielding as ready.
     Many(SelectAll<S>),
 }
 
@@ -71,8 +53,7 @@ impl<S: Stream + Unpin> Subs<S> {
         }
     }
 
-    /// The next item of the subs still open; `None` once every sub ended
-    /// (and on every poll after that).
+    /// After all subs end, every further poll must also return `None`.
     fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<S::Item>> {
         match self {
             Self::One(sub) => {
@@ -89,7 +70,6 @@ impl<S: Stream + Unpin> Subs<S> {
         }
     }
 
-    /// `id` of every sub still open.
     fn ids<'a>(&'a self, id: fn(&'a S) -> &'a str) -> Vec<&'a str> {
         match self {
             Self::One(sub) => sub.as_deref().into_iter().map(id).collect(),
@@ -97,7 +77,6 @@ impl<S: Stream + Unpin> Subs<S> {
         }
     }
 
-    /// Drop every sub still open.
     fn clear(&mut self) {
         match self {
             Self::One(sub) => *sub = None,
@@ -119,7 +98,6 @@ impl SubStreams {
         }
     }
 
-    /// The engine-side request ids of the subs still open.
     fn request_ids(&self) -> Vec<&str> {
         match self {
             Self::Vllm(subs) => subs.ids(VllmGenerateStream::request_id),
@@ -129,7 +107,6 @@ impl SubStreams {
         }
     }
 
-    /// Drop every sub still open, which aborts its engine-side request.
     fn clear(&mut self) {
         match self {
             Self::Vllm(subs) => subs.clear(),
@@ -140,9 +117,8 @@ impl SubStreams {
     }
 }
 
-/// The deadline of one generate request on the wire: the connection's request
-/// timeout, counted from the request's dispatch (see
-/// [`ZmqEngineClient::set_request_timeout`](crate::ZmqEngineClient::set_request_timeout)).
+/// [Request timeout](crate::ZmqEngineClient::set_request_timeout) measured from dispatch.
+/// Messages do not reset it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RequestDeadline {
     at: Instant,
@@ -150,16 +126,14 @@ pub(crate) struct RequestDeadline {
 }
 
 impl RequestDeadline {
-    /// The deadline `timeout` from now; one the clock cannot add never passes.
+    /// If the clock would overflow, use a one-year fallback.
     pub(crate) fn after(timeout: Duration) -> Self {
         let now = Instant::now();
         let at = now.checked_add(timeout).unwrap_or_else(|| far_future(now));
         Self { at, timeout }
     }
 
-    /// The status the stream ends with when the deadline passes: a
-    /// `DEADLINE_EXCEEDED` of the frontend's own, which the gateway answers
-    /// as it answers a worker's timeout (504, the stream's error event).
+    /// The gateway handles this frontend timeout like a worker timeout (504 or a stream error).
     fn status(self) -> tonic::Status {
         tonic::Status::deadline_exceeded(format!(
             "request timed out after {:?}: the engine did not finish it within the request timeout",
@@ -168,15 +142,11 @@ impl RequestDeadline {
     }
 }
 
-/// An instant the clock cannot reach: a deadline that never passes.
 fn far_future(now: Instant) -> Instant {
-    // tokio's timers reach about two years ahead; a longer sleep is clamped
-    // there, which is as never as this needs.
+    // Keep the fallback within Tokio's roughly two-year timer range.
     now + Duration::from_secs(365 * 24 * 60 * 60)
 }
 
-/// A stream's armed deadline; disarmed at the cut and at the stream's own
-/// end.
 struct StreamDeadline {
     deadline: RequestDeadline,
     sleep: Pin<Box<Sleep>>,
@@ -206,14 +176,10 @@ impl ZmqGenerateStream {
         }
     }
 
-    /// Bound the stream by the request's `deadline`, when there is one: a
-    /// stream still waiting on the engine at the deadline ends there (a
-    /// message the engine has already delivered is read first, as under
-    /// `tokio::time::timeout`), every sub still open is dropped, which aborts
-    /// its engine-side request at once rather than when the reader lets go of
-    /// the stream, and the reader meets the deadline's status, then the end.
-    /// A stream that ended before the deadline is out of its reach. `None`
-    /// leaves the stream unbounded.
+    /// `None` leaves the stream unbounded. Ready messages and end-of-stream take priority
+    /// over the deadline, as with `tokio::time::timeout`. Only a pending stream times out.
+    /// On timeout, drop all open subs to request cancellation while the reader still holds
+    /// the stream. Yield `DEADLINE_EXCEEDED` once, then end.
     #[must_use]
     pub(crate) fn with_deadline(mut self, deadline: Option<RequestDeadline>) -> Self {
         self.deadline = deadline.map(|deadline| StreamDeadline {
@@ -223,7 +189,6 @@ impl ZmqGenerateStream {
         self
     }
 
-    /// Next vLLM-proto response, or `None` when the stream ends.
     pub async fn next(&mut self) -> Option<Result<vllm::GenerateResponse, tonic::Status>> {
         futures::future::poll_fn(|cx| self.poll_next(cx)).await
     }
@@ -232,10 +197,7 @@ impl ZmqGenerateStream {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<vllm::GenerateResponse, tonic::Status>>> {
-        // The engine's messages first: one already delivered is read even at
-        // the deadline, and a stream whose subs all ended is out of the
-        // timer's reach. Only a stream that has to wait reads the timer,
-        // whose waker sees to the poll when the engine sends nothing at all.
+        // Poll the timer to register a wakeup even if the engine stays silent.
         match self.subs.poll_next(cx) {
             Poll::Pending => {}
             ready @ Poll::Ready(_) => {
@@ -257,16 +219,12 @@ impl ZmqGenerateStream {
             timeout = ?deadline.timeout,
             "Request timed out: the engine did not finish it within the request timeout; aborting it on the engine"
         );
-        // The cut: the subs go (each one's drop aborts its engine-side
-        // request), the timer with them; the empty merge is the end from
-        // here on.
         self.subs.clear();
         self.deadline = None;
         Poll::Ready(Some(Err(deadline.status())))
     }
 
-    /// No-op: the ZMQ stream aborts natively on drop, so there is nothing to
-    /// mark. Present for parity with the tonic abort-on-drop streams.
+    /// No-op for tonic API compatibility.
     #[expect(
         clippy::unused_self,
         reason = "kept for API parity with the tonic abort-on-drop streams"
@@ -274,33 +232,26 @@ impl ZmqGenerateStream {
     pub fn mark_completed(&mut self) {}
 }
 
-/// Accumulated per-request token counts shared by the stream mappers.
+/// When requested, sampled and per-position ranked logprobs are incremental on chunks
+/// and cumulative on the terminal `Complete`.
 #[derive(Default)]
 pub(crate) struct StreamState {
     pub(crate) output_ids: Vec<u32>,
     pub(crate) completion_tokens: u32,
-    /// The prompt count the usage reports: the request's own where the
-    /// wire's module seeds it with the ids it sent, the engine's once an
-    /// output reports one.
+    /// vLLM prefill stats or a positive slim-record count replace any count seeded
+    /// from the sent prompt IDs.
     pub(crate) prompt_tokens: u32,
     pub(crate) cached_tokens: u32,
-    /// Cumulative sampled-token logprobs across ticks. The proto contract is
-    /// incremental per streaming chunk but cumulative on the terminal
-    /// `Complete`, so accumulate here and drain into `Complete`.
     pub(crate) output_logprobs_val: Vec<f32>,
     pub(crate) output_logprobs_idx: Vec<u32>,
-    /// Prompt (input) logprobs, accumulated across chunked-prefill ticks.
     pub(crate) prompt_logprobs: Vec<vllm::InputTokenLogProb>,
     pub(crate) prompt_token_ids: Vec<u32>,
     pub(crate) prompt_top_logprobs: Vec<vllm::TopLogProbs>,
-    /// Cumulative per-position ranked candidates (`top_logprobs`), accumulated
-    /// alongside the sampled logprobs and drained into the terminal `Complete`.
     pub(crate) output_top_logprobs: Vec<vllm::TopLogProbs>,
 }
 
 impl StreamState {
-    /// Cumulative sampled-token logprobs for the terminal `Complete`, drained
-    /// from the accumulated state (`None` when logprobs were not requested).
+    /// Drain sampled and ranked logprobs together. Return `None` without sampled values.
     pub(crate) fn take_complete_logprobs(&mut self) -> Option<vllm::OutputLogProbs> {
         (!self.output_logprobs_val.is_empty()).then(|| vllm::OutputLogProbs {
             token_logprobs: std::mem::take(&mut self.output_logprobs_val),
@@ -309,12 +260,9 @@ impl StreamState {
         })
     }
 
-    /// Attach the accumulated prompt logprobs to `response`: once on the first
-    /// token-bearing chunk (the proto carries them in the first chunk only;
-    /// `emitted` remembers it) and on every `Complete`, including one parked in
-    /// `pending`. Prefill precedes the first sampled token, so the set is whole
-    /// by the time a chunk carries tokens. Nothing happens when no prompt
-    /// logprobs were accumulated.
+    /// Attach accumulated prompt logprobs, if any, to the first token-bearing chunk
+    /// and every `Complete`, including one in `pending`. Track the chunk attachment in `emitted`.
+    /// Even chunked prefill precedes the first sampled token, so the set is complete then.
     pub(crate) fn attach_input_logprobs(
         &self,
         pending: &mut Option<vllm::GenerateResponse>,
@@ -324,9 +272,7 @@ impl StreamState {
         if self.prompt_logprobs.is_empty() {
             return;
         }
-        // Built per attachment site rather than up front: with
-        // `prompt_logprobs` requested this runs on every decode tick, and the
-        // common tick (a later chunk) attaches nothing.
+        // Build lazily to avoid cloning prompt data on every later decode tick.
         let build = || vllm::InputLogProbs {
             token_logprobs: self.prompt_logprobs.clone(),
             token_ids: self.prompt_token_ids.clone(),
@@ -345,8 +291,6 @@ impl StreamState {
                 chunk.input_logprobs = Some(build());
                 *emitted = true;
             }
-            // Later chunks never repeat them (the proto carries them in the
-            // first chunk only), and neither do token-less prefill chunks.
             Some(vllm::generate_response::Response::Chunk(_)) => {}
             Some(vllm::generate_response::Response::Complete(complete)) => {
                 complete.input_logprobs = Some(build());
@@ -355,11 +299,9 @@ impl StreamState {
         }
     }
 
-    /// Emit one engine tick as vLLM-proto responses. On a finish tick the
-    /// `Complete` (with the engine-specific finish reason and matched stop) is
-    /// returned directly — unless the tick also carried new tokens, in which
-    /// case a `Chunk` goes out first and the `Complete` is parked in `pending`
-    /// for the next poll. Non-finish ticks emit a plain `Chunk`.
+    /// Non-finish ticks emit a chunk. A finish tick returns `Complete` directly unless it
+    /// also carries tokens. In that case emit the chunk first and park `Complete` in
+    /// `pending` for the next poll, preserving the dialect's finish reason and matched stop.
     pub(crate) fn emit_tick(
         &mut self,
         index: u32,
@@ -411,7 +353,6 @@ impl StreamState {
     }
 }
 
-/// A slim record's matched stop in the vLLM-proto shape.
 pub(crate) fn matched_stop_of(matched: MatchedStop) -> vllm::generate_complete::MatchedStop {
     match matched {
         MatchedStop::TokenId(id) => vllm::generate_complete::MatchedStop::MatchedTokenId(id),
@@ -419,15 +360,9 @@ pub(crate) fn matched_stop_of(matched: MatchedStop) -> vllm::generate_complete::
     }
 }
 
-/// One tick of the slim record, mapped the way every wire that answers with
-/// it maps it: the per-request counts (reported directly, cumulative for the
-/// completion), the sampled and ranked logprob columns (this tick's on the
-/// chunk, accumulated for the `Complete`), the prompt-logprob columns (on
-/// the prefill tick, once per request, chunked prefill may split them), then
-/// the tick as a response with the prompt logprobs attached where the proto
-/// carries them. `finish` is the terminal verdict the wire's module resolved
-/// first (each applies its own abort policy before this; an abort never
-/// reaches here).
+/// Each dialect must resolve `finish` first and handle aborts without passing them here.
+/// Slim records carry cumulative completion counts. When present, output logprobs cover
+/// one tick and prompt logprobs cover one request, possibly split across prefill ticks.
 pub(crate) fn map_slim_output(
     state: &mut StreamState,
     index: u32,
@@ -469,7 +404,6 @@ pub(crate) fn map_slim_output(
                 }),
         );
     }
-    // Ranked candidates per position, as the engine reports them.
     let tick_top_logprobs: Vec<vllm::TopLogProbs> = output
         .output_top_logprobs_val
         .iter()
@@ -479,9 +413,6 @@ pub(crate) fn map_slim_output(
             token_ids: token_ids.clone(),
         })
         .collect();
-    // The tick's columns go into the chunk as they are (the ids moved, the
-    // ranked rows built once); the history the terminal `Complete` drains is
-    // extended from them.
     let chunk_logprobs = (!output.output_logprobs_val.is_empty()).then(|| vllm::OutputLogProbs {
         token_logprobs: output
             .output_logprobs_val
@@ -505,37 +436,24 @@ pub(crate) fn map_slim_output(
     response
 }
 
-/// How a choice ends from the frontend's side, written once for the four
-/// wires: the engine's own terminal `Complete` when it is parked, the `abort`
-/// terminal the Python servicer yields after an `Abort` RPC, and the `stop`
-/// terminal of a string stop the frontend matched. The adapter's generate
-/// streams implement it through the state they accumulate.
+/// End one choice from the frontend. After either completion method, drop the stream
+/// to request cancellation if the engine is still running that choice.
 pub trait FrontendFinish {
-    /// Whether the engine already finished this choice and its terminal
-    /// `Complete` is parked behind the chunk just yielded (the finish tick
-    /// carried new tokens). A frontend that matched a stop on that chunk must
-    /// not synthesize its own `Complete`: the accumulated state has already
-    /// been drained into the parked one.
+    /// Whether the engine's `Complete` is parked behind the final token chunk.
+    /// If a string stop matches that chunk, use the parked response. Synthesizing
+    /// another would lose the state already drained into it.
     fn has_parked_complete(&self) -> bool;
 
-    /// End this choice as aborted: the engine's own parked `Complete` when it
-    /// already finished, else the terminal `Complete` the Python servicer
-    /// yields after an `Abort` RPC (`finish_reason = "abort"`). The
-    /// engine-side request is aborted when the stream is dropped, so the
-    /// caller drops it next.
+    /// Use the engine's parked `Complete` if present. Otherwise return the `Complete`
+    /// the Python servicer yields after an `Abort` RPC (`finish_reason = "abort"`).
     fn complete_aborted(&mut self) -> vllm::GenerateResponse;
 
-    /// End this choice now on a frontend-matched string stop: the terminal
-    /// `Complete` built from the accumulated state, exactly as if the engine
-    /// had reported `stop` with that string. The engine-side request is
-    /// aborted when the stream is dropped, so the caller drops it next.
+    /// When [`Self::has_parked_complete`] is false, finish from accumulated state
+    /// as if the engine had reported `stop` with the matched string.
     fn complete_with_matched_stop(&mut self, matched: String) -> vllm::GenerateResponse;
 }
 
-/// What a wire's stream lends a frontend finish: its accumulated state, the
-/// choice index, the parked terminal and whether the prompt logprobs went out.
-/// Nameable in [`finish::Parts`]'s signature, built by the adapter's streams
-/// alone: its fields are the crate's.
+/// Public for the `finish::Parts` signature. Only the adapter can construct it.
 pub struct FinishParts<'a> {
     pub(crate) state: &'a mut StreamState,
     pub(crate) index: u32,
@@ -543,20 +461,16 @@ pub struct FinishParts<'a> {
     pub(crate) input_logprobs_emitted: &'a mut bool,
 }
 
-/// The stream fields a frontend finish reads and writes. A wire implements
-/// [`finish::Parts`] and takes [`FrontendFinish`] from the blanket impl; the
-/// trait lives in a module of its own, reachable through that impl's bound and
-/// nameable nowhere outside the crate.
+/// Implement `finish::Parts` to get [`FrontendFinish`]. The module keeps the blanket
+/// implementation's bound private to the crate.
 pub(crate) mod finish {
     use smg_grpc_client::vllm_proto as vllm;
 
     use super::FinishParts;
 
-    /// The parts of a wire's stream a frontend finish borrows.
     pub trait Parts {
         /// The engine's terminal `Complete`, parked for the next poll.
         fn parked(&self) -> Option<&vllm::GenerateResponse>;
-        /// The fields a frontend finish writes, borrowed together.
         fn finish_parts(&mut self) -> FinishParts<'_>;
     }
 }
@@ -584,9 +498,6 @@ impl<T: finish::Parts> FrontendFinish for T {
     }
 }
 
-/// The terminal `Complete` of a frontend finish, built from the accumulated
-/// state. No new tokens, so `emit_tick` yields the `Complete` directly and
-/// parks nothing; the prompt logprobs ride it when they have not gone out yet.
 fn complete_with_finish(
     parts: FinishParts<'_>,
     finish_reason: String,
@@ -606,28 +517,21 @@ fn complete_with_finish(
     response
 }
 
-/// The per-dialect half of a ZMQ generate stream: the wire stream, the parked
-/// terminal `Complete`, and the mapping from one wire output to a vLLM-proto
-/// response. [`poll_mapped`] writes the `Stream` machinery once for every
-/// dialect that implements this.
+/// A dialect supplies its wire stream and response mapping for [`poll_mapped`].
 pub(crate) trait MappedGenerateStream {
-    /// One tick of engine output on this dialect's wire.
     type Output;
-    /// The wire stream carrying those ticks.
     type Inner: Stream<Item = Result<Self::Output, engine_zmq_client::Error>> + Unpin;
 
     fn inner(&mut self) -> &mut Self::Inner;
 
-    /// Terminal `Complete` held back when the finish tick also carried new
-    /// tokens; yielded before the wire stream is polled again.
+    /// Hold a finish tick's `Complete` here until its token chunk has gone out.
     fn pending(&mut self) -> &mut Option<vllm::GenerateResponse>;
 
     fn map_output(&mut self, output: Self::Output)
         -> Result<vllm::GenerateResponse, tonic::Status>;
 }
 
-/// `Stream::poll_next` for any [`MappedGenerateStream`]: drain the parked
-/// `Complete` first, otherwise poll the wire and map the tick.
+/// Yield any parked `Complete` before polling the wire again.
 pub(crate) fn poll_mapped<S: MappedGenerateStream>(
     stream: &mut S,
     cx: &mut Context<'_>,
@@ -688,8 +592,6 @@ mod tests {
         }
     }
 
-    /// The accumulated prompt logprobs ride the first token-bearing chunk once,
-    /// every `Complete` (a parked one included), and nothing else.
     #[test]
     fn prompt_logprobs_attach_once_to_a_chunk_and_to_every_complete() {
         let state = StreamState {
@@ -745,9 +647,6 @@ mod tests {
         );
     }
 
-    /// A connected vLLM-dialect client over a throwaway ipc endpoint, its
-    /// requests bounded by `request_timeout` when one is given, and the mock
-    /// engine behind it.
     async fn connected(
         dir: &std::path::Path,
         request_timeout: Option<Duration>,
@@ -759,8 +658,6 @@ mod tests {
         (client, engine)
     }
 
-    /// One engine tick for `request_id`: a token, and the finish when `finish`
-    /// is set.
     fn tick(
         request_id: &str,
         token: u32,
@@ -798,7 +695,6 @@ mod tests {
         }
     }
 
-    /// The engine's add request for `request_id`, received by the mock.
     async fn expect_add(input: &mut MockEngineInput, request_id: &str) {
         match input.recv().await.expect("inbound") {
             EngineInbound::Add(add) => assert_eq!(add.request_id, request_id),
@@ -806,7 +702,6 @@ mod tests {
         }
     }
 
-    /// The token ids of the chunk `item` carries.
     fn chunk_tokens(item: Option<Result<vllm::GenerateResponse, tonic::Status>>) -> Vec<u32> {
         match item.expect("an item").expect("no error").response {
             Some(vllm::generate_response::Response::Chunk(chunk)) => chunk.token_ids,
@@ -814,22 +709,13 @@ mod tests {
         }
     }
 
-    /// Nothing reaches the mock engine within `window`: in particular no
-    /// abort for a request that ended on its own.
     async fn expect_nothing(input: &mut MockEngineInput, window: Duration) {
         if let Ok(inbound) = tokio::time::timeout(window, input.recv()).await {
             panic!("the engine received {inbound:?}, expected nothing");
         }
     }
 
-    /// The issue's case: a stream that went silent after its first tokens
-    /// (the engine stopped answering this request) ends at the request
-    /// timeout counted from its dispatch, not when the client gives up. The
-    /// reader meets a `DEADLINE_EXCEEDED` naming the timeout, the abort frame
-    /// for the request reaches the engine at once (the reader still holds the
-    /// stream), nothing follows the cut, and the connection's in-flight
-    /// accounting is released: the engine's answer, had it come, would find
-    /// no request.
+    /// A timeout must release in-flight accounting even while the reader holds the stream.
     #[tokio::test]
     #[expect(
         clippy::print_stderr,
@@ -847,7 +733,6 @@ mod tests {
             .await
             .expect("generate");
         expect_add(&mut input, "r-silent").await;
-        // Two deltas, then the engine says nothing more about the request.
         output
             .send_outputs(&tick("r-silent", 10, None))
             .await
@@ -876,8 +761,6 @@ mod tests {
             cut_after >= TIMEOUT && cut_after < TIMEOUT * 4,
             "cut {cut_after:?} after the dispatch, timeout {TIMEOUT:?}"
         );
-        // The abort goes to the engine now, while the reader still holds the
-        // stream.
         let abort_after = Instant::now();
         match input.recv().await.expect("inbound") {
             EngineInbound::Abort(ids) => assert_eq!(ids, vec!["r-silent".to_string()]),
@@ -892,23 +775,19 @@ mod tests {
             "silent after two deltas: cut {cut_after:?} after the dispatch, the abort frame at the engine {:?} after the cut",
             abort_after.elapsed()
         );
-        // Nothing after the cut, whatever the engine sends since.
         output
             .send_outputs(&tick("r-silent", 12, None))
             .await
             .unwrap();
         assert!(stream.next().await.is_none());
         assert!(stream.next().await.is_none());
-        // The request is off the connection's books: nothing in flight.
         assert_eq!(client.prefill_pending_tokens(), 0);
         assert!(client.output_silence().is_none());
         drop(stream);
         expect_nothing(&mut input, Duration::from_millis(200)).await;
     }
 
-    /// A request the engine never starts answering (queued behind others, or
-    /// the engine stuck in its first step) is cut the same way, and its
-    /// prompt leaves the connection's prefill accounting with it.
+    /// On timeout the dispatcher must retire even an unanswered request's pending prefill tokens.
     #[tokio::test]
     #[expect(
         clippy::print_stderr,
@@ -945,7 +824,6 @@ mod tests {
         }
         eprintln!("never answered: cut {cut_after:?} after the dispatch, the abort frame received");
         assert!(stream.next().await.is_none());
-        // The abort retires the request on the dispatcher's side as well.
         let settled = Instant::now() + Duration::from_secs(5);
         while client.prefill_pending_tokens() != 0 {
             assert!(Instant::now() < settled, "the prompt stayed pending");
@@ -954,8 +832,6 @@ mod tests {
         assert!(client.output_silence().is_none());
     }
 
-    /// A stream that ends within the timeout is unchanged by it: every
-    /// delta, the completion, the end, and no abort to the engine.
     #[tokio::test]
     async fn a_stream_that_finishes_within_the_request_timeout_is_unchanged() {
         let dir = tempfile::tempdir().unwrap();
@@ -976,7 +852,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(chunk_tokens(stream.next().await), vec![10]);
-        // The finish tick carried a token: its delta, then the completion.
         assert_eq!(chunk_tokens(stream.next().await), vec![11]);
         match stream.next().await.expect("complete").expect("ok").response {
             Some(vllm::generate_response::Response::Complete(complete)) => {
@@ -991,9 +866,6 @@ mod tests {
         expect_nothing(&mut input, Duration::from_millis(300)).await;
     }
 
-    /// A pause shorter than the timeout is the engine's to take: a stream
-    /// that resumes and finishes before the deadline is unchanged, and the
-    /// deadline counts from the dispatch, not from the last message.
     #[tokio::test]
     async fn a_stream_that_resumes_before_the_request_timeout_is_unchanged() {
         let dir = tempfile::tempdir().unwrap();
@@ -1010,7 +882,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(chunk_tokens(stream.next().await), vec![10]);
-        // The engine pauses, then resumes well inside the deadline.
         let ((), next) = tokio::join!(
             async {
                 tokio::time::sleep(Duration::from_millis(400)).await;
@@ -1033,9 +904,6 @@ mod tests {
         expect_nothing(&mut input, Duration::from_millis(300)).await;
     }
 
-    /// A deadline that passes after the stream ended is a no-op: the reader's
-    /// last poll (the one that finds the end) finds the end, not a timeout,
-    /// and no abort goes to the engine for a request that finished on its own.
     #[tokio::test]
     async fn a_deadline_that_passes_after_the_stream_ended_is_a_no_op() {
         const TIMEOUT: Duration = Duration::from_millis(300);
@@ -1072,9 +940,6 @@ mod tests {
         expect_nothing(&mut input, Duration::from_millis(300)).await;
     }
 
-    /// A connection nobody bounds (a servicer's own link) keeps its streams
-    /// open: the silent stream is still waiting well past where a bound
-    /// would have cut it, and ends only when the reader lets go.
     #[tokio::test]
     #[expect(
         clippy::print_stderr,
@@ -1111,10 +976,6 @@ mod tests {
         }
     }
 
-    /// An `n > 1` request is a fan-out of `n` engine requests merged into the
-    /// one stream: every sub's chunks and completion arrive, each tagged with
-    /// its choice index, in whatever order the engine answers; the stream ends
-    /// once every sub completed and stays ended, and nothing is aborted.
     #[tokio::test]
     async fn a_fanned_out_request_merges_its_subs() {
         let dir = tempfile::tempdir().unwrap();
@@ -1126,7 +987,6 @@ mod tests {
         let mut stream = client.generate_vllm(req).await.expect("generate");
         expect_add(&mut input, "r-fan-0").await;
         expect_add(&mut input, "r-fan-1").await;
-        // The second sub finishes first; the first one takes two ticks.
         output
             .send_outputs(&tick("r-fan-1", 21, Some(EngineCoreFinishReason::Stop)))
             .await
@@ -1161,7 +1021,6 @@ mod tests {
         expect_nothing(&mut input, Duration::from_millis(300)).await;
     }
 
-    /// A stream as a frontend finish borrows it: the parts alone.
     struct Finished {
         state: StreamState,
         pending: Option<vllm::GenerateResponse>,

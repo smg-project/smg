@@ -6,11 +6,11 @@ use std::{
 use tracing::{info, info_span, warn};
 use tracing_subscriber::{
     fmt::{time::ChronoUtc, MakeWriter},
-    layer::SubscriberExt,
     Layer, Registry,
 };
 
 use super::*;
+use crate::observability::logging::test_support::test_subscriber;
 
 #[derive(Clone, Default)]
 struct Capture(Arc<Mutex<Vec<u8>>>);
@@ -133,7 +133,8 @@ fn stock_lines_of(run: fn()) -> String {
         .with_writer(capture.clone())
         .json()
         .flatten_event(true);
-    tracing::subscriber::with_default(Registry::default().with(layer), run);
+    let _subscriber = test_subscriber(layer);
+    run();
     capture.text()
 }
 
@@ -148,7 +149,8 @@ fn fast_lines_of(run: fn()) -> String {
         .with_writer(capture.clone())
         .fmt_fields(SpanFields)
         .event_format(JsonLine::with_timer(FixedTime));
-    tracing::subscriber::with_default(Registry::default().with(layer), run);
+    let _subscriber = test_subscriber(layer);
+    run();
     capture.text()
 }
 
@@ -221,7 +223,8 @@ fn a_span_recorded_without_end_keeps_a_bounded_text() {
         .with_writer(capture.clone())
         .fmt_fields(SpanFields)
         .event_format(JsonLine::with_timer(FixedTime));
-    tracing::subscriber::with_default(Registry::default().with(layer), || {
+    {
+        let _subscriber = test_subscriber(layer);
         let stream = info_span!(
             "stream",
             kept = "as recorded",
@@ -235,7 +238,7 @@ fn a_span_recorded_without_end_keeps_a_bounded_text() {
         }
         assert!(most <= 2 * COMPACTED_ABOVE, "{most} bytes");
         info!("the last piece");
-    });
+    }
     let line = capture.text();
     assert!(
         line.contains(r#""span":{"kept":"as recorded","piece":9999,"name":"stream"}"#),
@@ -407,30 +410,28 @@ fn time_per_line() {
     where
         L: Layer<Registry> + Send + Sync + 'static,
     {
-        let subscriber = Registry::default().with(layer);
-        tracing::subscriber::with_default(subscriber, || {
-            const LINES: u32 = 100_000;
-            let span = info_span!(
-                target: "smg::otel-trace",
-                "http_request",
-                method = "POST",
-                path = "/v1/chat/completions",
-                version = ?Shape { side: 1 },
-                request_id = tracing::field::Empty,
-                status_code = tracing::field::Empty,
-                latency = tracing::field::Empty,
-                module = "smg"
-            );
-            let _entered = span.enter();
-            span.record("request_id", "chatcmpl-0123456789abcdef01234567");
-            span.record("status_code", 200u64);
-            span.record("latency", 1234u64);
-            let start = Instant::now();
-            for _ in 0..LINES {
-                info!(target: "smg::response", "finished processing request");
-            }
-            start.elapsed().as_nanos() as f64 / f64::from(LINES)
-        })
+        const LINES: u32 = 100_000;
+        let _subscriber = test_subscriber(layer);
+        let span = info_span!(
+            target: "smg::otel-trace",
+            "http_request",
+            method = "POST",
+            path = "/v1/chat/completions",
+            version = ?Shape { side: 1 },
+            request_id = tracing::field::Empty,
+            status_code = tracing::field::Empty,
+            latency = tracing::field::Empty,
+            module = "smg"
+        );
+        let _entered = span.enter();
+        span.record("request_id", "chatcmpl-0123456789abcdef01234567");
+        span.record("status_code", 200u64);
+        span.record("latency", 1234u64);
+        let start = Instant::now();
+        for _ in 0..LINES {
+            info!(target: "smg::response", "finished processing request");
+        }
+        start.elapsed().as_nanos() as f64 / f64::from(LINES)
     }
     let stock = time(
         tracing_subscriber::fmt::layer()
@@ -513,7 +514,8 @@ fn stock_text_lines(ansi: bool, run: fn()) -> String {
         .with_line_number(true)
         .with_timer(FixedTime)
         .with_writer(capture.clone());
-    tracing::subscriber::with_default(Registry::default().with(layer), run);
+    let _subscriber = test_subscriber(layer);
+    run();
     capture.text()
 }
 
@@ -524,7 +526,8 @@ fn fast_text_lines(ansi: bool, run: fn()) -> String {
         .with_writer(capture.clone())
         .fmt_fields(TextFields)
         .event_format(TextLine::with_timer(FixedTime));
-    tracing::subscriber::with_default(Registry::default().with(layer), run);
+    let _subscriber = test_subscriber(layer);
+    run();
     capture.text()
 }
 
@@ -575,4 +578,20 @@ fn a_first_field_set_longer_than_the_piece_arrives_whole() {
     piece.write_str("tail é").expect("spills");
     assert!(piece.heap.is_some());
     assert_eq!(piece.as_str().expect("text"), format!("{long}tail é"));
+}
+
+/// A line break inside a message or a field value is spelled out, as the
+/// other control characters are: the event stays one line.
+#[test]
+fn a_line_break_in_a_message_or_a_field_value_is_spelled_out() {
+    fn run() {
+        info!(value = %"a\nb\rc", "message\nwith\rbreaks");
+    }
+    for ansi in [false, true] {
+        let text = fast_text_lines(ansi, run);
+        assert_eq!(text.matches('\n').count(), 1, "{text}");
+        assert!(!text.contains('\r'), "{text}");
+        assert!(text.contains("message\\nwith\\rbreaks"), "{text}");
+        assert!(text.contains("a\\nb\\rc"), "{text}");
+    }
 }

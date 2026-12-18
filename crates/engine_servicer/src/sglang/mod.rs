@@ -60,7 +60,7 @@ use tonic::service::Routes;
 use crate::{
     engine_link::EngineLink,
     health_probe,
-    kv_events::{record_with_queue, KvEventRelay, RankLoads},
+    kv_events::{self, record_with_queue, RankLoads},
     metrics::{Identity, ServicerMetrics},
     proto_json,
     servicer::{self, Shared, WireState},
@@ -215,19 +215,23 @@ pub(super) fn places_by_rendezvous_room(model: &SglangModelInfo) -> bool {
         == Some("prefill")
 }
 
+fn attention_dp_width(args: &serde_json::Value) -> u64 {
+    match args["attn_dp_size"].as_u64() {
+        Some(width) if width > 1 => width,
+        _ if args["enable_dp_attention"].as_bool() == Some(true) => {
+            args["dp_size"].as_u64().unwrap_or(1).max(1)
+        }
+        _ => 1,
+    }
+}
+
 /// Whether the scheduler ranks are plain data-parallel replicas (`--dp-size`
 /// above one without attention DP), read off the launcher's `server_args` in
 /// either release's spelling of attention DP: `attn_dp_size` above one beside
 /// a `dp_size` of 1, or `enable_dp_attention` beside the `dp_size`.
 pub(super) fn ranks_are_replicas(model: &SglangModelInfo) -> bool {
     let args: serde_json::Value = serde_json::from_str(&model.server_args_json).unwrap_or_default();
-    let width = |name: &str| args.get(name).and_then(serde_json::Value::as_u64);
-    let attention_dp = width("attn_dp_size").is_some_and(|ranks| ranks > 1)
-        || args
-            .get("enable_dp_attention")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true);
-    width("dp_size").is_some_and(|replicas| replicas > 1) && !attention_dp
+    args["dp_size"].as_u64().unwrap_or(1) > 1 && attention_dp_width(&args) == 1
 }
 
 /// SGLang's `CaptureHiddenMode`: how much of the hidden states the scheduler
@@ -312,12 +316,18 @@ impl std::fmt::Debug for SglangServicerConfig {
 /// The servicer's `GetLoads` figures, read for the load record the relay
 /// attaches to every batch it streams.
 impl RankLoads for State {
-    fn rank_load(&self, dp_rank: Option<i32>) -> Option<smg_grpc_client::common_proto::EngineLoad> {
+    fn rank_load_with_status(
+        &self,
+        dp_rank: Option<i32>,
+    ) -> Option<(smg_grpc_client::common_proto::EngineLoad, bool)> {
         // A connected rank reads its own entry (zero-filled until its first
         // load tail), never another rank's figures; a rank past the
         // connected ones gets no record.
-        let load = info::rank_load(self, dp_rank)?;
-        Some(record_with_queue(&load, load.num_waiting_uncached_tokens))
+        let (load, reported) = info::rank_load_with_status(self, dp_rank)?;
+        Some((
+            record_with_queue(&load, load.num_waiting_uncached_tokens),
+            reported,
+        ))
     }
 
     fn engine_link(&self) -> &EngineLink {
@@ -333,6 +343,7 @@ pub(super) struct State {
     pub(super) prepared: std::sync::OnceLock<Arc<ManagedNativeRuntime>>,
     pub(super) managed_config: Option<ManagedConfig>,
     pub(super) model: SglangModelInfo,
+    rank_windows: std::sync::OnceLock<Vec<i32>>,
     loras: lora::PreloadedLoras,
     /// What every servicer's state shares: the engine link, the admitted
     /// requests, the KV-event relay, the metrics and the serving switch.
@@ -348,6 +359,16 @@ pub(super) struct State {
     /// How long `HealthCheck`'s probe waits for the scheduler
     /// ([`HEALTH_CHECK_TIMEOUT_ENV`]).
     pub(super) health_probe_timeout: Duration,
+}
+
+impl State {
+    fn rank_window(&self, rank: i32) -> i32 {
+        self.rank_windows
+            .get()
+            .and_then(|windows| windows.get(rank as usize))
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 impl WireState for State {
@@ -433,8 +454,13 @@ impl SglangServicerServer {
             }
         }
         // One publisher per data-parallel rank: the launcher's width (the
-        // handshake's figure, which may differ, is not known yet).
-        let kv_relay = KvEventRelay::for_publisher(
+        // handshake's figure, which may differ, is not known yet). Over
+        // `tcp://` (multi-node DP), remote ranks' publisher addresses are not
+        // known until the schedulers report `kv_events_config` at handshake,
+        // so the relay starts in `Pending` and is installed in
+        // `engine::connect_engine`.
+        let kv_relay = kv_events::boot_relay_state(
+            &config.servicer.ipc_base_url,
             &config.model.kv_events_endpoint,
             Some(&config.model.kv_events_replay_endpoint),
             &config.model.kv_events_topic,
@@ -472,6 +498,7 @@ impl SglangServicerServer {
             loras: lora::PreloadedLoras::from_server_args(&config.model.server_args_json)?,
             media_identity_key,
             media_disaggregation_mode,
+            rank_windows: std::sync::OnceLock::new(),
             model: config.model,
             shared: Shared::new(
                 kv_relay,

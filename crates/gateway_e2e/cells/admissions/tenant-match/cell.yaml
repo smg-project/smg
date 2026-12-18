@@ -1,0 +1,29 @@
+shows: A binding that matches a tenant takes only that tenant's requests; another tenant's, and those that name none, fall to the next binding.
+
+gateway:
+  # The tenant is the value of the `x-smg-tenant-id` header.
+  args: [--trust-tenant-header]
+
+workers:
+  - name: a
+
+script:
+  # Counts of 1, 2 and 4: a match that took the wrong tenants would move a
+  # total.
+  - send: { as: gold, count: 1, headers: { x-smg-tenant-id: gold } }
+  - send: { as: silver, count: 2, headers: { x-smg-tenant-id: silver } }
+  - send: { as: bare, count: 4 }
+
+expect:
+  - answers: { of: gold, status: 200 }
+  - answers: { of: silver, status: 200 }
+  - answers: { of: bare, status: 200 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: listed }
+      is: 1
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: rest }
+      is: 6
+  - received: { a: 7 }

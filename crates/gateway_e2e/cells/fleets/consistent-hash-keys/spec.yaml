@@ -1,0 +1,12 @@
+# One profile and no bindings: a ring keyed by the x-smg-routing-key header.
+# A request carries a routing key only where view.routing_key names its
+# source; without one, every request is a keyless draw over the eight.
+apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources: [{ header: x-smg-routing-key }]
+profiles:
+  ring:
+    filter: [healthy]
+    score: [consistent-hash]
+    pick: best

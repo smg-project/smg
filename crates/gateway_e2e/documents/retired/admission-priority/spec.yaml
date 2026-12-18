@@ -1,0 +1,9 @@
+apiVersion: smg.policy/v1
+profiles: { main: { pick: round-robin } }
+admissions:
+  batch:
+    rate_limits: [{ requests_per_minute: 60 }]
+    priority: 1
+bindings:
+  - profile: main
+    admission: batch

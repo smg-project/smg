@@ -1,0 +1,38 @@
+# Cost is the uncached prompt tokens waiting in a worker's queue. A row
+# whose report gives a queue's depth alone, and no count of its tokens,
+# costs the least reported cost plus 1,000 for each request in flight on
+# it. A request carrying `x-pin: a` is held to `a` by the context it alone
+# is labelled with: 65,536 tokens.
+# The setup binding's admission refuses nothing: its load limit shows the
+# queues the engine has read, and it rotates over the workers so each
+# takes one setup request.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin, x-setup]
+  labels: [max_model_len=65536]
+  max_report_age_ms: 5000
+profiles:
+  default:
+    filter: [healthy]
+    score:
+      - least-cost:
+          terms: { load.waiting_uncached_tokens: 1 }
+          unreported: { over-least: { request_cost: 1000 } }
+    pick: best
+  setup:
+    pick: round-robin
+admissions:
+  setup:
+    load_limits:
+      single:
+        - limit: 64
+          metrics: [{ name: load.queued }]
+bindings:
+  - match: { model: "*", header: { name: x-setup, values: ["on"] } }
+    profile: setup
+    admission: setup
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_model_len=65536]
+    profile: default
+  - match: { model: "*" }
+    profile: default

@@ -614,6 +614,22 @@ fn two_copies_need_two_removals() {
 }
 
 #[test]
+fn single_device_copies_take_no_memory() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+
+    apply_stored(&stored_event(1, &TOKENS), w1, &indexer, &mut wb);
+    apply_stored(&stored_event(2, &[50, 60, 70, 80]), w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 2);
+    assert_eq!(
+        wb.copies.capacity(),
+        0,
+        "a worker with single device copies holds no table of copies"
+    );
+}
+
+#[test]
 fn device_and_host_copies_are_counted_per_tier() {
     let indexer = KvIndex::chain();
     let w1 = indexer.intern_worker("http://w1:8000").unwrap();
@@ -1558,4 +1574,98 @@ fn an_emptied_index_hands_its_view_to_a_state_that_holds_one() {
         indexer.groups().get(other).is_none(),
         "no view of another worker is made"
     );
+}
+
+#[test]
+fn a_snapshot_chunk_does_not_observe_event_lag() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    use crate::common_proto::KvSnapshotChunk;
+
+    const STAMPED_AT: f64 = 1_700_000_000.0;
+    const WORKER_URL: &str = "grpc://snap-lag:9000";
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let count = |name: &str, extra: &[&str]| -> Option<f64> {
+        let worker = format!("worker=\"{WORKER_URL}\"");
+        handle
+            .render()
+            .lines()
+            .find(|line| {
+                line.starts_with(name)
+                    && line.contains(&worker)
+                    && extra.iter().all(|label| line.contains(label))
+            })
+            .and_then(|line| line.rsplit(' ').next())
+            .and_then(|value| value.parse().ok())
+    };
+
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker(WORKER_URL).unwrap();
+    let mut wb = WorkerIndexState::default();
+
+    let snapshot_batch = KvEventBatch {
+        sequence_number: 1,
+        timestamp: STAMPED_AT,
+        events: vec![store_event(stored_event(1, &TOKENS))],
+        dp_rank: Some(0),
+        snapshot: Some(KvSnapshotChunk {
+            index: 0,
+            count: 1,
+            blocks: 1,
+            unknown_before: 0,
+        }),
+        load: None,
+    };
+    let live_batch = KvEventBatch {
+        sequence_number: 2,
+        timestamp: STAMPED_AT,
+        events: vec![store_event(stored_event(2, &[5, 6, 7, 8]))],
+        dp_rank: Some(0),
+        snapshot: None,
+        load: None,
+    };
+
+    metrics::with_local_recorder(&recorder, || {
+        let measured = apply_batch_measured(&snapshot_batch, WORKER_URL, w1, &indexer, &mut wb);
+        assert!(
+            measured.lag.is_none(),
+            "a snapshot chunk must report no delivery lag"
+        );
+
+        let _ = apply_counted(
+            &snapshot_batch,
+            WORKER_URL,
+            w1,
+            &indexer,
+            &mut wb,
+            "snapshot",
+            "snapshot",
+        );
+        assert_eq!(
+            count("smg_kv_event_lag_seconds_count{", &[]),
+            None,
+            "snapshot chunks must not observe smg_kv_event_lag_seconds"
+        );
+        assert_eq!(
+            count("smg_kv_event_batches_total{", &["disposition=\"snapshot\""]),
+            Some(1.0)
+        );
+
+        let _ = apply_counted(
+            &live_batch,
+            WORKER_URL,
+            w1,
+            &indexer,
+            &mut wb,
+            "stored",
+            "applied",
+        );
+        assert_eq!(
+            count("smg_kv_event_lag_seconds_count{", &[]),
+            Some(1.0),
+            "only the live batch should observe smg_kv_event_lag_seconds"
+        );
+    });
 }

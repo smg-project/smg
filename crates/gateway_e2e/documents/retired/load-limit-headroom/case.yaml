@@ -1,0 +1,7 @@
+kind: refused
+command: smg --check-policy-spec
+spec: spec.yaml
+exit: 1
+contains:
+  - "admissions.batch.load_limits.single[0].headroom"
+  - "the word is written `headroom_percent`, a whole percent"

@@ -142,6 +142,12 @@ def _active(record: common_pb2.EngineLoad) -> float:
     return record.token_usage
 
 
+def _dp_rank_count(record: common_pb2.EngineLoad) -> int | None:
+    if "dp_rank_count" in record.DESCRIPTOR.fields_by_name and record.HasField("dp_rank_count"):
+        return record.dp_rank_count
+    return None
+
+
 def load_changed(last: common_pb2.EngineLoad, current: common_pb2.EngineLoad) -> bool:
     """Whether the record moved enough from ``last`` to be worth a
     ``load_only`` batch: any queue, running or window change, KV usage by
@@ -151,6 +157,7 @@ def load_changed(last: common_pb2.EngineLoad, current: common_pb2.EngineLoad) ->
         or last.waiting_requests != current.waiting_requests
         or _queued(last) != _queued(current)
         or last.max_running_requests != current.max_running_requests
+        or _dp_rank_count(last) != _dp_rank_count(current)
         or abs(last.token_usage - current.token_usage) > 0.005
         or abs(_active(last) - _active(current)) > 0.005
     ):
@@ -198,6 +205,8 @@ class LoadRecorder:
         # The rank and sequence of the last batch sent: what a heartbeat names.
         self._last_rank: int | None = None
         self._last_sequence: int | None = None
+        # Last monotonic instant full telemetry went out per rank.
+        self._last_telemetry_at: dict[int | None, float] = {}
         # Failed reads of the source in a row, per rank: the outages being reported.
         self._failed_reads: dict[int | None, int] = {}
 
@@ -268,16 +277,24 @@ class LoadRecorder:
         return record
 
     def _numbered(
-        self, current: common_pb2.EngineLoad, *, load_only: bool
+        self,
+        current: common_pb2.EngineLoad,
+        *,
+        load_only: bool,
+        rank: int | None,
+        now: float,
     ) -> common_pb2.EngineLoad:
         record = common_pb2.EngineLoad()
         record.CopyFrom(current)
         self._sample += 1
         record.sample = self._sample
         record.load_only = load_only
-        # The telemetry rides the heartbeats and the stream's first record; an
-        # event batch, one per scheduler step, carries the core only.
-        if not load_only and self._sample > 1:
+        # Full telemetry rides heartbeats, each rank's first record, and once
+        # per heartbeat interval during continuous event streams.
+        last_at = self._last_telemetry_at.get(rank)
+        if load_only or last_at is None or now - last_at >= self.heartbeat_interval:
+            self._last_telemetry_at[rank] = now
+        else:
             core_only(record)
         self._last_record = current
         return record
@@ -286,13 +303,14 @@ class LoadRecorder:
         """Attach the record for the batch's rank to a batch about to go out
         and note it went (the batch is returned for convenience)."""
         rank = batch.dp_rank if batch.HasField("dp_rank") else None
+        now = self._clock()
         self._last_rank = rank
         self._last_sequence = batch.sequence_number
-        self._last_sent_at = self._clock()
+        self._last_sent_at = now
         self._idle_heartbeats = 0
         current = self._read(rank)
         if current is not None:
-            batch.load.CopyFrom(self._numbered(current, load_only=False))
+            batch.load.CopyFrom(self._numbered(current, load_only=False, rank=rank, now=now))
         return batch
 
     def heartbeat(self) -> common_pb2.KvEventBatch | None:
@@ -306,14 +324,15 @@ class LoadRecorder:
         current = self._read(self._last_rank)
         if current is None:
             return None
+        now = self._clock()
         changed = self._last_record is None or load_changed(self._last_record, current)
         due_after = (
             self.heartbeat_backoff if self._idle_heartbeats >= 2 else self.heartbeat_interval
         )
-        if not changed and self._clock() - self._last_sent_at < due_after:
+        if not changed and now - self._last_sent_at < due_after:
             return None
-        record = self._numbered(current, load_only=True)
-        self._last_sent_at = self._clock()
+        record = self._numbered(current, load_only=True, rank=self._last_rank, now=now)
+        self._last_sent_at = now
         self._idle_heartbeats = 0 if changed else self._idle_heartbeats + 1
         batch = common_pb2.KvEventBatch(sequence_number=self._last_sequence, timestamp=time.time())
         if self._last_rank is not None:

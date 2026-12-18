@@ -1,6 +1,6 @@
 //! The cases of an encode request that names its worker: its pair is
 //! counted as a pair's is, a side at a time, by the number its request
-//! carries under the binding's target source, and its items go to encoders
+//! carries under the view's target source, and its items go to encoders
 //! beside the pair the number reaches. The number names no encoder.
 //!
 //! A case that is read against the classic router names its lines: of
@@ -13,11 +13,12 @@
 //! workers an encoder serves as the request's filter (`WS:2671-2674`,
 //! `WS:2683`), and the selection counts the workers its filter takes
 //! (`P:3208-3213`, `P:3249-3252`). Here the count asks the route's rule
-//! ([`PlaceRequest::admits`]) and no encoder. One case says where the
-//! engine answers otherwise: under a ring on the decode's side alone. One
-//! says where its own device would: a rule that changes the worker it is
+//! ([`PlaceRequest::admits`]) and no encoder. One case says where the engine's own
+//! device would answer otherwise: a rule that changes the worker it is
 //! asked of. The cases of a header reader that panics and of a request
 //! that names no worker hold the engine to its own word, and name no line.
+
+mod decode_alone;
 
 use smg_worker::{
     identity::builder::BasicWorkerBuilder, model_card::ModelCard, test_support::no_health_check,
@@ -27,15 +28,15 @@ use super::{
     super::target::{missed_on, Counted, MISSED, TARGET},
     *,
 };
-use crate::engine::References;
+use crate::{document::spec::Bounds, engine::References};
 
 /// One item, under a key its host holds as a fingerprint.
 const KEYS: [Identity<'static>; 1] = [Identity::hashed(1)];
 
 /// The stock encode document over the pair of the presets `prefill` and
 /// `decode`, its encoders under the preset `encode`, as `edit` changes
-/// it. A side of the pair that is the hash ring brings the binding its
-/// target source.
+/// it. A side of the pair that is the hash ring sets the view's target
+/// source.
 fn stock_of(
     [encode, prefill, decode]: [&str; 3],
     edit: impl FnOnce(&mut PolicySpec),
@@ -74,11 +75,18 @@ fn rings() -> &'static InProcess {
 /// labels.
 fn gold_rings() -> &'static InProcess {
     let ring = "consistent_hashing";
-    let presets = PolicySpec::epd_presets("power_of_two", ring, ring);
+    gold_of(ring, ring)
+}
+
+/// [`stock`] whose binding holds its workers to those that carry
+/// `tier=gold`, under a host whose catalog says that it holds a binding's
+/// labels.
+fn gold_of(prefill: &str, decode: &str) -> &'static InProcess {
+    let presets = PolicySpec::epd_presets("power_of_two", prefill, decode);
     let mut document = presets.expect("presets");
     document.generation = 1;
     document.view.labels = vec!["tier=gold".to_owned()];
-    document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].labels = vec!["tier=gold".to_owned()];
     let catalog = StageRegistry::builtin().holding_labels();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     hosted(InProcess::new(applied.expect("the document validates")))
@@ -87,7 +95,7 @@ fn gold_rings() -> &'static InProcess {
 /// Three lists of ready workers that carry `tier=gold` where `carries`
 /// says so: the prefills, the decodes, the encoders. Every prefill pairs
 /// with every decode.
-fn gold_lists(carries: [&[bool]; 3]) -> Three {
+pub(super) fn gold_lists(carries: [&[bool]; 3]) -> Three {
     let mut three = Three::of(carries.map(<[bool]>::len), |_, _| false);
     for (list, carries) in carries.into_iter().enumerate() {
         let ready = |(at, &gold): (usize, &bool)| -> Arc<dyn Worker> {
@@ -283,8 +291,8 @@ fn an_encode_request_whose_number_reaches_no_worker_is_shed_on_that_side() {
 /// Where no prefill is counted there is nobody to name: the request leaves
 /// its hold and is placed as an encode request that names no worker,
 /// whatever its header's text. Over prefills that are all over their
-/// thresholds it goes to the one that holds the fewest requests, with its
-/// item on an encoder, as the same request does with no named worker. The
+/// thresholds it goes where its profile places it, with its item on an
+/// encoder, as the same request does with no named worker. The
 /// header is read all the same, once a call: the count is what finds
 /// nobody. The request is placed as it states its items: one that holds
 /// its decode to images, over decodes that take none, is answered the gap
@@ -308,18 +316,15 @@ fn where_no_prefill_is_counted_an_encode_request_leaves_its_hold() {
         (headers.reads.get(), prefill)
     };
     for number in ["1", "7", "one"] {
-        let read = prefill_of(&[(TARGET, number)]);
-        assert_eq!(
-            read,
-            (1, 0),
-            "names {number}: the prefill of the least load"
-        );
+        let (read, _) = prefill_of(&[(TARGET, number)]);
+        assert_eq!(read, 1, "names {number}: read once");
     }
     for key in ["talk-1", "talk-2", "talk-3", "talk-4", "talk-5", "talk-6"] {
         let keyed = (MANUAL_SESSION_HEADER, key);
-        assert_eq!(prefill_of(&[keyed]), (1, 0), "{key}, no named worker");
+        let (read, alone) = prefill_of(&[keyed]);
+        assert_eq!(read, 1, "{key}, no named worker");
         let named = prefill_of(&[keyed, (TARGET, "1")]);
-        assert_eq!(named, (1, 0), "{key}, names 1");
+        assert_eq!(named, (1, alone), "{key}, names 1");
     }
     // The gap a request that holds its decode to images is answered.
     let to_images = EncodeItems {
@@ -817,6 +822,57 @@ fn a_side_refused_behind_an_encoder_that_could_not_be_sent_to_ends_the_call() {
     assert_eq!(of_prefill.get(), 3, "the count's ask and two decisions'");
 }
 
+/// An ask is given up for an encoder alone only where its pair could be
+/// sent to. Here the first encoder cannot be sent to, and the route's rule
+/// refuses the named prefill where the same decision would send to it:
+/// that ask is given up for the side. The pair is held on both sides, so
+/// the call makes no second decision, though the rule would take the
+/// prefill again and the other encoder stands ready. The request is shed
+/// under `target-worker`, behind one decision: the stages hear one pair
+/// issued and let go.
+///
+/// The classic router asks its filter of the workers it gathers as
+/// candidates, ahead of its policies (`P:3208-3213`, `P:3329-3344`).
+#[test]
+fn a_side_and_an_encoder_lost_in_one_walk_end_a_named_pairs_call() {
+    let ring = "consistent_hashing";
+    let presets = PolicySpec::epd_presets("power_of_two", ring, ring);
+    let mut document = presets.expect("presets");
+    keeps_its_encoders(&mut document);
+    let (engine, heard) = hearing(document);
+    let three = Three::of([3, 3, 2], |_, _| false);
+    // The first encoder holds fewer requests, and its breaker is open.
+    three.workers[2][1].increment_load();
+    trip(&three.workers[2][0]);
+    let of_prefill = Cell::new(0_u32);
+    // The rule takes the named prefill at the count, and refuses it where
+    // the first decision would send to it.
+    let rule = |worker: &dyn Worker| {
+        if worker_id(worker) != three.id(0, 1) {
+            return true;
+        }
+        of_prefill.set(of_prefill.get() + 1);
+        of_prefill.get() != 2
+    };
+    let headers = [(MANUAL_SESSION_HEADER, "talk-1"), (TARGET, "1")];
+    let request = PlaceRequest {
+        admits: Some(&rule),
+        ..carrying(three.lists((&[PLAIN; 2], &[1; 3])), &headers)
+    };
+    assert_eq!(placed(engine, &three, &request, 1), Err(MISSED));
+    assert_eq!(of_prefill.get(), 2, "the count's ask and one decision's");
+    // No second decision stands behind the side that could not be sent to.
+    let (prefill, decode) = (three.id(0, 1), three.id(1, 1));
+    let released = |worker| ("released CommitFailed".to_owned(), worker);
+    let one = [
+        issued(prefill),
+        issued(decode),
+        released(prefill),
+        released(decode),
+    ];
+    assert_eq!(*heard.lock(), one, "one decision");
+}
+
 /// A rule that refuses the place of the prefill a request names, behind
 /// an ask given up for an encoder alone, misses the target. The pair is
 /// held on its prefill alone, and the first encoder cannot be sent to:
@@ -1057,7 +1113,7 @@ fn a_rule_that_refuses_the_named_prefill_behind_the_count_misses_the_target() {
 }
 
 /// A request that names no worker is placed as under a document with no
-/// target source, whatever it states of its items: its binding's target
+/// target source, whatever it states of its items: the view's target
 /// source costs it one lookup of the header, and changes nothing else of
 /// its answer. Three lists under a binding of the
 /// pair's own plan are a host's wrong hand, which the engine's entry for
@@ -1265,8 +1321,10 @@ fn a_pair_held_on_its_prefill_alone_stays_on_it_behind_an_encoder() {
 /// behind its prefill, its decision books the decode with its prefill, as
 /// a pair's own does: a decode asked again is refused as one that never
 /// stood chosen, and the placement stands on the decode the request
-/// named. The same request with no worker named has its decode decided
-/// again, and so has one held to its prefill alone: it names no decode.
+/// named. So does one named on its decode side alone, whose decision
+/// counts the number. The same request with no worker named has its
+/// decode decided again, and so has one held to its prefill alone: it
+/// names no decode.
 ///
 /// The classic router picks a pair's decode once, with its prefill, by
 /// its pair selection (`P:3458-3460`, `P:3490`).
@@ -1310,6 +1368,13 @@ fn an_encode_request_held_to_the_decode_it_names_books_it_with_its_prefill() {
     let prefill_alone = later(ring, "round_robin");
     let ((prefill, _), answer, _) = again(prefill_alone, &[key, (TARGET, "2")]);
     assert_eq!((prefill, answer), (2, Ok(())), "no decode named");
+    let decode_alone = later("round_robin", ring);
+    let ((_, decode), answer, then) = again(decode_alone, &[key, (TARGET, "2")]);
+    assert_eq!(
+        (decode, answer, then),
+        (2, Err(BOOKED), 2),
+        "its decode alone"
+    );
 }
 
 /// A request that names its worker lends its items the ring it states, as
@@ -1418,82 +1483,6 @@ fn a_header_reader_that_panics_on_the_target_costs_its_encode_request_alone() {
         assert_eq!(engine.faults(), faults + 1, "counted as a decision's");
     }
     assert_eq!(named(engine, &three, lists(), "1"), Ok((1, 1)), "the next");
-}
-
-/// Under a binding whose decode side alone is the hash ring, an encode
-/// request that carries an item and names a worker is refused by name: it
-/// is shed under `target-worker` for the decode's side, whatever its
-/// number, and placed nowhere. A pair's decision counts such a number
-/// behind the prefill it picks, and an encode request's decision counts
-/// none. The header is read once. A request that names no worker is placed
-/// as any encode request. Three lists with no item are placed by the
-/// pair's own rule: on the decode at the number, under each of the
-/// prefill's turns. They are so whether the request states no items or an
-/// empty list of them. An empty list whose decode is held to the workers
-/// that take images is an encode request's, and refused as one: where the
-/// request says so of its decode, and where its items are references
-/// beside an image.
-///
-/// Here the engine answers otherwise than the classic router, until an
-/// encode request's decision counts a decode's number: classic holds the
-/// decode alone there, behind the prefill its policy picked
-/// (`P:3458-3460`, `P:3490`; `CH:187-193`).
-#[test]
-fn an_encode_request_named_on_its_decode_side_alone_is_refused_by_name() {
-    let engine = stock("round_robin", "consistent_hashing");
-    assert!(engine.spec().names_target());
-    let three = Three::of([3, 3, 2], |_, _| false);
-    let lists = || three.lists((&[PLAIN; 2], &[1; 3]));
-    for number in ["0", "1", "7", "one"] {
-        let carried = [(MANUAL_SESSION_HEADER, "talk-1"), (TARGET, number)];
-        let headers = Counted::of(&carried);
-        let answer = placed(engine, &three, &carrying(lists(), &headers), 1);
-        assert_eq!(answer, Err(missed_on(PairSide::Decode)), "names {number}");
-        assert_eq!(headers.reads.get(), 1, "names {number}: one read");
-    }
-    let unnamed = [(MANUAL_SESSION_HEADER, "talk-1"), (TARGET, "")];
-    let answer = placed(engine, &three, &carrying(lists(), &unnamed), 1);
-    assert!(answer.is_ok(), "an empty text names no worker");
-
-    let headers = [(TARGET, "1")];
-    for encode in [None, Some(EncodeItems::default())] {
-        let no_item = PlaceRequest {
-            headers: &headers,
-            encode,
-            ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists()))
-        };
-        let mut prefills = BTreeSet::new();
-        for _ in 0..6 {
-            let (prefill, decode) = placed(engine, &three, &no_item, 0).expect("a placement");
-            assert_eq!(decode, 1, "the named decode");
-            prefills.insert(prefill);
-        }
-        assert_eq!(prefills.len(), 3, "the prefill takes its turns");
-    }
-    let to_images = EncodeItems {
-        decode_images: true,
-        ..EncodeItems::default()
-    };
-    let held_to_images = PlaceRequest {
-        headers: &headers,
-        ..asking(lists(), to_images)
-    };
-    let answer = placed(engine, &three, &held_to_images, 0);
-    assert_eq!(answer, Err(missed_on(PairSide::Decode)), "the pass is laid");
-    let references = EncodeItems {
-        references: true,
-        ..EncodeItems::default()
-    };
-    let beside_an_image = PlaceRequest {
-        headers: &headers,
-        media: MediaCounts {
-            images: 1,
-            ..MediaCounts::NONE
-        },
-        ..asking(lists(), references)
-    };
-    let answer = placed(engine, &three, &beside_an_image, 0);
-    assert_eq!(answer, Err(missed_on(PairSide::Decode)), "beside an image");
 }
 
 /// The numbers count among the workers that meet each side's part of the
@@ -1770,5 +1759,53 @@ fn a_labelled_encode_requests_number_counts_the_workers_its_labels_leave_out() {
         let (prefill, decode, encoders) = three.places(&placement);
         assert!(prefill < 2 && decode > 0, "{key}: ({prefill}, {decode})");
         assert_eq!(encoders, [1], "{key}: the encoder that carries the label");
+    }
+}
+
+/// The stock encode document over a pair of two hash rings, stated by two
+/// bindings, in the engine of a host that keys a request by its own
+/// binding. A prompt of eight token ids or more goes under the first,
+/// and every other request under the second.
+fn rings_by_size() -> &'static InProcess {
+    let ring = "consistent_hashing";
+    let presets = PolicySpec::epd_presets("power_of_two", ring, ring);
+    let mut document = presets.expect("presets");
+    document.generation = 1;
+    let rest = document.bindings[0].clone();
+    document.bindings[0].matcher.prompt_tokens = Some(Bounds {
+        min: Some(8),
+        max: None,
+    });
+    document.bindings.push(rest);
+    let catalog = StageRegistry::builtin().keying_by_binding();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    hosted(InProcess::new(applied.expect("the document validates")))
+}
+
+/// A prompt of either size goes to the worker at its number on each side
+/// of its pair. Its item goes to an encoder beside them and the target
+/// header is read once.
+#[test]
+fn an_encode_requests_number_is_read_under_either_binding_its_request_takes() {
+    let engine = rings_by_size();
+    assert!(engine.spec().names_target());
+    let three = Three::of([3, 3, 2], |_, _| false);
+    let asked = |tokens: &'static [u32], carried: &[(&str, &str)]| {
+        let headers = Counted::of(carried);
+        let mut request = carrying(three.lists((&[PLAIN; 2], &[1; 3])), &headers);
+        request.prompt.tokens = Some(tokens);
+        let pair = placed(engine, &three, &request, 1).expect("a placement");
+        (headers.reads.get(), pair)
+    };
+    let prompts: [&[u32]; 2] = [&[7; 8], &[7; 7]];
+    for key in ["talk-1", "talk-2", "talk-3", "talk-4"] {
+        let keyed = (MANUAL_SESSION_HEADER, key);
+        for place in 0..3 {
+            let number = place.to_string();
+            for tokens in prompts {
+                let named = asked(tokens, &[keyed, (TARGET, number.as_str())]);
+                assert_eq!(named, (1, (place, place)), "{key}, names {place}");
+            }
+        }
     }
 }

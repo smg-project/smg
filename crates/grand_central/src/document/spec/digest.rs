@@ -7,15 +7,14 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     is_default, Admission, BindingSpec, ExplainSpec, IndexSpec, NamedPlugin, PlansSpec, PolicySpec,
-    ProfileSpec, SignalSpec, SpecError, ViewSpec,
+    PrioritySpec, ProfileSpec, RoutingKeySpec, SessionsSpec, SignalSpec, SpecError, TenantSpec,
+    ViewSpec,
 };
 
 impl PolicySpec {
-    /// The document's digest ([`Digest`]): a change of the file's form or of
-    /// the `generation` line leaves it as it was, and any other change to a
-    /// document the validator admits moves it. A `kind` line is in no
-    /// canonical form and so in no digest: one with a value is refused,
-    /// and equal digests say nothing of a document that was not validated.
+    /// Two validated specs that differ beyond `generation` have different [`Digest`] values.
+    /// Validation rejects a `kind` with a value, but hashing ignores it. Equal digests alone
+    /// say nothing about unvalidated specs.
     pub fn digest(&self) -> Result<Digest, SpecError> {
         let mut hash = Sha256::new();
         serde_json::to_writer(HashWriter(&mut hash), &self.lineless())
@@ -23,9 +22,7 @@ impl PolicySpec {
         Ok(Digest(hash.finalize().into()))
     }
 
-    /// The document's canonical form, borrowed: a digest copies none of the
-    /// document. Every field is named here, so a field the type gains does
-    /// not compile until this form takes it or leaves it out by name.
+    /// Destructure both the spec and its view exhaustively so new fields force a hashing decision.
     fn lineless(&self) -> Lineless<'_> {
         let Self {
             api_version,
@@ -36,7 +33,9 @@ impl PolicySpec {
             signals,
             plugins,
             profiles,
+            sessions,
             admissions,
+            tenants,
             plans,
             bindings,
             explain,
@@ -44,12 +43,14 @@ impl PolicySpec {
         Lineless {
             api_version,
             generation: 0,
-            view,
+            view: ViewHashed::of(view),
             index,
             signals,
             plugins,
             profiles,
+            sessions,
             admissions,
+            tenants,
             plans,
             bindings,
             explain,
@@ -57,17 +58,15 @@ impl PolicySpec {
     }
 }
 
-/// A document's canonical form ([`Digest`]) by reference: [`PolicySpec`]'s
-/// fields in its order and under its attributes, the `generation` line
-/// zeroed and no `kind` line. It serializes as the document itself does
-/// under a zeroed line, byte for byte.
+/// Borrow the spec without copying it. Field order and serde attributes must reproduce
+/// [`PolicySpec`] JSON byte for byte, subject to the exceptions in [`Digest`].
 #[derive(Serialize)]
 struct Lineless<'a> {
     #[serde(rename = "apiVersion")]
     api_version: &'a str,
     generation: u64,
-    #[serde(skip_serializing_if = "is_default::<ViewSpec>")]
-    view: &'a ViewSpec,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    view: Option<ViewHashed<'a>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     index: &'a BTreeMap<String, IndexSpec>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -76,7 +75,11 @@ struct Lineless<'a> {
     plugins: &'a BTreeMap<String, NamedPlugin>,
     profiles: &'a BTreeMap<String, ProfileSpec>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    sessions: &'a BTreeMap<String, SessionsSpec>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     admissions: &'a BTreeMap<String, Admission>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    tenants: &'a BTreeMap<String, TenantSpec>,
     #[serde(skip_serializing_if = "is_default::<PlansSpec>")]
     plans: &'a PlansSpec,
     bindings: &'a [BindingSpec],
@@ -84,15 +87,63 @@ struct Lineless<'a> {
     explain: &'a ExplainSpec,
 }
 
-/// A document's digest: SHA-256 over its canonical bytes, which are the
-/// document's JSON as [`PolicySpec`] serializes (its maps ordered, its fields
-/// in the type's order) with the `generation` line zeroed. Two files that
-/// parse into one document share it whatever their form (YAML or JSON, the
-/// order of their keys, their comments), and a document applied again under
-/// a higher number keeps it. It is written `sha256:` and 64 hex digits.
-///
-/// The canonical bytes are this build's: two builds whose schema differs may
-/// print two digests for one file.
+/// Match [`ViewSpec`] field order and serde attributes except for the runtime key (see [`Digest`]).
+#[derive(Serialize)]
+struct ViewHashed<'a> {
+    headers: &'a [String],
+    #[serde(skip_serializing_if = "is_default::<PrioritySpec>")]
+    priority: &'a PrioritySpec,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_size: Option<u32>,
+    boundaries: &'a [u32],
+    max_block_hashes: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_report_age_ms: Option<u64>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    labels: &'a [String],
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    zones: &'a [String],
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    engines: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    routing_key: Option<&'a RoutingKeySpec>,
+}
+
+impl<'a> ViewHashed<'a> {
+    /// Omit a default view just as [`PolicySpec`] does.
+    fn of(view: &'a ViewSpec) -> Option<Self> {
+        let ViewSpec {
+            headers,
+            priority,
+            block_size,
+            boundaries,
+            max_block_hashes,
+            max_report_age_ms,
+            labels,
+            zones,
+            engines,
+            routing_key,
+        } = view;
+        (!is_default(view)).then_some(Self {
+            headers,
+            priority,
+            block_size: *block_size,
+            boundaries,
+            max_block_hashes: *max_block_hashes,
+            max_report_age_ms: *max_report_age_ms,
+            labels,
+            zones,
+            engines,
+            routing_key: routing_key.as_ref(),
+        })
+    }
+}
+
+/// SHA-256 of [`PolicySpec`] JSON in field order with sorted maps, `generation` set to zero
+/// and `kind` omitted. Hash `runtimes` as `engines` so either spelling preserves the digest.
+/// Files that parse to the same spec share a digest regardless of YAML or JSON syntax, key order
+/// or comments. Builds with different schemas may give the same file different digests.
+/// Display uses `sha256:` followed by 64 hex digits.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Digest([u8; 32]);
 
@@ -109,8 +160,15 @@ impl fmt::Debug for Digest {
     }
 }
 
-/// What a serializer writes, fed to a hash: the canonical bytes are never
-/// held whole.
+impl Digest {
+    /// Controller snapshots show operators the digest of the raw WebAssembly component bytes.
+    #[cfg(all(feature = "controller", any(test, feature = "wasm")))]
+    pub(crate) fn of(bytes: &[u8]) -> Self {
+        Self(Sha256::digest(bytes).into())
+    }
+}
+
+/// Stream canonical bytes into the hash without buffering the whole spec.
 struct HashWriter<'a>(&'a mut Sha256);
 
 impl io::Write for HashWriter<'_> {

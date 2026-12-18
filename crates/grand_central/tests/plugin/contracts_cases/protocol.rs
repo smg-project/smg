@@ -33,8 +33,8 @@ struct ProtoMirror {
     /// position, the in-process length of a fixed array, the trace the wire
     /// hoists into `Decision`, whether a report counts resident tokens, a
     /// fingerprint the host carries of a name the wire carries, the place
-    /// of a row's engine among the engines of its host's list, the side of
-    /// a pair a refusal names.
+    /// of a row's engine among the engines of its host's list, the amount
+    /// that a limit's refusal names, the side of a pair a refusal names.
     host_only: &'static [&'static str],
     /// Wire fields outside the record, in the wire's order: an event's key
     /// before it, controller facts, a wire-only input, the observability
@@ -55,7 +55,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
         ProtoMirror {
             message: "LoadRow",
             record: load_row_record(),
-            host_only: &["resident_counted"],
+            host_only: &["resident_counted", "queue_complete"],
             wire_only: &[],
             wire: &[
                 ("running", Type::Uint32),
@@ -138,8 +138,8 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "model_fingerprint",
                 "signal_cells",
                 "ring",
-                "ring_positions",
                 "decode_ring_positions",
+                "held_blocks",
             ],
             wire_only: &["prompt_text"],
             wire: &[
@@ -164,8 +164,9 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 ("block_size", Type::Uint32),
                 ("client_key", Type::Fixed64),
                 ("session_key_from_rid", Type::Bool),
+                ("ring_positions", Type::Fixed64),
             ],
-            repeated: &["block_hashes", "tried", "headers"],
+            repeated: &["block_hashes", "tried", "headers", "ring_positions"],
             optional: &[],
         },
         ProtoMirror {
@@ -255,6 +256,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 ("emptied_by", Type::String),
                 ("retry_after_secs", Type::Uint32),
                 ("wait_allowed", Type::Bool),
+                ("amount", Type::Enum),
             ],
             repeated: &[],
             optional: &[],
@@ -344,6 +346,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 ("tokens_in", Type::Uint32),
                 ("tokens_out", Type::Uint32),
                 ("duration_micros", Type::Uint32),
+                ("tokens_cached", Type::Uint32),
             ],
             repeated: &[],
             optional: &[],
@@ -517,6 +520,11 @@ fn the_protocol_compiles_and_mirrors_the_engine_record() {
     }
     let found = enum_values(plugin, "ShedReason").expect("ShedReason is an enum");
     assert_eq!(found, proto_enum("SHED_REASON", shed_reasons()));
+    // The amounts of a limit have a proto enum and no WIT counterpart, as
+    // the shed reasons. The enum is marked non-exhaustive, so its list is
+    // the library's.
+    let found = enum_values(plugin, "LimitAmount").expect("LimitAmount is an enum");
+    assert_eq!(found, proto_enum("LIMIT_AMOUNT", mirrored::limit_amount()));
     // The lifted veto: the mark's variants in order, numbered from zero.
     // Its zero is none, a case, on purpose: the enum's comment says why.
     let found = enum_values(plugin, "LiftedVeto").expect("LiftedVeto is an enum");
@@ -672,6 +680,71 @@ fn the_named_worker_field_is_pinned() {
     assert_eq!(found, [pinned], "the named worker's field moved");
 }
 
+/// The count of gateways a controller's frame states, by name and number.
+/// It stands on the frame's envelope, in no member of the frame, so a
+/// frame with no member states it too. The field is optional: its absence
+/// says the frame's controller states no count, as a build before the
+/// field does, and a stated 0 says that it holds none yet.
+#[test]
+fn the_frames_count_of_gateways_is_pinned() {
+    let set = compile_protocol().expect("protoc compiles the two protocol files");
+    let controller =
+        file(&set, CONTROLLER_PROTO).expect("the controller file is in the descriptor set");
+    let frame = message(controller, "ControllerFrame").expect("the frame is a message");
+    let found: Vec<(String, i32, Type, bool, bool)> = fields(frame)
+        .into_iter()
+        .filter(|(name, _, _, _, _)| name == "gateways")
+        .collect();
+    let pinned = ("gateways".to_owned(), 8, Type::Uint32, false, true);
+    assert_eq!(found, [pinned], "the count's field moved");
+    // The frame's members stand in the `oneof` of that name. An optional
+    // field's presence is a `oneof` of its own, which holds it alone.
+    let members = frame
+        .oneof_decl
+        .iter()
+        .position(|decl| decl.name() == "frame")
+        .expect("the frame's members stand in a oneof");
+    let member = frame.field.iter().any(|field| {
+        let within = field
+            .oneof_index
+            .and_then(|index| usize::try_from(index).ok());
+        field.name() == "gateways" && within == Some(members)
+    });
+    assert!(!member, "the count stands on the envelope");
+}
+
+/// The word by which a gateway says that it reads its counts, by name and
+/// number: a field of its `Hello`, a plain `bool`. A build before the word
+/// writes none, which reads as a gateway that says no such word: its
+/// session is sent no frame for a count alone.
+#[test]
+fn the_hellos_word_of_reading_counts_is_pinned() {
+    let set = compile_protocol().expect("protoc compiles the two protocol files");
+    let controller =
+        file(&set, CONTROLLER_PROTO).expect("the controller file is in the descriptor set");
+    let hello = message(controller, "Hello").expect("the hello is a message");
+    let found: Vec<(String, i32, Type, bool, bool)> = fields(hello)
+        .into_iter()
+        .filter(|(name, _, _, _, _)| name == "reads_counts")
+        .collect();
+    let pinned = ("reads_counts".to_owned(), 18, Type::Bool, false, false);
+    assert_eq!(found, [pinned], "the word's field moved");
+}
+
+#[test]
+fn both_hellos_carry_one_settings_digest() {
+    let set = compile_protocol().expect("the protocol compiles");
+    let controller = file(&set, CONTROLLER_PROTO).expect("the controller contract");
+    for (name, tag) in [("Hello", 19), ("ReplicaHello", 6)] {
+        let found: Vec<_> = fields(message(controller, name).expect("a hello"))
+            .into_iter()
+            .filter(|(field, ..)| field == "settings_digest")
+            .collect();
+        let pinned = ("settings_digest".to_owned(), tag, Type::Bytes, false, false);
+        assert_eq!(found, [pinned], "{name}");
+    }
+}
+
 /// A request's hard demands on its frame, by name and number: the field of
 /// the request, the message whole, and the places a request's media by
 /// reference may be processed. The field and the places are named by their
@@ -704,6 +777,13 @@ fn the_demands_fields_are_pinned() {
         ("input_window", 4, Type::Uint32),
         ("output_window", 5, Type::Uint32),
         ("decoding", 6, Type::Uint32),
+        ("realtime", 7, Type::Bool),
+        ("cache_salt", 8, Type::Bool),
+        ("extra_key", 9, Type::Bool),
+        ("prefill_vision", 10, Type::Bool),
+        ("references_unless_stripped", 11, Type::Enum),
+        ("media_hints", 12, Type::Bool),
+        ("media_detail", 13, Type::Bool),
     ];
     let parts: Vec<(String, i32, Type)> = parts
         .iter()
@@ -1238,6 +1318,8 @@ const REPLICA_FIELDS: &[(&str, &[ReplicaField])] = &[
             ("term_seen", 3, Type::Uint64),
             ("max_backlog", 4, Type::Uint32),
             ("last_applied_term", 5, Type::Uint64),
+            ("settings_digest", 6, Type::Bytes),
+            ("rate_limit_copies", 7, Type::Bool),
         ],
     ),
     (
@@ -1247,6 +1329,11 @@ const REPLICA_FIELDS: &[(&str, &[ReplicaField])] = &[
             ("term", 2, Type::Uint64),
             ("events", 3, Type::Message),
             ("resync_required", 4, Type::Bool),
+            ("snapshot", 5, Type::Message),
+            ("head_seq", 6, Type::Uint64),
+            ("acquired_at_micros", 7, Type::Uint64),
+            ("acquired_by", 8, Type::String),
+            ("acquired_term", 9, Type::Uint64),
         ],
     ),
     (
@@ -1267,21 +1354,84 @@ fn the_replica_rejoin_fields_are_pinned() {
     for (message_name, expected) in REPLICA_FIELDS {
         let compiled = message(controller, message_name)
             .unwrap_or_else(|| panic!("{message_name} is missing from {CONTROLLER_PROTO}"));
-        let found: Vec<(String, i32, Type)> = fields(compiled)
+        let found: Vec<_> = fields(compiled)
             .into_iter()
             .filter(|(name, _, _, _, _)| {
                 expected
                     .iter()
                     .any(|(pinned, _, _)| *pinned == name.as_str())
             })
-            .map(|(name, number, kind, _, _)| (name, number, kind))
             .collect();
-        let expected: Vec<(String, i32, Type)> = expected
+        let expected: Vec<_> = expected
             .iter()
-            .map(|(name, number, kind)| ((*name).to_owned(), *number, *kind))
+            .map(|&(name, number, kind)| (name.to_owned(), number, kind, name == "events", false))
             .collect();
         assert_eq!(found, expected, "{message_name}: a rejoin field moved");
     }
+    for (owner, number) in [("ReplicationEvent", 10), ("ReplicationSnapshot", 7)] {
+        let field = message(controller, owner)
+            .and_then(|m| m.field.iter().find(|field| field.name() == "rate_limits"))
+            .unwrap_or_else(|| panic!("{owner}.rate_limits is missing"));
+        assert_eq!(field.number(), number, "{owner}.rate_limits");
+        assert_eq!(field.r#type(), Type::Message);
+        assert_eq!(field.type_name(), ".smg.policy.v1.RateLimitCopy");
+        assert_eq!(field.label(), Label::Optional);
+    }
+}
+
+#[test]
+fn a_rate_limit_copy_pins_each_amount_and_its_number() {
+    let set = compile_protocol().expect("protoc compiles the two protocol files");
+    let controller =
+        file(&set, CONTROLLER_PROTO).expect("the controller file is in the descriptor set");
+    assert_eq!(
+        enum_values(controller, "RateLimitCopy.By"),
+        Some(proto_enum("BY", &["Tenant", "Admission"]))
+    );
+    let copy = message(controller, "RateLimitCopy").expect("RateLimitCopy is a message");
+    let expected = [
+        ("generation", 1, Type::Uint64),
+        ("digest", 2, Type::String),
+        ("admission", 3, Type::String),
+        ("limit_index", 4, Type::Uint32),
+        ("by", 5, Type::Enum),
+        ("source_seq", 6, Type::Uint64),
+        ("age_micros", 7, Type::Uint64),
+        ("amount_mask", 8, Type::Uint32),
+        ("refund_mask", 9, Type::Uint32),
+        ("page", 10, Type::Uint32),
+        ("last_page", 11, Type::Bool),
+        ("replacement_seq", 12, Type::Uint64),
+        ("tenant_fingerprints", 13, Type::Fixed64),
+        ("spent", 14, Type::Double),
+    ]
+    .map(|(name, number, kind)| {
+        let repeated = matches!(name, "tenant_fingerprints" | "spent");
+        (name.to_owned(), number, kind, repeated, false)
+    });
+    assert_eq!(fields(copy), expected, "the rate limit copy layout moved");
+    for field in &copy.field {
+        if field.label() == Label::Repeated {
+            let packed = field.options.as_ref().and_then(|options| options.packed);
+            assert_eq!(packed, Some(true), "{} must be packed", field.name());
+        }
+        if field.name() == "by" {
+            assert_eq!(field.type_name(), ".smg.policy.v1.RateLimitCopy.By");
+        }
+    }
+    let plugin = file(&set, PLUGIN_PROTO).expect("the plugin file is in the descriptor set");
+    let amounts = [
+        "Requests",
+        "Tokens",
+        "OutputTokens",
+        "UncachedTokens",
+        "CachedTokens",
+        "InputTokens",
+    ];
+    assert_eq!(
+        enum_values(plugin, "LimitAmount"),
+        Some(proto_enum("LIMIT_AMOUNT", &amounts))
+    );
 }
 
 /// The session's value is stated once, beside `Identity` in the plugin

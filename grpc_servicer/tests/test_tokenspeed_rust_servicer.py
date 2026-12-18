@@ -570,36 +570,48 @@ def test_kv_event_publishing_is_on_by_default_under_the_rust_servicer():
     this host (one per attention-DP rank) rather than TokenSpeed's fixed
     default."""
 
-    def published_at(args) -> int:
-        """The publisher's port, from the JSON the server args carry: on, at
-        a free port of this host, never the fixed default; TokenSpeed's own
-        defaults for the rest."""
+    def published_at(args) -> tuple[int, int]:
+        """The publisher and replay ports from the JSON the server args carry:
+        both on, at distinct free ports of this host, never the fixed default;
+        TokenSpeed's own defaults for the rest."""
         config = json.loads(args.kv_events_config)
         expected = {"enable_kv_cache_events": True, "publisher": "zmq"}
-        assert config == {**expected, "endpoint": config["endpoint"]}
+        assert config == {
+            **expected,
+            "endpoint": config["endpoint"],
+            "replay_endpoint": config["replay_endpoint"],
+        }
         endpoint = config["endpoint"]
+        replay = config["replay_endpoint"]
         assert endpoint.startswith("tcp://*:") and endpoint != "tcp://*:5557"
+        assert replay.startswith("tcp://*:") and replay != endpoint
         port = int(endpoint.rpartition(":")[2])
+        replay_port = int(replay.rpartition(":")[2])
         assert rust_lifecycle._bindable(port)
-        return port
+        assert rust_lifecycle._bindable(replay_port)
+        return port, replay_port
 
-    # Nothing given: the ZMQ publisher at a free port, and the relay is told
-    # the same endpoint.
+    # Nothing given: the ZMQ publisher and replay ROUTER at free ports, and
+    # the relay is told both endpoints.
     args = FakeServerArgs()
     assert rust.default_kv_events_config(args, environ={}) == args.kv_events_config
-    port = published_at(args)
+    port, replay_port = published_at(args)
     resolved = rust.resolve_kv_events_config(args)
-    assert resolved is not None and resolved.endpoint == f"tcp://*:{port}"
+    assert resolved is not None
+    assert resolved.endpoint == f"tcp://*:{port}"
+    assert resolved.replay_endpoint == f"tcp://*:{replay_port}"
     args = FakeServerArgs(kv_events_config="")
     assert rust.default_kv_events_config(args, environ={}) == args.kv_events_config
     published_at(args)
-    # Two attention-DP ranks publish on two consecutive ports: both free.
+    # Two attention-DP ranks publish and replay on two consecutive non-overlapping ports each: all free.
     args = FakeServerArgs(
         mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=2, has_dp=True), rank=None)
     )
     rust.default_kv_events_config(args, environ={})
-    base = published_at(args)
+    base, replay_base = published_at(args)
     assert rust_lifecycle._bindable(base + 1)
+    assert rust_lifecycle._bindable(replay_base + 1)
+    assert set(range(base, base + 2)).isdisjoint(range(replay_base, replay_base + 2))
     # The opt-out.
     for value in ("0", "false", "No", " off "):
         args = FakeServerArgs()
@@ -1242,12 +1254,20 @@ def test_serve_rust_wires_the_server_the_scheduler_and_the_supervisor(monkeypatc
     assert server["model_path"] == "org/m"
     headless = recorded["headless"]
     assert headless.zmq_msgpack is True and headless.skip_tokenizer_init is True
-    # No --kv-events-config was given: the headless scheduler publishes, at a
-    # free port of this host.
+    # No --kv-events-config was given: the headless scheduler publishes and
+    # serves replay at distinct free ports of this host.
     published = json.loads(headless.kv_events_config)
     expected = {"enable_kv_cache_events": True, "publisher": "zmq"}
-    assert published == {**expected, "endpoint": published["endpoint"]}
+    assert published == {
+        **expected,
+        "endpoint": published["endpoint"],
+        "replay_endpoint": published["replay_endpoint"],
+    }
     assert published["endpoint"].startswith("tcp://*:") and published["endpoint"] != "tcp://*:5557"
+    assert (
+        published["replay_endpoint"].startswith("tcp://*:")
+        and published["replay_endpoint"] != published["endpoint"]
+    )
     assert headless.data_parallel_rpc_port == 24321
     supervised_server, engine, drain_secs = recorded["supervised"]
     assert isinstance(supervised_server, FakeServer)
@@ -2114,3 +2134,35 @@ def test_server_facts_carry_the_structural_tag_vocabulary_of_an_older_xgrammar(m
         rust.server_facts(_GrammarServerArgs(grammar_backend="xgrammar"))["server_args_json"]
     )
     assert "structural_tag_vocabulary" not in current
+
+
+def test_the_launchers_kv_events_default_hands_its_exclusions_to_the_draw(monkeypatch):
+    """``serve`` names the ports it is about to bind (the servicer's metrics
+    port among them, which ``target.port`` does not cover): the launcher
+    passes them on to the publishers' draw."""
+    asked: list = []
+
+    def endpoint_pair(ranks=1, exclude=()):
+        asked.append(set(exclude))
+        return "tcp://*:20000", "tcp://*:20100"
+
+    monkeypatch.delenv(rust.KV_EVENTS_ENV, raising=False)
+    monkeypatch.setattr(rust_lifecycle, "_free_kv_events_endpoint_pair", endpoint_pair)
+    monkeypatch.setattr(rust, "kv_events_unpublishable", lambda server_args, model_config: None)
+    launcher = rust.TokenSpeedLauncher()
+    launcher._cached_model_config = _model_config_of("full_attention")
+    assert launcher.kv_events_default(FakeServerArgs(), exclude=(29100,)) is not None
+    assert len(asked) == 1 and {50051, 29100} <= asked[0]
+
+
+@pytest.mark.parametrize(
+    ("mode", "port", "ports"),
+    [("prefill", 20000, (20000,)), ("decode", 20000, ()), ("null", 20000, ()), ("prefill", 0, ())],
+    ids=["prefill", "decode", "single", "prefill-no-port"],
+)
+def test_the_launcher_names_the_bootstrap_port_bound_beside_the_engine(mode, port, ports):
+    """A prefill side's KV bootstrap server binds its port after the port
+    draws, whoever starts it: ``serve`` keeps the draws clear of it."""
+    args = FakeServerArgs(disaggregation_mode=mode, disaggregation_bootstrap_port=port)
+    assert rust.bootstrap_ports(args) == ports
+    assert rust.TokenSpeedLauncher().listener_ports(args) == ports

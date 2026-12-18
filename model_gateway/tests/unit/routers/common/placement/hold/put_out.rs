@@ -1,0 +1,537 @@
+//! An `OVER` arrival may preempt an `UNDER` request. `watched` lends a cell only if
+//! the gateway has an engine and its spec grants a band `can_preempt`. Outside a watch
+//! nobody would hear the preemption, so the placement is never listed.
+//!
+//! A watch can list only the first successful placement. An unsuccessful attempt
+//! leaves the watch available for that placement, including at a ticket's turn.
+//! A retry after placement cannot replace the first wait in the cell.
+//!
+//! Preemption before the response head goes out yields a 503, even if the head is ready.
+//! If the head goes out first, the edge body takes the wait. Preemption then leaves
+//! the head intact and ends the body even if the first data frame is ready. Even under
+//! `QueuePreemptible::Always`, the edge commits the stream before sending that frame.
+//!
+//! Call `committed` before work a client retry cannot undo. Success rules out later
+//! preemption. If preemption won, the caller must skip that work.
+
+use std::{
+    convert::Infallible,
+    pin::pin,
+    sync::atomic::{AtomicBool, Ordering},
+    task::{Context, Poll, Wake, Waker},
+};
+
+use axum::body::Body;
+use bytes::Bytes;
+use http_body_util::BodyExt;
+use smg_grand_central::document::QueuePreemptible;
+use tokio::sync::mpsc;
+use tokio_stream::{wrappers::ReceiverStream, StreamExt};
+
+use super::*;
+use crate::middleware::edge_body::at_the_edge;
+
+const UNDER: i32 = -200;
+
+const OVER: i32 = -100;
+
+const PUT_OUT_ROWS: &str = "smg_policy_admission_preempted_total{";
+
+fn with_the_right() -> (Arc<WorkerRegistry>, PolicyRegistry) {
+    banded(serde_json::json!({ "can_preempt": true }))
+}
+
+fn under_always() -> (Arc<WorkerRegistry>, PolicyRegistry) {
+    let mut spec = banded_spec(serde_json::json!({ "can_preempt": true }));
+    let batch = spec.admissions.get_mut("batch").expect("the admission");
+    let scheduler = batch.scheduler.as_mut().expect("the scheduler");
+    scheduler.queues[0].preemptible = QueuePreemptible::Always;
+    single_under(&spec)
+}
+
+#[derive(Default)]
+struct Noted(AtomicBool);
+
+impl Wake for Noted {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl Noted {
+    fn woken(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// To isolate the preemption wake, keep the worker silent and omit the keep-alive timer.
+/// Poll the parked future again only when its own waker fires.
+fn poll_noting<F: Future>(parked: Pin<&mut F>) -> (Poll<F::Output>, Arc<Noted>) {
+    let noted = Arc::new(Noted::default());
+    let waker = Waker::from(Arc::clone(&noted));
+    let polled = parked.poll(&mut Context::from_waker(&waker));
+    (polled, noted)
+}
+
+/// The worker's only send must be occupied. Even an arrival that preempts waits for its turn.
+fn arrival(registry: &WorkerRegistry, policies: &PolicyRegistry) -> Turning {
+    let hold = RequestHold::default();
+    let asked = ask_as(registry, policies, ("", OVER), &hold);
+    assert!(asked.is_err(), "the load limit is full");
+    assert!(hold.waits(), "the arrival takes a ticket");
+    turn(hold, policies).expect("the arrival waits")
+}
+
+async fn placed_at_its_turn(
+    turning: Turning,
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+) {
+    let hold = turning.await.expect("the arrival's turn comes");
+    let placed = ask_as(registry, policies, ("", OVER), &hold);
+    assert!(placed.is_ok(), "the arrival is placed at its turn");
+}
+
+fn put_out_rows(policies: &PolicyRegistry) -> Vec<String> {
+    let mut page = String::new();
+    let engine = policies.engine().expect("the gateway's engine");
+    engine.render_series(&mut page);
+    let rows = page.lines().filter(|row| row.starts_with(PUT_OUT_ROWS));
+    rows.map(str::to_owned).collect()
+}
+
+/// `X-SMG-Preempted` distinguishes this 503 from overload. `Retry-After` is in seconds.
+fn assert_put_out(refusal: &Response) {
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    assert_eq!(read(refusal), (unavailable, PREEMPTED_CODE, Some("1")));
+    let marked = refusal.headers().get(HEADER_X_SMG_PREEMPTED);
+    let marked = marked.map(|sent| sent.to_str().expect("a word"));
+    assert_eq!(marked, Some("true"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_put_out_ahead_of_its_head_reads_503_under_its_own_code() {
+    let (registry, policies) = with_the_right();
+    let work = async {
+        let hold = RequestHold::default();
+        let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
+        let _placed = placed.expect("the load limit has room");
+        std::future::pending::<Response>().await
+    };
+    let mut victim = pin!(watched(&policies, work));
+    let (parked, wake) = poll_noting(victim.as_mut());
+    assert!(parked.is_pending(), "the worker is silent");
+    assert!(!wake.woken(), "nobody put the request out yet");
+    let began = tokio::time::Instant::now();
+    let turning = arrival(&registry, &policies);
+    until("the put-out's own wake", || wake.woken()).await;
+    let (answer, _) = poll_noting(victim.as_mut());
+    let Poll::Ready(refusal) = answer else {
+        panic!("the watch answers a request that was put out");
+    };
+    let waited = began.elapsed();
+    assert!(
+        waited < Duration::from_secs(1),
+        "inside a second: {waited:?}"
+    );
+    assert_put_out(&refusal);
+    // The victim's band has no queue of its own, so its label is `other`.
+    let counted = format!(r#"{PUT_OUT_ROWS}admission="batch",band="other",by_band="{OVER}"}} 1"#);
+    assert_eq!(put_out_rows(&policies), [counted]);
+    placed_at_its_turn(turning, &registry, &policies).await;
+}
+
+/// The single-send limit applies to the prefill, but preemption covers the whole pair.
+#[tokio::test(start_paused = true)]
+async fn a_pair_put_out_ahead_of_its_head_reads_the_same_503() {
+    let right = serde_json::to_value(banded_spec(serde_json::json!({ "can_preempt": true })));
+    let right = right.expect("the spec's text");
+    let mut text = serde_json::to_value(holding_spec(60_000, true)).expect("the spec's text");
+    let scheduler = &right["admissions"]["batch"]["scheduler"];
+    text["admissions"]["batch"]["scheduler"] = scheduler.clone();
+    let spec: PolicySpec = serde_json::from_value(text).expect("a pair's spec with the right");
+    let registry = Arc::new(one_pair());
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    policies.set_engine(engine_under(&registry, &spec));
+    let pairs = pairs_of(&registry, &policies);
+    let ask =
+        |band: i32, hold: &RequestHold| ask_pair_as(&registry, &policies, &pairs, ("", band), hold);
+    let work = async {
+        let hold = RequestHold::default();
+        let _placed = ask(UNDER, &hold).expect("the load limit has room");
+        std::future::pending::<Response>().await
+    };
+    let mut victim = pin!(watched(&policies, work));
+    let (parked, wake) = poll_noting(victim.as_mut());
+    assert!(parked.is_pending(), "the pair's workers are silent");
+    let hold = RequestHold::default();
+    assert!(ask(OVER, &hold).is_err(), "the load limit is full");
+    assert!(hold.waits(), "the arrival's pair takes a ticket");
+    let turning = turn(hold, &policies).expect("the arrival's pair waits");
+    until("the put-out's own wake", || wake.woken()).await;
+    let (answer, _) = poll_noting(victim.as_mut());
+    let Poll::Ready(refusal) = answer else {
+        panic!("the watch answers a pair that was put out");
+    };
+    assert_put_out(&refusal);
+    let hold = turning.await.expect("the arrival's turn comes");
+    assert!(ask(OVER, &hold).is_ok(), "the arrival's pair is placed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_put_out_beside_its_ready_head_reads_the_503() {
+    use tokio::sync::oneshot;
+
+    let (registry, policies) = with_the_right();
+    let (answers, answered) = oneshot::channel::<()>();
+    let work = async {
+        let hold = RequestHold::default();
+        let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
+        let placed = placed.expect("the load limit has room");
+        answered.await.expect("the worker answers");
+        stream_over(placed).1
+    };
+    let mut victim = pin!(watched(&policies, work));
+    let (parked, _) = poll_noting(victim.as_mut());
+    assert!(parked.is_pending(), "the worker has not answered yet");
+    let turning = arrival(&registry, &policies);
+    answers.send(()).expect("the work waits for its worker");
+    let (answer, _) = poll_noting(victim.as_mut());
+    let Poll::Ready(refusal) = answer else {
+        panic!("the watch answers a request that was put out");
+    };
+    assert_put_out(&refusal);
+    placed_at_its_turn(turning, &registry, &policies).await;
+}
+
+/// Work runs before the watch checks its wait, so a retry can occur in that same poll.
+#[tokio::test(start_paused = true)]
+async fn a_request_put_out_reads_the_503_where_its_work_asks_again_in_that_poll() {
+    use tokio::sync::oneshot;
+
+    let (registry, policies) = with_the_right();
+    let (retries, retried) = oneshot::channel::<()>();
+    let work = async {
+        let hold = RequestHold::default();
+        let first = ask_as(&registry, &policies, ("", UNDER), &hold);
+        let first = first.expect("the load limit has room");
+        retried.await.expect("the case tells the retry");
+        drop(first);
+        let hold = RequestHold::default();
+        let _again = ask_as(&registry, &policies, ("", UNDER), &hold);
+        std::future::pending::<Response>().await
+    };
+    let mut victim = pin!(watched(&policies, work));
+    let (parked, _) = poll_noting(victim.as_mut());
+    assert!(parked.is_pending(), "the request waits for the case");
+    let turning = arrival(&registry, &policies);
+    retries.send(()).expect("the work waits for the case");
+    let (answer, _) = poll_noting(victim.as_mut());
+    let Poll::Ready(refusal) = answer else {
+        panic!("the watch answers a request that was put out");
+    };
+    assert_put_out(&refusal);
+    assert_eq!(put_out_rows(&policies).len(), 1, "one request is put out");
+    placed_at_its_turn(turning, &registry, &policies).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_placed_at_its_tickets_turn_is_listed_and_is_put_out() {
+    let (registry, policies) = with_the_right();
+    let hold = RequestHold::default();
+    let ahead = ask_as(&registry, &policies, ("", UNDER), &hold);
+    let ahead = ahead.expect("the load limit has room");
+    let work = async {
+        let hold = RequestHold::default();
+        let asked = ask_as(&registry, &policies, ("", UNDER), &hold);
+        assert!(asked.is_err(), "the load limit is full");
+        let turning = turn(hold, &policies).expect("the request waits");
+        let hold = turning.await.expect("the request's turn comes");
+        let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
+        let _placed = placed.expect("the request is placed at its turn");
+        std::future::pending::<Response>().await
+    };
+    let mut victim = pin!(watched(&policies, work));
+    let (parked, turned) = poll_noting(victim.as_mut());
+    assert!(parked.is_pending(), "the request waits for its turn");
+    drop(ahead);
+    until("the turn's wake", || turned.woken()).await;
+    let (parked, wake) = poll_noting(victim.as_mut());
+    assert!(parked.is_pending(), "the worker is silent");
+    let turning = arrival(&registry, &policies);
+    until("the put-out's own wake", || wake.woken()).await;
+    let (answer, _) = poll_noting(victim.as_mut());
+    let Poll::Ready(refusal) = answer else {
+        panic!("the watch answers a request that was put out");
+    };
+    assert_put_out(&refusal);
+    placed_at_its_turn(turning, &registry, &policies).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_placing_call_behind_one_that_placed_is_not_listed_and_is_not_put_out() {
+    use tokio::sync::oneshot;
+
+    let (registry, policies) = with_the_right();
+    let (ends, ended) = oneshot::channel::<()>();
+    let work = async {
+        let hold = RequestHold::default();
+        let first = ask_as(&registry, &policies, ("", UNDER), &hold);
+        drop(first.expect("the load limit has room"));
+        let hold = RequestHold::default();
+        let second = ask_as(&registry, &policies, ("", UNDER), &hold);
+        let _second = second.expect("the first placement left its room");
+        ended.await.expect("the case ends the work");
+        head(StatusCode::OK)
+    };
+    let mut retried = pin!(watched(&policies, work));
+    let (parked, wake) = poll_noting(retried.as_mut());
+    assert!(parked.is_pending(), "the second placement stands");
+    let mut turning = arrival(&registry, &policies);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!wake.woken(), "nothing wakes the watch");
+    let waits = futures::poll!(&mut turning).is_pending();
+    assert!(waits, "the arrival waits behind the second placement");
+    assert!(put_out_rows(&policies).is_empty(), "nobody is put out");
+    ends.send(()).expect("the work waits for the case");
+    let answer = retried.await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    placed_at_its_turn(turning, &registry, &policies).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_committed_is_put_out_no_more() {
+    use tokio::sync::oneshot;
+
+    let (registry, policies) = under_always();
+    let (ends, ended) = oneshot::channel::<()>();
+    let work = async {
+        let hold = RequestHold::default();
+        let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
+        let _placed = placed.expect("the load limit has room");
+        assert!(committed(), "nobody put the request out");
+        ended.await.expect("the case ends the work");
+        head(StatusCode::OK)
+    };
+    let mut running = pin!(watched(&policies, work));
+    let (parked, wake) = poll_noting(running.as_mut());
+    assert!(parked.is_pending(), "the placement stands");
+    let mut turning = arrival(&registry, &policies);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!wake.woken(), "nothing wakes the watch");
+    let waits = futures::poll!(&mut turning).is_pending();
+    assert!(waits, "the arrival waits behind the placement");
+    assert!(put_out_rows(&policies).is_empty(), "nobody is put out");
+    ends.send(()).expect("the work waits for the case");
+    let answer = running.await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    placed_at_its_turn(turning, &registry, &policies).await;
+}
+
+/// A tool loop's first model call may finish before the watch polls again.
+/// Even after dropping the placement, the loop must check `committed` before its first tool.
+#[tokio::test(start_paused = true)]
+async fn a_request_put_out_ahead_of_its_tools_runs_none() {
+    use tokio::sync::oneshot;
+
+    let (registry, policies) = under_always();
+    let (answers, answered) = oneshot::channel::<()>();
+    let ran = AtomicBool::new(false);
+    let work = async {
+        let hold = RequestHold::default();
+        let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
+        let placed = placed.expect("the load limit has room");
+        answered.await.expect("the worker answers");
+        drop(placed);
+        ran.store(committed(), Ordering::Release);
+        head(StatusCode::OK)
+    };
+    let mut victim = pin!(watched(&policies, work));
+    let (parked, _) = poll_noting(victim.as_mut());
+    assert!(parked.is_pending(), "the worker has not answered yet");
+    let turning = arrival(&registry, &policies);
+    answers.send(()).expect("the work waits for its worker");
+    let (answer, _) = poll_noting(victim.as_mut());
+    let Poll::Ready(refusal) = answer else {
+        panic!("the watch answers a request that was put out");
+    };
+    assert_put_out(&refusal);
+    assert!(!ran.load(Ordering::Acquire), "no tool of the request ran");
+    placed_at_its_turn(turning, &registry, &policies).await;
+}
+
+/// A background response commits before placement because its work outlives the response.
+#[tokio::test(start_paused = true)]
+async fn a_route_that_committed_ahead_of_its_placing_call_is_not_listed() {
+    use tokio::sync::oneshot;
+
+    let (registry, policies) = with_the_right();
+    let (ends, ended) = oneshot::channel::<()>();
+    let work = async {
+        assert!(committed(), "no wait stands yet");
+        let hold = RequestHold::default();
+        let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
+        let _placed = placed.expect("the load limit has room");
+        ended.await.expect("the case ends the work");
+        head(StatusCode::OK)
+    };
+    let mut running = pin!(watched(&policies, work));
+    let (parked, wake) = poll_noting(running.as_mut());
+    assert!(parked.is_pending(), "the placement stands");
+    let mut turning = arrival(&registry, &policies);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!wake.woken(), "nothing wakes the watch");
+    let waits = futures::poll!(&mut turning).is_pending();
+    assert!(waits, "the arrival waits behind the placement");
+    assert!(put_out_rows(&policies).is_empty(), "nobody is put out");
+    ends.send(()).expect("the work waits for the case");
+    let answer = running.await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    placed_at_its_turn(turning, &registry, &policies).await;
+}
+
+fn head(status: StatusCode) -> Response {
+    let mut head = Response::new(Body::empty());
+    *head.status_mut() = status;
+    head
+}
+
+async fn lends_a_cell(policies: &PolicyRegistry) -> bool {
+    let work = async {
+        let lent = PUT_OUT.try_with(|_| ()).is_ok();
+        head(if lent {
+            StatusCode::OK
+        } else {
+            StatusCode::NO_CONTENT
+        })
+    };
+    watched(policies, work).await.status() == StatusCode::OK
+}
+
+#[tokio::test]
+async fn a_watch_lends_its_cell_under_a_spec_with_the_right_alone() {
+    let (_registry, policies) = with_the_right();
+    assert!(lends_a_cell(&policies).await, "the right lends the cell");
+    let (_registry, policies) = banded(serde_json::json!({}));
+    assert!(!lends_a_cell(&policies).await, "no right, no cell");
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    assert!(!lends_a_cell(&policies).await, "no engine, no cell");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_placed_outside_a_watch_is_not_put_out() {
+    let (registry, policies) = with_the_right();
+    let hold = RequestHold::default();
+    let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
+    let placed = placed.expect("the load limit has room");
+    let mut turning = arrival(&registry, &policies);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let waits = futures::poll!(&mut turning).is_pending();
+    assert!(waits, "the arrival waits behind the placed request");
+    assert!(put_out_rows(&policies).is_empty(), "nobody is put out");
+    drop(placed);
+    placed_at_its_turn(turning, &registry, &policies).await;
+}
+
+/// The response defaults to 200. Its body captures `placed` for the stream's lifetime.
+fn stream_over(placed: Placed) -> (mpsc::Sender<Result<Bytes, Infallible>>, Response) {
+    let (worker, frames) = mpsc::channel(1);
+    let frames = ReceiverStream::new(frames).map(move |frame| {
+        let _kept: &Placed = &placed;
+        frame
+    });
+    (worker, Response::new(Body::from_stream(frames)))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_put_out_behind_its_head_ends_with_no_frame() {
+    let (registry, policies) = with_the_right();
+    let mut worker = None;
+    let work = async {
+        let hold = RequestHold::default();
+        let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
+        let (frames, head) = stream_over(placed.expect("the load limit has room"));
+        worker = Some(frames);
+        head
+    };
+    let head = watched(&policies, work).await;
+    assert_eq!(head.status(), StatusCode::OK);
+    let mut body = at_the_edge(head).into_body();
+    let mut frame = pin!(body.frame());
+    let (parked, wake) = poll_noting(frame.as_mut());
+    assert!(parked.is_pending(), "the worker sent no frame");
+    let began = tokio::time::Instant::now();
+    let turning = arrival(&registry, &policies);
+    until("the put-out's own wake", || wake.woken()).await;
+    let (ended, _) = poll_noting(frame.as_mut());
+    assert!(
+        matches!(ended, Poll::Ready(None)),
+        "the body ends with no frame"
+    );
+    let waited = began.elapsed();
+    assert!(
+        waited < Duration::from_secs(1),
+        "inside a second: {waited:?}"
+    );
+    assert!(worker.is_some(), "the worker's end stood open throughout");
+    placed_at_its_turn(turning, &registry, &policies).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_put_out_ahead_of_a_ready_first_frame_sends_no_frame() {
+    let (registry, policies) = under_always();
+    let mut worker = None;
+    let work = async {
+        let hold = RequestHold::default();
+        let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
+        let (frames, head) = stream_over(placed.expect("the load limit has room"));
+        worker = Some(frames);
+        head
+    };
+    let head = watched(&policies, work).await;
+    let worker = worker.expect("the work ran");
+    let mut body = at_the_edge(head).into_body();
+    let turning = arrival(&registry, &policies);
+    let first = Bytes::from_static(b"data: 1\n\n");
+    worker.send(Ok(first)).await.expect("the body's end stands");
+    let read = body.frame().await;
+    assert!(read.is_none(), "the body ends with no frame");
+    placed_at_its_turn(turning, &registry, &policies).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_whose_first_frame_went_is_not_put_out() {
+    let (registry, policies) = under_always();
+    let mut worker = None;
+    let work = async {
+        let hold = RequestHold::default();
+        let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
+        let (frames, head) = stream_over(placed.expect("the load limit has room"));
+        worker = Some(frames);
+        head
+    };
+    let head = watched(&policies, work).await;
+    let worker = worker.expect("the work ran");
+    let mut body = at_the_edge(head).into_body();
+    let first = Bytes::from_static(b"data: 1\n\n");
+    worker
+        .send(Ok(first.clone()))
+        .await
+        .expect("the body reads");
+    let read = body.frame().await.expect("a frame").expect("no error");
+    assert_eq!(read.into_data().ok(), Some(first));
+    let mut turning = arrival(&registry, &policies);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let waits = futures::poll!(&mut turning).is_pending();
+    assert!(waits, "the arrival waits behind the stream");
+    let next = Bytes::from_static(b"data: 2\n\n");
+    worker
+        .send(Ok(next.clone()))
+        .await
+        .expect("the body reads on");
+    let read = body.frame().await.expect("a frame").expect("no error");
+    assert_eq!(read.into_data().ok(), Some(next));
+    assert!(put_out_rows(&policies).is_empty(), "nobody is put out");
+    drop(body);
+    placed_at_its_turn(turning, &registry, &policies).await;
+}

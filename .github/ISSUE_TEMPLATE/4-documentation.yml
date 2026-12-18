@@ -58,8 +58,7 @@ body:
         - mcp
         - mesh
         - tokenizer
-        - reasoning-parser
-        - tool-parser
+        - symphony
         - workflow
         - data-connector
         - multimodal

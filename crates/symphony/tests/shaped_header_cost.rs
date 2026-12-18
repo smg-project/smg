@@ -104,39 +104,48 @@ fn allocated<'d>(engine: &mut Engine, deltas: &[&'d str], out: &mut Events<'d>) 
 /// the tool's name.
 const TABLES: [(&str, &str); 2] = [("muse_spark", "<atem:invoke"), ("gpt_oss", "to=functions.")];
 
+/// What each opener of an answer is written behind: nothing, or a tool's name and a blank, which
+/// the header of the opener before reads past and a new header reads as its own name.
+const NAMES: [&str; 2] = ["", "lookup_the_current_weather_in_a_city "];
+
 /// The openers of one answer: their bytes pass the header's hold cap, so the cap decides the
 /// header of most of them and the end of the stream none.
 const OPENERS: usize = 1024;
 
 /// The bytes an answer may allocate for each byte fed. A run of `muse_spark` allocates 31 fed
-/// whole and 27 fed an opener a delta; every opener handing its header's bytes back allocated
-/// 3,081. A run of `gpt_oss` allocates 30 and 27, and allocated 3,313 fed whole.
+/// whole and 27 fed an opener a delta, 63.6 and 60.7 behind a tool name; every opener handing
+/// its header's bytes back allocated 3,081. A run of `gpt_oss` allocates 30 and 27, 19.4 and
+/// 16.6 behind a tool name; it allocated 3,313 fed whole, and 1,314 behind a tool name.
 const BOUND: usize = 64;
 
 #[test]
 fn an_opener_repeated_with_no_header_allocates_in_proportion_to_the_bytes_fed() {
     for (table, opener) in TABLES {
-        let text = opener.repeat(OPENERS - 1);
-        for whole in [true, false] {
-            let pieces: Vec<&str> = if whole {
-                vec![text.as_str()]
-            } else {
-                vec![opener; OPENERS - 1]
-            };
-            let mut out = Events::new();
-            let named = Table::named(table).expect("a table of the crate");
-            let mut engine = engine(named, opener, &mut out);
-            let bytes = allocated(&mut engine, &pieces, &mut out);
-            assert!(
-                bytes <= BOUND * text.len(),
-                "{table}, whole {whole}: {OPENERS} openers allocated {bytes} bytes for {} bytes fed",
-                text.len()
-            );
-            assert!(
-                !out.iter()
-                    .any(|event| matches!(event, Event::ToolCallStart { .. })),
-                "{table}, whole {whole}: no call starts without its header"
-            );
+        for name in NAMES {
+            let one = format!("{name}{opener}");
+            let text = one.repeat(OPENERS - 1);
+            for whole in [true, false] {
+                let pieces: Vec<&str> = if whole {
+                    vec![text.as_str()]
+                } else {
+                    vec![one.as_str(); OPENERS - 1]
+                };
+                let mut out = Events::new();
+                let named = Table::named(table).expect("a table of the crate");
+                let mut engine = engine(named, opener, &mut out);
+                let bytes = allocated(&mut engine, &pieces, &mut out);
+                assert!(
+                    bytes <= BOUND * text.len(),
+                    "{table} {name:?}, whole {whole}: {OPENERS} openers allocated {bytes} bytes \
+                     for {} bytes fed",
+                    text.len()
+                );
+                assert!(
+                    !out.iter()
+                        .any(|event| matches!(event, Event::ToolCallStart { .. })),
+                    "{table} {name:?}, whole {whole}: no call starts without its header"
+                );
+            }
         }
     }
 }

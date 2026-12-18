@@ -171,9 +171,10 @@ async fn the_404_names_the_gateway_as_its_controller_lists_it() {
             .expect("the control listener accepts");
         let listed = async {
             loop {
-                let mut read = Request::new(SnapshotRequest {
-                    slices: vec![Slice::Gateways.into()],
-                    ..SnapshotRequest::default()
+                let mut read = Request::new({
+                    let mut snapshot_request = SnapshotRequest::default();
+                    snapshot_request.slices = vec![Slice::Gateways.into()];
+                    snapshot_request
                 });
                 let operator = AsciiMetadataValue::from_static("operator");
                 read.metadata_mut().insert("x-smg-principal", operator);

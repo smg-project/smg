@@ -167,7 +167,7 @@ impl TrtllmServiceClient {
             max_tokens,
             streaming: body.stream,
             stop,
-            stop_token_ids: vec![],
+            stop_token_ids: body.stop_token_ids.clone().unwrap_or_default(),
             ignore_eos: body.ignore_eos,
             guided_decoding,
             multimodal_input,
@@ -671,6 +671,7 @@ mod tests {
             dp_rank_count: 2,
             loads: vec![
                 proto::SchedulerLoad {
+                    is_placeholder: false,
                     dp_rank: 0,
                     num_running_reqs: 3,
                     num_waiting_reqs: 1,
@@ -690,8 +691,10 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            dp_rank_count_verified: true,
         };
         let loads = openai_protocol::worker::WorkerLoadResponse::from(response);
+        assert!(!loads.dp_rank_count_unverified);
         assert_eq!(
             (
                 loads.dp_rank_count,
@@ -819,6 +822,31 @@ mod tests {
         .unwrap();
         assert_eq!(request.sampling_config.unwrap().seed, Some(7));
         assert_eq!(request.stop_token_ids, vec![1, 2]);
+    }
+
+    /// A chat request's `stop_token_ids` reach the engine request, as a completion
+    /// request's do; a chat request without them sends none.
+    #[test]
+    fn chat_stop_token_ids_reach_the_request() {
+        let stop_token_ids_of = |stop_token_ids: Option<Vec<u32>>| {
+            let body: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": "m", "messages": [{"role": "user", "content": "hi"}],
+                "stop_token_ids": stop_token_ids
+            }))
+            .expect("a chat request");
+            TrtllmServiceClient::build_generate_request_from_chat_parts(
+                "r".into(),
+                &body,
+                "hi".into(),
+                vec![3],
+                None,
+                OutputConstraint::default(),
+            )
+            .expect("built")
+            .stop_token_ids
+        };
+        assert_eq!(stop_token_ids_of(Some(vec![1, 2])), vec![1, 2]);
+        assert_eq!(stop_token_ids_of(None), Vec::<u32>::new());
     }
 
     /// A chat request's `min_tokens` reaches the sampling config, as a

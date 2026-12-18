@@ -1,0 +1,24 @@
+# The default binding draws two workers and takes the one with the shorter
+# expected wait. The setup binding exposes the reports the engine has read.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-setup]
+  max_report_age_ms: 5000
+profiles:
+  follow:
+    score: [least-load]
+    pick: power-of-two
+  setup:
+    pick: round-robin
+admissions:
+  setup:
+    load_limits:
+      single:
+        - limit: 64
+          metrics: [{ name: load.running }]
+bindings:
+  - match: { model: "*", header: { name: x-setup, values: ["on"] } }
+    profile: setup
+    admission: setup
+  - match: { model: "*" }
+    profile: follow

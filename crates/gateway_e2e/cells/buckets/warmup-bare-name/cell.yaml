@@ -1,0 +1,21 @@
+shows: With no cache events the warm-up slice diverts no request from the worker least-load picks, though both workers are young.
+
+workers:
+  - name: a
+  - name: b
+
+# Both workers joined well inside the default 60 seconds, so a slice that
+# ruled them warming would send some of its misses to the loaded one.
+script:
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - until:
+      report_read: { worker: a, waiting: 4 }
+  - send: { as: misses, count: 16 }
+
+expect:
+  - answers: { of: misses, status: 200, worker: { b: 16 } }
+  - received: { a: 0, b: 16 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: default }
+      is: 16

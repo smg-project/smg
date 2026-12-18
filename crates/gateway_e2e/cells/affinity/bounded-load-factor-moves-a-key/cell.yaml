@@ -1,0 +1,55 @@
+shows: Under consistent-hash with bounded_load factor 1.5 and no margin, an owner holding 2 requests keeps its keys and one holding 7 loses every key to the other worker.
+
+workers:
+  # One decode pass every 100 ms: a held request of 6,000 tokens stays in
+  # flight for the cell's whole length.
+  - name: a
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: b
+
+script:
+  # Resident tokens part the workers when the ring scores both 0. The
+  # stated counts differ from the workers' own, so the reads below are of
+  # the stated loads.
+  - state_load: { worker: a, load: { num_running_reqs: 3, num_resident_tokens: 100000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_resident_tokens: 1000 } }
+  - until:
+      report_read: { worker: a, running: 3 }
+  - until:
+      report_read: { worker: b, running: 2 }
+  - send:
+      as: hold-two
+      count: 2
+      open: true
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # 2 in flight over a mean of (2 + 0 + 1) / 2: the bound is 2.25.
+  - send:
+      as: under
+      count: 32
+      headers: { x-session-id: "under-${n}" }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - send:
+      as: hold-five
+      count: 5
+      open: true
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # 7 in flight over a mean of (7 + 0 + 1) / 2: the bound is 6.
+  - send:
+      as: over
+      count: 32
+      headers: { x-session-id: "over-${n}" }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  # Ring shares vary with the workers' ports: a worker owns none of 32
+  # keys with a chance under one in 400 million.
+  - answers:
+      of: under
+      status: 200
+      worker: { a: { min: 1 }, b: { min: 1 } }
+  - answers:
+      of: over
+      status: 200
+      worker: { b: 32 }

@@ -1,6 +1,5 @@
-//! The decision's budget: one remainder its calls, its sides and its plugins
-//! draw on, the frame that bounds a call on the clock, and who is charged
-//! when the budget is spent.
+//! How plugin calls share a decision budget, how the frame bounds a call on the clock, and who is
+//! charged when the budget is spent.
 
 use std::sync::Arc;
 
@@ -31,23 +30,17 @@ use crate::{
     SLOW_CALIBRATION, SLOW_FRAME_MICROS, TRIES, UNTIMED_BUDGET_MICROS,
 };
 
-/// The request's budget bounds the decision, not each call: a call finds the
-/// remainder, and a call that runs past it ran out of its frame.
 #[test]
 fn the_decisions_budget_bounds_the_sum_of_its_calls() {
     const CASE: &str = "the decision's budget and the sum of its calls";
-    /// Half the time the constructor's fuel prices at the slow calibration
-    /// (over two hundred microseconds, for a few of work): the least fuel of
-    /// the decision's calls, so no shorter hold has a call charged its time.
+    /// Under half the constructor's fuel-time (over 200 microseconds at this calibration), the
+    /// cheapest call: no shorter hold has a call charged its time rather than its fuel.
     const A_HOLD: std::time::Duration = std::time::Duration::from_micros(100);
     tried(|made| {
         let runtime = runtime();
         let mut burner = spec("burner", guest::record_guest(), mode::BURN_IN_STAGES);
-        // A frame wider than any budget below: each call may take all of
-        // what is left of the request's.
+        // The request remainder is the only cap at this frame size.
         burner.budget_micros = u32::MAX;
-        // The budgets below are burns of fuel: at the slow calibration a call
-        // held off its core is still charged its fuel.
         burner.fuel_per_micro = SLOW_CALIBRATION;
         let fuel_per_micro = burner.fuel_per_micro;
         let plugin = loaded(&runtime, burner);
@@ -78,8 +71,7 @@ fn the_decisions_budget_bounds_the_sum_of_its_calls() {
             (one.answered, one.budget_gone, one.fuel_exhausted),
             (4, 0, 0)
         );
-        // Two and a half calls' worth: the third stage call finds the remainder
-        // short of its work and stops there.
+        // Two and a half stage burns leave the picker short.
         let per_call = whole / 3;
         let budget_micros =
             u32::try_from((per_call * 5 / 2).div_ceil(fuel_per_micro)).expect("fits");
@@ -91,11 +83,8 @@ fn the_decisions_budget_bounds_the_sum_of_its_calls() {
             "the fallbacks decide"
         );
         let two = plugin.stats();
-        // The run-out is the plugin's own only where no call was charged past
-        // its fuel, and a call is charged its time once that passes its fuel at
-        // the calibration: one hold inside the constructor makes the picker's
-        // run-out the decision's budget spent. A decision whose thread was off
-        // the CPU that long says so and is made again.
+        // A hold inside the constructor is charged as time, past its fuel: the picker's run-out is
+        // then the decision's budget spent, not the plugin's own, and the decision is made again.
         let ran_out = (
             two.answered - one.answered,
             two.budget_gone,
@@ -114,8 +103,8 @@ fn the_decisions_budget_bounds_the_sum_of_its_calls() {
             (3, 0, 1, 0),
             "the constructor, the filter and the scorer answered, and the picker's grant was the remainder and ran out: the calls together exceeded the budget (try {made}, the thread off the CPU {held:?}): {two:?}"
         );
-        // The run-out emptied the slot and the close rebuilt it: one `init`, the
-        // load's cost, burnt outside the decision's budget.
+        // The close rebuilds the dropped instance: one `init`, as costly as the load's (`before`),
+        // outside the decision's budget.
         let init = before;
         assert!(
             two.fuel_used - one.fuel_used <= u64::from(budget_micros) * fuel_per_micro + init,
@@ -125,23 +114,16 @@ fn the_decisions_budget_bounds_the_sum_of_its_calls() {
     });
 }
 
-/// A loop of whole-memory fills under a calibration that underprices it:
-/// fuel prices a fill by its size, and at this calibration the frame's fuel
-/// lasts seconds of them. The frame's bound on the clock ends the call, on
-/// the time its thread had the CPU, counted as the frame running out.
 #[test]
 fn a_bulk_memory_loop_meets_the_frames_bound_on_the_clock() {
     tried(a_bulk_memory_loop_meets_the_frames_bound_on_the_clock_in_a_try);
 }
 
-/// One try of the case above, told its number: whether it stood.
 fn a_bulk_memory_loop_meets_the_frames_bound_on_the_clock_in_a_try(made: u32) -> bool {
     const CASE: &str = "a bulk-memory loop";
     let runtime = runtime();
-    // A calibration no host has: at it the frame's fuel lasts seconds of
-    // fills (a fill is charged by its length), so only the clock can end the
-    // loop inside the bound below; with the deadline late or the ticker
-    // asleep the case reads seconds and fails.
+    // Fuel charges a fill by size. At this calibration fuel would last seconds,
+    // so only the clock can stop the loop within the test bound.
     let mut filler = spec("filler", guest::record_guest(), mode::FILL_IN_SCORE);
     filler.fuel_per_micro = 20_000_000;
     let plugin = loaded(&runtime, filler);
@@ -159,11 +141,10 @@ fn a_bulk_memory_loop_meets_the_frames_bound_on_the_clock_in_a_try(made: u32) ->
         (1, 0),
         "the frame ran out on the clock, not on fuel: {stats:?}"
     );
-    // The bound ended the call, so the call is the plugin's and never
-    // unread. A call of the decision the runner itself held is unread by
-    // right, so the count is asserted where the decision kept its thread on
-    // the CPU.
-    if off_the_cpu < std::time::Duration::from_micros(u64::from(FRAME_MICROS) / 4) {
+    // The bound ended the call, so it is the plugin's and never unread. A runner hold can make the
+    // decision's other calls unread, so assert the count only where the thread kept the CPU.
+    let a_hold = std::time::Duration::from_micros(u64::from(FRAME_MICROS) / 4);
+    if off_the_cpu < a_hold {
         assert_eq!(
             stats.unread, 0,
             "a call its bound ended is never unread: {stats:?}"
@@ -174,14 +155,21 @@ fn a_bulk_memory_loop_meets_the_frames_bound_on_the_clock_in_a_try(made: u32) ->
             "the decision's thread was off the CPU a quarter of the frame",
         );
     }
-    // A fill costs its sixteen million bytes under a frame of two hundred
-    // thousand million units, so the loop would run for seconds on fuel
-    // alone; the bound ends it within a few ticks of the frame (a trapped
-    // call's fuel reads as spent: the store's counter is not synced on an
-    // interrupt). The bound counts the time this thread had the CPU, so the
-    // case reads the clock the bound counts: on a starved runner the wall
-    // clock reads more, by the share of the CPU the thread was given.
+    // Read the clock the bound counts, this thread's CPU time: the wall clock reads more on a
+    // starved runner. An interrupt leaves the store's fuel counter unsynced, so the call's fuel
+    // reads short of what it burnt.
     let bound = std::time::Duration::from_micros(u64::from(FRAME_MICROS) * 20);
+    // A late runtime tick or slow fill can overshoot the bound at the next guest
+    // check. Retry an overshoot with a quarter-frame off-CPU witness, up to `TRIES`.
+    if had >= bound && off_the_cpu >= a_hold && made < TRIES {
+        made_again(
+            CASE,
+            &format!(
+                "the decision's thread was off the CPU {off_the_cpu:?} and had {had:?} on its own clock, the case's bound of {bound:?} or more"
+            ),
+        );
+        return false;
+    }
     assert!(
         had < bound,
         "the bound held: {had:?} on the clock it counts, for a {FRAME_MICROS} us frame"
@@ -189,20 +177,14 @@ fn a_bulk_memory_loop_meets_the_frames_bound_on_the_clock_in_a_try(made: u32) ->
     the_close_rebuilt(CASE, &plugin, off_the_cpu, made)
 }
 
-/// One plugin on both sides of a pair draws on one decision budget: the
-/// sides' calls together never exceed the request's.
 #[test]
 fn a_pair_shares_one_decision_budget() {
     let runtime = runtime();
     let mut burner = spec("pair-burner", guest::record_guest(), mode::BURN_IN_STAGES);
-    // A frame wider than any budget below: the request's alone bounds a
-    // call.
     burner.budget_micros = u32::MAX;
-    // Budgets in burns of fuel, at the slow calibration.
     burner.fuel_per_micro = SLOW_CALIBRATION;
     let fuel_per_micro = burner.fuel_per_micro;
     let plugin = loaded(&runtime, burner);
-    // One burning decision on a single profile calibrates a call's cost.
     let single = plugin_engine(&plugin);
     let before = plugin.stats().fuel_used;
     let facts_of = |budget_micros: u32| {
@@ -221,10 +203,9 @@ fn a_pair_shares_one_decision_budget() {
         &mut Scratch::new(),
     );
     let per_call = (plugin.stats().fuel_used - before) / 3;
-    // The load's one `init`: what the close's rebuild of an emptied slot
-    // burns, outside the decision's budget.
     let init = before;
-    // Four calls' worth for a pair that would take six: the budget is one.
+    // Four calls' worth is short of the pair's six (three a side): it runs out only if the two
+    // sides draw on one budget.
     let budget_micros = u32::try_from((per_call * 4).div_ceil(fuel_per_micro)).expect("fits");
     let shared = plugin_profile(&plugin, None, None, None);
     let pair = pair_engine(vec![shared], 0);
@@ -270,9 +251,7 @@ fn a_pair_shares_one_decision_budget() {
     );
 }
 
-/// A budget the decision's own calls spend to the last microsecond drops no
-/// healthy instance: the later stage falls back without a call, the
-/// destructor runs under its own small frame, nothing is rebuilt.
+/// The destructor has its own small frame even after the decision budget is spent.
 #[test]
 fn a_spent_budget_drops_no_healthy_instance() {
     let runtime = runtime();
@@ -283,9 +262,8 @@ fn a_spent_budget_drops_no_healthy_instance() {
         mode::LEAST_IN_FLIGHT,
     );
     let engine = plugin_engine(&plugin);
-    // Three microseconds: every call is charged at least one, so the
-    // constructor, the filter and the scorer spend it and the pick finds
-    // nothing left.
+    // Every call is charged at least a microsecond: the constructor, the filter and the scorer
+    // spend all three, so the picker finds nothing left.
     let mut facts = facts(1);
     facts.budget_micros = 3;
     let mut pool_facts = PoolFacts::default();
@@ -318,27 +296,13 @@ fn a_spent_budget_drops_no_healthy_instance() {
     );
 }
 
-/// A long call that answers, then an endless one, end at the budget
-/// together, because the second call's bound is what the first one left, not
-/// its whole frame. Fuel cannot end either call inside the bound at this
-/// calibration; the clock does, counting the time the thread had the CPU.
-/// The decision's own deadline is the wall clock's: where the runner holds
-/// the thread past the budget inside the first call, the remainder is spent
-/// and the second is never made. The case names both worlds, and in both
-/// the calls end at the budget on the clock the bound counts. In both the
-/// decision's budget is spent and the breaker is told nothing: the long
-/// call answered with no reading, so by its fuel the run-out under what it
-/// left is the budget's and by the time it took the plugin's, and nothing
-/// says which. It is the budget's, counted with the calls nothing read, and
-/// it arms the thread; what holds a guest like this one is its decisions'
-/// samples. These are the counts of a host that reads a thread's clock: where
-/// none is, a call spends its charge, the run-out under what the long call
-/// left is the plugin's own, and nothing is counted unread.
+/// The second call's bound is what the first left, not its whole frame, so a long fill that
+/// answers and an endless one end at the budget together. The counts are those of a host with a
+/// thread clock.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn the_decisions_cpu_is_bounded_by_its_budget_whatever_the_fuel() {
     const CASE: &str = "the decision's CPU is bounded by its budget";
-    /// The decision's budget, the second the plugin and the request name.
     const BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
     tried(|made| {
         let runtime = runtime();
@@ -350,10 +314,8 @@ fn the_decisions_cpu_is_bounded_by_its_budget_whatever_the_fuel() {
         spec.fuel_per_micro = 20_000_000;
         spec.budget_micros = 1_000_000;
         let plugin = loaded(&runtime, spec);
-        // A filter of the host's own behind the plugin's: it is first asked
-        // when the plugin's filter, the long fill, has ended. A scorer of the
-        // host's own behind the plugin's: it is asked when the plugin's score,
-        // the endless fill, has ended, and reads this thread's clock there.
+        // Fuel lasts past the test bound. Probe after each fill stage to tell
+        // whether the second ran and to exclude unbudgeted close work.
         let asked = Arc::new(std::sync::OnceLock::new());
         let scored = Arc::new(std::sync::OnceLock::new());
         let mut profile = plugin_profile(&plugin, None, None, None);
@@ -387,6 +349,9 @@ fn the_decisions_cpu_is_bounded_by_its_budget_whatever_the_fuel() {
         let cpu = bound_clock().saturating_sub(cpu_before);
         let off_the_cpu = elapsed.saturating_sub(cpu);
         let stats = plugin.stats();
+        // If the second fill runs out, fuel and elapsed time disagree on who
+        // spent the budget. Count that ambiguity as unread and arm the thread
+        // without charging the breaker's failure count.
         assert_eq!(stats.traps, 0, "{stats:?}");
         assert_eq!(
             (
@@ -397,18 +362,11 @@ fn the_decisions_cpu_is_bounded_by_its_budget_whatever_the_fuel() {
             (0, 1, 0),
             "the decision's budget was spent, by a run-out or with no call: {stats:?}"
         );
-        // The close's rebuild is an `init`, on the wall clock.
         if !the_close_rebuilt(CASE, &plugin, off_the_cpu, made) {
             return false;
         }
-        // The long fill answers inside the decision's second, and the endless
-        // one is called and runs out on the clock, mid-call. A runner can slow
-        // the long fill past the whole second, with its thread on the CPU or
-        // off it, and the endless fill then gets no call. The host's own
-        // filter says so: the long fill had ended at or past the budget. The
-        // fuel cannot: a call the clock ends reads as no fuel burnt. Such a
-        // decision is made again, and so is one whose thread was off the CPU
-        // half its budget.
+        // The first fill can spend the wall budget before the second is called. The host's filter
+        // time says so; fuel cannot, as a call the clock ends reads as no fuel burnt.
         let ran_out = (stats.unread, stats.stalls, stats.lazy_instantiations);
         let long_fill = asked
             .get()
@@ -430,19 +388,11 @@ fn the_decisions_cpu_is_bounded_by_its_budget_whatever_the_fuel() {
             (1, 0, 1),
             "the run-out was counted with the calls nothing read, and its instance went (try {made}, {elapsed:?} on the wall, {cpu:?} on the thread's clock): {stats:?}"
         );
-        // Eight hundred fills take two to four hundred milliseconds, by the
-        // host, and answer; the endless fill then gets what the second has
-        // left, plus a tick and the fill in flight, so the two calls end within
-        // milliseconds of the budget. A whole-frame bound would run the endless
-        // fill the frame's whole second on top: a fifth of a second past the
-        // budget at the least. The line is the budget and a tenth. The bound
-        // counts the time this thread had the CPU, so the case reads the clock
-        // the bound counts: on a starved runner the wall clock reads more, by
-        // the share of the CPU the thread was given. It reads that clock where
-        // the endless fill ended, in the host's own scorer, and not at the
-        // decision's end: the close behind the calls drops the instance and
-        // rebuilds the slot, memory work no budget of the decision bounds, and
-        // a loaded runner slows it on this thread's own clock.
+        // The first 800 fills take about 200 to 400 ms and answer. The endless fill gets what is
+        // left, so both end within milliseconds of the budget; a whole 1 s frame for it would end
+        // 0.2 s or more past it, so the line is the budget and a tenth. Read thread CPU time (the
+        // clock the bound counts; the wall clock reads more on a starved runner) at the scorer,
+        // before the close rebuilds the slot.
         let calls = scored
             .get()
             .expect("the host's scorer is asked behind the plugin's")
@@ -455,8 +405,6 @@ fn the_decisions_cpu_is_bounded_by_its_budget_whatever_the_fuel() {
     });
 }
 
-/// A filter of the host's own that keeps every candidate and says when it
-/// was first asked: behind a plugin's filter, when that filter's call ended.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug)]
 struct SaysWhenAsked(Arc<std::sync::OnceLock<std::time::Instant>>);
@@ -473,9 +421,6 @@ impl smg_grand_central::engine::Filter for SaysWhenAsked {
     }
 }
 
-/// A scorer of the host's own that scores every candidate alike and reads
-/// its thread's clock when it is first asked: behind a plugin's scorer, what
-/// the thread had when that scorer's call ended.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug)]
 struct ReadsTheClockWhenAsked(Arc<std::sync::OnceLock<std::time::Duration>>);
@@ -502,20 +447,9 @@ impl smg_grand_central::engine::Scorer for ReadsTheClockWhenAsked {
     }
 }
 
-/// A plugin that alone spends its decisions' budget is charged for it on an
-/// armed thread. A lone plugin whose score spins, under a frame of the whole
-/// budget at the default calibration, where a call takes longer than its
-/// fuel (the host's marshalling is time and no fuel). On a quiet thread its
-/// first run-out is the decision's budget spent, counted with the calls
-/// nothing read, and it arms the thread. From then on a reading gives each
-/// earlier call its one time, the plugin's own spend and the grant reach
-/// the budget, and the run-out is the plugin's own: the failure rule opens
-/// the breaker at the fifth, long before the ring's first read at the
-/// sixty-fourth decision. A reading can run a microsecond short of its
-/// call, and that run-out is the budget's: the case asserts the opening and
-/// its floor, never every decision. Both are asserted where no hold moved
-/// the run: a call the host held is short by its reading, and its
-/// decision's run-out is the budget's.
+/// Marshalling adds time without fuel, so the first unread run-out arms the thread. After that a
+/// run-out is the plugin's own: the failure rule opens the breaker at the fifth, before the
+/// ring's first read at the 64th decision.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_lone_spinner_on_an_armed_thread_is_charged_and_the_failure_rule_opens_it() {
@@ -548,6 +482,8 @@ fn a_lone_spinner_on_an_armed_thread_is_charged_and_the_failure_rule_opens_it() 
         s.unread >= 1,
         "the first run-out of a quiet thread was counted with the calls nothing read: {s:?}"
     );
+    // A CPU reading can come up a microsecond short or exclude a host hold.
+    // Check the failure-count floor on quiet runs instead of each attribution.
     if no_hold("a lone spinner", on_the_cpu, &[&spinner]) {
         assert!(
             s.fuel_exhausted >= 5,
@@ -560,20 +496,12 @@ fn a_lone_spinner_on_an_armed_thread_is_charged_and_the_failure_rule_opens_it() 
     }
 }
 
-/// Two plugins in one profile: the scorer spends most of the budget, the
-/// picker runs out under what is left. The decision's budget is spent, the
-/// picker's instance goes, and the picker's breaker is untouched. A call is
-/// late by the wall clock: a try whose thread was held off the CPU reads a
-/// late call that nothing read, and is made again. So is a try in which the
-/// host says it ended the close's rebuild at the init frame's deadline: the
-/// rebuild is an `init`, on the wall clock, and an ended one is counted as
-/// no lazy instantiation.
+/// A picker's clamped run-out still drops its instance, with no breaker charge.
 #[test]
 fn an_exhaustion_under_another_plugins_clamp_is_the_decisions_budget_spent() {
     tried(an_exhaustion_under_another_plugins_clamp_is_the_decisions_budget_spent_in_a_try);
 }
 
-/// One try of the case above, told its number: whether it stood.
 fn an_exhaustion_under_another_plugins_clamp_is_the_decisions_budget_spent_in_a_try(
     made: u32,
 ) -> bool {
@@ -585,8 +513,7 @@ fn an_exhaustion_under_another_plugins_clamp_is_the_decisions_budget_spent_in_a_
         guest::record_guest(),
         mode::BURN_IN_STAGES,
     );
-    // A name no other case loads: the host's warning of an ended rebuild is
-    // read by the plugin's name.
+    // The rebuild warning is matched by name, so the name must be unique.
     let mut picker_spec = spec(
         "picker-under-a-clamp",
         guest::record_guest(),
@@ -596,7 +523,6 @@ fn an_exhaustion_under_another_plugins_clamp_is_the_decisions_budget_spent_in_a_
     picker_spec.budget_micros = SLOW_FRAME_MICROS;
     let fuel_per_micro = picker_spec.fuel_per_micro;
     let picker = loaded(&runtime, picker_spec);
-    // One burn's fuel, from the scorer alone at a large budget.
     let before = scorer.stats().fuel_used;
     let mut request_facts = facts(1);
     request_facts.budget_micros = 1_000_000;
@@ -619,8 +545,7 @@ fn an_exhaustion_under_another_plugins_clamp_is_the_decisions_budget_spent_in_a_
     )];
     let engine = single_engine(profile);
     let gauged = scorer.stats().answered;
-    // A burn and a half, plus a little for the constructors: the scorer's
-    // burn fits, the picker's does not.
+    // One and a half burns plus constructor slack leave the picker short.
     let budget_micros = u32::try_from((burn * 3 / 2).div_ceil(fuel_per_micro) + 20).expect("fits");
     let (wall, cpu) = (std::time::Instant::now(), bound_clock());
     let mut request_facts = facts(1);
@@ -649,9 +574,8 @@ fn an_exhaustion_under_another_plugins_clamp_is_the_decisions_budget_spent_in_a_
     if held_counts_are_made_again(CASE, stood, held, made) {
         return false;
     }
-    // The close's rebuild is an `init`, on the wall clock: one the host ended
-    // at the init frame's deadline is one lazy instantiation short, whatever
-    // the thread's clock read.
+    // A rebuild the host ended at its wall-clock `init` deadline leaves one lazy instantiation
+    // short, whatever the thread's CPU clock read: `the_close_rebuilt` makes that try again.
     if !the_close_rebuilt(CASE, &picker, held, made) {
         return false;
     }
@@ -679,16 +603,12 @@ fn an_exhaustion_under_another_plugins_clamp_is_the_decisions_budget_spent_in_a_
     true
 }
 
-/// The decision's first open seeds its budget and every later open draws on
-/// it: one plugin on both sides of a pair, a constructor that burns, a budget
-/// of a burn and a half. The second constructor gets what the first left and
-/// runs out; a budget re-seeded per open would let it through.
+/// A burn and a half would let both constructors through if each open reseeded the budget.
 #[test]
 fn the_first_open_seeds_the_budget_and_later_opens_draw_on_it() {
     tried(the_first_open_seeds_the_budget_and_later_opens_draw_on_it_in_a_try);
 }
 
-/// One try of the case above, told its number: whether it stood.
 fn the_first_open_seeds_the_budget_and_later_opens_draw_on_it_in_a_try(made: u32) -> bool {
     const CASE: &str = "the first open's seed";
     let runtime = runtime();
@@ -697,15 +617,10 @@ fn the_first_open_seeds_the_budget_and_later_opens_draw_on_it_in_a_try(made: u32
         guest::record_guest(),
         mode::BURN_IN_CONSTRUCTOR,
     );
-    // A frame wider than any budget below: the request's alone bounds a
-    // call.
     spec.budget_micros = u32::MAX;
-    // Budgets in burns of fuel, at the slow calibration.
     spec.fuel_per_micro = SLOW_CALIBRATION;
     let fuel_per_micro = spec.fuel_per_micro;
     let plugin = loaded(&runtime, spec);
-    // One decision's fuel on a single profile: the burning constructor and
-    // three cheap stages.
     let before = plugin.stats().fuel_used;
     let mut request_facts = facts(1);
     request_facts.budget_micros = 1_000_000;
@@ -766,13 +681,7 @@ fn the_first_open_seeds_the_budget_and_later_opens_draw_on_it_in_a_try(made: u32
     the_close_rebuilt(CASE, &plugin, held, made)
 }
 
-/// Two runtimes built over the same open decisions: a decision that opens a
-/// plugin of each is one decision to both, with one remainder. The scorer,
-/// of the first runtime, spends most of the budget; the picker, of the
-/// second, runs out under what is left, and the run-out is the decision's
-/// budget spent. Built apart, each over open decisions of its own, the
-/// picker's runtime seeds a remainder of its own and the same picker
-/// answers: whoever hosts the engine builds its runtimes over one.
+/// Hosts must give their runtimes the same `OpenDecisions` to share a request's remainder.
 #[test]
 fn runtimes_built_over_the_same_open_decisions_draw_one_remainder_and_apart_draw_two() {
     let under = |shared: bool| {
@@ -796,7 +705,6 @@ fn runtimes_built_over_the_same_open_decisions_draw_one_remainder_and_apart_draw
             guest::record_guest(),
             mode::BURN_IN_STAGES,
         );
-        // One burn's fuel, from the scorer alone at a large budget.
         let before = scorer.stats().fuel_used;
         let mut request_facts = facts(1);
         request_facts.budget_micros = 1_000_000;
@@ -819,9 +727,8 @@ fn runtimes_built_over_the_same_open_decisions_draw_one_remainder_and_apart_draw
         )];
         let engine = single_engine(profile);
         let gauged = scorer.stats().answered;
-        // A burn and a half, plus a little for the constructors: the
-        // scorer's burn fits, and the picker's fits only in a remainder the
-        // scorer did not draw.
+        // One and a half burns plus constructor slack: the scorer's burn fits, and the picker's
+        // fits only in a remainder the scorer did not draw.
         let budget_micros =
             u32::try_from((burn * 3 / 2).div_ceil(SLOW_CALIBRATION) + 20).expect("fits");
         let mut request_facts = facts(1);
@@ -862,15 +769,8 @@ fn runtimes_built_over_the_same_open_decisions_draw_one_remainder_and_apart_draw
     );
 }
 
-/// Case (a) of the shared budget, in both scope orders: an honest scorer and
-/// a scorer that spins, both with a frame of the whole budget. Neither
-/// order charges the spinner on the breaker's failure count: it never consumed
-/// the budget alone (the other's constructor spent first), so each decision
-/// is the decision's budget spent. Its stage samples score the remainder it
-/// took of the budget, the ring survives its rebuilds, and the window (64
-/// samples) opens its breaker; the honest scorer's never opens. The case
-/// decides until that opening: a decision whose budget a hold of the runner
-/// spent before the spinner's constructor writes no sample.
+/// The honest plugin's constructor spends first in either scope order, so each spinner run-out is
+/// the budget's and charges no failure; its samples (the ring outlives rebuilds) open the breaker.
 #[test]
 fn a_spinner_behind_an_honest_scorer_opens_its_breaker_at_the_window_in_either_order() {
     for spinner_first in [false, true] {
@@ -920,6 +820,7 @@ fn a_spinner_behind_an_honest_scorer_opens_its_breaker_at_the_window_in_either_o
             on_the_cpu,
             &[&spinner, &honest],
         );
+        // A hold can spend the budget before the spinner's constructor, leaving no sample.
         if quiet {
             assert_eq!(
                 s.answered, 64,
@@ -947,19 +848,12 @@ fn a_spinner_behind_an_honest_scorer_opens_its_breaker_at_the_window_in_either_o
     }
 }
 
-/// Cases (b) and (d): three honest scorers at a quarter of the budget each,
-/// then a scorer that spins. The spinner takes the last quarter and a half,
-/// more than any one of them and less than its own frame: the decision's
-/// budget is spent, visibly in its counters, and nobody is charged (no share
-/// rule: under a shared budget the design promises a bounded decision and
-/// the per-plugin counters, not a culprit); its samples, a third of the
-/// budget, open nothing over a window.
+/// The spinner gets more than any neighbour, but shared spend alone assigns no culprit.
 #[test]
 fn three_honest_quarters_and_a_spinner_charge_nobody() {
     tried(three_honest_quarters_and_a_spinner_charge_nobody_in_a_try);
 }
 
-/// One try of the case above, told its number: whether it stood.
 fn three_honest_quarters_and_a_spinner_charge_nobody_in_a_try(made: u32) -> bool {
     const CASE: &str = "three honest quarters and a spinner";
     let runtime = runtime();
@@ -978,7 +872,6 @@ fn three_honest_quarters_and_a_spinner_charge_nobody_in_a_try(made: u32) -> bool
     spinner_spec.budget_micros = SLOW_FRAME_MICROS;
     let fuel_per_micro = spinner_spec.fuel_per_micro;
     let spinner = loaded(&runtime, spinner_spec);
-    // One burn's fuel, from a burner alone at a large budget.
     let before = burners[0].stats().fuel_used;
     let mut request_facts = facts(1);
     request_facts.budget_micros = 1_000_000;
@@ -1002,7 +895,8 @@ fn three_honest_quarters_and_a_spinner_charge_nobody_in_a_try(made: u32) -> bool
         scorer(&spinner),
     ];
     let engine = single_engine(profile);
-    // Four burns and a half, plus a little for the constructors.
+    // After three honest burns the spinner gets one and a half, a third of the budget: below the
+    // half that reads slow. The extra 40 microseconds cover constructors.
     let budget_micros = u32::try_from((burn * 9 / 2).div_ceil(fuel_per_micro) + 40).expect("fits");
     let mut worst = std::time::Duration::ZERO;
     for seed in 1..=65 {
@@ -1057,12 +951,7 @@ fn three_honest_quarters_and_a_spinner_charge_nobody_in_a_try(made: u32) -> bool
     true
 }
 
-/// Case (e): a plugin whose `init` outlasts a small decision budget. The
-/// remainder clamps the cold slot's `init` below its cost: the decision's
-/// budget is spent (the clamp drawn whole, so a neighbour opened after it
-/// finds the remainder gone), the breaker (which judges `init` under its own
-/// frame) is untouched, and the close rebuilds the slot under the full frame,
-/// so the next decision finds it warm. Five such decisions open nothing.
+/// A clamped cold `init` consumes the remainder. The breaker judges `init` under its own frame.
 #[test]
 fn an_init_the_remainder_clamps_is_the_decisions_budget_spent_and_the_close_rebuilds() {
     tried(
@@ -1070,12 +959,10 @@ fn an_init_the_remainder_clamps_is_the_decisions_budget_spent_and_the_close_rebu
     );
 }
 
-/// One try of the case above, told its number: whether it stood.
 fn an_init_the_remainder_clamps_is_the_decisions_budget_spent_and_the_close_rebuilds_in_a_try(
     made: u32,
 ) -> bool {
     const CASE: &str = "an init the remainder clamps";
-    // The host's warnings are kept from here on: a rebuild that fails says why.
     said();
     let runtime = runtime();
     let heavy = load(
@@ -1144,40 +1031,19 @@ fn an_init_the_remainder_clamps_is_the_decisions_budget_spent_and_the_close_rebu
     true
 }
 
-/// Case (e) under a shadow. A shadow profile's plugin is asked only of a
-/// request that has one frame left for each of its plugin stages, beside
-/// the millisecond every shadow leaves, and its scope opens under what is
-/// left less that millisecond. A cold slot's `init` is one more call under
-/// that budget: the remainder clamps it, so no ask of a shadow's outlasts
-/// what the shadow was handed. Here the shadow profile holds one plugin
-/// stage, its picker. The plugin's frame is two hundred microseconds and
-/// its `init` costs far more. Under a budget a microsecond short of the
-/// floor and that frame the engine declines the shadow under
-/// `shadow-frames` and the plugin is not asked: no count of it moves and
-/// its slot stays cold. Under the floor and the frame the shadow is asked,
-/// and the clamped `init` is the decision's budget spent, never a failure.
-/// The request waits behind the shadow's close too. So that close makes no
-/// instance again where the budget does not hold the whole init frame: the
-/// slot stays cold, and each shadow runs one `init`, the clamped one.
-/// Behind the shadows a live decision of the same thread spends its budget
-/// the same way, and its close makes the instance again under the full
-/// frame, as with no shadow before it.
-/// The same plugin in three stages of a shadow profile is declined a
-/// microsecond under three frames beside the floor: one frame a stage.
+/// A shadow is asked only of a request with the 1 ms floor plus a frame per plugin stage left,
+/// also when one plugin holds all three stages.
 #[test]
 fn a_shadows_cold_slot_runs_its_init_under_the_budget_the_shadow_was_handed() {
     tried(a_shadows_cold_slot_runs_its_init_under_the_budget_the_shadow_was_handed_in_a_try);
 }
 
-/// One try of the case above, told its number: whether it stood.
 fn a_shadows_cold_slot_runs_its_init_under_the_budget_the_shadow_was_handed_in_a_try(
     made: u32,
 ) -> bool {
     const CASE: &str = "a shadow's cold slot";
-    // The floor of every shadow, and the plugin's own frame.
     const FLOOR: u32 = 1_000;
     const FRAME: u32 = 200;
-    // The host's warnings are kept from here on: a rebuild that fails says why.
     said();
     let runtime = runtime();
     let mut heavy = spec(
@@ -1188,7 +1054,6 @@ fn a_shadows_cold_slot_runs_its_init_under_the_budget_the_shadow_was_handed_in_a
     heavy.budget_micros = FRAME;
     let heavy = loaded(&runtime, heavy);
     let live = || Profile::of("live".into(), Box::new(Best));
-    // One plugin stage, the picker: the engine holds one frame a stage.
     let picker = Box::new(WasmPicker::new(heavy.bind(), None));
     let engine = &shadowed_engine(live(), Profile::of("shadow".into(), picker));
     let staged = &shadowed_engine(live(), plugin_profile(&heavy, None, None, None));
@@ -1212,8 +1077,6 @@ fn a_shadows_cold_slot_runs_its_init_under_the_budget_the_shadow_was_handed_in_a
 
     heavy.forget_instance();
     let before = counts(&heavy);
-    // One stage a microsecond short of its frame, and three stages a
-    // microsecond short of three.
     for (engine, short) in [(engine, FLOOR + FRAME - 1), (staged, FLOOR + 3 * FRAME - 1)] {
         let declined = shadow_under(engine, short, 1);
         assert!(
@@ -1224,6 +1087,8 @@ fn a_shadows_cold_slot_runs_its_init_under_the_budget_the_shadow_was_handed_in_a
         assert!(!heavy.is_warm(), "no open, no rebuild");
     }
 
+    // At floor plus one frame the shadow is asked: the cold `init` is clamped by the frame left
+    // after the floor, and the close, which the request waits for, leaves the slot cold.
     let stood = heavy.stats().instantiations;
     for seed in 1..=5 {
         heavy.forget_instance();
@@ -1249,7 +1114,8 @@ fn a_shadows_cold_slot_runs_its_init_under_the_budget_the_shadow_was_handed_in_a
         "one init a shadow, the clamped one, and none at its close: {s:?}"
     );
 
-    // Behind the shadows the thread is a live decision's again.
+    // Behind the shadows the thread is a live decision's again: with the same spent budget, its
+    // close rebuilds under the full init frame.
     let picker = Box::new(WasmPicker::new(heavy.bind(), None));
     let alone = single_engine(Profile::of("live-heavy".into(), picker));
     let mut request = facts(6);
@@ -1274,25 +1140,15 @@ fn a_shadows_cold_slot_runs_its_init_under_the_budget_the_shadow_was_handed_in_a
     true
 }
 
-/// A shadow's call that drops its plugin's instance. The request waits
-/// behind the shadow's close, so that close makes the instance again only
-/// where the budget still holds the whole init frame. A live decision's
-/// close makes it again under that frame whatever is left. Here the
-/// plugin's filter traps, in three shadows and a live decision of one
-/// thread. Under the untimed budget the shadow's close makes the instance
-/// again. Under half the init frame it leaves the slot cold, and no
-/// instance is made. Behind the two a live decision under that half frame
-/// has its slot made again at its close: a shadow's run leaves no mark on
-/// its thread.
+/// The request waits for a shadow's close, so that close rebuilds a dropped instance only where
+/// a whole init frame is left; a live close rebuilds whatever is left.
 #[test]
 fn a_shadows_close_makes_a_dropped_instance_again_only_where_the_init_frame_is_left() {
     tried(a_shadows_close_makes_a_dropped_instance_again_in_a_try);
 }
 
-/// One try of the case above, told its number: whether it stood.
 fn a_shadows_close_makes_a_dropped_instance_again_in_a_try(made: u32) -> bool {
     const CASE: &str = "a shadow's dropped instance";
-    // The host's warnings are kept from here on: a rebuild that fails says why.
     said();
     let half = u32::try_from(INIT_FRAME.as_micros() / 2).expect("a frame in microseconds");
     let runtime = runtime();
@@ -1314,7 +1170,6 @@ fn a_shadows_close_makes_a_dropped_instance_again_in_a_try(made: u32) -> bool {
         (s.traps, s.instantiations, s.lazy_instantiations)
     };
 
-    // The budget holds the init frame: the close makes the instance again.
     let before = counts(&traps);
     let (wall, cpu) = (std::time::Instant::now(), bound_clock());
     shadow_under(UNTIMED_BUDGET_MICROS, 1);
@@ -1328,7 +1183,6 @@ fn a_shadows_close_makes_a_dropped_instance_again_in_a_try(made: u32) -> bool {
         "the filter trapped, and the close made one instance"
     );
 
-    // Half the init frame: the slot stays cold, and no instance is made.
     shadow_under(half, 2);
     let short = counts(&traps);
     assert!(
@@ -1341,7 +1195,7 @@ fn a_shadows_close_makes_a_dropped_instance_again_in_a_try(made: u32) -> bool {
         "the filter trapped, and no instance was made"
     );
 
-    // A live decision behind them, under the same half frame.
+    // A live decision behind them, under the same half frame: the shadows left no mark.
     let mut request = facts(3);
     request.budget_micros = half;
     let (wall, cpu) = (std::time::Instant::now(), bound_clock());
@@ -1349,25 +1203,18 @@ fn a_shadows_close_makes_a_dropped_instance_again_in_a_try(made: u32) -> bool {
     the_close_rebuilt(CASE, &traps, off_cpu_since(wall, cpu), made)
 }
 
-/// Under an operator frame below the budget, the charge is per call. A
-/// three-stage plugin whose every call fits its frame, clamped on its last
-/// call by what three honest neighbours spent, is not charged for the sum of
-/// its calls: the call ran out under the remainder, not under its own frame,
-/// and the plugin did not consume the budget alone. Its share of the
-/// decision, under half, is no slow sample either: sixty-five decisions open
-/// nothing on any side.
+/// With the plugin's frame below the budget, a charge is per call: the last call's run-out under
+/// the neighbours' spend is the budget's, and the plugin's share, under half, is no slow sample.
 #[test]
 fn an_honest_multi_stage_plugin_clamped_under_its_own_frame_is_not_charged() {
     tried(an_honest_multi_stage_plugin_clamped_under_its_own_frame_is_not_charged_in_a_try);
 }
 
-/// One try of the case above, told its number: whether it stood.
 fn an_honest_multi_stage_plugin_clamped_under_its_own_frame_is_not_charged_in_a_try(
     made: u32,
 ) -> bool {
     const CASE: &str = "an honest multi-stage plugin clamped under its own frame";
     let runtime = runtime();
-    // Every charge at the calibration of record is the fuel, exact.
     let mut gauge = spec("gauge", guest::record_guest(), mode::BURN_IN_STAGES);
     gauge.fuel_per_micro = SLOW_CALIBRATION;
     gauge.budget_micros = SLOW_FRAME_MICROS;
@@ -1386,7 +1233,7 @@ fn an_honest_multi_stage_plugin_clamped_under_its_own_frame_is_not_charged_in_a_
     let burn_micros =
         u32::try_from(((gauge.stats().fuel_used - before) / 3).div_ceil(fuel_per_micro))
             .expect("fits");
-    // The frame holds one burn and two thirds: each of the three calls fits.
+    // Each full stage burn fits this frame.
     let mut three_stage = spec("three-stage", guest::record_guest(), mode::BURN_IN_STAGES);
     three_stage.budget_micros = burn_micros * 5 / 3;
     three_stage.fuel_per_micro = SLOW_CALIBRATION;
@@ -1415,15 +1262,9 @@ fn an_honest_multi_stage_plugin_clamped_under_its_own_frame_is_not_charged_in_a_
     profile.filters = filters;
     profile.scorers = scorers;
     let engine = single_engine(profile);
-    // Five burns and a half, plus the constructors: the filter, the score
-    // and the neighbours' scores fit with half a burn of slack, the pick meets
-    // half a burn under its frame of a burn and two thirds. The plugin's
-    // spend, two burns and a half of the five and a half, stays under half
-    // the budget: the decision's sample does not read it slow. A burn is
-    // twenty thousand loop turns, near 118k fuel: near 118 milliseconds at
-    // this calibration against near a tenth of one on the wall, so the slack
-    // holds until one call is held off the core for sixty milliseconds. A
-    // tenth of a burn covers the constructors and the lazy init.
+    // The earlier calls leave the pick half a burn, so the plugin's total spend stays below half
+    // the budget. A burn is about 118 ms of fuel-time but 0.1 ms on the wall, so one call held
+    // about 60 ms off the core can spend that half burn. A tenth covers constructors and lazy init.
     let budget_micros = burn_micros * 11 / 2 + burn_micros / 10;
     let mut worst = std::time::Duration::ZERO;
     for seed in 1..=65 {

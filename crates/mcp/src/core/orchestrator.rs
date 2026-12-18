@@ -41,7 +41,8 @@ use dashmap::DashMap;
 use parking_lot::RwLock;
 use rmcp::{
     model::{CallToolRequestParams, CallToolResult},
-    service::{RunningService, ServiceError},
+    service::{ClientInitializeError, RunningService, ServiceError},
+    transport::streamable_http_client::StreamableHttpError,
     RoleClient,
 };
 use rustls::crypto::{ring, CryptoProvider};
@@ -76,6 +77,112 @@ use crate::{
     tenant::TenantContext,
 };
 
+/// The most pages one listing of a server walks.
+const MAX_LISTING_PAGES: usize = 1_000;
+
+/// The most bytes the items of one listing hold together, serialized: the
+/// bound one message of a server holds.
+const MAX_LISTING_BYTES: usize = {
+    use rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH;
+    DEFAULT_MAX_LINE_LENGTH
+};
+
+/// The items of one listing, page by page: `page` asks for the page at a
+/// cursor and answers its items and the next cursor. The listing fails past
+/// [`MAX_LISTING_PAGES`] pages or, once it names a second page, past
+/// [`MAX_LISTING_BYTES`] bytes of items, its first page included; a listing
+/// of one page is taken as the server sent it.
+async fn walk_pages<T, P, F>(mut page: P) -> Result<Vec<T>, String>
+where
+    T: serde::Serialize,
+    P: FnMut(Option<String>) -> F,
+    F: Future<Output = Result<(Vec<T>, Option<String>), ServiceError>>,
+{
+    let mut items = Vec::new();
+    let mut bytes = 0usize;
+    let mut cursor = None;
+    for _ in 0..MAX_LISTING_PAGES {
+        let later_page = cursor.is_some();
+        let (listed, next) = page(cursor).await.map_err(|error| error.to_string())?;
+        if later_page || next.is_some() {
+            bytes = listed
+                .iter()
+                .fold(bytes, |sum, item| sum.saturating_add(serialized_len(item)));
+            if bytes > MAX_LISTING_BYTES {
+                return Err("the listing holds more bytes than one message".to_string());
+            }
+        }
+        items.extend(listed);
+        match next {
+            Some(next) => cursor = Some(next),
+            None => return Ok(items),
+        }
+    }
+    Err("the listing runs past the pages one listing walks".to_string())
+}
+
+/// The bytes `item` serializes to, counted without a buffer; an item that
+/// cannot be serialized counts past any bound.
+fn serialized_len(item: &impl serde::Serialize) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    match serde_json::to_writer(&mut count, item) {
+        Ok(()) => count.0,
+        Err(_) => usize::MAX,
+    }
+}
+
+/// The page at `cursor` of a listing request.
+fn page_at(cursor: Option<String>) -> rmcp::model::PaginatedRequestParams {
+    rmcp::model::PaginatedRequestParams::default().with_cursor(cursor)
+}
+
+/// [`tools_of`] for a configured server, under `bound`: a listing that has
+/// not ended by then fails like any other. The listing is boxed, as every
+/// bounded listing is: a connect awaits it inline and the start of a gateway
+/// awaits each connect, so a listing held inline would grow both.
+async fn tools_within<S: rmcp::service::Service<RoleClient>>(
+    bound: Duration,
+    client: &RunningService<RoleClient, S>,
+    server_key: &str,
+) -> Result<Vec<ToolEntry>, String> {
+    let listing = Box::pin(tools_of(client, server_key, ToolCategory::Static));
+    match tokio::time::timeout(bound, listing).await {
+        Ok(listed) => listed,
+        Err(_) => {
+            warn!("Listing tools from '{}' did not end in time", server_key);
+            Err("the tool listing did not end in time".to_string())
+        }
+    }
+}
+
+/// The `kind` listing of a server under `bound`: `None`, after a warning,
+/// when it has not ended by then, as when it failed. A caller hands the
+/// listing boxed, as [`tools_within`] boxes its own.
+async fn listed_within<T>(
+    bound: Duration,
+    listing: impl Future<Output = Option<T>>,
+    server_key: &str,
+    kind: &str,
+) -> Option<T> {
+    match tokio::time::timeout(bound, listing).await {
+        Ok(listed) => listed,
+        Err(_) => {
+            warn!("Listing {} from '{}' did not end in time", kind, server_key);
+            None
+        }
+    }
+}
+
 /// A server's tools as inventory entries under `category`: the listing and
 /// the entries; the failure's message, after one warning, when the server
 /// cannot be listed (the caller keeps it as the server's listing error: a
@@ -85,7 +192,11 @@ async fn tools_of<S: rmcp::service::Service<RoleClient>>(
     server_key: &str,
     category: ToolCategory,
 ) -> Result<Vec<ToolEntry>, String> {
-    match client.peer().list_all_tools().await {
+    let listing = walk_pages(|cursor| async move {
+        let page = client.peer().list_tools(Some(page_at(cursor))).await?;
+        Ok::<_, ServiceError>((page.tools, page.next_cursor))
+    });
+    match listing.await {
         Ok(tools) => {
             info!("Discovered {} tools from '{}'", tools.len(), server_key);
             Ok(tools
@@ -100,7 +211,7 @@ async fn tools_of<S: rmcp::service::Service<RoleClient>>(
         }
         Err(e) => {
             warn!("Failed to list tools from '{}': {}", server_key, e);
-            Err(e.to_string())
+            Err(e)
         }
     }
 }
@@ -111,7 +222,11 @@ async fn prompts_of<S: rmcp::service::Service<RoleClient>>(
     client: &RunningService<RoleClient, S>,
     server_key: &str,
 ) -> Option<Vec<(String, Prompt)>> {
-    match client.peer().list_all_prompts().await {
+    let listing = walk_pages(|cursor| async move {
+        let page = client.peer().list_prompts(Some(page_at(cursor))).await?;
+        Ok::<_, ServiceError>((page.prompts, page.next_cursor))
+    });
+    match listing.await {
         Ok(prompts) => {
             info!("Discovered {} prompts from '{}'", prompts.len(), server_key);
             Some(
@@ -134,7 +249,11 @@ async fn resources_of<S: rmcp::service::Service<RoleClient>>(
     client: &RunningService<RoleClient, S>,
     server_key: &str,
 ) -> Option<Vec<(String, Resource)>> {
-    match client.peer().list_all_resources().await {
+    let listing = walk_pages(|cursor| async move {
+        let page = client.peer().list_resources(Some(page_at(cursor))).await?;
+        Ok::<_, ServiceError>((page.resources, page.next_cursor))
+    });
+    match listing.await {
         Ok(resources) => {
             info!(
                 "Discovered {} resources from '{}'",
@@ -360,13 +479,70 @@ fn default_request_headers() -> reqwest::header::HeaderMap {
     headers
 }
 
-/// Build HTTP client with default headers.
+/// What the connect of a server entry fails with where its server answers a
+/// redirect outside the origin of the entry. It names no address: where a
+/// redirect points is the server's word.
+const REDIRECT_LEAVES_ORIGIN: &str =
+    "a redirect outside the origin of the server entry is not followed";
+
+/// The redirects a server entry's client follows: only those inside the
+/// origin of the address before them (its scheme, host and port), up to the
+/// hop limit of the library's default policy. A redirect to any other address
+/// is an error that reads [`REDIRECT_LEAVES_ORIGIN`], so no header of the
+/// entry reaches it.
+fn same_origin_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let next = attempt.url();
+        let same_origin = attempt.previous().last().is_some_and(|before| {
+            before.scheme() == next.scheme()
+                && before.host_str() == next.host_str()
+                && before.port_or_known_default() == next.port_or_known_default()
+        });
+        let hops = attempt.previous().len();
+        if !same_origin {
+            attempt.error(REDIRECT_LEAVES_ORIGIN)
+        } else if hops > 10 {
+            attempt.error("too many redirects")
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
+/// The failure of a streamable connect. A redirect the entry's client refused
+/// ([`same_origin_redirects`]) reads as the reason the policy gave: the error
+/// of the HTTP library names only the address the redirect came from.
+fn streamable_connect_failed(context: &str, error: &ClientInitializeError) -> McpError {
+    let refused = if let ClientInitializeError::TransportError { error, .. } = error {
+        match error
+            .error
+            .downcast_ref::<StreamableHttpError<reqwest::Error>>()
+        {
+            Some(StreamableHttpError::Client(error)) if error.is_redirect() => {
+                std::error::Error::source(error)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    match refused {
+        Some(reason) => McpError::ConnectionFailed(format!("{context}: {reason}")),
+        None => McpError::ConnectionFailed(format!("{context}: {error}")),
+    }
+}
+
+/// Build the HTTP client of a server entry, with its proxy and headers. It
+/// follows a redirect only inside the origin of the address before it
+/// ([`same_origin_redirects`]); a redirect to another address is an error.
 fn build_http_client(
     proxy_config: Option<&McpProxyConfig>,
     token: Option<&str>,
     custom_headers: &HashMap<String, String>,
 ) -> McpResult<reqwest::Client> {
-    let mut builder = http_client_builder().connect_timeout(Duration::from_secs(10));
+    let mut builder = http_client_builder()
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(same_origin_redirects());
 
     if let Some(proxy_cfg) = proxy_config {
         builder = super::proxy::apply_proxy_to_builder(builder, proxy_cfg)?;
@@ -774,12 +950,13 @@ impl McpOrchestrator {
             metrics: Arc::clone(&self.metrics),
             refresh_tx: self.refresh_tx.clone(),
             proxy: self.config.proxy.clone(),
+            listing_bound: self.reconnect_attempt_bound,
         }
     }
 }
 
 /// What connecting a static server reads of the orchestrator, as shared
-/// handles and one copied setting. A recovery cycle runs on a task of its
+/// handles and two copied settings. A recovery cycle runs on a task of its
 /// own and borrows nothing of the call that started it; start-up connects
 /// through the same value, so a static server's entry is put in place one
 /// way.
@@ -791,6 +968,8 @@ struct StaticConnector {
     metrics: Arc<McpMetrics>,
     refresh_tx: mpsc::Sender<RefreshRequest>,
     proxy: Option<McpProxyConfig>,
+    /// The bound of each listing of a connect, the reconnect attempt bound.
+    listing_bound: Duration,
 }
 
 impl StaticConnector {
@@ -821,12 +1000,15 @@ impl StaticConnector {
         let client = Arc::new(client);
 
         let key = config.name.as_str();
-        let (tools, list_error) = match tools_of(client.as_ref(), key, ToolCategory::Static).await {
+        let bound = self.listing_bound;
+        let (tools, list_error) = match tools_within(bound, client.as_ref(), key).await {
             Ok(tools) => (tools, None),
             Err(message) => (Vec::new(), Some(message)),
         };
-        let prompts = prompts_of(client.as_ref(), key).await;
-        let resources = resources_of(client.as_ref(), key).await;
+        let prompts = Box::pin(prompts_of(client.as_ref(), key));
+        let prompts = listed_within(bound, prompts, key, "prompts").await;
+        let resources = Box::pin(resources_of(client.as_ref(), key));
+        let resources = listed_within(bound, resources, key, "resources").await;
 
         // The write-back: nothing awaits between the guard and the entry.
         let slot = self.static_servers.entry(config.name.clone());
@@ -908,9 +1090,9 @@ impl StaticConnector {
 
                 let transport = StreamableHttpClientTransport::with_client(http_client, cfg);
 
-                Box::pin(handler.serve(transport)).await.map_err(|e| {
-                    McpError::ConnectionFailed(format!("initialize streamable client: {e}"))
-                })
+                Box::pin(handler.serve(transport))
+                    .await
+                    .map_err(|e| streamable_connect_failed("initialize streamable client", &e))
             }
         }
     }
@@ -936,6 +1118,7 @@ impl McpOrchestrator {
         let token = self.shutdown_token.clone();
         let tool_inventory = Arc::clone(&self.tool_inventory);
         let static_servers = Arc::clone(&self.static_servers);
+        let bound = self.reconnect_attempt_bound;
 
         #[expect(
             clippy::disallowed_methods,
@@ -971,13 +1154,15 @@ impl McpOrchestrator {
                             // config's aliases go over the result, as at a
                             // connect.
                             let key = request.server_key.as_str();
-                            let Ok(tools) =
-                                tools_of(client.as_ref(), key, ToolCategory::Static).await
+                            let Ok(tools) = tools_within(bound, client.as_ref(), key).await
                             else {
                                 continue;
                             };
-                            let prompts = prompts_of(client.as_ref(), key).await;
-                            let resources = resources_of(client.as_ref(), key).await;
+                            let prompts = Box::pin(prompts_of(client.as_ref(), key));
+                            let prompts = listed_within(bound, prompts, key, "prompts").await;
+                            let resources = Box::pin(resources_of(client.as_ref(), key));
+                            let resources =
+                                listed_within(bound, resources, key, "resources").await;
                             // The write-back is this connection's: a recovery
                             // during the listings replaced the entry (or a
                             // removal dropped it), and its own load's tools
@@ -1132,6 +1317,13 @@ impl McpOrchestrator {
     /// one pooled since under the same key.
     pub(crate) fn is_pooled(&self, key: &PoolKey) -> bool {
         self.connection_pool.contains(key)
+    }
+
+    /// The tools the connection pooled under `key` listed, with its own
+    /// caller's credentials and tenant; `None` once the pool holds no
+    /// connection under it.
+    pub(crate) fn pooled_tools(&self, key: &PoolKey) -> Option<Arc<[ToolEntry]>> {
+        self.connection_pool.listed_tools(key)
     }
 
     /// Execute a single tool using an already-resolved qualified binding.
@@ -1891,9 +2083,9 @@ impl McpOrchestrator {
         // no other, whatever is held under the server's name; when the pool
         // holds none under the key, the call reads the server as not found.
         if let Some(key) = pool_key {
-            // The tools of an address are one list for every key pooled
-            // under it, so a call on an address pooled under more than one
-            // key stays refused.
+            // The inventory holds one list of an address for every key
+            // pooled under it, so a call on an address pooled under more
+            // than one key stays refused.
             if matches!(
                 self.connection_pool.get_unique_by_url(server_key),
                 UrlLookup::Ambiguous
@@ -2104,9 +2296,9 @@ impl McpOrchestrator {
                                     cfg_http,
                                 );
 
-                                Box::pin(().serve(transport)).await.map_err(|e| {
-                                    McpError::ConnectionFailed(format!("streamable: {e}"))
-                                })
+                                Box::pin(().serve(transport))
+                                    .await
+                                    .map_err(|e| streamable_connect_failed("streamable", &e))
                             }
                             McpTransport::Sse { .. } => Err(sse_unsupported(&cfg.name)),
                             McpTransport::Stdio { .. } => Err(McpError::Transport(
@@ -2119,13 +2311,24 @@ impl McpOrchestrator {
         };
 
         // The tools go to the inventory by URL, while this connection is
-        // still pooled under its key; the listing's outcome stays with this
-        // connection (its pool key) and goes to the caller's binding.
+        // still pooled under its key; the listing's outcome and the tools
+        // themselves stay with this connection (its pool key): a binding of
+        // the key reads them, never a listing made with other credentials or
+        // for another tenant. One entry a name, the last listed, as the
+        // inventory keeps them.
         let (entries, list_error) =
             match tools_of(client.as_ref(), &server_key, ToolCategory::Dynamic).await {
                 Ok(entries) => (entries, None),
                 Err(message) => (Vec::new(), Some(message)),
             };
+        let mut names = HashSet::with_capacity(entries.len());
+        let mut own: Vec<ToolEntry> = entries
+            .iter()
+            .rev()
+            .filter(|entry| names.insert(entry.tool_name()))
+            .cloned()
+            .collect();
+        own.reverse();
         let still_pooled = self.connection_pool.set_listing(
             &pool_key,
             &client,
@@ -2133,6 +2336,7 @@ impl McpOrchestrator {
                 Some(message) => Listing::Failed(message.clone()),
                 None => Listing::Listed,
             },
+            own.into(),
             || {
                 for entry in entries {
                     inventory_clone.insert_entry(entry);

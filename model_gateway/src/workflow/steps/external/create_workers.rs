@@ -5,7 +5,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
 use smg_worker::{
-    connection::engine::EngineConnector,
+    connection::{engine::EngineConnector, http_client::LazyHttpClient},
     health::{
         circuit_breaker::CircuitBreakerConfig,
         resilience::{resolve_resilience, ResolvedResilience},
@@ -46,7 +46,7 @@ struct ExternalWorkerParts<'a> {
     labels: &'a HashMap<String, String>,
     priority: u32,
     cost: f32,
-    http_client: Arc<reqwest::Client>,
+    http_client: Arc<LazyHttpClient>,
     http2: bool,
     resilience: ResolvedResilience,
     circuit_breaker: CircuitBreakerConfig,
@@ -66,7 +66,7 @@ fn build_external_worker(parts: ExternalWorkerParts<'_>) -> BasicWorker {
         .connection_mode(ConnectionMode::Http)
         .runtime_type(RuntimeType::External)
         .circuit_breaker_config(parts.circuit_breaker)
-        .http_client(parts.http_client)
+        .http_client_slot(parts.http_client)
         .http2(parts.http2)
         .resilience(parts.resilience)
         .health_config(parts.health)
@@ -127,7 +127,8 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
         let http2 = config.http_pool.http2.unwrap_or(false);
         let http_client = app_context
             .worker_client_cache
-            .get(&config.http_pool, http2)
+            .slot(&config.http_pool, http2)
+            .map(Arc::new)
             .map_err(|e| WorkflowError::StepFailed {
                 step_id: StepId::new("create_external_workers"),
                 message: e,

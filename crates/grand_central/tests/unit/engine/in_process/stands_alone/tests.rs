@@ -1,13 +1,5 @@
-//! What the classic router answers where these cases hold a new answer
-//! of the engine. For a count of tokens it takes one worker of the
-//! prefill pool by its single selection over that pool, the model's
-//! policy over the one list and no decode beside it
-//! (`route_messages_count_tokens` in
-//! `model_gateway/src/routers/http/pd_router.rs`, and
-//! `classic_single_of` in
-//! `model_gateway/src/routers/common/placement.rs`). It asks no
-//! decode and no encoder alone: a pair is selected together
-//! (`select_pair` in the same file).
+//! For token counts the classic router selects one prefill by the model's policy, with no decode.
+//! It selects pairs together and asks for neither decode nor encode alone.
 
 use std::{cell::Cell, sync::Arc, time::Instant};
 
@@ -19,9 +11,9 @@ use super::super::{
     InProcess,
 };
 use crate::{
-    document::spec::{AppliedSpec, PolicySpec, ShadowSpec, PRESETS},
+    document::spec::{AppliedSpec, PolicySpec, PRESETS},
     engine::{
-        decision::{Decision, ShadowKind, ShedReason, Target},
+        decision::{Decision, ShedReason, Target},
         decision_engine::{DecideOutcome, Decides, DecisionRefused, Request, RequestMaker},
         demands::{DemandFacts, Demands},
         framework::pair_classes::PartnerClasses,
@@ -36,7 +28,6 @@ fn engine_of(document: &PolicySpec) -> InProcess {
     InProcess::new(spec.expect("the document validates"))
 }
 
-/// A first attempt of `phase` that states nothing but its seed.
 fn stating<'a>(phase: Phase, seed: u64) -> Request<'a> {
     let mut stated = request();
     stated.facts.phase = phase;
@@ -44,9 +35,7 @@ fn stating<'a>(phase: Phase, seed: u64) -> Request<'a> {
     stated
 }
 
-/// What an entry answers, in the terms two entries are compared by: the
-/// targets' places with their decodes', a shed's reason and stage, or
-/// the refusal.
+/// Compare target positions with optional decode positions, shed reasons and stages, or refusals.
 #[derive(Clone, Debug, PartialEq)]
 enum Answer {
     Picked(Vec<(u32, Option<u32>)>),
@@ -69,7 +58,6 @@ fn answer(decided: Result<Decision, DecisionRefused>) -> Answer {
     }
 }
 
-/// The whole decision the leasing entry answers, with its lease.
 fn leased(
     engine: &InProcess,
     maker: &impl LendsLists,
@@ -79,10 +67,7 @@ fn leased(
     Ok(decided.whole().expect("no place").0)
 }
 
-/// What both entries of ONE engine answer `maker`'s request at `now`:
-/// the entry that issues no lease first, then the leasing entry. For an
-/// answer that no earlier request moves; a policy that takes turns is
-/// asked through [`alike`].
+/// Use one engine only when earlier requests cannot change the answer. Use [`alike`] for rotations.
 fn both(engine: &InProcess, maker: &impl LendsLists, now: Instant) -> (Answer, Answer) {
     let bare = engine.decide_without_lease(maker, now);
     let bare = answer(bare.map(|(decision, _)| decision));
@@ -90,8 +75,6 @@ fn both(engine: &InProcess, maker: &impl LendsLists, now: Instant) -> (Answer, A
     (bare, theirs)
 }
 
-/// A host with room everywhere: every prefill has capacity and every
-/// decode a room.
 #[derive(Debug)]
 struct Open;
 
@@ -105,8 +88,7 @@ impl PairAdmission for Open {
     }
 }
 
-/// A request stated ahead with the lists its host hands for it, and how
-/// many times the engine made it. It states no plain request.
+/// This maker does not advertise a plain request.
 struct Hands<'a> {
     request: Request<'a>,
     lists: WorkerLists<'a>,
@@ -140,8 +122,7 @@ impl LendsLists for Hands<'_> {
     }
 }
 
-/// An engine of `document` with two prefills and two decodes of its
-/// own, every prefill paired with every decode.
+/// Every prefill can pair with either decode.
 struct Paired {
     engine: InProcess,
     sides: [PublishedList; 2],
@@ -162,8 +143,6 @@ impl Paired {
         }
     }
 
-    /// The lists a host hands: none, the prefills alone, or the pair's
-    /// two.
     fn lists(&self, count: usize) -> WorkerLists<'_> {
         let [prefill, decode] = &self.sides;
         match count {
@@ -185,9 +164,7 @@ impl Paired {
     }
 }
 
-/// What two engines made alike answer a request of `phase` over `lists`
-/// lists: the entry that issues no lease on `bare`, the leasing entry on
-/// `leasing`. The two answer alike, and each makes its request once.
+/// Provide matching engines with rotations in step.
 fn alike(bare: &Paired, leasing: &Paired, phase: Phase, lists: usize, now: Instant) -> Answer {
     let asks = Hands::of(stating(phase, 3), bare.lists(lists));
     let alone = bare.engine.decide_without_lease(&asks, now);
@@ -201,12 +178,6 @@ fn alike(bare: &Paired, leasing: &Paired, phase: Phase, lists: usize, now: Insta
     alone
 }
 
-/// Under a plan of one profile a request of a side's phase stands
-/// alone: both entries decide it over the one list its host hands. Of
-/// two engines made alike, each names the same workers for the same
-/// request, under every stock policy and each side's phase. The classic
-/// router's own such request is the count of tokens, one worker of the
-/// prefill pool by the model's policy.
 #[test]
 fn a_phase_its_plan_pairs_no_side_of_stands_alone_at_both_entries() {
     for policy in PRESETS {
@@ -233,27 +204,8 @@ fn a_phase_its_plan_pairs_no_side_of_stands_alone_at_both_entries() {
     }
 }
 
-/// Both entries answer every phase alike over no list, over one and
-/// over a pair's two, under a pair plan: the same pick, the same shed
-/// under the same stage, or the same refusal, and each makes its
-/// request once. An encode request's three lists have an entry of
-/// their own, with its own cases. A side
-/// of the pair never stands alone: a prefill over one list has no
-/// decode to pair with and is decided over no worker, and a decode sent
-/// on its own is refused, as the classic router asks no decode alone.
-/// A single and an encode request are sides of no pair under this
-/// plan: over one list each stands alone, and the binding, which names
-/// no profile for it, declines it. Over no list each is decided over no
-/// worker, and an encode request that hands two is refused.
-///
-/// Under the `epd` plan every phase but the single is a side. Over one
-/// list and over none, an encode request is refused as a decode is, a
-/// prefill is decided over no worker, and a single is as under the
-/// pair plan.
-///
-/// A request for a model no binding matches is a side of no pair
-/// either: over one list it stands alone and is declined by name,
-/// whatever its phase.
+/// Encode belongs to the pair only under `epd`. Three-list encode requests use a separate entry.
+/// Without a matching binding, every phase stands alone on one list.
 #[test]
 fn both_entries_answer_every_phase_over_every_shape_of_lists_alike() {
     let none = Answer::Shed(ShedReason::NoEndpoints, "none");
@@ -263,8 +215,6 @@ fn both_entries_answer_every_phase_over_every_shape_of_lists_alike() {
     let pair = PolicySpec::pair_presets("round_robin", "round_robin").expect("the pair presets");
     let epd = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
     let epd = epd.expect("the presets under the epd plan");
-    // The plan's document, how many shapes of lists it is asked over,
-    // and whether an encode request is a side of its pair.
     for (document, shapes, encodes) in [(&pair, 3, false), (&epd, 2, true)] {
         let (leasing, bare) = (Paired::under(document), Paired::under(document));
         for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
@@ -300,48 +250,8 @@ fn both_entries_answer_every_phase_over_every_shape_of_lists_alike() {
     }
 }
 
-/// The decode phase's own lookup says whether a decode stands alone. A
-/// binding of one profile listed ahead of the pair's for the decode
-/// phase decides a decode asked alone over one list, at both entries.
-/// The prefill lookup still resolves to the pair: a prefill over one
-/// list is its pair's first side, over no worker, and over the pair's
-/// two lists the pair is decided. The classic router has no such
-/// request: it asks no decode alone.
-#[test]
-fn a_binding_of_one_profile_ahead_of_the_pairs_decides_a_decode_alone() {
-    let mut document =
-        PolicySpec::pair_presets("round_robin", "round_robin").expect("the pair presets");
-    let mut ahead = document.bindings[0].clone();
-    ahead.matcher.phase = vec![Phase::Decode];
-    ahead.plan = None;
-    ahead.profiles.clear();
-    ahead.profile = Some("decode".into());
-    document.bindings.insert(0, ahead);
-    let (leasing, bare) = (Paired::under(&document), Paired::under(&document));
-    let none = Answer::Shed(ShedReason::NoEndpoints, "none");
-    let now = Instant::now();
-    let ask = |phase, lists| alike(&bare, &leasing, phase, lists, now);
-    let alone = ask(Phase::Decode, 1);
-    assert!(
-        matches!(&alone, Answer::Picked(targets) if targets.iter().all(|at| at.1.is_none())),
-        "one worker of the one list: {alone:?}"
-    );
-    assert_eq!(ask(Phase::Decode, 0), none, "no list, no worker");
-    assert_eq!(ask(Phase::Prefill, 1), none, "its pair's first side");
-    let pair = ask(Phase::Prefill, 2);
-    assert!(
-        matches!(&pair, Answer::Picked(targets) if targets.iter().all(|at| at.1.is_some())),
-        "the pair, under the pair binding: {pair:?}"
-    );
-}
-
-/// A prefill that stands alone is held to the input alone: its
-/// completion's bound and the way its constraint was decided are a
-/// decode's to hold, and a host states both bounds whatever the phase.
-/// A single is held to both, and so are a decode and an encode request
-/// that stand alone. Both entries answer alike. The classic router's
-/// count of tokens generates nothing, and its prefill worker is asked
-/// for no completion.
+/// Hosts state both bounds. Of these phases, only prefill leaves the output bound and decoding
+/// constraint to decode. The classic token count asks for no completion.
 #[test]
 fn a_prefill_that_stands_alone_is_held_to_the_input_alone() {
     let document = PolicySpec::preset("random").expect("a built-in preset");
@@ -392,76 +302,4 @@ fn a_prefill_that_stands_alone_is_held_to_the_input_alone() {
             );
         }
     }
-}
-
-/// A binding matches by phase, and a request that stands alone runs the
-/// shadow of ITS binding. Here the binding of the prefill phase names a
-/// shadow and the binding behind it names none: a prefill's shadow
-/// decides and is counted under the first binding, before a single
-/// request of the same list and after it, and a single's runs none.
-#[test]
-fn a_request_that_stands_alone_runs_the_shadow_of_its_own_phases_binding() {
-    let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
-    let twin = document
-        .profiles
-        .values()
-        .next()
-        .expect("a profile")
-        .clone();
-    document.profiles.insert("twin".into(), twin);
-    let mut rest = document.bindings[0].clone();
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
-    document.bindings[0].matcher.phase = vec![Phase::Prefill];
-    rest.matcher.phase = Vec::new();
-    document.bindings.push(rest);
-    let engine = engine_of(&document);
-    let list = pool(4);
-    let members = PublishedList::new(Arc::clone(&list));
-    // A shadow that decided is counted under one of three kinds, and
-    // one that was skipped under the fourth.
-    let kinds = |binding: u32| engine.shadow_kinds(binding);
-    let counted = |binding: u32| -> u64 {
-        let [agreed, target, outcome, _] = kinds(binding);
-        agreed + target + outcome
-    };
-    let skipped = || [0, 1].map(|binding| kinds(binding)[ShadowKind::Skipped.index()]);
-    let now = Instant::now();
-    let ask = |phase: Phase, seed: u64| {
-        let asks = Asks::of(stating(phase, seed), Some(&members));
-        let decided = engine.decide_under(GatewayId::LOCAL, &asks, now);
-        assert!(decided.is_ok(), "{phase:?}: {decided:?}");
-    };
-    ask(Phase::Prefill, 1);
-    assert_eq!((counted(0), counted(1)), (1, 0), "the prefill's binding");
-    ask(Phase::Single, 2);
-    assert_eq!((counted(0), counted(1)), (1, 0), "a single names no shadow");
-    ask(Phase::Prefill, 3);
-    assert_eq!((counted(0), counted(1)), (2, 0), "behind a single too");
-    // On a second list a single comes first, and takes its whole
-    // decision: a plain one is placed by one pick ahead of its making
-    // and asks the list no word. The list then keeps a single's word,
-    // and a prefill behind it still runs its own binding's shadow.
-    let whole = |phase: Phase, seed: u64, members: &PublishedList| {
-        let lists = WorkerLists::Single(members.lent());
-        let hands = Hands::of(stating(phase, seed), lists);
-        let decided = engine.decide_under(GatewayId::LOCAL, &hands, now);
-        assert!(decided.is_ok(), "{phase:?}: {decided:?}");
-    };
-    let second = PublishedList::new(pool(4));
-    whole(Phase::Single, 5, &second);
-    assert_eq!((counted(0), counted(1)), (2, 0), "a single first");
-    whole(Phase::Prefill, 6, &second);
-    assert_eq!((counted(0), counted(1)), (3, 0), "a prefill behind it");
-    // The entry that issues no lease answers the same binding's word,
-    // of a shadow that decided, and counts none.
-    let word = |phase: Phase| {
-        let asks = Asks::of(stating(phase, 4), Some(&members));
-        let decided = engine.decide_without_lease(&asks, now);
-        let said = decided.expect("a decision").1?;
-        Some((said.binding, said.kind != ShadowKind::Skipped))
-    };
-    let words = (word(Phase::Prefill), word(Phase::Single));
-    assert_eq!(words, (Some((0, true)), None));
-    assert_eq!((counted(0), counted(1)), (3, 0), "the caller counts it");
-    assert_eq!(skipped(), [0, 0], "each shadow that was due decided");
 }

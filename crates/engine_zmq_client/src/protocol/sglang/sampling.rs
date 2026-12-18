@@ -1,15 +1,15 @@
-//! SGLang `SamplingParams` — a Python `msgspec.Struct(kw_only=True,
-//! array_like=True)` (`srt/sampling/sampling_params.py`), so it rides the wire
-//! as an untagged positional msgpack array nested inside the tokenized
-//! request. **Field order is the wire contract.** This side sends the API
-//! parameters, the fields a caller sets, through `custom_params`: the
-//! scheduler's own fields after them (`stop_strs`, `stop_str_max_len`,
-//! `is_normalized`, ...) come out of its `normalize()`, and `msgspec` fills
-//! every trailing field an array leaves out from its default, so one encoding
-//! serves a release that inserts a field after `custom_params` (0.5.22 put
-//! `watermark` there) as well as the one before it. A release that moves a
-//! field inside the prefix is named at the handshake, see
-//! [`SglangProtocol::check_layouts`](super::SglangProtocol).
+//! SGLang `SamplingParams`: a Python `msgspec.Struct(kw_only=True, array_like=True)`
+//! (`srt/sampling/sampling_params.py`), so it rides the wire as an untagged positional msgpack
+//! array nested inside the tokenized request. **Field order is the wire contract.**
+//!
+//! - This side sends the API parameters, through `custom_params`. The scheduler's own fields
+//!   after them (`stop_strs`, `stop_str_max_len`, `is_normalized`, ...) come out of its
+//!   `normalize()`.
+//! - `msgspec` fills every trailing field an array leaves out from its default, so one encoding
+//!   serves a release that inserts a field after `custom_params` (0.5.22 put `watermark` there)
+//!   as well as one that does not.
+//! - A release that moves a field inside the prefix is named at the handshake, see
+//!   [`SglangProtocol::check_layouts`](super::SglangProtocol).
 
 use std::collections::HashMap;
 
@@ -31,9 +31,8 @@ pub const TOP_K_ALL: i32 = -1;
 /// handshake.
 pub const SAMPLING_PARAMS_NAME: &str = "SamplingParams";
 
-/// The fields of [`SamplingParams`] in wire order: the Python struct's API
-/// parameters, through `custom_params`. What the encoder fills, and what the
-/// handshake check compares with the field order the engine declares.
+/// The API parameters of the Python struct, through `custom_params`, in wire order: what the
+/// encoder fills and the handshake check compares with the engine's declared field order.
 pub const WIRE_FIELDS: [&str; 26] = [
     "max_new_tokens",
     "stop",
@@ -63,13 +62,11 @@ pub const WIRE_FIELDS: [&str; 26] = [
     "custom_params",
 ];
 
-/// Engine-facing sampling parameters for SGLang text generation.
-///
-/// Mirrors the Python struct's API parameters in declaration order, the
-/// 26-element prefix of its positional array ([`WIRE_FIELDS`]). SMG sends
-/// the API-input form: the scheduler side (the SMG plugin) runs the struct's
-/// `normalize()` and `verify()` on receipt, as the tokenizer manager would,
-/// which derives the fields this side leaves out.
+/// Engine-facing sampling parameters for SGLang text generation: the 26-element prefix of the
+/// Python struct's positional array ([`WIRE_FIELDS`]), in declaration order. SMG sends the
+/// API-input form; the scheduler side (the SMG plugin) runs the struct's `normalize()` and
+/// `verify()` on receipt, as the tokenizer manager would, which derives the fields this side
+/// leaves out.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SamplingParams {
     /// Maximum number of tokens to generate. `None` lets the scheduler cap at
@@ -184,9 +181,8 @@ impl Serialize for SamplingParams {
 }
 
 impl<'de> Deserialize<'de> for SamplingParams {
-    /// The [`WIRE_FIELDS`] prefix, every element required; the scheduler's
-    /// own fields after it, which a Python encoder's full array carries, are
-    /// skipped.
+    /// The [`WIRE_FIELDS`] prefix, every element required; the scheduler's own fields after it,
+    /// which a Python encoder's full array carries, are skipped.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct ParamsVisitor;
 
@@ -238,9 +234,8 @@ impl<'de> Deserialize<'de> for SamplingParams {
     }
 }
 
-/// The field order of the Python struct in the releases the wire was recorded
-/// against (`SamplingParams.__struct_fields__`), for the tests of this module
-/// and of the handshake check.
+/// The field order of the Python struct in the releases the wire was recorded against
+/// (`SamplingParams.__struct_fields__`), for the tests of this module and the handshake check.
 #[cfg(test)]
 pub(crate) mod recorded {
     /// SGLang 0.5.21: the API parameters, then the scheduler's own fields.
@@ -322,15 +317,13 @@ pub(crate) mod recorded {
     /// sampling_seed=3))` on each release: 32 and 33 elements.
     pub(crate) const PYTHON_RICH_0_5_21: &str = "dc002008c09107c0cb3fe0000000000000cb3ff000000000000028cb0000000000000000cb0000000000000000cb0000000000000000cb3ff00000000000000001c0a27b7dc0c0c0c2c3c3c2c0c003c0c0c00000c2c2";
     pub(crate) const PYTHON_RICH_0_5_22: &str = "dc002108c09107c0cb3fe0000000000000cb3ff000000000000028cb0000000000000000cb0000000000000000cb0000000000000000cb3ff00000000000000001c0a27b7dc0c0c0c2c3c3c2c0c003c0c0c0c00000c2c2";
-    /// `msgspec.msgpack.encode` of the first 26 elements of either array
-    /// above (the same bytes on both releases): what this side sends, and
-    /// what each release's decoder turns back into the struct above.
+    /// `msgspec.msgpack.encode` of the first 26 elements of either array above (the same bytes on
+    /// both releases): what this side sends, and what each release's decoder reads back.
     pub(crate) const PYTHON_RICH_PREFIX: &str = "dc001a08c09107c0cb3fe0000000000000cb3ff000000000000028cb0000000000000000cb0000000000000000cb0000000000000000cb3ff00000000000000001c0a27b7dc0c0c0c2c3c3c2c0c003c0";
 
-    /// `msgspec.msgpack.encode(SamplingParams(max_new_tokens=8,
-    /// temperature=0.0, top_k=-1, n=1))` on each release (its `__post_init__`
-    /// collapsed the greedy request to temperature 1.0 / top_k 1 before
-    /// encoding).
+    /// `msgspec.msgpack.encode(SamplingParams(max_new_tokens=8, temperature=0.0, top_k=-1, n=1))`
+    /// on each release (its `__post_init__` collapsed the greedy request to temperature 1.0 /
+    /// top_k 1 before encoding).
     pub(crate) const PYTHON_PINNED_0_5_21: &str = "dc002008c0c0c0cb3ff0000000000000cb3ff000000000000001cb0000000000000000cb0000000000000000cb0000000000000000cb3ff00000000000000001c0c0c0c0c0c2c3c3c2c0c0c0c0c0c00000c2c2";
     pub(crate) const PYTHON_PINNED_0_5_22: &str = "dc002108c0c0c0cb3ff0000000000000cb3ff000000000000001cb0000000000000000cb0000000000000000cb0000000000000000cb3ff00000000000000001c0c0c0c0c0c2c3c3c2c0c0c0c0c0c0c00000c2c2";
 }
@@ -390,9 +383,8 @@ mod tests {
         assert_eq!(encoded, hex(PYTHON_RICH_PREFIX));
     }
 
-    /// The prefix is the head of each release's own array: past the array
-    /// header (three bytes for an array16), the bytes this side sends are
-    /// the first bytes of what either release encodes.
+    /// Past the array header (three bytes for an array16), the bytes this side sends are the first
+    /// bytes of what either release encodes.
     #[test]
     fn the_sent_prefix_is_the_head_of_either_releases_array() {
         let prefix = hex(PYTHON_RICH_PREFIX);

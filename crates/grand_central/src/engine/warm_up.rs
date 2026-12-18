@@ -1,14 +1,16 @@
 //! The warm-up ruling: which rows of a pool warm.
 //!
-//! The `warmup-slice` stage of the `cache_aware` policy applies it to a
-//! decision's rows. A host that names a pool's warming rows asks the same
-//! ruling ([`WarmUpRule::list_warming_rows`]), so the two never differ
-//! where the host asks it. The in-process engine does not ask it for a
-//! single request while the model's index of cache events holds no block:
-//! it names no warming row there. Nor does it ask under a tree index for a
-//! profile that is named its rows and reads its holders in a tree alone:
-//! a scorer of it reads sent prefixes, and no stage of it reads a
-//! request's holders from the cache events.
+//! The `warmup-slice` stage of the `cache_aware` policy applies it to a decision's rows. A host
+//! that names a pool's warming rows asks the same ruling ([`WarmUpRule::list_warming_rows`]).
+//! The two differ over one list alone, a list none of whose workers the index holds a block for:
+//! the stage's pass over a column rules nobody there, and a host that asks the ruling is named
+//! the list's young rows.
+//!
+//! The in-process engine does not ask it for a single request:
+//! - while the model's index of cache events holds no block: it names no warming row there;
+//! - under a tree index, for a profile that is named its rows and reads its holders in a tree
+//!   alone: a scorer of it reads sent prefixes, and no stage of it reads a request's holders
+//!   from the cache events.
 
 /// How a host reads the rows a ruling named ([`WarmUpRule::list_warming_rows`])
 /// at an instant of the ruling's clock.
@@ -17,17 +19,15 @@
 pub struct WarmUpState {
     /// The rows named are the thin.
     pub thin: bool,
-    /// The instant from which the rows are named: `0`, unless every row
-    /// was young. Such a fleet has nobody to catch up to until the first
-    /// of its rows is young no more.
+    /// The instant from which the rows are named: `0`, unless every row was young; such a fleet
+    /// has nobody to catch up to until the first of its rows is young no more.
     pub from: u64,
 }
 
-/// The warm-up stage's ruling of who warms, as its three numbers: what the
-/// stage rules a host's column by, and what a host that names a pool's
-/// warming rows enters ([`WarmUpRule::list_warming_rows`]). The ruling has this
-/// one home: a host hands it the pool's sizes and admissions and never restates
-/// it.
+/// The warm-up stage's ruling of who warms, as its three numbers: what the stage rules a host's
+/// column by, and what a host that names a pool's warming rows enters
+/// ([`WarmUpRule::list_warming_rows`]). The ruling has this one home: a host hands it the pool's
+/// sizes and admissions and never restates it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WarmUpRule {
     /// How long after its admission a worker is young, in microseconds; `0`
@@ -73,19 +73,16 @@ impl WarmUpRule {
     }
 
     /// The pool's warming rows by this ruling, for a host that names them
-    /// ([`AffinityRows::warming`]). `sizes` holds each row's index size
-    /// and `admitted` each row's admission, on the clock `now` is read on,
-    /// in microseconds; `scratch` is the host's, for the level. The rows go
-    /// to `out`, emptied first, ascending, each with the instant its naming
-    /// ends: the thin whatever the fleet's age, with no end (`u64::MAX`),
-    /// else the young, each until its window is over, as the stage rules a
-    /// column of the same sizes and ages. A row is admitted with nothing
-    /// indexed, so its growth since admission is its size.
+    /// ([`AffinityRows::warming`]). `sizes` holds each row's index size and `admitted` each row's
+    /// admission, on the clock `now` is read on, in microseconds; `scratch` is the host's, for the
+    /// level. The rows go to `out`, emptied first, ascending, each with the instant its naming
+    /// ends: the thin whatever the fleet's age, with no end (`u64::MAX`), else the young, each
+    /// until its window is over, as the stage rules a column of the same sizes and ages. A row is
+    /// admitted with nothing indexed, so its growth since admission is its size.
     ///
-    /// The rows stand for every later instant of that clock while the sizes
-    /// do: at an instant a host names the rows whose end is past it, and
-    /// nobody before [`WarmUpState::from`]. So a host that reads the sizes at
-    /// its own pace still ends a young row's naming on time.
+    /// The rows stand for every later instant of that clock while the sizes do: at an instant, a
+    /// host names the rows whose end is past it, and nobody before [`WarmUpState::from`]. So a
+    /// host that reads the sizes at its own pace still ends a young row's naming on time.
     ///
     /// [`AffinityRows::warming`]: crate::engine::view::AffinityRows::warming
     pub fn list_warming_rows(
@@ -99,13 +96,11 @@ impl WarmUpRule {
         self.list_warming_rows_grown(sizes, sizes, admitted, now, scratch, out)
     }
 
-    /// [`Self::list_warming_rows`] for a host whose index may hold blocks of
-    /// a row from before its admission: `growth` holds what each row's index
-    /// gained since the row was admitted, which a young row is short of,
-    /// and `sizes` what it holds, which thinness is read from. A worker
-    /// that came back under its address keeps the blocks its last run
-    /// stored until its first events say otherwise, so its size alone would
-    /// end a warm-up that has not begun.
+    /// [`Self::list_warming_rows`] for a host whose index may hold blocks of a row from before its
+    /// admission: `growth` holds what each row's index gained since the row was admitted, which a
+    /// young row is short of, and `sizes` what it holds, which thinness is read from. A worker that
+    /// came back under its address keeps the blocks its last run stored until its first events say
+    /// otherwise, so its size alone would end a warm-up that has not begun.
     pub fn list_warming_rows_grown(
         &self,
         sizes: &[u32],
@@ -152,8 +147,6 @@ impl WarmUpRule {
                 .filter(|&(_, (&grown, &admitted))| young(grown, admitted))
                 .map(|(row, (_, &admitted))| (row, admitted.saturating_add(window))),
         );
-        // A fleet that is all young has nobody to catch up to, until the
-        // first of its rows is young no more.
         let first_end = out.iter().map(|&(_, until)| until).min();
         let from = first_end.filter(|_| youngs == sizes.len()).unwrap_or(0);
         WarmUpState { thin: false, from }

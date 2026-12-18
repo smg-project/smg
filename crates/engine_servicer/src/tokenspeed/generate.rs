@@ -16,7 +16,7 @@ use crate::{
     choice::{Plain, Shape, StopMatched},
     load_tracker::{rank_of, ChoiceLoad, PendingGuard, PrefillProbe, Submission},
     servicer::RequestOrigin,
-    stop_match::stop_decoder,
+    stop_match::RequestStops,
     stream::{Choices, RequestStream},
     BoxStream,
 };
@@ -58,7 +58,7 @@ pub(super) async fn generate(
         .as_mut()
         .map(|params| take_tokenspeed_string_stops(params, tokenizer))
         .unwrap_or_default();
-    let decoder = stop_decoder(tokenizer, &stops, skip_special_tokens)?;
+    let stop_rules = RequestStops::new(tokenizer, &stops, skip_special_tokens)?;
     let prompt_tokens = req.tokenized.as_ref().map_or(0, |tokenized| {
         u32::try_from(tokenized.input_ids.len()).unwrap_or(u32::MAX)
     });
@@ -78,12 +78,13 @@ pub(super) async fn generate(
     let (probe, loads, metrics) = match origin {
         RequestOrigin::Client => {
             let at = Instant::now();
-            let rank = rank_of(
-                subs.iter()
-                    .find(|sub| sub.index() == 0)
-                    .or_else(|| subs.first())
-                    .and_then(TokenSpeedGenerateStream::engine_index),
-            );
+            let rank_index = subs
+                .iter()
+                .find(|sub| sub.index() == 0)
+                .or_else(|| subs.first())
+                .and_then(TokenSpeedGenerateStream::engine_index)
+                .and_then(|index| client.rank_of_engine(index));
+            let rank = rank_of(rank_index);
             (
                 state.shared.loads.submit(Submission {
                     request_id: &request_id,
@@ -92,14 +93,10 @@ pub(super) async fn generate(
                     at,
                 }),
                 Some(PendingGuard::new(Arc::clone(state), &request_id)),
-                state.shared.metrics.request(
-                    arrival,
-                    subs.first()
-                        .and_then(TokenSpeedGenerateStream::engine_index),
-                    prompt_tokens,
-                    max_tokens,
-                    n,
-                ),
+                state
+                    .shared
+                    .metrics
+                    .request(arrival, rank_index, prompt_tokens, max_tokens, n),
             )
         }
         RequestOrigin::HealthProbe => (
@@ -110,17 +107,20 @@ pub(super) async fn generate(
     };
     let mut choices = Choices::new();
     for sub in subs {
-        // Each choice decodes its own text: the matcher is per sequence.
-        let decoder = match &decoder {
-            Some(_) => stop_decoder(tokenizer, &stops, skip_special_tokens)?,
-            None => None,
-        };
+        // Each choice decodes its own text: the matcher is per sequence, over
+        // the request's one build of its stops.
+        let decoder = stop_rules.as_ref().map(RequestStops::decoder);
         // Each choice's engine request went to its own rank (an unpinned
         // fan-out is placed per choice): its tokens are credited there.
         let load = match origin {
-            RequestOrigin::Client => {
-                ChoiceLoad::new(rank_of(sub.engine_index()), sub.index(), probe)
-            }
+            RequestOrigin::Client => ChoiceLoad::new(
+                rank_of(
+                    sub.engine_index()
+                        .and_then(|index| client.rank_of_engine(index)),
+                ),
+                sub.index(),
+                probe,
+            ),
             RequestOrigin::HealthProbe => ChoiceLoad::uncounted(),
         };
         choices.push(StopMatched::new(

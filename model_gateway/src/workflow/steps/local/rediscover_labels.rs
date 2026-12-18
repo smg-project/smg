@@ -10,8 +10,8 @@
 
 use async_trait::async_trait;
 use smg_worker::{
-    identity::basic::ConnectionMode,
-    workflow::{discover_engine_labels, WorkflowHost},
+    identity::basic::{tls_policy_guard, try_http_client, ConnectionMode},
+    workflow::{discover_engine_labels_guarded, WorkflowHost},
 };
 use tracing::debug;
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
@@ -87,19 +87,29 @@ impl StepExecutor<WorkerUpdateWorkflowData> for RediscoverLabelsStep {
         }
         let spec = &worker.metadata().spec;
         let app_context = require_app_context(context.data.app_context.as_ref())?;
+        let http_client =
+            try_http_client(worker.as_ref()).map_err(|e| WorkflowError::StepFailed {
+                step_id: StepId::new("rediscover_labels"),
+                message: format!(
+                    "could not obtain HTTP client for {}: {e}",
+                    worker.redacted_url()
+                ),
+            })?;
         // A strict read: an endpoint that fails is an error (the step retries,
         // then the next transition into service tries again), never a gap
         // that would read as labels the engine dropped. Through the worker's
         // own client, the one registration read with (built for its pool and
         // HTTP/2 setting); the gRPC read ignores it.
-        let (fresh, _) = discover_engine_labels(
-            worker.http_client(),
+        let policy_guard = tls_policy_guard(worker.as_ref());
+        let (fresh, _) = discover_engine_labels_guarded(
+            &http_client,
             app_context.engine_connector().as_ref(),
-            worker.base_url(),
+            worker.http_base_url(),
             connection_mode,
             spec.runtime_type.as_str(),
             spec.api_key.as_deref(),
             true,
+            policy_guard.as_ref(),
         )
         .await
         .map_err(|e| WorkflowError::StepFailed {

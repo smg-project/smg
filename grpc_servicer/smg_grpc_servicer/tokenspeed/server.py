@@ -31,6 +31,7 @@ from smg_grpc_servicer.tokenspeed.engine_watchdog import EngineProcessWatch
 from smg_grpc_servicer.tokenspeed.health_servicer import TokenSpeedHealthServicer
 from smg_grpc_servicer.tokenspeed.rust import (
     KV_EVENTS_ENV,
+    bootstrap_ports,
     default_kv_events_config,
     read_remainders_setting,
 )
@@ -165,11 +166,17 @@ async def serve_grpc(server_args: ServerArgs) -> None:
     # the vision tower only, with no KV cache to publish from: its server args
     # are left as given. The chunk-remainders knob is read here too, as the
     # Rust launcher reads it with its knobs: a value it does not take is the
-    # same named exit before the engine launches.
+    # same named exit before the engine launches. The publishers' ports are
+    # drawn clear of a prefill side's bootstrap port, which the engine binds
+    # after the draw; the gRPC port is kept clear by the draw itself.
     encode_worker = server_args.disaggregation_mode == "encode"
     try:
         remainders = read_remainders_setting()
-        if not encode_worker and default_kv_events_config(server_args) is not None:
+        if (
+            not encode_worker
+            and default_kv_events_config(server_args, exclude=bootstrap_ports(server_args))
+            is not None
+        ):
             announce_kv_events_default("TokenSpeed", KV_EVENTS_ENV, logger)
     except ServicerConfigError as error:
         raise configuration_exit(error, logger) from None

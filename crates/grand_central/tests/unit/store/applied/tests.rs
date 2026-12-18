@@ -27,8 +27,6 @@ use crate::{
     tracking::lease::Membership,
 };
 
-/// A request whose host's own code panics where the engine makes it:
-/// inside its decision.
 struct Unmade;
 
 impl RequestMaker for Unmade {
@@ -47,7 +45,6 @@ impl LendsLists for Unmade {
     }
 }
 
-/// A picker of a host's own build that panics where it hears of a join.
 #[derive(Debug)]
 struct Deaf;
 
@@ -77,8 +74,6 @@ impl Picker for Deaf {
     }
 }
 
-/// A registry of a host whose own code panics where the engine's task
-/// asks it for its events.
 struct Unread;
 
 impl Members for Unread {
@@ -91,7 +86,6 @@ impl Members for Unread {
     }
 }
 
-/// The registration of one worker under `key`.
 fn member(key: &str) -> WorkerFacts {
     WorkerFacts {
         key: key.to_owned(),
@@ -104,16 +98,12 @@ fn member(key: &str) -> WorkerFacts {
     }
 }
 
-/// One decision under `front`'s document that panics and is held:
-/// refused by name.
 fn decision(front: Loaded<'_, '_>) {
     let refused = front.decide_without_lease(&Unmade, Instant::now());
     assert_eq!(refused.err(), Some(DecisionRefused::Faulted));
 }
 
-/// One step of the engine's own task that panics and is held: the
-/// first poll of the task, over a registry that panics. The task goes
-/// on.
+/// The engine uses the same panic handler here and during controller upkeep in `Applied::sweep`.
 async fn step(engine: &InProcess) {
     engine.set_registry(Arc::new(Unread));
     let mut task = pin!(engine.run());
@@ -121,18 +111,7 @@ async fn step(engine: &InProcess) {
     assert!(goes_on.await, "the task waits for its next tick");
 }
 
-/// The store's counts of the panics its engine held never fall. The
-/// store keeps one engine for its life, built at its unbound start: a
-/// count stands through an apply, and a panic held under a replaced
-/// document that a reader's world still holds is counted where the
-/// store reads, also behind the apply that hands that document back.
-/// Were an engine built for each document to count for itself, the
-/// store's read would start again at an apply.
-///
-/// A decision panics here in its host's own code, where the engine makes
-/// the request. The word is a registration's, which the store tells the
-/// engine. The task's step runs under the catch a controller's tick
-/// runs the upkeep under ([`super::Applied::sweep`]).
+/// One engine counts faults from the unbound start, even under specs retained by readers.
 #[tokio::test(start_paused = true)]
 async fn the_panics_a_stores_engine_held_are_counted_past_their_documents() {
     let store = MemoryStore::new();
@@ -154,13 +133,11 @@ async fn the_panics_a_stores_engine_held_are_counted_past_their_documents() {
         [held.decisions, held.events, held.upkeep]
     };
     assert_eq!(held(), [0, 0, 0]);
-    // Under the unbound start too.
     store.deciding(|world| decision(world.front()));
     assert_eq!(held(), [1, 0, 0]);
     apply(1);
     assert_eq!(held(), [1, 0, 0], "a document starts no count again");
 
-    // A reader keeps the first document's world.
     let first = store.snapshot();
     let engine = &first.applied().engine;
     decision(first.front());
@@ -173,8 +150,7 @@ async fn the_panics_a_stores_engine_held_are_counted_past_their_documents() {
     store.upsert(member("http://worker-b:8000"));
     assert_eq!(held(), [3, 2, 1]);
 
-    // The third apply hands the first document back: a decision under
-    // the reader's world still counts where the store reads.
+    // The third apply hands back the first spec while the reader still holds its snapshot.
     apply(3);
     assert_eq!(held(), [3, 2, 1], "behind the hand-back");
     decision(first.front());
@@ -185,11 +161,7 @@ async fn the_panics_a_stores_engine_held_are_counted_past_their_documents() {
     assert_eq!(held(), [4, 2, 3], "behind the reader's world");
 }
 
-/// A store's engine reads the store's own clock: an instant reads alike
-/// in the store and under each document it applies. A stage reads the
-/// stamp of a lease the store dated on the clock it was written on. An
-/// engine that started a clock of its own would read a send of the last
-/// second as one of the future, by the store's age.
+/// A separate engine clock could make a recent lease timestamp look like a future send.
 #[test]
 fn a_stores_engine_reads_the_stores_clock() {
     let store = MemoryStore::new();

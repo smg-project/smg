@@ -1,32 +1,16 @@
 //! Integration tests for the mesh stream chunking transport.
-//! Exercises the sender + receiver halves of the chunking pipeline
-//! through their public call seams without standing up a real gRPC
-//! loop, so failures localize to the chunking / assembler / dispatch
-//! code instead of being masked by transport flakiness.
 //!
-//! Scenarios covered:
-//! - **round-trip, single chunk**: `publish()` of a small value reaches
-//!   a subscribed receiver via the single-chunk fast path with no
-//!   assembler state.
-//! - **round-trip, multi-chunk**: oversized value is split by
-//!   `chunk_value`, reassembled by `ChunkAssembler`, and delivered as a
-//!   fragmented `Vec<Bytes>` — count of fragments and total payload
-//!   match the source.
-//! - **timeout**: partial assembly is collected then GC'd; subscriber
-//!   never fires.
-//! - **concurrent generations**: overlapping publishes to the same key
-//!   (different generations) resolve to the newer generation's value;
-//!   the older is dropped.
-//! - **multi-key (multi-model)**: parallel chunked publishes to
-//!   distinct keys don't cross-contaminate; each subscriber sees only
-//!   its own payload.
-//! - **peer-scope isolation**: two senders under the same key don't
-//!   collide in the assembler; both payloads deliver.
-//! - **tree-page bypass**: `tree:page:*` values are bounded by the
-//!   repair-page size contract and therefore always take the
-//!   single-chunk fast path in `dispatch_stream_batch` without
-//!   touching the assembler. Asserted through the dispatch entry
-//!   point, not just the shape of `chunk_value`'s return.
+//! The sender and receiver halves run through their public call seams without a gRPC loop,
+//! so a failure points at the chunking, assembler or dispatch code.
+//!
+//! - Round trips: a small value takes the single-chunk fast path with no assembler state;
+//!   an oversized value is split by `chunk_value`, reassembled by `ChunkAssembler` and
+//!   delivered as fragments.
+//! - A timed-out partial assembly is GC'd and the subscriber never fires.
+//! - Overlapping publishes to one key resolve to the newer generation.
+//! - Parallel publishes to distinct keys, and from two senders under one key, do not mix.
+//! - `tree:page:*` values are bounded by the repair-page size contract, so they take the
+//!   single-chunk fast path in `dispatch_stream_batch` without touching the assembler.
 
 use std::{sync::Arc, time::Duration};
 
@@ -43,32 +27,34 @@ use crate::{
     },
 };
 
-/// Test-scoped chunk bytes. Smaller than production to keep test
-/// allocations modest while still exercising the multi-chunk split
-/// path. Every caller using this must stay below whatever cap is set;
-/// tests that want to force a specific chunk count size the payload
-/// against this value.
+/// Chunk size for tests, smaller than production; callers must stay below whatever cap is
+/// set. Tests that force a chunk count size their payload against it.
 const TEST_MAX_CHUNK_BYTES: usize = 1024;
 
-/// Drive one or more `StreamBatch`es produced on the sender side into
-/// the receiver's dispatch path, flattening each batch's entries back
-/// into a single dispatch call. This is the simulated wire: in
-/// production the batches would serialize through gRPC, but within a
-/// test we bypass prost and feed the `StreamEntry` sequences
-/// directly.
+/// Test helper wrapping [`dispatch_stream_batch`] with a `&str` peer name.
+fn dispatch_from_peer(
+    mesh_kv: &MeshKV,
+    peer_id: &str,
+    entries: impl IntoIterator<Item = StreamEntry>,
+) {
+    let source_peer = (!peer_id.is_empty()).then(|| Arc::<str>::from(peer_id));
+    dispatch_stream_batch(mesh_kv, source_peer.as_ref(), entries);
+}
+
+/// Feed the sender's `StreamBatch`es to the receiver's dispatch path, one call per batch.
+/// Stands in for the wire: the entries bypass prost.
 fn deliver_batches(mesh_kv: &MeshKV, peer_id: &str, entries: Vec<StreamEntry>) {
+    let source_peer = (!peer_id.is_empty()).then(|| Arc::<str>::from(peer_id));
     for batch in build_stream_batches(
         entries,
         DEFAULT_MAX_CHUNKS_PER_BATCH,
         MAX_STREAM_CHUNK_BYTES,
     ) {
-        dispatch_stream_batch(mesh_kv, peer_id, batch.entries);
+        dispatch_stream_batch(mesh_kv, source_peer.as_ref(), batch.entries);
     }
 }
 
-/// Concatenate a fragmented subscriber payload into a contiguous
-/// `Vec<u8>` for comparison assertions. Production subscribers that
-/// need a contiguous buffer do the equivalent; tests match that shape.
+/// Concatenate a fragmented subscriber payload into one `Vec<u8>` for comparison.
 fn flatten_payload(fragments: &[Bytes]) -> Vec<u8> {
     fragments.iter().flat_map(|b| b.iter().copied()).collect()
 }
@@ -87,12 +73,11 @@ fn receiver_with_td_stream() -> (MeshKV, Arc<StreamNamespace>) {
     (mesh_kv, ns)
 }
 
-// ---- round-trip: single chunk ----
-
 #[tokio::test]
 async fn round_trip_single_chunk_fires_subscriber() {
     let (mesh_kv, ns) = receiver_with_td_stream();
     let mut sub = ns.subscribe("model-1");
+    let mut peer_sub = ns.subscribe_with_sender("model-1");
 
     let value = Bytes::from_static(b"hello-tenant-delta");
     let entries = chunk_value(
@@ -114,6 +99,17 @@ async fn round_trip_single_chunk_fires_subscriber() {
     assert_eq!(key, "td:model-1");
     let fragments = payload.expect("non-delete publish");
     assert_eq!(flatten_payload(&fragments), value.to_vec());
+
+    let (sender, peer_key, peer_payload) = peer_sub
+        .receiver
+        .try_recv()
+        .expect("peer subscriber should yield event");
+    assert_eq!(sender.as_deref(), Some("sender"));
+    assert_eq!(peer_key, "td:model-1");
+    assert_eq!(
+        flatten_payload(&peer_payload.expect("non-delete publish")),
+        value.to_vec()
+    );
     assert_eq!(
         mesh_kv.chunk_assembler().in_flight(),
         0,
@@ -121,14 +117,12 @@ async fn round_trip_single_chunk_fires_subscriber() {
     );
 }
 
-// ---- round-trip: multi-chunk ----
-
 #[tokio::test]
 async fn round_trip_multi_chunk_reassembles_in_fragments() {
     let (mesh_kv, ns) = receiver_with_td_stream();
     let mut sub = ns.subscribe("model-big");
 
-    // 3 chunks of TEST_MAX_CHUNK_BYTES each, plus a short tail.
+    // Three full chunks plus a short tail.
     let payload: Vec<u8> = (0u8..=255)
         .cycle()
         .take(3 * TEST_MAX_CHUNK_BYTES + 7)
@@ -162,8 +156,6 @@ async fn round_trip_multi_chunk_reassembles_in_fragments() {
     );
 }
 
-// ---- timeout: partial assembly GC'd ----
-
 #[tokio::test]
 async fn partial_assembly_times_out_and_is_gcd() {
     let (mesh_kv, ns) = receiver_with_td_stream();
@@ -178,7 +170,7 @@ async fn partial_assembly_times_out_and_is_gcd() {
     );
     assert_eq!(all_entries.len(), 2);
 
-    // Deliver only the first chunk; hold the second.
+    // Only the first chunk is delivered.
     let first = vec![all_entries[0].clone()];
     deliver_batches(&mesh_kv, "sender", first);
     assert_eq!(
@@ -187,9 +179,7 @@ async fn partial_assembly_times_out_and_is_gcd() {
         "partial assembly retained"
     );
 
-    // GC with a timeout shorter than the chunk's age-so-far would
-    // evict instantly in test time; sleep just enough to guarantee
-    // `Instant::elapsed()` crosses the threshold on coarse clocks.
+    // The sleep makes `Instant::elapsed()` cross the 1 ms threshold on coarse clocks.
     tokio::time::sleep(Duration::from_millis(10)).await;
     mesh_kv.chunk_assembler().gc(Duration::from_millis(1));
     assert_eq!(
@@ -198,15 +188,12 @@ async fn partial_assembly_times_out_and_is_gcd() {
         "stale partial should be evicted by gc"
     );
 
-    // Subscriber never fires on a GC'd partial — the value never
-    // completed. try_recv returns Empty.
+    // The value never completed, so the subscriber never fires.
     match sub.receiver.try_recv() {
         Err(TryRecvError::Empty) => {}
         other => panic!("no event expected for GC'd partial, got {other:?}"),
     }
 }
-
-// ---- concurrent generations: same key, different publishes ----
 
 #[tokio::test]
 async fn concurrent_generations_newer_wins_older_dropped() {
@@ -241,8 +228,7 @@ async fn concurrent_generations_newer_wins_older_dropped() {
         TEST_MAX_CHUNK_BYTES,
     );
 
-    // Interleave old+new arrivals to mimic reordered delivery from a
-    // single peer. Order: old[0], new[0], old[1], new[1].
+    // Reordered delivery from one peer: old[0], new[0], old[1], new[1].
     deliver_batches(
         &mesh_kv,
         "sender",
@@ -277,8 +263,6 @@ async fn concurrent_generations_newer_wins_older_dropped() {
     );
 }
 
-// ---- multi-key (multi-model): parallel chunked publishes don't cross-contaminate ----
-
 #[tokio::test]
 async fn multi_key_parallel_reassembly_isolates_per_key() {
     let (mesh_kv, ns) = receiver_with_td_stream();
@@ -305,7 +289,7 @@ async fn multi_key_parallel_reassembly_isolates_per_key() {
         TEST_MAX_CHUNK_BYTES,
     );
 
-    // Interleave so neither value finishes before the other starts.
+    // Interleaved, so neither value finishes before the other starts.
     deliver_batches(
         &mesh_kv,
         "sender",
@@ -336,16 +320,14 @@ async fn multi_key_parallel_reassembly_isolates_per_key() {
     assert_eq!(mesh_kv.chunk_assembler().in_flight(), 0);
 }
 
-// ---- peer-scope isolation: two senders with the same key don't collide ----
-
 #[tokio::test]
 async fn same_key_from_two_peers_reassembles_independently() {
     let (mesh_kv, ns) = receiver_with_td_stream();
     let mut sub = ns.subscribe("shared-key");
+    let mut peer_sub = ns.subscribe_with_sender("shared-key");
 
-    // Both senders publish DIFFERENT payloads under the SAME key. The
-    // assembler scopes in-flight state by (peer_id, key), so neither
-    // sender's chunks land in the other's slot.
+    // Different payloads under the same key: the assembler scopes in-flight state by
+    // (peer_id, key), so neither sender's chunks land in the other's slot.
     let value_from_a: Vec<u8> = (0u8..=127).cycle().take(2 * TEST_MAX_CHUNK_BYTES).collect();
     let value_from_b: Vec<u8> = (128u8..=255)
         .cycle()
@@ -365,29 +347,48 @@ async fn same_key_from_two_peers_reassembles_independently() {
         TEST_MAX_CHUNK_BYTES,
     );
 
-    // Interleave across the two peers.
-    dispatch_stream_batch(&mesh_kv, "peer-A", [a_entries[0].clone()]);
-    dispatch_stream_batch(&mesh_kv, "peer-B", [b_entries[0].clone()]);
-    dispatch_stream_batch(&mesh_kv, "peer-A", [a_entries[1].clone()]);
-    dispatch_stream_batch(&mesh_kv, "peer-B", [b_entries[1].clone()]);
+    dispatch_from_peer(&mesh_kv, "peer-A", [a_entries[0].clone()]);
+    dispatch_from_peer(&mesh_kv, "peer-B", [b_entries[0].clone()]);
+    dispatch_from_peer(&mesh_kv, "peer-A", [a_entries[1].clone()]);
+    dispatch_from_peer(&mesh_kv, "peer-B", [b_entries[1].clone()]);
 
-    // Two subscriber fires expected, one per (peer, key) assembly.
+    // One fire per (peer, key) assembly.
     let mut payloads: Vec<Vec<u8>> = Vec::new();
     for _ in 0..2 {
         let (_k, frag) = sub.receiver.recv().await.expect("both peers complete");
         payloads.push(flatten_payload(&frag.expect("non-delete")));
     }
     payloads.sort();
-    let mut expected = vec![value_from_a, value_from_b];
+    let mut expected = vec![value_from_a.clone(), value_from_b.clone()];
     expected.sort();
     assert_eq!(
         payloads, expected,
         "both payloads delivered without collision"
     );
+
+    // The sender-attributed subscriber pairs each payload with its sender peer.
+    let mut attributed: Vec<(Option<String>, Vec<u8>)> = Vec::new();
+    for _ in 0..2 {
+        let (peer, _k, frag) = peer_sub
+            .receiver
+            .try_recv()
+            .expect("peer subscriber receives both assemblies");
+        attributed.push((
+            peer.map(|p| p.to_string()),
+            flatten_payload(&frag.expect("non-delete")),
+        ));
+    }
+    attributed.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        attributed,
+        vec![
+            (Some("peer-A".to_string()), value_from_a),
+            (Some("peer-B".to_string()), value_from_b),
+        ],
+        "reassembled payloads must stay attributed to their originating peers"
+    );
     assert_eq!(mesh_kv.chunk_assembler().in_flight(), 0);
 }
-
-// ---- tree page: single-chunk fast path, no assembler touch ----
 
 #[tokio::test]
 async fn tree_page_takes_single_chunk_fast_path_no_assembler_state() {
@@ -401,9 +402,7 @@ async fn tree_page_takes_single_chunk_fast_path_no_assembler_state() {
     );
     let mut sub = ns.subscribe("model-x");
 
-    // A realistic tree page — ~256 KB, well under any sensible chunk
-    // bound, so chunk_value MUST return a single entry regardless of
-    // the cap passed in.
+    // A ~256 KB tree page, under the chunk bound, so `chunk_value` returns a single entry.
     let page: Vec<u8> = (0u8..=255).cycle().take(256 * 1024).collect();
     let entries = chunk_value(
         "tree:page:model-x:0".to_string(),
@@ -421,9 +420,8 @@ async fn tree_page_takes_single_chunk_fast_path_no_assembler_state() {
     let in_flight_before = mesh_kv.chunk_assembler().in_flight();
     let total_bytes_before = mesh_kv.chunk_assembler().total_bytes();
 
-    dispatch_stream_batch(&mesh_kv, "peer-A", entries);
+    dispatch_from_peer(&mesh_kv, "peer-A", entries);
 
-    // Subscriber fires immediately via the fast path.
     let (key, frag) = sub
         .receiver
         .recv()
@@ -432,7 +430,6 @@ async fn tree_page_takes_single_chunk_fast_path_no_assembler_state() {
     assert_eq!(key, "tree:page:model-x:0");
     assert_eq!(flatten_payload(&frag.expect("non-delete")), page);
 
-    // The assembler must not have been touched for this path.
     assert_eq!(
         mesh_kv.chunk_assembler().in_flight(),
         in_flight_before,

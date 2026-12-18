@@ -1,37 +1,21 @@
-//! The recorder of the gateway's bucket policy: each row is a pool of
-//! prefill workers the policy lists, its configuration, requests of given
-//! sizes on a clock, and the worker each one was placed on. The Grand
-//! Central crate replays the rows through its own decision
-//! (`crates/grand_central/tests/classic/bucket.rs`).
+//! Records the bucket policy's rows for the Grand Central crate, which replays them through its
+//! own decision (`crates/grand_central/tests/classic/bucket.rs`). A row is a pool of prefill
+//! workers the policy lists, its configuration, requests on a clock, and the worker each one was
+//! placed on, as a number: its place in the row's first listing, or the number it joined under.
 //!
-//! A request's size is what the policy reads: the count of its token ids
-//! when it carries them (`tokens`), else the characters of its text
-//! (`text`), else zero. A step is a request (`pick`), whether each worker is
-//! ready from here on (`ready`), a prefill worker that registers (`join`:
-//! it takes the next number, and the policy is handed every listed worker
-//! again, as the registration step does), or a worker that leaves (`leave`).
-//! An answer is the worker's number: its place in the row's first listing,
-//! or the number it joined under.
+//! A request's size is its token-id count (`tokens`), else its text's characters (`text`), else 0.
+//! A step is `pick` (a request), `ready` (whether each worker is ready from here on), `join` (a
+//! prefill worker registers under the next number; the policy is handed every listed worker
+//! again, as the registration step does), `leave`, or `unserve`/`serve` (a worker's update takes
+//! the row's model from it or gives it back). An update runs no registration step, so the policy
+//! is handed nothing: callers offer the worker no longer, or again behind the model's other
+//! workers, but the next registration step hands the policy the workers in the order they
+//! registered in, where an updated worker keeps its place.
 //!
-//! The policy reads two clocks, and this recorder stands for both. A
-//! request carries `at_ms`, the row's clock at its placement. The policy's
-//! window dates each booking by the system clock, so before a step the
-//! recorder moves every queued booking back by the time the row's clock
-//! advanced, which is what that much time passing does to the window. The
-//! policy's adjustment runs on a thread once an interval; the recorder runs
-//! the same adjustment itself at every whole interval of the row's clock,
-//! counted from the row's first request, before the request that reaches or
-//! passes it. The thread's own first run is an interval of real time away,
-//! and a row is over in milliseconds. A step with no clock (`ready`, `join`,
-//! `leave`) happens at the instant of the step before it.
-//!
-//! The system clock still runs between two steps, by microseconds. No row
-//! places a request where a booking's age stands within a second under the
-//! window's length, so those microseconds decide nothing.
-//!
-//! This module is a child of the policy's own module and stands in its
-//! directory: the adjustment and the window are the policy's private
-//! state, and a recorder beside the module could reach neither.
+//! A request carries `at_ms`, the row's clock at its placement; `Bed` stands for the policy's two
+//! clocks. A step with no clock (`ready`, `join`, `leave`, `unserve`, `serve`) happens at the
+//! instant of the step before it. This module is a child of the policy's module: the adjustment
+//! and the window are its private state.
 //!
 //! Run it from the repository's root:
 //!
@@ -39,10 +23,6 @@
 //! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
 //!   cargo test -p smg --lib policies::bucket::classic_bucket_rows -- --ignored --nocapture
 //! ```
-//!
-//! A sequence row is recorded twenty times from a fresh policy and must come
-//! out the same each time. The one drawn row places one request 6,000 times,
-//! each from a fresh policy, and counts what each worker took.
 
 use std::{fs, path::PathBuf, sync::Arc, time::Duration};
 
@@ -113,17 +93,19 @@ struct Request {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// One request.
     Pick(Request),
     /// Whether each worker is ready, from here on.
     Ready(Vec<bool>),
-    /// A prefill worker registers, under the next number.
     Join,
-    /// The worker of this number leaves.
     Leave(usize),
+    /// The worker of this number is updated to serve another model: it
+    /// stays registered, and callers of the row's model offer it no longer.
+    Unserve(usize),
+    /// The worker of this number is updated to serve the row's model again:
+    /// its callers offer it behind the model's other workers.
+    Serve(usize),
 }
 
-/// A request of `tokens` token ids at `at_ms`.
 const fn sized(at_ms: u64, tokens: usize) -> Step {
     Step::Pick(Request {
         at_ms,
@@ -133,8 +115,6 @@ const fn sized(at_ms: u64, tokens: usize) -> Step {
     })
 }
 
-/// A request of `tokens` token ids at `at_ms` whose earlier attempts tried
-/// `tried`.
 const fn retried(at_ms: u64, tokens: usize, tried: &'static [usize]) -> Step {
     Step::Pick(Request {
         at_ms,
@@ -144,8 +124,7 @@ const fn retried(at_ms: u64, tokens: usize, tried: &'static [usize]) -> Step {
     })
 }
 
-/// A request at `at_ms` that carries a text of `text` characters and
-/// `tokens` token ids, where it carries any.
+/// A request at `at_ms` with the token ids and text it carries, if any.
 const fn worded(at_ms: u64, tokens: Option<usize>, text: Option<usize>) -> Step {
     Step::Pick(Request {
         at_ms,
@@ -155,7 +134,6 @@ const fn worded(at_ms: u64, tokens: Option<usize>, text: Option<usize>) -> Step 
     })
 }
 
-/// `count` requests of `tokens` token ids at `at_ms`.
 fn many(count: usize, at_ms: u64, tokens: usize) -> Vec<Step> {
     vec![sized(at_ms, tokens); count]
 }
@@ -201,18 +179,23 @@ fn url(number: usize) -> String {
     format!("http://w{number}:8000")
 }
 
-/// A fresh policy over a fresh pool, with the row's clock.
+/// A fresh policy over a fresh pool, with the row's clock. The system clock still runs between
+/// steps, by microseconds: no row places a request where a booking's age stands within a second
+/// under the window's length, so those microseconds decide nothing.
 struct Bed {
     policy: BucketPolicy,
     pool: Pool,
     /// Every worker the row ever numbered, and whether it left.
     workers: Vec<Arc<dyn Worker>>,
     gone: Vec<bool>,
+    /// Whether each worker serves another model for now, and the numbers
+    /// of the model's workers in the order its callers offer them.
+    away: Vec<bool>,
+    members: Vec<usize>,
     interval_ms: u64,
     /// The row's clock, and its first request's instant once it came.
     now_ms: u64,
     first_ms: Option<u64>,
-    /// The adjustments run so far.
     adjusted: u64,
 }
 
@@ -227,6 +210,8 @@ impl Bed {
             pool,
             workers: (0..workers).map(|i| worker_of(&url(i), kind)).collect(),
             gone: vec![false; workers],
+            away: vec![false; workers],
+            members: (0..workers).collect(),
             interval_ms: config.bucket_adjust_interval_secs as u64 * 1_000,
             now_ms: 0,
             first_ms: None,
@@ -236,16 +221,27 @@ impl Bed {
         bed
     }
 
-    /// The workers that have not left, each with its number.
+    /// The model's workers that have not left and serve it, in the registry's order (the one they
+    /// registered in), each with its number. A worker keeps its place there through an update.
     fn listed(&self) -> impl Iterator<Item = (usize, &Arc<dyn Worker>)> {
         self.workers
             .iter()
             .enumerate()
-            .filter(|(number, _)| !self.gone[*number])
+            .filter(|(number, _)| !self.gone[*number] && !self.away[*number])
     }
 
-    /// Hand the policy every prefill worker, as the registration step does
-    /// whenever one joins. A regular pool is never listed.
+    /// The same workers in the order a caller offers them, each with its
+    /// number: the registry's list of the model, where a worker that serves
+    /// the model again stands last.
+    fn offered(&self) -> impl Iterator<Item = (usize, &Arc<dyn Worker>)> {
+        self.members
+            .iter()
+            .map(|&number| (number, &self.workers[number]))
+    }
+
+    /// Hand the policy every prefill worker of the model, as the
+    /// registration step does whenever one joins. A regular pool is never
+    /// listed.
     fn list(&self) {
         if self.pool == Pool::Prefill {
             let workers: Vec<Arc<dyn Worker>> = self
@@ -256,8 +252,8 @@ impl Bed {
         }
     }
 
-    /// `ms` of the row's clock pass: every queued booking is that much
-    /// older.
+    /// `ms` of the row's clock pass. The window dates bookings by the system clock, so every
+    /// queued booking is that much older.
     fn elapse(&self, ms: u64) {
         if ms == 0 {
             return;
@@ -270,9 +266,10 @@ impl Bed {
         }
     }
 
-    /// Bring the row's clock to a request's instant: each whole interval
-    /// since the row's first request that the clock reaches or passes runs
-    /// the adjustment the policy's thread runs, at its own instant.
+    /// Bring the row's clock to a request's instant. The policy's adjustment runs on a thread once
+    /// an interval, its first run an interval of real time away, and a row is over in
+    /// milliseconds: so this runs it at each whole interval of the row's clock since the first
+    /// request, before the request that reaches or passes it.
     fn advance_to(&mut self, at_ms: u64) {
         assert!(at_ms >= self.now_ms, "the row's clock does not go back");
         let first = *self.first_ms.get_or_insert(at_ms);
@@ -308,24 +305,49 @@ impl Bed {
             Pool::Prefill => WorkerType::Prefill,
             Pool::Regular => WorkerType::Regular,
         };
+        self.members.push(self.workers.len());
         self.workers.push(worker_of(&url(self.workers.len()), kind));
         self.gone.push(false);
+        self.away.push(false);
         self.list();
     }
 
     fn leave(&mut self, number: usize) {
         assert!(!self.gone[number], "a worker leaves once");
         self.gone[number] = true;
+        self.members.retain(|&member| member != number);
         LoadBalancingPolicy::remove_worker(&self.policy, &url(number));
     }
 
+    /// An update takes the model from the worker. It runs no registration
+    /// step and removes no worker: the policy hears nothing.
+    fn unserve(&mut self, number: usize) {
+        assert!(
+            !self.gone[number] && !self.away[number],
+            "a worker of the model"
+        );
+        self.away[number] = true;
+        self.members.retain(|&member| member != number);
+    }
+
+    /// An update gives the model back to the worker: the registry's list of
+    /// the model takes it last. The policy hears nothing here either.
+    fn serve(&mut self, number: usize) {
+        assert!(
+            !self.gone[number] && self.away[number],
+            "a worker that serves another model"
+        );
+        self.away[number] = false;
+        self.members.push(number);
+    }
+
     /// One request through the policy's selection, over the workers a
-    /// caller offers it: the ones that have not left, less the ones an
-    /// earlier attempt tried. The number of the worker it chose.
+    /// caller offers it: the model's own that have not left, less the ones
+    /// an earlier attempt tried. The number of the worker it chose.
     fn pick(&mut self, request: Request) -> usize {
         self.advance_to(request.at_ms);
         let (numbers, offered): (Vec<usize>, Vec<Arc<dyn Worker>>) = self
-            .listed()
+            .offered()
             .filter(|(number, _)| !request.tried.contains(number))
             .map(|(number, worker)| (number, Arc::clone(worker)))
             .unzip();
@@ -352,6 +374,8 @@ impl Bed {
                 Step::Ready(ready) => bed.ready(ready),
                 Step::Join => bed.join(),
                 Step::Leave(number) => bed.leave(*number),
+                Step::Unserve(number) => bed.unserve(*number),
+                Step::Serve(number) => bed.serve(*number),
             }
         }
         answers
@@ -642,11 +666,81 @@ fn listing_rows() -> Vec<Row> {
     ]
 }
 
+/// A worker's update that takes the model from it and gives it back, with a
+/// registration step behind it, between the two or not at all, and a model
+/// whose last worker left.
+fn model_rows() -> Vec<Row> {
+    let mut emptied = three_sizes();
+    emptied.extend([
+        Step::Leave(0),
+        Step::Leave(1),
+        Step::Join,
+        Step::Join,
+        sized(5_001, 1_000),
+        sized(5_001, 300),
+    ]);
+    vec![
+        row(
+            "a-worker-that-serves-its-model-again-takes-its-range-again",
+            STRICT,
+            3,
+            vec![
+                sized(0, 100),
+                Step::Unserve(0),
+                sized(0, 100),
+                sized(0, 1_500),
+                Step::Serve(0),
+                sized(0, 100),
+                sized(0, 1_500),
+                sized(0, 3_000),
+            ],
+        ),
+        row(
+            "a-worker-back-at-its-model-keeps-its-place-when-another-registers",
+            STRICT,
+            3,
+            vec![
+                sized(0, 100),
+                Step::Unserve(0),
+                Step::Serve(0),
+                Step::Join,
+                sized(0, 100),
+                sized(0, 1_500),
+                sized(0, 2_500),
+                sized(0, 3_500),
+            ],
+        ),
+        row(
+            "a-worker-away-at-a-registration-is-listed-no-longer",
+            STRICT,
+            3,
+            vec![
+                sized(0, 100),
+                Step::Unserve(0),
+                Step::Join,
+                sized(0, 100),
+                sized(0, 1_500),
+                sized(0, 3_000),
+                Step::Serve(0),
+                sized(0, 100),
+                sized(0, 3_500),
+            ],
+        ),
+        row(
+            "a-model-whose-last-worker-left-keeps-the-sizes-it-saw",
+            STRICT,
+            2,
+            emptied,
+        ),
+    ]
+}
+
 fn rows() -> Vec<Row> {
     let mut rows = range_rows();
     rows.extend(balance_rows());
     rows.extend(adjustment_rows());
     rows.extend(listing_rows());
+    rows.extend(model_rows());
     rows.push(drawn_row(
         "a-pool-nobody-listed-is-drawn-from",
         FLAGS,

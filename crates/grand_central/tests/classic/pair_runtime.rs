@@ -1,37 +1,21 @@
-//! The classic rows of a pair's placement on the wire that carries one
-//! runtime's request, where the workers of one known runtime stand beside
-//! workers of another or of none. They are rows of the pair placement's own
-//! shape, on a sheet of their own, and replay through that module's replay
-//! ([`pair_select`](super::pair_select)): the pair's decision of the engine
-//! a document builds, over the first partners a row's runtimes state. No
-//! row draws, and none is decided apart.
+//! In these gRPC rows the gateway keeps different known runtimes apart. If an open prefill
+//! has an open partner on its own known runtime, only such prefills compete under the policy.
+//! Prefill admission checks just those candidates. If all are at capacity the request waits.
+//! The selected prefill takes a decode on its own runtime.
 //!
-//! They replay a second way, over the pair classes a controller derives
-//! for the same workers by the store's pairing rule
-//! ([`replay_rows_by_rule`]): that rule states a prefill's partners on its
-//! own known runtime as its first, and a controller's pair decision reads
-//! its classes.
+//! If no such pair is open, every open prefill can use any of its open partners.
+//! The least-loaded default gives no runtime preference among partners.
 //!
-//! The gateway keeps two known runtimes apart on that wire and decides one
-//! order: a prefill of a known runtime with an open partner on that runtime
-//! is a candidate ahead of every other prefill
-//! (`model_gateway/src/routers/common/placement.rs:2479-2502`). It asks the
-//! prefill admission's bound of those candidates alone (`:2532-2545`), and
-//! takes the pick's decode among its partners on its runtime
-//! (`:2615-2618`). Where no prefill has such a partner open, every prefill
-//! with an open partner stands, with any of them. Its least-loaded default
-//! reads every partner of a prefill alike (`:1804-1813`). The lines are
-//! those of the commit the sheet was recorded from.
+//! Both replays in [`pair_select`](super::pair_select) must match every answer without draws.
+//! Both put partners on the prefill's own known runtime first. The controller's replay
+//! uses the store's pairing rule to derive classes from wire, runtime and transport
+//! independently of the other replay's numbering.
 
 pub use super::pair_select::replay_rows;
 use super::pair_select::replay_rows_by_rule;
 
-/// What a sheet's head names these rows.
 pub const POLICY: &str = "pair-runtime";
 
-/// The rows replay answer for answer: the pair on one known runtime ahead
-/// of every other, its wait at the prefill admission's bound, every pair
-/// where no such pair is open, and the default's pair by load.
 #[test]
 fn the_runtime_rows_replay_answer_for_answer() {
     let (rows, found) = replay_rows(INLINE, "inline");
@@ -39,9 +23,6 @@ fn the_runtime_rows_replay_answer_for_answer() {
     assert_eq!(found, Vec::<String>::new());
 }
 
-/// The rows replay answer for answer over the pair classes the store's
-/// pairing rule derives from each row's workers: their wire, their runtime
-/// and their transport. The replay's own numbering of the row is not read.
 #[test]
 fn the_runtime_rows_replay_over_the_classes_the_pairing_rule_derives() {
     let (rows, found) = replay_rows_by_rule(INLINE, "inline");
@@ -49,7 +30,6 @@ fn the_runtime_rows_replay_over_the_classes_the_pairing_rule_derives() {
     assert_eq!(found, Vec::<String>::new());
 }
 
-/// The recorded sheet's rows, whole.
 pub const INLINE: &str = r#"{
   "recorded_from": "adf621bcfd7c1a7921435a008a58fc297eff6747",
   "policy": "pair-runtime",

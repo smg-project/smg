@@ -10,7 +10,9 @@ use axum::{
 };
 use openai_protocol::{chat::ChatCompletionRequest, validated::ValidatedJson};
 use serde_json::{json, Value};
-use smg_grpc_client::{sglang_proto, SglangSchedulerClient, VllmEngineClient};
+use smg_grpc_client::{
+    mlx_proto, sglang_proto, tokenspeed_proto, vllm_proto, SglangSchedulerClient, VllmEngineClient,
+};
 use smg_worker::identity::basic::{RuntimeType, Worker, WorkerType};
 
 use super::*;
@@ -83,7 +85,7 @@ fn retry_reapplies_defaults_from_the_baseline_not_the_previous_worker() {
     // Worker B omits temperature: it must return to the baseline (1.0),
     // not keep worker A's 0.5.
     let worker_b = worker_with_defaults("grpc://worker-b:30000", Some(r#"{"top_k":9}"#));
-    restamp_plan_for_attempt(&mut plan, &stamp, &worker_b, &ToolParserFactory::new()).unwrap();
+    restamp_plan_for_attempt(&mut plan, &stamp, &worker_b).unwrap();
     {
         let params = sglang_params(&plan);
         assert_eq!(params.temperature, 1.0, "baseline restored, not worker A's");
@@ -93,12 +95,115 @@ fn retry_reapplies_defaults_from_the_baseline_not_the_previous_worker() {
     // Worker C has no defaults label at all: everything returns to the
     // baseline.
     let worker_c = worker_with_defaults("grpc://worker-c:30000", None);
-    restamp_plan_for_attempt(&mut plan, &stamp, &worker_c, &ToolParserFactory::new()).unwrap();
+    restamp_plan_for_attempt(&mut plan, &stamp, &worker_c).unwrap();
     {
         let params = sglang_params(&plan);
         assert_eq!(params.temperature, 1.0);
         assert_eq!(params.top_k, 3);
     }
+}
+
+/// A baseline captures the masked fields alone: the stop strings, the logit
+/// bias and the constraint text stay with the request, on every backend
+/// whose request takes worker defaults.
+#[test]
+fn a_baseline_captures_the_masked_fields_alone() {
+    let stop = || vec!["</answer>".to_string()];
+    let schema = || r#"{"type":"object"}"#.to_string();
+
+    let masked = sglang_proto::SamplingParams {
+        temperature: 0.7,
+        top_p: 0.9,
+        top_k: 5,
+        min_p: 0.1,
+        repetition_penalty: 1.2,
+        ..Default::default()
+    };
+    let request = ProtoGenerateRequest::Sglang(Box::new(sglang_proto::GenerateRequest {
+        sampling_params: Some(sglang_proto::SamplingParams {
+            stop: stop(),
+            stop_token_ids: vec![7],
+            logit_bias: [("11".to_string(), 2.0)].into(),
+            constraint: Some(sglang_proto::sampling_params::Constraint::JsonSchema(
+                schema(),
+            )),
+            ..masked.clone()
+        }),
+        ..Default::default()
+    }));
+    let Some(SamplingBaseline::Sglang(baseline)) = SamplingBaseline::capture(&request) else {
+        panic!("expected an SGLang baseline");
+    };
+    assert_eq!(baseline, masked);
+
+    let masked = vllm_proto::SamplingParams {
+        temperature: Some(0.7),
+        top_p: 0.9,
+        top_k: 5,
+        min_p: 0.1,
+        repetition_penalty: 1.2,
+        ..Default::default()
+    };
+    let request = ProtoGenerateRequest::Vllm(Box::new(vllm_proto::GenerateRequest {
+        sampling_params: Some(vllm_proto::SamplingParams {
+            stop: stop(),
+            stop_token_ids: vec![7],
+            logit_bias: [(11, 2.0)].into(),
+            constraint: Some(vllm_proto::sampling_params::Constraint::JsonSchema(schema())),
+            ..masked.clone()
+        }),
+        ..Default::default()
+    }));
+    let Some(SamplingBaseline::Vllm(baseline)) = SamplingBaseline::capture(&request) else {
+        panic!("expected a vLLM baseline");
+    };
+    assert_eq!(baseline, masked);
+
+    let masked = tokenspeed_proto::SamplingParams {
+        temperature: Some(0.7),
+        top_p: Some(0.9),
+        top_k: Some(5),
+        min_p: Some(0.1),
+        repetition_penalty: Some(1.2),
+        ..Default::default()
+    };
+    let request = ProtoGenerateRequest::TokenSpeed(Box::new(tokenspeed_proto::GenerateRequest {
+        sampling_params: Some(tokenspeed_proto::SamplingParams {
+            stop: stop(),
+            stop_token_ids: vec![7],
+            logit_bias: [("11".to_string(), 2.0)].into(),
+            constraint: Some(tokenspeed_proto::sampling_params::Constraint::JsonSchema(
+                schema(),
+            )),
+            ..masked.clone()
+        }),
+        ..Default::default()
+    }));
+    let Some(SamplingBaseline::TokenSpeed(baseline)) = SamplingBaseline::capture(&request) else {
+        panic!("expected a TokenSpeed baseline");
+    };
+    assert_eq!(baseline, masked);
+
+    let masked = mlx_proto::SamplingParams {
+        temperature: Some(0.7),
+        top_p: 0.9,
+        top_k: 5,
+        min_p: 0.1,
+        repetition_penalty: 1.2,
+        ..Default::default()
+    };
+    let request = ProtoGenerateRequest::Mlx(Box::new(mlx_proto::GenerateRequest {
+        sampling_params: Some(mlx_proto::SamplingParams {
+            stop_token_ids: vec![7],
+            logit_bias: [(11, 2.0)].into(),
+            ..masked.clone()
+        }),
+        ..Default::default()
+    }));
+    let Some(SamplingBaseline::Mlx(baseline)) = SamplingBaseline::capture(&request) else {
+        panic!("expected an MLX baseline");
+    };
+    assert_eq!(baseline, masked);
 }
 
 /// Read a POST body through the production Chat Completions extractor.

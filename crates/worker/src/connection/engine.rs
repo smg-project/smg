@@ -10,7 +10,14 @@
 //! worker builder; the request path reads its own client type back from the
 //! handle with `downcast_arc`.
 
-use std::{any::Any, collections::HashMap, fmt, sync::Arc, time::Duration};
+use std::{
+    any::Any,
+    collections::HashMap,
+    fmt,
+    pin::Pin,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -18,16 +25,33 @@ use tokio::sync::OnceCell;
 
 use crate::{
     common_proto::KvEventBatch,
-    worker::{ProfileOptions, RuntimeType, WorkerLoadResponse, WorkerType},
+    connection::{backend_tls::PoolTlsPolicyGuard, http_client::STALE_POOL_TLS_POLICY},
+    worker::{
+        EngineDial, GrpcSendPolicy, ProfileOptions, RuntimeType, WorkerLoadResponse, WorkerType,
+    },
 };
 
+impl GrpcSendPolicy for PoolTlsPolicyGuard {
+    fn check(&self) -> Result<(), &'static str> {
+        (self.expected_digest().is_none() && self.is_current())
+            .then_some(())
+            .ok_or(STALE_POOL_TLS_POLICY)
+    }
+}
+
 type ConnectionCell = OnceCell<Arc<dyn EngineConnection>>;
+
+/// Load records from a remote RPC or a native engine's cached reports.
+pub type LoadRecordStream =
+    Pin<Box<dyn futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Send>>;
 
 /// A worker's connection generation. Compatible replacements adopt the slot
 /// itself so a probe from either worker can retire its observed generation.
 /// The rank workers of one ZMQ engine group hold one cache between them.
 pub struct EngineConnectionCache {
     slot: ArcSwap<ArcSwap<ConnectionCell>>,
+    /// The gRPC connects that failed, for the callers queued behind one.
+    pub(crate) failed: FailedConnects,
 }
 
 impl EngineConnectionCache {
@@ -35,6 +59,7 @@ impl EngineConnectionCache {
     pub(crate) fn new(cell: ConnectionCell) -> Self {
         Self {
             slot: ArcSwap::from_pointee(ArcSwap::from_pointee(cell)),
+            failed: FailedConnects::default(),
         }
     }
 
@@ -54,6 +79,38 @@ impl EngineConnectionCache {
         self.slot
             .load()
             .compare_and_swap(observed, Arc::new(OnceCell::new()));
+    }
+}
+
+/// The connects of one connection cell that failed, and the reason of the
+/// last. A caller reads the count before it queues on the cell; a count that
+/// moved by its turn means the connect ahead of it failed, and that reason is
+/// its answer too, with no connect of its own. The callers behind a connect
+/// that runs to its bound pay that bound once between them, not once each;
+/// the next caller connects anew.
+#[derive(Debug, Default)]
+pub struct FailedConnects(Mutex<(u64, String)>);
+
+impl FailedConnects {
+    /// The count, read before queueing on the cell.
+    pub fn count(&self) -> u64 {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).0
+    }
+
+    /// The reason of the last connect that failed, where one failed since
+    /// `count` was read.
+    pub fn since(&self, count: u64) -> Option<String> {
+        let failed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        (failed.0 != count).then(|| failed.1.clone())
+    }
+
+    /// Count a connect that failed for `reason`, ahead of the end of its
+    /// turn on the cell, and hand the reason back.
+    pub fn record(&self, reason: String) -> String {
+        let mut failed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        failed.0 += 1;
+        failed.1.clone_from(&reason);
+        reason
     }
 }
 
@@ -102,6 +159,11 @@ pub trait EngineConnection: Any + Send + Sync {
     /// reconnect in place answers `false` once its engine is gone.
     fn is_alive(&self) -> bool;
 
+    /// Size of a connected ZMQ group when a request can address every rank.
+    fn routable_zmq_ranks(&self) -> Option<usize> {
+        None
+    }
+
     /// Ask the engine whether it is healthy: its whole answer. An answer of
     /// either verdict says the engine speaks this connection's wire.
     async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status>;
@@ -148,8 +210,16 @@ pub trait EngineConnection: Any + Send + Sync {
     ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status>;
 
     /// Subscribe to the engine's load records alone, no events.
-    async fn subscribe_load_records(&self)
-        -> Result<tonic::Streaming<KvEventBatch>, tonic::Status>;
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status>;
+
+    /// A rank-aware source can limit work to the subscribing worker's rank.
+    /// The collector also filters records from sources that stream all ranks.
+    async fn subscribe_load_records_for(
+        &self,
+        _dp_rank: Option<usize>,
+    ) -> Result<LoadRecordStream, tonic::Status> {
+        self.subscribe_load_records().await
+    }
 }
 
 impl dyn EngineConnection {
@@ -225,6 +295,23 @@ pub trait EngineConnector: fmt::Debug + Send + Sync {
         base_url: &str,
         runtime: RuntimeType,
     ) -> Result<Arc<dyn EngineConnection>, String>;
+
+    /// [`Self::connect_grpc`] with what the dial brings beside the address:
+    /// the worker's API key, which the connection sends on every call.
+    ///
+    /// The default connects as [`Self::connect_grpc`] does and sends no
+    /// key, so a host's own connector that does not answer this call dials
+    /// as before: an engine it reaches today, which asks for no key, is not
+    /// refused for a key the connector cannot send. A connector that wraps
+    /// another forwards this call by hand.
+    async fn connect_grpc_with(
+        &self,
+        base_url: &str,
+        runtime: RuntimeType,
+        _dial: &EngineDial,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        self.connect_grpc(base_url, runtime).await
+    }
 
     /// Run the ZMQ handshake for `link` and check the role each engine
     /// declared against the worker's. An error is the reason as the worker

@@ -1,3 +1,8 @@
+use std::{
+    cell::Cell,
+    hash::{Hash, Hasher},
+};
+
 use serde_json::json;
 
 use super::*;
@@ -888,4 +893,58 @@ fn an_alias_listed_without_its_targets_server_keeps_its_builtin_routing() {
     );
 
     assert!(session.is_builtin_tool("search"));
+}
+
+thread_local! {
+    static COMPARISONS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// A name that counts every comparison and every hash taken of it.
+#[derive(Clone, Copy, Debug)]
+struct Counted(u32);
+
+impl PartialEq for Counted {
+    fn eq(&self, other: &Self) -> bool {
+        COMPARISONS.with(|count| count.set(count.get() + 1));
+        self.0 == other.0
+    }
+}
+
+impl Eq for Counted {}
+
+impl Hash for Counted {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        COMPARISONS.with(|count| count.set(count.get() + 1));
+        self.0.hash(state);
+    }
+}
+
+#[test]
+fn an_address_bound_again_keeps_its_first_entry_a_name_in_linear_work() {
+    // The first binding's entries stay; a later binding of the address adds
+    // the names nothing held before it, in its own order.
+    let first = [(1, 'a'), (2, 'a')];
+    let again = [(3, 'b'), (2, 'b'), (4, 'b')];
+    let mut tools = Vec::new();
+    let mut held = HashSet::new();
+    append_new_names(&mut tools, &mut held, first, |entry| entry.0);
+    append_new_names(&mut tools, &mut held, again, |entry| entry.0);
+    assert_eq!(tools, [(1, 'a'), (2, 'a'), (3, 'b'), (4, 'b')]);
+
+    // Two bindings of one address that list the same `n` names, at two
+    // sizes: every comparison and hash of a name is counted.
+    for n in [1_000_u32, 8_000] {
+        let mut tools = Vec::new();
+        let mut held = HashSet::new();
+        COMPARISONS.with(|count| count.set(0));
+        append_new_names(&mut tools, &mut held, (0..n).map(Counted), |name| *name);
+        append_new_names(&mut tools, &mut held, (0..n).map(Counted), |name| *name);
+        let work = COMPARISONS.with(Cell::get);
+        assert_eq!(tools.len(), usize::try_from(n).expect("a small size"));
+        let bound = 4 * 2 * u64::from(n);
+        assert!(
+            work <= bound,
+            "{work} comparisons and hashes for two listings of {n} names, over {bound}"
+        );
+    }
 }

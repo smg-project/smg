@@ -4,7 +4,8 @@
 //! spelling of the tags (`keyed::Tags::HY4`), typed by the request's tools. Everything else is
 //! content. The prompt opens the thought, and an empty thought writes `</think:opensource>` at
 //! once. A turn opens with `<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜>`, so the
-//! prompt's replay starts there. Recorded as `hy4-preview` (tencent/Hy4-preview).
+//! prompt's replay starts there. Recorded as `hy4-preview` (tencent/Hy4-preview), `hy4`
+//! (tencent/Hy4) and `hy4-flash` (tencent/Hy4-flash).
 
 use crate::{
     format::{CallSyntax, Emits, Format},

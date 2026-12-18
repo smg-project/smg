@@ -40,6 +40,7 @@ fn a_backend_stores_a_record_equal_and_writes_only_over_the_expected_one() {
             acquired_at_micros: 5,
             renewed_at_micros: 5,
             duration_ms: 3_000,
+            ..LeaseRecord::default()
         };
         assert_eq!(
             backend.write(Some(&first), &first).expect("write"),
@@ -81,7 +82,25 @@ fn a_backend_stores_a_record_equal_and_writes_only_over_the_expected_one() {
             ConditionalWriteOutcome::Done,
             "{name}"
         );
-        assert_eq!(backend.read().expect("read"), Some(second), "{name}");
+        assert_eq!(
+            backend.read().expect("read"),
+            Some(second.clone()),
+            "{name}"
+        );
+        let released = LeaseRecord {
+            holder: String::new(),
+            term: 7,
+            renewed_at_micros: 7,
+            duration_ms: 0,
+            released_by: Some((second.holder.clone(), second.term)),
+            ..second.clone()
+        };
+        assert_eq!(
+            backend.write(Some(&second), &released).expect("release"),
+            ConditionalWriteOutcome::Done,
+            "{name}"
+        );
+        assert_eq!(backend.read().expect("read"), Some(released), "{name}");
         assert!(!backend.place().is_empty());
     }
 }

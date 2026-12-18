@@ -1,43 +1,18 @@
-//! The recorder of the gateway's answer to a pool whose every usable worker
-//! is over its overload thresholds: each row is a pool of workers, what the
-//! router holds of each one (the requests in flight, and whether it is
-//! ready, over its thresholds, doubted by the liveness tracker or behind an
-//! open circuit breaker), the
-//! policy the pool runs under, whether shedding is on, a list of steps and
-//! what the gateway's single-worker placement answered at each request. The
-//! Grand Central crate replays the rows through its own decision
-//! (`crates/grand_central/tests/classic_rows.rs`).
+//! Record gateway single-worker placement under overload, liveness and breaker vetoes for
+//! Grand Central replay (`crates/grand_central/tests/classic_rows.rs`). Each run starts
+//! with a fresh pool and policy. Sequence rows must agree across 20 runs.
 //!
-//! A request's answer is the worker it was placed on, by its place in the
-//! row's list. A request that is placed nowhere is recorded as a number past
-//! the last worker: the count of the workers when the gateway sheds it as an
-//! overload shed, the count plus one when it finds no worker to use.
+//! Rings can assign the same key to different workers. With `ring_key`, loads, states,
+//! tried lists and answers use the key's failover order (`ring_order`) so index 0 always
+//! means the key's owner and 1 its successor. Other rows use pool order.
 //!
-//! This file is an ignored test of the gateway crate, kept beside the code
-//! it runs. It records from the checkout it is built in and writes the sheet
-//! under `CLASSIC_ROWS_OUT`, naming `CLASSIC_ROWS_COMMIT` as the commit it
-//! recorded from. The sheets the Grand Central crate replays are in
-//! `crates/grand_central/tests/classic/sheets`; to record this one again:
+//! Set `CLASSIC_ROWS_COMMIT` to the checkout being recorded. Replay sheets live in
+//! `crates/grand_central/tests/classic/sheets`.
 //!
 //! ```text
 //! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
 //!   cargo test -p smg --lib policies::classic_all_vetoed_rows -- --ignored --nocapture
 //! ```
-//!
-//! A sequence row is recorded twenty times from a fresh pool and a fresh
-//! policy and must come out the same each time; a drawn row records how
-//! often each worker took the row's last request over its draws, each draw
-//! from a fresh pool and a fresh policy.
-//!
-//! A ring row (`ring_key`) records a request placed by its routing key on
-//! the hash ring. Two rings put one key on different workers, so such a row
-//! lists its workers in the key's ring order: the worker the key lands on
-//! first, then the one it passes to when that worker is down, and so on.
-//! The recorder finds that order on the gateway's ring by placing the key
-//! with every worker free and then with the members found so far down. A
-//! ring row's loads, states, tried lists and answers all count in that
-//! order, so an answer of 0 is the key's own worker and 1 the next member
-//! of the ring, on whatever ring replays the row.
 
 use std::{fs, path::PathBuf, sync::Arc};
 
@@ -57,7 +32,6 @@ use crate::{
 
 const MODEL: &str = "m";
 
-/// What the router holds of a worker besides its requests.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum State {
@@ -71,11 +45,9 @@ enum State {
     StalledOver,
     /// Ready and under its thresholds, behind an open circuit breaker.
     Breaker,
-    /// Not ready.
     Down,
 }
 
-/// One worker of a row: the requests the router holds on it and its state.
 #[derive(Clone, Copy, Serialize)]
 struct WorkerState {
     in_flight: u32,
@@ -85,8 +57,7 @@ struct WorkerState {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// One request: its routing key, if it carries one, and the workers an
-    /// earlier attempt of it already tried.
+    /// `tried` lists workers tried by earlier attempts of this request.
     Pick {
         key: Option<&'static str>,
         tried: Vec<usize>,
@@ -102,8 +73,7 @@ enum Step {
 enum Outcome {
     /// The answer to each `Pick` step, in order.
     Sequence(Vec<usize>),
-    /// How often each worker took the row's last request over `draws` runs
-    /// of the row.
+    /// Count only the last request of each draw, by worker.
     Counts { draws: u32, counts: Vec<u32> },
 }
 
@@ -114,8 +84,6 @@ struct Row {
     policy: &'static str,
     /// Whether an all-overloaded pool is shed (`--worker-overload-shed`).
     shed: bool,
-    /// A ring row's routing key: the row's workers are listed in this key's
-    /// ring order.
     #[serde(skip_serializing_if = "Option::is_none")]
     ring_key: Option<&'static str>,
     workers: Vec<WorkerState>,
@@ -134,9 +102,7 @@ fn url(i: usize) -> String {
     format!("http://w{i}:8000")
 }
 
-/// The policy's configuration, as the gateway's own configuration file
-/// spells it. The manual policy places a new key on the fewest requests in
-/// flight, so that a row does not start with a draw.
+/// Manual uses fewest requests in flight for a new key to avoid an initial draw.
 fn config_of(policy: &str) -> PolicyConfig {
     let text = match policy {
         "manual" => r#"{"type":"manual","assignment_mode":"min_load"}"#.to_string(),
@@ -151,14 +117,11 @@ fn config_of(policy: &str) -> PolicyConfig {
     serde_json::from_str(&text).expect("the policy's configuration")
 }
 
-/// A fresh registry of ready workers under a fresh policy, in the row's
-/// starting state.
 struct Bed {
     registry: WorkerRegistry,
     policies: PolicyRegistry,
     workers: Vec<Arc<dyn Worker>>,
-    /// Where each of the row's workers stands in the registered pool: the
-    /// row's own order, or the key's ring order for a ring row.
+    /// Map row indices to registered pool indices.
     places: Vec<usize>,
 }
 
@@ -214,8 +177,6 @@ impl Bed {
             worker.set_stall(
                 matches!(state, State::Stalled | State::StalledOver).then_some(StallReason::Wedged),
             );
-            // An open breaker refuses execution: failures are recorded
-            // until it does. Every other state starts from a closed one.
             worker.reset_circuit_breaker();
             if state == State::Breaker {
                 for _ in 0..1_000 {
@@ -229,9 +190,8 @@ impl Bed {
         }
     }
 
-    /// One request through the gateway's single-worker placement: the
-    /// worker's place, or a number past the last worker for a request that
-    /// is placed nowhere.
+    /// Return the worker's index in the row, the worker count for an overload shed,
+    /// or the count plus one for any other placement failure.
     fn pick(&self, key: Option<&str>, tried: &[usize]) -> usize {
         let mut headers = HeaderMap::new();
         if let Some(key) = key {
@@ -280,7 +240,6 @@ impl Bed {
         }
     }
 
-    /// One step; a request answers where it was placed.
     fn step(&self, step: &Step) -> Option<usize> {
         match step {
             Step::Pick { key, tried } => return Some(self.pick(*key, tried)),
@@ -302,14 +261,11 @@ impl Bed {
     }
 }
 
-/// The row's own order: worker `i` of the row is worker `i` of the pool.
 fn in_order(workers: usize) -> Vec<usize> {
     (0..workers).collect()
 }
 
-/// The ring order of `key` over a pool of `workers` under `policy`: the
-/// worker the key lands on with every worker free and idle, then with the
-/// members found so far down, until every worker is placed.
+/// Discover failover order on an idle pool by taking each successive owner down.
 fn ring_order(policy: &str, workers: usize, key: &str) -> Vec<usize> {
     let mut order: Vec<usize> = Vec::with_capacity(workers);
     while order.len() < workers {
@@ -360,8 +316,7 @@ fn sequence_row(
     }
 }
 
-/// A sequence row whose workers are listed in the ring order of `key`: every
-/// request of the row carries that key.
+/// Every request in this sequence must carry `key`.
 fn ring_row(
     name: &'static str,
     policy: &'static str,
@@ -428,7 +383,6 @@ fn drawn_row(
     }
 }
 
-/// Workers in one state, by their requests in flight.
 fn all(state: State, in_flight: &[u32]) -> Vec<WorkerState> {
     in_flight
         .iter()
@@ -436,7 +390,6 @@ fn all(state: State, in_flight: &[u32]) -> Vec<WorkerState> {
         .collect()
 }
 
-/// Workers by their state and their requests in flight.
 fn mixed(workers: &[(State, u32)]) -> Vec<WorkerState> {
     workers
         .iter()
@@ -472,8 +425,7 @@ fn keyed_retry(key: &'static str, tried: &[usize]) -> Step {
     }
 }
 
-/// The policies that answer a pool with no available worker themselves, and
-/// the ones the placement filters for.
+/// Covers both policies that handle an all-vetoed pool and those that rely on placement filtering.
 const POLICIES: [&str; 10] = [
     "random",
     "round_robin",
@@ -487,7 +439,6 @@ const POLICIES: [&str; 10] = [
     "bucket",
 ];
 
-/// `name` for the policy at `at`: the rows of one cell are named alike.
 fn named(names: &[&'static str; 10], at: usize) -> &'static str {
     names[at]
 }
@@ -520,8 +471,6 @@ const SHED: [&str; 10] = [
 
 fn rows() -> Vec<Row> {
     let mut rows = Vec::new();
-    // Under every policy: the fewest in flight takes the request, and the
-    // answer follows the load from request to request.
     for (at, policy) in POLICIES.into_iter().enumerate() {
         rows.push(sequence_row(
             named(&STEERED, at),
@@ -537,7 +486,6 @@ fn rows() -> Vec<Row> {
             ],
         ));
     }
-    // Under every policy: with shedding on the same pool is shed.
     for (at, policy) in POLICIES.into_iter().enumerate() {
         rows.push(sequence_row(
             named(&SHED, at),
@@ -574,8 +522,6 @@ fn rows() -> Vec<Row> {
             vec![pick()],
         ));
     }
-    // One worker under its thresholds: the policy places on it, whatever it
-    // holds, and the rule above does not run.
     rows.push(sequence_row(
         "round-robin-one-worker-under-its-thresholds-takes-every-request",
         "round_robin",
@@ -590,9 +536,6 @@ fn rows() -> Vec<Row> {
         mixed(&[(State::Over, 0), (State::Free, 9), (State::Over, 0)]),
         vec![pick(), pick(), pick()],
     ));
-    // A worker that is not ready is never the answer, however few requests
-    // it holds; neither is one the liveness tracker doubts while another
-    // worker is over its thresholds alone.
     rows.push(sequence_row(
         "round-robin-a-worker-that-is-down-is-never-the-fewest-in-flight",
         "round_robin",
@@ -614,8 +557,6 @@ fn rows() -> Vec<Row> {
         all(State::Down, &[0, 0]),
         vec![pick()],
     ));
-    // A retry: the worker an earlier attempt tried is taken again when it
-    // holds the fewest requests.
     rows.push(sequence_row(
         "round-robin-a-tried-worker-is-taken-again-when-it-holds-the-fewest",
         "round_robin",
@@ -630,9 +571,6 @@ fn rows() -> Vec<Row> {
         all(State::Over, &[3, 1, 2]),
         vec![retry(&[1])],
     ));
-    // A key under the manual policy: its worker goes over with every other,
-    // the request goes to the fewest in flight, and the key is back on its
-    // worker when the pool is under its thresholds again.
     rows.push(sequence_row(
         "manual-a-key-goes-to-the-fewest-in-flight-and-returns-to-its-worker",
         "manual",
@@ -661,11 +599,6 @@ fn rows() -> Vec<Row> {
             keyed("k1"),
         ],
     ));
-    // A routing key under consistent hashing, the workers in the key's ring
-    // order: its own worker over its thresholds beside free workers, and
-    // with every worker over; the same two pools under shedding; its worker
-    // down; a retry that tried its worker; its worker and the next member
-    // both over; its worker down and the next member over.
     let ring = "consistent_hashing";
     let beside_free = [
         (State::Over, 5),
@@ -752,8 +685,6 @@ fn rows() -> Vec<Row> {
         ]),
         vec![keyed("k1")],
     ));
-    // The lift is the ring's alone: under round robin a keyed request leaves
-    // a worker over its thresholds for the free one.
     rows.push(sequence_row(
         "round-robin-a-keyed-request-leaves-a-worker-over-its-thresholds",
         "round_robin",
@@ -786,17 +717,13 @@ fn record_the_classic_all_vetoed_rows() {
     println!("{} rows -> {}", sheet.rows.len(), path.display());
 }
 
-/// A row's name under `policy`: the policy's name, then what the row shows.
 fn row_name(policy: &str, shows: &str) -> &'static str {
     Box::leak(format!("{}-{shows}", policy.replace('_', "-")).into_boxed_str())
 }
 
-/// The rows of the liveness veto: a pool whose ready workers are each
-/// doubted by the liveness tracker, over their thresholds, or both.
 fn liveness_rows(rows: &mut Vec<Row>) {
     use State::Stalled;
-    // Under every policy: a pool doubted on every worker goes to the fewest
-    // in flight, with shedding off and on.
+    // If all workers are `Stalled`, fewest in flight wins these keyless picks even under shedding.
     for policy in POLICIES {
         rows.push(sequence_row(
             row_name(
@@ -825,7 +752,6 @@ fn liveness_rows(rows: &mut Vec<Row>) {
             vec![pick()],
         ));
     }
-    // Equal loads are drawn, over the tied workers alone.
     for policy in ["round_robin", "consistent_hashing"] {
         rows.push(drawn_row(
             row_name(policy, "equal-loads-doubted-on-every-worker-are-drawn"),
@@ -839,16 +765,12 @@ fn liveness_rows(rows: &mut Vec<Row>) {
     liveness_keys(rows);
 }
 
-/// One cell of a policy under the two vetoes: what it shows, whether the
-/// binding sheds, each worker's state with its requests in flight, and the
-/// steps.
+/// Case name, shedding flag, worker states with in-flight counts, and steps.
 type PolicyCell = (&'static str, bool, Vec<(State, u32)>, Vec<Step>);
 
-/// One cell of the ring under the two vetoes: what it shows, whether the
-/// binding sheds, and four workers' states with their requests in flight.
+/// Case name, shedding flag and ring-ordered states with in-flight counts.
 type RingCell = (&'static str, bool, [(State, u32); 4]);
 
-/// The cells of one policy: the two vetoes beside each other.
 fn liveness_cells(rows: &mut Vec<Row>) {
     use State::{Down, Free, Over, Stalled, StalledOver};
     let rr = "round_robin";
@@ -932,17 +854,12 @@ fn liveness_cells(rows: &mut Vec<Row>) {
     }
 }
 
-/// Three workers in one state, holding 3, 1 and 2 requests.
 fn all_of(state: State) -> Vec<(State, u32)> {
     vec![(state, 3), (state, 1), (state, 2)]
 }
 
-/// The rows of the breaker: a worker behind an open circuit breaker, in a
-/// pool of such workers and beside a worker a soft veto stands on.
 fn breaker_rows(rows: &mut Vec<Row>) {
     use State::{Breaker, Over, Stalled};
-    // Under every policy, with shedding off and on: open breakers on every
-    // worker.
     for policy in POLICIES {
         for (shed, shows) in [
             (false, "a-pool-behind-open-breakers-on-every-worker"),
@@ -960,8 +877,6 @@ fn breaker_rows(rows: &mut Vec<Row>) {
             ));
         }
     }
-    // One worker a soft veto stands on, the fullest of the pool, between
-    // two behind open breakers.
     let rr = "round_robin";
     let cells: Vec<(&str, bool, State)> = vec![
         ("a-doubted-worker-among-open-breakers", false, Stalled),
@@ -992,8 +907,6 @@ fn breaker_rows(rows: &mut Vec<Row>) {
     }
 }
 
-/// Keyed requests under the liveness veto: a pinned key of the manual
-/// policy, and a routing key on the ring.
 fn liveness_keys(rows: &mut Vec<Row>) {
     use State::{Free, Over, Stalled};
     rows.push(sequence_row(

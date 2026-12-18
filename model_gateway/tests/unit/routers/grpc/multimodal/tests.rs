@@ -5,7 +5,9 @@ use std::{
 
 use axum::body::to_bytes;
 use http::StatusCode;
-use llm_multimodal::{hub::HubFetchError, MediaConnectorError, Modality, MultiModalError};
+use llm_multimodal::{
+    hub::HubFetchError, MediaConnectorError, Modality, MultiModalError, TransformError,
+};
 
 use super::{
     config_unavailable_response, encoder_budget::ItemOverEncoderBudget, invalid_multimodal_request,
@@ -19,11 +21,7 @@ async fn status_and_error(response: Response) -> (u16, serde_json::Value) {
     (status, json_of(response).await)
 }
 
-/// A configuration file the model's hub failed to serve is a 502 under its
-/// own code with a generic message: the hub's answer and its address stay
-/// out of the body, and the response carries no non-retryable mark, since
-/// the next request resolves the checkpoint again. Any other failure is
-/// not this answer.
+/// A hub config fetch stays retryable because the next request resolves the checkpoint again.
 #[tokio::test]
 async fn a_processor_config_the_hub_failed_to_serve_answers_a_502_without_the_cause() {
     let failed = anyhow::Error::from(HubFetchError {
@@ -55,9 +53,7 @@ async fn a_processor_config_the_hub_failed_to_serve_answers_a_502_without_the_ca
     assert!(config_unavailable_response(&anyhow::anyhow!("decode failed")).is_none());
 }
 
-/// An item the engine could never place answers under a code of its own,
-/// a 400 like every other processing failure, with the item's size and
-/// the budget in the message; a failure of another kind keeps its code.
+/// The engine cannot place an item over its encoder budget, hence the distinct error code.
 #[tokio::test]
 async fn an_item_over_the_engines_budget_answers_under_its_own_code() {
     let over = anyhow::Error::new(ItemOverEncoderBudget {
@@ -88,9 +84,6 @@ async fn an_item_over_the_engines_budget_answers_under_its_own_code() {
     assert_eq!(json["error"]["code"], "multimodal_processing_failed");
 }
 
-/// A fetch that ran out of its budget is reported with its URL and the
-/// budget, under the route's sentence, without the "failed to finalize"
-/// context frame around it.
 #[test]
 fn a_processing_failure_names_its_cause() {
     let error = anyhow::Error::new(MultiModalError::Media(MediaConnectorError::Timeout {
@@ -105,12 +98,8 @@ fn a_processing_failure_names_its_cause() {
     );
 }
 
-/// The message is the route's sentence and the pipeline's verdict on the
-/// request: the gateway's stage frames around the verdict are the log's
-/// (the chain keeps them), and the verdict's own source is not repeated
-/// after it. The tracker's own typed error under the frames reads its text
-/// alone; a failure with neither keeps its whole chain, whose frames say
-/// what failed.
+/// Show the connector verdict once, falling back to the tracker's own text without stage frames.
+/// Keep the full chain for logs and, if neither error is present, for the client.
 #[test]
 fn a_processing_failures_message_leaves_the_stage_frames_to_the_log() {
     let undecodable =
@@ -158,7 +147,6 @@ fn a_processing_failures_message_leaves_the_stage_frames_to_the_log() {
     );
 }
 
-/// The status, the `x-smg-error-code` header and the JSON body of an answer.
 async fn answer(response: Response) -> (StatusCode, String, serde_json::Value) {
     let status = response.status();
     let header = response
@@ -174,8 +162,6 @@ async fn answer(response: Response) -> (StatusCode, String, serde_json::Value) {
     (status, header, body)
 }
 
-/// Media that could not be prepared is the request's to fix: a 400 under
-/// the media request code, with the cause after the route's lead.
 #[tokio::test]
 async fn invalid_multimodal_input_maps_to_bad_request() {
     let (status, code, body) =
@@ -190,18 +176,6 @@ async fn invalid_multimodal_input_maps_to_bad_request() {
     );
 }
 
-/// A fetch that ran out of its budget and an origin that answered 5xx are
-/// the media host's trouble for now, a 502 `server_error` under
-/// `media_fetch_failed`; a host that cannot be resolved is the request's
-/// own input, a 400 `invalid_request_error` under the same code; a
-/// malformed data URL, a parameter out of range and a host the policy
-/// refuses are the request's own as sent, 400s under
-/// `invalid_multimodal_request`; a clip
-/// over the decoded-size cap and an item over the input cap are 400s
-/// under `media_too_large`; a scratch file that failed on this side and
-/// a preprocessing task that died are 500 `server_error`s; a failure with
-/// no connector verdict keeps the pipeline's own 400 code. The message is
-/// the route's sentence and the cause in every case.
 #[tokio::test]
 async fn a_pipeline_failure_is_answered_by_the_connectors_verdict() {
     let finalize = |media: MediaConnectorError| {
@@ -225,6 +199,8 @@ async fn a_pipeline_failure_is_answered_by_the_connectors_verdict() {
         .await
         .expect_err("the task panicked");
     let died = anyhow::Error::new(died).context("Preprocessing task panicked");
+    // Fetch timeouts and origin 5xx responses can be transient. An origin 404 and an
+    // unresolvable host are request errors under the same `media_fetch_failed` code.
     let cases = [
         (
             finalize(MediaConnectorError::Timeout {
@@ -318,6 +294,15 @@ async fn a_pipeline_failure_is_answered_by_the_connectors_verdict() {
             "server_error",
         ),
         (
+            anyhow::Error::new(super::process::PreprocessingError::new(
+                "Audio preprocessing failed",
+                TransformError::ReserveRefused("failed to allocate the audio pad".to_string()),
+            )),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "multimodal_processing_failed",
+            "server_error",
+        ),
+        (
             anyhow::Error::new(MultiModalError::UnsupportedContent("image_embeds"))
                 .context("Failed to push content part"),
             StatusCode::BAD_REQUEST,
@@ -342,9 +327,6 @@ async fn a_pipeline_failure_is_answered_by_the_connectors_verdict() {
     }
 }
 
-/// A video part on a process without a video decoder is the media
-/// stage's own refusal: a 400 `invalid_multimodal_request` whose message
-/// names what is missing, never a server error.
 #[tokio::test]
 async fn a_video_part_without_a_decoder_is_the_media_stages_refusal() {
     let refused = anyhow::Error::new(super::process::VideoDecoderUnavailable {
@@ -362,10 +344,7 @@ async fn a_video_part_without_a_decoder_is_the_media_stages_refusal() {
     );
 }
 
-/// The media host's trouble is answered as the host's (a 502) and is
-/// terminal for the retry layer: another attempt, on this worker or
-/// another, would fetch from the same host; the request's own fault stays
-/// a 400, terminal by its status.
+/// A retry on any worker would hit the same media host. The request's 400 is terminal by status.
 #[test]
 fn a_media_hosts_failure_is_terminal_for_the_retry_layer() {
     use crate::routers::common::retry::is_retryable_response;
@@ -391,11 +370,7 @@ fn a_media_hosts_failure_is_terminal_for_the_retry_layer() {
     assert!(!is_retryable_response(&response));
 }
 
-/// The decoder availability gauges land in the recorder in force when the
-/// report runs: the gateway installs its recorder first (`server.rs`),
-/// so `smg_mm_turbojpeg_available` and `smg_mm_webp_available` are on
-/// /metrics under every policy; a report made before the recorder would
-/// set them on the no-op one, once, and they would never appear.
+/// Install the recorder before reporting so both gauges reach `/metrics` under every policy.
 #[test]
 fn the_decoder_availability_gauges_land_in_the_installed_recorder() {
     use metrics_exporter_prometheus::PrometheusBuilder;
@@ -413,16 +388,12 @@ fn the_decoder_availability_gauges_land_in_the_installed_recorder() {
     assert!(reads("smg_mm_webp_available", webp), "{rendered}");
 }
 
-/// The report sets the gauges on every call, the log lines once: a report
-/// made before the gateway's recorder exists (a caller building the
-/// components early) does not leave the start-up's own report with
-/// nothing to set.
+/// Only logging runs once. An early report may set gauges on the no-op recorder.
 #[test]
 fn a_second_report_still_sets_the_gauges_on_the_recorder_in_force() {
     use metrics_exporter_prometheus::PrometheusBuilder;
 
-    // The first report, on whatever recorder is in force here: the once
-    // block is consumed by it (or was, by another test of this process).
+    // Another test may already have consumed the process-wide `OnceLock`.
     report_jpeg_decoder();
 
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -440,10 +411,7 @@ fn a_second_report_still_sets_the_gauges_on_the_recorder_in_force() {
     }
 }
 
-/// The verdict the processing arm writes its WARN on: the connector's
-/// client verdict (also under a context), an item over the encoder's
-/// budget and a video part without a decoder are the request's own
-/// media; a failure with no verdict in its chain is not.
+/// The processing stage needs an explicit verdict to log a request media fault at WARN.
 #[test]
 fn only_an_explicit_verdict_makes_a_failure_the_requests_media() {
     let refused = anyhow::Error::new(MediaConnectorError::InvalidUrl("x".to_string()))
@@ -470,7 +438,6 @@ fn only_an_explicit_verdict_makes_a_failure_the_requests_media() {
 /// When a trim under test was called, in seconds of the paused clock.
 type TrimCalls = Arc<Mutex<Vec<u64>>>;
 
-/// A trim that notes when it is called and frees nothing.
 fn noting(calls: &TrimCalls, start: tokio::time::Instant) -> impl Fn() -> usize {
     let calls = Arc::clone(calls);
     move || {
@@ -484,8 +451,7 @@ async fn two_starts_in_one_process_trim_a_period_apart() {
     static HELD: AtomicBool = AtomicBool::new(false);
     let calls = TrimCalls::default();
     let start = tokio::time::Instant::now();
-    // The second start comes ten seconds behind the first, so its ticks
-    // fall between the ticks of the first.
+    // Offset the starts so the two sets of ticks interleave.
     let first = trim_on_a_period(&HELD, noting(&calls, start));
     let second = async {
         tokio::time::sleep(Duration::from_secs(10)).await;
@@ -503,9 +469,8 @@ async fn the_trimming_role_passes_on_a_period_behind_the_end_of_its_holder() {
     static HELD: AtomicBool = AtomicBool::new(false);
     let calls = TrimCalls::default();
     let start = tokio::time::Instant::now();
-    // The first start goes with its runtime at second 95, five seconds
-    // behind its last trim; the second start ticks from second 10 on, so
-    // it takes the role at second 100 and trims from second 130.
+    // The holder trims at 90s and exits at 95s. Its successor claims at 100s and waits
+    // one full period before trimming at 130s.
     let first = async {
         let ended = tokio::time::timeout(
             Duration::from_secs(95),

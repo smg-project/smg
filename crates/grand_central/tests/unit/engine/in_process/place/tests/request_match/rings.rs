@@ -1,0 +1,364 @@
+//! When the model's first binding matches on request facts and one live ring rule applies,
+//! the first ring profile sets that rule for the model. Non-ring profiles ignore the positions.
+//! For a ring keyed by text, a host that keys by binding uses the matched binding's key.
+//! A ring shadow of `idle` gets its own head or key positions during its run.
+//! See `second_ring` for multiple ring rules and `InProcess::shadow_kinds` for counter order.
+
+use super::{
+    super::lent_ring_shadows::Walked,
+    sessions::{keyed_by_binding, Host},
+    *,
+};
+
+/// A lent ring whose one owner is `owner`, with a count of its walks.
+pub(super) fn owned_by(owner: &Arc<dyn Worker>) -> Walked {
+    Walked(Lent(vec![owner.url().to_owned()]), AtomicU32::new(0))
+}
+
+pub(super) fn walks(ring: &Walked) -> u32 {
+    ring.1.load(atomic::Ordering::Relaxed)
+}
+
+fn by_ring(long: &str) -> &'static InProcess {
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{{
+              "idle":{{"filter":["healthy"],"score":["least-requests"],"pick":"best"}},
+              "ring":{{"filter":["healthy"],
+                      "score":[{{"consistent-hash":{{"prefix_tokens":256}}}}],
+                      "pick":"best"}}}},
+            "bindings":[
+              {{"match":{{"model":"*","prompt_tokens":{{"min":512}}}},{long}}},
+              {{"match":{{"model":"*"}},"profile":"idle"}}]}}"#
+    );
+    let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+    hosted(engine_of(&document))
+}
+
+fn placed_on(
+    engine: &'static InProcess,
+    list: &Arc<[Arc<dyn Worker>]>,
+    ring: &Walked,
+    tokens: u32,
+) -> Option<usize> {
+    let members = PublishedList::new(Arc::clone(list));
+    let ids: Vec<u32> = (0..tokens).collect();
+    let request = PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&ids),
+            ..Prompt::NONE
+        },
+        ring: Some(ring),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    let placement = engine.place(&request).expect("a placement");
+    list.iter()
+        .position(|worker| Arc::ptr_eq(worker, &placement.worker))
+}
+
+#[test]
+fn a_matched_models_ring_profile_walks_the_ring_its_caller_lends() {
+    let engine = by_ring(r#""profile":"ring""#);
+    let list = pool(2);
+    let ring = owned_by(&list[0]);
+    list[0].increment_load();
+    list[0].increment_load();
+    assert_eq!(placed_on(engine, &list, &ring, 1024), Some(0));
+    let walked = walks(&ring);
+    assert!(walked > 0, "the long prompt's profile walks the lent ring");
+    assert_eq!(placed_on(engine, &list, &ring, 64), Some(1));
+    assert_eq!(walks(&ring), walked, "a short prompt walks none");
+}
+
+#[test]
+fn a_shadow_that_reads_the_ring_is_lent_it_beside_a_request_match() {
+    let engine = by_ring(r#""profile":"idle","shadow":"ring""#);
+    let list = pool(2);
+    let ring = owned_by(&list[0]);
+    list[0].increment_load();
+    list[0].increment_load();
+    assert_eq!(placed_on(engine, &list, &ring, 1024), Some(1));
+    let walked = walks(&ring);
+    assert!(walked > 0, "the shadow walks the lent ring");
+    assert_eq!(engine.shadow_kinds(0), [0, 1, 0, 0]);
+    assert_eq!(placed_on(engine, &list, &ring, 64), Some(1));
+    assert_eq!(walks(&ring), walked, "a short prompt asks no shadow's ring");
+    assert_eq!(engine.shadow_kinds(0), [0, 1, 0, 0]);
+    assert_eq!(engine.shadow_kinds(1), [0; 4]);
+}
+
+#[test]
+fn a_ring_profile_and_a_holders_profile_decide_one_models_requests() {
+    use crate::engine::in_process::single::tests::keyed_by_block;
+
+    let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    document.generation = 1;
+    let mut document = keyed_by_block(document);
+    let ring = PolicySpec::preset("prefix_hash").expect("a built-in preset");
+    let ring = ring.profiles.into_values().next();
+    document
+        .profiles
+        .insert("ring".to_owned(), ring.expect("the preset's profile"));
+    let rest = document.bindings[0].clone();
+    let Some(ProfileNames::One(held)) = rest.profile.clone() else {
+        panic!("expected one profile");
+    };
+    document.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":128}"#).ok();
+    assert!(document.bindings[0].matcher.prompt_tokens.is_some());
+    document.bindings.push(rest);
+    document.bindings[1].profile = Some("ring".into());
+    let engine = hosted(engine_of(&document));
+
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let lent = owned_by(&list[3]);
+    let place = |tokens: &[u32]| {
+        let request = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(tokens),
+                ..Prompt::NONE
+            },
+            ring: Some(&lent),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let placed = engine.place(&request).expect("a placement");
+        (placed.profile, placed.id(), placed.overlap.blocks)
+    };
+    let long: Vec<u32> = (0..256).collect();
+    let (profile, holder, first) = place(&long);
+    assert_eq!((profile, first), (held.as_str(), 0));
+    let (_, again, blocks) = place(&long);
+    assert_eq!(again, holder);
+    assert_ne!(blocks, 0);
+    assert_eq!(walks(&lent), 0, "a request the holders' profile decides");
+    let (profile, id, _) = place(&long[..64]);
+    assert_eq!((profile, id), ("ring", worker_id(list[3].as_ref())));
+    assert_ne!(walks(&lent), 0, "the ring's profile walks the lent ring");
+}
+
+fn by_key_ring(rest: &str) -> PolicySpec {
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,"explain":{{"sample":1}},
+            "view":{{"headers":["x-talk","x-chat"]}},
+            "profiles":{{
+              "idle":{{"filter":["healthy"],"score":["least-requests"],"pick":"best"}},
+              "ring":{{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}},
+              "turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
+            "sessions":{{
+              "talk":{{"sticky_header":"x-talk"}},
+              "chat":{{"sticky_header":"x-chat"}}}},
+            "bindings":[
+              {{"match":{{"model":"*","prompt_tokens":{{"min":8}}}},"profile":"ring",
+                "sessions":"talk"}},
+              {{"match":{{"model":"*"}},"profile":"{rest}","sessions":"chat"}}]}}"#
+    );
+    serde_json::from_str(&text).expect("a well-formed document")
+}
+
+/// The long prompt's key must have the same owner as it would under the ring binding alone.
+#[test]
+fn a_ring_by_the_routing_key_places_by_the_key_of_the_binding_that_takes_the_request() {
+    let stock = StageRegistry::builtin;
+    let host = Host::of(keyed_by_binding(&by_key_ring("turns"), stock()));
+    let mut alone = by_key_ring("turns");
+    alone.bindings.truncate(1);
+    alone.bindings[0].matcher.prompt_tokens = None;
+    let alone = Host::of(keyed_by_binding(&alone, stock()));
+    let mut homes = BTreeSet::new();
+    for key in ["t-1", "t-2", "t-3", "t-4", "t-5", "t-6", "t-7", "t-8"] {
+        let talk = [("x-talk", key), ("x-chat", "c-9")];
+        let first = host.sent(8, &talk);
+        assert_eq!((first.1.as_deref(), first.2), (Some(key), Some(0)));
+        for again in host.four(8, &talk) {
+            assert_eq!(again, first, "{key}");
+        }
+        assert_eq!(
+            alone.sent(8, &talk).0,
+            first.0,
+            "{key}: as under one binding"
+        );
+        homes.insert(first.0);
+    }
+    assert!(homes.len() > 1, "eight keys on one worker: {homes:?}");
+    for (_, key, at) in host.four(8, &[("x-chat", "c-1")]) {
+        assert_eq!((key, at), (None, Some(0)));
+    }
+    let short = host.four(7, &[("x-talk", "t-1"), ("x-chat", "c-1")]);
+    for (_, key, at) in short {
+        assert_eq!((key.as_deref(), at), (Some("c-1"), Some(1)));
+    }
+}
+
+/// Records position lookups separately from walks.
+#[derive(Debug)]
+struct Told(Lent, Mutex<Vec<String>>, AtomicU32);
+
+impl LentRing for Told {
+    fn position(&self, key: &str) -> u64 {
+        self.1.lock().push(key.to_owned());
+        self.0.position(key)
+    }
+
+    fn head_position(&self, head: Head<'_>) -> Option<u64> {
+        self.1.lock().push("a head".to_owned());
+        self.0.head_position(head)
+    }
+
+    fn walk(&self, position: u64, take: &mut dyn FnMut(&str) -> bool) {
+        self.2.fetch_add(1, atomic::Ordering::Relaxed);
+        self.0.walk(position, take);
+    }
+}
+
+#[test]
+fn a_ring_by_the_routing_key_walks_the_lent_ring_from_its_own_keys_place() {
+    let engine = keyed_by_binding(&by_key_ring("idle"), StageRegistry::builtin());
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let owner = vec![list[0].url().to_owned()];
+    let ring = Told(Lent(owner), Mutex::default(), AtomicU32::new(0));
+    list[0].increment_load();
+    list[0].increment_load();
+    let placed = |tokens: usize| {
+        let ids = [7; 8];
+        let headers = [("x-talk", "t-1"), ("x-chat", "c-9")];
+        let request = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            },
+            headers: &headers,
+            ring: Some(&ring),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let placement = engine.place(&request).expect("a placement");
+        list.iter()
+            .position(|worker| Arc::ptr_eq(worker, &placement.worker))
+    };
+    let walks = || ring.2.load(atomic::Ordering::Relaxed);
+    assert_eq!(placed(8), Some(0), "the lent ring's owner");
+    assert_eq!(*ring.1.lock(), ["t-1"], "the long binding's key alone");
+    let walked = walks();
+    assert!(walked > 0, "the ring's profile walks the lent ring");
+    assert_eq!(placed(7), Some(1), "the idle worker");
+    assert_eq!(*ring.1.lock(), ["t-1", "c-9"], "its own binding's key");
+    assert_eq!(walks(), walked, "a short prompt walks none");
+}
+
+/// The short prompt lacks `x-chat`, so only its prompt head counts despite the `x-talk` header.
+#[test]
+fn a_ring_by_the_routing_key_and_one_by_heads_are_each_stated_their_own_place() {
+    let mut document = by_key_ring("near");
+    let near = r#"{"score":[{"consistent-hash":{"prefix_tokens":16}}],"pick":"best"}"#;
+    let near = serde_json::from_str(near).expect("a well-formed profile");
+    document.profiles.insert("near".to_owned(), near);
+    let engine = keyed_by_binding(&document, StageRegistry::builtin());
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let owner = vec![list[0].url().to_owned()];
+    let ring = Told(Lent(owner), Mutex::default(), AtomicU32::new(0));
+    list[0].increment_load();
+    list[0].increment_load();
+    let placed = |tokens: usize| {
+        let ids = [7; 8];
+        let headers = [("x-talk", "t-1")];
+        let request = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            },
+            headers: &headers,
+            ring: Some(&ring),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let placement = engine.place(&request).expect("a placement");
+        list.iter()
+            .position(|worker| Arc::ptr_eq(worker, &placement.worker))
+    };
+    let walks = || ring.2.load(atomic::Ordering::Relaxed);
+    assert_eq!(placed(8), Some(0), "the lent ring's owner, by the key");
+    assert_eq!(*ring.1.lock(), ["t-1"], "the long binding's key alone");
+    let walked = walks();
+    assert!(walked > 0, "the ring's profile walks the lent ring");
+    assert_eq!(placed(7), Some(0), "the lent ring's owner, by the head");
+    assert_eq!(*ring.1.lock(), ["t-1", "a head"], "its head, and no key");
+    assert!(walks() > walked, "the heads' profile walks the lent ring");
+}
+
+#[test]
+fn a_shadow_whose_ring_places_by_the_routing_key_is_lent_it_beside_a_request_match() {
+    let mut document = by_key_ring("idle");
+    document.bindings[0].profile = Some("idle".into());
+    document.bindings[0].shadow = serde_json::from_str(r#""ring""#).ok();
+    assert!(document.bindings[0].shadow.is_some());
+    let engine = keyed_by_binding(&document, StageRegistry::builtin());
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let owner = vec![list[0].url().to_owned()];
+    let ring = Told(Lent(owner), Mutex::default(), AtomicU32::new(0));
+    list[0].increment_load();
+    list[0].increment_load();
+    let placed = |tokens: usize| {
+        let ids = [7; 8];
+        let headers = [("x-talk", "t-1"), ("x-chat", "c-9")];
+        let request = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            },
+            headers: &headers,
+            ring: Some(&ring),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let placement = engine.place(&request).expect("a placement");
+        list.iter()
+            .position(|worker| Arc::ptr_eq(worker, &placement.worker))
+    };
+    let walks = || ring.2.load(atomic::Ordering::Relaxed);
+    assert_eq!(placed(8), Some(1), "the live profile takes the idle worker");
+    assert_eq!(*ring.1.lock(), ["t-1"], "the shadow's place is its key's");
+    let walked = walks();
+    assert!(walked > 0, "the shadow walks the lent ring");
+    assert_eq!(engine.shadow_kinds(0), [0, 1, 0, 0]);
+    assert_eq!(placed(7), Some(1));
+    assert_eq!(*ring.1.lock(), ["t-1"], "a short prompt asks no place");
+    assert_eq!(walks(), walked, "a short prompt asks no shadow's ring");
+    assert_eq!(engine.shadow_kinds(0), [0, 1, 0, 0]);
+    assert_eq!(engine.shadow_kinds(1), [0; 4]);
+}
+
+/// Both bindings use `x-talk` to meet the stock registry's key requirement in `sessions`.
+#[test]
+fn a_ring_by_the_routing_key_places_the_one_key_a_models_bindings_name_alike() {
+    const BY_TALK: &str = r#"{"sticky_header":"x-talk"}"#;
+    let ruled = |bindings: usize| {
+        let mut document = by_key_ring("turns");
+        document.bindings.truncate(bindings);
+        let rule = serde_json::from_str(BY_TALK).expect("a sessions rule");
+        document.sessions.insert("sticky".to_owned(), rule);
+        for binding in &mut document.bindings {
+            binding.sessions = Some("sticky".to_owned());
+        }
+        if bindings == 1 {
+            document.bindings[0].matcher.prompt_tokens = None;
+        }
+        Host::of(hosted(engine_of(&document)))
+    };
+    let (host, alone) = (ruled(2), ruled(1));
+    let mut homes = BTreeSet::new();
+    for key in ["t-1", "t-2", "t-3", "t-4", "t-5", "t-6", "t-7", "t-8"] {
+        let talk = [("x-talk", key)];
+        let first = host.sent(8, &talk);
+        assert_eq!((first.1.as_deref(), first.2), (Some(key), Some(0)));
+        assert_eq!(
+            alone.sent(8, &talk).0,
+            first.0,
+            "{key}: as under one binding"
+        );
+        for again in host.four(8, &talk) {
+            assert_eq!(again, first, "{key}");
+        }
+        homes.insert(first.0);
+    }
+    assert!(homes.len() > 1, "eight keys on one worker: {homes:?}");
+}

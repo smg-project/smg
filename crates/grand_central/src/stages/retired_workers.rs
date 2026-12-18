@@ -13,19 +13,15 @@ use rustc_hash::FxHashMap;
 
 use crate::engine::view::WorkerId;
 
-/// How long a pruned id stays fenced against relearning from a view older
-/// than the pruning: longer than any gap between a request's capture of the
-/// pool and its decision (the stage holds no await between the two), shorter
-/// than a worker's re-registration, after which a new handle at a reused
-/// address may carry the same id and joins from its view as any other. The
-/// feed naming the id (added, replacing, in a snapshot) lifts it at once.
+/// How long a pruned id stays fenced against relearning from a view older than the pruning:
+/// longer than any gap between a request's capture of the pool and its decision (the stage
+/// holds no await between the two), shorter than a worker's re-registration, after which a
+/// new handle at a reused address may carry the same id and joins from its view as any other.
 pub const RETIRED_WORKER_TTL: Duration = Duration::from_secs(10);
 
-/// The ids a lifecycle pruned within [`RETIRED_WORKER_TTL`], fenced against
-/// relearning from a view older than the pruning. A stage that learns its
-/// members from a decision's view holds one. It keeps pruned workers out of a
-/// listing and is no kin of [`crate::service::elector::Fence`], which holds the
-/// term a process leads under.
+/// The ids a lifecycle pruned within [`RETIRED_WORKER_TTL`], fenced against relearning from a
+/// view older than the pruning. Unrelated to [`crate::service::elector::Fence`], which holds
+/// the term a process leads under.
 #[derive(Debug, Default)]
 pub(crate) struct RetiredWorkers {
     /// The retirements within [`RETIRED_WORKER_TTL`], oldest first. Those of an
@@ -56,10 +52,9 @@ impl RetiredWorkers {
             .is_some_and(|&at| now.saturating_duration_since(at) < RETIRED_WORKER_TTL)
     }
 
-    /// Lift the fence on `id`: the feed named it as a member again.
+    /// Lift the fence on `id`: the feed named it as a member again (added, replacing, or in a
+    /// snapshot), and that lifts it at once.
     pub(crate) fn admit(&mut self, id: WorkerId) {
-        // Its retirements stay in the list: none is its last any more, so
-        // their lapses lift nothing.
         self.fenced.remove(&id);
     }
 
@@ -83,9 +78,9 @@ impl RetiredWorkers {
         self.expire(now);
         let last = self.fenced.entry(id).or_insert(now);
         *last = (*last).max(now);
-        // Two callers can read their clocks in one order and get here in
-        // the other. The list stays oldest first all the same, so a
-        // retirement that lapsed never waits behind a later one.
+        // Two callers can read their clocks in one order and get here in the other. Inserting
+        // by time keeps the list oldest first, so a lapsed retirement never waits behind a
+        // later one.
         let behind = self.retired.partition_point(|&(_, at)| at <= now);
         self.retired.insert(behind, (id, now));
     }

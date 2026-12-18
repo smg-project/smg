@@ -25,6 +25,10 @@ use crate::{
     common::{self, invalid, CachePartition, GenerationRequest},
     model_card::ModelCard,
     profile::ProviderProfile,
+    routing_marker::{
+        fnv1a, fold_capped, fold_sampled, fold_value, push_marker, FNV_OFFSET, PART_DIGEST_BYTES,
+        PART_MARKERS_A_REQUEST,
+    },
     validated::Normalizable,
 };
 
@@ -411,33 +415,48 @@ impl GenerationRequest for CreateMessageRequest {
     }
 
     fn extract_text_for_routing(&self) -> String {
-        routing_text(self.system.as_ref(), &self.messages)
+        joined_text(self.system.as_ref(), &self.messages, |_, _| {})
+    }
+
+    fn routing_text(&self) -> String {
+        marked_routing_text(self.system.as_ref(), &self.messages)
     }
 }
 
-/// The system and message text a Messages request routes on.
-fn routing_text(system: Option<&SystemContent>, messages: &[InputMessage]) -> String {
-    let mut buffer = String::new();
-    let mut has_content = false;
+/// Non-text media or file block in a Messages request that receives a marker
+/// in [`GenerationRequest::routing_text`].
+enum MarkedBlock<'a> {
+    Image(&'a ImageBlock),
+    Document(&'a DocumentBlock),
+    ContainerUpload(&'a ContainerUploadParam),
+    WebFetchDocument(&'a Value),
+}
 
-    let push = |s: &str, has_content: &mut bool, buffer: &mut String| {
-        if s.is_empty() {
-            return;
+/// Walks the system prompt and messages in order, joining non-empty text pieces
+/// with one space and handing each media or file block to `other` at its place.
+fn joined_text(
+    system: Option<&SystemContent>,
+    messages: &[InputMessage],
+    mut other: impl FnMut(&mut String, MarkedBlock<'_>),
+) -> String {
+    fn join(buffer: &mut String, text: &str) {
+        if !text.is_empty() {
+            if !buffer.is_empty() {
+                buffer.push(' ');
+            }
+            buffer.push_str(text);
         }
-        if *has_content {
-            buffer.push(' ');
-        }
-        buffer.push_str(s);
-        *has_content = true;
-    };
+    }
+
+    let mut buffer = String::new();
 
     if let Some(system) = system {
         match system {
-            SystemContent::String(s) => push(s, &mut has_content, &mut buffer),
+            SystemContent::String(s) => join(&mut buffer, s),
             SystemContent::Blocks(blocks) => {
                 for block in blocks {
                     let SystemContentBlock::Text(text_block) = block;
-                    push(&text_block.text, &mut has_content, &mut buffer);
+                    join(&mut buffer, &text_block.text);
                 }
             }
         }
@@ -445,11 +464,50 @@ fn routing_text(system: Option<&SystemContent>, messages: &[InputMessage]) -> St
 
     for msg in messages {
         match &msg.content {
-            InputContent::String(s) => push(s, &mut has_content, &mut buffer),
+            InputContent::String(s) => join(&mut buffer, s),
             InputContent::Blocks(blocks) => {
                 for block in blocks {
-                    if let InputContentBlock::Text(text_block) = block {
-                        push(&text_block.text, &mut has_content, &mut buffer);
+                    match block {
+                        InputContentBlock::Text(text_block) => {
+                            join(&mut buffer, &text_block.text);
+                        }
+                        InputContentBlock::Image(image) => {
+                            other(&mut buffer, MarkedBlock::Image(image));
+                        }
+                        InputContentBlock::Document(doc) => {
+                            other(&mut buffer, MarkedBlock::Document(doc));
+                        }
+                        InputContentBlock::ContainerUpload(upload) => {
+                            other(&mut buffer, MarkedBlock::ContainerUpload(upload));
+                        }
+                        InputContentBlock::ToolResult(ToolResultBlock { content, .. })
+                        | InputContentBlock::McpToolResult(McpToolResultBlock {
+                            content, ..
+                        }) => {
+                            if let Some(ToolResultContent::Blocks(nested)) = content {
+                                for item in nested {
+                                    match item {
+                                        ToolResultContentBlock::Image(image) => {
+                                            other(&mut buffer, MarkedBlock::Image(image));
+                                        }
+                                        ToolResultContentBlock::Document(doc) => {
+                                            other(&mut buffer, MarkedBlock::Document(doc));
+                                        }
+                                        ToolResultContentBlock::Text(_)
+                                        | ToolResultContentBlock::SearchResult(_)
+                                        | ToolResultContentBlock::ToolReference(_) => {}
+                                    }
+                                }
+                            }
+                        }
+                        InputContentBlock::WebFetchToolResult(result) => {
+                            if let Some(doc) = result.content.get("content").filter(|v| {
+                                v.get("type").and_then(Value::as_str) == Some("document")
+                            }) {
+                                other(&mut buffer, MarkedBlock::WebFetchDocument(doc));
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -457,6 +515,124 @@ fn routing_text(system: Option<&SystemContent>, messages: &[InputMessage]) -> St
     }
 
     buffer
+}
+
+fn marked_routing_text(system: Option<&SystemContent>, messages: &[InputMessage]) -> String {
+    let mut markers = 0;
+    joined_text(system, messages, |buffer, block| {
+        if markers < PART_MARKERS_A_REQUEST {
+            markers += 1;
+            push_block_marker(buffer, block);
+        }
+    })
+}
+
+#[cold]
+fn push_block_marker(buffer: &mut String, block: MarkedBlock<'_>) {
+    let mut budget = PART_DIGEST_BYTES;
+    let digest = match block {
+        MarkedBlock::Image(image) => fold_image_block(FNV_OFFSET, image, &mut budget),
+        MarkedBlock::Document(doc) => fold_document_block(FNV_OFFSET, doc, &mut budget),
+        MarkedBlock::ContainerUpload(upload) => {
+            fold_container_upload(FNV_OFFSET, upload, &mut budget)
+        }
+        MarkedBlock::WebFetchDocument(doc) => {
+            fold_value(fnv1a(FNV_OFFSET, b"web_fetch_doc"), doc, &mut budget)
+        }
+    };
+    push_marker(buffer, digest);
+}
+
+fn fold_image_block(state: u64, image: &ImageBlock, budget: &mut usize) -> u64 {
+    match &image.source {
+        ImageSource::Base64 { media_type, data } => {
+            let state = fnv1a(state, b"image_base64");
+            let cap = (*budget / 8).min(64);
+            let state = fold_capped(state, media_type, budget, cap);
+            fold_sampled(state, data, budget)
+        }
+        ImageSource::Url { url } => fold_sampled(fnv1a(state, b"image_url"), url, budget),
+        ImageSource::File { file_id } => fold_sampled(fnv1a(state, b"image_file"), file_id, budget),
+    }
+}
+
+fn fold_container_upload(state: u64, upload: &ContainerUploadParam, budget: &mut usize) -> u64 {
+    fold_sampled(fnv1a(state, b"container_upload"), &upload.file_id, budget)
+}
+
+fn fold_document_block(state: u64, doc: &DocumentBlock, budget: &mut usize) -> u64 {
+    let mut state = fnv1a(state, b"document");
+    let meta_cap = (*budget / 8).min(64);
+    if let Some(title) = &doc.title {
+        state = fold_capped(fnv1a(state, b"title"), title, budget, meta_cap);
+    }
+    if let Some(context) = &doc.context {
+        state = fold_capped(fnv1a(state, b"context"), context, budget, meta_cap);
+    }
+    match &doc.source {
+        DocumentSource::Base64 { media_type, data } => {
+            let state = fnv1a(state, b"doc_base64");
+            let cap = (*budget / 8).min(64);
+            let state = fold_capped(state, media_type, budget, cap);
+            fold_sampled(state, data, budget)
+        }
+        DocumentSource::Text { data } => fold_sampled(fnv1a(state, b"doc_text"), data, budget),
+        DocumentSource::Url { url } => fold_sampled(fnv1a(state, b"doc_url"), url, budget),
+        DocumentSource::File { file_id } => {
+            fold_sampled(fnv1a(state, b"doc_file"), file_id, budget)
+        }
+        DocumentSource::Content { content } => {
+            let state = fnv1a(state, b"doc_content");
+            match content {
+                DocumentContent::String(text) => fold_sampled(fnv1a(state, &[0]), text, budget),
+                DocumentContent::Blocks(blocks) => {
+                    // Reserve at least 16 bytes per sampled block (8 bytes for
+                    // node/recursion overhead + at least 8 bytes for payload) so
+                    // high block counts never starve block content to zero bytes.
+                    const MIN_BLOCK_BUDGET: usize = 16;
+                    let length = u64::try_from(blocks.len()).unwrap_or(u64::MAX);
+                    let mut state = fnv1a(fnv1a(state, &[1]), &length.to_le_bytes());
+                    let max_slots = *budget / MIN_BLOCK_BUDGET;
+                    if blocks.is_empty() || max_slots == 0 {
+                        return state;
+                    }
+                    let count = blocks.len().min(max_slots);
+                    let share = *budget / count;
+                    let mut left = *budget - share * count;
+                    let (last, steps) = (blocks.len() - 1, count.max(2) - 1);
+                    for slot in 0..count {
+                        let idx = if count == blocks.len() {
+                            slot
+                        } else {
+                            last / steps * slot + last % steps * slot / steps
+                        };
+                        let Some(block) = blocks.get(idx) else {
+                            continue;
+                        };
+                        let mut own = share - 8;
+                        state = match block {
+                            InputContentBlock::Text(text) => {
+                                fold_sampled(fnv1a(state, &[0]), &text.text, &mut own)
+                            }
+                            InputContentBlock::Image(image) => {
+                                fold_image_block(fnv1a(state, &[1]), image, &mut own)
+                            }
+                            InputContentBlock::Document(nested) => {
+                                fold_document_block(fnv1a(state, &[2]), nested, &mut own)
+                            }
+                            InputContentBlock::ContainerUpload(upload) => {
+                                fold_container_upload(fnv1a(state, &[3]), upload, &mut own)
+                            }
+                            _ => fnv1a(state, &[4]),
+                        };
+                        left += own;
+                    }
+                    *budget = left;
+                    state
+                }
+            }
+        }
+    }
 }
 
 impl Tool {
@@ -2199,7 +2375,11 @@ impl GenerationRequest for CountMessageTokensRequest {
     }
 
     fn extract_text_for_routing(&self) -> String {
-        routing_text(self.system.as_ref(), &self.messages)
+        joined_text(self.system.as_ref(), &self.messages, |_, _| {})
+    }
+
+    fn routing_text(&self) -> String {
+        marked_routing_text(self.system.as_ref(), &self.messages)
     }
 }
 
@@ -5298,5 +5478,338 @@ mod tests {
             owned[0]["function"]["parameters"]["additionalProperties"],
             json!(false)
         );
+    }
+
+    #[test]
+    fn routing_text_marks_media_and_files_while_extract_text_stays_pure() {
+        let make = |content: Value| -> CreateMessageRequest {
+            serde_json::from_value(json!({
+                "model": "claude-sonnet-4-5-20250929",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": content}]
+            }))
+            .unwrap()
+        };
+        let text = json!({"type": "text", "text": "describe this"});
+        let image_url = |url: &str| json!({"type": "image", "source": {"type": "url", "url": url}});
+        let image_b64 = |media_type: &str, data: &str| json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}});
+        let image_file =
+            |id: &str| json!({"type": "image", "source": {"type": "file", "file_id": id}});
+        let doc_b64 = |data: &str| json!({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": data}});
+        let doc_text =
+            |data: &str| json!({"type": "document", "source": {"type": "text", "data": data}});
+        let doc_url =
+            |url: &str| json!({"type": "document", "source": {"type": "url", "url": url}});
+        let doc_file =
+            |id: &str| json!({"type": "document", "source": {"type": "file", "file_id": id}});
+        let upload = |id: &str| json!({"type": "container_upload", "file_id": id});
+
+        // Plain text keeps exact parity with extract_text_for_routing.
+        let plain = make(json!([text, text]));
+        assert_eq!(
+            plain.extract_text_for_routing(),
+            "describe this describe this"
+        );
+        assert_eq!(plain.routing_text(), plain.extract_text_for_routing());
+
+        // Image-only: extract_text_for_routing stays empty; routing_text is one 256-char marker.
+        let img_a = make(json!([image_url("https://example.com/a.png")]));
+        let img_b = make(json!([image_url("https://example.com/b.png")]));
+        assert_eq!(img_a.extract_text_for_routing(), "");
+        let key_a = img_a.routing_text();
+        let key_b = img_b.routing_text();
+        assert_eq!(key_a.len(), 256);
+        assert_eq!(key_a, key_a[..16].repeat(16));
+        assert_ne!(key_a, key_b);
+
+        // Text around an image preserves prefix/suffix order and places the marker in slot.
+        let wrapped = make(json!([text, image_url("https://example.com/a.png"), text]));
+        assert_eq!(
+            wrapped.extract_text_for_routing(),
+            "describe this describe this"
+        );
+        let wrapped_key = wrapped.routing_text();
+        assert!(
+            wrapped_key.starts_with("describe this ") && wrapped_key.ends_with(" describe this")
+        );
+        assert_eq!(wrapped_key.len(), 14 + 256 + 14);
+
+        // Large base64 payload (>1 MiB) differing only in last byte diverges;
+        // an oversized media_type does not starve payload sampling.
+        let big_a = format!("{}B", "A".repeat(1 << 20));
+        let big_b = format!("{}C", "A".repeat(1 << 20));
+        assert_ne!(
+            make(json!([image_b64("image/png", &big_a)])).routing_text(),
+            make(json!([image_b64("image/png", &big_b)])).routing_text()
+        );
+        let long_mime = "image/".to_string() + &"x".repeat(2000);
+        assert_ne!(
+            make(json!([image_b64(&long_mime, &big_a)])).routing_text(),
+            make(json!([image_b64(&long_mime, &big_b)])).routing_text()
+        );
+        assert_ne!(
+            make(json!([image_b64("image/png", "AAAA")])).routing_text(),
+            make(json!([image_b64("image/jpeg", "AAAA")])).routing_text()
+        );
+
+        // Distinct file IDs and cross-kind tags never collide.
+        let img_f1 = make(json!([image_file("file_1")])).routing_text();
+        let img_f2 = make(json!([image_file("file_2")])).routing_text();
+        let doc_f1 = make(json!([doc_file("file_1")])).routing_text();
+        let up_f1 = make(json!([upload("file_1")])).routing_text();
+        let up_f2 = make(json!([upload("file_2")])).routing_text();
+        assert_ne!(img_f1, img_f2);
+        assert_ne!(up_f1, up_f2);
+        assert_ne!(img_f1, doc_f1);
+        assert_ne!(img_f1, up_f1);
+        assert_ne!(doc_f1, up_f1);
+
+        // All document source variants and optional title/context metadata diverge.
+        assert_ne!(
+            make(json!([doc_b64("JVBERi0xLjQKAAAA")])).routing_text(),
+            make(json!([doc_b64("JVBERi0xLjQKBBBB")])).routing_text()
+        );
+        assert_ne!(
+            make(json!([doc_text("alpha")])).routing_text(),
+            make(json!([doc_text("beta")])).routing_text()
+        );
+        assert_ne!(
+            make(json!([doc_url("https://example.com/1.pdf")])).routing_text(),
+            make(json!([doc_url("https://example.com/2.pdf")])).routing_text()
+        );
+        assert_ne!(
+            make(json!([{
+                "type": "document",
+                "title": "a",
+                "source": {"type": "text", "data": "same"}
+            }]))
+            .routing_text(),
+            make(json!([{
+                "type": "document",
+                "context": "a",
+                "source": {"type": "text", "data": "same"}
+            }]))
+            .routing_text()
+        );
+        assert_ne!(
+            make(json!([{
+                "type": "document",
+                "source": {"type": "content", "content": [text, image_url("https://example.com/1.png")]}
+            }]))
+            .routing_text(),
+            make(json!([{
+                "type": "document",
+                "source": {"type": "content", "content": [text, image_url("https://example.com/2.png")]}
+            }]))
+            .routing_text()
+        );
+
+        // Multi-block DocumentContent partitions budget across blocks so a large
+        // shared leading block (>1 KiB) does not starve later chunks or pages.
+        let shared_preamble = json!({"type": "text", "text": "P".repeat(1200)});
+        assert_ne!(
+            make(json!([{
+                "type": "document",
+                "source": {"type": "content", "content": [
+                    shared_preamble,
+                    {"type": "text", "text": "body-alpha"}
+                ]}
+            }]))
+            .routing_text(),
+            make(json!([{
+                "type": "document",
+                "source": {"type": "content", "content": [
+                    shared_preamble,
+                    {"type": "text", "text": "body-beta"}
+                ]}
+            }]))
+            .routing_text()
+        );
+        let shared_mid = json!({"type": "text", "text": "M".repeat(256)});
+        assert_ne!(
+            make(json!([{
+                "type": "document",
+                "source": {"type": "content", "content": [
+                    shared_preamble,
+                    shared_mid,
+                    image_url("https://example.com/page3-a.png")
+                ]}
+            }]))
+            .routing_text(),
+            make(json!([{
+                "type": "document",
+                "source": {"type": "content", "content": [
+                    shared_preamble,
+                    shared_mid,
+                    image_url("https://example.com/page3-b.png")
+                ]}
+            }]))
+            .routing_text()
+        );
+
+        // High block counts (113, 114, 128, 129) keep non-zero payload budget
+        // on sampled blocks so equal-length differences at the first or last
+        // block still diverge.
+        for n in [113usize, 114, 128, 129] {
+            let make_chunks = |first: &str, last_chunk: &str| -> Value {
+                let blocks: Vec<Value> = (0..n)
+                    .map(|i| {
+                        let body = if i == 0 {
+                            first
+                        } else if i + 1 == n {
+                            last_chunk
+                        } else {
+                            "x"
+                        };
+                        json!({"type": "text", "text": body})
+                    })
+                    .collect();
+                json!([{"type": "document", "source": {"type": "content", "content": blocks}}])
+            };
+            assert_ne!(
+                make(make_chunks("A", "z")).routing_text(),
+                make(make_chunks("B", "z")).routing_text(),
+                "first-block difference must diverge at {n} blocks"
+            );
+            assert_ne!(
+                make(make_chunks("a", "X")).routing_text(),
+                make(make_chunks("a", "Y")).routing_text(),
+                "last-block difference must diverge at {n} blocks"
+            );
+        }
+
+        // Replayed McpToolResult and WebFetchToolResult documents emit markers too.
+        let mcp_img = |url: &str| {
+            make(json!([
+                text,
+                {
+                    "type": "mcp_tool_result",
+                    "tool_use_id": "mcptoolu_1",
+                    "content": [
+                        {"type": "text", "text": "mcp caption"},
+                        image_url(url)
+                    ]
+                }
+            ]))
+        };
+        assert_eq!(
+            mcp_img("https://example.com/1.png").extract_text_for_routing(),
+            "describe this"
+        );
+        assert_ne!(
+            mcp_img("https://example.com/1.png").routing_text(),
+            mcp_img("https://example.com/2.png").routing_text()
+        );
+
+        let web_fetch = |body: &str| {
+            make(json!([
+                text,
+                {
+                    "type": "web_fetch_tool_result",
+                    "tool_use_id": "srvtoolu_1",
+                    "content": {
+                        "type": "web_fetch_result",
+                        "url": "https://example.com/page",
+                        "content": {
+                            "type": "document",
+                            "source": {"type": "text", "media_type": "text/plain", "data": body}
+                        }
+                    }
+                }
+            ]))
+        };
+        assert_eq!(
+            web_fetch("alpha").extract_text_for_routing(),
+            "describe this"
+        );
+        assert_ne!(
+            web_fetch("alpha").routing_text(),
+            web_fetch("beta").routing_text()
+        );
+
+        // Deeply nested DocumentContent::Blocks stays bounded by PART_DIGEST_BYTES.
+        let mut nested = DocumentBlock {
+            source: DocumentSource::Text {
+                data: "leaf".to_string(),
+            },
+            cache_control: None,
+            title: None,
+            context: None,
+            citations: None,
+        };
+        for _ in 0..200 {
+            nested = DocumentBlock {
+                source: DocumentSource::Content {
+                    content: DocumentContent::Blocks(vec![InputContentBlock::Document(nested)]),
+                },
+                cache_control: None,
+                title: None,
+                context: None,
+                citations: None,
+            };
+        }
+        let mut deep_req = make(json!([text]));
+        deep_req.messages = vec![InputMessage {
+            role: Role::User,
+            content: InputContent::Blocks(vec![InputContentBlock::Document(nested)]),
+        }];
+        assert_eq!(deep_req.routing_text().len(), 256);
+
+        // Nested ToolResult images and documents emit markers without altering extract_text.
+        let tool_block = |item: Value| {
+            make(json!([
+                text,
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "t1",
+                    "content": [
+                        {"type": "text", "text": "tool caption"},
+                        item
+                    ]
+                }
+            ]))
+        };
+        assert_eq!(
+            tool_block(image_url("https://example.com/1.png")).extract_text_for_routing(),
+            "describe this"
+        );
+        assert_ne!(
+            tool_block(image_url("https://example.com/1.png")).routing_text(),
+            tool_block(image_url("https://example.com/2.png")).routing_text()
+        );
+        assert_ne!(
+            tool_block(doc_text("doc-a")).routing_text(),
+            tool_block(doc_text("doc-b")).routing_text()
+        );
+
+        // CountMessageTokensRequest shares the exact same routing_text behavior.
+        let count_req: CountMessageTokensRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "messages": [{"role": "user", "content": [image_url("https://example.com/a.png")]}]
+        }))
+        .unwrap();
+        assert_eq!(count_req.extract_text_for_routing(), "");
+        assert_eq!(count_req.routing_text(), key_a);
+
+        // 32-marker cap: 32nd image still parts two keys, 33rd does not, and
+        // appending a later turn keeps the earlier key as a prefix.
+        let forty = |changed: usize| -> Vec<Value> {
+            (0..40)
+                .map(|i| image_url(&format!("https://example.com/cap-{i}-{}.png", i == changed)))
+                .collect()
+        };
+        assert_ne!(
+            make(json!(forty(31))).routing_text(),
+            make(json!(forty(40))).routing_text()
+        );
+        assert_eq!(
+            make(json!(forty(32))).routing_text(),
+            make(json!(forty(40))).routing_text()
+        );
+        let mut next_turn = forty(40);
+        next_turn.extend([text, image_url("https://example.com/turn2.png")]);
+        assert!(make(json!(next_turn))
+            .routing_text()
+            .starts_with(&make(json!(forty(40))).routing_text()));
     }
 }

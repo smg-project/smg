@@ -1,6 +1,7 @@
 //! A worker's load row from its report, for a worker list's records.
 
 use std::{
+    iter,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -13,9 +14,8 @@ use crate::{
     load::signals::SignalColumn,
 };
 
-/// One worker's load row from its report, in one pass over the ranks: the
-/// request and token counts summed, the KV ratios averaged, the drain rate
-/// as the policies read it today. A prefill's drain is its measured input
+/// One worker's load row sums request and token counts and averages KV
+/// ratios across the ranks. A prefill's drain is its measured input
 /// capacity, which only a complete report with every rank's rate states: a
 /// partial report or a rank without a rate leaves it unknown (zero), and
 /// the scorer prices the worker at the fleet's nominal rate. Any other
@@ -26,8 +26,8 @@ use crate::{
 /// Their sum over the ranks is exact in any order of the ranks, in a count
 /// wider than a rank's: the row's field reads a sum past it as the most it
 /// states and one under zero as none, and nothing wraps.
-/// `source` is where the report came from; `report_age_ms` is `now` less
-/// `sampled_at`.
+/// `source` says where the report came from. Age runs from the oldest rank
+/// to `now`. An unstamped rank or an empty report uses `sampled_at`.
 pub fn load_row(
     report: &WorkerLoadResponse,
     role: Role,
@@ -35,6 +35,21 @@ pub fn load_row(
     sampled_at: Instant,
     source: SignalSource,
 ) -> LoadRow {
+    let (mut row, oldest) = sampled_row(report, role, sampled_at, source);
+    let age = now.saturating_duration_since(oldest).as_millis();
+    row.report_age_ms = u32::try_from(age).unwrap_or(u32::MAX);
+    row
+}
+
+/// The summed row with age zero and the oldest sample in the sum.
+/// A decision sets the age later on its own clock.
+pub(crate) fn sampled_row(
+    report: &WorkerLoadResponse,
+    role: Role,
+    sampled_at: Instant,
+    source: SignalSource,
+) -> (LoadRow, Instant) {
+    let mut oldest = None;
     let mut running: i64 = 0;
     let mut queued: i64 = 0;
     let mut uncached: i64 = 0;
@@ -42,10 +57,41 @@ pub fn load_row(
     let mut kv_usage = 0.0f64;
     let mut active_kv = 0.0f64;
     let mut live_rate = 0.0f64;
-    let complete = report.lists_every_rank();
+    // A rank out of the current ones counts as one the report left out.
+    let counted = report.current_ranks().count();
+    let complete = report.lists_every_rank() && counted == report.loads.len();
     let mut prefill_rate: Option<f64> = complete.then_some(0.0);
     let mut resident: Option<i128> = complete.then_some(0);
-    for rank in &report.loads {
+    let mut queue_complete = complete
+        && !report.dp_rank_count_unverified
+        && usize::try_from(report.dp_rank_count).ok() == Some(counted);
+    // Ordinary rows can be reordered. An ordered listing can prove uniqueness
+    // at any rank number; unordered listings outside the bitset stay unknown.
+    let (mut queue_ranks, mut last_rank) = (0u64, -1);
+    let (mut queue_ordered, mut queue_distinct) = (true, true);
+    for rank in report.current_ranks() {
+        if queue_complete {
+            let id = rank.dp_rank;
+            queue_complete = id >= 0
+                && rank.worker.is_none()
+                && !rank.is_placeholder
+                && rank.num_running_reqs >= 0
+                && rank.num_waiting_reqs >= 0
+                && rank.num_waiting_uncached_tokens >= 0
+                // A missing count or token measurement can appear as zero.
+                && (rank.num_waiting_uncached_tokens > 0) == (rank.num_waiting_reqs > 0);
+            queue_ordered &= last_rank < id;
+            last_rank = id;
+            if (0..64).contains(&id) {
+                let bit = 1u64 << id;
+                queue_distinct &= queue_ranks & bit == 0;
+                queue_ranks |= bit;
+            } else {
+                queue_distinct = false;
+            }
+        }
+        let own = rank.sampled_at.unwrap_or(sampled_at);
+        oldest = Some(own.min(oldest.unwrap_or(own)));
         running += i64::from(rank.num_running_reqs);
         queued += i64::from(rank.num_waiting_reqs);
         uncached += i64::from(rank.num_waiting_uncached_tokens);
@@ -71,10 +117,11 @@ pub fn load_row(
     if role == Role::Prefill {
         live_rate = prefill_rate.unwrap_or(0.0);
     }
-    let ranks = report.loads.len().max(1) as f64;
-    LoadRow {
+    let ranks = counted.max(1) as f64;
+    let row = LoadRow {
         running: narrow(running),
         queued: narrow(queued),
+        queue_complete: queue_complete && (queue_ordered || queue_distinct),
         waiting_uncached_tokens: narrow(uncached),
         kv_usage_permille: permille(kv_usage / ranks),
         active_kv_permille: permille(active_kv / ranks),
@@ -88,17 +135,70 @@ pub fn load_row(
         resident_tokens: resident.map_or(0, narrow),
         // Counted when the report is complete and every rank it lists sends it.
         resident_counted: resident.is_some(),
-        report_age_ms: u32::try_from(now.saturating_duration_since(sampled_at).as_millis())
-            .unwrap_or(u32::MAX),
+        report_age_ms: 0,
         source,
         max_running: narrow(max_running),
-    }
+    };
+    (row, oldest.unwrap_or(sampled_at))
 }
 
 /// A summed engine count as the row's field: negative reads as none, and a
 /// sum past the field as the most it states.
 fn narrow(count: impl Into<i128>) -> u32 {
     u32::try_from(count.into().max(0)).unwrap_or(u32::MAX)
+}
+
+/// One sample of a report: its header first, then one per rank.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ReportSample {
+    Report {
+        width: i32,
+        at: Instant,
+    },
+    Rank {
+        id: i32,
+        at: Option<Instant>,
+        excluded: bool,
+    },
+}
+
+/// A poll can carry a push's time and update other ranks. Compare the
+/// report time, width and rank samples across gaps, ignoring rank order.
+/// Returns whether `report` at `at` differs from `previous` (always, when
+/// `previous` is empty), and leaves `previous` holding its samples.
+pub(crate) fn report_samples(
+    report: &WorkerLoadResponse,
+    at: Instant,
+    previous: &mut Vec<ReportSample>,
+) -> bool {
+    let header = ReportSample::Report {
+        width: report.dp_rank_count,
+        at,
+    };
+    let ranks = || {
+        report.loads.iter().map(|rank| ReportSample::Rank {
+            id: rank.dp_rank,
+            at: rank.sampled_at,
+            excluded: rank.verdict_excluded,
+        })
+    };
+    let mut changed = true;
+    if previous.first() == Some(&header) && previous.len() == report.loads.len() + 1 {
+        let saved = &mut previous[1..];
+        if saved.iter().copied().eq(ranks()) {
+            return false;
+        }
+        if !saved.is_sorted() || !ranks().is_sorted() {
+            let mut current: Vec<_> = ranks().collect();
+            current.sort_unstable();
+            saved.sort_unstable();
+            changed = saved != current.as_slice();
+        }
+    }
+    // Keep the input order so an unchanged snapshot needs no sort.
+    previous.clear();
+    previous.extend(iter::once(header).chain(ranks()));
+    changed
 }
 
 /// One row's values of the declared signals from its report, each handed
@@ -138,7 +238,8 @@ pub fn signal_values(
     sampled_at: Instant,
     mut each: impl FnMut(&SignalColumn, &str, f64, Instant),
 ) {
-    if columns.is_empty() {
+    // A rank out of the current ones states no value, so no name has every rank.
+    if columns.is_empty() || report.current_ranks().count() < report.loads.len() {
         return;
     }
     let ranks = match report.loads.as_slice() {
@@ -289,4 +390,4 @@ fn joined(across: AcrossRanks, so_far: f64, next: f64) -> f64 {
 
 #[cfg(test)]
 #[path = "../../tests/unit/load/load_report/tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -1,11 +1,6 @@
-//! The example policy plugin (`examples/wasm/wasm-guest-policy`) as its own
-//! build line leaves it: the host loads the component, the plugin decides,
-//! sheds an unusable pool and counts, and a configuration it cannot read
-//! fails the load.
-//! `examples/wasm/wasm-guest-policy/build.sh` builds it; without the
-//! artifact the cases skip, and say so, unless `SMG_REQUIRE_POLICY_GUEST` is
-//! set: CI builds the example where it runs this crate's tests, and a
-//! missing artifact there is a failure.
+//! Run the component built by `examples/wasm/wasm-guest-policy/build.sh`.
+//! If the artifact can't be read, report a skip on stderr unless `SMG_REQUIRE_POLICY_GUEST`
+//! is nonempty. The CI job that builds the example sets it to make read errors fatal.
 #![cfg(feature = "wasm")]
 #![expect(
     clippy::expect_used,
@@ -28,19 +23,13 @@ use smg_grand_central::{
     tracking::{EventKind, EventSet, Lease, Outcome, ReleaseReason, Side, TransportClass},
 };
 
-/// What the example's build line writes.
 const ARTIFACT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../examples/wasm/wasm-guest-policy/target/wasm32-unknown-unknown/release/wasm_guest_policy.component.wasm"
 );
 
-/// Set to a non-empty value where the example is built before the tests (CI
-/// sets it on the job that builds it): the cases then fail, instead of
-/// skipping, when the artifact is not there.
 const REQUIRE_POLICY_GUEST: &str = "SMG_REQUIRE_POLICY_GUEST";
 
-/// The example as built, for a test that needs it: where it is not built, a
-/// failure where [`REQUIRE_POLICY_GUEST`] is set, else a skip said on stderr.
 #[expect(
     clippy::print_stderr,
     reason = "a skip says so; the harness shows it under --nocapture"
@@ -61,9 +50,8 @@ fn example_or_skip(test: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// The example's spec with `config` as its configuration: empty for the
-/// example's default, else one byte, the session bonus in percent. Its row
-/// lists the one kind of event the example counts.
+/// `init` accepts one byte (0–100% session bonus) or an empty config for the 20% default.
+/// The example counts completions, so the spec subscribes only to those events.
 fn spec_with(component: Vec<u8>, config: &[u8]) -> PluginSpec {
     let mut spec = PluginSpec::new("example", component);
     spec.config = config.to_vec();
@@ -73,14 +61,12 @@ fn spec_with(component: Vec<u8>, config: &[u8]) -> PluginSpec {
     spec
 }
 
-/// The example loaded with `config` under the default failure mode and
-/// bound as the three stages of one profile, with no fallback stage.
+/// Use the default failure mode.
 fn engine_with(component: Vec<u8>, config: &[u8]) -> (Arc<Plugin>, Engine) {
     engine_under(spec_with(component, config))
 }
 
-/// The example loaded as `spec` says and bound as the three stages of one
-/// profile, with no fallback stage.
+/// The example supplies all three stages without a fallback.
 fn engine_under(spec: PluginSpec) -> (Arc<Plugin>, Engine) {
     let runtime = Arc::new(Runtime::new(&OpenDecisions::new()).expect("a runtime"));
     let plugin = Plugin::load(&runtime, spec).expect("the example loads");
@@ -95,7 +81,6 @@ fn engine_under(spec: PluginSpec) -> (Arc<Plugin>, Engine) {
     profile.filters = filters;
     profile.scorers = scorers;
     let mut binding = Binding::of("*".into(), 0);
-    binding.phases = vec![];
     binding.plan = Plan::Single;
     binding.decode_profile = None;
     binding.shadow = None;
@@ -105,8 +90,6 @@ fn engine_under(spec: PluginSpec) -> (Arc<Plugin>, Engine) {
     (plugin, engine)
 }
 
-/// Four workers with capacity whose requests in flight descend from four to
-/// one; `healthy` says which of them are healthy.
 fn pool(healthy: [bool; 4]) -> Vec<Candidate> {
     (0..4u32)
         .map(|i| {
@@ -121,7 +104,6 @@ fn pool(healthy: [bool; 4]) -> Vec<Candidate> {
         .collect()
 }
 
-/// The decision over `candidates`.
 fn decide(engine: &Engine, candidates: &[Candidate]) -> Decision {
     let mut facts = RequestFacts::default();
     facts.model = "m";
@@ -139,16 +121,13 @@ fn decide(engine: &Engine, candidates: &[Candidate]) -> Decision {
     )
 }
 
-/// The first target of the decision over `candidates`.
 fn first_pick(engine: &Engine, candidates: &[Candidate]) -> Option<u64> {
     decide(engine, candidates)
         .pick()
         .and_then(|pick| pick.targets.iter().next().map(|target| target.id.0))
 }
 
-/// The component the build line wrote is a record-world plugin the host
-/// loads (it imports nothing but the package's own interfaces), and it
-/// picks the healthy worker with the fewest requests in flight.
+/// The record component imports only the package's own interfaces.
 #[test]
 fn the_example_loads_and_picks_the_least_loaded_healthy_worker() {
     let Some(component) =
@@ -158,7 +137,6 @@ fn the_example_loads_and_picks_the_least_loaded_healthy_worker() {
     };
     let (plugin, engine) = engine_with(component, &[20]);
     assert_eq!(plugin.world(), World::Record);
-    // The idlest worker, the fourth, is unhealthy: the third is picked.
     assert_eq!(
         first_pick(&engine, &pool([true, true, true, false])),
         Some(102)
@@ -176,20 +154,16 @@ fn the_example_loads_and_picks_the_least_loaded_healthy_worker() {
         "the constructor and the three stages answered: {stats:?}"
     );
 
-    // A healthy worker with no capacity left is no candidate either.
     let mut full = pool([true, true, true, false]);
     full[2].has_capacity = false;
     assert_eq!(first_pick(&engine, &full), Some(101));
 
-    // Two workers as idle as each other: the lower position is picked.
+    // With no session hit, the lower position wins this tie.
     let mut tied = pool([true, true, true, false]);
     tied[1].in_flight = tied[2].in_flight;
     assert_eq!(first_pick(&engine, &tied), Some(101));
 }
 
-/// The configuration byte reaches `init`: under a bonus of twenty percent
-/// the busiest worker wins when it holds the session, and under none it
-/// does not. An empty configuration is the example's default, a fifth.
 #[test]
 fn the_examples_session_bonus_is_its_configuration() {
     let Some(component) = example_or_skip("the_examples_session_bonus_is_its_configuration") else {
@@ -203,8 +177,7 @@ fn the_examples_session_bonus_is_its_configuration() {
         Some(100),
         "a fifth for the session's worker and a fifth of bonus pass a third"
     );
-    // The bonus holds at the top of the range, where the host clamps a
-    // score: of two idle workers the session's is picked, not the first.
+    // The bonus must survive the host's score clamp even when both workers are idle.
     let mut idle = pool([true, true, true, false]);
     idle[0].in_flight = 0;
     idle[1].in_flight = 0;
@@ -216,9 +189,7 @@ fn the_examples_session_bonus_is_its_configuration() {
     assert_eq!(first_pick(&by_default, &candidates), Some(100));
 }
 
-/// A configuration the example cannot read fails the load with the
-/// plugin's own message, so an apply that carries it is refused: a bonus
-/// past a hundred percent, and more bytes than the one it reads.
+/// Invalid bonus configs must fail loading with the plugin's own message and block the apply.
 #[test]
 fn the_example_refuses_a_configuration_it_cannot_read() {
     let Some(component) = example_or_skip("the_example_refuses_a_configuration_it_cannot_read")
@@ -243,10 +214,7 @@ fn the_example_refuses_a_configuration_it_cannot_read() {
     }
 }
 
-/// With no usable worker the example's filter empties the pool and the
-/// request is shed, naming the plugin: no worker is picked, with no
-/// fallback bound, under either failure mode. A completed dispatch reaches
-/// `observe` and the counter the spec declared.
+/// With no fallback, emptying an unusable pool counts as a valid answer in both failure modes.
 #[test]
 fn the_example_sheds_an_unusable_pool_and_counts_completions() {
     let Some(component) =
@@ -254,7 +222,6 @@ fn the_example_sheds_an_unusable_pool_and_counts_completions() {
     else {
         return;
     };
-    // No healthy worker; then healthy workers with no capacity left.
     let mut full = pool([true; 4]);
     for candidate in &mut full {
         candidate.has_capacity = false;
@@ -293,8 +260,6 @@ fn the_example_sheds_an_unusable_pool_and_counts_completions() {
             .map(|(_, value)| value)
             .expect("the declared counter")
     };
-    // The row lists completions alone: an event of another kind is not
-    // told, and the counter is of completions.
     engine.on_released(&Lease::default(), ReleaseReason::ClientGone);
     assert_eq!(plugin.stats().observed, 0, "a release is not told");
     assert_eq!(completed(), 0);

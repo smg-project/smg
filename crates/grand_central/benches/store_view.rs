@@ -1,47 +1,9 @@
-//! The cost of the store's writes, at 8, 64 and 512 members of one pool:
+//! Compare store writes with the cost of building a view in the same binary.
+//! The gate also compiles these benchmarks against the base branch's store API.
 //!
-//! - `policy_store/floor/<n>`: the decision benches' gated build, rows
-//!   written from facts in hand, in this binary: a cell that asks the store
-//!   nothing, so one job reads it beside the store's writes;
-//! - `policy_store/veto_write/512` and `policy_store/member_write/512`: one
-//!   veto's write and one membership write beside 512 standing vetoes of
-//!   eight other gateways;
-//! - `policy_store/member_write_spread/512`: one membership write beside
-//!   6,144 standing vetoes of twelve other gateways, the 512 members spread
-//!   over 64 pools;
-//! - `policy_store/member_write_listed/512`: one membership write under a
-//!   generation that declares the view's three lists: the worker written
-//!   is read under them and what the 512 members read there is carried.
-//!
-//! This binary is built on the base branch with the pull request's bench
-//! sources, so a row here calls nothing the base's store lacks.
-//!
-//! The stores have no holder of worker objects. Each membership write is a
-//! decided change handed to the store ([`MemoryStore::follow`]): the bench
-//! states the row a registration leaves and counts the epoch. The
-//! registration rule is the holder's, and no cell here times it.
-//!
-//! `policy_store_labels/member_write/512` is the listed membership write
-//! under a generation that declares the label selectors and no family and
-//! no zone: no member stands outside such lists, and the write's build
-//! reads none under them. The gate leaves it out.
-//!
-//! `policy_store_pairs/kept/<n>` and `policy_store_pairs/moved/<n>` are
-//! one membership write of a fleet of pairs, `n` prefills and `n` decodes
-//! of one model that name no runtime: one prefill's registration written
-//! again as it stands, which moves no offer, and its runtime named and
-//! unnamed in turn, which moves its offer at every write. The gate reads
-//! both at 512 a side.
-//!
-//! `policy_store_models/member_write/<ids>` is one membership write beside
-//! a worker that lists `ids` models: one small worker's registration
-//! written again as it stands, in a store of eight workers of one model and
-//! one worker of `ids` models of its own. The gate reads it at 1,024.
-//!
-//! Every member is ready. The floor's rows are written into a buffer on a
-//! page's start (`placed`), one placement per size for the whole binary:
-//! the helper walks its earlier rejects first, and a size placed a fifth
-//! time stops at its bound.
+//! The initial members are ready. With no worker object holder, the benchmarks supply
+//! decided membership changes and the next epoch to [`MemoryStore::follow`].
+//! This excludes the holder's registration rule from the timing.
 #![expect(
     clippy::expect_used,
     reason = "a bench's setup has no caller to answer"
@@ -77,8 +39,6 @@ use smg_grand_central::{
 const SIZES: [usize; 3] = [8, 64, 512];
 const MODEL: &str = "m";
 
-/// One pool of `n` members in a store, and the buffer the floor's rows are
-/// timed in.
 struct Fixture {
     n: usize,
     store: Arc<MemoryStore>,
@@ -86,10 +46,6 @@ struct Fixture {
     rows: Vec<Candidate>,
 }
 
-/// The row of `facts` as a registration by a control call leaves it, in
-/// `status` at `revision`. The stores here have no holder of worker
-/// objects: each takes a row as a decided change ([`MemoryStore::follow`]).
-/// The bench states the row and counts the epoch the write steps to.
 fn row_of(
     facts: WorkerFacts,
     status: WorkerStatus,
@@ -100,14 +56,13 @@ fn row_of(
         id: identity(&facts.key, facts.incarnation),
         facts,
         status,
+        overloaded: false,
         revision,
         admitted_at,
         maker: Registrant::Control,
     }
 }
 
-/// One member registered and ready in `store`, as its next two writes:
-/// its row, with the build the row owes paid, and its status.
 fn ready_member(store: &MemoryStore, facts: WorkerFacts) -> WorkerId {
     let row = row_of(facts, WorkerStatus::Pending, 1, Instant::now());
     let id = row.id;
@@ -118,26 +73,22 @@ fn ready_member(store: &MemoryStore, facts: WorkerFacts) -> WorkerId {
         id,
         from: WorkerStatus::Pending,
         to: WorkerStatus::Ready,
+        overloaded: false,
     };
     store.follow(Position::default(), epoch + 1, ready, None);
     landed(store, epoch + 1);
     id
 }
 
-/// The store stands at the epoch the bench counted: each write landed.
 fn landed(store: &MemoryStore, epoch: u64) {
     assert_eq!(MemoryStore::epoch(store), epoch, "a write did not land");
 }
 
-/// One row written again in place as the store's write `epoch`, and the
-/// build it leaves owed.
 fn written_again(store: &MemoryStore, epoch: u64, row: WorkerRow) {
     let refreshed = MembershipChange::Relabelled { id: row.id };
     store.follow(Position::default(), epoch, refreshed, Some(row));
 }
 
-/// A store with one pool of `n` members, every one registered, ready and
-/// published: the store and its members by index.
 fn pool_of(n: usize) -> (Arc<MemoryStore>, Vec<WorkerId>) {
     let store = Arc::new(MemoryStore::new());
     let ids: Vec<WorkerId> = (0..n)
@@ -171,10 +122,7 @@ impl Fixture {
     }
 }
 
-/// The gated build's floor in this binary: the rows written from facts in
-/// hand (`engine/view_build`'s own build over the same synthetic
-/// fleet) into the fixture's buffer, so one run on one machine reads the
-/// floor beside the store's writes.
+/// Use the gated `engine/view_build` fleet and build as a baseline without store access.
 fn floor(c: &mut Criterion, fixtures: &mut [Fixture]) {
     let mut group = c.benchmark_group("policy_store/floor");
     for fixture in fixtures.iter_mut() {
@@ -192,8 +140,6 @@ fn floor(c: &mut Criterion, fixtures: &mut [Fixture]) {
     group.finish();
 }
 
-/// A worker that joins a pool and leaves it in turn: whether it is in,
-/// and the store's epoch as the bench counts it.
 struct Turn {
     joined: bool,
     epoch: u64,
@@ -208,9 +154,7 @@ impl Turn {
     }
 }
 
-/// One membership write in turn, and the build it leaves owed: the worker
-/// joins where it is out and leaves where it is in. `joining` is its row
-/// as a registration leaves it.
+/// `joining` must be the row a registration would leave.
 fn join_or_leave(store: &MemoryStore, joining: &WorkerRow, turn: &mut Turn) {
     let id = joining.id;
     turn.epoch += 1;
@@ -225,18 +169,14 @@ fn join_or_leave(store: &MemoryStore, joining: &WorkerRow, turn: &mut Turn) {
     turn.joined = !turn.joined;
 }
 
-/// The store's rare writes beside standing vetoes, in the largest pool
-/// alone: eight other gateways each hold a veto on the same 64 members, 512
-/// in all. `policy_store/veto_write/<n>` is one write of the asking
-/// gateway's veto on one more member, set and cleared in turn;
-/// `policy_store/member_write/<n>` is one membership write, a worker
-/// joining the pool and leaving it in turn. The pool is left as it was.
+/// In the largest pool, eight other gateways veto the same 64 members (512 vetoes).
+/// Time a veto change on one of those members and a separate worker's join or leave.
+/// Restore the pool after the run.
 fn writes_beside_vetoes(c: &mut Criterion, fixtures: &mut [Fixture]) {
     let Some(fixture) = fixtures.iter_mut().max_by_key(|fixture| fixture.n) else {
         return;
     };
     let (n, store) = (fixture.n, &fixture.store);
-    // The gateway whose veto is written, and a veto's end.
     let asking = GatewayId(1);
     let until = Instant::now() + Duration::from_secs(3_600);
     let others = (2..10).map(GatewayId);
@@ -247,8 +187,6 @@ fn writes_beside_vetoes(c: &mut Criterion, fixtures: &mut [Fixture]) {
         }
     }
     let mut group = c.benchmark_group("policy_store");
-    // A member the others' vetoes name as well: the asking gateway's entry
-    // stands beside theirs on one worker.
     let target = vetoed(31);
     let mut set = false;
     group.bench_with_input(BenchmarkId::new("veto_write", n), &n, |b, _| {
@@ -276,8 +214,6 @@ fn writes_beside_vetoes(c: &mut Criterion, fixtures: &mut [Fixture]) {
     if turn.joined {
         join_or_leave(store, &joining, &mut turn);
     }
-    // Each write of the turn landed, and a turn that wrote ended on a
-    // leave: the joining member is out, and the pool is as it was.
     landed(store, turn.epoch);
     for gateway in others {
         for nth in 0..64 {
@@ -287,13 +223,8 @@ fn writes_beside_vetoes(c: &mut Criterion, fixtures: &mut [Fixture]) {
     filled::filled(&fixture.ids, MODEL);
 }
 
-/// A membership write beside vetoes spread over pools, in a store of its
-/// own: 512 members, eight to a pool over 64 pools, and twelve other
-/// gateways each holding a veto on every member, 6,144 in all.
-/// `policy_store/member_write_spread/<n>` is one membership write, a worker
-/// joining the first pool and leaving it in turn. Each is a full rebuild of
-/// every pool's runs, where a gateway's list spans the pools and a run
-/// holds one pool's share of it.
+/// Each of twelve gateways vetoes all 512 members across 64 pools (6,144 vetoes).
+/// Only eight entries per gateway belong to the first pool, where the worker joins and leaves.
 fn member_write_beside_spread_vetoes(c: &mut Criterion) {
     const MEMBERS: usize = 512;
     const POOLS: usize = 64;
@@ -334,27 +265,17 @@ fn member_write_beside_spread_vetoes(c: &mut Criterion) {
     landed(&store, turn.epoch);
 }
 
-/// `policy_store/member_write_listed/<n>` is one membership write under a
-/// generation that declares the view's three lists, in a store of its own:
-/// 512 members of one pool, each stating an engine family, a zone and
-/// twelve labels, under two families, four zones and eight selectors. A
-/// worker joins the pool and leaves it in turn: the write's build reads
-/// that worker under the lists and carries what every other member read.
+/// The gate times joins and leaves with engine families, zones and label selectors.
 fn member_write_under_lists(c: &mut Criterion) {
     member_write_under(c, "policy_store", "member_write_listed", true);
 }
 
-/// `policy_store_labels/member_write/<n>` is that write under a generation
-/// that declares the eight selectors and no family and no zone, over the
-/// same members. No member stands outside such lists: the write's build
-/// reads no member under them, as under no list.
+/// Label selectors alone cannot leave a member outside the lists. The gate skips this case.
 fn member_write_under_labels_alone(c: &mut Criterion) {
     member_write_under(c, "policy_store_labels", "member_write", false);
 }
 
-/// One membership write over 512 members of one pool under a generation's
-/// lists, as the cell `cell` of `group`: the eight selectors, and with
-/// `places` the two families and the four zones.
+/// In both cases the store reads none of the spec's view lists on a join or leave.
 fn member_write_under(c: &mut Criterion, group: &str, cell: &str, places: bool) {
     const MEMBERS: usize = 512;
     let store = MemoryStore::new();
@@ -401,12 +322,9 @@ fn member_write_under(c: &mut Criterion, group: &str, cell: &str, places: bool) 
     landed(&store, turn.epoch);
 }
 
-/// One membership write of a fleet of pairs: `n` prefills and `n` decodes
-/// of one model, every one ready and published, none naming a runtime. `policy_store_pairs/kept/<n>` writes one prefill's
-/// registration again as it stands, which moves no offer;
-/// `policy_store_pairs/moved/<n>` names its runtime and unnames it in turn,
-/// which moves its offer at every write. A store of its own a size: the
-/// other cells' pools hold one role.
+/// Use a separate store per size because the other pools have a single role.
+/// Both roles start without a named runtime. The gate compares unchanged (`kept`)
+/// and changed (`moved`) prefill offers at 512 workers per role.
 fn pair_writes(c: &mut Criterion) {
     for n in SIZES {
         let facts_of = |index: usize| {
@@ -438,8 +356,6 @@ fn pair_writes(c: &mut Criterion) {
             engine_kind: "rt-b".to_string(),
             ..written.clone()
         };
-        // Each write is the prefill's row as a refresh leaves it: ready,
-        // one revision on.
         let now = Instant::now();
         let (mut epoch, mut revision) = (MemoryStore::epoch(&store), 1);
         let mut group = c.benchmark_group("policy_store_pairs");
@@ -456,8 +372,7 @@ fn pair_writes(c: &mut Criterion) {
                 BatchSize::SmallInput,
             );
         });
-        // The writes come in the order their facts were made: named,
-        // unnamed, named, so each moves the offer the one before left.
+        // Keep rows in preparation order so the runtime alternates and each write moves the offer.
         let mut name = false;
         group.bench_with_input(BenchmarkId::new("moved", n), &n, |b, _| {
             b.iter_batched(
@@ -479,13 +394,8 @@ fn pair_writes(c: &mut Criterion) {
     }
 }
 
-/// One membership write beside a worker that lists many models, in a store
-/// of its own a size: eight workers of one model and one worker that lists
-/// `ids` models of its own, every one ready and published.
-/// `policy_store_models/member_write/<ids>` writes one of the eight's
-/// registration again as it stands. The write reads every row's models into
-/// their pools: the row fails when that read looks back over the models a
-/// row listed before.
+/// Refresh a single-model worker beside one listing `ids` models. The gate selects the
+/// 1,024-model case to catch writes that scan earlier entries for each model in the list.
 fn member_write_beside_many_models(c: &mut Criterion) {
     let facts_of = |key: String, models: Vec<String>| WorkerFacts {
         engine: key.clone(),
@@ -529,10 +439,9 @@ fn member_write_beside_many_models(c: &mut Criterion) {
 }
 
 fn store_view(c: &mut Criterion) {
-    // Every size's buffer is placed before the first store is built. A
-    // count's runner bounds the program break, and the stores cross that
-    // bound: a buffer asked for after them is mapped on its own and never
-    // starts a page.
+    // Place each size once, before any store. A fifth call for the same size hits the retry
+    // limit because the allocator reuses rejected addresses. Under Callgrind the stores exceed
+    // the program break limit, so later buffers get separate mappings that miss the page boundary.
     let placed: Vec<Vec<Candidate>> = SIZES.iter().map(|&n| page_start_buffer(n)).collect();
     let mut fixtures: Vec<Fixture> = SIZES
         .iter()

@@ -59,9 +59,8 @@ impl ProcessStage for MessageResponseProcessingStage {
 
         let dispatch = stage_output(ctx.dispatch.take(), FUNCTION)?;
 
-        let tokenizer = stage_output(ctx.tokenizer_arc(), FUNCTION)?;
-
         if is_streaming {
+            let tokenizer = stage_output(ctx.tokenizer_arc(), FUNCTION)?;
             // Read derived skip_special_tokens (set in preparation, survives request_building .take())
             let skip_special_tokens = ctx.response.skip_special_tokens.unwrap_or(true);
 
@@ -100,7 +99,6 @@ impl ProcessStage for MessageResponseProcessingStage {
                 execution_result,
                 messages_request,
                 dispatch,
-                tokenizer,
                 stop_decoder,
             )
             .await?;

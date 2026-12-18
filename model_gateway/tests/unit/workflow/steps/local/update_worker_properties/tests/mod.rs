@@ -1,4 +1,5 @@
 mod label_refresh;
+mod overload;
 
 use std::{collections::HashMap, time::Duration};
 
@@ -25,9 +26,13 @@ use wfaas::WorkflowInstanceId;
 
 use super::*;
 use crate::{
-    app_context::AppContext,
+    app_context::{testing::app_context_for_tests, AppContext},
+    config::RouterConfig,
     routers::{
-        common::kv_transfer::{connector_mode_for_worker, KvConnectorMode},
+        common::{
+            kv_transfer::{connector_mode_for_worker, KvConnectorMode},
+            snapshot::WorkerRegistry,
+        },
         grpc::{
             backend_client::BackendClient,
             zmq_client::{EosTokenIds, ZmqEngineClient},
@@ -38,20 +43,6 @@ use crate::{
 };
 
 fn make_app_context(workers: &[Arc<dyn Worker>]) -> Arc<AppContext> {
-    make_app_context_with(workers, None)
-}
-
-/// With the tool parsers the gateway reads with, when given: a parser
-/// override is validated against them.
-fn make_app_context_with(
-    workers: &[Arc<dyn Worker>],
-    tool_parser_factory: Option<tool_parser::ParserFactory>,
-) -> Arc<AppContext> {
-    use crate::{
-        app_context::testing::app_context_for_tests, config::RouterConfig,
-        routers::common::snapshot::WorkerRegistry,
-    };
-
     let router_config = RouterConfig::builder()
         .worker_startup_timeout_secs(1)
         .build_unchecked();
@@ -59,7 +50,7 @@ fn make_app_context_with(
     for w in workers {
         registry.register(Arc::clone(w)).unwrap();
     }
-    app_context_for_tests(router_config, registry, tool_parser_factory)
+    app_context_for_tests(router_config, registry)
 }
 
 /// Each worker's id and revision, as the find step captures them.
@@ -97,6 +88,7 @@ fn make_context(
         updated_workers: None,
         refresh_discovered_labels: false,
         fresh_engine_labels: None,
+        expanded_zmq_source: None,
         snapshot: Some(snapshot),
     };
     WorkflowContext::new(WorkflowInstanceId::new(), data)
@@ -158,6 +150,7 @@ fn make_refresh_context(
         updated_workers: None,
         refresh_discovered_labels: true,
         fresh_engine_labels: Some(fresh),
+        expanded_zmq_source: None,
         snapshot: Some(snapshot),
     };
     WorkflowContext::new(WorkflowInstanceId::new(), data)
@@ -167,6 +160,24 @@ fn make_refresh_context(
 #[track_caller]
 fn step_succeeds(result: WorkflowResult<StepResult>) {
     assert_eq!(result.unwrap(), StepResult::Success);
+}
+
+#[tokio::test]
+async fn a_connected_group_with_unchanged_labels_installs_its_ranks_in_the_policy() {
+    use smg_worker::test_support::connected_zmq_group;
+
+    use crate::workflow::steps::local::UpdatePoliciesForWorkerStep;
+    let worker = connected_zmq_group("ipc:///tmp/smg-unchanged-labels", 2);
+    let host = make_app_context(std::slice::from_ref(&worker));
+    let mut context = make_refresh_context(Arc::clone(&host), Arc::clone(&worker), HashMap::new());
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut context).await);
+    let ranks = context.data.updated_workers.clone().unwrap();
+    assert_eq!(ranks.len(), 2);
+    assert!(context.data.expanded_zmq_source.is_some());
+    step_succeeds(UpdatePoliciesForWorkerStep.execute(&mut context).await);
+    for rank in ranks {
+        assert!(rank.completion_sink().is_some());
+    }
 }
 
 /// A gRPC decode worker over `labels`, with `discovered` on record as the
@@ -1580,6 +1591,7 @@ async fn a_refused_rank_leaves_no_partial_update_behind() {
         updated_workers: None,
         refresh_discovered_labels: false,
         fresh_engine_labels: None,
+        expanded_zmq_source: None,
         snapshot: Some(snapshot_of(
             &app_ctx,
             &[Arc::clone(&first), Arc::clone(&second)],
@@ -1764,10 +1776,7 @@ async fn a_parser_override_from_a_label_update_must_be_known() {
         WorkerSpec::new("http://w:8000"),
         labels_of(&[("served_model_name", "m")]),
     );
-    let app_ctx = make_app_context_with(
-        std::slice::from_ref(&worker),
-        Some(tool_parser::ParserFactory::default()),
-    );
+    let app_ctx = make_app_context(std::slice::from_ref(&worker));
     let mut unknown = make_context(
         Arc::clone(&app_ctx),
         Arc::clone(&worker),
@@ -1924,14 +1933,11 @@ async fn a_conflicting_parser_override_from_a_label_update_is_warned_about() {
         WorkerSpec::new("http://w:8000"),
         labels_of(&[("served_model_name", "m"), ("tool_parser", "json")]),
     );
-    let app_ctx = make_app_context_with(
-        &[Arc::clone(&peer), Arc::clone(&worker)],
-        Some(tool_parser::ParserFactory::default()),
-    );
+    let app_ctx = make_app_context(&[Arc::clone(&peer), Arc::clone(&worker)]);
     let mut ctx = make_context(
         Arc::clone(&app_ctx),
         Arc::clone(&worker),
-        labels_of(&[("tool_parser", "pythonic")]),
+        labels_of(&[("tool_parser", "steptml")]),
     );
     step_succeeds(UpdateWorkerPropertiesStep.execute(&mut ctx).await);
     assert!(logs.contain("conflicting parser overrides"));
@@ -1943,7 +1949,7 @@ async fn a_conflicting_parser_override_from_a_label_update_is_warned_about() {
         .expect("worker stays registered");
     assert_eq!(
         updated.models().remove(0).tool_parser.as_deref(),
-        Some("pythonic")
+        Some("steptml")
     );
 }
 
@@ -2181,4 +2187,122 @@ async fn a_dropped_label_refresh_does_not_warn_of_a_grammar_start() {
         0 => Ok(()),
         n => Err(format!("a dropped refresh wrote {n} warnings")),
     });
+}
+
+#[tokio::test]
+async fn discovered_bootstrap_port_follows_refresh_and_respects_configured_port() {
+    const URL: &str = "http://prefill-port-refresh:8000";
+    let initial = labels_of(&[
+        ("served_model_name", "m"),
+        ("disaggregation_bootstrap_port", "8999"),
+    ]);
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(URL)
+            .worker_type(WorkerType::Prefill)
+            .labels(initial.clone())
+            .discovered_labels(initial)
+            .build(),
+    );
+    assert_eq!(worker.bootstrap_port(), Some(8999));
+    assert_eq!(worker.metadata().spec.bootstrap_port, None);
+
+    let app_ctx = make_app_context(std::slice::from_ref(&worker));
+    let restarted = labels_of(&[
+        ("served_model_name", "m"),
+        ("disaggregation_bootstrap_port", "9001"),
+    ]);
+    let mut refresh = make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&worker), restarted);
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
+    let updated = app_ctx.worker_registry.get_by_url(URL).unwrap();
+    assert_eq!(updated.bootstrap_port(), Some(9001));
+    assert_eq!(updated.metadata().spec.bootstrap_port, None);
+
+    // A manual update with an invalid bootstrap port label fails without
+    // replacing the live worker.
+    let mut bad = make_context(
+        Arc::clone(&app_ctx),
+        Arc::clone(&updated),
+        labels_of(&[("disaggregation_bootstrap_port", "70000")]),
+    );
+    let err = UpdateWorkerPropertiesStep
+        .execute(&mut bad)
+        .await
+        .expect_err("invalid operator bootstrap port label must fail");
+    assert!(err.to_string().contains("disaggregation_bootstrap_port"));
+    assert_eq!(
+        app_ctx
+            .worker_registry
+            .get_by_url(URL)
+            .unwrap()
+            .bootstrap_port(),
+        Some(9001)
+    );
+
+    // Initial discovery failure (no port) picks up a port on the next refresh.
+    const MISSING_URL: &str = "http://prefill-port-missing:8000";
+    let missing: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(MISSING_URL)
+            .worker_type(WorkerType::Prefill)
+            .labels(labels_of(&[("served_model_name", "m")]))
+            .build(),
+    );
+    assert_eq!(missing.bootstrap_port(), None);
+    let app_ctx_missing = make_app_context(std::slice::from_ref(&missing));
+    let discovered = labels_of(&[
+        ("served_model_name", "m"),
+        ("disaggregation_bootstrap_port", "8999"),
+    ]);
+    let mut first_refresh = make_refresh_context(
+        Arc::clone(&app_ctx_missing),
+        Arc::clone(&missing),
+        discovered,
+    );
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut first_refresh).await);
+    assert_eq!(
+        app_ctx_missing
+            .worker_registry
+            .get_by_url(MISSING_URL)
+            .unwrap()
+            .bootstrap_port(),
+        Some(8999)
+    );
+
+    // An explicitly configured spec.bootstrap_port stays pinned across refresh.
+    const PINNED_URL: &str = "http://prefill-port-pinned:8000";
+    let pinned: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(PINNED_URL)
+            .worker_type(WorkerType::Prefill)
+            .bootstrap_port(Some(9100))
+            .labels(labels_of(&[
+                ("served_model_name", "m"),
+                ("disaggregation_bootstrap_port", "8999"),
+            ]))
+            .discovered_labels(labels_of(&[
+                ("served_model_name", "m"),
+                ("disaggregation_bootstrap_port", "8999"),
+            ]))
+            .build(),
+    );
+    let app_ctx_pinned = make_app_context(std::slice::from_ref(&pinned));
+    let mut pinned_refresh = make_refresh_context(
+        Arc::clone(&app_ctx_pinned),
+        Arc::clone(&pinned),
+        labels_of(&[
+            ("served_model_name", "m"),
+            ("disaggregation_bootstrap_port", "9001"),
+        ]),
+    );
+    step_succeeds(
+        UpdateWorkerPropertiesStep
+            .execute(&mut pinned_refresh)
+            .await,
+    );
+    assert_eq!(
+        app_ctx_pinned
+            .worker_registry
+            .get_by_url(PINNED_URL)
+            .unwrap()
+            .bootstrap_port(),
+        Some(9100)
+    );
 }

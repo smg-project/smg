@@ -1,18 +1,6 @@
-//! The gRPC user plugin against a `PolicyPlugin` served in the test's own
-//! process (`support::grpc_plugin`): what a load needs, what each binding
-//! asks, the answer's validity rules, the budget and the breaker, a lost
-//! stream, the lifecycle and both transports.
-//!
-//! The answered cases wait under a budget no loaded host misses, and the
-//! cases that miss do so against a plugin that never answers (or answers
-//! many frames later), so no case reads a race between an answer and its
-//! deadline.
-//!
-//! One module a subject holds the cases, each a file under `grpc_plugin_cases/`:
-//! `connection.rs`, `stages.rs`, `budgets.rs`, `stream.rs`, `lifecycle.rs`,
-//! `exposure.rs`, `measurement.rs` and `named.rs` (a plugin a document
-//! names). This file holds what they share: the
-//! loads, the profiles and the decisions over the served plugin.
+//! Shared fixtures for an in-process `PolicyPlugin` (`support::grpc_plugin`).
+//! To force a miss without racing the deadline, tests can silence the plugin
+//! or delay its answer by several frames.
 #![expect(
     clippy::expect_used,
     reason = "the served plugin, the certificates and the loads run inside the tests; a failure there is the test's failure"
@@ -25,12 +13,15 @@ mod support {
     #[cfg(feature = "wasm")]
     #[expect(
         dead_code,
-        reason = "the one case over both kinds loads one guest; the others are the WebAssembly binary's"
+        reason = "the cases over both kinds load guests of a few modes; the others are the WebAssembly binary's"
     )]
     pub mod wasm_guest;
 }
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[cfg(feature = "wasm")]
 use smg_grand_central::plugins::wasm;
@@ -64,15 +55,16 @@ mod lifecycle;
 mod measurement;
 #[path = "grpc_plugin_cases/named.rs"]
 mod named;
+#[path = "grpc_plugin_cases/snapshot.rs"]
+mod snapshot;
 #[path = "grpc_plugin_cases/stages.rs"]
 mod stages;
 #[path = "grpc_plugin_cases/stream.rs"]
 mod stream;
 
-/// The decision budget of the answered cases, and the connect frame of
-/// every load: far past what a loaded host takes for one round trip.
+/// Allow ample time for a round trip under load, both at connect and for expected answers.
 const BUDGET_MICROS: u32 = 5_000_000;
-/// The budget of the cases that miss on purpose.
+/// The 20 ms decision budget for tests that deliberately miss a deadline.
 const SHORT_MICROS: u32 = 20_000;
 
 fn runtime() -> Arc<Runtime> {
@@ -89,12 +81,9 @@ fn unix(served: &TestPlugin) -> Transport {
 fn spec(served: &TestPlugin, name: &str) -> GrpcPluginSpec {
     let mut spec = GrpcPluginSpec::new(name, unix(served));
     spec.connect_micros = BUDGET_MICROS;
-    // The plugin states its frame, as wide as an answered case's budget. A
-    // plugin that states none takes the default frame, which has a case of
-    // its own.
+    // An unset plugin budget would select the default frame.
     spec.budget_micros = BUDGET_MICROS;
-    // Every kind of event: the lifecycle's cases tell them, and a decision
-    // reads none of it.
+    // Lifecycle tests send these events. Decisions read none of them.
     spec.observes = EventSet::ALL;
     spec
 }
@@ -103,10 +92,7 @@ fn load(runtime: &Arc<Runtime>, served: &TestPlugin, name: &str) -> Arc<Plugin> 
     Plugin::load(runtime, spec(served, name)).expect("the plugin loads")
 }
 
-/// A try or a round a hold of the test's runner can have ended says so: the
-/// one line of a try that asserts nothing and is made again (read under
-/// `--nocapture`), so a row of runs can say in how many a hold reached a
-/// case.
+/// Report each retry so runs affected by a possible runner delay can be counted.
 #[expect(
     clippy::print_stdout,
     reason = "a try that is made again reports it on stdout under --nocapture"
@@ -115,17 +101,58 @@ fn made_again(case: &str, why: &str) {
     println!("{case}: made again in this run: {why}");
 }
 
-/// The loads of the one WebAssembly guest a case makes at most.
+/// A passing test can skip a count if the runner delayed it. Write directly to stderr
+/// so the harness cannot capture the only record of the skipped assertion.
+fn excused(case: &str, why: &str) {
+    use std::io::Write as _;
+
+    drop(writeln!(
+        std::io::stderr(),
+        "{case}: a count is not asserted in this run: {why}"
+    ));
+}
+
+/// Match the I/O thread's sleep between timestamps while a frame is in flight.
+const A_TICK: Duration = Duration::from_millis(1);
+
+/// A wake this late matches the I/O thread's stall threshold.
+const A_HOLD: Duration = Duration::from_millis(4);
+
+/// Between rounds the deciding thread sleeps one tick, like the I/O thread, and measures
+/// how late it wakes. This checks for runner delays independently of the plugin counts under
+/// test. Time off CPU during a decision includes the normal wait for the plugin.
+#[derive(Debug, Default)]
+struct Wakes {
+    slept: u32,
+    /// Ticks that woke at least [`A_HOLD`] late.
+    late: u32,
+    latest: Duration,
+}
+
+impl Wakes {
+    fn tick(&mut self) {
+        let asked = Instant::now();
+        std::thread::sleep(A_TICK);
+        let late = asked.elapsed().saturating_sub(A_TICK);
+        self.slept += 1;
+        self.late += u32::from(late >= A_HOLD);
+        self.latest = self.latest.max(late);
+    }
+
+    /// The 10% cutoff lies between two observations on one core. With heavier neighbours,
+    /// I/O stalled on nearly every frame and at least a quarter of ticks woke late.
+    /// With peers, I/O seldom stalled and fewer than one in thirty ticks woke late.
+    fn of_a_held_runner(&self) -> bool {
+        self.late > 0 && self.late * 10 >= self.slept
+    }
+}
+
 #[cfg(feature = "wasm")]
 const GUEST_LOADS: u32 = 10;
 
-/// Loads the WebAssembly guest of the case over both kinds. Nothing watches
-/// an `init`: the host ends it at its frame on the wall clock, so a runner
-/// that holds the loading thread ends an `init` that did nothing. The load
-/// claims nothing of that time, so it is made again whenever the host ended
-/// its `init` at the frame, ten loads at most: the last load asserts what it
-/// says. The WebAssembly plugin binary's loads that must succeed do the
-/// same.
+/// As in `wasm_plugin::loaded`, these tests require a successful load but do not time it.
+/// The host uses wall time for `init` without watching CPU time, so a runner delay
+/// can interrupt even an idle guest. The final attempt must succeed.
 #[cfg(feature = "wasm")]
 fn guest_loaded(runtime: &Arc<wasm::Runtime>, spec: &wasm::PluginSpec) -> Arc<wasm::Plugin> {
     use smg_grand_central::plugins::wasm;
@@ -148,14 +175,12 @@ fn guest_loaded(runtime: &Arc<wasm::Runtime>, spec: &wasm::PluginSpec) -> Arc<wa
     }
 }
 
-/// A profile that binds the plugin as `stages` and runs the built-in stage
-/// elsewhere; with `fallbacks`, each bound stage falls back to the built-in
-/// one. The one profile of its build that binds the plugin.
+/// Use only if this is the sole profile binding the plugin in this build.
+/// With `fallbacks`, selected stages fall back to the built-ins used elsewhere.
 fn profile_of(plugin: &Arc<Plugin>, stages: u32, fallbacks: bool) -> Profile {
     bound_profile(plugin.bind(), stages, fallbacks)
 }
 
-/// `profile_of` over a bound set the caller took.
 fn bound_profile(bound: Arc<PluginBinding>, stages: u32, fallbacks: bool) -> Profile {
     let filter: Box<dyn Filter> = if stages & FILTER != 0 {
         let fallback: Option<Box<dyn Filter>> = fallbacks.then(|| Box::new(Healthy) as _);
@@ -185,9 +210,7 @@ fn profile(plugin: &Arc<Plugin>, stages: u32) -> Profile {
     profile_of(plugin, stages, true)
 }
 
-/// A profile whose filter is one plugin and whose picker another, each
-/// with its built-in fallback. The picker's frame leaves at the pick and
-/// names what the decision has left by then.
+/// The picker sends its frame at pick time with the decision budget remaining then.
 fn filter_then_picker(filter: &Arc<Plugin>, picker: &Arc<Plugin>) -> Profile {
     let healthy: Option<Box<dyn Filter>> = Some(Box::new(Healthy));
     let best: Option<Box<dyn Picker>> = Some(Box::new(Best));
@@ -202,7 +225,6 @@ fn filter_then_picker(filter: &Arc<Plugin>, picker: &Arc<Plugin>) -> Profile {
 
 fn binding(plan: Plan, decode_profile: Option<u16>) -> Binding {
     let mut binding = Binding::of("*".into(), 0);
-    binding.phases = vec![];
     binding.plan = plan;
     binding.decode_profile = decode_profile;
     binding.shadow = None;
@@ -220,8 +242,6 @@ fn single_engine(profile: Profile) -> Engine {
     )
 }
 
-/// `n` healthy candidates (ids from 100) whose in-flight counts descend:
-/// row 0 is the most loaded, the last row the least.
 fn pool(n: u32) -> Vec<Candidate> {
     (0..n)
         .map(|i| {
@@ -265,18 +285,14 @@ fn decide(engine: &Engine, candidates: &[Candidate], seed: u64) -> Decision {
     decide_with(engine, &facts(seed), candidates)
 }
 
-/// A decision under the short budget: the frame's deadline is 20 ms.
 fn decide_short(engine: &Engine, candidates: &[Candidate], seed: u64) -> Decision {
     let mut short = facts(seed);
     short.budget_micros = SHORT_MICROS;
     decide_with(engine, &short, candidates)
 }
 
-/// Decides under `facts` until `judged` of the plugin's frames were answered
-/// or missed with the I/O thread seen running, whatever the host's load. A
-/// frame the stream's window refuses, a cold stream, or a frame the I/O
-/// thread stalled under (held off its core) is no sample, so a decision
-/// that judged nothing gives the I/O thread a moment and is tried again.
+/// Count answers and misses, including `unread` misses too short to tell whether I/O ran.
+/// Cold streams, window refusals and I/O stalls provide no sample.
 fn decide_until_judged(
     engine: &Engine,
     plugin: &Plugin,
@@ -314,8 +330,6 @@ fn lead(decision: &Decision) -> Option<u64> {
         .and_then(|pick| pick.targets.first().map(|t| t.id.0))
 }
 
-/// One pair decision with `plugin` bound on both sides: three prefills,
-/// four decodes of one pair class.
 fn decide_pair(plugin: &Arc<Plugin>, facts: &RequestFacts<'_>) -> Decision {
     let engine = Engine::new(
         vec![profile(plugin, ALL)],

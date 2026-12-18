@@ -1,0 +1,13 @@
+# The binding's own profile is own. A request may name another profile of
+# the spec in the header `x-smg-policy-profile`, and that profile then
+# decides it.
+apiVersion: smg.policy/v1
+profiles:
+  own:
+    pick: round-robin
+  other:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: own
+    override: allowed

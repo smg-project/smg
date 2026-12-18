@@ -38,13 +38,7 @@ pub enum RequestType {
     Responses(Arc<ResponsesRequest>),
 }
 
-#[derive(Clone)]
-pub struct SharedComponents {
-    pub client: reqwest::Client,
-}
-
 pub struct ResponsesComponents {
-    pub shared: Arc<SharedComponents>,
     pub mcp_orchestrator: Arc<McpOrchestrator>,
     pub mcp_format_registry: openai_bridge::FormatRegistry,
     pub response_storage: Arc<dyn ResponseStorage>,
@@ -53,22 +47,15 @@ pub struct ResponsesComponents {
 }
 
 pub enum ComponentRefs {
-    Shared(Arc<SharedComponents>),
+    None,
     Responses(Arc<ResponsesComponents>),
 }
 
 impl ComponentRefs {
-    pub fn client(&self) -> &reqwest::Client {
-        match self {
-            ComponentRefs::Shared(s) => &s.client,
-            ComponentRefs::Responses(r) => &r.shared.client,
-        }
-    }
-
     /// The components of the Responses path, absent on the shared path.
     fn responses(&self) -> Option<&ResponsesComponents> {
         match self {
-            ComponentRefs::Shared(_) => None,
+            ComponentRefs::None => None,
             ComponentRefs::Responses(r) => Some(r),
         }
     }

@@ -1,8 +1,6 @@
 use super::{reaches_the_budget, Budget, OpenDecisions, Part};
 
 impl Budget {
-    /// A budget seeded with `micros`, for a case of a kind that closes a
-    /// decision under one.
     #[cfg(feature = "controller")]
     pub(in crate::plugins) fn seeded(micros: u32) -> Self {
         let mut budget = Self::default();
@@ -11,12 +9,10 @@ impl Budget {
     }
 }
 
-/// What is left of a budget, and the budget as seeded.
 fn left_and_seed(budget: &Budget) -> (u64, u64) {
     (budget.remaining_micros, budget.seed_micros)
 }
 
-/// A budget seeded with `seed` that has `left` of it.
 fn budget(seed: u32, left: u64) -> Budget {
     let mut budget = Budget::default();
     budget.seed(seed);
@@ -30,29 +26,26 @@ fn the_first_open_numbers_and_seeds_and_later_opens_draw_the_same_remainder() {
     let mut decision = open.on_this_thread();
     let first = decision.open(900);
     assert_ne!(first, 0, "a decision's number is never zero");
-    assert_eq!(left_and_seed(decision.budget()), (900, 900));
-    decision.budget().draw(400);
-    // The other side of a pair, or another plugin: the same decision,
-    // whatever budget its facts carry, and the remainder as drawn.
+    assert_eq!(left_and_seed(&decision), (900, 900));
+    decision.draw(400);
+    // The other side or another plugin shares the remainder even if its facts give another budget.
     assert_eq!(decision.open(700), first);
-    assert_eq!(left_and_seed(decision.budget()), (500, 900));
+    assert_eq!(left_and_seed(&decision), (500, 900));
     decision.close();
     assert_eq!(decision.open(700), first, "an open is still to close");
     decision.close();
     decision.close();
     let second = decision.open(300);
     assert_ne!(second, first, "the last close ended the decision");
-    assert_eq!(left_and_seed(decision.budget()), (300, 300));
+    assert_eq!(left_and_seed(&decision), (300, 300));
 }
 
-/// The remainder only falls, and never below zero: a draw past it
-/// leaves nothing, and the seed stands.
 #[test]
 fn a_draw_past_the_remainder_leaves_nothing() {
     let open = OpenDecisions::new();
     let mut decision = open.on_this_thread();
     decision.open(900);
-    let budget = decision.budget();
+    let budget = &mut *decision;
     assert!(!budget.is_spent());
     budget.draw(899);
     assert_eq!(left_and_seed(budget), (1, 900));
@@ -66,14 +59,12 @@ fn a_draw_past_the_remainder_leaves_nothing() {
     assert_eq!(left_and_seed(budget), (0, 900));
 }
 
-/// The widest budget a request states is read whole in the width a
-/// frame carries: nothing is cut off.
 #[test]
 fn the_widest_budget_is_read_whole_in_a_frames_width() {
     let open = OpenDecisions::new();
     let mut decision = open.on_this_thread();
     decision.open(u32::MAX);
-    let budget = decision.budget();
+    let budget = &mut *decision;
     assert_eq!(
         left_and_seed(budget),
         (u64::from(u32::MAX), u64::from(u32::MAX))
@@ -81,9 +72,7 @@ fn the_widest_budget_is_read_whole_in_a_frames_width() {
     assert_eq!(budget.remaining_micros_u32(), u32::MAX);
 }
 
-/// A budget no decision seeded holds its own bound and a seed of zero,
-/// so every bound under it is its plugin's own; its remainder as fuel
-/// saturates.
+/// With no decision to seed it, a zero seed makes every bound the plugin's own.
 #[cfg(feature = "wasm")]
 #[test]
 fn a_budget_alone_holds_its_bound_and_a_seed_of_zero() {
@@ -105,12 +94,12 @@ fn a_budget_alone_holds_its_bound_and_a_seed_of_zero() {
 fn each_thread_holds_a_decision_of_its_own() {
     let open = OpenDecisions::new();
     let here = open.on_this_thread().open(900);
-    open.on_this_thread().budget().draw(899);
+    open.on_this_thread().draw(899);
     let there = std::thread::scope(|scope| {
         let other = scope.spawn(|| {
             let mut decision = open.on_this_thread();
             let number = decision.open(500);
-            (number, decision.budget().remaining_micros)
+            (number, decision.remaining_micros)
         });
         other.join()
     });
@@ -123,7 +112,7 @@ fn each_thread_holds_a_decision_of_its_own() {
         here,
         "this thread's decision is the one it opened"
     );
-    assert_eq!(open.on_this_thread().budget().remaining_micros, 1);
+    assert_eq!(open.on_this_thread().remaining_micros, 1);
 }
 
 #[test]
@@ -162,8 +151,7 @@ fn a_failure_outside_a_decision_marks_nothing() {
 
 #[test]
 fn equal_numbers_are_one_decision_to_a_part() {
-    // Why one issuer hands out every number a plugin sees: a part cannot
-    // tell two decisions with one number apart.
+    // A plugin needs one issuer because a part cannot distinguish decisions with the same number.
     let mut part = Part::default();
     assert!(!part.open(1));
     part.fail();
@@ -175,12 +163,9 @@ fn equal_numbers_are_one_decision_to_a_part() {
     );
 }
 
-/// The run-out's rule is exact: a plugin's own time and the grant in
-/// full reach the budget or they do not, to the microsecond.
 #[test]
 fn a_spend_and_a_grant_reach_the_budget_to_the_microsecond() {
-    // A plugin's time before the call, the grant, the budget as seeded,
-    // and whether the plugin alone consumed it.
+    // Count the plugin's prior spend and its full grant against the seed, in microseconds.
     let table = [
         (400, 599, 1_000, false),
         (400, 600, 1_000, true),
@@ -202,13 +187,9 @@ fn a_spend_and_a_grant_reach_the_budget_to_the_microsecond() {
     }
 }
 
-/// A bound is the plugin's own by either arm: the call had its whole
-/// frame, however small beside the budget, or the plugin's own spend
-/// and the grant reach the budget. Short of both it is the remainder's.
+/// A partial frame counts as the plugin's own only if its spend plus the grant reaches the seed.
 #[test]
 fn a_bound_is_the_plugins_own_by_its_whole_frame_or_by_its_own_spend() {
-    // The whole frame, the spend before, the grant, the budget as
-    // seeded, and whether the bound was the plugin's own.
     let table = [
         (true, 0, 1, 1_000, true),
         (true, 0, 0, 1_000, true),
@@ -218,7 +199,6 @@ fn a_bound_is_the_plugins_own_by_its_whole_frame_or_by_its_own_spend() {
         (false, 0, 1_000, 1_000, true),
     ];
     for (whole, spent, granted, seed, own) in table {
-        // The answer reads the budget as seeded, whatever is left of it.
         for left in [0, u64::from(seed)] {
             assert_eq!(
                 budget(seed, left).own_bound(whole, spent, granted),
@@ -229,19 +209,14 @@ fn a_bound_is_the_plugins_own_by_its_whole_frame_or_by_its_own_spend() {
     }
 }
 
-/// A call of the WebAssembly kind may spend its cap of fuel and its frame
-/// on the clock, or what is left where that is less: each of the two by
-/// itself, to the microsecond, and nothing of a spent budget.
+/// Cap fuel and wall time independently by the remainder, converting microseconds to fuel.
 #[cfg(feature = "wasm")]
 #[test]
 fn a_call_may_spend_its_frames_or_what_is_left_where_that_is_less() {
-    // What is left of a budget of 1,000, the cap of fuel, the frame on
-    // the clock, the fuel a microsecond, and the grant's two parts.
     let table = [
         (1_000, 4_000, 400, 10, (4_000, 400)),
         (400, 4_000, 400, 10, (4_000, 400)),
         (399, 4_000, 400, 10, (3_990, 399)),
-        // The two frames need not agree: each is held by itself.
         (500, 9_000, 100, 10, (5_000, 100)),
         (500, 1_000, 900, 10, (1_000, 500)),
         (1, 4_000, 400, 10, (10, 1)),
@@ -257,19 +232,13 @@ fn a_call_may_spend_its_frames_or_what_is_left_where_that_is_less() {
             "a cap of {cap} at {per_micro} and a frame of {frame} under {left}"
         );
     }
-    // The widest budget grants the widest frame whole.
     let widest = budget(u32::MAX, u64::from(u32::MAX));
     assert_eq!(widest.grant_call(7, u32::MAX, 1), (7, u32::MAX));
 }
 
-/// A frame is taken whole or not at all, to the microsecond: a budget that
-/// holds it is drawn by it, and one a microsecond short stays as it is. So
-/// the second of two takes reads what the first left.
 #[cfg(feature = "wasm")]
 #[test]
 fn a_frame_is_taken_whole_where_what_is_left_holds_it() {
-    // What is left of a budget of 1,000, the frame, whether it is taken,
-    // and what is left behind the take.
     let table = [
         (1_000, 400, true, 600),
         (400, 400, true, 0),
@@ -287,8 +256,6 @@ fn a_frame_is_taken_whole_where_what_is_left_holds_it() {
     assert_eq!(left_and_seed(&two), (300, 1_000));
 }
 
-/// A decision's sample is read over the frames its plugin was given, at
-/// most the budget as seeded, whatever is left of it.
 #[test]
 fn a_sample_is_read_over_the_frames_at_most_the_budget_as_seeded() {
     for left in [0, 1_000] {
@@ -299,8 +266,7 @@ fn a_sample_is_read_over_the_frames_at_most_the_budget_as_seeded() {
     }
 }
 
-/// A frame of the gRPC kind is sent with the plugin's own frame, or what
-/// is left where that is less, and with what is left.
+/// A gRPC frame carries both the remainder and the plugin's frame capped at that remainder.
 #[cfg(feature = "controller")]
 #[test]
 fn a_frame_is_sent_with_its_grant_and_what_is_left() {
@@ -309,14 +275,11 @@ fn a_frame_is_sent_with_its_grant_and_what_is_left() {
         micros,
         fuel_per_micro: 10,
     };
-    // What is left of a budget of 1,000, the plugin's stated frame, and
-    // the two a frame is sent with (its grant, what is left).
     let table = [
         (1_000, 400, (400, 1_000)),
         (400, 400, (400, 400)),
         (399, 400, (399, 399)),
         (0, 400, (0, 0)),
-        // A frame wider than the budget is granted the budget at most.
         (1_000, 5_000, (1_000, 1_000)),
         (300, 5_000, (300, 300)),
     ];
@@ -334,21 +297,15 @@ fn a_frame_is_sent_with_its_grant_and_what_is_left() {
     assert_eq!(widest.grant_frame(stated(0)), (default, default + 5));
 }
 
-/// A wait ends at its frame's deadline, or where what is left runs out
-/// if that is sooner. A frame with no answer was given the frame as
-/// sent, or the time ahead of the wait and what is left where that is
-/// less.
+/// A miss gets the time from send to wait plus the remaining budget, capped at the sent frame.
 #[cfg(feature = "controller")]
 #[test]
 fn a_wait_ends_at_its_deadline_or_with_what_is_left_and_a_miss_was_given_no_more() {
     use std::time::{Duration, Instant};
     let started = Instant::now();
     let after = |micros: u64| started + Duration::from_micros(micros);
-    // What is left of a budget of 1,000, the frame as sent, the time
-    // between its send and the wait, then the wait's end in
-    // microseconds behind its start and what a miss was given. The
-    // frame's deadline stands the rest of the frame behind the wait's
-    // start.
+    // Times are in microseconds. `end` measures from wait start to the earlier of the frame
+    // deadline and budget exhaustion, or zero if the deadline has passed.
     let table = [
         (1_000, 400, 0, (400, 400)),
         (400, 400, 0, (400, 400)),
@@ -356,7 +313,6 @@ fn a_wait_ends_at_its_deadline_or_with_what_is_left_and_a_miss_was_given_no_more
         (300, 400, 99, (300, 399)),
         (300, 400, 100, (300, 400)),
         (0, 400, 150, (0, 150)),
-        // A wait that began behind the frame's deadline ends at once.
         (0, 400, 900, (0, 400)),
         (1_000, 400, 900, (0, 400)),
         (1_000, 400, u64::MAX, (0, 400)),

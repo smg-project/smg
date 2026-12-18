@@ -1,4 +1,4 @@
-//! Replication to standbys (design 5.4): the log of the store's replicated
+//! Replication to standbys (design 10.3): the log of the store's replicated
 //! writes, which a standby follows to become the leader's twin.
 //!
 //! One invariant: **the log is the store's own history.** Every replicated
@@ -15,9 +15,9 @@
 //! What the store tells its [`Journal`](crate::store::Journal), each inside
 //! the write's own critical section: a membership write with its row
 //! ([`Event::Member`]), a status write with the models its row serves and
-//! no row ([`Event::Status`]), an applied generation by its number
-//! ([`Event::Generation`]), and the store's take of a term, which is a
-//! position of its own ([`Event::Term`]). A standby journals that event too
+//! no row ([`Event::Status`]), an applied generation's number ([`Event::Generation`])
+//! and the store's take at its own position ([`Event::Term`]). The leader journals
+//! each changed limit ([`Event::RateLimits`]). A standby journals a term start
 //! at the place of a load row an older leader tells it. Every other entry
 //! of the store stands on one list with what rebuilds it on a standby,
 //! which a case of this module holds against the store's own file: a
@@ -44,8 +44,8 @@
 //! a cut ([`StoreCheckpoint`](crate::store::StoreCheckpoint): the rows and
 //! the log's place, as one).
 //!
-//! The stream that serves the log to a standby, the standby that follows
-//! it and the watch are later steps of the controller.
+//! The controller serves this log to a standby (`Replicate`) and to a
+//! watcher (`WatchWorkers`).
 
 #[cfg(test)]
 #[path = "../../../tests/unit/service/replication/entries.rs"]

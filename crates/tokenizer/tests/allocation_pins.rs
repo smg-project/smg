@@ -3,7 +3,8 @@
 //! inside its noise. An exact-cache hit hands out one copy of the prompt's
 //! ids; a decode step on a byte-level vocabulary allocates nothing; a decode
 //! step on a byte-fallback vocabulary allocates nothing either on its plain-piece
-//! path, the piece going from the table into the stream's buffer. Each
+//! path, the piece going from the table into the stream's buffer, nor across a
+//! byte run, its window rendered into buffers the thread keeps. Each
 //! pin states the count it reads today and what moves it, so the change that
 //! removes a copy flips the pin in the same commit. A separate executable, so
 //! it can declare the counting allocator the pins need.
@@ -18,6 +19,7 @@ use common::counting_alloc::{calls, Counting};
 use llm_tokenizer::{
     cache::L1Cache,
     chat_template::ChatTemplateParams,
+    encoders::kimi_k25_tools::encode_tools_to_typescript,
     traits::{Encoder, Encoding, PromptEncoding, Tokenizer},
     CacheConfig, CachedTokenizer, HuggingFaceTokenizer, Sequence, StopRules, StopSequenceConfig,
     StopSequenceDecoder, TiktokenTokenizer,
@@ -58,8 +60,13 @@ const LONG_PIECES: std::ops::Range<u32> = 7..12;
 /// A small sentencepiece-style vocabulary with the Llama-class decoder chain
 /// (`Replace(U+2581 -> " ")`, `ByteFallback`, `Fuse`, `Strip(" ", 1, 0)`):
 /// word pieces behind the word marker, short ones first, the byte tokens of
-/// one two-byte character, and two special tokens.
+/// a two-byte and a three-byte character, and two special tokens.
 fn byte_fallback() -> Arc<dyn Tokenizer> {
+    byte_fallback_with(&[])
+}
+
+/// [`byte_fallback`] with `extra` non-special pieces appended to its vocab.
+fn byte_fallback_with(extra: &[&str]) -> Arc<dyn Tokenizer> {
     let pieces = [
         "<unk>",
         "<s>",
@@ -75,9 +82,12 @@ fn byte_fallback() -> Arc<dyn Tokenizer> {
         "\u{2581}lazy",
         "<0xC3>",
         "<0xA9>",
+        "<0xE4>",
+        "<0xB8>",
+        "<0xAD>",
     ];
     let mut vocab = Vocab::default();
-    for (id, piece) in pieces.iter().enumerate() {
+    for (id, piece) in pieces.iter().chain(extra.iter()).enumerate() {
         vocab.insert((*piece).to_string(), id as u32);
     }
     let model = BPE::builder()
@@ -261,6 +271,155 @@ fn a_decode_step_on_a_byte_fallback_vocabulary_allocates_nothing_on_a_plain_piec
             distinct(steady)
         );
     }
+}
+
+#[test]
+fn a_decode_step_on_a_byte_fallback_vocabulary_allocates_nothing_across_a_byte_run() {
+    let tokenizer = byte_fallback();
+    // Words with the three byte tokens of `中` and the two of `é` between
+    // them: the leading bytes hold, the last closes the run, and each takes
+    // the full step that renders the window, five times in every line.
+    let line = [3, 14, 15, 16, 4, 12, 13, 6];
+    let ids: Vec<u32> = line.iter().copied().cycle().take(700).collect();
+    let mut sequence = Sequence::new(Arc::clone(&tokenizer));
+    let mut out = String::with_capacity(64);
+    let mut text = String::new();
+    let mut steps = Vec::with_capacity(ids.len());
+    for &id in &ids {
+        out.clear();
+        let (_, calls) =
+            allocations_during(|| sequence.append_token_into(id, &mut out).expect("a step"));
+        steps.push(calls);
+        text.push_str(&out);
+    }
+    assert_eq!(
+        text,
+        tokenizer.decode(&ids, false).expect("a decode"),
+        "the stream is the decode"
+    );
+    let (warm, steady) = steps.split_at(2 * line.len());
+    assert!(
+        steady.iter().all(|&calls| calls == 0),
+        "a 700-token stream through byte runs on a byte-fallback vocabulary allocated {:?} \
+         times per steady step (and {warm:?} in its first two lines): today a window step \
+         renders into buffers its thread keeps and appends its text to the stream's buffer, \
+         the new prefix copied into the one the stream keeps; a step that renders into a new \
+         string, collects a byte run into a new buffer or returns its text as a string of its \
+         own takes the held step to 2 and the closing one to 5",
+        distinct(steady)
+    );
+}
+
+#[test]
+fn a_seeded_byte_fallback_stream_keeps_bounded_state_for_100k_ids() {
+    let tokenizer = byte_fallback();
+    // 100,000-id plain-tail seed: only the 48-byte boxed stream allocates (1 call,
+    // zero copy of the seed vector), and 33 fast steps allocate nothing.
+    let plain_seed = vec![3u32; 100_000];
+    let (mut seq, ctor_calls) = allocations_during(|| {
+        Sequence::with_tokens_and_options(Arc::clone(&tokenizer), plain_seed, true)
+    });
+    assert_eq!(
+        ctor_calls, 1,
+        "a 100,000-id plain-tail seed on a byte-fallback vocabulary should allocate only the \
+         48-byte stream (1 call), never copying the seed ids"
+    );
+    let mut out = String::with_capacity(256);
+    for i in 0..33u32 {
+        let (_, step_calls) = allocations_during(|| {
+            seq.append_token_into(3 + (i % 4), &mut out)
+                .expect("a fast step")
+        });
+        assert_eq!(
+            step_calls, 0,
+            "fast step {i} after a 100,000-id plain-tail seed must allocate nothing"
+        );
+    }
+
+    // 100,000-id byte-tail seed (17 trailing byte tokens): refuses direct stream
+    // before any allocation (0 calls) and stays on Sequence's own window road.
+    let mut byte_seed = vec![3u32; 99_983];
+    byte_seed.extend([14u32, 15, 16].into_iter().cycle().take(17));
+    let (mut byte_seq, byte_ctor_calls) = allocations_during(|| {
+        Sequence::with_tokens_and_options(Arc::clone(&tokenizer), byte_seed, true)
+    });
+    assert_eq!(
+        byte_ctor_calls, 0,
+        "a 100,000-id byte-tail seed must fall straight to the window road with 0 allocations"
+    );
+    out.clear();
+    let _ = byte_seq
+        .append_token_into(16, &mut out)
+        .expect("window step completing cut UTF-8 run across seed boundary");
+    assert_eq!(out, "中中中中中中");
+}
+
+/// Finishing a byte-fallback stream with held U+FFFD or an incomplete `<0xE4>`
+/// adds zero allocations relative to `Sequence`'s window road.
+#[test]
+fn a_byte_fallback_stream_finish_moves_held_text_without_extra_copy() {
+    let direct = byte_fallback();
+    // Same vocabulary with one non-special empty piece so it stays on Sequence's
+    // own window road (`finish_unseeded_decode` returning `step.into_text()` directly).
+    let window = byte_fallback_with(&[""]);
+
+    // Warm thread-local scratch buffers so finish measures only its own work.
+    for tok in [&direct, &window] {
+        let mut warm = Sequence::new_with_options(Arc::clone(tok), true);
+        let _ = warm.append_token(13).expect("warm invalid byte");
+        assert_eq!(warm.finish().expect("warm finish"), "\u{FFFD}");
+    }
+
+    // Invalid continuation byte `<0xA9>` (id 13) withholds U+FFFD until finish:
+    // direct stream moves `step.into_text()` with the same allocation count as
+    // the window road (copying into an empty `String` adds +1 allocation).
+    let mut sd = Sequence::new_with_options(Arc::clone(&direct), true);
+    assert_eq!(sd.append_token(13).expect("direct invalid byte"), "");
+    assert!(
+        sd.token_ids().is_empty(),
+        "`direct` must take the direct stream"
+    );
+    let (d_flushed, d_calls) = allocations_during(|| sd.finish().expect("direct finish"));
+    let mut sw = Sequence::new_with_options(Arc::clone(&window), true);
+    assert_eq!(sw.append_token(13).expect("window invalid byte"), "");
+    // Only the window road keeps the held id in `token_ids()`; were `window` on
+    // the direct stream too, this pin would compare the stream with itself.
+    assert!(
+        !sw.token_ids().is_empty(),
+        "`window` must stay on Sequence's window road"
+    );
+    let (w_flushed, w_calls) = allocations_during(|| sw.finish().expect("window finish"));
+    assert_eq!(d_flushed, "\u{FFFD}");
+    assert_eq!(w_flushed, "\u{FFFD}");
+    assert_eq!(
+        d_calls, w_calls,
+        "direct finish() on held U+FFFD allocated {d_calls} times vs window's {w_calls}: moving \
+         step.into_text() must add 0 allocations above the window path"
+    );
+
+    // Incomplete UTF-8 lead `<0xE4>` (id 14) drops at finish with the same
+    // allocation count as the window road.
+    let mut d_cut = Sequence::new_with_options(Arc::clone(&direct), true);
+    assert_eq!(d_cut.append_token(14).expect("direct incomplete byte"), "");
+    assert!(
+        d_cut.token_ids().is_empty(),
+        "`direct` must take the direct stream"
+    );
+    let (d_dropped, d_cut_calls) = allocations_during(|| d_cut.finish().expect("direct cut"));
+    let mut w_cut = Sequence::new_with_options(Arc::clone(&window), true);
+    assert_eq!(w_cut.append_token(14).expect("window incomplete byte"), "");
+    assert!(
+        !w_cut.token_ids().is_empty(),
+        "`window` must stay on Sequence's window road"
+    );
+    let (w_dropped, w_cut_calls) = allocations_during(|| w_cut.finish().expect("window cut"));
+    assert_eq!(d_dropped, "");
+    assert_eq!(w_dropped, "");
+    assert_eq!(
+        d_cut_calls, w_cut_calls,
+        "direct finish() after incomplete <0xE4> allocated {d_cut_calls} times vs window's \
+         {w_cut_calls}"
+    );
 }
 
 /// A byte-level tiktoken vocabulary (one token per byte) with the four control
@@ -704,7 +863,7 @@ fn renders_of(tokenizer: &dyn Tokenizer) -> (usize, usize) {
 /// The render of an OpenAI-format template wraps every string content as a
 /// one-item part list first. On a borrowed slice that is a copy of every
 /// message; on a vector the caller hands over it happens in place, the
-/// prompt the same. Today: 187 calls against 112 for the seven messages of
+/// prompt the same. Today: 172 calls against 97 for the seven messages of
 /// a two-turn tool conversation, after a warm-up render; a copy added to
 /// either path moves its count.
 #[test]
@@ -718,7 +877,7 @@ fn an_owned_render_of_an_openai_format_template_wraps_in_place_and_copies_no_mes
     let (borrowed_calls, owned_calls) = renders_of(&tokenizer);
     assert_eq!(
         (borrowed_calls, owned_calls),
-        (187, 112),
+        (172, 97),
         "allocation calls of the borrowed and the owned render of seven messages"
     );
 }
@@ -727,7 +886,7 @@ fn an_owned_render_of_an_openai_format_template_wraps_in_place_and_copies_no_mes
 /// A borrowed slice is converted whole into maps of the template engine,
 /// every field of every message; a vector the caller hands over goes to the
 /// template as it stands, each message an object that owns its JSON and
-/// converts a field when the template reads it. Today: 86 calls against 62 for
+/// converts a field when the template reads it. Today: 63 calls against 50 for
 /// the seven messages of a two-turn tool conversation, after a warm-up
 /// render.
 #[test]
@@ -741,14 +900,14 @@ fn an_owned_render_of_a_string_format_template_converts_only_the_fields_read() {
     let (borrowed_calls, owned_calls) = renders_of(&tokenizer);
     assert_eq!(
         (borrowed_calls, owned_calls),
-        (86, 62),
+        (63, 50),
         "allocation calls of the borrowed and the owned render of seven messages"
     );
 }
 
 /// The gateway renders through the cached wrapper, whose owned entry must
 /// reach the renderer's for the in-place wrap to hold on the serving path.
-/// Today: 187 calls against 112 through the wrapper, as through the renderer.
+/// Today: 172 calls against 97 through the wrapper, as through the renderer.
 #[test]
 fn the_cached_wrappers_owned_render_wraps_in_place_as_the_renderers_does() {
     let (_dir, tokenizer) = parts_template_tokenizer();
@@ -764,7 +923,7 @@ fn the_cached_wrappers_owned_render_wraps_in_place_as_the_renderers_does() {
     let (borrowed_calls, owned_calls) = renders_of(&cached);
     assert_eq!(
         (borrowed_calls, owned_calls),
-        (187, 112),
+        (172, 97),
         "allocation calls of the borrowed and the owned render through the cached wrapper"
     );
 }
@@ -931,6 +1090,196 @@ fn the_first_step_over_a_vocabulary_no_table_reads_copies_none_of_it() {
         assert!(
             calls < TOKENS as usize / 8,
             "gap={gap} from_file={from_file}: the first step made {calls} allocator calls"
+        );
+    }
+}
+
+/// One tool whose `references` properties each name the definition `D`, an
+/// object of `fields` string properties.
+fn tools_of_references(references: usize, fields: usize) -> Vec<serde_json::Value> {
+    let definition: serde_json::Map<String, serde_json::Value> = (0..fields)
+        .map(|at| (format!("f{at}"), serde_json::json!({"type": "string"})))
+        .collect();
+    let properties: serde_json::Map<String, serde_json::Value> = (0..references)
+        .map(|at| (format!("r{at}"), serde_json::json!({"$ref": "#/$defs/D"})))
+        .collect();
+    vec![
+        serde_json::json!({"type": "function", "function": {"name": "f", "parameters": {
+            "type": "object",
+            "$defs": {"D": {"type": "object", "properties": definition}},
+            "properties": properties
+        }}}),
+    ]
+}
+
+/// A reference in a tool's schema reads its definition in place, so what 64
+/// more references allocate in the TypeScript tools text does not grow with
+/// the definition they name, which the text writes once, as its own interface.
+#[test]
+fn a_tool_schema_reference_allocates_the_same_for_a_definition_of_any_size() {
+    let more_references = |fields| {
+        let encoded = |references| {
+            let tools = tools_of_references(references, fields);
+            allocations_during(|| encode_tools_to_typescript(&tools).expect("a TypeScript text")).1
+        };
+        encoded(65) - encoded(1)
+    };
+    let (small, large) = (more_references(1), more_references(256));
+    assert!(
+        large < small + 64,
+        "64 more references made {small} allocator calls beside a definition of one field, {large} beside one of 256"
+    );
+}
+
+/// A Unigram tokenizer of the common shape whose precompiled character map
+/// has no entry: a trie of the root's block alone, each of its units naming
+/// no byte.
+fn unigram_without_map_entries() -> HuggingFaceTokenizer {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let mut units = vec![0u32; 512];
+    units[0] = 256 << 10;
+    let mut charsmap = 2048u32.to_le_bytes().to_vec();
+    charsmap.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
+    let metaspace = serde_json::json!({
+        "type": "Metaspace", "replacement": "\u{2581}", "prepend_scheme": "always", "split": true,
+    });
+    let definition = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [],
+        "normalizer": {"type": "Precompiled", "precompiled_charsmap": STANDARD.encode(charsmap)},
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [{"type": "WhitespaceSplit"}, metaspace.clone()],
+        },
+        "post_processor": null,
+        "decoder": metaspace,
+        "model": {
+            "type": "Unigram",
+            "unk_id": 0,
+            "vocab": [
+                ["<unk>", 0.0], ["\u{2581}", -2.0], ["\u{4e2d}", -3.0], ["\u{6587}", -3.0],
+                ["a", -2.0], ["b", -2.0], ["c", -2.0],
+            ],
+        },
+    });
+    let tokenizer: HfTokenizer = definition
+        .to_string()
+        .parse()
+        .expect("the definition is a tokenizer");
+    HuggingFaceTokenizer::from_tokenizer(tokenizer)
+}
+
+/// Ideographs with bytes of ASCII on each side are clusters of their own,
+/// and the encoder asks the character map for each directly, without the
+/// library's string function, which allocates a string for every stretch
+/// it reads: 64 more stretches of them add fewer than 16 allocator calls.
+/// So do kana, whose first byte is 0xE3, ideographs from U+9000, whose
+/// first byte is 0xE9, and fullwidth forms, whose first byte is 0xEF.
+#[test]
+fn ideographs_beside_ascii_are_mapped_without_the_librarys_string() {
+    let tokenizer = unigram_without_map_entries();
+    let more_stretches = |stretch: &str| {
+        let encoded = |count| {
+            let text = stretch.repeat(count);
+            let (ids, calls) = allocations_during(|| {
+                tokenizer
+                    .encode(&text, false)
+                    .expect("the tokenizer encodes")
+            });
+            assert!(
+                matches!(ids, Encoding::Plain(_)),
+                "the direct encoder encodes {stretch:?}"
+            );
+            calls
+        };
+        encoded(65) - encoded(1)
+    };
+    let joined = more_stretches("\u{4e2d}\u{301}\u{6587}abc");
+    for stretch in [
+        "\u{4e2d}\u{6587}abc",
+        "\u{304b}\u{306a}abc",
+        "\u{9580}\u{9fa0}abc",
+        "\u{ff21}\u{ff22}\u{ff23}abc",
+    ] {
+        let alone = more_stretches(stretch);
+        assert!(
+            alone < 16,
+            "64 more stretches of {stretch:?} made {alone} more allocator calls ({joined} with a mark)"
+        );
+    }
+    assert!(
+        joined >= 64,
+        "64 more stretches of an ideograph and its mark made {joined} more allocator calls"
+    );
+}
+
+/// Every stretch containing a stopping character calls the library once per
+/// stretch (`>= 64` allocator calls for 64 more stretches): inputs with no
+/// admitted character before the stop or with a single ideograph right before
+/// it go to the library whole, and inputs with an earlier admitted prefix
+/// split so `map_taken` walks the prefix and the library normalizes the tail.
+/// Stretches whose characters are all admitted (two-byte Latin, Greek,
+/// Cyrillic, Hebrew, Arabic, General Punctuation quotes/dashes, CJK and line
+/// feeds) are walked whole with zero library calls (`< 16` calls).
+#[test]
+fn stopping_classes_go_to_the_library_and_cjk_stretches_walk_whole() {
+    let tokenizer = unigram_without_map_entries();
+    let more_stretches = |stretch: &str| {
+        let encoded = |count| {
+            let text = stretch.repeat(count);
+            let (ids, calls) = allocations_during(|| {
+                tokenizer
+                    .encode(&text, false)
+                    .expect("the tokenizer encodes")
+            });
+            assert!(
+                matches!(ids, Encoding::Plain(_)),
+                "the direct encoder encodes {stretch:?}"
+            );
+            calls
+        };
+        encoded(65) - encoded(1)
+    };
+    for stretch in [
+        "abc\u{301} ",
+        "abc\u{e01} ",
+        "abc\u{200d} ",
+        "abc\u{302a} ",
+        "abc\u{3099} ",
+        "abc\u{4dc0} ",
+        "abc\u{d55c} ",
+        "abc\u{fe0f} ",
+        "abc\u{ff71} ",
+        "abc\u{1f600} ",
+        "abc\r ",
+        "\u{4e2d}\u{d55c}abc",
+        "\u{4e2d}\u{6587}\u{d55c}abc",
+    ] {
+        let calls = more_stretches(stretch);
+        assert!(
+            calls >= 64,
+            "64 more stretches of {stretch:?} made {calls} more allocator calls"
+        );
+    }
+    for stretch in [
+        "abc\u{e9} ",
+        "abc\u{2014} ",
+        "abc\u{201c}\u{4e2d}\u{201d} ",
+        "abc\u{43f}\u{440}\u{438}\u{432}\u{435}\u{442} ",
+        "abc\u{3b1}\u{3b2}\u{5d0}\u{627} ",
+        "\u{4e2d}\u{e9}abc",
+        "\u{4e2d}\u{6587}\u{e9}abc",
+        "\u{4e2d}\n\u{6587}abc",
+        "\u{3400}\u{4dbf}abc",
+        "\u{f900}\u{faff}abc",
+        "\u{3000}\u{303f}\u{31f0}abc",
+    ] {
+        let calls = more_stretches(stretch);
+        assert!(
+            calls < 16,
+            "64 more stretches of {stretch:?} made {calls} more allocator calls"
         );
     }
 }

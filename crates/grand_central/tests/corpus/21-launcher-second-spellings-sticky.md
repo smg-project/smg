@@ -32,15 +32,17 @@ profiles:
       - least-load
     pick:
       best: { sample: 16 }
+sessions:
+  sticky:
+    sticky_header: x-smg-routing-key
+    headers: [x-smg-routing-key]
+    ttl_s: 600
+    sweep_s: 90
+    assignment: delegate
+    inflight_cap: 2
+    issue_session_id: false
 bindings:
   - match: { model: "*" }
     profile: cache_aware
-    sessions:
-      sticky_header: x-smg-routing-key
-      headers: [x-smg-routing-key]
-      ttl_s: 600
-      sweep_s: 90
-      assignment: delegate
-      inflight_cap: 2
-      issue_session_id: false
+    sessions: sticky
 ```

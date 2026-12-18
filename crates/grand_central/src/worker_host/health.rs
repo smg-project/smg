@@ -1,48 +1,14 @@
-//! The worker health sink of a replica that keeps its workers in the store:
-//! a worker object's status leads, and the store is told it.
+//! The registry judges probes on the object under its mutation lock. `Objects::tell_status`
+//! takes that lock again to report the current status. Readers may see a probe's move between
+//! turns even if it is rolled back. Registry subscribers hear both moves in that case.
 //!
-//! A probe's outcome goes to the registry's own state machine, which counts
-//! on the object and moves its status under the object's mutation lock. The
-//! adapter then tells the store the status that stands
-//! ([`Objects::tell_status`]). A connect signal is the holder's
-//! ([`Objects::connect`]): ready at once, unless the object drains or is
-//! ready. No status is decided over the store's row.
+//! A refused status write makes the outcome stale. Under the same lock, restore the object's
+//! status from the row at its build revision because a new leader may have changed that status.
+//! Without such a row, restore the previous status only if the object still holds the probe's
+//! change. A missing or replaced object cannot be rolled back here. See `Objects::status_under`.
 //!
-//! A probe that passes can leave another KV transfer engine id in force on
-//! its object: the health loop reads the id again of an engine that came
-//! back. Ahead of the verdict, the adapter has the row written again where
-//! the id left the one the object was built with
-//! ([`Objects::tell_engine_id`]), under its term. It hands the verdict on
-//! over the object that write laid. So the store's log tells the row with
-//! the id ahead of the status the same probe gives: a follower of the log
-//! lays the object built with that id, then reads it ready. A leader that
-//! ends between the two writes leaves a row that is not ready yet, under
-//! the engine's own id. Where the store takes no write of an id that
-//! moved, the outcome answers as a stale one, and the next probe that
-//! passes asks again.
-//!
-//! The adapter reads the lead before it hands a verdict on. The tell reads
-//! it again under the object's mutation lock, and the store asks it once
-//! more behind its own lock, as an admitted apply asks its own: a term that
-//! ended while a write waited there writes nothing.
-//!
-//! A move the store takes no word of is taken back by the tell itself: in
-//! the turn of the object's lock where the store refused it, the object
-//! takes the status its row holds, and the outcome answers as a stale
-//! one. The row's status, not the one the probe saw the object leave: a
-//! new leader's told status can have landed since the move. Where no row
-//! stands for the object, it takes back the status it left. So a verdict
-//! moves the object and its row, or neither. The registry's
-//! state machine moves the object in its own turn of the lock, so between
-//! that turn and the tell a reader of the object can see the status that
-//! is taken back, and the registry's subscribers hear both moves.
-//!
-//! The store guards a write by the row's id and revision, and a row's id is
-//! its key and incarnation. A URL's next life under another incarnation is
-//! another row: a status of the earlier life's object finds no row under
-//! the id it names and writes nothing. So the guard tells lives apart where
-//! the host numbers each life apart, as a registration door does with
-//! [`life`](crate::store::membership::life).
+//! The store checks row id and revision. Hosts must give successive lives at the same key
+//! distinct incarnations to keep a previous object's status out of a new row.
 
 use std::sync::Arc;
 
@@ -55,7 +21,12 @@ use smg_worker::{
 use super::{Lead, Objects};
 use crate::store::MemoryStore;
 
-/// The health sink for a replica that keeps its workers in the store.
+/// A replica's health sink. An accepted connect makes the object ready unless already ready
+/// or draining. A passing probe may refresh the KV transfer engine id after recovery. Write
+/// a changed, nonempty id under the term before judging the probe on the rebuilt object. Followers
+/// must see that id before any status from the probe. If leadership ends between writes,
+/// the id stands without the probe's status. If the id write fails, the outcome is stale
+/// and the next passing probe retries.
 pub struct HealthAdapter<G> {
     objects: Arc<Objects<G>>,
     store: Arc<MemoryStore>,
@@ -64,10 +35,8 @@ pub struct HealthAdapter<G> {
 }
 
 impl<G: Generation> HealthAdapter<G> {
-    /// An adapter for `term`. Each call checks that `lead` still names it
-    /// before it hands a verdict on. A status is told under the object's
-    /// lock where `lead` names the term still, and the store asks it once
-    /// more behind its own.
+    /// Check `lead` before passing on a verdict and again under the object and store locks.
+    /// A term that ends while the write waits cannot publish the status.
     pub fn new(
         objects: Arc<Objects<G>>,
         store: Arc<MemoryStore>,
@@ -86,8 +55,6 @@ impl<G: Generation> HealthAdapter<G> {
         self.lead.term() == Some(self.term)
     }
 
-    /// The registry's state machine judges the probe over the object, and
-    /// a move is told to the store.
     fn judged(
         &self,
         worker_id: &ObjectId,
@@ -107,21 +74,11 @@ impl<G: Generation> HealthAdapter<G> {
         if told.stands().is_some() {
             return answer;
         }
-        // The store took no word of the move: its term ended, the row
-        // left the revision the object was built from, or the holder
-        // laid no such object. The tell took the move back, to the
-        // status the object's row holds or, where none stands, to the
-        // one it left. The outcome is stale.
         ProbeAnswer::Stale
     }
 }
 
 impl<G: Generation> HealthSink for HealthAdapter<G> {
-    /// The registry's state machine judges the probe over the object, and
-    /// a move is told to the store. Ahead of it, a probe that passed has
-    /// the row written again where the engine id in force on the object
-    /// moved, and is judged over the object that write laid: the store's
-    /// log tells the row with the id, then the status.
     fn probe_outcome(
         &self,
         worker_id: &ObjectId,
@@ -139,7 +96,6 @@ impl<G: Generation> HealthSink for HealthAdapter<G> {
             Some(revision)
         };
         let Some(built) = judged_at else {
-            // The id moved and no row took it: the outcome is not told.
             return ProbeAnswer::Stale;
         };
         self.judged(worker_id, passed, built, launched)

@@ -1,0 +1,77 @@
+name: API Review Approval
+
+on:
+  workflow_run:
+    workflows: [API Review Events]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pull_request:
+        description: Pull request number to reevaluate
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  resolve:
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name != 'workflow_run' ||
+        (github.event.workflow_run.conclusion != 'skipped' && github.event.workflow_run.conclusion != 'cancelled'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      pulls: ${{ steps.pulls.outputs.result }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/api_review.cjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/github-script@v9
+        id: pulls
+        with:
+          script: |
+            const numbers = await require('./scripts/api_review.cjs').pullNumbers({github, context});
+            return await Promise.all(numbers.map(async number => {
+              const {data: pr} = await github.rest.pulls.get({...context.repo, pull_number: number});
+              return {number, sha: pr.head.sha};
+            }));
+
+  review:
+    needs: resolve
+    if: needs.resolve.outputs.pulls != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.resolve.outputs.pulls) }}
+    concurrency:
+      group: api-review-${{ matrix.sha }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      checks: write
+    steps:
+      # github.sha is the trusted default-branch revision, never the PR head.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/api_review.cjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/github-script@v9
+        env:
+          PR_NUMBER: ${{ matrix.number }}
+          EXPECTED_HEAD: ${{ matrix.sha }}
+        with:
+          script: |
+            await require('./scripts/api_review.cjs').evaluate(
+              {github, context, core}, Number(process.env.PR_NUMBER), process.env.EXPECTED_HEAD);

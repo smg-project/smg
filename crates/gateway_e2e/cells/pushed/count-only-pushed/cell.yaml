@@ -1,0 +1,33 @@
+shows: A count-only admission over a load limit a gRPC worker's pushed reports fill serves every request and counts each as would-hold.
+
+workers:
+  - name: a
+    wire: grpc
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send: { as: prime, headers: { x-smg-priority: bulk } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 1 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+  - state_load: { worker: a, load: { num_running_reqs: 1 } }
+  - until:
+      report_read: { worker: a, running: 1 }
+  # Counted and full, 1 - 1; with no worker counted the use alone reads 1.
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="gate"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  - send: { as: over, count: 5 }
+
+expect:
+  - answers: { of: prime, status: 200 }
+  - answers: { of: over, status: 200, worker: { a: 5 } }
+  - received: { a: 6 }
+  # Each of the five finds the worker full; under enforce each would be held.
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: would-hold }
+      is: 5

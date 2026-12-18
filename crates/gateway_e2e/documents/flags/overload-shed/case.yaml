@@ -1,0 +1,16 @@
+kind: printed
+flags:
+  - --policy
+  - round_robin
+  - --worker-overload-shed
+expected: spec.yaml
+decisions:
+  workers:
+    - name: busy-a
+      load: { num_running_reqs: 1, num_waiting_reqs: 10, token_usage: 0.9 }
+    - name: busy-b
+      load: { num_running_reqs: 1, num_waiting_reqs: 10, token_usage: 0.9 }
+  requests:
+    - count: 3
+      status: 503
+      error_code: worker_overload_protection_shed

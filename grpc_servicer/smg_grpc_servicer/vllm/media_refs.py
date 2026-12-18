@@ -20,7 +20,7 @@ FETCHABLE_MODALITIES = tuple(_MODALITY_NAMES.values())
 BASE_SCHEMES = ("http", "https", "data")
 
 # Per-item hints a `MediaRef` may carry; this servicer's processors apply none.
-_ITEM_HINTS = ("max_long_side_pixel", "fps")
+_ITEM_HINTS = ("max_long_side_pixel", "fps", "detail")
 
 
 @dataclass(frozen=True)

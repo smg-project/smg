@@ -288,22 +288,23 @@ async fn through_the_door(
     door: &mut GrandCentralClient<Channel>,
     engine: SocketAddr,
 ) -> Result<u64, String> {
-    let ask = proto::RegisterWorkerRequest {
-        spec: Some(proto::WorkerSpec {
-            url: format!("http://{engine}"),
-            wire: proto::WireMode::Grpc as i32,
-            role: proto::Role::Single as i32,
-            runtime: "vllm".to_owned(),
-            models: vec![MODEL.to_owned()],
-            health_policy: Some(proto::HealthPolicy {
-                disabled: true,
-                ..Default::default()
-            }),
-            ..Default::default()
-        }),
-        mode: Mode::Add as i32,
-        wait_ready: false,
-    };
+    let mut ask = proto::RegisterWorkerRequest::default();
+    ask.spec = Some({
+        let mut worker_spec = proto::WorkerSpec::default();
+        worker_spec.url = format!("http://{engine}");
+        worker_spec.wire = proto::WireMode::Grpc as i32;
+        worker_spec.role = proto::Role::Single as i32;
+        "vllm".clone_into(&mut worker_spec.runtime);
+        worker_spec.models = vec![MODEL.to_owned()];
+        worker_spec.health_policy = Some({
+            let mut health_policy = proto::HealthPolicy::default();
+            health_policy.disabled = true;
+            health_policy
+        });
+        worker_spec
+    });
+    ask.mode = Mode::Add as i32;
+    ask.wait_ready = false;
     let deadline = Instant::now() + BOUND;
     loop {
         match door.register_worker(stating(OPERATOR, ask.clone())).await {
@@ -460,15 +461,17 @@ async fn the_started_binary_decides_by_its_document_over_the_fleet_its_door_was_
     // Every answer names the filled worker first, whatever its seed.
     for ask in 0..ASKS {
         let answer = gateway
-            .decide(proto::DecideRequest {
-                request_id: vec![ask],
-                facts: Some(proto::RequestFacts {
-                    model: MODEL.to_owned(),
-                    seed: u64::from(ask),
-                    budget_micros: 5_000_000,
-                    ..Default::default()
-                }),
-                ..Default::default()
+            .decide({
+                let mut decide_request = proto::DecideRequest::default();
+                decide_request.request_id = vec![ask];
+                decide_request.facts = Some({
+                    let mut request_facts = proto::RequestFacts::default();
+                    request_facts.model = MODEL.to_owned();
+                    request_facts.seed = u64::from(ask);
+                    request_facts.budget_micros = 5_000_000;
+                    request_facts
+                });
+                decide_request
             })
             .await
             .expect("the controller answers the ask");

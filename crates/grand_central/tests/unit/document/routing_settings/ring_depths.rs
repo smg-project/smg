@@ -96,12 +96,10 @@ fn refused_beside(blocks: usize) -> String {
     )
 }
 
-/// A prefix ring counts its key in the size another binding's policy
-/// names where its depth ends on a whole block of that size: a depth of
-/// 256 tokens beside blocks of 8, 32 or 64. Each of the ten settings then
-/// says the document of both families under that size, a gateway's check
-/// takes it, and a single request has its side. The key of a prompt that
-/// reaches the depth ends at the depth, as it does in blocks of 16.
+/// A prefix ring counts its key in the size another binding's policy names
+/// where its depth ends on a whole block of that size (256 tokens: blocks of 8,
+/// 32 or 64). The key of a prompt that reaches the depth then ends at the
+/// depth, as in blocks of 16.
 #[test]
 fn a_ring_counts_in_a_named_size_its_depth_ends_on() {
     for blocks in [8, 32, 64] {
@@ -123,17 +121,16 @@ fn a_ring_counts_in_a_named_size_its_depth_ends_on() {
             );
             let applied = validated(&both).unwrap_or_else(|refusal| panic!("{named}: {refusal}"));
             let place = applied.engine().place_for("", Phase::Single);
-            assert_ne!(place, Place::NoSide, "{named}");
+            assert_ne!(place, Place::Unbound, "{named}");
         }
     }
 }
 
-/// A size that would end the ring's key short of its depth leaves the
-/// family out, as it did, and the refusal says why: blocks of 48, 96 or
-/// 100 under a depth of 256 tokens, and blocks of 512, which the depth
-/// holds none of. The mode's own document stands. A gateway's check takes it
-/// where the depth holds a block of the size: a pair with the ring on one
-/// side counts it in the other side's size, as it did.
+/// A size that would end the ring's key short of its depth (blocks of 48, 96 or
+/// 100 under a depth of 256, and blocks of 512, which the depth holds none of)
+/// leaves the family out, and the refusal says why. The mode's own document
+/// stands; the check takes it where the depth holds a block of the size: a pair
+/// with the ring on one side counts it in the other side's size.
 #[test]
 fn a_size_a_rings_depth_does_not_end_on_leaves_a_family_out_as_it_did() {
     for blocks in [48, 96, 100, 512] {
@@ -154,17 +151,12 @@ fn a_size_a_rings_depth_does_not_end_on_leaves_a_family_out_as_it_did() {
     }
 }
 
-/// The ring's depths are the ones a gateway's check reads: its own and
-/// each of the view's boundaries, each one whole block at least and no
-/// more blocks than a request carries. Under a size that holds them all
-/// the ring's key ends at its whole depth: a depth of 100 tokens beside
-/// blocks of 20 is keyed through 100 tokens, where blocks of 16 keyed it
-/// through 96. A size that fails one of them is refused in the one
-/// sentence: no block of 32 ends on a depth or a boundary of 100, and a
-/// depth of 4096 holds more blocks of 8 than a request carries. A ring of
-/// 8 tokens beside blocks of 8 holds a block, and none of 16: its pair's
-/// own document names blocks of 8 for it, and the document of both
-/// families counts it in the same size.
+/// The ring's depths are the ones the check reads: its own and each of the
+/// view's boundaries, each one whole block at least and at most the blocks a
+/// request carries. Under a size that holds them all the ring's key ends at its
+/// whole depth (100 tokens beside blocks of 20 are keyed through 100, where
+/// blocks of 16 key them through 96). A size that fails one is refused in the
+/// one sentence. A ring of 8 tokens holds a block of 8 and none of 16.
 #[test]
 fn a_named_size_holds_every_depth_a_gateways_check_reads() {
     let beside = |depth: usize, boundaries: &[usize], blocks: usize| RoutingSettings {
@@ -220,10 +212,9 @@ fn a_named_size_holds_every_depth_a_gateways_check_reads() {
     assert_eq!(validated(&both).err(), None);
 }
 
-/// A label's ring is held as a ring of the settings is: beside a size its
-/// depth ends on it counts in that size, and its model's binding stands
-/// ahead of the settings' own. Beside any other size the label is refused
-/// by its name, as it was.
+/// A label's ring is held as a ring of the settings is: beside a size its depth
+/// ends on it counts in that size, and its model's binding stands ahead of the
+/// settings' own. Beside any other size the label is refused by its name.
 #[test]
 fn a_labels_ring_counts_in_a_named_size_its_depth_ends_on() {
     for blocks in [8, 32, 64] {

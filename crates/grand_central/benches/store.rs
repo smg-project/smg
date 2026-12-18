@@ -51,6 +51,7 @@ fn populated() -> (MemoryStore, Vec<WorkerId>) {
                 id,
                 facts,
                 status: WorkerStatus::Pending,
+                overloaded: false,
                 revision: 1,
                 admitted_at: now,
                 maker: Registrant::Control,

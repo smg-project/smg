@@ -1,5 +1,4 @@
-//! The cases of a keyed request's decision in a gateway's own process: each
-//! asked through the engine's own entry, over a list of worker objects.
+//! Keyed decisions through the gateway's in-process engine over worker objects.
 
 use std::{
     cell::OnceCell,
@@ -36,12 +35,10 @@ use crate::{
 
 const MODEL: &str = "model-a";
 
-/// The engine of a stock document.
 fn preset(name: &str) -> InProcess {
     InProcess::new(stock(name, 1))
 }
 
-/// The stock document `name` as applied under the generation `number`.
 fn stock(name: &str, number: u64) -> AppliedSpec {
     let mut document = PolicySpec::preset(name).expect("a built-in preset");
     document.generation = number;
@@ -54,7 +51,6 @@ fn pool(workers: usize) -> Arc<[Arc<dyn Worker>]> {
         .collect()
 }
 
-/// A request stated ahead, with the list its host hands for it.
 struct Asks<'a> {
     request: Request<'a>,
     members: &'a PublishedList,
@@ -76,8 +72,7 @@ impl LendsLists for Asks<'_> {
     }
 }
 
-/// A request of the session key `key`, with no key where it is `0`, over
-/// `members`.
+/// A zero hash means no session key.
 fn keyed(key: u64, members: &PublishedList) -> Asks<'_> {
     Asks {
         request: Request {
@@ -100,7 +95,6 @@ fn decided(engine: &InProcess, asks: &Asks<'_>) -> DecideOutcome {
     whole.expect("a whole decision").0
 }
 
-/// The workers a decision names, in its order, by place and by id.
 fn targets(decision: &Decision) -> Vec<(u32, WorkerId)> {
     let pick = decision.pick().expect("a pick");
     pick.targets
@@ -119,20 +113,12 @@ fn served(worker: WorkerId) -> Outcome {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     }
 }
 
-/// Under the stock ring a keyed request over a list of worker objects goes
-/// to the workers its caller's ring reaches from where the caller says the
-/// key stands, in the ring's order: each worker the ring names by address
-/// is found in the list. A worker that is not ready passes the key on. No
-/// pass over the list runs: the decision writes the records of the workers
-/// its key reaches and of no other.
-///
-/// The gateway's own policy takes the first eligible worker its ring
-/// reaches from the key (`model_gateway/src/policies/consistent_hashing.rs`,
-/// lines 99 to 115 at 882be6f4f): where that ring is the one lent, the
-/// first worker named here.
+/// On the same lent ring, the first stock target matches the gateway's first eligible worker.
+/// Skip unready workers in ring order and write records only for workers reached from the key.
 #[test]
 fn a_rings_keyed_request_goes_to_the_workers_its_callers_ring_reaches() {
     let engine = preset("consistent_hashing");
@@ -148,7 +134,6 @@ fn a_rings_keyed_request_goes_to_the_workers_its_callers_ring_reaches() {
     };
     let mut asks = keyed(9, &members);
     asks.request.facts.ring = Some(&ring);
-    // Two workers along the ring's order.
     asks.request.facts.ring_positions = &[10];
     assert_eq!(places(&asks), [7, 0, 3, 6]);
     list[7].set_status(WorkerStatus::NotReady);
@@ -156,11 +141,8 @@ fn a_rings_keyed_request_goes_to_the_workers_its_callers_ring_reaches() {
     assert_eq!(places(&asks), [0, 6, 1, 4]);
 }
 
-/// A caller with no ring of the model's workers yet lends an empty one, and
-/// the key goes to the ready worker at its position modulo their count, in
-/// the list's order: what that caller's own policy answers with no ring
-/// (`model_gateway/src/policies/consistent_hashing.rs`, lines 124 to 140 at
-/// 882be6f4f).
+/// The empty lent ring models the gateway's no-ring fallback here. Index ready workers in
+/// list order by key position modulo their count.
 #[test]
 fn a_key_an_empty_lent_ring_places_goes_to_the_ready_worker_at_its_position() {
     let engine = preset("consistent_hashing");
@@ -172,20 +154,15 @@ fn a_key_an_empty_lent_ring_places_goes_to_the_ready_worker_at_its_position() {
     asks.request.facts.ring_positions = &[13];
     let first = |asks: &Asks<'_>| targets(&decided(&engine, asks).decision)[0].0;
     assert_eq!(first(&asks), 5);
-    // Seven are ready, and the seventh of them stands at place 7.
     list[2].set_status(WorkerStatus::NotReady);
     assert_eq!(first(&asks), 7);
 }
 
-/// A request as a caller that keeps a ring makes it: its keys read from
-/// its headers by the document's sources, with where the key stands on the
-/// ring the caller lends.
 struct Derives<'a> {
     headers: &'a [(&'a str, &'a [u8])],
     ring: &'a InOrder,
     members: &'a PublishedList,
-    /// Where the key stands, found while the request is made and kept
-    /// here: the request's facts borrow it for as long as it stands.
+    /// Request facts borrow the ring position computed in `make`.
     position: OnceCell<u64>,
 }
 
@@ -227,16 +204,8 @@ impl LendsLists for Derives<'_> {
     }
 }
 
-/// A request's headers place it on the ring its caller lends: under the
-/// stock ring its routing key, and with none its client's address, is read
-/// by the document's sources with where its text stands on that ring, and
-/// the request goes to the workers the ring reaches from there. A request
-/// that carries neither states no place, and is placed all the same.
-///
-/// The gateway's own policy takes the two in that order, behind a worker
-/// the request names, and draws for a request with neither
-/// (`model_gateway/src/policies/consistent_hashing.rs`, lines 189 to 241 at
-/// 882be6f4f).
+/// The stock ring tries routing key before client address. The gateway checks a named worker
+/// first and draws if none of these sources applies. Here no headers means no ring position.
 #[test]
 fn a_requests_headers_place_it_on_the_ring_its_caller_lends() {
     let engine = preset("consistent_hashing");
@@ -244,7 +213,6 @@ fn a_requests_headers_place_it_on_the_ring_its_caller_lends() {
     let members = PublishedList::new(Arc::clone(&list));
     let order = [6, 1, 4, 0, 7, 2, 5, 3];
     let ring = InOrder(order.iter().map(|&at| list[at].url().to_owned()).collect());
-    // The four workers the ring reaches from where `text` stands on it.
     let reached = |text: &str| -> Vec<u32> {
         let from = (ring.position(text) % 8) as usize;
         let around = order.iter().cycle().skip(from).take(4);
@@ -278,17 +246,8 @@ fn a_requests_headers_place_it_on_the_ring_its_caller_lends() {
     );
 }
 
-/// Under either stock ring document a keyed request over a list of worker
-/// objects is placed by the ring stage's own ring, and its host builds
-/// nothing for it: a key names the same workers in the same order whatever
-/// its request's seed, and the keys of a list do not all go to one worker.
-///
-/// The gateway's own policies keep a key on one worker too, the first
-/// eligible one their ring reaches from the key
-/// (`model_gateway/src/policies/consistent_hashing.rs`, lines 99 to 115 at
-/// 882be6f4f, and `prefix_hash.rs`, lines 291 to 315). The stage's own ring
-/// is another ring than theirs: which worker a key takes here is not the
-/// worker it takes there.
+/// For these keyed requests both gateway policies take the first eligible worker reached from
+/// the key. The stage builds a different ring, so the owner can differ from the gateway's.
 #[test]
 fn a_rings_keyed_request_keeps_its_keys_workers_whatever_its_seed() {
     for ring in ["consistent_hashing", "prefix_hash"] {
@@ -314,15 +273,8 @@ fn a_rings_keyed_request_keeps_its_keys_workers_whatever_its_seed() {
     }
 }
 
-/// A key keeps its worker over that worker's overload thresholds among
-/// regular workers alone. Over a list of prefill workers the owner over its
-/// thresholds passes the key to the next worker its ring reaches: on the
-/// ring its caller lends, where the key's rows alone are read, and on the
-/// stage's own ring, where the whole decision answers.
-///
-/// The gateway's own placement lifts the overload veto for a key where
-/// every candidate is a regular worker (`select_pass` in
-/// `model_gateway/src/routers/common/placement.rs`).
+/// As in the gateway's `select_pass`, only an all-regular candidate set lifts the keyed
+/// overload veto. Here the lent ring reads just the key's rows. The stage ring uses a full pass.
 #[test]
 fn a_key_over_prefill_workers_passes_an_owner_over_its_thresholds() {
     let engine = preset("consistent_hashing");
@@ -356,13 +308,6 @@ fn a_key_over_prefill_workers_passes_an_owner_over_its_thresholds() {
     }
 }
 
-/// A list of decode workers and a list of encode workers pass the key on as
-/// a list of prefill workers does: every role but the regular one counts,
-/// on the ring the caller lends and on the stage's own.
-///
-/// The gateway's own placement lifts the overload veto for a key only
-/// where every candidate's type is the regular one (`select_pass`, at main
-/// `450084124`, `model_gateway/src/routers/common/placement.rs:1337`).
 #[test]
 fn a_key_over_decode_or_encode_workers_passes_an_owner_over_its_thresholds() {
     for role in [WorkerType::Decode, WorkerType::Encode] {
@@ -398,16 +343,8 @@ fn a_key_over_decode_or_encode_workers_passes_an_owner_over_its_thresholds() {
     }
 }
 
-/// A worker that leaves a list stays a member of the ring stage's own ring
-/// until its host says it is gone ([`InProcess::forget`]): a list
-/// published without it tells that ring nothing. It changes no answer:
-/// over the list without that worker every key names the workers an engine
-/// that never saw the worker names.
-///
-/// The gateway's own policy walks a ring kept from another membership past
-/// a worker its list holds no more
-/// (`model_gateway/src/policies/consistent_hashing.rs`, lines 99 to 121 at
-/// 882be6f4f): no other key moves there either.
+/// Until `InProcess::forget`, the stage ring retains departed workers. Like the gateway,
+/// it must skip addresses missing from the current list without moving unrelated keys.
 #[test]
 fn a_worker_that_left_its_list_moves_no_other_key() {
     for ring in ["consistent_hashing", "prefix_hash"] {
@@ -416,12 +353,10 @@ fn a_worker_that_left_its_list_moves_no_other_key() {
             let members = PublishedList::new(Arc::clone(list));
             targets(&decided(engine, &keyed(key, &members)).decision)
         };
-        // The stage's ring learns all eight workers.
         let whole = pool(8);
         for key in 1..=64 {
             named(&seen, &whole, key);
         }
-        // The fourth leaves: the list of the seven others.
         let others = whole.iter().enumerate().filter(|&(at, _)| at != 3);
         let rest: Arc<[Arc<dyn Worker>]> = others.map(|(_, worker)| Arc::clone(worker)).collect();
         for key in 1..=64 {
@@ -431,11 +366,8 @@ fn a_worker_that_left_its_list_moves_no_other_key() {
     }
 }
 
-/// Under the stock sessions rule a key's first request is placed by the
-/// whole pass, and its dispatch makes the key's pin in the engine's session
-/// table. The key's next request follows that pin by one worker's record,
-/// with no pass over the list. A pinned worker that is not ready gives the
-/// key back to the whole pass, which places it anew.
+/// The stock rule uses a full pass for a new key or an unready pin. Following a ready pin
+/// reads just that worker's record.
 #[test]
 fn a_sessions_pin_is_made_at_the_dispatch_and_followed_with_no_pass_over_the_list() {
     let engine = preset("manual");
@@ -463,7 +395,6 @@ fn a_sessions_pin_is_made_at_the_dispatch_and_followed_with_no_pass_over_the_lis
         assert_eq!(targets(&followed), [(pinned.position, pinned.id)]);
         assert!(pick.trace.drew_first(), "no pass over the list ran");
     }
-    // Another key holds no pin: the whole pass places it.
     let other = decided(&engine, &keyed(42, &members)).decision;
     assert!(!other.pick().expect("a pick").trace.drew_first());
 
@@ -477,10 +408,90 @@ fn a_sessions_pin_is_made_at_the_dispatch_and_followed_with_no_pass_over_the_lis
     assert!(pick.targets.iter().all(|target| target.id != pinned.id));
 }
 
-/// A session's pin stands across a new document: the session table is the
-/// engine's, and the document put in force reads and writes it. A key
-/// pinned under one document follows its pin under the next, by one
-/// worker's record.
+/// Both prompt lengths derive the key from the same header. Pins belong to a key within
+/// a model, so switching bindings must preserve the pin.
+#[test]
+fn a_maker_that_reads_by_the_model_keeps_a_session_on_its_worker_under_two_bindings() {
+    struct ByModel<'a> {
+        talk: &'a [u8],
+        tokens: u32,
+        members: &'a PublishedList,
+    }
+
+    impl RequestMaker for ByModel<'_> {
+        fn model(&self) -> &str {
+            MODEL
+        }
+
+        fn make<'w>(&'w self, spec: &'w AppliedSpec) -> Request<'w> {
+            let sources = spec.key_sources_for(MODEL, Phase::Single);
+            let header = |name: &str| (name == "x-talk").then_some(self.talk);
+            let sources = sources.expect("the model's one key");
+            let keys = sources.derive_keys(header, None, None);
+            Request {
+                id: b"request",
+                facts: RequestFacts {
+                    model: MODEL,
+                    prompt_tokens: self.tokens,
+                    session_key: keys.session.map_or(Identity::NONE, |key| key.key),
+                    ..RequestFacts::default()
+                },
+                constraints: Constraints::default(),
+            }
+        }
+    }
+
+    impl LendsLists for ByModel<'_> {
+        fn workers(&self) -> WorkerLists<'_> {
+            WorkerLists::Single(self.members.lent())
+        }
+    }
+
+    let document: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"]},
+            "profiles":{"p":{"filter":["healthy"],"pick":"random"}},
+            "sessions":{"sticky":{"sticky_header":"x-talk"}},
+            "bindings":[
+                {"match":{"model":"model-a","prompt_tokens":{"min":8}},"profile":"p",
+                 "sessions":"sticky"},
+                {"match":{"model":"model-a"},"profile":"p",
+                 "sessions":"sticky"}]}"#,
+    )
+    .expect("a well-formed document");
+    let applied = AppliedSpec::validate(&document);
+    let engine = InProcess::new(applied.expect("the stock table takes one key"));
+    let list = pool(16);
+    let members = PublishedList::new(Arc::clone(&list));
+    let asks = |talk: &'static [u8], tokens| ByModel {
+        talk,
+        tokens,
+        members: &members,
+    };
+    let now = Instant::now();
+    let long = asks(b"s-1", 8);
+    let mut first =
+        DecisionGuard::decide_under(&engine, GatewayId::LOCAL, &long, now).expect("a decision");
+    let placed = *first.decision().pick().expect("a pick");
+    assert!(matches!(placed.session_verdict, SessionVerdict::Claimed(_)));
+    let pinned = first.take(0).expect("the first target");
+    first.dispatched(now);
+    first.completed(&served(pinned.id), now);
+    drop(first);
+
+    let verdict = |talk: &'static [u8], tokens| {
+        let decided = engine.decide_under(GatewayId::LOCAL, &asks(talk, tokens), Instant::now());
+        let whole = decided.expect("an answer").whole().expect("whole").0;
+        let pick = *whole.decision.pick().expect("a pick");
+        (pick.session_verdict, targets(&whole.decision))
+    };
+    for tokens in [4, 8] {
+        let followed = (SessionVerdict::Pinned, vec![(pinned.position, pinned.id)]);
+        assert_eq!(verdict(b"s-1", tokens), followed, "{tokens} tokens");
+    }
+    let (other, _) = verdict(b"s-2", 4);
+    assert!(matches!(other, SessionVerdict::Claimed(_)), "{other:?}");
+}
+
 #[test]
 fn a_sessions_pin_stands_across_a_new_document() {
     let engine = preset("manual");
@@ -504,10 +515,7 @@ fn a_sessions_pin_stands_across_a_new_document() {
     assert_eq!(targets(&followed), [(pinned.position, pinned.id)]);
 }
 
-/// A dispatch said behind a new document, for a decision the document
-/// before made, is told to the session table: the table is the engine's,
-/// and it heard that decision's claim. The key follows its pin under the
-/// new document, whose profile has another text: it kept no stage.
+/// Even without stage reuse, dispatch must reach the engine table that recorded the claim.
 #[test]
 fn a_dispatch_said_behind_a_new_document_pins_its_session() {
     let engine = preset("manual");
@@ -536,10 +544,7 @@ fn a_dispatch_said_behind_a_new_document_pins_its_session() {
     assert_eq!(targets(&followed), [(sent_to.position, sent_to.id)]);
 }
 
-/// The engine with a decision of the key `41` held under its first
-/// document, and a second document in force whose profile has another
-/// text: it kept no stage. What the held decision says from here on is a
-/// word of an older request.
+/// Reversing the filters prevents stage reuse while the decision for key 41 is outstanding.
 fn held_behind_a_new_document<'e>(
     engine: &'e InProcess,
     members: &PublishedList,
@@ -557,11 +562,7 @@ fn held_behind_a_new_document<'e>(
     first
 }
 
-/// A dispatch said behind a new document on the decision's second target
-/// reaches the engine's session table: the claim the decision made on its
-/// first target is withdrawn there, and the worker the request went to is
-/// pinned. The key's next request follows the second target. A table of
-/// the older stages' own would leave the key on the first.
+/// Updating only the old stages would leave the first target claimed after dispatch to the second.
 #[test]
 fn a_dispatch_on_a_second_target_behind_a_new_document_moves_its_sessions_pin() {
     let engine = preset("manual");
@@ -583,10 +584,7 @@ fn a_dispatch_on_a_second_target_behind_a_new_document_moves_its_sessions_pin() 
     assert_eq!(targets(&followed), [(sent_to.position, sent_to.id)]);
 }
 
-/// A release at a failed commit said behind a new document reaches the
-/// engine's session table: the claim the decision made is withdrawn there,
-/// and the key's next request is placed anew by the whole pass. A table of
-/// the older stages' own would leave the key pinned on the claimed worker.
+/// Releasing with `CommitFailed` must clear the old claim so the next request gets a full pass.
 #[test]
 fn a_release_at_a_failed_commit_behind_a_new_document_withdraws_its_sessions_claim() {
     let engine = preset("manual");
@@ -603,12 +601,8 @@ fn a_release_at_a_failed_commit_behind_a_new_document_withdraws_its_sessions_cla
     assert!(!pick.trace.drew_first(), "the whole pass places the key");
 }
 
-/// A handle released as a late decision gives its key's claim back, as one
-/// released at a failed commit: the key's next request is placed anew and
-/// claims for itself. A handle dropped ahead of its dispatch states no
-/// cause. Its lease is given up as abandoned and its claim stays, so the
-/// key's next request follows it: a gateway's sticky map keeps the pin of a
-/// request it selected for and never sent.
+/// `LateDecision` withdraws the claim like `CommitFailed`. Dropping without a cause before
+/// dispatch abandons the lease but keeps the claim, as the gateway keeps an unsent pin.
 #[test]
 fn a_handle_released_as_a_late_decision_gives_its_claim_back_and_a_dropped_one_keeps_it() {
     let engine = preset("manual");
@@ -639,9 +633,7 @@ fn a_handle_released_as_a_late_decision_gives_its_claim_back_and_a_dropped_one_k
     }
 }
 
-/// The engine's own pass drops the session keys past their end, off the
-/// path of a request: a pin made at a dispatch is held through the rule's
-/// idle time and gone after it.
+/// The engine can sweep idle pins off the request path.
 #[test]
 fn the_engines_pass_drops_the_session_keys_past_their_end() {
     let engine = preset("manual");
@@ -657,31 +649,25 @@ fn the_engines_pass_drops_the_session_keys_past_their_end() {
     drop(first);
     let sessions = engine.standing_spec().engine().sessions();
     assert_eq!(sessions.len(), 1);
-    // The stock rule forgets a key at its first sweep, one a minute, four
-    // hours after its last request.
+    // The stock rule sweeps every minute. The first sweep after four idle hours drops the pin.
     engine.sweep(now + Duration::from_secs(14_000));
     assert_eq!(sessions.len(), 1, "inside the idle time");
     engine.sweep(now + Duration::from_secs(14_500));
     assert_eq!(sessions.len(), 0, "past its end");
 }
 
-/// A key used again after its idle time and ahead of its rule's next sweep
-/// follows its pin, and one used at that sweep is placed anew. The gateway's
-/// sticky map ends an idle entry at an eviction tick alone, and every use
-/// renews it (`model_gateway/src/policies/manual.rs:395`, `:234`).
+/// The gateway renews a pin on each use and expires idle pins only at eviction ticks.
 #[test]
 fn a_key_idle_past_its_time_keeps_its_worker_until_the_sweep() {
-    // Idle after a minute, swept every hour of the engine's clock.
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     document.generation = 1;
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     let rule = rule.expect("the stock rule");
     (rule.ttl_s, rule.sweep_s) = (60, 3_600);
     let engine = InProcess::new(AppliedSpec::validate(&document).expect("it validates"));
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
     let (asks, now) = (keyed(61, &members), Instant::now());
-    // A request of the key, dispatched and served: what its rule did, and where.
     let served_at = |secs: u64| {
         let at = now + Duration::from_secs(secs);
         let decided = DecisionGuard::decide_under(&engine, GatewayId::LOCAL, &asks, at);
@@ -698,10 +684,8 @@ fn a_key_idle_past_its_time_keeps_its_worker_until_the_sweep() {
     assert!(matches!(served_at(3_600).0, SessionVerdict::Claimed(_)));
 }
 
-/// A document is handed the engine's table ahead of its engine's first
-/// decision: the table that engine was made with is let go, and a pin it
-/// held would go with it. A debug build refuses a document whose engine
-/// already holds a key.
+/// Hand over the engine's table before the document's first decision. Debug assertions reject
+/// an existing key because replacing the document's table would discard it.
 #[test]
 #[cfg_attr(
     debug_assertions,
@@ -720,18 +704,11 @@ fn a_document_whose_engine_holds_a_key_is_not_handed_a_table() {
     );
     assert_eq!(made.len(), 1);
     let engine = InProcess::new(spec);
-    // A build with no debug check lets the key go with the table.
     assert_eq!(engine.sessions.len(), 0);
 }
 
-/// The session table is the engine's own, one for its life: the document's
-/// engine reads and writes it through a pointer, so a pin can outlive the
-/// document it was made under. The table has the host's shards whatever
-/// the document rules, where a document with no sessions rule makes itself
-/// a table of one shard, and it takes the document's two times. The third
-/// document's rule states an idle time of its own: the stock rule's four
-/// hours are the absence time a new table has, and would hide a time that
-/// was never handed.
+/// The engine keeps its table and host shard count even for a spec with no session rule.
+/// The spec supplies both times. The default four-hour idle time could mask a missed update.
 #[test]
 fn the_session_table_is_the_engines_own_under_every_document() {
     for (name, ruled, idle_s) in [
@@ -743,7 +720,7 @@ fn the_session_table_is_the_engines_own_under_every_document() {
             let mut document = PolicySpec::preset(name).expect("a built-in preset");
             document.generation = 1;
             if let Some(idle_s) = idle_s {
-                let rule = document.bindings[0].sessions.as_mut();
+                let rule = document.rule_mut(0);
                 rule.expect("the stock rule").ttl_s = idle_s;
             }
             AppliedSpec::validate(&document).expect("the document validates")
@@ -771,11 +748,8 @@ fn the_session_table_is_the_engines_own_under_every_document() {
     }
 }
 
-/// The owner of a key leaves and a new worker takes its place in the
-/// list, two thousand times. A key whose owner left goes to another worker
-/// while the old list still stands. Behind the last change the keys reach
-/// all four workers, and each goes where an engine that saw none of the
-/// changes sends it.
+/// Forgetting an owner must take effect even while the old list is in use. Final placement
+/// must agree with an engine that saw only the final membership.
 #[test]
 fn keyed_decisions_reach_all_four_live_workers_after_two_thousand_replacements() {
     let first = |engine: &InProcess, members: &PublishedList, key: u64| {
@@ -798,7 +772,6 @@ fn keyed_decisions_reach_all_four_live_workers_after_two_thousand_replacements()
         );
         engine.forget(live[slot].url());
 
-        // This list still contains the worker that owned the key.
         assert_ne!(
             first(&engine, &members, key).1,
             departed,
@@ -830,28 +803,15 @@ fn keyed_decisions_reach_all_four_live_workers_after_two_thousand_replacements()
     assert_eq!(reached, [true; 4], "each live worker owns a key");
 }
 
-/// Under a sessions rule that leaves a new key to a profile that takes
-/// turns, a key with no pin is placed by the list's next turn, as a request
-/// with no key is, and the turn's worker is claimed for it: the decision
-/// writes the records of the workers the turn asks about, with no pass over
-/// the list. The key's next request follows the claim and takes no turn. A
-/// turn that lands on a worker that is not ready is the whole pass's, as it
-/// is for a request with no key: that pass places the key on another
-/// worker and claims that one, and the list has turned once. A new key
-/// over a list with no ready worker is shed and turns nothing. Over a list
-/// that names one worker twice the whole pass places a new key.
+/// For a new key, delegated round robin uses the keyless turn. With a ready alternative,
+/// an unready turn costs one turn and a full pass. Duplicate workers also force a full pass.
 #[test]
 fn a_key_with_no_pin_takes_the_lists_turn_and_claims_its_worker() {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     let turns = PolicySpec::preset("round_robin").expect("a built-in preset");
     document.profiles = turns.profiles;
-    let binding = &mut document.bindings[0];
-    binding.profile = Some("round_robin".into());
-    binding
-        .sessions
-        .as_mut()
-        .expect("the stock rule")
-        .assignment = Assignment::Delegate;
+    document.bindings[0].profile = Some("round_robin".into());
+    document.rule_mut(0).expect("the stock rule").assignment = Assignment::Delegate;
     document.generation = 1;
     let engine = InProcess::new(AppliedSpec::validate(&document).expect("the document validates"));
     let list = pool(16);
@@ -860,7 +820,6 @@ fn a_key_with_no_pin_takes_the_lists_turn_and_claims_its_worker() {
     let places = |decision: &Decision| -> Vec<u32> {
         targets(decision).iter().map(|target| target.0).collect()
     };
-    // The workers a turn at `from` hands out over a list that is all ready.
     let turned = |from: u32| -> Vec<u32> { (0..4).map(|step| (from + step) % 16).collect() };
 
     let plain = ask(0);
@@ -923,12 +882,8 @@ fn a_key_with_no_pin_takes_the_lists_turn_and_claims_its_worker() {
     );
 }
 
-/// No pick reads the size of one block under a preset no stage of which
-/// declares a request's hashes. One request is decided twice, each time by
-/// an engine and a list of its own: once with a model's block size stated
-/// and once with none. It names the same workers in the same order, at
-/// sixteen keys a preset. The engine's own call states no size of a block
-/// for a request it makes under such a document.
+/// The engine omits block size when no stage declares request hashes. Supplying it must
+/// preserve target order.
 #[test]
 fn the_size_of_a_block_changes_no_pick_under_a_preset_that_reads_no_block() {
     for name in ["power_of_two", "least_load", "consistent_hashing"] {

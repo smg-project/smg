@@ -7,12 +7,13 @@ use crate::{
     health::{circuit_breaker::CircuitBreakerConfig, overload::OverloadThresholds},
     identity::basic::BasicWorker,
     jobs::WorkerJobAsker,
-    settings::RetryConfig,
+    settings::{RegistrationSettings, RetryConfig},
     test_support::{labels_of, BasicWorkerBuilder, ScriptedConnector, WorkerRegistry},
     worker::{OverloadUpdate, ProviderType, ResilienceUpdate, WorkerModels},
     workflow::{
         dp_info_from_labels,
         host::testing::{registration_settings, ProbingHost},
+        DpInfo,
     },
 };
 
@@ -79,7 +80,7 @@ async fn a_host_with_no_gateway_type_creates_a_worker() {
 
 #[tokio::test]
 async fn the_creation_reads_its_bounds_from_the_settings() {
-    let settings = crate::settings::RegistrationSettings {
+    let settings = RegistrationSettings {
         model_path: Some("/models/local".to_string()),
         model_aliases: labels_of(&[("m", "/models/local")]),
         retry: RetryConfig {
@@ -92,10 +93,10 @@ async fn the_creation_reads_its_bounds_from_the_settings() {
             ..CircuitBreakerConfig::default()
         },
         circuit_breaker_enabled: false,
-        overload_defaults: OverloadThresholds {
+        overload_defaults: Some(OverloadThresholds {
             waiting_requests: Some(7),
             token_usage: Some(0.5),
-        },
+        }),
         health: HealthCheckConfig {
             timeout_secs: 13,
             ..HealthCheckConfig::default()
@@ -131,12 +132,86 @@ async fn the_creation_reads_its_bounds_from_the_settings() {
     assert_eq!(metadata.health_config, settings.health);
     assert_eq!(metadata.zmq_startup_timeout, Duration::from_secs(29));
     assert_eq!(metadata.zmq_request_timeout, Some(Duration::from_secs(37)));
-    assert_eq!(metadata.overload, settings.overload_defaults);
+    assert_eq!(Some(metadata.overload), settings.overload_defaults);
     assert_eq!(worker.resilience().retry, settings.retry);
     assert!(!worker.resilience().retry_enabled);
     assert!(!worker.resilience().circuit_breaker_enabled);
     let worker = worker.as_any().downcast_ref::<BasicWorker>().unwrap();
     assert_eq!(worker.circuit_breaker_config(), settings.circuit_breaker);
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_registration_warns_once_per_dropped_overload_block_across_ranks() {
+    for (name, defaults, waiting_requests, token_usage) in [
+        ("queue", None, Some(4), None),
+        ("usage", None, None, Some(0.5)),
+        ("both", None, Some(4), Some(0.5)),
+        ("empty", None, None, None),
+        (
+            "classic",
+            Some(OverloadThresholds::default()),
+            Some(4),
+            Some(0.5),
+        ),
+    ] {
+        let settings = RegistrationSettings {
+            overload_defaults: defaults,
+            ..registration_settings()
+        };
+        let host = ProbingHost::with_settings(settings, ScriptedConnector::default());
+        let mut spec = WorkerSpec::new(format!("http://user:secret@{name}:8000"));
+        let overrides = OverloadUpdate {
+            waiting_requests,
+            token_usage,
+        };
+        spec.overload = overrides;
+        let mut data = local_data(spec, ConnectionMode::Http, host);
+        data.discovered_labels = labels_of(&[("served_model_name", "m"), ("dp_size", "2")]);
+        data.dp_info = dp_info_from_labels(&data.discovered_labels).expect("two ranks");
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        let step = CreateLocalWorkerStep
+            .execute(&mut ctx)
+            .await
+            .expect("create");
+        assert_eq!(step, StepResult::Success);
+        let workers = ctx.data.actual_workers.as_ref().expect("built workers");
+        assert_eq!(workers.len(), 2);
+        let expected = if defaults.is_some() {
+            overrides
+        } else {
+            OverloadUpdate::default()
+        };
+        for worker in workers {
+            let metadata = worker.metadata();
+            assert_eq!(metadata.spec.overload, expected, "{name}");
+            assert_eq!(
+                metadata.overload,
+                OverloadThresholds::resolve(&expected, defaults.unwrap_or_default()),
+                "{name}"
+            );
+        }
+    }
+    logs_assert(|lines: &[&str]| {
+        let warnings: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("ignoring worker overload"))
+            .collect();
+        let names = ["queue", "usage", "both"];
+        let correct = names.iter().zip(&warnings).all(|(name, line)| {
+            line.contains("WARN")
+                && line.contains(&format!("http://***@{name}:8000"))
+                && line.contains("load_limits")
+                && !line.contains("secret")
+        });
+        if warnings.len() == names.len() && correct {
+            Ok(())
+        } else {
+            Err(format!(
+                "expected one masked warning per dropped block, got {warnings:?}"
+            ))
+        }
+    });
 }
 
 #[tokio::test]
@@ -633,22 +708,13 @@ fn dedicated_kv_metadata_wins_and_legacy_labels_are_removed() {
 
 #[test]
 fn dp_expansion_pins_only_multi_rank_widths() {
-    let multi = DpInfo {
-        dp_size: 3,
-        model_id: "m".to_string(),
-    };
     assert_eq!(
-        dp_rank_expansion(Some(&multi)),
+        dp_rank_expansion(Some(3)),
         vec![Some((0, 3)), Some((1, 3)), Some((2, 3))]
     );
 
-    // Width 1 is a capability-only advertisement: no placement exists,
-    // and a rank-0 pin would still alter engine scheduling.
-    let single = DpInfo {
-        dp_size: 1,
-        model_id: "m".to_string(),
-    };
-    assert_eq!(dp_rank_expansion(Some(&single)), vec![None]);
+    // A single rank keeps the engine's own scheduling.
+    assert_eq!(dp_rank_expansion(Some(1)), vec![None]);
     assert_eq!(dp_rank_expansion(None), vec![None]);
 }
 
@@ -932,6 +998,35 @@ async fn a_zmq_group_given_a_count_becomes_rank_workers_sharing_one_connection()
             &rank.engine_connection,
             &ranks[0].engine_connection
         ));
+    }
+}
+
+/// An explicit ZMQ width still connects all the group's engines when the
+/// routing policy sees one worker. Without a width the link awaits the group's declaration.
+#[tokio::test]
+async fn a_grouped_zmq_role_preserves_its_handshake_count() {
+    for count in [None, Some(1), Some(4)] {
+        let mut spec = WorkerSpec::new("ipc:///tmp/smg-zmq/ts-prefill.ipc");
+        spec.runtime_type = RuntimeType::TokenSpeed;
+        spec.worker_type = WorkerType::Prefill;
+        spec.models = WorkerModels::Single(Box::new(ModelCard::new("m")));
+        spec.dp_size = count;
+        let mut settings = registration_settings();
+        settings.dp_awareness.prefill = false;
+        let host = ProbingHost::with_settings(settings, ScriptedConnector::default());
+        let mut data = local_data(spec, ConnectionMode::Zmq, host);
+        data.dp_info = count.map(|dp_size| DpInfo {
+            dp_size,
+            model_id: "m".to_string(),
+        });
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap();
+        let workers = ctx.data.actual_workers.as_ref().unwrap();
+        assert_eq!(workers.len(), 1);
+        assert_eq!(workers[0].dp_rank(), None);
+        assert_eq!(workers[0].url(), "ipc:///tmp/smg-zmq/ts-prefill.ipc");
+        assert_eq!(workers[0].metadata().zmq_engine_count(), count);
     }
 }
 
@@ -1456,4 +1551,67 @@ fn a_card_keeps_its_own_aliases_and_takes_each_alias_of_the_map_once() {
     let card = build_model_card("m", &spec, &HashMap::new(), &aliases);
 
     assert_eq!(card.aliases, ["second", "first", "third"]);
+}
+
+#[tokio::test]
+async fn prefill_and_encode_adopt_discovered_bootstrap_port_unless_configured() {
+    for (worker_type, configured, discovered, expected) in [
+        (WorkerType::Prefill, None, Some("8999"), Some(8999)),
+        (WorkerType::Encode, None, Some("9001"), Some(9001)),
+        (WorkerType::Prefill, Some(9100), Some("8999"), Some(9100)),
+        (WorkerType::Prefill, None, Some("0"), None),
+        (WorkerType::Decode, None, Some("8999"), None),
+        (WorkerType::Regular, None, Some("8999"), None),
+    ] {
+        let host = ordinary_host();
+        let mut spec = WorkerSpec::new("http://worker-p:8000");
+        spec.worker_type = worker_type;
+        spec.bootstrap_port = configured;
+        let mut data = local_data(spec, ConnectionMode::Http, Arc::clone(&host));
+        let mut labels = vec![("served_model_name", "m")];
+        if let Some(port) = discovered {
+            labels.push(("disaggregation_bootstrap_port", port));
+        }
+        data.discovered_labels = labels_of(&labels);
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        assert_eq!(
+            CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+            StepResult::Success
+        );
+        let workers = ctx.data.actual_workers.as_ref().unwrap();
+        assert_eq!(
+            workers[0].bootstrap_port(),
+            expected,
+            "worker_type={worker_type:?} configured={configured:?} discovered={discovered:?}"
+        );
+        assert_eq!(
+            workers[0].metadata().spec.bootstrap_port,
+            configured,
+            "discovered port must not overwrite configured spec.bootstrap_port"
+        );
+    }
+}
+
+#[tokio::test]
+async fn malformed_configured_bootstrap_port_label_is_rejected_before_merge() {
+    for bad in ["0", "70000", "abc", "8999\n"] {
+        let host = ordinary_host();
+        let mut spec = WorkerSpec::new("http://worker-p:8000");
+        spec.worker_type = WorkerType::Prefill;
+        spec.labels = labels_of(&[("disaggregation_bootstrap_port", bad)]);
+        let mut data = local_data(spec, ConnectionMode::Http, Arc::clone(&host));
+        data.discovered_labels = labels_of(&[
+            ("served_model_name", "m"),
+            ("disaggregation_bootstrap_port", "8999"),
+        ]);
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        let err = CreateLocalWorkerStep
+            .execute(&mut ctx)
+            .await
+            .expect_err("malformed operator bootstrap_port label must fail");
+        assert!(
+            err.to_string().contains("disaggregation_bootstrap_port"),
+            "unexpected error for {bad:?}: {err}"
+        );
+    }
 }

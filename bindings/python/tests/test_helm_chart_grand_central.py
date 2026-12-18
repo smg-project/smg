@@ -2609,22 +2609,15 @@ def test_a_lease_deleted_under_running_pods_leaves_them_ready_and_nobody_leading
         stand_in.close()
 
 
-# The standby. A replica that does not lead follows its leader only where
-# the standbys' listener takes identities as told. The chart says so in its
-# words, in one line of an install's notes and by one example.
+# The standby follows over mutual TLS or takes identities as told in the clear.
 
 STANDBY_EXAMPLE = EXAMPLES / "with-grand-central-standby.yaml"
 # The standbys' listener named among those that take identities as told.
 REPLICATION_AS_TOLD = "grandCentral.identityAsTold={replication}"
-# The notes' line of an elected controller whose standby follows nobody, and
-# its two reasons, in the order the controller tells them apart.
 NO_STANDBY_FOLLOWS = "  Standby:  follows no leader and takes over with no worker and no load"
 NOT_TOLD = "grandCentral.identityAsTold does not name replication"
-SERVES_TLS = "the controller's listeners serve TLS"
-# A server certificate for the controller's gRPC listeners, in the two
-# spellings of an option's value.
-TLS = "grandCentral.extraArgs={--tls-cert,/tls/tls.crt,--tls-key,/tls/tls.key}"
-TLS_BEHIND_SIGNS = "grandCentral.extraArgs={--tls-cert=/tls/tls.crt,--tls-key=/tls/tls.key}"
+NEEDS_CA = "TLS replication needs --replication-client-ca"
+REMOVE_TOLD = "remove replication from grandCentral.identityAsTold and --identity-as-told"
 # What the probe answers on a replica that follows its leader and is not
 # synced with it.
 SYNCING = (503, {"status": "not ready", "reason": "syncing"})
@@ -2693,6 +2686,29 @@ def notes(tmp_path):
     return printed
 
 
+def tls_args(scope: str = "", separator: str = ",", told: str = "") -> str:
+    flags = [f"--tls-cert{separator}/tls/tls.crt", f"--tls-key{separator}/tls/tls.key"]
+    if scope:
+        flags.append(f"--{scope}-client-ca{separator}/tls/ca.pem")
+    if told:
+        flags.append(f"--identity-as-told{separator}{told}")
+    return "grandCentral.extraArgs={" + ",".join(flags) + "}"
+
+
+@needs_helm
+def test_switching_the_standby_example_to_mutual_tls_requires_removing_the_stated_identity(notes):
+    files = (STANDBY_EXAMPLE,)
+    warning = notes(tls_args(), files=files)
+    assert NEEDS_CA in warning and REMOVE_TOLD in warning
+    conflict = render_error(tls_args("replication"), files=files)
+    assert "--replication-client-ca" in conflict and REMOVE_TOLD in conflict
+    for separator in (",", "="):
+        flags = tls_args("replication", separator, "control\\,replication")
+        assert REMOVE_TOLD in render_error(*ELECTED, flags)
+    fixed = notes("grandCentral.identityAsTold=null", tls_args("replication"), files=files)
+    assert "Standby" not in fixed
+
+
 @needs_helm
 @pytest.mark.parametrize(
     ("settings", "why"),
@@ -2700,28 +2716,16 @@ def notes(tmp_path):
         ((), NOT_TOLD),
         (("grandCentral.identityAsTold={gateway,control}",), NOT_TOLD),
         (("grandCentral.extraArgs={--identity-as-told,gateway}",), NOT_TOLD),
-        ((TLS,), NOT_TOLD),
-        ((REPLICATION_AS_TOLD, TLS), SERVES_TLS),
-        ((REPLICATION_AS_TOLD, TLS_BEHIND_SIGNS), SERVES_TLS),
-    ],
-    ids=[
-        "the defaults",
-        "the other two listeners named",
-        "another listener named by a flag",
-        "a certificate and the listener not named",
-        "the listener named behind a certificate",
-        "the listener named behind a certificate, by equals signs",
+        ((tls_args(),), NEEDS_CA),
+        ((REPLICATION_AS_TOLD, tls_args()), NEEDS_CA),
+        ((REPLICATION_AS_TOLD, tls_args(separator="=")), NEEDS_CA),
+        ((tls_args("gateway"),), NEEDS_CA),
     ],
 )
 def test_the_notes_of_an_elected_controller_say_that_its_standby_follows_nobody(
     notes, settings, why
 ):
-    """An install with the election on says in one line of its notes where a
-    standby follows no leader and takes over with no worker and no load, and
-    why, as the controller tells the two apart: the standbys' listener not
-    named to take identities as told, or named and serving TLS, where a
-    standby's dial has no credential yet. Either line ends by sending its
-    reader to the README's part."""
+    """The notes name the missing credential for the replication listener."""
     said = [line for line in notes(*ELECTED, *settings).splitlines() if "Standby" in line]
     assert len(said) == 1 and said[0].startswith(f"{NO_STANDBY_FOLLOWS}: {why}"), said
     assert said[0].endswith("(the chart's README, Standby)"), said
@@ -2731,6 +2735,8 @@ def test_the_notes_of_an_elected_controller_say_that_its_standby_follows_nobody(
 @pytest.mark.parametrize(
     "settings",
     [
+        (*ELECTED, tls_args("replication")),
+        (*ELECTED, tls_args("replication", separator="=", told="control")),
         (*ELECTED, REPLICATION_AS_TOLD),
         (*ELECTED, "grandCentral.identityAsTold={replication,gateway}"),
         (*ELECTED, "grandCentral.extraArgs={--identity-as-told,replication}"),
@@ -2740,23 +2746,9 @@ def test_the_notes_of_an_elected_controller_say_that_its_standby_follows_nobody(
         ON,
         (),
     ],
-    ids=[
-        "the value names it",
-        "the value names it among others",
-        "a flag names it",
-        "a flag names it among others",
-        "a flag names it behind an equals sign",
-        "the value names it and a flag names another",
-        "the election is off",
-        "the controller is off",
-    ],
 )
 def test_the_notes_say_nothing_of_a_standby_that_follows_or_where_none_stands_by(notes, settings):
-    """The line stands for nothing else. Not where the listener is named, by
-    the value or by a flag of extraArgs in either spelling of its value: the
-    notes read the arguments the pod is passed, each flag of them where the
-    option stands twice. And not with the election off, where no replica
-    stands by."""
+    """The notes read the arguments passed to the pod in either spelling."""
     assert "Standby" not in notes(*settings)
 
 
@@ -2767,6 +2759,10 @@ def test_the_readme_has_the_part_the_notes_name_and_lists_the_standby_example():
     assert "(the chart's README, Standby)" in (CHART / "templates" / "NOTES.txt").read_text()
     readme = (CHART / "README.md").read_text()
     assert "\n**Standby.** " in readme
+    for words in (readme, (CHART / "values.yaml").read_text()):
+        assert "--replication-client-ca" in words
+        assert "smg_grand_central_replication_off" in words
+        assert "serves TLS follows nobody" not in words
     assert f"| [`{STANDBY_EXAMPLE.name}`](examples/{STANDBY_EXAMPLE.name}) | " in readme
 
 

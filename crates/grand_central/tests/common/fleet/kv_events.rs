@@ -1,9 +1,5 @@
-//! The harness's listener on the KV events: one stream an engine, what each
-//! stream delivered, and what a case reads of it beside the controller's KV
-//! tables.
-//! A child of the harness's module: it reads the handle's private fields and
-//! the record of a probed engine as they are, so nothing is widened to move
-//! it out.
+//! This child module can compare KV events with the controller's tables without exposing
+//! the harness's private fields or those of `Probed`.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -25,7 +21,6 @@ use tokio::sync::watch;
 
 use super::{Harness, Probed, DIAL_TIMEOUT, PROBE_INTERVAL};
 
-/// Every reason the KV tables count a resync under.
 const RESYNCS: [ResyncReason; 6] = [
     ResyncReason::OutOfRange,
     ResyncReason::DataLoss,
@@ -35,8 +30,7 @@ const RESYNCS: [ResyncReason; 6] = [
     ResyncReason::Snapshot,
 ];
 
-/// A reason's place in [`RESYNCS`]. The match names every reason, so a new
-/// one fails to build here, beside the list that must name it.
+/// Keep the match exhaustive and in [`RESYNCS`] order so a new reason requires an update.
 const fn place(reason: ResyncReason) -> usize {
     match reason {
         ResyncReason::OutOfRange => 0,
@@ -48,7 +42,6 @@ const fn place(reason: ResyncReason) -> usize {
     }
 }
 
-// Every place of the list holds its reason, read at the build.
 const _: () = {
     let mut at = 0;
     while at < RESYNCS.len() {
@@ -60,75 +53,49 @@ const _: () = {
     }
 };
 
-/// One rank's KV events: what the listener's stream delivered beside what
-/// the controller's KV tables hold of it, read at one instant. The two come
-/// by streams of their own, so they agree only at rest.
+/// Compare the listener with the controller's KV tables for one data-parallel rank.
+/// Their streams advance independently, so expect agreement only at rest.
 #[derive(Clone, Copy, Debug)]
 pub struct Heard {
-    /// The engine's data-parallel rank the row stands for.
     pub rank: u16,
-    /// The last sequence the engine's stream delivered for the rank; `0`
-    /// when none came.
+    /// Last sequence delivered for this rank, or zero if none arrived.
     pub last: u64,
     /// The blocks the stream's events left the engine holding.
     pub held: usize,
     /// The blocks the controller's index holds for the row.
     pub indexed: usize,
-    /// The rank's cursor in the KV tables, when the rank has been heard
-    /// from.
+    /// The controller's cursor once it has heard from this rank.
     pub cursor: Option<KvCursor>,
 }
 
-/// What the listeners heard, a row at a time. The controller's KV tables
-/// have a writer of their own, its feed, so a read sees the two in step
-/// only at rest.
 #[derive(Default)]
 pub(super) struct Events {
     rows: Mutex<HashMap<WorkerId, Stream>>,
-    /// What refuses each engine's stream, by the engine's index: a dial or
-    /// a subscription that failed or outlasted its bound, a stream that
-    /// broke. An engine whose stream stands open has none.
     refused: Mutex<HashMap<usize, String>>,
-    /// The snapshot chunks that came: an engine's own stream carries none.
     snapshots: AtomicU64,
 }
 
-/// One row's stream as its listener heard it.
 #[derive(Default)]
 struct Stream {
-    /// The last sequence the stream delivered.
     last: u64,
-    /// The blocks the stream's events left the engine holding, by its
-    /// hashes. An engine's own stream carries no snapshot chunk (a relay's
-    /// does), so stores, removals and clears are the whole of it. A stream
-    /// opened again past the engine's replay buffer would part it from the
-    /// index: the replay starts this set over with what the buffer still
-    /// holds, and the index keeps what its own stream brought. No engine of
-    /// the fleet opens one.
     held: HashSet<SequenceHash>,
-    /// The first chain the stream stored, in the chain's order: the blocks of
-    /// the first store under no parent, then of each store whose parent is
-    /// the chain's last block. A prompt's head as the engine holds it.
+    /// The first parentless store starts the prompt head. Extend it only when a store's
+    /// parent is the last block in the chain.
     head: Vec<StoredBlock>,
 }
 
-/// One event of an engine's batch as the listener keeps it.
 enum KvEvent {
     /// Blocks stored in order after `parent`; `None` starts a chain.
     Stored {
         parent: Option<SequenceHash>,
         blocks: Vec<StoredBlock>,
     },
-    /// Blocks evicted, by the engine's hashes.
     Removed(Vec<SequenceHash>),
-    /// The engine emptied its cache.
     Cleared,
 }
 
-/// One engine batch as the events an index applies: every block under the
-/// engine's own hash, its content hash made of its token ids. The harness's
-/// engines publish one cache group in one tier, so this decode chooses
-/// nothing: which blocks reach an index is a collector's decision.
+/// This fleet publishes one cache group in one tier. The collector decides which blocks
+/// reach the index, so this decoder does no group or tier selection.
 fn decode(batch: &KvEventBatch) -> Vec<KvEvent> {
     batch
         .events
@@ -160,13 +127,9 @@ fn decode(batch: &KvEventBatch) -> Vec<KvEvent> {
         .collect()
 }
 
-/// One batch as its rank's row keeps it: the last sequence, and the blocks
-/// its events leave the engine holding. The controller is handed nothing
-/// here: its KV tables have its own feed. A batch that carries a load
-/// record alone is passed by, and its record is not written here: loads
-/// are the monitor's. A snapshot chunk is a relay's: its start is a
-/// collector's word to every row of the engine, which this listener does
-/// not say, so a chunk is counted and passed by.
+/// Leave load records to the monitor. Engine streams carry no snapshot chunks. Count
+/// relay chunks without applying them because the collector must signal the start of
+/// a snapshot to all ranks and this listener does not.
 fn keep(engine: &Probed, events: &Events, batch: &KvEventBatch) {
     if batch.load.as_ref().is_some_and(|load| load.load_only) {
         return;
@@ -201,13 +164,10 @@ fn keep(engine: &Probed, events: &Events, batch: &KvEventBatch) {
     }
 }
 
-/// The case's listener on the KV events: one stream an engine, every rank's
-/// batches on it, each kept as it arrives ([`keep`]). The stream is asked
-/// from zero each time it opens, and the engine's rows start over: an
-/// engine asked from zero replays what its buffer still holds. A stream
-/// that ends is opened again after one probe interval. What refuses a dial
-/// or a stream is kept until a stream opens, so a wait that runs out can
-/// say why.
+/// One stream carries all ranks. Retry after one probe interval. On each open, reset
+/// the listener's rows because sequence zero replays only what the buffer retains.
+/// Reopening after events fall out of the buffer could leave the held set out of step
+/// with the controller's index. Fleet tests avoid this case.
 async fn subscribe(engine: Probed, events: Arc<Events>, mut stop: watch::Receiver<bool>) {
     loop {
         let opened = tokio::time::timeout(DIAL_TIMEOUT, async {
@@ -225,8 +185,6 @@ async fn subscribe(engine: Probed, events: Arc<Events>, mut stop: watch::Receive
             Ok(mut stream) => {
                 events.refused.lock().remove(&engine.engine);
                 {
-                    // The engine replays from zero: its rows start over,
-                    // and the controller is told nothing.
                     let mut rows = events.rows.lock();
                     for id in &engine.ids {
                         rows.remove(id);
@@ -257,7 +215,6 @@ async fn subscribe(engine: Probed, events: Arc<Events>, mut stop: watch::Receive
 }
 
 impl Harness {
-    /// Starts the listener of one engine.
     pub(super) fn subscriber(&mut self, engine: Probed) {
         self.feeds.spawn(subscribe(
             engine,
@@ -266,9 +223,7 @@ impl Harness {
         ));
     }
 
-    /// The first chain the first rank of the engine at `engine` stored, in
-    /// the chain's order, each block by the hash of its tokens: what a
-    /// request that brings the same prompt states of its head.
+    /// Rank zero's first chain in prompt order, with each block hashed from its token IDs.
     pub fn head(&self, engine: usize) -> Vec<u64> {
         let streams = self.events.rows.lock();
         self.members
@@ -285,8 +240,6 @@ impl Harness {
             .unwrap_or_default()
     }
 
-    /// The KV events of the engine at `engine`, a rank a row: what each
-    /// stream delivered beside what the controller's KV tables hold of it.
     pub fn heard(&self, engine: usize) -> Vec<Heard> {
         let streams = self.events.rows.lock();
         let mut rows: Vec<Heard> = self
@@ -308,14 +261,13 @@ impl Harness {
         rows
     }
 
-    /// What refuses the event stream of the engine at `engine`, in the
-    /// subscriber's words; `None` when nothing refuses it.
+    /// Last dial, subscription or stream error for this engine, including opening timeouts.
+    /// Keep it until the next successful open so a timed-out wait can report why.
     pub fn refused(&self, engine: usize) -> Option<String> {
         self.events.refused.lock().get(&engine).cloned()
     }
 
-    /// The gaps on any engine's stream: the resyncs the controller's KV
-    /// tables count, under every reason.
+    /// Controller resyncs across all engines and reasons.
     pub fn gaps(&self) -> u64 {
         RESYNCS
             .iter()
@@ -323,7 +275,6 @@ impl Harness {
             .sum()
     }
 
-    /// The snapshot chunks any engine's stream carried.
     pub fn snapshot_chunks(&self) -> u64 {
         self.events.snapshots.load(Ordering::SeqCst)
     }

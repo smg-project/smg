@@ -1,0 +1,8 @@
+# Passthrough over the fewest requests in flight. The picker takes the
+# first worker of the gateway's list and reads no score.
+apiVersion: smg.policy/v1
+profiles:
+  first:
+    filter: [healthy]
+    score: [least-requests]
+    pick: passthrough

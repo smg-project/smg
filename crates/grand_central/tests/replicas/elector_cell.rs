@@ -1,18 +1,8 @@
-//! The two-process lease-file cell (design 10; the step's gate for the lease
-//! file): two controllers on one host, each in its own process, over one
-//! lease file. The holder takes the lease where no record stood and renews
-//! it four times: its fence opens at the third renewal, one renew deadline
-//! after such a take. Then it stalls until the lease changed hands and
-//! tries once more; the taker follows, takes the lease when its sight of
-//! the record is a duration old, and renews. The parent reads both logs and
-//! checks what the fence promises: a fenced instant under a term begins
-//! only when each fence under a lower term has closed, and a renewal is
-//! refused once the record moved. A loaded host may hold either child back
-//! for a record's duration, and the lease then changes hands once more: the
-//! parent reads each log as a walk the election allows and holds the
-//! promises over every pair of lines, never over a count of steps. The
-//! children are this test binary run again with a role, so the lock and the
-//! rename cross real process boundaries.
+//! Two processes share a lease file so locking and renaming cross process boundaries.
+//! A higher term may lead only after all lower fences close. Once the record moves,
+//! the old holder's next renewal must fail.
+//! Delays of a lease duration can cause repeated handovers. Check transitions and
+//! compare fences across both logs without assuming a fixed schedule.
 #![expect(
     clippy::expect_used,
     reason = "the cell's helpers run inside the test and its child processes; a failure there is the test's failure"
@@ -21,7 +11,7 @@
 use std::{
     env, fs,
     path::Path,
-    process::Command,
+    process::{Child, Command},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -33,8 +23,9 @@ use smg_grand_central::service::elector::{
 const ROLE: &str = "SMG_ELECTOR_CELL_ROLE";
 const LEASE: &str = "SMG_ELECTOR_CELL_LEASE";
 const TEST: &str = "two_processes_over_one_lease_file_hand_over_without_an_overlap";
+const CHILD_START_LIMIT: Duration = Duration::from_secs(120);
 
-/// A tenth of the design's settings, the same order between them.
+/// Shorten the timings while preserving the order of period, deadline and duration.
 fn settings() -> ElectionSettings {
     let mut settings = ElectionSettings::default();
     settings.duration = Duration::from_millis(400);
@@ -62,11 +53,9 @@ fn word(tick: &TickOutcome) -> String {
     }
 }
 
-/// One step of a child: the wall time before the tick, what the tick did,
-/// and the wall time by which the fence closes if it is open now. The fence
-/// counts from `now`, taken just before the wall time, so `before` plus the
-/// deadline is at or past the close: a strict bound, however long the tick
-/// itself takes.
+/// The fence deadline runs from `now`, sampled before the wall clock. If the fence
+/// is open at that instant, it closes by `before` plus the renew deadline in wall-clock
+/// microseconds, however long the tick takes.
 fn step(elector: &mut Elector, lines: &mut Vec<String>) -> TickOutcome {
     let now = Instant::now();
     let before = wall_micros();
@@ -102,11 +91,10 @@ fn run_child(role: &str, path: &Path) -> Vec<String> {
                 step(&mut elector, &mut lines);
                 thread::sleep(period);
             }
-            // The stall: no renewal until the lease changed hands (bounded, so
-            // a takeover that never comes fails the test instead of hanging).
+            // Suspend renewals until takeover, with a timeout so a failed handover cannot hang.
             let mut watch = FileLease::new(path);
             let stalled = Instant::now();
-            while stalled.elapsed() < Duration::from_secs(10) {
+            while stalled.elapsed() < CHILD_START_LIMIT {
                 let moved = watch
                     .read()
                     .expect("read")
@@ -137,6 +125,15 @@ fn run_child(role: &str, path: &Path) -> Vec<String> {
     lines
 }
 
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
+}
+
 struct Line {
     before: u64,
     word: String,
@@ -144,14 +141,12 @@ struct Line {
 }
 
 impl Line {
-    /// The word without its term: `renewed:2` reads `renewed`.
     fn kind(&self) -> &str {
         self.word
             .split_once(':')
             .map_or(self.word.as_str(), |(kind, _)| kind)
     }
 
-    /// The term in the word: `renewed:2` reads 2.
     fn term(&self) -> u64 {
         self.word
             .split_once(':')
@@ -159,7 +154,6 @@ impl Line {
             .expect("a word with its term")
     }
 
-    /// Whether the tick holds the lease: a take or a renewal.
     fn holds(&self) -> bool {
         matches!(self.kind(), "acquired" | "renewed")
     }
@@ -184,13 +178,8 @@ fn parse(log: &str) -> Vec<Line> {
         .collect()
 }
 
-/// Holds one child's lines to a walk the election allows, whatever the host
-/// did to its schedule. A take opens a run under a new term: first of all,
-/// or after following or a loss, above the term read there. A renewal stays
-/// in its run and a loss ends it, both under the run's term. Following comes
-/// first of all, after a loss under a higher term, or after following under
-/// no lower one. A line that holds no lease holds no fence, and a fence that
-/// is open stays open at each later renewal of its run.
+/// Only a lease holder can have an open fence. Once open, the fence must be
+/// open at each subsequent renewal of that term.
 fn walk(lines: &[Line], told: &str) {
     for (at, line) in lines.iter().enumerate() {
         let prior = at.checked_sub(1).and_then(|before| lines.get(before));
@@ -231,39 +220,41 @@ fn two_processes_over_one_lease_file_hand_over_without_an_overlap() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let path = dir.path().join("lease");
     let spawn = |role: &str| {
-        Command::new(env::current_exe().expect("this test binary"))
-            .args(["--exact", TEST, "--test-threads=1"])
-            .env(ROLE, role)
-            .env(LEASE, &path)
-            .spawn()
-            .expect("a child process")
+        ChildGuard(
+            Command::new(env::current_exe().expect("this test binary"))
+                .args(["--exact", TEST, "--test-threads=1"])
+                .env(ROLE, role)
+                .env(LEASE, &path)
+                .spawn()
+                .expect("a child process"),
+        )
     };
     let mut holder = spawn("holder");
-    // The taker starts once the holder's first write landed, so its first
-    // look finds the record and the two never race for the first take.
+    // Wait for the first write so the taker cannot race the initial acquisition.
     let started = Instant::now();
     while !path.exists() {
+        if let Some(status) = holder.0.try_wait().expect("the holder's state") {
+            panic!("the holder ended with {status} before it wrote the lease");
+        }
         assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "the holder never wrote the lease"
+            started.elapsed() < CHILD_START_LIMIT,
+            "the holder wrote no lease in {CHILD_START_LIMIT:?}"
         );
         thread::sleep(Duration::from_millis(5));
     }
     let mut taker = spawn("taker");
+    // The taker first: a failed taker ends the run at once, not after the holder's stall.
     assert!(
-        holder.wait().expect("the holder").success(),
-        "the holder's run"
-    );
-    assert!(
-        taker.wait().expect("the taker").success(),
+        taker.0.wait().expect("the taker").success(),
         "the taker's run"
     );
+    assert!(
+        holder.0.wait().expect("the holder").success(),
+        "the holder's run"
+    );
 
-    // A tick whose take lost the compare-and-swap to a renewal landing at the
-    // same instant logs `raced`: it carries no term and no fence, and a loaded
-    // host produces one whenever a tick slips past the record's duration. The
-    // cell's promises are read over the other ticks, and the cell checks that
-    // no raced tick opened a fence.
+    // After a scheduling delay, a takeover can lose the compare-and-swap to a renewal.
+    // A raced tick has no term to compare and must carry no fence.
     let settled = |log: &str| {
         let (raced, kept): (Vec<Line>, Vec<Line>) =
             parse(log).into_iter().partition(|l| l.word == "raced");
@@ -283,18 +274,10 @@ fn two_processes_over_one_lease_file_hand_over_without_an_overlap() {
     let (holder_words, taker_words) = (words(&holder), words(&taker));
     let told = format!("the holder {holder_words:?}, the taker {taker_words:?}");
 
-    // A child held back for a record's duration loses the lease to the
-    // other, at any step and more than once on a loaded host. So each log
-    // is read as a walk the election allows, the promises are held over
-    // every pair of lines, and a position is pinned only where the scripts
-    // make it certain.
     walk(&holder, &told);
     walk(&taker, &told);
 
-    // The holder takes, renews four times and reads its loss at the late
-    // step. A holder descheduled for the record's duration between two of
-    // its first five steps reads the loss at an earlier one, after fewer
-    // renewals.
+    // A delay can cost the holder its lease before the planned stall.
     let lost = holder_words
         .iter()
         .position(|w| w == "lost:1")
@@ -305,12 +288,7 @@ fn two_processes_over_one_lease_file_hand_over_without_an_overlap() {
             && holder_words[1..lost].iter().all(|w| w == "renewed:1"),
         "the holder's run: {told}"
     );
-    // The taker follows first, takes the term above and renews, and its
-    // script ends at its fifth renewal. A taker descheduled for its own
-    // record's duration between two of them reads its loss at the next
-    // step: the old holder took the term above once the taker's fence was
-    // closed. The taker follows again, takes once that record stood still,
-    // and its renewals count on.
+    // The taker's five renewals can span terms if the holder retakes the lease.
     let took = taker_words
         .iter()
         .position(|w| w == "acquired:2")
@@ -324,8 +302,6 @@ fn two_processes_over_one_lease_file_hand_over_without_an_overlap() {
             && taker.iter().filter(|l| l.kind() == "renewed").count() == 5,
         "the taker's script ends at its fifth renewal: {told}"
     );
-    // A loss is read only of a lease the other process took, and no term is
-    // held by both.
     for (own, other) in [(&holder, &taker), (&taker, &holder)] {
         for loss in own.iter().filter(|l| l.kind() == "lost") {
             assert!(
@@ -343,8 +319,6 @@ fn two_processes_over_one_lease_file_hand_over_without_an_overlap() {
             .all(|other| other.term() != held.term())),
         "one term held by both: {told}"
     );
-    // A followed term is a term the other process took, and the takes of
-    // the two logs are one a term: 1, 2, 3 and on, each once.
     for (own, other) in [(&holder, &taker), (&taker, &holder)] {
         for followed in own.iter().filter(|l| l.kind() == "following") {
             assert!(
@@ -367,10 +341,9 @@ fn two_processes_over_one_lease_file_hand_over_without_an_overlap() {
         "one take a term: {told}"
     );
 
-    // The lease file was not there: the take opens no fence, and the third
-    // renewal, three periods after it, is past the renew deadline. A holder
-    // that read its loss before that renewal never led. Every later take
-    // found a record that stood still its duration and leads from the take.
+    // With no record, the holder must wait a renew deadline after the write to lead.
+    // Three periods suffice if it still holds the lease. Later takes lead immediately
+    // because the taker has observed an unchanged record for a full lease duration.
     assert!(
         holder[0].closes.is_none(),
         "the take of an absent record opens no fence"
@@ -387,8 +360,6 @@ fn two_processes_over_one_lease_file_hand_over_without_an_overlap() {
             .all(|l| l.closes.is_some()),
         "a take of a record that stood still leads from the take: {told}"
     );
-    // The fence's promise across processes: a fenced instant under a term
-    // begins only when each fence under a lower term has closed.
     for (lower, higher) in [(&holder, &taker), (&taker, &holder)] {
         for early in lower {
             let Some(closed) = early.closes else {

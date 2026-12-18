@@ -5,10 +5,14 @@
 //! transparently.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
@@ -57,7 +61,7 @@ pub(crate) use smg_grpc_client::media_identity::identity as vllm_mm_identity;
 use self::shm::vllm_mm_hash_identity;
 pub use self::{
     embed::{ProtoEmbedComplete, ProtoEmbedRequest},
-    logprobs::{ProtoInputLogProbs, ProtoOutputLogProbs, ProtoTopLogProbs},
+    logprobs::{ProtoInputLogProbs, ProtoOutputLogProbs},
     multimodal::{
         ChunkSemantics, MultimodalData, SglangMultimodalData, TensorBytes, TokenSpeedModality,
         TokenSpeedMultimodalData, TokenSpeedMultimodalItem, TokenSpeedTensor,
@@ -79,24 +83,6 @@ pub(crate) use self::{
         finish_tokenspeed_request, finish_vllm_request,
     },
 };
-
-/// Helper macro to convert input logprobs from proto types to unified type.
-macro_rules! convert_input_logprobs {
-    ($lp:expr) => {
-        ProtoInputLogProbs {
-            token_logprobs: $lp.token_logprobs.iter().map(|t| t.value).collect(),
-            token_ids: $lp.token_ids.clone(),
-            top_logprobs: $lp
-                .top_logprobs
-                .iter()
-                .map(|t| ProtoTopLogProbs {
-                    values: t.values.clone(),
-                    token_ids: t.token_ids.clone(),
-                })
-                .collect(),
-        }
-    };
-}
 
 /// Unified GenerateResponse from stream
 pub enum ProtoGenerateResponse {
@@ -277,6 +263,33 @@ impl ProtoGenerateResponse {
         }
     }
 
+    /// Whether this response carries output tokens: a chunk with any, or a
+    /// complete that counts any and that the engine neither aborted nor
+    /// failed. A chunk with none, such as a retracted prefill's, does not.
+    pub(crate) fn carries_output_tokens(&self) -> bool {
+        macro_rules! carries {
+            ($wire:ident, $response:expr) => {
+                match &$response.response {
+                    Some($wire::generate_response::Response::Chunk(chunk)) => {
+                        !chunk.token_ids.is_empty()
+                    }
+                    Some($wire::generate_response::Response::Complete(complete)) => {
+                        complete.completion_tokens > 0
+                            && !matches!(complete.finish_reason.as_str(), "abort" | "error")
+                    }
+                    None => false,
+                }
+            };
+        }
+        match self {
+            Self::Sglang(response) => carries!(sglang, response),
+            Self::Vllm(response) => carries!(vllm, response),
+            Self::Trtllm(response) => carries!(trtllm, response),
+            Self::Mlx(response) => carries!(mlx, response),
+            Self::TokenSpeed(response) => carries!(tokenspeed, response),
+        }
+    }
+
     /// The prompt tokens the engine reports served from its prefix cache, on
     /// a chunk or a complete; zero when it reports none.
     pub fn cached_tokens(&self) -> u32 {
@@ -309,15 +322,19 @@ impl ProtoGenerateResponse {
         }
     }
 
-    /// The prompt's and the output's token counts a `Complete` reports.
-    /// `None` for a chunk and for an empty response.
-    pub(crate) fn complete_counts(&self) -> Option<(u32, u32)> {
+    /// The token counts a `Complete` reports: the prompt's, the output's,
+    /// and the part of the prompt its engine served from its prefix cache
+    /// ([`Self::cached_tokens`]). `None` for a chunk and for an empty
+    /// response.
+    pub(crate) fn complete_counts(&self) -> Option<(u32, u32, u32)> {
         macro_rules! of_complete {
             ($wire:ident, $response:expr) => {
                 match &$response.response {
-                    Some($wire::generate_response::Response::Complete(complete)) => {
-                        Some((complete.prompt_tokens, complete.completion_tokens))
-                    }
+                    Some($wire::generate_response::Response::Complete(complete)) => Some((
+                        complete.prompt_tokens,
+                        complete.completion_tokens,
+                        complete.cached_tokens,
+                    )),
                     Some($wire::generate_response::Response::Chunk(_)) | None => None,
                 }
             };
@@ -688,42 +705,39 @@ impl ProtoGenerateComplete {
         wire_field!(self, c => c.spec_draft_tokens, Mlx => 0)
     }
 
-    /// Get input/prompt logprobs (SGLang, vLLM, and TensorRT-LLM)
-    pub fn input_logprobs(&self) -> Option<ProtoInputLogProbs> {
+    /// Get input/prompt logprobs (SGLang, vLLM, and TensorRT-LLM), read in
+    /// place on this answer.
+    pub fn input_logprobs(&self) -> Option<ProtoInputLogProbs<'_>> {
         match self {
             Self::Sglang(c) => c
                 .input_logprobs
                 .as_ref()
-                .map(|lp| convert_input_logprobs!(lp)),
+                .map(|lp| ProtoInputLogProbs::Sglang(Cow::Borrowed(lp))),
             Self::Vllm(c) => c
                 .input_logprobs
                 .as_ref()
-                .map(|lp| convert_input_logprobs!(lp)),
-            Self::Trtllm(c) => {
-                if c.prompt_logprobs.is_empty() {
-                    None
-                } else {
-                    Some(ProtoInputLogProbs {
-                        // First token has None logprob (no prior context)
-                        token_logprobs: c
-                            .prompt_logprobs
-                            .iter()
-                            .enumerate()
-                            .map(|(i, lp)| if i == 0 { None } else { Some(lp.logprob) })
-                            .collect(),
-                        token_ids: c.prompt_logprobs.iter().map(|lp| lp.token_id).collect(),
-                        top_logprobs: c
-                            .prompt_logprobs
-                            .iter()
-                            .map(|lp| ProtoTopLogProbs {
-                                values: lp.top_logprobs.iter().map(|t| t.logprob).collect(),
-                                token_ids: lp.top_logprobs.iter().map(|t| t.token_id).collect(),
-                            })
-                            .collect(),
-                    })
-                }
-            }
+                .map(|lp| ProtoInputLogProbs::Vllm(Cow::Borrowed(lp))),
+            Self::Trtllm(c) => ProtoInputLogProbs::trtllm(Cow::Borrowed(&c.prompt_logprobs)),
             // MLX and TokenSpeed do not have input_logprobs
+            Self::Mlx(_) | Self::TokenSpeed(_) => None,
+        }
+    }
+
+    /// The input/prompt logprobs moved out of this answer whole, for a holder
+    /// that outlives it; the answer keeps none.
+    pub fn take_input_logprobs(&mut self) -> Option<ProtoInputLogProbs<'static>> {
+        match self {
+            Self::Sglang(c) => c
+                .input_logprobs
+                .take()
+                .map(|lp| ProtoInputLogProbs::Sglang(Cow::Owned(lp))),
+            Self::Vllm(c) => c
+                .input_logprobs
+                .take()
+                .map(|lp| ProtoInputLogProbs::Vllm(Cow::Owned(lp))),
+            Self::Trtllm(c) => {
+                ProtoInputLogProbs::trtllm(Cow::Owned(std::mem::take(&mut c.prompt_logprobs)))
+            }
             Self::Mlx(_) | Self::TokenSpeed(_) => None,
         }
     }
@@ -744,22 +758,21 @@ impl ProtoGenerateComplete {
         }
     }
 
-    /// The media identity a prefill side returned for its processed
+    /// Take the media identity a prefill side returned for its processed
     /// references (vLLM only; absent from older servicers).
-    pub fn media_identity(&self) -> Option<&vllm::MediaIdentity> {
+    pub fn take_media_identity(&mut self) -> Option<vllm::MediaIdentity> {
         match self {
-            Self::Vllm(c) => c.media_identity.as_ref(),
+            Self::Vllm(c) => c.media_identity.take(),
             Self::Sglang(_) | Self::Trtllm(_) | Self::Mlx(_) | Self::TokenSpeed(_) => None,
         }
     }
 
-    /// Get opaque connector KV-transfer params JSON returned by the engine (vLLM only).
-    pub fn kv_transfer_params_json(&self) -> Option<&str> {
+    /// Take the opaque connector KV-transfer params JSON returned by the
+    /// engine (vLLM only): the text is moved out, not copied; an empty one
+    /// reads as none.
+    pub fn take_kv_transfer_params_json(&mut self) -> Option<String> {
         match self {
-            Self::Vllm(c) => c
-                .kv_transfer_params_json
-                .as_deref()
-                .filter(|s| !s.is_empty()),
+            Self::Vllm(c) => c.kv_transfer_params_json.take().filter(|s| !s.is_empty()),
             Self::Sglang(_) | Self::Trtllm(_) | Self::Mlx(_) | Self::TokenSpeed(_) => None,
         }
     }
@@ -821,17 +834,41 @@ pub enum ProtoStream {
 ///
 /// A clean end states the request's tokens ahead of its report
 /// ([`RequestEnd::add_tokens`]): the prompt's count and the output's, as
-/// the frames the stream passed stated them. A failure states none.
-/// Neither does a stream its reader's own stop ended: the frames that
-/// passed ahead of the stop are not its whole count. One of a batch's
-/// streams adds its part through the end the batch shares, and one that
-/// states none leaves the batch's count a lower bound.
+/// the frames the stream passed stated them. A failure states none. A
+/// stream its reader's own stop ended states the two counts its reader
+/// hands ([`ProtoStream::abort_past_stop`]): the frames that passed hold
+/// the engine's tail past the stop too. One of a batch's streams adds its
+/// part through the end the batch shares, and one that states none leaves
+/// the batch's count a lower bound.
+///
+/// A clean end states the cached part of the prompt too, where it is over
+/// zero ([`RequestEnd::add_cached_tokens`]): the count its `Complete`
+/// frames state, counted as the prompt is. A pair's decode side never
+/// states its own frames' count: its engine counts the prefix it was handed
+/// as cached. A pair's cached part is its prefill's. The prefill side's
+/// stream notes it as its `Complete` frames pass and tells nothing, and
+/// the decode side's clean end states what was noted
+/// ([`ProtoStream::report_pair_through`]). A decode side that came stamped
+/// states its stamp's ([`ProtoStream::decode_side`]). The part an end
+/// states is held to the prompt that end states: none beside no prompt,
+/// and never more than it. A failure states none. A stop states the count
+/// its reader hands, and a pair's stop what its clean end states.
+///
+/// A streaming generation's first output token states the span from its
+/// dispatch as it passes to the reader ([`RequestEnd::state_ttft`]), ahead
+/// of any end. An item read ahead of the layer is timed at its read and
+/// stated at its replay: an item its reader never takes states none.
 pub struct ReportedStream {
     inner: ProtoStream,
     end: CountedEnd,
     /// The end a batch's streams share, where this is one of them: its own
     /// handle is empty then.
     among: Option<Arc<SharedEnd>>,
+    /// The pair's cached part as its prefill side notes it, where the
+    /// pair's two streams both stand when their layers are put: the
+    /// prefill's layer writes it, and the decode's takes it up at its end.
+    /// `None` on a single stream and on a decode side that came stamped.
+    noted: Option<Arc<AtomicU32>>,
 }
 
 /// The handle a layer tells its stream's end through, beside the tokens
@@ -849,43 +886,159 @@ struct CountedEnd {
     handle: RequestEnd,
     tokens_in: u32,
     tokens_out: u32,
+    /// The cached part of the prompt, counted as the prompt is: once, the
+    /// greatest a choice reports. A pair's decode side that came stamped
+    /// holds its stamp's count here, and a pair's prefill side the greatest
+    /// it has noted.
+    tokens_cached: u32,
     /// Whether a chunk of a `Delta` stream passed: the output is then the
     /// chunks' count, and no `Complete` adds to it.
     by_chunks: bool,
+    /// Whose stream this is. The layer tests it once at a `Complete` and
+    /// once at an end, and a pair's side goes on out of line. A reader's
+    /// stop tests it once more, ahead of the end it tells.
+    side: Side,
+    /// Whether an output token was already timed (stated, or held in
+    /// `TrackedStream::held_ttft` awaiting replay). While `ttft_from` stays
+    /// set for remaining fan-out siblings read ahead, live tokens are skipped.
+    ttft_stated: bool,
+    /// The dispatch's instant, until the first output token passes and no
+    /// sibling still holds an item read ahead; `None` on a stream with no
+    /// clock to it.
+    ttft_from: Option<Instant>,
+}
+
+/// Whose stream a layer lies on.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Side {
+    /// One worker's stream: its frames' cached count is the request's.
+    #[default]
+    Single,
+    /// A pair's decode side. Its own frames' cached count is the prefix its
+    /// engine was handed, whatever the cache held: none of them is read,
+    /// and a reader's stop hands none either.
+    Decode,
+    /// A pair's prefill side: the layer notes the pair's cached part and
+    /// nothing else, and it tells no end.
+    Prefill,
+}
+
+impl CountedEnd {
+    /// A `Complete`'s two counts: the prompt's once, the greatest a choice
+    /// states, and the choice's output. Behind a `Delta` stream's chunks a
+    /// `Complete` states the last chunk's tokens again and adds nothing:
+    /// the chunks were the count.
+    #[inline(always)]
+    fn count(&mut self, prompt: u32, output: u32) {
+        self.tokens_in = self.tokens_in.max(prompt);
+        if !self.by_chunks {
+            self.tokens_out = self.tokens_out.saturating_add(output);
+        }
+    }
+
+    /// The tokens a chunk of a `Delta` stream carried.
+    #[inline(always)]
+    fn count_chunk(&mut self, delta: u32) {
+        self.by_chunks = true;
+        self.tokens_out = self.tokens_out.saturating_add(delta);
+    }
 }
 
 impl ReportedStream {
-    /// The stream met `item`. A `Complete` is read for its two counts and
-    /// a chunk of a `Delta` stream for the tokens it carries: no other
+    /// The stream met `item`. A `Complete` is read for its counts and a
+    /// chunk of a `Delta` stream for the tokens it carries: no other
     /// response is looked at. An end is told, a clean one behind the counts
-    /// it states.
+    /// it states ([`Self::tell`]).
+    ///
+    /// A pair's side is tested for once at a `Complete` and once at an end,
+    /// and goes on out of line from there: a single stream pays one test
+    /// for it, and a chunk none.
     #[inline]
-    fn met(&mut self, item: Option<&Result<ProtoGenerateResponse, tonic::Status>>) {
-        let failure = match item {
+    fn met(
+        &mut self,
+        item: Option<&Result<ProtoGenerateResponse, tonic::Status>>,
+        read_ahead: Option<Instant>,
+        more_ahead: bool,
+    ) {
+        match item {
             Some(Ok(response)) => {
-                if let Some((prompt, output)) = response.complete_counts() {
-                    self.end.tokens_in = self.end.tokens_in.max(prompt);
-                    // Behind a `Delta` stream's chunks a `Complete` states
-                    // the last chunk's tokens again: the chunks were the count.
-                    if !self.end.by_chunks {
-                        self.end.tokens_out = self.end.tokens_out.saturating_add(output);
+                if let Some(from) = self.end.ttft_from {
+                    if (!self.end.ttft_stated || read_ahead.is_some())
+                        && response.carries_output_tokens()
+                    {
+                        let read_at = read_ahead.unwrap_or_else(Instant::now);
+                        self.first_token(from, read_at, more_ahead);
+                    } else if self.end.ttft_stated && !more_ahead {
+                        self.end.ttft_from = None;
                     }
-                } else if let Some(delta) = response.delta_tokens() {
-                    self.end.by_chunks = true;
-                    self.end.tokens_out = self.end.tokens_out.saturating_add(delta);
                 }
-                return;
+                if let Some((prompt, output, cached)) = response.complete_counts() {
+                    if self.end.side != Side::Single {
+                        return self.pair_side_counts(prompt, output, cached);
+                    }
+                    self.end.tokens_cached = self.end.tokens_cached.max(cached);
+                    self.end.count(prompt, output);
+                } else if let Some(delta) = response.delta_tokens() {
+                    self.end.count_chunk(delta);
+                }
             }
-            Some(Err(status)) => Some(status),
-            None => None,
-        };
+            Some(Err(status)) => self.ended(Some(status)),
+            None => self.ended(None),
+        }
+    }
+
+    /// An output token read at `read_at` passed, from a dispatch at `from`:
+    /// stated at once, so a stream dropped before its end still carries it.
+    /// Keeps `ttft_from` while `more_ahead` says a fan-out sibling still
+    /// holds a read-ahead item.
+    #[inline(never)]
+    fn first_token(&mut self, from: Instant, read_at: Instant, more_ahead: bool) {
+        self.end.ttft_stated = true;
+        if !more_ahead {
+            self.end.ttft_from = None;
+        }
+        match &self.among {
+            Some(shared) => shared.state_ttft(from, read_at),
+            None => self.end.handle.state_ttft(from, read_at),
+        }
+    }
+
+    /// The stream ended, by `failure` or clean. In line at each of the two
+    /// ends [`Self::met`] reads, so each end runs its own rows alone.
+    #[inline(always)]
+    fn ended(&mut self, failure: Option<&tonic::Status>) {
+        if self.end.side != Side::Single {
+            return self.pair_side_ended(failure);
+        }
+        self.tell(failure);
+    }
+
+    /// The stream's end, told through its handle: a failure by its status,
+    /// and a clean end behind the counts it states.
+    #[inline(always)]
+    fn tell(&mut self, failure: Option<&tonic::Status>) {
         let counted = std::mem::take(&mut self.end);
         let mut end = counted.handle;
         let shared = self.among.take();
         if failure.is_none() {
+            // The cached part is a part of the prompt this end states: it
+            // is held to that prompt, so an end that states no prompt
+            // states none of it. A part of zero is stated by no call:
+            // nobody stated one.
+            let cached = counted.tokens_cached.min(counted.tokens_in);
             match &shared {
-                Some(shared) => shared.add_tokens(counted.tokens_in, counted.tokens_out),
-                None => end.add_tokens(counted.tokens_in, counted.tokens_out),
+                Some(shared) => {
+                    shared.add_tokens(counted.tokens_in, counted.tokens_out);
+                    if cached != 0 {
+                        shared.add_cached_tokens(cached);
+                    }
+                }
+                None => {
+                    end.add_tokens(counted.tokens_in, counted.tokens_out);
+                    if cached != 0 {
+                        end.add_cached_tokens(cached);
+                    }
+                }
             }
         }
         if let Some(shared) = shared {
@@ -896,6 +1049,44 @@ impl ReportedStream {
             None => end.report(200, || true),
         }
     }
+
+    /// A pair's side met a `Complete` that states these counts. Out of
+    /// line: one call a `Complete` of a pair.
+    ///
+    /// The prefill side notes the greatest cached count so far, at once,
+    /// for the decode side's end: the prefill's reader may stop at this
+    /// frame and drop the stream unread. It counts nothing else. The decode
+    /// side counts the frame's two counts and none of its cached count.
+    #[inline(never)]
+    fn pair_side_counts(&mut self, prompt: u32, output: u32, cached: u32) {
+        if self.end.side != Side::Prefill {
+            self.end.count(prompt, output);
+        } else if cached > self.end.tokens_cached {
+            self.end.tokens_cached = cached;
+            if let Some(noted) = &self.noted {
+                noted.store(cached, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// A pair's side ended. Out of line: one call an end of a pair's side.
+    ///
+    /// The prefill side noted its part as its frames passed, and it tells
+    /// no end: the end is its decode's. The decode side takes up what the
+    /// prefill side noted, where the two share a cell: a pair's prefill is
+    /// read ahead of its decode's end. A decode side that came stamped
+    /// holds its stamp's count already. Its end is then told as a single
+    /// stream's.
+    #[inline(never)]
+    fn pair_side_ended(&mut self, failure: Option<&tonic::Status>) {
+        if self.end.side == Side::Prefill {
+            return;
+        }
+        if let Some(noted) = &self.noted {
+            self.end.tokens_cached = noted.load(Ordering::Relaxed);
+        }
+        self.tell(failure);
+    }
 }
 
 /// A stream with its first item (`None`: its end) pulled ahead of its reader
@@ -904,6 +1095,9 @@ impl ReportedStream {
 pub struct AheadStream {
     inner: ProtoStream,
     first: Option<Result<ProtoGenerateResponse, tonic::Status>>,
+    /// The instant the held item was read: a first output token is timed
+    /// at it.
+    read_at: Instant,
 }
 
 /// A [`ProtoStream`] read on behalf of one client, whose response body is
@@ -1046,6 +1240,13 @@ impl PrefillCachedTokens {
             *cached = value;
         }
     }
+
+    /// The greatest cache hit a prefill completion recorded: a pair's
+    /// cached part, counted as a request's prompt is. Zero where none was
+    /// recorded.
+    fn greatest(&self) -> u32 {
+        self.by_index.values().copied().max().unwrap_or(0)
+    }
 }
 
 /// A [`ProtoStream`] paired with the worker serving it, so each response it
@@ -1075,6 +1276,39 @@ pub struct TrackedStream {
     /// by [`ProtoStream::first_response_within`], handed to the next `next`
     /// as it was: its bookkeeping ran when it was pulled.
     replay: Option<Option<Result<ProtoGenerateResponse, tonic::Status>>>,
+    /// A streaming generation's dispatch instant, which its report layer
+    /// times the first output token from; `None` on any other stream, and
+    /// once the layer or a held first token took it.
+    ttft_from: Option<Instant>,
+    /// The dispatch and read instants of the held item's first output
+    /// token, stated through the report layer as the item is replayed.
+    held_ttft: Option<(Instant, Instant)>,
+}
+
+impl TrackedStream {
+    fn book(&mut self, item: Option<&Result<ProtoGenerateResponse, tonic::Status>>) {
+        match item {
+            Some(Ok(response)) => {
+                let now_ms = liveness::now_ms();
+                match &self.runtime {
+                    Some(runtime) => {
+                        liveness::on_token_progress_on(runtime, &self.worker, now_ms);
+                    }
+                    None => liveness::on_token_progress_at(&self.worker, now_ms),
+                }
+                if std::mem::take(&mut self.samples_success) {
+                    self.worker.record_outcome(200);
+                }
+                if self.output.is_none() {
+                    self.output = Some(OutputTicket::open(self.runtime.clone()));
+                }
+                if let Some(mut ticket) = self.prefill.take() {
+                    ticket.first_response_at(u64::from(response.cached_tokens()), now_ms);
+                }
+            }
+            Some(Err(_)) | None => self.output = None,
+        }
+    }
 }
 
 /// What [`ProtoStream::first_response_within`] found as the stream's first
@@ -1246,6 +1480,8 @@ impl Drop for PrefillTicket {
 pub(crate) struct DispatchBooking {
     prefill: Option<PrefillTicket>,
     progress: Option<ProgressTicket>,
+    /// The dispatch's instant, for a streaming generation alone.
+    ttft_from: Option<Instant>,
 }
 
 impl DispatchBooking {
@@ -1271,7 +1507,11 @@ impl DispatchBooking {
         let progress = streaming.then(|| ProgressTicket::open(runtime.clone(), now_ms));
         let prefill = (prompt_tokens > 0)
             .then(|| PrefillTicket::open(runtime, prompt_tokens, streaming, now_ms));
-        Self { prefill, progress }
+        Self {
+            prefill,
+            progress,
+            ttft_from: streaming.then_some(dispatched_at),
+        }
     }
 }
 
@@ -1285,6 +1525,7 @@ pub fn dispatch_ticket_life(worker: &Arc<dyn Worker>, prompt_tokens: u64) {
     let DispatchBooking {
         mut prefill,
         progress,
+        ..
     } = DispatchBooking::book(worker, prompt_tokens, true);
     // What a stream does at its start and at its first response.
     let runtime = worker.runtime_state();
@@ -1344,7 +1585,11 @@ impl ProtoStream {
     /// response, and the request has been in the pile since the dispatch.
     #[must_use]
     pub(crate) fn tracked_booked(self, worker: Arc<dyn Worker>, booking: DispatchBooking) -> Self {
-        let DispatchBooking { prefill, progress } = booking;
+        let DispatchBooking {
+            prefill,
+            progress,
+            ttft_from,
+        } = booking;
         let runtime = worker.runtime_state();
         Self::Tracked(Box::new(TrackedStream {
             inner: self,
@@ -1355,6 +1600,8 @@ impl ProtoStream {
             output: None,
             samples_success: false,
             replay: None,
+            ttft_from,
+            held_ttft: None,
         }))
     }
 
@@ -1399,6 +1646,8 @@ impl ProtoStream {
             output: None,
             samples_success: false,
             replay: None,
+            ttft_from: None,
+            held_ttft: None,
         }))
     }
 
@@ -1412,12 +1661,18 @@ impl ProtoStream {
     /// stream fails at once, is one failure of its worker and not a success
     /// and then a failure, which reset the breaker's streak on every
     /// request; a stream that ends with nothing on it earns no success
-    /// either, as a prefill side's does not.
+    /// either, as a prefill side's does not. A streaming side times its
+    /// first output token from `ttft_from`, the instant of its dispatch.
     #[must_use]
-    pub(crate) fn tracked_decode_side(self, worker: Arc<dyn Worker>) -> Self {
+    pub(crate) fn tracked_decode_side(
+        self,
+        worker: Arc<dyn Worker>,
+        ttft_from: Option<Instant>,
+    ) -> Self {
         let mut stream = self.tracked(worker, 0, false);
         if let Self::Tracked(tracked) = &mut stream {
             tracked.samples_success = true;
+            tracked.ttft_from = ttft_from;
         }
         stream
     }
@@ -1451,9 +1706,24 @@ impl ProtoStream {
         if let Some(held) = &tracked.replay {
             return FirstItem::of(held.as_ref());
         }
-        let item = self.next().await;
+        let (item, read_ahead) = if tracked.ttft_from.is_some() && tracked.inner.holds_ahead() {
+            let (item, read_ahead) = tracked.inner.next_untracked_timed().await;
+            tracked.book(item.as_ref());
+            (item, read_ahead)
+        } else {
+            (self.next().await, None)
+        };
         let first = FirstItem::of(item.as_ref());
         if let Self::Tracked(tracked) = self {
+            if let (Some(from), Some(Ok(response))) = (tracked.ttft_from, &item) {
+                if response.carries_output_tokens() {
+                    let read_at = read_ahead.unwrap_or_else(Instant::now);
+                    if !tracked.inner.holds_ahead() {
+                        tracked.ttft_from = None;
+                    }
+                    tracked.held_ttft = Some((from, read_at));
+                }
+            }
             tracked.replay = Some(item);
         }
         first
@@ -1470,8 +1740,13 @@ impl ProtoStream {
     ) -> Option<&Result<ProtoGenerateResponse, tonic::Status>> {
         if !self.holds_item_ahead() {
             let first = self.next_untracked().await;
+            let read_at = Instant::now();
             let inner = std::mem::replace(self, Self::Fanout(FanoutStream::new(Vec::new())));
-            *self = Self::Ahead(Box::new(AheadStream { inner, first }));
+            *self = Self::Ahead(Box::new(AheadStream {
+                inner,
+                first,
+                read_at,
+            }));
         }
         let Self::Ahead(ahead) = self else {
             return None;
@@ -1483,6 +1758,28 @@ impl ProtoStream {
     /// [`Self::first_item_ahead`]).
     pub(crate) fn holds_item_ahead(&self) -> bool {
         matches!(self, Self::Ahead(_))
+    }
+
+    /// Whether this stream (or an open child of a fan-out) still holds an
+    /// item pulled ahead of its reader.
+    fn holds_ahead(&self) -> bool {
+        match self {
+            Self::Ahead(_) => true,
+            Self::Fanout(fanout) => fanout.holds_ahead(),
+            _ => false,
+        }
+    }
+
+    /// Unwrap an [`AheadStream`] into its held item and read timestamp.
+    fn take_ahead(&mut self) -> Option<(FanoutItem, Instant)> {
+        let Self::Ahead(ahead) = self else {
+            return None;
+        };
+        let first = ahead.first.take();
+        let read_at = ahead.read_at;
+        let empty = Self::Fanout(FanoutStream::new(Vec::new()));
+        *self = std::mem::replace(&mut ahead.inner, empty);
+        Some((first, read_at))
     }
 
     /// The worker this stream was dispatched to, when it is tracked.
@@ -1543,11 +1840,64 @@ impl ProtoStream {
         }
     }
 
+    /// [`Self::report_through`] for a pair's two streams: `end` is the
+    /// handle on its decode's end. An empty handle leaves both streams as
+    /// they are, behind the one test a single stream pays. The decode side
+    /// tells the end, as a single stream does. The prefill side notes the
+    /// pair's cached part and nothing else: it is the side that read the
+    /// prompt against its cache, and the decode's engine counts the prefix
+    /// it was handed as cached ([`PrefillCachedTokens`]).
+    #[inline]
+    pub(crate) fn report_pair_through(prefill: &mut Self, decode: &mut Self, end: RequestEnd) {
+        if !end.is_empty() {
+            Self::put_pair_layers(prefill, decode, end, None);
+        }
+    }
+
+    /// [`Self::report_pair_through`] behind its test of the handle, and for
+    /// a pair of a batch, whose decode side takes `among` as any stream of
+    /// a batch does ([`Self::put_report_layer`]). The prefill's layer notes
+    /// the greatest cached count its `Complete` frames state, and tells
+    /// nothing. The decode's layer states what was noted at its clean end:
+    /// a pair's prefill is read ahead of its decode's end. A failed end
+    /// states none of it.
+    ///
+    /// A decode side that comes stamped had its prefill drained: the stamp
+    /// holds the pair's cached part, the decode's layer states it, and the
+    /// prefill's stream takes no layer.
+    #[inline(never)]
+    pub(crate) fn put_pair_layers(
+        prefill: &mut Self,
+        decode: &mut Self,
+        end: RequestEnd,
+        among: Option<Arc<SharedEnd>>,
+    ) {
+        let of_decode = CountedEnd {
+            handle: end,
+            side: Side::Decode,
+            ..CountedEnd::default()
+        };
+        let mut noted = None;
+        if !matches!(decode, Self::DecodeSide(_)) {
+            let cell = Arc::new(AtomicU32::new(0));
+            noted = Some(Arc::clone(&cell));
+            let of_prefill = CountedEnd {
+                side: Side::Prefill,
+                ..CountedEnd::default()
+            };
+            // The prefill's first: an item it held is noted ahead of an end
+            // the decode's layer meets where it is put.
+            prefill.put_layer(of_prefill, None, Some(cell));
+        }
+        decode.put_layer(of_decode, among, noted);
+    }
+
     /// [`Self::report_through`] behind its test of the handle: the layer is
     /// made whatever `end` holds. It goes under the stream's tracked layer,
     /// where it has one. A pair's decode side may come stamped
     /// ([`Self::decode_side`]): the layer goes under the stamp too, so it
-    /// lies in one place whichever shape sent the pair. The decision bench
+    /// lies in one place whichever shape sent the pair, and it states the
+    /// stamp's count as the pair's cached part. The decision bench
     /// counts the layer through this, on an empty handle. One of a batch's
     /// streams takes `among`, the end the batch shares, and tells through
     /// it.
@@ -1562,55 +1912,101 @@ impl ProtoStream {
     /// it here.
     #[inline(never)]
     pub(crate) fn put_report_layer(&mut self, end: RequestEnd, among: Option<Arc<SharedEnd>>) {
+        let end = CountedEnd {
+            handle: end,
+            ..CountedEnd::default()
+        };
+        self.put_layer(end, among, None);
+    }
+
+    /// The layer of [`Self::put_report_layer`], with the handle and the
+    /// part it counts by: a single stream's, or one side's of a pair with
+    /// the cell its two sides share ([`Self::put_pair_layers`]).
+    #[inline]
+    fn put_layer(
+        &mut self,
+        mut end: CountedEnd,
+        among: Option<Arc<SharedEnd>>,
+        noted: Option<Arc<AtomicU32>>,
+    ) {
         debug_assert!(
             !matches!(self, Self::Watched(_)),
             "the layer is put before the stream is watched"
         );
         let over = match self {
-            Self::DecodeSide(side) => &mut side.inner,
+            Self::DecodeSide(side) => {
+                // A stream that comes stamped is a pair's decode side, and
+                // its stamp holds what the prefill's frames stated.
+                end.side = Side::Decode;
+                end.tokens_cached = side.prefill.greatest();
+                &mut side.inner
+            }
             stream => stream,
         };
         let (over, held) = match over {
             Self::Tracked(tracked) => {
-                let TrackedStream { inner, replay, .. } = &mut **tracked;
+                let TrackedStream {
+                    inner,
+                    replay,
+                    ttft_from,
+                    held_ttft,
+                    ..
+                } = &mut **tracked;
+                end.ttft_from = ttft_from.take();
+                end.ttft_stated = held_ttft.is_some();
                 (inner, replay.as_ref())
             }
             stream => (stream, None),
         };
         // Nothing unwinds between the take and the write that follows it.
+        // The layer is made in its box at once: it is not copied again
+        // behind the held item's read.
         let empty = Self::Fanout(FanoutStream::new(Vec::new()));
         let inner = std::mem::replace(over, empty);
-        let end = CountedEnd {
-            handle: end,
-            ..CountedEnd::default()
-        };
-        let mut layer = ReportedStream { inner, end, among };
+        let mut layer = Box::new(ReportedStream {
+            inner,
+            end,
+            among,
+            noted,
+        });
         if let Some(held) = held {
-            layer.met(held.as_ref());
+            let more_ahead = layer.inner.holds_ahead();
+            layer.met(held.as_ref(), None, more_ahead);
         }
-        *over = Self::Reported(Box::new(layer));
+        *over = Self::Reported(layer);
     }
 
     /// The reader's own stop ended the generation while the engine streamed
     /// on. The answer is whole, so the stream tells Grand Central the
-    /// worker's 200 as at a clean end ([`ReportedStream`]), with no tokens:
-    /// the frames that passed are not its whole count. It is then dropped
-    /// un-marked, which aborts the engine's tail.
+    /// worker's 200 as at a clean end ([`ReportedStream`]), behind the two
+    /// counts `counted` hands: the output its client is told, and the
+    /// prompt whole as the reader read it. A chat's usage drops the prompt
+    /// tokens its provider does not bill, and a message's usage states the
+    /// cache hit apart: the end states the prompt whole, as a clean end
+    /// does. The two take the place of the layer's own, whole: the frames
+    /// that passed hold the engine's tail past the stop. The stream is then
+    /// dropped un-marked, which aborts that tail.
+    ///
+    /// `counted` hands a third count behind the two: the cached part of the
+    /// prompt, as the reader read it. It takes the place of the layer's own
+    /// too. A pair's decode side takes none of it: a pair's cached part is
+    /// its prefill's, noted by that side or held off the stamp.
     ///
     /// A streaming reader's stream over a classic request is the watch for
     /// its client over the tracked layer over its worker's own stream, and
     /// a decode side lays its stamp over that. Such a stream holds no layer
     /// to tell through: it is tested for that shape in line and dropped as
     /// before. A stream of any other shape walks its layers out of line.
+    /// `counted` is asked where a layer tells, and by no other stream.
     #[inline]
-    pub(crate) fn abort_past_stop(mut self) {
+    pub(crate) fn abort_past_stop(mut self, counted: impl Fn() -> (u32, u32, u32)) {
         let plain = self.has_only_watch_and_tracking()
             || matches!(
                 &self,
                 Self::DecodeSide(side) if side.inner.has_only_watch_and_tracking()
             );
         if !plain {
-            self.tell_stop();
+            self.tell_stop(&counted);
         }
     }
 
@@ -1625,12 +2021,20 @@ impl ProtoStream {
     }
 
     /// [`Self::abort_past_stop`] for a stream that may hold the layer, out
-    /// of line: the layers are walked, and the layer tells the good end.
+    /// of line: the layers are walked, and the layer tells the good end
+    /// behind the reader's counts.
     #[inline(never)]
-    fn tell_stop(&mut self) {
+    fn tell_stop(&mut self, counted: &dyn Fn() -> (u32, u32, u32)) {
         if let Some(reported) = self.reported() {
-            (reported.end.tokens_in, reported.end.tokens_out) = (0, 0);
-            reported.met(None);
+            let (tokens_in, tokens_out, tokens_cached) = counted();
+            (reported.end.tokens_in, reported.end.tokens_out) = (tokens_in, tokens_out);
+            // A pair's decode side keeps what it holds: the pair's cached
+            // part is its prefill's, noted by that side or held here off
+            // the stamp.
+            if reported.end.side == Side::Single {
+                reported.end.tokens_cached = tokens_cached;
+            }
+            reported.met(None, None, false);
         }
     }
 
@@ -1768,6 +2172,12 @@ impl ProtoStream {
             return self.next_untracked().await;
         };
         if let Some(item) = tracked.replay.take() {
+            if let (Some((from, read_at)), Self::Reported(layer)) =
+                (tracked.held_ttft.take(), &mut tracked.inner)
+            {
+                let more_ahead = layer.inner.holds_ahead();
+                layer.first_token(from, read_at, more_ahead);
+            }
             return item;
         }
         // Every dispatched stream is one tracked layer over a transport
@@ -1778,35 +2188,39 @@ impl ProtoStream {
         } else {
             tracked.inner.next_untracked().await
         };
-        match &item {
-            Some(Ok(response)) => {
-                // One stamp for the message: the worker's progress note and,
-                // on the first response, the end of the prompt's prefill.
-                let now_ms = liveness::now_ms();
-                match &tracked.runtime {
-                    Some(runtime) => {
-                        liveness::on_token_progress_on(runtime, &tracked.worker, now_ms);
-                    }
-                    None => liveness::on_token_progress_at(&tracked.worker, now_ms),
-                }
-                if std::mem::take(&mut tracked.samples_success) {
-                    tracked.worker.record_outcome(200);
-                }
-                if tracked.output.is_none() {
-                    tracked.output = Some(OutputTicket::open(tracked.runtime.clone()));
-                }
-                // The ticket is taken, not cleared after the fact: a clear
-                // of an empty slot still runs the slot's drop glue, on
-                // every message of the stream.
-                if let Some(mut ticket) = tracked.prefill.take() {
-                    ticket.first_response_at(u64::from(response.cached_tokens()), now_ms);
-                }
-            }
-            // The stream ended, or failed: what the worker was producing for
-            // it is over, whenever its reader lets go of it.
-            Some(Err(_)) | None => tracked.output = None,
-        }
+        tracked.book(item.as_ref());
         item
+    }
+
+    /// Next item together with the instant it was read ahead, where this
+    /// stream (or a fan-out's selected child) replayed an [`AheadStream`].
+    async fn next_untracked_timed(
+        &mut self,
+    ) -> (
+        Option<Result<ProtoGenerateResponse, tonic::Status>>,
+        Option<Instant>,
+    ) {
+        if let Some((first, read_at)) = self.take_ahead() {
+            return (first, Some(read_at));
+        }
+        match self {
+            Self::Fanout(fanout) => {
+                let (item, read_at) = fanout.next_timed().await;
+                (item.map(reject_engine_error), read_at)
+            }
+            _ => (self.next_untracked().await, None),
+        }
+    }
+
+    /// Fan-out child read carrying any replayed [`AheadStream`] read instant.
+    async fn next_timed_child(&mut self) -> (FanoutItem, Option<Instant>) {
+        if let Some((first, read_at)) = self.take_ahead() {
+            return (first, Some(read_at));
+        }
+        match self {
+            Self::Fanout(fanout) => fanout.next_timed().await,
+            _ => (self.next().await, None),
+        }
     }
 
     /// The next item of a stream that is not [`Self::Tracked`]; a tracked
@@ -1859,8 +2273,15 @@ impl ProtoStream {
             // Read behind a boxed future, as any layer under the tracked
             // one is: the stream under it mapped the item.
             Self::Reported(reported) => {
-                let item = Box::pin(reported.inner.next_untracked()).await;
-                reported.met(item.as_ref());
+                let (item, read_ahead, more_ahead) = if reported.end.ttft_from.is_some()
+                    && reported.inner.holds_ahead()
+                {
+                    let (item, read_ahead) = Box::pin(reported.inner.next_untracked_timed()).await;
+                    (item, read_ahead, reported.inner.holds_ahead())
+                } else {
+                    (Box::pin(reported.inner.next_untracked()).await, None, false)
+                };
+                reported.met(item.as_ref(), read_ahead, more_ahead);
                 return item;
             }
         };
@@ -1965,6 +2386,8 @@ impl ProtoStream {
                     output,
                     samples_success,
                     replay,
+                    ttft_from,
+                    held_ttft,
                 } = *stream;
                 Self::Tracked(Box::new(TrackedStream {
                     inner: inner.defer_abort_within(bound),
@@ -1975,6 +2398,8 @@ impl ProtoStream {
                     output,
                     samples_success,
                     replay,
+                    ttft_from,
+                    held_ttft,
                 }))
             }
             Self::DecodeSide(side) => {
@@ -1985,10 +2410,15 @@ impl ProtoStream {
                 }))
             }
             Self::Ahead(ahead) => {
-                let AheadStream { inner, first } = *ahead;
+                let AheadStream {
+                    inner,
+                    first,
+                    read_at,
+                } = *ahead;
                 Self::Ahead(Box::new(AheadStream {
                     inner: inner.defer_abort_within(bound),
                     first,
+                    read_at,
                 }))
             }
             Self::Watched(watched) => {
@@ -2004,9 +2434,19 @@ impl ProtoStream {
                 }))
             }
             Self::Reported(reported) => {
-                let ReportedStream { inner, end, among } = *reported;
+                let ReportedStream {
+                    inner,
+                    end,
+                    among,
+                    noted,
+                } = *reported;
                 let inner = inner.defer_abort_within(bound);
-                Self::Reported(Box::new(ReportedStream { inner, end, among }))
+                Self::Reported(Box::new(ReportedStream {
+                    inner,
+                    end,
+                    among,
+                    noted,
+                }))
             }
         }
     }
@@ -2097,8 +2537,10 @@ impl<C: FanoutChild> FanoutChild for FanoutStream<C> {
 }
 
 type FanoutItem = Option<Result<ProtoGenerateResponse, tonic::Status>>;
-/// One child's pending `next_item`, tagged with the child's position.
-type FanoutPoll<'a> = Pin<Box<dyn Future<Output = (usize, FanoutItem)> + Send + 'a>>;
+/// One child's pending poll, tagged with the child's position and metadata.
+type FanoutPoll<'a, T = ()> = Pin<Box<dyn Future<Output = (usize, FanoutItem, T)> + Send + 'a>>;
+type TimedFanoutFuture<'a> =
+    Pin<Box<dyn Future<Output = (FanoutItem, Option<Instant>)> + Send + 'a>>;
 
 impl<C: FanoutChild> FanoutStream<C> {
     pub fn new(children: Vec<C>) -> Self {
@@ -2116,40 +2558,47 @@ impl<C: FanoutChild> FanoutStream<C> {
 
     /// Next response from any open child, stamped with that child's index.
     pub async fn next(&mut self) -> FanoutItem {
+        self.next_by(|position, child| {
+            Box::pin(async move { (position, child.next_item().await, ()) })
+        })
+        .await
+        .0
+    }
+
+    async fn next_by<T: Default + Send>(
+        &mut self,
+        mut poll_child: impl for<'a> FnMut(usize, &'a mut C) -> FanoutPoll<'a, T>,
+    ) -> (FanoutItem, T) {
         loop {
             let len = self.children.len();
             if len == 0 {
-                return None;
+                return (None, T::default());
             }
             let start = self.cursor % len;
             self.cursor = (start + 1) % len;
             // Open children before the cursor go to the back of the poll
             // order, so the cursor rotates which child gets the first look.
             let skip = self.children[..start].iter().flatten().count();
-            let mut polls: Vec<FanoutPoll<'_>> = self
+            let mut polls: Vec<FanoutPoll<'_, T>> = self
                 .children
                 .iter_mut()
                 .enumerate()
                 .filter_map(|(position, child)| {
-                    child.as_mut().map(|child| {
-                        let poll: FanoutPoll<'_> =
-                            Box::pin(async move { (position, child.next_item().await) });
-                        poll
-                    })
+                    child.as_mut().map(|child| poll_child(position, child))
                 })
                 .collect();
             if polls.is_empty() {
-                return None;
+                return (None, T::default());
             }
             let rotate = skip % polls.len();
             polls.rotate_left(rotate);
-            let ((position, item), _, _) = select_all(polls).await;
+            let ((position, item, meta), _, _) = select_all(polls).await;
             match item {
                 Some(Ok(mut response)) => {
                     response.set_index(u32::try_from(position).unwrap_or(u32::MAX));
-                    return Some(Ok(response));
+                    return (Some(Ok(response)), meta);
                 }
-                Some(Err(status)) => return Some(Err(status)),
+                Some(Err(status)) => return (Some(Err(status)), meta),
                 None => self.children[position] = None,
             }
         }
@@ -2184,6 +2633,21 @@ impl<C: FanoutChild> FanoutStream<C> {
     }
 }
 
+impl FanoutStream {
+    fn holds_ahead(&self) -> bool {
+        self.children.iter().flatten().any(ProtoStream::holds_ahead)
+    }
+
+    fn next_timed(&mut self) -> TimedFanoutFuture<'_> {
+        Box::pin(self.next_by(|position, child| {
+            Box::pin(async move {
+                let (item, read_at) = child.next_timed_child().await;
+                (position, item, read_at)
+            })
+        }))
+    }
+}
+
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/grpc/proto_wrapper/fanout_tests.rs"]
 mod fanout_tests;
@@ -2203,6 +2667,10 @@ mod watched_tests;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/grpc/proto_wrapper/token_tests.rs"]
 mod token_tests;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/grpc/proto_wrapper/input_logprob_tests.rs"]
+mod input_logprob_tests;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/grpc/proto_wrapper/output_logprob_tests.rs"]

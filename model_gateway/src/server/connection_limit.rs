@@ -64,6 +64,9 @@ pub enum BoundedListener {
     Data,
     /// The admin listener, bounded by `--admin-max-connections`.
     Admin,
+    /// A dynamic Gateway API listener, bounded by its listener-set connection limit.
+    #[cfg(feature = "gateway-api")]
+    GatewayApi,
 }
 
 impl BoundedListener {
@@ -75,6 +78,8 @@ impl BoundedListener {
             Self::Admin => {
                 "the admin listener's connection limit (--admin-max-connections) is reached"
             }
+            #[cfg(feature = "gateway-api")]
+            Self::GatewayApi => "the gateway-api listener's connection limit is reached",
         }
     }
 
@@ -83,6 +88,8 @@ impl BoundedListener {
         match self {
             Self::Data => "data",
             Self::Admin => "admin",
+            #[cfg(feature = "gateway-api")]
+            Self::GatewayApi => "gateway_api",
         }
     }
 }

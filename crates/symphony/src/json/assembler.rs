@@ -8,13 +8,11 @@
 //! own bytes: what a client receives, concatenated, is exactly what the model wrote as the
 //! arguments value, spacing included, but for a raw control character inside a string, which JSON
 //! forbids and the fragment writes as its escape (`Prefix::escaped`), and no fragment ever has to
-//! be revised; arguments that stop being JSON are said to, once, by a `Malformed` event of no
-//! bytes where they stop, and the call still carries every byte of them (`json::fragments`); an
-//! object that ends
-//! without an arguments member is a call with none, `{}`, one fragment of no bytes, as every
-//! other syntax writes a call with nothing in it. The old crate had no
-//! equivalent; it parsed the partial object on every chunk, re-serialized the arguments and emitted
-//! the difference, which is how `{"city": "Paris"}` reached clients as `{"city":"Paris"}`.
+//! be revised. Arguments that stop being JSON are said to, once, by a `Malformed` event of no
+//! bytes where they stop, and the call still carries every byte of them (`json::fragments`). An
+//! object that ends without an arguments member is a call with none, `{}`, one fragment of no
+//! bytes, as every other syntax writes a call with nothing in it. The arguments are not
+//! re-serialized: `{"city": "Paris"}` reaches clients as written.
 //!
 //! Notes on what this module decides, and on what it leaves open: `docs/assemblers.md`.
 
@@ -29,6 +27,12 @@ use crate::{
 /// A delta of at most this many bytes goes to an object whole; a longer one goes in pieces, each
 /// at most as long as the larger of this and what the object then holds ([`Assembler::feed`]).
 const FIRST_PIECE: usize = 1024;
+
+/// The room an object's text takes once the first short delta that holds bytes leaves it open (an
+/// empty one takes none): a call object of a usual length then grows in place, where doubling
+/// from eight bytes would copy it up to five times. A delta that holds the whole object takes its
+/// own length.
+const FIRST_ROOM: usize = 256;
 
 /// The events of one tool call, from the bytes of its object.
 #[derive(Clone, Debug)]
@@ -137,8 +141,8 @@ impl Assembler {
         self.done
     }
 
-    /// Whether a call has started, that is, whether `ToolCallStart` has been pushed. A format counts
-    /// its calls and advances their index by this, not by the markers it saw.
+    /// Whether a call has started, that is, whether `ToolCallStart` has been pushed. A format
+    /// counts its calls and advances their index by this, not by the markers it saw.
     pub fn started(&self) -> bool {
         self.started
     }
@@ -147,8 +151,9 @@ impl Assembler {
     /// the bytes the object took: all of them before the close, up to the closing brace in the
     /// piece that carries it, none after it. An object that ends where its outline stopped
     /// ([`Self::ending_where_refused`]) takes a long delta up to the end of the piece in which it
-    /// stopped. An argument fragment that lies within `bytes` borrows them (`'d`, the delta's
-    /// life, as the events of a text delta borrow it).
+    /// stopped. An argument fragment, and the source of the call's start or end, that lies
+    /// within `bytes` borrows them (`'d`, the delta's life, as the events of a text delta borrow
+    /// it).
     pub fn feed<'d>(&mut self, bytes: &'d str, out: &mut Events<'d>) -> usize {
         if self.done {
             return 0;
@@ -156,13 +161,20 @@ impl Assembler {
         let before = self.text.len();
         let mut fed = bytes.len();
         if bytes.len() <= FIRST_PIECE {
+            let first = self.text.capacity() == 0 && !bytes.is_empty();
             self.text.push_str(bytes);
             self.scanner.advance(&self.text);
+            if first && self.scanner.found().close.is_none() {
+                // The first delta that holds bytes left the object open: the rest of a usual
+                // object then fits.
+                self.text
+                    .reserve(FIRST_ROOM.saturating_sub(self.text.len()));
+            }
         } else {
             // A long delta goes in a piece at a time, each at most as long as the larger of
             // `FIRST_PIECE` and what the object holds, until the object closes: what stands
             // behind the close is the caller's, and the copy runs past the close by less than
-            // one such piece. Appending the whole delta copied the rest of it once for every
+            // one such piece. Appending the whole delta would copy the rest of it once for every
             // object of a run.
             fed = 0;
             while fed < bytes.len() && self.scanner.found().close.is_none() {
@@ -240,7 +252,7 @@ impl Assembler {
                 index: self.index,
                 id: self.id.clone(),
                 name,
-                source: Text::uncounted(self.text[..head_end].to_owned()),
+                source: Text::uncounted(Arrived::bytes(&self.text, 0, head_end, Some(arrived))),
             });
             self.started = true;
         }
@@ -274,7 +286,7 @@ impl Assembler {
             });
             out.push(Event::ToolCallEnd {
                 index: self.index,
-                source: Text::uncounted(self.text[tail_start..at].to_owned()),
+                source: Text::uncounted(Arrived::bytes(&self.text, tail_start, at, Some(arrived))),
                 ended: CallEnd::Closed,
             });
             self.done = true;
@@ -303,7 +315,12 @@ impl Assembler {
             });
             out.push(Event::ToolCallEnd {
                 index: self.index,
-                source: Text::uncounted(self.text[tail_start..close].to_owned()),
+                source: Text::uncounted(Arrived::bytes(
+                    &self.text,
+                    tail_start,
+                    close,
+                    Some(arrived),
+                )),
                 ended: CallEnd::Closed,
             });
             self.done = true;
@@ -316,7 +333,7 @@ impl Assembler {
     /// arguments for it as for one written `"arguments": {}`, and the other syntaxes' call with
     /// nothing in it. Pushed before the end, where the object closed or ended short of its close.
     /// A member whose key came and whose value never began is not one: the call ends with what
-    /// arrived, as before, and nothing is made up for a value the model botched.
+    /// arrived, and nothing is made up for a value the model botched.
     fn no_arguments(&self, arguments: Option<&Span>, out: &mut Events) {
         if arguments.is_none() && !self.scanner.found().arguments_named {
             out.push(Event::ToolCallArguments {
@@ -726,6 +743,30 @@ mod tests {
     }
 
     #[test]
+    fn the_start_and_the_end_of_a_whole_object_borrow_its_delta() {
+        let mut assembler = Assembler::new(0, "call_0");
+        let mut out = Events::new();
+        assembler.feed(CALL, &mut out);
+        let delta = CALL.as_bytes().as_ptr_range();
+        let borrowed = out
+            .as_slice()
+            .iter()
+            .filter(|event| match event {
+                Event::ToolCallStart { source, .. } | Event::ToolCallEnd { source, .. } => {
+                    delta.contains(&source.text.as_ptr())
+                }
+                _ => false,
+            })
+            .count();
+        assert_eq!(
+            borrowed,
+            2,
+            "the start or the end copied the bytes of its delta: {:?}",
+            out.as_slice()
+        );
+    }
+
+    #[test]
     fn every_cut_gives_the_same_call_with_the_arguments_in_the_models_bytes() {
         let whole = run(&[CALL]);
         let mut cuts: Vec<Vec<&str>> = (1..CALL.len())
@@ -1119,11 +1160,10 @@ mod tests {
     /// What the partial parser tolerates and a strict reader refuses (a value left out, a trailing
     /// comma after a value and after a member, list items left out, an escape JSON lacks, a `\u`
     /// escape short of four hex digits, a bracket of the wrong kind, whitespace JSON lacks, a
-    /// number and a word cut short before a close) closed a call as whole with arguments no JSON
-    /// reader takes. The break is said at the first byte a strict reader refuses, by one
-    /// `Malformed { InvalidArguments }` event of no bytes, the fragments before it a prefix such a
-    /// reader takes, the rest of the value fragments as written; the object's brace ends the
-    /// call, and the cut changes nothing of it.
+    /// number and a word cut short before a close) is refused at the first such byte, by one
+    /// `Malformed { InvalidArguments }` event of no bytes: the fragments before it are a prefix a
+    /// strict reader takes, the rest of the value fragments as written; the object's brace ends
+    /// the call, and the cut changes nothing of it.
     #[test]
     fn arguments_a_strict_reader_refuses_are_said_to_at_the_first_such_byte_and_kept_whole() {
         let strict_prefix = |text: &str| match serde_json::from_str::<serde_json::Value>(text) {
@@ -1276,6 +1316,66 @@ mod tests {
         }
     }
 
+    /// The first short delta takes room for an object of a usual length at once, so the pieces of
+    /// such an object take no new room and its text is never copied to a larger one.
+    #[test]
+    fn the_first_short_delta_takes_room_for_a_usual_object_at_once() {
+        assert!(CALL.len() <= FIRST_ROOM);
+        let mut assembler = Assembler::new(0, "call_0");
+        let mut out = Events::new();
+        let mut room = None;
+        for piece in CALL.as_bytes().chunks(8) {
+            let piece = std::str::from_utf8(piece).expect("the call is ASCII");
+            assert_eq!(assembler.feed(piece, &mut out), piece.len());
+            let now = assembler.text.capacity();
+            assert!(now >= FIRST_ROOM, "{now} bytes of room after {piece:?}");
+            let first = *room.get_or_insert(now);
+            assert_eq!(first, now, "the text took new room at {piece:?}");
+        }
+        assert!(assembler.done());
+        assert_eq!(sources(out.as_slice()), CALL);
+        let mut whole = Assembler::new(0, "call_0");
+        assert_eq!(whole.feed(CALL, &mut Events::new()), CALL.len());
+        assert!(
+            whole.text.capacity() < FIRST_ROOM,
+            "a whole object took more than its length"
+        );
+    }
+
+    /// An empty first piece (where the marker of a named call ends a delta) takes no room: an
+    /// object whole in the next delta takes its own length, and one in short pieces the first room.
+    #[test]
+    fn an_empty_first_piece_takes_no_room() {
+        let long = format!(
+            r#"{{"name": "f", "arguments": {{"q": "{}"}}}}"#,
+            "x".repeat(FIRST_ROOM)
+        );
+        let mut whole = Assembler::new(0, "call_0");
+        assert_eq!(whole.feed("", &mut Events::new()), 0);
+        assert_eq!(whole.text.capacity(), 0, "an empty piece took room");
+        assert_eq!(whole.feed(&long, &mut Events::new()), long.len());
+        assert!(whole.done());
+        assert_eq!(
+            whole.text.capacity(),
+            long.len(),
+            "a whole object took more than its length"
+        );
+        let mut pieces = Assembler::new(0, "call_0");
+        assert_eq!(pieces.feed("", &mut Events::new()), 0);
+        let mut out = Events::new();
+        for piece in CALL.as_bytes().chunks(8) {
+            let piece = std::str::from_utf8(piece).expect("the call is ASCII");
+            assert_eq!(pieces.feed(piece, &mut out), piece.len());
+            assert_eq!(
+                pieces.text.capacity(),
+                FIRST_ROOM,
+                "the room after {piece:?}"
+            );
+        }
+        assert!(pieces.done());
+        assert_eq!(sources(out.as_slice()), CALL);
+    }
+
     #[test]
     fn feed_says_how_many_bytes_the_object_took_and_takes_none_after_the_close() {
         let mut assembler = Assembler::new(0, "call_0");
@@ -1341,7 +1441,7 @@ mod tests {
             ]
         );
         // Byte by byte, with the junk after the value rather than inside it: the arguments stay
-        // whole, the object never closes, and the junk comes back as the unterminated region's tail.
+        // whole, the object never closes, the junk comes back as the unterminated region's tail.
         let text = r#"{"name": "f", "arguments": {"a": 1} junk}"#;
         let pieces: Vec<&str> = text
             .char_indices()
@@ -1508,7 +1608,7 @@ mod tests {
         // An arguments member whose value never began is not a call with none: its key came, so
         // no `{}` is made up for it; the call ends with what arrived, a `Malformed` event of no
         // bytes saying that it has no whole arguments, and the bytes from the stop on are the
-        // caller's, as before.
+        // caller's.
         let (events, tail) = feed(r#"{"name": "f", "arguments": }</f>"#, false);
         assert_eq!(
             events,
@@ -1535,7 +1635,7 @@ mod tests {
         );
         assert_eq!(tail, Some(("x</f>".to_string(), Some(' '))));
 
-        // A plain object keeps every byte, as before: its region's close ends it.
+        // A plain object keeps every byte: its region's close ends it.
         let mut assembler = Assembler::new(0, "call_0");
         let mut out = Events::new();
         assert_eq!(assembler.feed(text, &mut out), text.len());
@@ -1545,9 +1645,8 @@ mod tests {
 
     #[test]
     fn a_long_arguments_string_fed_by_the_character_costs_time_linear_in_its_length() {
-        // 200 KB of arguments, the size of a code patch a model writes as one call. Read once per
-        // byte, this takes well under a second in a debug build; read again on every piece, as
-        // the first version did, it took minutes.
+        // 200 KB of arguments, the size of a code patch a model writes as one call: read once per
+        // byte, not again on every piece.
         let patch: String = (0..4_000)
             .map(|i| format!("line {i}: let value = compute(input[{i}]) + {i};\\n"))
             .collect();

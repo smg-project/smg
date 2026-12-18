@@ -1,0 +1,11 @@
+kind: printed
+flags:
+  - --policy
+  - bucket
+  - --balance-abs-threshold
+  - "16"
+  - --balance-rel-threshold
+  - "2"
+  - --bucket-adjust-interval-secs
+  - "30"
+expected: spec.yaml

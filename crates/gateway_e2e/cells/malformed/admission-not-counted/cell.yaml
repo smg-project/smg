@@ -1,0 +1,46 @@
+shows: Requests refused as malformed under a scheduler admission move none of its request counts, while the good ones after them count as passed.
+
+workers:
+  - name: a
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  - send: { as: refused, count: 3, body: { model: mock-model, max_tokens: 1 } }
+  # One after the other, each well inside the limit of four.
+  - send: { as: good, count: 2 }
+
+expect:
+  - answers: { of: prime, status: 200 }
+  - answers:
+      of: refused
+      status: 400
+      code: missing_required_parameter
+  - answers:
+      of: good
+      status: 200
+      worker: { a: 2 }
+  - received: { a: 3 }
+  # Every result of the default band: the two good requests, passed. A
+  # refusal that reached the admission would count in this band too.
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0" }
+      is: 2
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: passed }
+      is: 2

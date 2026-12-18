@@ -56,6 +56,7 @@ pub fn worker(id: &str, url: &str, runtime: RuntimeType) -> RlWorkerInfo {
         dp_size: None,
         labels,
         control_url: Some(base_url),
+        control_dial_url: None,
         control_client: Ok(test_client()),
         control_calls: None,
     }
@@ -218,6 +219,7 @@ pub fn zmq_worker(id: &str, calls: Arc<FakeCalls>) -> RlWorkerInfo {
     );
     w.connection_mode = ConnectionMode::Zmq;
     w.control_url = None;
+    w.control_dial_url = None;
     w.control_calls = Some(calls);
     w
 }

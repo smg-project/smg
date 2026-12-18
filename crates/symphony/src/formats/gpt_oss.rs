@@ -28,7 +28,6 @@ use crate::{
 /// The most bytes a call's header holds undecided, the matcher's own default.
 const HOLD_CAP_BYTES: u32 = 8192;
 
-/// The gpt-oss table.
 pub fn gpt_oss() -> Format {
     Format::new("gpt_oss")
         .terminal("analysis", "<|channel|>analysis<|message|>")
@@ -95,19 +94,18 @@ pub fn gpt_oss() -> Format {
         .writes_the_first_call_alone()
 }
 
-/// How a forced call is written: the commentary message to the tool, its header the recipient
-/// and the JSON constraint with nothing between them, and the arguments as one JSON value; the
-/// turn's stop (`<|call|>`) closes it, so the call writes no close and a turn holds one call:
-/// the layout names no text between two calls, and a request that asks for one call at most
-/// gets the same tag. A thought before it closes with `<|end|>` and the next message's
-/// `<|start|>assistant` follows. The answer has no layout of its own.
+/// How a forced call is written: the commentary message to the tool, its header the recipient and
+/// the JSON constraint with nothing between them (no space before `<|constrain|>`: the model writes
+/// one, and the reader takes both, `docs/tables.md`), and the arguments as one JSON value. The
+/// turn's stop (`<|call|>`) closes it, so the call writes no close and a turn holds one call (the
+/// layout names no text between two calls); a request for at most one call gets the same tag. A
+/// thought before it closes with `<|end|>` and the next message's `<|start|>assistant` follows.
+/// The answer has no layout of its own.
 ///
-/// The header is written with no space before `<|constrain|>`, as the gateway has always held a
-/// forced call of this format; the model itself writes a space there, and the reader takes both
-/// (`docs/tables.md`). The same layout writes the tag of a request that owes no call, and the
-/// text after the thought's close stands in a JSON answer's tag. That close ends every message
-/// of the conversation, a user's too, so every generation prompt ends with it and the turn's
-/// opener: the table says so, and [`Format::thought_closed`] reads no prompt as a closed thought.
+/// The same layout writes the tag of a request that owes no call, and the text after the thought's
+/// close stands in a JSON answer's tag. That close ends every message of the conversation, a user's
+/// too, so every generation prompt ends with it and the turn's opener: [`Format::thought_closed`]
+/// reads no prompt as a closed thought.
 fn layout() -> Layout {
     let piece = |text: &str| Segment::Lit(text.into());
     Layout {
@@ -187,9 +185,8 @@ mod tests {
         Declared,
     };
 
-    /// Each turn reads as the Harmony token parser reads it: the thought, the answer, a call
-    /// under either order of its header, and every header whose body is a thought, the stop
-    /// token hidden as the stop decoder hides it. The one turn it reads otherwise says so.
+    /// Each turn reads as the Harmony token parser reads it, the stop token hidden as the stop
+    /// decoder hides it; a turn it reads otherwise says so.
     #[test]
     fn a_turn_reads_as_the_harmony_parser_reads_it() {
         let call = ("get_weather", r#"{"city": "Paris"}"#);
@@ -251,6 +248,12 @@ mod tests {
                 None,
                 vec![call],
             ),
+            // A channel whose name begins with a named one and runs on reads as that channel;
+            // `final` is named whole, so its body is the answer. Not the token parser's read: it
+            // takes each such channel as one of its own.
+            ("<|channel|>analysisX<|message|>Hmm.".into(), Some("Hmm."), None, vec![]),
+            ("<|channel|>commentaryX<|message|>Hmm.".into(), Some("Hmm."), None, vec![]),
+            ("<|channel|>finalX<|message|>Done.".into(), None, Some("Done."), vec![]),
             // A recipient that is no function and no tool of the model's own: the channel decides.
             (
                 "<|channel|>commentary to=repo_browser.print_tree <|constrain|>json<|message|>\
@@ -268,6 +271,17 @@ mod tests {
             ),
             // A header that names no channel.
             ("<|message|>Plain.".into(), None, Some("Plain."), vec![]),
+            // A channel the table does not name: its body is the answer.
+            ("<|channel|>notes<|message|>Plain.".into(), None, Some("Plain."), vec![]),
+            // A call whose body is no JSON value: the body as written is its arguments.
+            (
+                "<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>\
+                 city=Paris"
+                    .into(),
+                None,
+                None,
+                vec![("get_weather", "city=Paris")],
+            ),
         ];
         // The model's own tools, under either order of the header and on every channel.
         for tool in ["python", "browser", "container"] {
@@ -345,14 +359,14 @@ mod tests {
         assert_eq!(format.layout(), Some(&layout()));
     }
 
-    /// The bytes a forced call of this format has always been held to, before the arguments.
-    /// What the tag takes and refuses around them, wherever the prompt and the engine leave the
-    /// model, is held as text in `tests/bellwether_templates.rs`.
+    /// The bytes a forced call is held to before the arguments. What the tag takes and refuses
+    /// around them, wherever the prompt and the engine leave the model, is held as text in
+    /// `tests/bellwether_templates.rs`.
     const FORCED: &str =
         "<|channel|>commentary to=functions.get_weather<|constrain|>json<|message|>";
 
-    /// The forced bytes are the pipeline's spelling, with no space before `<|constrain|>`; the
-    /// chat template renders one there. The table reads both as the same call.
+    /// The forced bytes have no space before `<|constrain|>`; the chat template renders one. The
+    /// table reads both as the same call.
     #[test]
     fn the_forced_bytes_read_back_as_the_call() {
         for output in [
@@ -412,7 +426,7 @@ mod tests {
     }
 
     /// A JSON answer's tag, which has no layout of its own, is the final message; behind an open
-    /// thought the next message's opener now stands after the thought's close, as before a call.
+    /// thought the next message's opener stands after the thought's close, as before a call.
     #[test]
     fn a_json_answer_behind_an_open_thought_opens_the_next_message() {
         let format = gpt_oss();
@@ -455,10 +469,9 @@ mod tests {
         }
     }
 
-    /// A prompt of the family ends with the close of the message before the turn and the turn's
-    /// opener, the bytes the layout writes after a thought: `<|end|>` closes every message alike,
-    /// so such a prompt says nothing of a thought and reads as not closed
-    /// ([`Format::thought_closed`]).
+    /// A prompt of the family ends with the previous message's close and the turn's opener, the
+    /// bytes the layout writes after a thought; `<|end|>` closes every message, so it reads as not
+    /// closed ([`Format::thought_closed`]).
     #[test]
     fn a_generation_prompt_does_not_read_as_a_closed_thought() {
         let format = gpt_oss();
@@ -472,10 +485,10 @@ mod tests {
         }
     }
 
-    /// The word is this table's own: every other table of the registry whose layout writes text
-    /// after the thought's close still reads a prompt that ends with that close and that text as
-    /// a closed thought. The walk passes this table by its name, so it holds where the registry
-    /// lists the table, and it counts the tables it read, so it does not hold by reading none.
+    /// The word is this table's own: every other registry table whose layout writes text after the
+    /// thought's close still reads a prompt ending with that close and text as a closed thought.
+    /// The walk skips this table and Beam (its close also ends every message) by name, wherever the
+    /// registry lists them, and counts the tables it read, so it does not hold by reading none.
     #[test]
     fn the_close_and_its_text_still_read_closed_in_every_other_registry_table() {
         use crate::formats::registry::Table;
@@ -489,7 +502,7 @@ mod tests {
             let Some(close) = thought.close.as_deref() else {
                 continue;
             };
-            if thought.after.is_empty() || table.name() == own.name() {
+            if thought.after.is_empty() || [own.name(), "beam"].contains(&table.name()) {
                 continue;
             }
             assert!(
@@ -566,9 +579,9 @@ mod tests {
         assert_eq!(kept_out_of_the_json(), ["<|call|>", "<|end|>", "<|start|>"]);
     }
 
-    /// The round trip of what the tag can write: a string of the arguments that spells one of
-    /// the table's markers reads back whole, but for the markers that would cut the call at
-    /// the reader, and those are the ones the tag keeps out.
+    /// The round trip of what the tag can write: a string of the arguments that spells one of the
+    /// table's markers reads back whole, but for the markers that would cut the call at the reader,
+    /// which the tag keeps out.
     #[test]
     fn a_marker_in_a_string_reads_back_whole_wherever_the_tag_does_not_keep_it_out() {
         let kept_out = kept_out_of_the_json();

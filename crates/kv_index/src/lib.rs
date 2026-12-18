@@ -21,6 +21,7 @@ pub mod chain_index;
 pub mod churn;
 mod common;
 pub mod groups;
+mod keyed;
 mod lane_map;
 pub mod lane_pool;
 mod model_trees;

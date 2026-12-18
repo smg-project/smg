@@ -39,6 +39,10 @@ const MAX_ITEMS_PER_REQUEST: usize = 20;
 /// The rows of an item list page when the request names no `limit`, and the
 /// fewest a further store read of one list asks for.
 const DEFAULT_LIST_LIMIT: usize = 100;
+/// The most rows an item list page holds, the top of the `limit` the public
+/// API documents: a larger `limit` reads a page of this many rows, and
+/// `has_more` and `last_id` page on as from any full page.
+const MAX_LIST_LIMIT: usize = 100;
 /// The longest item id a client may supply, in bytes: the id columns of the
 /// SQL stores are 64 wide, and every backend gives the same refusal before any
 /// store is asked, where one of them used to fail the insert instead.
@@ -432,7 +436,7 @@ pub async fn list_conversation_items(
         return response;
     }
 
-    let limit = limit.unwrap_or(DEFAULT_LIST_LIMIT);
+    let limit = limit.map_or(DEFAULT_LIST_LIMIT, |limit| limit.min(MAX_LIST_LIMIT));
     let order = match order {
         Some("asc") => SortOrder::Asc,
         _ => SortOrder::Desc,
@@ -1835,12 +1839,12 @@ mod tests {
         }
     }
 
-    /// A limit no page can hold is read as it stands: the store is asked the
-    /// caller's own limit and no row beyond it. A store that binds its count
-    /// signed would bring none, and at `usize::MAX` the sum would overflow.
+    /// A limit above the top of a page is read as the top: the store is asked
+    /// one row more than `MAX_LIST_LIMIT`, to tell whether the list ended, and
+    /// no more, up to `usize::MAX`.
     #[tokio::test]
-    async fn a_limit_no_page_can_hold_is_read_as_it_stands() {
-        for limit in [isize::MAX.unsigned_abs(), usize::MAX] {
+    async fn a_limit_above_the_top_of_a_page_is_read_as_the_top() {
+        for limit in [MAX_LIST_LIMIT + 1, isize::MAX.unsigned_abs(), usize::MAX] {
             let (conversations, store, conv, _) =
                 a_conversation_laid_as(&[Some("v1"), None, Some("v2")]).await;
             let items: Arc<dyn ConversationItemStorage> = store.clone();
@@ -1852,7 +1856,40 @@ mod tests {
             .await;
             assert_eq!(page["data"].as_array().map(Vec::len), Some(2), "{page}");
             assert_eq!(page["has_more"], false, "limit {limit}: {page}");
-            assert_eq!(store.asked.load(Ordering::Relaxed), limit, "{page}");
+            assert_eq!(
+                store.asked.load(Ordering::Relaxed),
+                MAX_LIST_LIMIT + 1,
+                "limit {limit}: {page}"
+            );
+        }
+    }
+
+    /// A list longer than the top of a page answers a full page and
+    /// `has_more` for a larger limit; the next page from its `last_id` holds
+    /// the rest.
+    #[tokio::test]
+    async fn a_list_longer_than_a_page_pages_on_under_a_larger_limit() {
+        let layout = vec![Some("v"); MAX_LIST_LIMIT + 1];
+        let (conversations, store, conv, _) = a_conversation_laid_as(&layout).await;
+        let items: Arc<dyn ConversationItemStorage> = store;
+        let mut after: Option<String> = None;
+        for (rows, has_more) in [(MAX_LIST_LIMIT, true), (1, false)] {
+            let page = json_of(
+                list_conversation_items(
+                    &conversations,
+                    &items,
+                    B,
+                    &conv,
+                    Some(layout.len() * 10),
+                    None,
+                    after.as_deref(),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(page["data"].as_array().map(Vec::len), Some(rows), "{page}");
+            assert_eq!(page["has_more"], has_more, "{page}");
+            after = page["last_id"].as_str().map(String::from);
         }
     }
 

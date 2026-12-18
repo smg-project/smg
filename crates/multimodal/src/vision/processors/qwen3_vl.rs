@@ -830,4 +830,20 @@ mod tests {
         assert_eq!(h, 288, "Height should be 288");
         assert_eq!(w, 384, "Width should be 384");
     }
+
+    #[test]
+    fn a_pixel_budget_past_the_image_decoders_allocation_limit_is_refused_on_the_plan() {
+        // A pixel floor this large plans an ordinary image far past the limit
+        // the image decoder admits for one decoded image; the plan alone is
+        // read, no buffer is built.
+        let config =
+            PreProcessorConfig::from_json(r#"{"min_pixels":268435456,"max_pixels":268435456}"#)
+                .unwrap();
+        let processor = Qwen3VLProcessor::from_config_for(&config, Modality::Image);
+        assert!(processor.calculate_num_tokens(640, 480).is_err());
+        // A config that plans within the limit reads as before.
+        let within =
+            Qwen3VLProcessor::from_config_for(&PreProcessorConfig::default(), Modality::Image);
+        assert!(within.calculate_num_tokens(640, 480).is_ok());
+    }
 }

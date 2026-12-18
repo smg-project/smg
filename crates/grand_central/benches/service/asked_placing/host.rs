@@ -1,6 +1,5 @@
-//! What the asked placing's benches stand on: a controller served on
-//! loopback, and a host over a link to it that holds a row for each of its
-//! workers. No function here is one a cell is read by.
+//! Loopback setup outside the measured functions. Keep the placing benches in separate
+//! binaries. Adding callers of either half can change code generation and instruction counts.
 
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -37,10 +36,8 @@ fn spec() -> AppliedSpec {
     AppliedSpec::validate(&document).expect("the document validates")
 }
 
-/// The row of the worker at `at`, of `role`, written through `objects`:
-/// the id the store gave it. A host and a controller that each write the
-/// same workers in the same order, through a store of their own, number
-/// them alike.
+/// When the controller holds worker rows, insert the same workers in the same order
+/// in both stores so picks and completions name the same workers.
 fn row(objects: &Objects<Members>, store: &MemoryStore, at: usize, role: Role) -> WorkerId {
     let key = format!("http://worker-{at}.fleet:8000");
     let stated = WorkerFacts {
@@ -56,11 +53,8 @@ fn row(objects: &Objects<Members>, store: &MemoryStore, at: usize, role: Role) -
     written.expect("the store takes the write").id()
 }
 
-/// The controller's own rows of a fleet, a worker a role of `roles`, each
-/// ready by its connect signal: the ids its store gave them. Each object's
-/// HTTP client is built here, ahead of the first decision: left to the
-/// controller's runtime, the builds would run beside a session's first
-/// frames.
+/// Signal readiness on connect. Try to build HTTP clients before the first decision
+/// so their construction won't compete with the session's first frames.
 fn fill(objects: &Objects<Members>, store: &MemoryStore, roles: &[Role]) -> Vec<WorkerId> {
     let ready = |(at, role): (usize, &Role)| {
         let id = row(objects, store, at, *role);
@@ -94,7 +88,6 @@ pub(super) struct Served {
 impl Served {
     /// Stops the controller, which ends every session on it.
     pub(super) fn stop(self) {
-        // The bench's drop of its end is the stop.
         drop(self.stop);
         self.thread
             .join()
@@ -102,16 +95,12 @@ impl Served {
     }
 }
 
-/// Serves a controller that holds `workers` workers as rows of its own
-/// ([`fill`]), and answers once it leads. A controller that is asked
-/// nothing holds none: it reads each end a host tells as a row it does not
-/// know.
+/// Like `serve_fleet`, wait for leadership. With zero workers, reported ends name unknown rows.
 pub(super) fn serve(workers: usize) -> Served {
     serve_fleet(spec(), vec![Role::Single; workers])
 }
 
-/// [`serve`] under `document`, for a fleet of a worker a role of `roles`,
-/// in their order: a pair's prefills and its decodes.
+/// Returns once the controller leads, with row IDs in `roles` order.
 pub(super) fn serve_fleet(document: AppliedSpec, roles: Vec<Role>) -> Served {
     let (ready, bound) = mpsc::channel();
     let serving = move || {
@@ -166,8 +155,7 @@ pub(super) fn serve_fleet(document: AppliedSpec, roles: Vec<Role>) -> Served {
     }
 }
 
-/// A link to the controller at `addr`, with a session standing, and the
-/// runtime its tasks run on.
+/// Returns a standing session and the runtime that drives its link.
 pub(super) fn dialed(addr: SocketAddr) -> (runtime::Runtime, Link) {
     let dials = runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -181,8 +169,6 @@ pub(super) fn dialed(addr: SocketAddr) -> (runtime::Runtime, Link) {
     (dials, link)
 }
 
-/// A host under a controller: its engine, its link, the holder of its
-/// worker objects with a row for each, and its list of them.
 pub(super) struct Host {
     pub(super) engine: &'static InProcess,
     pub(super) link: Link,
@@ -191,14 +177,12 @@ pub(super) struct Host {
 }
 
 impl Host {
-    /// A host of `workers` workers over `link`, and the ids of their rows
-    /// in its holder, in the list's order.
+    /// Returns row IDs in published list order, as in [`Self::of`].
     pub(super) fn over(workers: usize, link: Link) -> (Self, Vec<WorkerId>) {
         Self::of(spec(), &vec![Role::Single; workers], link)
     }
 
-    /// [`Self::over`] under `document`, for a fleet of a worker a role of
-    /// `roles`: its list holds them in that order.
+    /// The published list and row IDs follow `roles` order.
     pub(super) fn of(document: AppliedSpec, roles: &[Role], link: Link) -> (Self, Vec<WorkerId>) {
         let store = MemoryStore::new();
         let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));

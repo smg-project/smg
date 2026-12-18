@@ -428,6 +428,7 @@ async fn a_started_engine_outlives_the_frame_that_started_it() {
             tokens_in: 0,
             tokens_out: 0,
             duration_micros: 0,
+            tokens_cached: 0,
         };
         guard.completed(&outcome, now);
         target.id

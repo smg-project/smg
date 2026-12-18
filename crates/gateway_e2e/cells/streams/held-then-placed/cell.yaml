@@ -1,0 +1,81 @@
+shows: A streamed chat that finds the load limit crossed is held while the stream ahead runs, then placed when it ends and answered as an event stream.
+
+workers:
+  # One decode pass every 250 ms: a request of N output tokens runs N passes.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the worker: see the README (#11676). In the
+  # bulk band, so no series of band 0 below counts it.
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }], stream: true }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # 32 tokens: the first comes with the prefill, then 31 passes, so the
+  # stream ahead runs 7.75 seconds and fills the load limit while it runs.
+  - send:
+      as: ahead
+      open: true
+      body: { model: mock-model, max_tokens: 32, messages: [{ role: user, content: hello }], stream: true }
+  - until:
+      report_read: { worker: a, running: 1 }
+      within_ms: 2000
+  # Answered, so the script ends with nothing held and the stream ahead
+  # ended: this one is placed on a report that shows it over. One token,
+  # so it ends within one pass of its placement.
+  - send:
+      as: behind
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }], stream: true }
+  # Placed when the stream ahead ended, this one finds that answer counted.
+  # Placed half a second or more early, or refused at once instead of
+  # held, it ends first, and the count of whole answers stays at 2 past
+  # the wait.
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions }
+        is: 3
+      within_ms: 250
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+      headers:
+        content-type: "text/event-stream"
+  # Sent within 2 seconds of the stream ahead, it waits 5.75 seconds at
+  # least: placed beside that stream, it would end within one pass. Both
+  # end within 8.5 seconds of its send.
+  - answers:
+      of: behind
+      status: 200
+      took_ms: { min: 5500, max: 10000 }
+      headers:
+        content-type: "text/event-stream"
+  - metric:
+      name: smg_http_responses_total
+      labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+      is: 3
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: passed }
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1
+  - metric:
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "0", end: turn }
+      is: 1

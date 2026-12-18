@@ -1,7 +1,5 @@
-//! The credential and the HTTP clients the holder hands an object: the
-//! host's found credential and its found clients, on the rows its own
-//! discovery made, and the host's own clients, on each row that dials over
-//! HTTP.
+//! The host's own discovery identifies rows eligible for its found credential and clients,
+//! including ranks. The writer can be a door or a standby applier.
 
 use smg_worker::connection::http_client::WorkerHttpClientSettings;
 
@@ -10,18 +8,15 @@ use crate::{engine::WireModes, store::HttpVersion};
 
 const KEY_A: &str = "key-a";
 
-/// The maker of a row the host's own discovery wrote for `key`.
 fn found_by_discovery(key: &str) -> Registrant {
     Registrant::provider(DISCOVERY, key).expect("a whole maker")
 }
 
-/// A client cache of a host that names no CA, and `identity` as its client
-/// certificate and key.
+/// `identity` supplies the client certificate and key.
 fn clients_with(identity: Option<&[u8]>) -> Arc<WorkerHttpClientCache> {
     clients_built(identity, false)
 }
 
-/// [`clients_with`], built for HTTP/2 upstreams where `upstream_http2`.
 fn clients_built(identity: Option<&[u8]>, upstream_http2: bool) -> Arc<WorkerHttpClientCache> {
     Arc::new(WorkerHttpClientCache::new(WorkerHttpClientSettings {
         client_identity: identity.map(<[u8]>::to_vec),
@@ -32,13 +27,11 @@ fn clients_built(identity: Option<&[u8]>, upstream_http2: bool) -> Arc<WorkerHtt
     }))
 }
 
-/// A client cache of a host that names no TLS material.
 fn plain_clients() -> Arc<WorkerHttpClientCache> {
     clients_with(None)
 }
 
-/// Whether the object at `url` holds, built, the one client `clients` hold
-/// for a row: the default pool's, with no HTTP version forced.
+/// The default pool leaves the HTTP version unforced here.
 fn holds_client_of(
     registry: &WorkerRegistry<Members>,
     url: &str,
@@ -51,19 +44,12 @@ fn holds_client_of(
     held.is_some_and(|held| Arc::ptr_eq(&held, &theirs))
 }
 
-/// Whether the object at `url` holds no client built: its slot is the
-/// worker crate's own, which builds a client when one is first asked for.
+/// The worker's own slot builds its client on first use.
 fn holds_no_client(registry: &WorkerRegistry<Members>, url: &str) -> bool {
     let object = registry.get_by_url(url).expect("an object");
     object.http_client_handle_if_initialized().is_none()
 }
 
-/// A holder handed the found credential builds the object of each row
-/// its host's discovery made with it, whoever wrote the row: here every
-/// row is laid by a write of the holder, as a door's and a standby's
-/// applier lay one. A control call's row takes none, and neither does
-/// the row of another provider. A holder handed none builds a found
-/// row's object with none.
 #[test]
 fn a_found_rows_object_takes_the_hosts_found_credential_and_no_other_row_does() {
     let registry = Arc::new(WorkerRegistry::<Members>::new());
@@ -73,7 +59,6 @@ fn a_found_rows_object_takes_the_hosts_found_credential_and_no_other_row_does() 
     objects.upsert(&store, facts(A, 1), found_by_discovery(A));
     objects.upsert(&store, facts(B, 1), Registrant::Control);
     objects.upsert(&store, facts(C, 1), stranger);
-    // The ranks of a found engine are rows of that maker too.
     objects.upsert(&store, rank_facts(D, F, 0), found_by_discovery(D));
     objects.upsert(&store, rank_facts(E, F, 1), found_by_discovery(E));
     let key_at = |url: &str| {
@@ -96,10 +81,6 @@ fn a_found_rows_object_takes_the_hosts_found_credential_and_no_other_row_does() 
     assert!(laid.api_key().is_none());
 }
 
-/// A holder handed the host's found HTTP clients builds the object of each
-/// row its host's discovery made with a client of theirs, at its build. A
-/// control call's row and the row of another provider keep the worker
-/// crate's own client.
 #[test]
 fn a_found_rows_object_takes_the_hosts_found_http_client_and_no_other_row_does() {
     let registry = Arc::new(WorkerRegistry::<Members>::new());
@@ -116,12 +97,7 @@ fn a_found_rows_object_takes_the_hosts_found_http_client_and_no_other_row_does()
     }
 }
 
-/// A holder handed the host's own HTTP clients builds the object of each
-/// row that dials over HTTP with a client of theirs, whoever made the row:
-/// a row that names no wire, one that names HTTP, and one that names HTTP
-/// beside the host-local wire. A row that names gRPC and a row of the
-/// host-local wire alone keep the worker crate's own client, unbuilt. A
-/// holder handed no clients builds every object with that one.
+/// An unspecified wire defaults to HTTP here. gRPC takes precedence even when HTTP is also listed.
 #[test]
 fn an_http_rows_object_takes_the_hosts_http_client_and_no_other_wires_does() {
     let wired = |key, wire_modes| WorkerFacts {
@@ -164,10 +140,7 @@ fn an_http_rows_object_takes_the_hosts_http_client_and_no_other_wires_does() {
     }
 }
 
-/// A row of the host's own discovery keeps its found client where the host
-/// handed the holder both its found clients and its own: the found ones are
-/// what the host calls a worker it found with. A row of any other maker
-/// that dials over HTTP takes the host's own.
+/// For HTTP calls to workers the host discovered, its found client takes precedence.
 #[test]
 fn a_found_rows_object_keeps_its_found_client_where_the_host_handed_both() {
     let registry = Arc::new(WorkerRegistry::<Members>::new());
@@ -187,9 +160,7 @@ fn a_found_rows_object_keeps_its_found_client_where_the_host_handed_both() {
     );
 }
 
-/// A host's clients that build none leave an object the worker crate's own
-/// client: the object stands, and its slot is unbuilt. Here the host's
-/// client certificate is no PEM, so its cache builds no client.
+/// If the host client fails to build, the object keeps the worker's lazy client slot.
 #[test]
 fn a_hosts_clients_that_build_none_leave_an_object_the_worker_crates_own() {
     let unbuilt = clients_with(Some(b"no PEM"));
@@ -200,9 +171,7 @@ fn a_hosts_clients_that_build_none_leave_an_object_the_worker_crates_own() {
     assert!(holds_no_client(&registry, A));
 }
 
-/// A row laid again takes the same client. The object that stands holds
-/// it while the next one is built, so the host's clients answer the second
-/// ask with it and build none: one client serves a row through every lay.
+/// The old object must keep the client alive until the cache supplies it to the new object.
 #[test]
 fn a_row_laid_again_takes_the_same_client_of_the_hosts() {
     let clients = plain_clients();
@@ -216,7 +185,6 @@ fn a_row_laid_again_takes_the_same_client_of_the_hosts() {
     replica.write(facts(A, 1));
     // No handle of the case's own keeps the client across the lay.
     let first = Arc::downgrade(&held());
-    // The row's labels move: its object is laid again.
     replica.write(labelled(A, 1, "gold"));
     assert_eq!(replica.tier(A).as_deref(), Some("gold"));
     let kept = first
@@ -226,13 +194,7 @@ fn a_row_laid_again_takes_the_same_client_of_the_hosts() {
     assert!(holds_client_of(replica.objects.registry(), A, &clients));
 }
 
-/// A row states the HTTP version its worker answered, and a host dials by
-/// it under its own switch. Where the host's clients are built for HTTP/2
-/// upstreams, the object of a row that states HTTP/2 on a clear-text URL
-/// takes their prior-knowledge client and says so. A row that states
-/// HTTP/1.1, one that states none and one under `https://` take the
-/// client of HTTP/1.1, and a gRPC row takes none. Where the host's clients
-/// are not built so, every row is dialed as a row that states none.
+/// Prior knowledge needs cleartext HTTP, reported HTTP/2 and the host's HTTP/2 switch.
 #[test]
 fn a_row_that_states_http2_is_dialed_so_under_its_hosts_own_switch() {
     const TLS: &str = "https://tls:8000";
@@ -258,8 +220,7 @@ fn a_row_that_states_http2_is_dialed_so_under_its_hosts_own_switch() {
         for stated in rows.clone() {
             objects.upsert(&store, stated, Registrant::Control);
         }
-        // Whether the object at `url` holds the host's prior-knowledge
-        // client, or its client of HTTP/1.1: `None` where it holds none.
+        // `Some(false)` means no prior knowledge. HTTPS negotiates the version at the handshake.
         let speaks_http2 = |url: &str| {
             let object = registry.get_by_url(url).expect("an object");
             let held = object.http_client_handle_if_initialized()?;

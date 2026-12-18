@@ -237,9 +237,6 @@ async fn the_serialized_request_is_not_copied_a_second_time_for_the_attempts() {
     let url = format!("http://{}", refused.addr());
     let workers: Arc<dyn WorkerSource> = Arc::new(OneWorker(StubWorker::at(&url)));
     let provider_registry = ProviderRegistry::new();
-    let shared_components = Arc::new(SharedComponents {
-        client: http_client(),
-    });
     let retry_config = RetryConfig {
         max_retries: 0,
         initial_backoff_ms: 0,
@@ -250,7 +247,6 @@ async fn the_serialized_request_is_not_copied_a_second_time_for_the_attempts() {
     let deps = ChatRouterContext {
         workers: &workers,
         provider_registry: &provider_registry,
-        shared_components: &shared_components,
         retry_config: &retry_config,
     };
     let tenant = TenantRequestMeta::new(TenantKey::new("t"));
@@ -278,9 +274,6 @@ async fn a_failed_chat_send_answers_without_the_workers_address() {
     let url = format!("http://{}", refused.addr());
     let workers: Arc<dyn WorkerSource> = Arc::new(OneWorker(StubWorker::at(&url)));
     let provider_registry = ProviderRegistry::new();
-    let shared_components = Arc::new(SharedComponents {
-        client: http_client(),
-    });
     let retry_config = RetryConfig {
         max_retries: 0,
         initial_backoff_ms: 0,
@@ -291,7 +284,6 @@ async fn a_failed_chat_send_answers_without_the_workers_address() {
     let deps = ChatRouterContext {
         workers: &workers,
         provider_registry: &provider_registry,
-        shared_components: &shared_components,
         retry_config: &retry_config,
     };
     let tenant = TenantRequestMeta::new(TenantKey::new("t"));
@@ -302,4 +294,75 @@ async fn a_failed_chat_send_answers_without_the_workers_address() {
     let body = text_of(response).await;
     assert!(body.contains("Failed to contact upstream"), "{body}");
     assert!(!body.contains(&refused.addr().to_string()), "{body}");
+}
+
+/// z.ai's answer to a GLM-5.3-Flash budget past its hosted maximum, as the
+/// providers-verifier golden set recorded it (`param_max_tokens_huge`).
+const HOSTED_BUDGET_REFUSAL: &str = r#"{"error":{"code":"1210","message":"The max_tokens parameter is illegal.：限制数值范围[1,131072]"}}"#;
+
+/// A provider stub that answers a chat request as z.ai's hosted API answers
+/// GLM-5.3-Flash: a `max_tokens` past 131,072 is refused, any other served.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stub server lives for the duration of the test process"
+)]
+async fn hosted_zai() -> String {
+    let app = axum::Router::new().fallback(axum::routing::post(
+        |axum::Json(body): axum::Json<serde_json::Value>| async move {
+            let refused = body["max_tokens"]
+                .as_u64()
+                .is_some_and(|budget| budget > 131_072);
+            let (status, answer) = if refused {
+                (StatusCode::BAD_REQUEST, HOSTED_BUDGET_REFUSAL)
+            } else {
+                (StatusCode::OK, r#"{"object":"chat.completion"}"#)
+            };
+            (status, [(CONTENT_TYPE, "application/json")], answer)
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
+/// The gateway leaves z.ai's hosted output maximum to the hosted API (see
+/// the z.ai profile): the route sends a GLM-5.3-Flash budget as the client
+/// wrote it, and the provider's refusal of a budget past 131,072 reaches the
+/// client whole, under the provider's status.
+#[tokio::test]
+async fn a_flash_budget_past_the_hosted_maximum_is_refused_by_the_hosted_api() {
+    let url = hosted_zai().await;
+    let workers: Arc<dyn WorkerSource> = Arc::new(OneWorker(StubWorker::at(&url)));
+    let provider_registry = ProviderRegistry::new();
+    let retry_config = RetryConfig {
+        max_retries: 0,
+        initial_backoff_ms: 0,
+        max_backoff_ms: 0,
+        backoff_multiplier: 1.0,
+        jitter_factor: 0.0,
+    };
+    let deps = ChatRouterContext {
+        workers: &workers,
+        provider_registry: &provider_registry,
+        retry_config: &retry_config,
+    };
+    let tenant = TenantRequestMeta::new(TenantKey::new("t"));
+    let flash = |budget: u32| {
+        serde_json::from_value::<ChatCompletionRequest>(serde_json::json!({
+            "model": "glm-5.3-flash",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": budget,
+        }))
+        .unwrap()
+    };
+
+    let served = route_chat(&deps, None, &tenant, flash(131_072), "glm-5.3-flash").await;
+    assert_eq!(served.status(), StatusCode::OK);
+
+    let refused = route_chat(&deps, None, &tenant, flash(262_144), "glm-5.3-flash").await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(text_of(refused).await, HOSTED_BUDGET_REFUSAL);
 }

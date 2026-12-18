@@ -245,25 +245,26 @@ def test_real_workflow_input_guard_preserves_the_inherited_caller_contract(overr
         if entry["name"] == "Validate Mooncake PD startup contract"
     )
     code = step["run"].split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
-    inputs = {
+    supplied = {
         "engine": "vllm",
         "gpu_vendor": "amd",
         "gpu_tier": "2",
+        "runner": "8-gpu-mi300x",
+        "startup_profile": "vllm-mooncake-pd2",
         "test_dirs": "e2e_test/router",
-        "test_filter": "",
         "min_selected": 15,
         "timeout": 50,
         "test_timeout": 34,
         "vllm_kv_backend": "mooncake",
-        "kv_backend": "",
-        "vllm_extra_kv_backends": "",
-        "mm_processing": "",
-        "servicer_impl": "",
-        "parser": "",
-        "connection_mode": "",
-        "zmq_engine_count": "",
+        **override,
     }
-    inputs.update(override)
+    # GitHub fills omitted workflow_call inputs from their declared defaults.
+    declared = workflow.get("on", workflow.get(True))["workflow_call"]["inputs"]
+    assert supplied.keys() <= declared.keys()
+    inputs = {
+        name: supplied[name] if name in supplied else spec["default"]
+        for name, spec in declared.items()
+    }
     result = subprocess.run(
         [sys.executable, "-c", code],
         env={**os.environ, "PROFILE_INPUTS": json.dumps(inputs)},

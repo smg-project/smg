@@ -7,7 +7,9 @@ use std::{process::Stdio, time::Duration};
 
 use anyhow::Context as _;
 use mock_worker::config::{Config, SchedulerWire};
-use smg_grpc_client::{SglangSchedulerClient, TokenSpeedSchedulerClient, VllmEngineClient};
+use smg_grpc_client::{
+    SglangSchedulerClient, TokenSpeedSchedulerClient, TrtllmServiceClient, VllmEngineClient,
+};
 use tokio::process::{Child, Command};
 
 mod common;
@@ -72,6 +74,13 @@ async fn stated(wire: SchedulerWire, address: &str) -> Option<Result<[String; 2]
             let client = SglangSchedulerClient::connect(address).await.ok()?;
             let info = client.get_model_info().await;
             info.map(|info| [info.model_path, info.tokenizer_path])
+        }
+        // The model info of this wire names the model alone: it states no
+        // tokenizer path.
+        SchedulerWire::Trtllm => {
+            let client = TrtllmServiceClient::connect(address).await.ok()?;
+            let info = client.get_model_info().await;
+            info.map(|info| [info.model_id, String::new()])
         }
     })
 }

@@ -61,7 +61,7 @@ use crate::{
     service::protocol::frame_ranges::VETOES_MAX,
     store::{
         snapshot::{GatewayVetoes, Kept, PinnedRun, StandingVeto},
-        GatewayId, Reachability,
+        GatewayId,
     },
     worker_host::{reach::ListReach, Members},
 };
@@ -144,23 +144,7 @@ impl GatewayPlaces {
         self.undialed = 0;
         let mut narrowed = false;
         if asking.subset == Some(0) || !reach.whole(asking.wires) {
-            let mut dialed = 0_usize;
-            for (place, worker) in (0_u32..).zip(reach.workers()) {
-                let dials = match worker.from {
-                    Reachability::Any => true,
-                    Reachability::Gateway(only) => only == asking.gateway,
-                };
-                if !dials {
-                    continue;
-                }
-                dialed += 1;
-                if asking
-                    .wires
-                    .is_none_or(|wires| worker.wires.intersects(wires))
-                {
-                    self.places.push(place);
-                }
-            }
+            let dialed = reach.append_places(asking.gateway, asking.wires, &mut self.places);
             if dialed == 0 {
                 return Taken::Unreached;
             }
@@ -175,11 +159,11 @@ impl GatewayPlaces {
             }
             // The list's host-local workers can all be the asking
             // gateway's own: it then takes every place, and states none.
-            narrowed = self.places.len() != reach.workers().len();
+            narrowed = self.places.len() != reach.worker_count();
         }
         // By `for_each`: the store's read of a run is one pass of its own.
         vetoes.for_each(|StandingVeto { place, held }| {
-            debug_assert!((place as usize) < reach.workers().len(), "of the list");
+            debug_assert!((place as usize) < reach.worker_count(), "of the list");
             if narrowed && self.places.binary_search(&place).is_err() {
                 return;
             }
@@ -345,11 +329,11 @@ type Named = (GatewayId, usize);
 /// pays the join and a few entries written: nothing here walks the table.
 /// What a thread's table holds at the bound, in bytes: its entries, under
 /// 1 MiB; its vetoes at 40 bytes each, 10 MiB; and the value of each
-/// generation it names that fell since, under 1 KiB each and 3 MiB in
-/// all. A run costs the table no byte while the store publishes it, and a
-/// generation none while it stands. A run the store let go stays for as
-/// long as a join made under it: until that join's list is asked under a
-/// later run, or the join is let go.
+/// generation it names that fell since, under 1 KiB each and 3 MiB and
+/// 64 KiB in all. A run costs the table no byte while the store publishes
+/// it, and a generation none while it stands. A run the store let go stays
+/// for as long as a join made under it: until that join's list is asked
+/// under a later run, or the join is let go.
 #[derive(Debug, Default)]
 pub(crate) struct Joins {
     joins: FxHashMap<Named, Join>,

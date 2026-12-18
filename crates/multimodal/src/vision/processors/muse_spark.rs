@@ -120,7 +120,8 @@ impl MuseSparkVisionSettings {
     }
 
     /// The resize target of a `height` x `width` input and the patch grid
-    /// behind it.
+    /// behind it. A grid past the token cap is refused: the reference falls
+    /// back to the uncapped ideal grid where no rounding of it fits the cap.
     fn plan(&self, height: usize, width: usize) -> Result<ResizePlan, TransformError> {
         if height == 0 || width == 0 {
             return Err(TransformError::ShapeError(format!(
@@ -129,12 +130,19 @@ impl MuseSparkVisionSettings {
         }
         let (grid_rows, grid_cols) =
             smart_resize_grid(height, width, self.factor(), self.max_tokens);
+        let tokens = grid_rows.saturating_mul(grid_cols);
+        if tokens > self.max_tokens {
+            return Err(TransformError::ShapeError(format!(
+                "Muse Spark cannot fit a {width}x{height} input under its cap of {} merged tokens: its grid holds {tokens}",
+                self.max_tokens
+            )));
+        }
         Ok(ResizePlan {
             height: grid_rows * self.factor(),
             width: grid_cols * self.factor(),
             grid_h: grid_rows * self.merge_size,
             grid_w: grid_cols * self.merge_size,
-            tokens: grid_rows * grid_cols,
+            tokens,
         })
     }
 }
@@ -878,6 +886,37 @@ mod tests {
         // The processor a request builds from that config counts the same grid.
         let processor = MuseSparkVisionProcessor::from_preprocessor_config(&config);
         assert_eq!(processor.calculate_num_tokens(1000, 700).unwrap(), 247);
+    }
+
+    /// Where no rounding of the ideal grid fits the token cap, the reference
+    /// falls back to the ideal grid with no cap; the plan refuses that grid.
+    /// A one-row strip at the two sides of the image cap and of the video
+    /// frame cap, by the plan alone (no resize is built).
+    #[test]
+    fn a_grid_past_the_token_cap_is_refused() {
+        let images = MuseSparkVisionSettings {
+            patch_size: 14,
+            merge_size: 2,
+            temporal_patch_size: 2,
+            max_tokens: 4096,
+        };
+        let video = MuseSparkVisionSettings {
+            patch_size: 14,
+            merge_size: 2,
+            temporal_patch_size: 2,
+            max_tokens: DEFAULT_MAX_VIDEO_FRAME_TOKENS,
+        };
+        for (settings, served, refused) in [(&images, 114_715, 114_716), (&video, 4_059, 4_060)] {
+            let cap = settings.max_tokens;
+            assert_eq!(settings.plan(1, served).unwrap().tokens, cap);
+            assert_eq!(smart_resize_grid(1, refused, 28, cap), (1, cap + 1));
+            let error = settings.plan(1, refused).unwrap_err().to_string();
+            let expected = format!(
+                "a {refused}x1 input under its cap of {cap} merged tokens: its grid holds {}",
+                cap + 1
+            );
+            assert!(error.contains(&expected), "{error}");
+        }
     }
 
     /// A cap the rule cannot read keeps the class default, as an absent key

@@ -1,7 +1,4 @@
-//! The contract tests of the store ingress, run over [`MemoryStore`]: what
-//! its entries promise. A case
-//! that reads a row of the table, or the table whole, reads it by the
-//! cases' road, which is the memory store's own.
+//! Store ingress contracts. Tests read rows and snapshots through [`MemoryStore`] itself.
 
 use std::{
     cell::{Cell, RefCell},
@@ -71,8 +68,7 @@ fn ready(store: &MemoryStore, key: &str) -> WorkerId {
     id
 }
 
-/// A lease of `gateway` on worker 7, issued at `now` under `term`: the one
-/// place the store's cases build a record's fields.
+/// Defaults to worker 7 and a one-second dispatch deadline. `chosen_pair` uses `DISPATCH_TTL`.
 fn lease(gateway: GatewayId, id: u64, term: u64, now: Instant) -> LeaseRecord {
     LeaseRecord {
         lease: Lease {
@@ -92,21 +88,19 @@ fn lease(gateway: GatewayId, id: u64, term: u64, now: Instant) -> LeaseRecord {
     }
 }
 
-/// The manual preset as `generation`, its keys pinned for `ttl_s` and swept
-/// every `sweep_s`.
+/// The manual preset pins keys for `ttl_s` seconds and sweeps every `sweep_s` seconds.
 fn manual_ruled(generation: u64, ttl_s: u32, sweep_s: u32) -> spec::AppliedSpec {
     use crate::document::spec::{AppliedSpec, PolicySpec};
 
     let mut document = PolicySpec::preset("manual").expect("a preset of this build");
     document.generation = generation;
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     let rule = rule.expect("the preset's rule");
     (rule.ttl_s, rule.sweep_s) = (ttl_s, sweep_s);
     AppliedSpec::validate(&document).expect("the document validates")
 }
 
-/// `follower` takes `change`, a write `leader` just made, by the door a
-/// standby's applier and a gateway's watcher use.
+/// Pass the leader's latest change through the same entry as standby appliers and gateway watchers.
 fn followed(leader: &MemoryStore, follower: &MemoryStore, change: MembershipChange) {
     let row = match change {
         MembershipChange::Registered { id } | MembershipChange::Replaced { new: id, .. } => {
@@ -130,8 +124,7 @@ fn booked(store: &MemoryStore, workers: &[WorkerId]) -> Vec<u32> {
     workers.iter().map(|id| count(id).unwrap_or(0)).collect()
 }
 
-/// A pair's record under `id`: the prefill side on `prefill`, the decode
-/// side on the first of `decodes`, the rest the pick's alternates.
+/// `decodes` must start with the selected worker, followed by its alternates.
 fn pair(
     id: u64,
     prefill: WorkerId,
@@ -160,7 +153,6 @@ fn pair(
     (record, decode)
 }
 
-/// Files a pair's two parts by the pair's door.
 fn issue_pair(
     leases: &MemoryStore,
     (record, decode): (LeaseRecord, DecodeSide),
@@ -168,7 +160,6 @@ fn issue_pair(
     leases.issue_pair(record, decode)
 }
 
-/// A dispatch of `side` on the pick's target at `index`.
 fn on(side: Side, index: u8) -> Dispatch {
     Dispatch {
         target_index: index,
@@ -177,7 +168,6 @@ fn on(side: Side, index: u8) -> Dispatch {
     }
 }
 
-/// A completion of `side`.
 fn done(side: Side) -> Outcome {
     Outcome {
         side,
@@ -188,10 +178,10 @@ fn done(side: Side) -> Outcome {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     }
 }
 
-/// A pair filed with its decode targets chosen.
 fn chosen_pair(
     id: u64,
     prefill: WorkerId,
@@ -204,9 +194,7 @@ fn chosen_pair(
     (record, decode)
 }
 
-/// One worker's requests in flight as the cases' host counts them: a
-/// number the store steps through the handle the host answered
-/// ([`HostCount`]).
+/// One worker's in-flight count, updated through the store's [`HostCount`] handle.
 #[derive(Default)]
 struct Tally(AtomicU32);
 
@@ -221,16 +209,13 @@ impl HostCount for Tally {
 }
 
 thread_local! {
-    /// The count the cases' host answered last on this thread: what
-    /// [`booked_on`] reads behind its own ask.
+    /// The last answer on this thread lets [`booked_on`] read the handle it requested.
     static ANSWERED: RefCell<Option<Arc<Tally>>> = const { RefCell::new(None) };
 }
 
-/// `store` with the cases' host: it keeps one count a worker id, from the
-/// store's first ask for the id and for the store's life, and gives the
-/// store its reader ([`MemoryStore::counted_by`]). The host knows no row:
-/// a worker back under its id reads the leases still on file for the life
-/// before it, where a host of worker objects counts on the new object.
+/// This host keeps one count per worker ID from first lookup until the store drops.
+/// A returning ID includes outstanding leases from its previous life. A host that counts
+/// on worker objects starts a new count on the new object.
 fn hosted(store: MemoryStore) -> MemoryStore {
     let counts: Mutex<HashMap<WorkerId, Arc<Tally>>> = Mutex::default();
     let kept = store.counted_by(move |id| {
@@ -243,9 +228,7 @@ fn hosted(store: MemoryStore) -> MemoryStore {
     store
 }
 
-/// What the leases on file book on the worker `id`, as the cases' host
-/// counts it ([`hosted`]): the count its reader answers the store for
-/// `id` now. `None` for a store with another host, or with none.
+/// Reads this ID's count from [`hosted`]. Returns `None` for other hosts or no host.
 fn booked_on(store: &MemoryStore, id: WorkerId) -> Option<u32> {
     ANSWERED.with(|answered| answered.borrow_mut().take());
     store.asked_count(id)?;
@@ -253,8 +236,7 @@ fn booked_on(store: &MemoryStore, id: WorkerId) -> Option<u32> {
     Some(count.0.load(Ordering::Relaxed))
 }
 
-/// Each member's requests in flight, by worker id: what the leases on
-/// file book on each row that serves the cases' model ([`booked_on`]).
+/// Counts for model `m` in worker ID order, skipping rows where [`booked_on`] returns `None`.
 pub(super) fn in_flight(store: &MemoryStore) -> Vec<(WorkerId, u32)> {
     let (_, mut rows) = store.all_rows();
     rows.retain(|row| row.facts.models.iter().any(|model| model == "m"));
@@ -288,41 +270,33 @@ pub(super) fn booking(gateway: GatewayId, id: u64, target: WorkerId, now: Instan
 }
 
 thread_local! {
-    /// What the store told of leases on this thread, in the order told:
-    /// both parts of each lease.
+    /// Both sides as the frame found them and what it reported, in order on this thread.
     static TOLD: RefCell<Vec<(Sides, Said)>> = const { RefCell::new(Vec::new()) };
-    /// The decider each of those tells named, in the same order.
     static TOLD_BY: RefCell<Vec<Option<DecisionSlot>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// A teller that keeps its word for [`told`]: the record a frame found on
-/// file and what the frame said, and for [`told_by`] the decider named.
+/// Records deciders in notification order. `told_by` drains them independently of `told_sides`.
 fn heard(_: &MemoryStore, _: &StoreSnapshot, found: &Sides, said: Said, by: Option<DecisionSlot>) {
     TOLD.with(|told| told.borrow_mut().push((*found, said)));
     TOLD_BY.with(|told| told.borrow_mut().push(by));
 }
 
-/// The deciders [`heard`] was told since the last call, taken.
 fn told_by() -> Vec<Option<DecisionSlot>> {
     TOLD_BY.with(|told| std::mem::take(&mut *told.borrow_mut()))
 }
 
-/// What [`heard`] kept on this thread since the last call, taken: each
-/// lease's record.
+/// Drains the same log as [`told_sides`], keeping just the record and report.
 fn told() -> Vec<(LeaseRecord, Said)> {
     let record = |(found, said): (Sides, Said)| (found.record, said);
     told_sides().into_iter().map(record).collect()
 }
 
-/// What [`heard`] was told since the last call, both parts of each lease,
-/// taken.
 fn told_sides() -> Vec<(Sides, Said)> {
     TOLD.with(|told| std::mem::take(&mut *told.borrow_mut()))
 }
 
-/// An issue at `at` on `target` with five seconds to its dispatch: the
-/// counter of its id, and the counters of the leases it ended, as the
-/// store told their end.
+/// Allows five seconds for dispatch. Returns the new ID's counter and, in notification order,
+/// the counters of whole leases reported abandoned to `heard` during this issue.
 fn issued_at(store: &MemoryStore, target: WorkerId, at: Instant) -> (u64, Vec<u64>) {
     let counter = |id: LeaseId| id.0 & 0xffff_ffff;
     let record = LeaseRecord {
@@ -334,8 +308,7 @@ fn issued_at(store: &MemoryStore, target: WorkerId, at: Instant) -> (u64, Vec<u6
     let lease = store
         .issue_decided(record, |_| ())
         .expect("minted under the store's term");
-    // What the issue told: the ends of the leases it found past their
-    // deadline, taken here, and the frames it applied, kept for the case.
+    // Keep earlier notifications and the other reports for the test.
     let abandoned = Said::Released(None, ReleaseReason::Abandoned);
     let (ended, applied): (Vec<_>, Vec<_>) = told_sides()
         .into_iter()
@@ -349,16 +322,12 @@ fn issued_at(store: &MemoryStore, target: WorkerId, at: Instant) -> (u64, Vec<u6
     (counter(lease.id), ended.collect())
 }
 
-/// A gateway's release of a lease: what the frames of these cases say.
 const GONE: Said = Said::Released(None, ReleaseReason::ClientGone);
 
-/// How long a threaded case waits for a word of its other side: far over
-/// any run, so a wait that ends by it found a fault.
+/// A timeout signals a stalled test. Normal runs should finish well within this limit.
 const PATIENCE: Duration = Duration::from_secs(20);
 
-/// A store under term 1 with one ready worker and the teller that keeps
-/// its word, and `leases` leases issued on that worker at `now`: the
-/// store, the worker and the leases' ids.
+/// Term 1 with one ready worker. The first issue installs `heard`. Setup drains `told`.
 fn handed_bed(leases: u64, now: Instant) -> (Arc<MemoryStore>, WorkerId, Vec<LeaseId>) {
     let store = Arc::new(hosted(MemoryStore::new()));
     let a = ready(&store, "http://a:1");
@@ -369,26 +338,9 @@ fn handed_bed(leases: u64, now: Instant) -> (Arc<MemoryStore>, WorkerId, Vec<Lea
     (store, a, ids)
 }
 
-/// What [`heard`] was told since the last call: each lease's counter and
-/// what was said of it.
+/// Drains [`told`] and extracts the low 32 bits of each lease ID.
 fn told_ids() -> Vec<(u64, Said)> {
     let told = told().into_iter();
     told.map(|(record, said)| (record.lease.id.0 & 0xffff_ffff, said))
         .collect()
-}
-
-thread_local! {
-    static LEASE_HASHES: Cell<usize> = const { Cell::new(0) };
-}
-
-#[derive(Default)]
-pub(super) struct LeaseHashes;
-
-impl std::hash::BuildHasher for LeaseHashes {
-    type Hasher = rustc_hash::FxHasher;
-
-    fn build_hasher(&self) -> Self::Hasher {
-        LEASE_HASHES.set(LEASE_HASHES.get() + 1);
-        Self::Hasher::default()
-    }
 }

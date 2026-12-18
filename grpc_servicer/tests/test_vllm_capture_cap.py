@@ -772,7 +772,7 @@ def test_the_python_path_ends_a_hold_nothing_released_before_the_launchers_corou
     (the held INFO line has nowhere to go, as before)."""
     monkeypatch.delenv("VLLM_LOGGING_LEVEL", raising=False)
     monkeypatch.setattr(rust, "require_python_media_mode", lambda args: None)
-    monkeypatch.setattr(rust, "default_kv_events_config", lambda args: None)
+    monkeypatch.setattr(rust, "default_kv_events_config", lambda args, exclude=(): None)
     pkg_logger = logging.getLogger("smg_grpc_servicer")
 
     async def serve_grpc(args):

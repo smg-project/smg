@@ -161,7 +161,7 @@ fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
     };
     let unreported = |rank: i32| (rank, None);
     for dp_rank in [None, Some(0), Some(1), Some(2), Some(3)] {
-        let alone = rank_entry(
+        let alone = rank_entry_with_status(
             |index| {
                 snapshot
                     .iter()
@@ -175,6 +175,55 @@ fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
             unreported,
         );
         let (entries, _) = rank_entries(snapshot.clone(), 1_000, 3, dp_rank, reported, unreported);
-        assert_eq!(alone, entries.first().copied(), "rank {dp_rank:?}");
+        assert_eq!(
+            alone.map(|(entry, _)| entry),
+            entries.first().copied(),
+            "rank {dp_rank:?}"
+        );
+        assert_eq!(
+            alone.map(|(_, is_reported)| is_reported),
+            entries.first().map(|(_, figures)| figures.is_some()),
+            "reported status for rank {dp_rank:?}"
+        );
     }
+}
+
+#[test]
+fn rank_entries_verified_rejects_placeholders_including_nonzero_lone_engine() {
+    // A lone engine whose reported index is 1 triggers a zero-filled rank 0
+    // placeholder, so the built answer (2 rows vs ranks=1) must stay unverified.
+    let lone_nonzero = WorkerLoadResponse {
+        dp_rank_count: 1,
+        dp_rank_count_unverified: false,
+        loads: vec![load(1, 1, 0, 0.2)],
+        ..Default::default()
+    };
+    let (entries, _, verified) =
+        rank_entries_verified(lone_nonzero, 1_000, 1, None, |_, f| f.dp_rank, |r| -r);
+    assert_eq!(entries, vec![0, 1]);
+    assert!(
+        !verified,
+        "placeholder rank 0 beside a non-zero lone engine must not be verified"
+    );
+
+    // Atomic single-lookup status distinguishes reported ranks from placeholders.
+    let snapshot = [load(1, 2, 0, 0.4)];
+    let lookup = |index: u32| {
+        snapshot
+            .iter()
+            .find(|row| u32::try_from(row.dp_rank) == Ok(index))
+            .cloned()
+    };
+    assert_eq!(
+        rank_entry_with_status(lookup, 1_000, 2, Some(1), |_, f| f.dp_rank, |r| r),
+        Some((1, true))
+    );
+    assert_eq!(
+        rank_entry_with_status(lookup, 1_000, 2, Some(0), |_, f| f.dp_rank, |r| r),
+        Some((0, false))
+    );
+    assert_eq!(
+        rank_entry_with_status(lookup, 1_000, 2, Some(2), |_, f| f.dp_rank, |r| r),
+        None
+    );
 }

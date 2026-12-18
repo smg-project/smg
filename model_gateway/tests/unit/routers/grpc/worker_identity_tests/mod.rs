@@ -92,7 +92,9 @@ async fn the_declared_bootstrap_is_read_through_the_backend_peek() {
 #[tokio::test]
 async fn zmq_health_check_evicts_a_dead_client_and_resets_the_guard() {
     use engine_zmq_client::{
+        codec::encode_msgpack,
         mock_engine::{connect_to_frontend, default_ready_response},
+        protocol::vllm::output::{EngineCoreOutputs, RequestBatchOutputs},
         EngineId, ENGINE_CORE_DEAD_SENTINEL,
     };
 
@@ -137,6 +139,38 @@ async fn zmq_health_check_evicts_a_dead_client_and_resets_the_guard() {
     // A live client stays cached and reports healthy.
     assert!(worker.zmq_health_check());
     assert!(worker.engine_connection.load_full().get().is_some());
+
+    // vLLM can stay silent while idle. Its cached load is dated by the poll.
+    let connection = cell.get().unwrap();
+    assert_eq!(
+        connection
+            .subscribe_load_records()
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        tonic::Code::Unimplemented
+    );
+    let idle = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        scheduler_stats: Some(Default::default()),
+        ..Default::default()
+    });
+    engine
+        .send_output(vec![bytes::Bytes::from(encode_msgpack(&idle).unwrap())])
+        .await
+        .unwrap();
+    time::timeout(Duration::from_secs(5), async {
+        loop {
+            let report = connection.get_loads().await.unwrap();
+            if let Some(row) = report.loads.first() {
+                assert!(report.sampled_at.is_none() && row.sampled_at.is_none());
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 
     let replacement = BasicWorkerBuilder::new(ep("ts0.ipc"))
         .connection_mode(ConnectionMode::Zmq)
@@ -339,6 +373,39 @@ async fn zmq_worker_on_a_mock_rank(
         .expect("cell empty");
     worker.zmq_connect_started.store(true, Ordering::SeqCst);
     (worker, engine)
+}
+
+#[tokio::test]
+async fn a_closed_zmq_client_fails_the_load_stream_resubscription_and_poll() {
+    use engine_zmq_client::{mock_engine::default_ready_response, ENGINE_CORE_DEAD_SENTINEL};
+    use futures::StreamExt;
+    use tonic::Code;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, mut engine) =
+        zmq_worker_on_a_mock_rank(dir.path(), default_ready_response()).await;
+    let client = worker.engine_connection_if_initialized().unwrap();
+    let mut stream = client.subscribe_load_records().await.unwrap();
+    assert!(futures::poll!(stream.next()).is_pending());
+
+    engine
+        .send_output(vec![bytes::Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
+        .await
+        .unwrap();
+    let error = time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("engine shutdown wakes a pending subscriber")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable);
+    assert_eq!(
+        client.subscribe_load_records().await.err().unwrap().code(),
+        Code::Unavailable
+    );
+    assert_eq!(
+        client.get_loads().await.unwrap_err().code(),
+        Code::Unavailable
+    );
 }
 
 /// The handshake of a rank whose wire carries control calls.

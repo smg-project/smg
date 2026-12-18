@@ -12,9 +12,13 @@ pub mod webrtc;
 pub mod webrtc_bridge;
 pub mod ws;
 
+use axum::response::Response;
 pub use registry::RealtimeRegistry;
 
-use crate::metrics::metrics_labels;
+use crate::{
+    error::{extract_error_code_from_response, is_admission_refusal},
+    metrics::{error_reason_for_refused_selection, metrics_labels, Metrics},
+};
 
 /// Metrics labels identifying which router drives a realtime relay.
 ///
@@ -41,4 +45,33 @@ impl RealtimeLabels {
         router: metrics_labels::ROUTER_HTTP,
         backend: metrics_labels::BACKEND_REGULAR,
     };
+
+    fn record_refused_selection(
+        self,
+        connection: &'static str,
+        model: &str,
+        endpoint: &'static str,
+        response: &Response,
+    ) {
+        let (kind, reason) = if is_admission_refusal(extract_error_code_from_response(response)) {
+            (
+                metrics_labels::ERROR_RATE_LIMIT,
+                metrics_labels::REASON_OVERLOAD_SHED,
+            )
+        } else {
+            (
+                metrics_labels::ERROR_NO_WORKERS,
+                error_reason_for_refused_selection(response.status()),
+            )
+        };
+        Metrics::record_router_error(
+            self.router,
+            self.backend,
+            connection,
+            model,
+            endpoint,
+            kind,
+            reason,
+        );
+    }
 }

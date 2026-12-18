@@ -1,14 +1,13 @@
 //! What the text of a tagged parameter means as JSON.
 //!
-//! A tagged format writes each argument as text between an opening and a closing tag, and the text
-//! does not say what type it is: `150` is the number 150 for an integer parameter and the string
-//! `"150"` for a string one. The template that wrote the text knew the type. The parser gets it
-//! back from the parameters the tool declares: [`Declared`](crate::Declared) holds those types for
-//! one request, and [`json`] turns one value's text into the JSON a client receives for it.
+//! The text of a tagged argument does not say its type: `150` is the number 150 for an integer
+//! parameter and the string `"150"` for a string one. The parser gets the type back from the
+//! parameters the tool declares: [`Declared`](crate::Declared) holds them for one request, and
+//! [`json`] turns one value's text into the JSON a client receives for it.
 //!
 //! The text [`json`] takes is the value's own: the template writes one newline after the opening
-//! tag and one before the closing tag, and the caller has removed exactly those two, as the engine's
-//! parsers do. Every other byte is the value's.
+//! tag and one before the closing tag, and the caller has removed exactly those two, as the
+//! engine's parsers do. Every other byte is the value's.
 //!
 //! Notes on what this module decides, and on what it leaves open: `docs/assemblers.md`.
 
@@ -75,8 +74,7 @@ impl Kind {
 /// A set of type names: a bit for each of JSON Schema's seven types, and one that every other
 /// name shares. No rule reads a name JSON Schema does not have; its bit keeps a schema that admits
 /// one from reading as admitting a single type. A set holds a type once however often the schema
-/// names it (`"type": "integer"` beside a reference to an integer), and costs one step to join or
-/// meet, so what a node admits is cheap to keep and to hand to every place that refers to it.
+/// names it, and costs one step to join or meet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Types(u8);
 
@@ -125,13 +123,11 @@ impl Types {
         }
     }
 
-    /// The types `schema` admits: its `type`, as one name or a list; the types of its `anyOf` or
-    /// `oneOf` members; and, when it has no `type`, `string` for an `enum` of strings, and `null`
-    /// too when `null` is among them (what Pydantic writes for `Literal["a", "b", None]`), with a
-    /// `const` read as an enum of one. An `allOf` of several members narrows those to what each of
-    /// its members that admits a type admits ([`Lookup::narrowed_by_all`]). `null` joins the rest
-    /// when the schema is OpenAPI's `"nullable": true`. A `$ref` into `root` admits what its
-    /// target admits.
+    /// The types `schema` admits: its `type` (a name or a list) and those of its `anyOf` or `oneOf`
+    /// members; with no `type`, `string` for an `enum` of strings, plus `null` when `null` is among
+    /// them (Pydantic's `Literal["a", "b", None]`), a `const` read as an enum of one. An `allOf` of
+    /// several members narrows those ([`Reading::finished`]). `"nullable": true` adds `null`; a
+    /// `$ref` into `root` admits what its target admits.
     fn admitted(root: &Value, schema: &Value) -> Self {
         Lookup {
             root,
@@ -142,13 +138,11 @@ impl Types {
 }
 
 /// One lookup of what a schema admits. It reads each node once and keeps what the node admits, so
-/// a node that many places refer to costs one reading, and each of those places gets all of what
-/// it admits: an `allOf` meets its members' types, so a member that refers to a node another
-/// member already read must still bring that node's types. Without the record a definition that
-/// refers to itself, however many times over, would branch at every reference and cost the power
-/// of the fan-out. A node met again while it is still being read (a definition that reaches itself
-/// through `anyOf`, `oneOf`, `allOf` or `$ref` alone, which says nothing about a value) admits
-/// nothing at that point.
+/// a node that many places refer to costs one reading, and each of those places still gets all of
+/// its types (an `allOf` meets its members' types). Without the record a definition that refers
+/// to itself would branch at every reference and cost the power of the fan-out. A node met again
+/// while it is still being read (a definition that reaches itself through `anyOf`, `oneOf`,
+/// `allOf` or `$ref` alone, which says nothing about a value) admits nothing at that point.
 struct Lookup<'a> {
     root: &'a Value,
     /// What each node read admits, by address; `None` while the node is being read.
@@ -156,25 +150,94 @@ struct Lookup<'a> {
 }
 
 impl<'a> Lookup<'a> {
+    /// What `schema` admits. The nodes waiting on the node being read stand on a stack of their
+    /// own, innermost last, so a chain of references and unions however long takes no deeper call
+    /// stack; members are read in the order a recursive reading reads them, so a node met while it
+    /// is still being read is the same node. A node with no members is done where it is met
+    /// ([`Lookup::begin`]) and puts nothing on the stack.
     fn admitted(&mut self, schema: &'a Value) -> Types {
+        let mut node = match self.begin(schema) {
+            Begun::Known(types) => return types,
+            Begun::Reading(node) => node,
+        };
+        let mut askers = Vec::new();
+        loop {
+            if let Some(member) = node.member() {
+                node.next += 1;
+                match self.begin(member) {
+                    Begun::Known(types) => node.take(types),
+                    Begun::Reading(member) => askers.push(std::mem::replace(&mut node, member)),
+                }
+                continue;
+            }
+            let types = node.finished();
+            self.read
+                .insert(std::ptr::from_ref(node.schema), Some(types));
+            let Some(asker) = askers.pop() else {
+                return types;
+            };
+            node = asker;
+            node.take(types);
+        }
+    }
+
+    /// `schema` with its `$ref` followed, as far as it is known: what it admits when it was read
+    /// (nothing when it leads nowhere, or while it is still being read) or when it has no members
+    /// to read, else the node to read, marked as being read.
+    fn begin(&mut self, schema: &'a Value) -> Begun<'a> {
         let Some(schema) = resolve(self.root, schema) else {
-            return Types::NONE;
+            return Begun::Known(Types::NONE);
         };
         let node = std::ptr::from_ref(schema);
         match self.read.get(&node) {
-            Some(Some(types)) => return *types,
-            Some(None) => return Types::NONE,
+            Some(Some(types)) => return Begun::Known(*types),
+            Some(None) => return Begun::Known(Types::NONE),
             None => {}
         }
-        self.read.insert(node, None);
-        let types = self.read_node(schema);
+        let reading = Reading::of(schema);
+        if reading.member().is_some() {
+            self.read.insert(node, None);
+            return Begun::Reading(reading);
+        }
+        let types = reading.finished();
         self.read.insert(node, Some(types));
-        types
+        Begun::Known(types)
     }
+}
 
-    /// What `schema`, with its `$ref` followed, admits, as [`Types::admitted`] lists it.
-    fn read_node(&mut self, schema: &'a Value) -> Types {
-        let (mut types, typed) = match schema.get("type") {
+/// Where [`Lookup::begin`] leaves a schema: known, or to be read.
+enum Begun<'a> {
+    Known(Types),
+    Reading(Reading<'a>),
+}
+
+/// A node [`Lookup::admitted`] is reading: what it admits so far, and the members it reads, in
+/// turn, before it is done.
+struct Reading<'a> {
+    /// The node, its `$ref` followed.
+    schema: &'a Value,
+    /// What its `type` admits, joined with what each wrapper member read so far admits.
+    types: Types,
+    /// Whether it has a `type`, which decides over an `enum` or a `const` beside it.
+    typed: bool,
+    /// Its `anyOf`, `oneOf` and `allOf` members, in that order. The first two lists and a
+    /// one-member `allOf` are wrapper members ([`members`]); a longer `allOf` narrows the rest
+    /// ([`Reading::finished`]).
+    lists: [&'a [Value]; 3],
+    /// How many of its members are the wrapper members.
+    wrapped: usize,
+    /// The next member to read.
+    next: usize,
+    /// Whether it has an `allOf` of several members.
+    narrowed: bool,
+    /// What every member of that `allOf` read so far admits, of those that admit a type.
+    all: Option<Types>,
+}
+
+impl<'a> Reading<'a> {
+    /// `schema`, its `$ref` followed, before any member is read.
+    fn of(schema: &'a Value) -> Self {
+        let (types, typed) = match schema.get("type") {
             Some(Value::String(name)) => (Types::named(name), true),
             Some(Value::Array(names)) => (
                 names
@@ -186,9 +249,53 @@ impl<'a> Lookup<'a> {
             ),
             _ => (Types::NONE, false),
         };
-        for member in members(schema) {
-            types = types.join(self.admitted(member));
+        let listed = |key: &str| {
+            schema
+                .get(key)
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        };
+        let [any, one, all] = [listed("anyOf"), listed("oneOf"), listed("allOf")];
+        let narrowed = all.len() > 1;
+        Self {
+            schema,
+            types,
+            typed,
+            lists: [any, one, all],
+            wrapped: any.len() + one.len() + if narrowed { 0 } else { all.len() },
+            next: 0,
+            narrowed,
+            all: None,
         }
+    }
+
+    /// The member `next` stands at, if one is left.
+    fn member(&self) -> Option<&'a Value> {
+        let mut at = self.next;
+        for list in self.lists {
+            match list.get(at) {
+                Some(member) => return Some(member),
+                None => at -= list.len(),
+            }
+        }
+        None
+    }
+
+    /// Takes what the member last read admits: a wrapper member's types join the node's, an
+    /// `allOf` member's meet those of the members before it, when it admits a type.
+    fn take(&mut self, types: Types) {
+        if self.next <= self.wrapped {
+            self.types = self.types.join(types);
+        } else if types != Types::NONE {
+            self.all = Some(self.all.map_or(types, |all| all.meet(types)));
+        }
+    }
+
+    /// What the node admits once every member is read, as [`Types::admitted`] lists it.
+    fn finished(&self) -> Types {
+        let schema = self.schema;
+        let mut types = self.types;
         // A `type` decides over an `enum` or a `const` beside it.
         let constant = schema.get("const").map(std::slice::from_ref);
         if let Some(values) = schema
@@ -196,7 +303,7 @@ impl<'a> Lookup<'a> {
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .or(constant)
-            .filter(|_| !typed)
+            .filter(|_| !self.typed)
         {
             let strings_or_null = values
                 .iter()
@@ -208,46 +315,34 @@ impl<'a> Lookup<'a> {
                 }
             }
         }
-        types = self.narrowed_by_all(schema, types);
+        // An `allOf` of several members narrows the rest of the schema to the types every member
+        // and the rest admit, since every keyword holds of the same value: `{"type": ["string",
+        // "null"], "allOf": [{"type": "string"}, {"maxLength": 8}]}` is a string, never null. A
+        // member that admits no type (`{"maxLength": 8}`, a description) narrows nothing, nor
+        // does a schema that names no type beside its `allOf`.
+        if self.narrowed {
+            let own = Some(types).filter(|own| *own != Types::NONE);
+            types = match (self.all, own) {
+                (Some(all), Some(own)) => all.meet(own),
+                (Some(all), None) => all,
+                (None, Some(own)) => own,
+                (None, None) => Types::NONE,
+            };
+        }
         if schema.get("nullable") == Some(&Value::Bool(true)) {
             types = types.join(Types::NULL);
         }
         types
     }
-
-    /// What `schema` admits once its `allOf` of several members is read, `own` being what the
-    /// rest of the schema admits: the types that every member and `own` admit, of those that
-    /// admit a type, since every keyword of a schema holds of the same value. So `{"type":
-    /// ["string", "null"], "allOf": [{"type": "string"}, {"maxLength": 8}]}` is a string and
-    /// never null. A member that admits no type (`{"maxLength": 8}`, a description) narrows
-    /// nothing, nor does a schema that names no type beside its `allOf`. A one-member `allOf` is
-    /// a wrapper, read with the `anyOf` members ([`members`]).
-    fn narrowed_by_all(&mut self, schema: &'a Value, own: Types) -> Types {
-        let Some(all) = schema
-            .get("allOf")
-            .and_then(Value::as_array)
-            .filter(|all| all.len() > 1)
-        else {
-            return own;
-        };
-        all.iter()
-            .map(|member| self.admitted(member))
-            .chain(std::iter::once(own))
-            .filter(|types| *types != Types::NONE)
-            .reduce(Types::meet)
-            .unwrap_or(Types::NONE)
-    }
 }
 
-/// How many `$ref`s in a row [`resolve`] follows before it gives up: a reference to a reference
-/// to a reference must end somewhere.
+/// How many `$ref`s in a row [`resolve`] follows before it gives up.
 const HOPS: usize = 16;
 
-/// `schema` with its `$ref` followed into `root`: a JSON pointer such as `#/$defs/Meta`, which is
-/// how Pydantic writes a model a field refers to, or `#/definitions/Meta`; `root` is the
-/// function's whole `parameters` schema, where the definitions live. A reference that leads
-/// nowhere, or one that refers to a reference past the hop limit, is nothing: it admits no type
-/// and has no members, whatever else stands beside it.
+/// `schema` with its `$ref` followed into `root`, the function's whole `parameters` schema: a
+/// JSON pointer such as `#/$defs/Meta` (Pydantic's) or `#/definitions/Meta`. A reference that
+/// leads nowhere, or past the hop limit, is nothing: it admits no type and has no members,
+/// whatever else stands beside it.
 fn resolve<'a>(root: &'a Value, schema: &'a Value) -> Option<&'a Value> {
     let mut schema = schema;
     for _ in 0..HOPS {
@@ -259,13 +354,32 @@ fn resolve<'a>(root: &'a Value, schema: &'a Value) -> Option<&'a Value> {
     schema.get("$ref").is_none().then_some(schema)
 }
 
+/// The schema of the parameter `segment` of a function whose whole `parameters` schema is
+/// `root`: a property of the object a call's arguments are, never a list's items, so a root
+/// declared as a list declares no parameter by name.
+pub(crate) fn parameter_below<'a>(root: &'a Value, segment: &str) -> Option<&'a Value> {
+    let admitted = Types::admitted(root, root);
+    if admitted.has(Types::ARRAY) {
+        return None;
+    }
+    below_admitting(root, root, segment, admitted)
+}
+
 /// The schema one level below `schema` at `segment`: an array's items, or an object's property
-/// `segment`. A schema that admits the array or the object through `anyOf` or `oneOf` (Pydantic
-/// writes `Optional[List[T]]` so, with the array inline, and `Optional[Model]` with a `$ref` into
-/// `$defs`) is looked into for the member that has the items or the properties, since the wrapper
-/// itself has neither; a `$ref` is followed into `root` wherever it stands.
+/// `segment`. A schema that admits the array or the object through `anyOf` or `oneOf` (Pydantic's
+/// `Optional[List[T]]`, `Optional[Model]`) is looked into for the member that has the items or the
+/// properties, since the wrapper has neither; a `$ref` is followed into `root` wherever it stands.
 pub(crate) fn below<'a>(root: &'a Value, schema: &'a Value, segment: &str) -> Option<&'a Value> {
-    let admitted = Types::admitted(root, schema);
+    below_admitting(root, schema, segment, Types::admitted(root, schema))
+}
+
+/// [`below`] with the types `schema` admits already read.
+fn below_admitting<'a>(
+    root: &'a Value,
+    schema: &'a Value,
+    segment: &str,
+    admitted: Types,
+) -> Option<&'a Value> {
     let (array, object) = (admitted.has(Types::ARRAY), admitted.has(Types::OBJECT));
     if array && object {
         // A schema that admits an array and an object alike says nothing about what is below:
@@ -308,15 +422,35 @@ fn with_members<'a>(
     into: &mut Vec<&'a Value>,
     seen: &mut HashSet<*const Value>,
 ) {
-    let Some(schema) = resolve(root, schema) else {
+    let mut read = |schema: &'a Value| {
+        let schema = resolve(root, schema)?;
+        seen.insert(std::ptr::from_ref(schema)).then(|| {
+            into.push(schema);
+            schema
+        })
+    };
+    let Some(schema) = read(schema) else {
         return;
     };
-    if !seen.insert(std::ptr::from_ref(schema)) {
-        return;
-    }
-    into.push(schema);
-    for member in members(schema) {
-        with_members(root, member, into, seen);
+    // The members left of the node being read and, in place of recursion, those left of each
+    // node above it, innermost last: the order a recursive reading takes, with no deeper call
+    // stack for a longer chain. A plain schema, or a union of plain ones, puts nothing on it.
+    let mut left = members(schema);
+    let mut above = Vec::new();
+    loop {
+        let Some(member) = left.next() else {
+            let Some(rest) = above.pop() else {
+                return;
+            };
+            left = rest;
+            continue;
+        };
+        let Some(member) = read(member) else {
+            continue;
+        };
+        if members(member).next().is_some() {
+            above.push(std::mem::replace(&mut left, members(member)));
+        }
     }
 }
 
@@ -333,8 +467,8 @@ fn members(schema: &Value) -> impl Iterator<Item = &Value> {
     any.chain(one).chain(all)
 }
 
-/// The kind a parameter's `schema` declares, a `$ref` in it pointing into `root`, the tool's
-/// whole `parameters`: what [`Declared::kind`](crate::Declared::kind) gives for it.
+/// The kind a parameter's `schema` declares, its `$ref`s pointing into `root`, the tool's whole
+/// `parameters`: what [`Declared::kind`](crate::Declared::kind) gives for it.
 pub(crate) fn kind_of(root: &Value, schema: &Value) -> Option<Kind> {
     Kind::of(root, schema)
 }
@@ -342,9 +476,8 @@ pub(crate) fn kind_of(root: &Value, schema: &Value) -> Option<Kind> {
 /// The JSON for one parameter's `text`, read as `kind` when the tool declares one. The result is
 /// always one JSON value that `serde_json` reads back.
 ///
-/// `text` is the value's own text. The caller has removed the one newline the template writes
-/// after the opening tag and the one it writes before the closing tag, and nothing else: a
-/// declared string keeps every byte it is given.
+/// `text` is the value's own, as the module doc says: a declared string keeps every byte it is
+/// given.
 pub fn json(text: &str, kind: Option<Kind>) -> String {
     match kind {
         Some(Kind::String) => string(text),
@@ -399,18 +532,16 @@ pub(crate) fn python_literal(text: &str) -> Option<String> {
     literal(text, DoubleQuoted::Python)
 }
 
-/// [`python_literal`] for a literal a JSON writer wrote parts of, a dict whose values a grammar
-/// writes as JSON: a double-quoted string the strict JSON read takes is that JSON string, its
-/// bytes kept, so JSON's own escapes read as JSON has them (an escaped slash is the slash). Any
-/// other string is Python's.
+/// [`python_literal`] for a dict whose values a grammar writes as JSON: a double-quoted string
+/// the strict JSON read takes is that JSON string, its bytes kept, so JSON's own escapes read as
+/// JSON has them (an escaped slash is the slash). Any other string is Python's.
 pub(crate) fn literal_with_json_strings(text: &str) -> Option<String> {
     literal(text, DoubleQuoted::JsonBytes)
 }
 
 /// [`python_literal`] for a literal whose values a template wrote with `tojson`: in a
 /// double-quoted string the one escape JSON has and Python does not, the escaped slash, is the
-/// slash. Every string is still decoded and written again, so a literal without that escape
-/// reads as [`python_literal`] reads it.
+/// slash. A literal without that escape reads as [`python_literal`] reads it.
 pub(crate) fn literal_with_json_slashes(text: &str) -> Option<String> {
     literal(text, DoubleQuoted::JsonSlash)
 }
@@ -523,8 +654,7 @@ impl Literal<'_> {
     fn string(&mut self) -> Option<()> {
         let quote = *self.bytes.get(self.at)?;
         if self.double_quoted == DoubleQuoted::JsonBytes && quote == b'"' {
-            // One JSON string, read strictly: where the text opens with one, its bytes are its
-            // JSON and stand as written. A string the read refuses is read as Python's below.
+            // A string the strict JSON read takes stands as written; one it refuses is Python's.
             let mut strings =
                 serde_json::Deserializer::from_str(&self.text[self.at..]).into_iter::<String>();
             if let Some(Ok(_)) = strings.next() {
@@ -558,7 +688,7 @@ impl Literal<'_> {
                 'b' => value.push('\u{8}'),
                 'f' => value.push('\u{c}'),
                 'v' => value.push('\u{b}'),
-                // An octal escape: up to three octal digits, the first already read.
+                // Up to three octal digits, the first already read.
                 '0'..='7' => {
                     let mut code = escaped.to_digit(8)?;
                     for _ in 0..2 {
@@ -583,10 +713,8 @@ impl Literal<'_> {
                     let hex = self.text.get(self.at..self.at + digits)?;
                     let mut code = u32::from_str_radix(hex, 16).ok()?;
                     self.at += digits;
-                    // JSON's spelling of a character past the basic plane, two `\u` halves, which
-                    // `json.dumps` writes back as they came and a JSON reader takes as the one
-                    // character. A half without the other right behind it is no character and
-                    // is refused below.
+                    // JSON's spelling of a character past the basic plane: two `\u` halves. A
+                    // half without the other right behind it is refused below.
                     if escaped == 'u' && (0xd800..=0xdbff).contains(&code) {
                         let low = self
                             .text
@@ -603,8 +731,8 @@ impl Literal<'_> {
                 '/' if self.double_quoted == DoubleQuoted::JsonSlash && quote == b'"' => {
                     value.push('/');
                 }
-                // A backslash before a line ending is the continuation Python drops; Python reads
-                // `\r\n` and a lone `\r` as line endings too.
+                // A backslash and the line ending after it (`\n`, `\r\n` or a lone `\r`) are
+                // dropped together: Python's line continuation.
                 '\n' => {}
                 '\r' => {
                     if self.bytes.get(self.at) == Some(&b'\n') {
@@ -649,8 +777,8 @@ impl Literal<'_> {
         if self.at == digits {
             return None;
         }
-        // Python allows a sign before a number and `_` between digits; JSON allows neither, and a
-        // leading `+` or zeros are not written by `repr`, so the digits are checked as JSON.
+        // Python allows `_` between digits; JSON does not, and `repr` writes no leading `+` or
+        // zeros, so the digits are checked as JSON.
         let text: String = self.text[digits..self.at].replace('_', "");
         let json = if self.text[start..].starts_with('-') {
             format!("-{text}")
@@ -732,23 +860,21 @@ impl Literal<'_> {
     }
 }
 
-/// The nesting a value may reach on its own inside the arguments object: the bound the crate's
-/// JSON reader puts on a call's arguments ([`PartialJson::DEFAULT_MAX_DEPTH`] containers, the
-/// arguments object counted), less the level the object takes. Every syntax's fragments stay a
-/// prefix that reader takes, so a value a syntax passes through as JSON is held to it too.
+/// The nesting a value may reach inside the arguments object: the crate's JSON reader's bound
+/// ([`PartialJson::DEFAULT_MAX_DEPTH`] containers, the arguments object counted), less the
+/// object's own level. Every syntax's fragments stay a prefix that reader takes, so a value passed
+/// through as JSON is held to it too.
 const DEEPEST_IN_THE_OBJECT: usize = PartialJson::DEFAULT_MAX_DEPTH - 1;
 
-/// Whether the crate's own judge of a JSON prefix ([`Prefix`]) takes `text` from inside the
-/// arguments object: fed the open bracket of a container first, so that the value stands one
-/// level down, as it does in the object, it says whether the text is a value, or a prefix of one,
-/// a strict reader takes cut anywhere, nesting no deeper than [`DEEPEST_IN_THE_OBJECT`]. It is
-/// asked for the two things it refuses and `serde_json` reads on: nesting past the bound, which
-/// `serde_json` follows four times as deep, and a `\u` escape short of its four hex digits
-/// before the quote that ends the string (`"\u1"`), which `serde_json` reads four bytes of
-/// blindly and then asks for more bytes rather than refuse when the text ends under them, and
-/// which the judge refuses from the escape's backslash, whatever follows the quote. Whitespace or
-/// a comma after the value is the container's and passes the judge; it is `serde_json`'s to
-/// refuse, which both callers ask first.
+/// Whether the crate's JSON-prefix judge ([`Prefix`]) takes `text` from inside the arguments
+/// object (fed `[` first, so the value stands one level down): a value, or a prefix of one that a
+/// strict reader takes cut anywhere, nested no deeper than [`DEEPEST_IN_THE_OBJECT`]. Asked for
+/// what it refuses and `serde_json` reads on: nesting past the bound (`serde_json` follows four
+/// times as deep), and a `\u` escape short of its four hex digits before the closing quote
+/// (`"\u1"`), which the judge refuses from the backslash and `serde_json` asks more bytes of
+/// when the text ends inside the four it reads blindly. Whitespace or a comma after the value is
+/// the container's and passes the judge; it is `serde_json`'s to refuse, which both callers ask
+/// first.
 fn the_json_judge_takes(text: &str) -> bool {
     let mut judge = Prefix::default();
     judge.feed("[").is_none() && judge.feed(text).is_none()
@@ -756,9 +882,8 @@ fn the_json_judge_takes(text: &str) -> bool {
 
 /// Whether `text` is one JSON value a client takes as an argument: one `serde_json` reads whole,
 /// nesting no deeper than the arguments object can hold ([`the_json_judge_takes`]). A value read
-/// whole has every escape complete, so the judge is asked about the nesting alone, and nesting
-/// takes a bracket per level: a value with fewer brackets than the bound cannot pass it, and the
-/// common value costs the strict read and one scan of its bytes, never the judge.
+/// whole has every escape complete, so the judge is asked about nesting alone; a value with no
+/// more brackets than the bound cannot exceed it, and costs the strict read and one byte scan.
 pub(crate) fn reads_back_as_an_argument(text: &str) -> bool {
     serde_json::from_str::<Value>(text).is_ok()
         && (text.bytes().filter(|b| matches!(b, b'[' | b'{')).count() <= DEEPEST_IN_THE_OBJECT
@@ -772,12 +897,10 @@ fn string(text: &str) -> String {
 
 /// The JSON a value's text the end of the stream cut stands for, as far as it is known: the text
 /// as written when it is a strict prefix of a JSON value (a number's digits, the start of a
-/// literal word, an object or a list the model was writing), the JSON of a Python literal the cut
-/// found complete (`True` as `true`, `['a', 'b']` as `["a", "b"]`), which is what the close
-/// makes of it ([`inferred`]), and otherwise the opening of a JSON string holding it, the close's
-/// reading of text that is neither. Either way the result is a strict prefix of a JSON value, so
-/// that a client that reads the arguments as they arrive is never handed bytes no JSON value
-/// begins with, and a cut that lands after a whole literal agrees with the close on its type.
+/// literal word, an object or a list being written); the JSON of a Python literal the cut found
+/// complete (`True` as `true`), as the close reads it ([`inferred`]); otherwise the opening of a
+/// JSON string holding it. The result is always a strict prefix of a JSON value, so a client
+/// reading the arguments as they arrive is never handed bytes no JSON value begins with.
 pub(crate) fn cut(text: &str) -> String {
     if json_prefix(text) {
         return text.to_owned();
@@ -791,27 +914,25 @@ pub(crate) fn cut(text: &str) -> String {
     json
 }
 
-/// The JSON of a Python literal the cut found complete, [`cut`]'s middle branch (`True` as
-/// `true`, `['a', 'b']` as `["a", "b"]`), when that JSON reads back as an argument; `None` for
-/// any other text.
+/// The JSON of a Python literal the cut found complete, [`cut`]'s middle branch, when that JSON
+/// reads back as an argument; `None` for any other text.
 fn cut_literal(text: &str) -> Option<String> {
     python_literal(text.trim()).filter(|json| reads_back_as_an_argument(json))
 }
 
 /// Whether [`cut`] writes `text` as the opening of a JSON string rather than as written or as a
 /// literal's JSON: the text is no strict prefix of a JSON value and no complete Python literal
-/// ([`cut_literal`]), the two tests [`cut`] itself makes, so the two cannot drift. Bytes held
-/// behind such a text (a start of a tag the cut left short) belong in that string, as they would
-/// in a streamed one.
+/// ([`cut_literal`]), the two tests [`cut`] makes, so the two cannot drift. Bytes held behind such
+/// a text (a start of a tag the cut left short) belong in that string.
 pub(crate) fn cut_opens_a_string(text: &str) -> bool {
     !json_prefix(text) && cut_literal(text).is_none()
 }
 
 /// Whether `text` is a strict prefix of a JSON value an argument may hold: one `serde_json` reads
-/// whole, or one it stops reading only because the text ended (it refuses a raw control character
-/// inside a string and a number out of its range, which the judge leaves to the client), and one
-/// the crate's own judge takes too ([`the_json_judge_takes`]), which bounds the nesting and
-/// refuses an escape cut short where `serde_json` reads past the text's end.
+/// whole, or stops reading only because the text ended (it refuses a raw control character inside
+/// a string and a number out of its range, which the judge leaves to the client), and which the
+/// crate's own judge ([`the_json_judge_takes`]) takes too, bounding nesting and refusing a `\u`
+/// escape a quote closes short (`"\u1"`); an escape still under way passes.
 pub(crate) fn json_prefix(text: &str) -> bool {
     let strict = match serde_json::from_str::<Value>(text) {
         Ok(_) => true,
@@ -839,9 +960,9 @@ mod tests {
             ("[60,30]", r#""[60,30]""#),
             (r#"{"a": 1}"#, r#""{\"a\": 1}""#),
             ("", r#""""#),
-            // Quotes that are part of the value stay; the old parser unquoted this one.
+            // Quotes that are part of the value stay.
             (r#""exact phrase""#, r#""\"exact phrase\"""#),
-            // Whitespace is part of the value too; the old parser trimmed it.
+            // Whitespace is part of the value too.
             ("    indented\n", r#""    indented\n""#),
             (
                 "Line one\nLine two with \"quotes\" and a backslash \\",
@@ -905,7 +1026,7 @@ mod tests {
             ("", r#""""#),
             ("+", r#""+""#),
             ("-", r#""-""#),
-            // Python reads `1_000` as a number, and so does inference now.
+            // Python reads `1_000` as a number, and so does inference.
             ("1_000", "1000"),
             ("٣", r#""٣""#),
         ] {
@@ -936,7 +1057,7 @@ mod tests {
                 "<a>Tom &amp; Jerry</a> &lt;x&gt; it&#39;s",
                 r#""<a>Tom &amp; Jerry</a> &lt;x&gt; it&#39;s""#,
             ),
-            // A string keeps the whitespace the old parser trimmed; JSON does not need it.
+            // A string keeps its whitespace; JSON does not need it.
             ("  spaces  ", r#""  spaces  ""#),
             (" 42 ", "42"),
             (" [60,30] ", "[60,30]"),
@@ -1034,9 +1155,8 @@ mod tests {
                 assert_eq!(written, format!("\"{text}\""), "{levels} levels");
             }
         }
-        // The limit is the crate's JSON reader's, less the level the object adds: one level
-        // deeper is still JSON by itself, and no longer a value that reader takes inside the
-        // object, which is where every syntax's fragments are judged.
+        // The limit is the crate's JSON reader's, less the object's level: one level deeper is
+        // still JSON by itself, and no longer a value that reader takes inside the object.
         assert_eq!(deepest_kept, DEEPEST_IN_THE_OBJECT);
         let one_deeper = nested(deepest_kept + 1);
         assert!(serde_json::from_str::<Value>(&one_deeper).is_ok());
@@ -1110,8 +1230,8 @@ mod tests {
 
     #[test]
     fn nesting_past_the_json_readers_bound_is_a_string_and_never_runs_the_stack_out() {
-        // A model can write any number of brackets; the reader stops where the crate's JSON
-        // reader would, and a run of them never recurses past the literal reader's own limit.
+        // A model can write any number of brackets: the reader stops where the crate's JSON
+        // reader would, and never recurses past its own limit.
         let past = DEEPEST_IN_THE_OBJECT + 1;
         for text in [
             "[".repeat(100_000),
@@ -1131,14 +1251,10 @@ mod tests {
         );
     }
 
-    /// The fuzz campaign's `json-prefix` class: a value the end of the stream cut inside a list
-    /// nested past the bound, and a value cut right after a `\u` escape short of its digits,
-    /// whatever follows the quote that ends the escape's string, which `serde_json` reads past
-    /// the text's end. Neither stands as written, since the arguments so far must stay a prefix
-    /// the crate's own judge takes, as every syntax's fragments do; each opens a string holding
-    /// its text, as text that is no JSON prefix does. A value within the bound, and one cut
-    /// inside an escape still under way, stand as written: a strict reader asks more bytes of
-    /// either.
+    /// The fuzz `json-prefix` class: a cut inside a list nested past the bound, or right after a
+    /// `\u` escape short of its digits (whatever follows the closing quote), opens a string, as
+    /// the arguments so far must stay a prefix the crate's judge takes. A cut within the bound, or
+    /// inside an escape still under way, stands as written.
     #[test]
     fn a_cut_value_stands_as_written_only_where_the_crates_own_judge_takes_it() {
         for text in [
@@ -1164,8 +1280,7 @@ mod tests {
                 "{text:?}: {written:?} is not the opening of a string"
             );
             // What a client holds at the cut, one member in: a prefix its strict reader asks
-            // more bytes of and the crate's own judge takes, the judge the fuzz harness applies
-            // to every fragment.
+            // more bytes of and the crate's judge takes.
             let so_far = format!("{{\"k\": {written}");
             assert!(
                 serde_json::from_str::<Value>(&so_far).is_err_and(|error| error.is_eof()),
@@ -1219,9 +1334,8 @@ mod tests {
     #[test]
     fn a_surrogate_pair_written_as_two_escapes_is_the_one_character() {
         // A model that keeps JSON's habit inside a Python literal writes a character past the
-        // basic plane as two `\u` halves. `json.dumps` writes the two back as they came and a
-        // JSON reader takes them as the one character; a half without the other right behind it
-        // is no character, and the text stays the string it was.
+        // basic plane as two `\u` halves, which read as the one character; a half without the
+        // other right behind it is no character, and the text stays the string it was.
         let pairs = [
             (r"'\ud83d\ude00'", "\"\u{1f600}\""),
             (
@@ -1242,8 +1356,7 @@ mod tests {
             r"'\ude00\ud83d'",
             r"'\ud83d\U0000de00'",
         ];
-        // A pythonic table asks the literal reader before the JSON one, so there a pair between
-        // double quotes is decoded as every other escape is.
+        // A pythonic table asks the literal reader first: a pair between double quotes is decoded.
         let calls = [
             r"get_weather(city='\ud83d\ude00')",
             r#"get_weather(city="\ud83d\ude00")"#,
@@ -1290,8 +1403,7 @@ mod tests {
         ] {
             assert_eq!(json(text, None), string(text), "{text:?}");
         }
-        // JSON stays as the model wrote it, spacing and digits included; the literal reader does
-        // not get to rewrite it.
+        // JSON stays as the model wrote it, spacing and digits included.
         assert_eq!(json("[1,2]", None), "[1,2]");
         assert_eq!(json("9007199254740993", None), "9007199254740993");
     }

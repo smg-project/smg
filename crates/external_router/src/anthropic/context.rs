@@ -1,6 +1,6 @@
 //! Context types for Anthropic router
 //!
-//! - `RouterContext`: shared infrastructure (HTTP client, worker registry, MCP orchestrator)
+//! - `RouterContext`: shared infrastructure (worker registry, MCP orchestrator)
 //! - `RequestContext`: per-request input (request body, headers, model ID)
 
 use std::{sync::Arc, time::Duration};
@@ -20,7 +20,6 @@ use crate::{
 pub(crate) struct RouterContext {
     pub mcp_orchestrator: Arc<McpOrchestrator>,
     pub mcp_format_registry: FormatRegistry,
-    pub http_client: reqwest::Client,
     pub workers: Arc<dyn WorkerSource>,
     pub request_timeout: Duration,
 }

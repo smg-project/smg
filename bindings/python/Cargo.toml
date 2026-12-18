@@ -1,6 +1,6 @@
 [package]
 name = "smg-python"
-version = "1.16.0-dev"
+version = "1.18.0-dev"
 edition = "2021"
 rust-version.workspace = true
 
@@ -72,12 +72,6 @@ workspace = true
 workspace = true
 
 [dependencies.rand]
-workspace = true
-
-[dependencies.tool-parser]
-workspace = true
-
-[dependencies.reasoning-parser]
 workspace = true
 
 [dev-dependencies]

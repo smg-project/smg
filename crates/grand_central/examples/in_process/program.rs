@@ -1,64 +1,10 @@
-//! The program: what it holds, how it starts the engine, and the one way it
-//! serves a request.
+//! An in-process host for single workers, prefill/decode pairs and pairs behind encoders.
+//! [`Program::start`] shares the registry with the engine, so the host need not report
+//! membership changes separately.
 //!
-//! # What it holds
-//!
-//! It holds what a program that routes requests holds already, in the worker
-//! crate's own types. That is the worker registry, and the program's value of
-//! each membership generation ([`Lists`]).
-//!
-//! That value keeps the members the registry published. At its first lending
-//! it cuts them into one list for each kind of worker the program routes to,
-//! each with an empty cell of its own ([`PublishedList`]). The kinds are the
-//! single workers, the prefills and the decodes of a pair, and the encoders of
-//! an encode request.
-//!
-//! The program writes routing settings, as a configuration file would, and no
-//! document. Its document is the one the settings mean
-//! ([`RoutingSettings::policy_document`]). The settings' mode says which kinds
-//! of worker the program routes to ([`Plan`]):
-//!
-//! - single workers ([`settings`])
-//! - pairs of a prefill worker and a decode worker ([`pair_settings`])
-//! - such pairs behind encoders that take a request's items
-//!   ([`encode_settings`])
-//!
-//! # How it starts the engine
-//!
-//! The engine takes the registry and the load monitor's channel once, at its
-//! start ([`InProcess::start`]). It reads both in place, so the program tells
-//! it nothing of a worker that joins or leaves.
-//!
-//! The program hands its lists by model beside the start ([`PublishedLists`]).
-//! The engine's task fills the cells of a model's newest lists behind each
-//! membership change.
-//!
-//! # What a request lends and states
-//!
-//! Of the engine the program asks what [`Engine`] lists, and nothing else: one
-//! call, which serves every request. With it the program lends and states:
-//!
-//! - the lists its plan names, each with its cell ([`Lists`])
-//! - its own hash ring of the generation ([`Ring`]): where the document places
-//!   a routing value by a ring, the value goes where this ring puts it
-//! - whether its route sends a pair's decode behind the prefill's answer,
-//!   which no setting holds ([`Program::in_turn`])
-//! - a retry's wire, so that a retry stays on the wire of its first worker
-//!   ([`wire`])
-//! - the route's own rule for a retry, by what it alone knows of the request
-//!   and a worker ([`OWN_ANSWER`]). A worker that answered the request itself
-//!   takes no further attempt of it.
-//! - the prompt's token ids, and its entry in the token tree the program lends
-//!   ([`Asked::tokens`], [`Trees`])
-//!
-//! # What it leaves out
-//!
-//! - It keeps no circuit breaker's count and chooses no rank inside a worker.
-//!   Both are a route's own, behind the engine's answer.
-//! - It keeps no limit of its own on a pair's workers ([`NoLimit`]).
-//! - An encode request carries items and no more. Beyond its wire the program
-//!   states no fact of a worker, so it serves no image, no other demand and no
-//!   item handed as a reference.
+//! [`Program::serve`] uses the same placement call for all three plans. A route handles
+//! circuit breaker counts and rank selection after placement. This example omits both.
+//! The only demand is a retry's wire. Encode requests carry no images or item references.
 
 use std::{
     borrow::Cow,
@@ -89,48 +35,31 @@ use smg_worker::{
 
 use crate::ring::Ring;
 
-/// The attempts one client request gets at most: the first and two more.
 pub const ATTEMPTS: usize = 3;
 
-/// The status the program answers a request the engine named no worker
-/// for, whatever the reason, where no worker's own answer stands
-/// ([`OWN_ANSWER`]).
+/// Default when [`Program::serve`] cannot place an attempt. See [`Answer::status`].
 pub const NO_WORKER: u16 = 503;
 
-/// The statuses a send is asked again for: the set a gateway's retry layer
-/// asks again for.
+/// Must match `is_retryable_status` in the gateway's shared retry layer.
 pub const ASKED_AGAIN: [u16; 6] = [408, 429, 500, 502, 503, 504];
 
-/// The status of an answer a worker gave a request itself: it took the
-/// request, ran it and failed on it. The same request sent there again
-/// costs the same work for the same answer, so that worker takes no further
-/// attempt of it. The other statuses of [`ASKED_AGAIN`] say the request was
-/// not served now, and the worker that gave one may be sent it again.
+/// This host treats a worker's 500 as work that would fail again on the same engine.
+/// Other [`ASKED_AGAIN`] replies mean the request went unserved and may return to that worker.
 pub const OWN_ANSWER: u16 = 500;
 
-/// What a send answers where its worker answered nothing: the worker was
-/// not reached. No status is the worker's then, so no such send is a
-/// worker's own answer.
+/// A send returns this sentinel when it reached no worker.
 pub const UNANSWERED: u16 = 0;
 
-/// The status the client reads for a send no worker answered
-/// ([`UNANSWERED`]). It is the program's own word, and a send is asked
-/// again for it ([`ASKED_AGAIN`]).
+/// Client status for [`UNANSWERED`]. It belongs to [`ASKED_AGAIN`].
 pub const NOT_REACHED: u16 = 502;
 
-/// What the engine sheds a request under where its route's rule takes no
-/// worker of the request's list ([`Unplaced::Shed`]).
+/// Must match `emptied_by` when the engine sheds under the route's rule.
 const RULED_OUT: &str = "admits";
 
-/// What a send answered: the status of its worker's reply, or no reply
-/// where no worker was reached. A send hands the program one number, a
-/// status or [`UNANSWERED`], and one place tells the two apart ([`From`]):
-/// past it the program holds no number that could be either.
+/// Convert a send's number once so [`UNANSWERED`] stays distinct from a worker reply.
 #[derive(Clone, Copy)]
 pub enum Reply {
-    /// The worker answered this status.
     Status(u16),
-    /// No worker answered: the send reached none.
     Unanswered,
 }
 
@@ -145,8 +74,6 @@ impl From<u16> for Reply {
 }
 
 impl Reply {
-    /// The status the client reads for the send: the worker's, or the
-    /// program's own where no worker answered ([`NOT_REACHED`]).
     const fn status(self) -> u16 {
         match self {
             Self::Status(status) => status,
@@ -154,17 +81,11 @@ impl Reply {
         }
     }
 
-    /// Whether the worker answered the request itself ([`OWN_ANSWER`]). It
-    /// reads what the worker answered, never the status the client reads. So a
-    /// send no worker answered is nobody's own answer, whatever the client
-    /// reads for it.
+    /// Only a worker reply can rule out its engine, regardless of the client status.
     const fn own(self) -> bool {
         matches!(self, Self::Status(OWN_ANSWER))
     }
 
-    /// How the send ended, as the engine hears it. A 408 and a 504 say the
-    /// worker ran out of time, whichever side of 500 they stand on. A send
-    /// no worker answered reached no worker.
     const fn class(self) -> TransportClass {
         match self {
             Self::Unanswered => TransportClass::ConnectFailed,
@@ -176,51 +97,37 @@ impl Reply {
     }
 }
 
-/// Notes in `own_answers` the engine of `worker` where `reply`, what its
-/// send answered, is the worker's own answer to the request
-/// ([`Reply::own`]). An engine is known by its base address, as a gateway
-/// knows it: the answer of one rank stands for the engine's other ranks.
+/// As in the gateway, a base address identifies all ranks of one engine. Each recorded
+/// [`OWN_ANSWER`] excludes only the answering engine for the rest of this request.
+/// The HTTP gateway may exclude the partner instead if that is the only way to keep an
+/// available pair its ledger admits. With no such alternative it may stop before retrying.
 fn note(own_answers: &mut Vec<String>, worker: &dyn Worker, reply: Reply) {
     if reply.own() {
         own_answers.push(worker.base_url().to_owned());
     }
 }
 
-/// The runtime the program says each of its workers runs, for the encode
-/// handoff ([`Lists::cut`]). It is opaque text: the rule compares it and
-/// reads nothing in it.
+/// Rendezvous handoff compares nonempty runtime names for equality without interpreting them.
 const RUNTIME: &str = "example";
 
-/// The number the program knows a worker's wire by: the runtime it runs and
-/// the transport it is dialed over, each by its place in the worker crate's
-/// own list. It is never zero, which states no wire.
-///
-/// The numbering is the program's own. The engine compares two numbers and
-/// reads nothing else of one ([`DemandFacts::runtime`]), so each host numbers
-/// its wires as it likes.
-///
-/// A retry demands the wire of its first worker ([`Demands::runtime`]), since
-/// the request a route keeps for a retry was built for one runtime and
-/// transport. A host whose retries are bound to no wire states no demand.
-///
-/// [`DemandFacts::runtime`]: smg_grand_central::engine::DemandFacts::runtime
+/// The host assigns each runtime and transport pair a distinct nonzero wire number.
+/// A nonzero demand requires an exact match before any stage. Hosts with unbound retries
+/// can pass zero for no wire demand. This example models a route reusing a request built
+/// for its first worker's wire. On pair retries the first prefill's wire binds both sides,
+/// including any second decode decision.
 fn wire(worker: &dyn Worker) -> u32 {
     let runtime = worker.metadata().spec.runtime_type as u32;
     let transport = *worker.connection_mode() as u32;
     ((runtime + 1) << 8) | (transport + 1)
 }
 
-/// What the program states of `worker` beside its object: its wire, and
-/// nothing else.
 fn facts_of(worker: &Arc<dyn Worker>) -> FixedFacts {
     let mut facts = FixedFacts::default();
     facts.demands.runtime = wire(worker.as_ref());
     facts
 }
 
-/// The routing settings of a gateway that sets `policy` and nothing else:
-/// each other setting at the value a configuration that leaves it out gets
-/// ([`RoutingSettings::default`]). Such a gateway routes to single workers.
+/// Gateway defaults except for `policy`. The default mode routes to single workers.
 pub fn settings(policy: PolicySettings) -> RoutingSettings {
     RoutingSettings {
         policy,
@@ -228,9 +135,7 @@ pub fn settings(policy: PolicySettings) -> RoutingSettings {
     }
 }
 
-/// The routing settings of a gateway that routes to pairs of a prefill
-/// worker and a decode worker, both sides under `policy`, and sets nothing
-/// else ([`settings`]).
+/// Use `policy` on both sides of a prefill/decode pair. Keep other gateway defaults.
 pub fn pair_settings(policy: PolicySettings) -> RoutingSettings {
     RoutingSettings {
         mode: ModeSettings::PrefillDecode {
@@ -241,10 +146,7 @@ pub fn pair_settings(policy: PolicySettings) -> RoutingSettings {
     }
 }
 
-/// The routing settings of a gateway that routes to such pairs behind
-/// encoders, and sets nothing else ([`settings`]). Every side is under
-/// `policy` but the encode side, which keeps the policy a configuration that
-/// names none gets.
+/// As in [`pair_settings`], both sides use `policy`. Encoders default to `consistent_hashing`.
 pub fn encode_settings(policy: PolicySettings) -> RoutingSettings {
     RoutingSettings {
         mode: ModeSettings::EncodePrefillDecode {
@@ -256,24 +158,17 @@ pub fn encode_settings(policy: PolicySettings) -> RoutingSettings {
     }
 }
 
-/// The kinds of worker the program routes to: what each of its requests
-/// lends the engine. It is the settings' word, as a gateway's mode is, and
-/// is not read off a model's workers.
+/// As in the gateway, the configured mode selects lists when the model has a generation.
+/// The plan does not depend on which workers are present.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Plan {
-    /// Single workers: a request lends their one list.
     Single,
-    /// Pairs of a prefill worker and a decode worker: a request lends the
-    /// two lists.
     Pair,
-    /// Such pairs behind encoders: a request lends the three lists, and
-    /// one that carries items states them.
     Encode,
 }
 
 impl Plan {
-    /// The plan `settings` mean by their mode. `None` for a mode this
-    /// program does not serve.
+    /// Returns `None` for modes this example does not serve.
     pub fn of(settings: &RoutingSettings) -> Option<Self> {
         match settings.mode {
             ModeSettings::Regular => Some(Self::Single),
@@ -284,34 +179,18 @@ impl Plan {
     }
 }
 
-/// The program's value of one membership generation of a model. It holds the
-/// members the registry published. Cut from them at the value's first lending,
-/// it holds the list of each kind of worker, with the cell the program keeps
-/// beside it ([`Cut`]).
-///
-/// Of a worker the program states its wire beside its object ([`wire`]) and no
-/// other fact. Of an encoder it states none.
+/// Requests and upkeep share one model generation's lists and cells. The only fixed fact
+/// this host adds is the wire, omitted for encoders because retries carry no items.
 #[derive(Debug)]
 pub struct Lists {
     members: Arc<[Arc<dyn Worker>]>,
     cut: OnceLock<Cut>,
 }
 
-/// A generation's members by the kind of worker each is:
-///
-/// - each kind's list in the registry's order, with an empty cell beside it
-/// - the wire of each worker a retry can go to ([`facts_of`])
-/// - the pair classes of the prefills and the decodes
-/// - what the encode side reads of the encoders and of the prefills
-/// - the generation's ring, made of every member's address
-///
-/// Which workers pair is the program's own word: here every prefill pairs with
-/// every decode.
-///
-/// Which encoder hands an item to which prefill is derived by the crate's one
-/// rule ([`EncodeClasses::derive`]), from what the program says each worker
-/// states. Here that is a rendezvous under one runtime, so every encoder hands
-/// to every prefill.
+/// Each list keeps registry order and starts with its own empty cell. The host lends each
+/// list in full and allows every prefill to pair with every decode.
+/// With one runtime and rendezvous handoff, [`EncodeClasses::derive`] lets every encoder
+/// hand items to every prefill.
 #[derive(Debug)]
 struct Cut {
     single: PublishedList,
@@ -319,20 +198,15 @@ struct Cut {
     decode: PublishedList,
     encode: PublishedList,
     classes: PartnerClasses,
-    /// What the encode side reads of each encoder, by its place in the
-    /// encoders' list.
+    /// Indexed by position in `encode`.
     encoder_facts: Box<[EncoderFacts]>,
-    /// The encode class each prefill names, by its place in the prefills'
-    /// list.
+    /// Encode class by position in `prefill`.
     prefill_classes: Box<[u32]>,
-    /// The program's ring of the generation's workers, of every kind: one
-    /// ring serves every list.
     ring: Ring,
 }
 
 impl Generation for Lists {
-    /// Made under the registry's guard: no worker is read and no lock
-    /// taken. The lists are cut behind it ([`Lists::cut`]).
+    /// Under the registry guard, read no worker and take no lock. Build lists in `Lists::cut`.
     fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
         Self {
             members,
@@ -346,13 +220,8 @@ impl Generation for Lists {
 }
 
 impl Lists {
-    /// The lists, cut at the first ask. Each member is read once: for the kind
-    /// of worker it is, for the address the ring holds it by, and for its wire
-    /// unless it is an encoder.
-    ///
-    /// Asks that meet there wait for the one that cuts. The engine's task asks
-    /// behind each membership change, so a request cuts only where it comes
-    /// ahead of the task.
+    /// The first caller builds the lists while others wait. A request does this work only
+    /// if it beats the engine's task after a membership change.
     fn cut(&self) -> &Cut {
         self.cut.get_or_init(|| {
             let of = |kind: WorkerType| -> Arc<[Arc<dyn Worker>]> {
@@ -362,11 +231,8 @@ impl Lists {
             };
             let (prefills, decodes) = (of(WorkerType::Prefill), of(WorkerType::Decode));
             let encoders = of(WorkerType::Encode);
-            // Each prefill states every place of the decode list.
             let every: Vec<u32> = (0u32..).take(decodes.len()).collect();
             let partners = prefills.iter().map(|_| every.as_slice());
-            // What each worker states of the encode handoff: a rendezvous
-            // under the one runtime.
             let mut offer = EncodeOffer::default();
             offer.handoff = EncodeHandoff::Rendezvous;
             let member = EncodeMember::of(RUNTIME, &offer);
@@ -383,26 +249,20 @@ impl Lists {
                 single: PublishedList::with_facts(of(WorkerType::Regular), facts_of),
                 prefill: PublishedList::with_facts(prefills, facts_of),
                 decode: PublishedList::with_facts(decodes, facts_of),
-                // A retry states no item, so no demand meets an encoder.
                 encode: PublishedList::new(encoders),
             }
         })
     }
 
-    /// The program's ring of this generation: every worker of the model
-    /// stands on it, whatever its kind.
+    /// One ring covers all worker kinds in this generation.
     pub fn ring(&self) -> &Ring {
         &self.cut().ring
     }
 
-    /// The single workers' list lent with its cell and its workers' wires.
     fn lent(&self) -> LentList<'_> {
         self.cut().single.lent()
     }
 
-    /// A pair's two lists lent, each with its cell, and their pair classes:
-    /// every place of each list, under no veto of the program's own and no
-    /// limit ([`NoLimit`]).
     fn pair(&self) -> PairLists<'_> {
         let cut = self.cut();
         PairLists::of(
@@ -413,10 +273,6 @@ impl Lists {
         )
     }
 
-    /// An encode request's three lists lent: the pair's two as a pair lends
-    /// them, and the encoders with their cell. With them goes what the encode
-    /// side reads of the encoders and of the prefills. The program adds no
-    /// veto of its own.
     fn encode(&self) -> EncodeLists<'_> {
         let cut = self.cut();
         EncodeLists::of(
@@ -428,10 +284,8 @@ impl Lists {
     }
 }
 
-/// The program's reads of its own admission for a pair. It keeps no limit
-/// on a prefill and no rooms on a decode, so every prefill has capacity and
-/// every decode a room. A gateway answers from its prefill queue and its
-/// decode rooms here.
+/// The gateway checks its prefill queue and decode rooms. This host limits neither side.
+/// For whole-list decisions, reporting both sides open skips per-worker calls to this gate.
 #[derive(Debug)]
 struct NoLimit;
 
@@ -443,23 +297,20 @@ impl PairAdmission for NoLimit {
     fn has_room(&self, _: usize) -> bool {
         true
     }
+
+    fn open_sides(&self) -> (bool, bool) {
+        (true, true)
+    }
 }
 
-/// The program's lists by model, as it hands them to the engine beside its
-/// start. For a model it answers the generation the registry holds now: each
-/// list of it that holds a worker, lent as a request lends it.
-///
-/// The engine's task asks them behind each membership word of the registry,
-/// and fills a cell it finds empty. So a list's first request reads a filled
-/// cell where the task came first.
+/// After a membership change the engine's task tries to fill the current generation's
+/// empty cells for nonempty lists. A request can reuse a cell if the task fills it first.
 #[derive(Debug)]
 struct PublishedLists(Arc<WorkerRegistry<Lists>>);
 
 impl ModelLists for PublishedLists {
     fn lists_of(&self, model: &str, hand: &mut dyn FnMut(LentList<'_>)) {
-        // The generation is taken out of the registry first: the engine
-        // reads each worker of a list it fills, and no guard of the
-        // registry stands meanwhile.
+        // Release the registry guard before building lists or handing them off for worker reads.
         let Some(lists) = self.0.model_generation(model) else {
             return;
         };
@@ -472,36 +323,14 @@ impl ModelLists for PublishedLists {
     }
 }
 
-/// The program's token trees of the prompts it sent, one a model. It lends
-/// them to the engine at its start ([`WorkerData::cache_indexes`]).
-///
-/// A model's tree is made where the engine first asks for it, with the
-/// document's block as its page. The engine asks under a document that reads
-/// the prefixes sent to each worker, and under no other. It then decides a
-/// single request inside the tree's match, and the same descent writes the
-/// prompt for the worker the request goes to.
-///
-/// The engine calls the tree's match and nothing else. The bound and the
-/// workers that leave are the program's ([`Program::trim`],
-/// [`Program::leave`]).
-///
-/// A host that has such a tree lends that one, and makes none for the engine
-/// alone. This program has no other use of a tree: it keeps one, in the index
-/// crate's store, to show what a lent tree asks of its host.
-///
-/// The store is empty until the engine's first ask, so the program makes it
-/// always. A host whose trees cost it a task of its own makes them only where
-/// its document reads them. The document's needs say so
-/// (`Needs::sent_prefixes`), and a gateway asks them before it makes its
-/// trees.
-///
-/// The program keeps one tree a model, of the prompts it sent to single
-/// workers, and lends it for a single request alone. The engine decides a
-/// side of a pair inside a tree too, where its host lends one for the side's
-/// phase, a tree a side: this program keeps none for a side, so its pairs
-/// read the engine's own record of sent prefixes. It keeps no index of its
-/// workers' cache events, since its workers read as publishing none. It keeps
-/// no tree of prompts held as text, since it holds every prompt as token ids.
+/// Reuse the host's token tree per model for sent prefixes. This host always creates the
+/// empty store. If trees need a task, check `Needs::sent_prefixes` first, as the gateway does.
+/// The engine only calls the tree's match, which can pick a single worker and record the
+/// prompt in one descent. The host handles [`Program::trim`] and [`Program::leave`].
+/// Pairs can borrow a tree per phase ([`CacheIndexes::token_tree`]). This host lends none
+/// for pairs, so they use the engine's record when reading sent prefixes.
+/// This host uses token IDs only, so it needs no text tree. It assumes workers publish
+/// no cache events and keeps no index of them.
 struct Trees(Arc<ModelTrees>);
 
 impl CacheIndexes for Trees {
@@ -521,37 +350,19 @@ impl CacheIndexes for Trees {
     }
 }
 
-/// Every call the program makes of the engine once it is started: one.
-///
-/// [`Engine::place`] is the host contract's one call for a request: a
-/// single one, a pair and an encode request alike. The start
-/// ([`Program::start`]) is the one other place that names the engine. A
-/// pair's decode asked again is asked of the placement that call answered,
-/// where it says that its decode still stands chosen
-/// ([`Placement::decode_chosen`], [`Placement::decode_again`]): neither
-/// names the engine.
+/// Expose only `place` after startup. A second decode decision goes through its placement.
 struct Engine(&'static InProcess);
 
 impl Engine {
-    /// The one call for a request.
     fn place<'a>(&self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
         self.0.place(request)
     }
 }
 
-/// What one attempt of a request states beyond what its client asked:
-///
-/// - its number
-/// - the workers the request's failed attempts named
-/// - the wire the request stays on ([`wire`])
-/// - the route's own rule for a worker ([`Program::serve`])
-///
-/// A pair's failed attempt names both its workers. It names its decode too
-/// where the prefill failed ahead of it and the decode was sent nothing.
-///
-/// A first attempt states the default: the number `0`, no worker tried, `0`
-/// for no wire, and no rule. An attempt states no rule until a worker answered
-/// the request itself.
+/// The first attempt uses zero for both attempt number and wire, with no tried workers or rule.
+/// Count attempts separately from tried workers. On retry, list each failed attempt's single
+/// worker or both workers of its pair, even if prefill failed before decode. Omit encoders.
+/// The first recorded [`OWN_ANSWER`] activates the route's rule for all subsequent retries.
 #[derive(Clone, Copy, Default)]
 pub struct Stated<'a> {
     number: u8,
@@ -560,64 +371,40 @@ pub struct Stated<'a> {
     admits: Option<WorkerRule<'a>>,
 }
 
-/// What a client's request states. It prints nothing of itself: a client's
-/// tokens reach no log line.
+/// Keep client tokens out of logs.
 #[derive(Clone, Copy)]
 pub struct Asked<'a> {
-    /// The model the request is for.
     pub model: &'a str,
-    /// The request's headers, where it carries any.
     pub headers: Option<&'a HeaderMap>,
-    /// The keys of the request's encode items, its caller's content hash of
-    /// each. Empty for a request with none. A program that routes to no
-    /// encoder reads none.
+    /// Caller-supplied content hashes, empty for no items. Only the encode plan uses them.
     pub items: &'a [Identity<'a>],
-    /// The prompt's token ids, where the program tokenized it. `None` for a
-    /// request it read no prompt of: such a request states no prompt and
-    /// names no entry in the program's tree.
+    /// Tokenized prompt. Use `None` to omit both the prompt and its tree entry.
     pub tokens: Option<&'a [u32]>,
 }
 
-/// A request's entry in the program's token tree ([`Trees`]): its prompt's
-/// token ids as they are. The program's workers share one cache partition,
-/// so the entry holds no marker and the prompt is hashed under the plain
-/// seeds. A host that parts its workers' caches hands the ids behind the
-/// partition's marker, in whole pages, and states the partition's seeds
-/// with the prompt.
+/// This host's workers share one cache partition, so plain hash seeds and no marker suffice.
+/// With partitioned caches, prefix the token IDs with a marker filling whole pages and
+/// supply the partition's seeds with the prompt.
 impl PromptEntry for Asked<'_> {
     fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
         Some(TokenKey::of(Cow::Borrowed(self.tokens?), 0))
     }
 }
 
-/// One attempt of a request on its way: the placement, and the load guard of
-/// each worker the request goes to. A pair's decode has a guard as its prefill
-/// has. A route keeps them to the end of the response, streamed or not.
-///
-/// A route that sends a pair in turn lets the prefill's guard go once the
-/// prefill answered ([`Self::prefill_ended`]). That worker holds the request
-/// no more while the decode runs.
-///
-/// A pair's decode is counted from the placement, whether it is sent at once
-/// or behind its prefill's answer. A gateway makes that guard behind its
-/// selection too. Where a second ask names another decode, the guard moves
-/// there ([`Self::follow_decode`]).
-///
-/// No guard of an encoder stands here. An item is counted on its encoder while
-/// its own send runs ([`Program::serve`]).
+/// Keep the placement and load guards through the response, including streaming.
+/// Sequential dispatch releases the prefill guard early, at its reported end.
+/// As in the gateway, count the decode from placement even for sequential dispatch.
+/// If a second decision changes the decode or its key, move the count in `Self::follow_decode`.
+/// Count each item on its encoder only during its send, with no routing key, as the gateway does.
 pub struct InFlight {
-    /// The placement, kept: it owns all it holds.
     pub placement: Placement<'static>,
-    /// The load guard of the worker the request goes to first: a single
-    /// request's one worker, or a pair's prefill.
+    /// The single worker or the pair's prefill.
     first: Option<WorkerLoadGuard>,
-    /// The load guard of a pair's decode.
     decode: Option<WorkerLoadGuard>,
 }
 
 impl InFlight {
-    /// The sides of the attempt, in the order they are sent: the one side
-    /// of a single request, or a pair's prefill and then its decode.
+    /// Sides in send order.
     pub fn sides(&self) -> &'static [Side] {
         if self.placement.decode.is_some() {
             &[Side::Prefill, Side::Decode]
@@ -626,7 +413,6 @@ impl InFlight {
         }
     }
 
-    /// The worker `side` of the attempt goes to.
     pub fn worker(&self, side: Side) -> &Arc<dyn Worker> {
         match (side, &self.placement.decode) {
             (Side::Decode, Some(decode)) => decode,
@@ -634,22 +420,17 @@ impl InFlight {
         }
     }
 
-    /// Says the attempt sent: its one side, or both sides of a pair in one
-    /// word, ahead of the first send.
+    /// Report the single worker or both sides of a joint dispatch before the first send.
+    /// Guard creation counts load. [`Placement::sent`] reports dispatch.
     pub fn sent(&mut self) {
         for &side in self.sides() {
             self.placement.sent(side);
         }
     }
 
-    /// Moves the decode's load guard to the decode the placement names
-    /// now: behind a second ask that took a decode. `key` is the routing
-    /// key that ask read where the first decision read another
-    /// ([`Placement::decode_again_keyed`]): the guard counts the request
-    /// under it from here, and under the key it held where the ask names
-    /// none. The request is counted under the new key, and on the new
-    /// decode, before the first counts it no more. A guard that counts
-    /// that decode already stays there.
+    /// `Placement::decode_again_keyed` can return a different key even for the same decode.
+    /// Keep the old key on `None`. Count a new key before releasing the old key. If the
+    /// decode changes, count it before releasing the old worker. Otherwise keep the guard.
     fn follow_decode(&mut self, key: Option<&str>) {
         let Some(decode) = &self.placement.decode else {
             return;
@@ -668,88 +449,50 @@ impl InFlight {
         });
     }
 
-    /// `side` of the attempt ended with `reply`, what its send answered:
-    /// the engine hears the status the client reads for it and how the
-    /// send ended ([`Reply::status`], [`Reply::class`]). A caller hands a
-    /// reply, or the number its send answered ([`From`]).
+    /// Report the send's client status and transport class. Pass the raw send result or a reply.
     pub fn ended(&mut self, side: Side, reply: impl Into<Reply>) {
         let reply = reply.into();
         let outcome = Outcome::reported(reply.status(), reply.class());
         self.placement.ended(side, outcome);
     }
 
-    /// The prefill of a pair sent in turn ended with `reply`, what its
-    /// send answered: its end is said, and its load guard goes with it. A
-    /// prefill that answered holds the request no more while its decode
-    /// runs, as a gateway's sequential dispatch frees the prefill once it
-    /// is drained. A pair sent at once keeps both guards to the end of the
-    /// response.
-    ///
-    /// The guard goes where the end is said, and this program's one
-    /// placement says that end behind its second ask. So the prefill still
-    /// counts the request while the engine decides the decode. A host that
-    /// keeps a pair's two sides may let the prefill go ahead of that ask.
+    /// Sequential dispatch frees the drained prefill as in the gateway. Here the prefill still
+    /// counts during the second decision because this placement reports its end afterward.
+    /// A host holding the sides separately may release the prefill before that decision.
     fn prefill_ended(&mut self, reply: Reply) {
         self.ended(Side::Prefill, reply);
         drop(self.first.take());
     }
 }
 
-/// How the program answered one client request.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Answer {
-    /// The address of the worker each send went to, in order. A pair's
-    /// attempt is two sends: its prefill, then its decode. A pair sent in
-    /// turn whose prefill failed is one send. An encode request's first
-    /// attempt sends each item to its encoder ahead of them.
+    /// Addresses in send order, including encode items before the pair. See [`Program::serve`].
     pub sent: Vec<String>,
-    /// The status the client reads: the last attempt's. Where the engine
-    /// named no worker it is [`NO_WORKER`], or a worker's own answer where
-    /// the route's rule left the request no worker ([`OWN_ANSWER`]).
+    /// Last attempt's status. If placement fails, return [`NO_WORKER`] unless the engine
+    /// sheds under `admits` because the rule left no worker. Then return [`OWN_ANSWER`].
     pub status: u16,
-    /// Why the engine named no worker, where it named none.
     pub unplaced: Option<Unplaced>,
 }
 
-/// A send: handed the worker a request goes to, it answers the status the
-/// worker answered, or [`UNANSWERED`] where the worker answered nothing.
 type Sends = Box<dyn Fn(&dyn Worker) -> u16 + Send + Sync>;
 
-/// The program.
 pub struct Program {
-    /// The program's registry. The engine holds it too, since its start.
     registry: Arc<WorkerRegistry<Lists>>,
     engine: Engine,
     plan: Plan,
     sends: Sends,
-    /// Whether the program's route sends a pair's decode behind its
-    /// prefill's answer ([`Self::in_turn`]).
     in_turn: bool,
-    /// The program's token trees ([`Trees`]). The engine holds them too,
-    /// since its start.
     trees: Arc<ModelTrees>,
 }
 
 impl Program {
-    /// The program's start: the engine's one call ([`InProcess::start`]), made
-    /// over the program's own data.
+    /// The engine lives until process exit. Use the same settings for [`Plan::of`]
+    /// and [`RoutingSettings::policy_document`]. Pass the load monitor's channel if present.
+    /// Sends return a worker status or [`UNANSWERED`]. Token tree pages use the spec's block size.
     ///
-    /// The engine is built from `spec` for the life of the process. It takes
-    /// the program's registry, and its load monitor's channel where the
-    /// program has a monitor. The program lends its token trees with them
-    /// ([`Trees`]), a tree's page the block of `spec`, and keeps no index of
-    /// cache events. Beside the start it hands the engine its lists by model
-    /// ([`PublishedLists`]).
-    ///
-    /// `plan` is the kinds of worker the settings behind `spec` route to
-    /// ([`Plan::of`]). `sends` are the program's sends.
-    ///
-    /// It answers the program with the engine's own task, which a program
-    /// spawns on its runtime ahead of its first request. The task keeps the
-    /// newest load snapshot at hand and runs the engine's upkeep. It also
-    /// follows the registry: it tells the document's stages a worker that
-    /// joined or left, and fills the cells of the model's lists that stand
-    /// then.
+    /// Spawn the returned task on the host runtime before serving requests. It handles load
+    /// snapshot updates and upkeep, including stage notifications for joins and departures.
     pub fn start(
         plan: Plan,
         spec: AppliedSpec,
@@ -774,46 +517,27 @@ impl Program {
         (program, task)
     }
 
-    /// The program with a route that sends a pair's decode behind its
-    /// prefill's answer, as a route with sequential dispatch does. Each pair's
-    /// request then says that its decode is asked again
-    /// ([`PlaceRequest::decode_again`]). [`Self::serve`] asks it behind the
-    /// prefill's answer, where the decode still stands chosen.
-    ///
-    /// It is the route's word and no setting: a program that sends both sides
-    /// at once never says it. The decode stands chosen under a document that
-    /// picks a pair's decode behind its prefill, and no setting says that
-    /// either. A host whose route asks again writes it into the document its
-    /// settings mean (`plans.pd-pair.decode`).
+    /// Send the decode after a successful prefill. By default the route dispatches both sides
+    /// together. Sequential dispatch sets [`PlaceRequest::decode_again`] on pair requests.
+    /// To allow a second decision, also set `plans.pd-pair.decode` in the generated spec to
+    /// pick the decode after prefill. Routing settings express neither choice. [`Self::serve`]
+    /// asks again only if the placement still reports the decode as chosen.
     #[must_use]
     pub fn in_turn(mut self) -> Self {
         self.in_turn = true;
         self
     }
 
-    /// A worker joins: the registry publishes the next generation of its
-    /// model, with empty cells. `false` where the registry holds a worker
-    /// at its address already. The engine's task hears the join from the
-    /// registry, and fills the cells of the model's lists that stand then.
+    /// Publish a new model generation. Return `false` if a worker already holds the address.
     pub fn join(&self, worker: Arc<dyn Worker>) -> bool {
         self.registry.register(worker).is_some()
     }
 
-    /// The worker at `address` leaves. `false` where the registry holds none
-    /// there. The registry finds a worker by an address written without its
-    /// scheme too.
-    ///
-    /// The engine's task hears the removal with the worker's own object, so
-    /// the stages are told the worker under the address it states.
-    ///
-    /// The worker is taken out of the program's trees too, under that address:
-    /// the engine writes a prompt for a worker by it. A tree keeps what it
-    /// holds for a worker that is gone until its host takes it out. The size
-    /// pass alone would keep it for good.
-    ///
-    /// A worker that joins at the address again starts with no prompt, unless
-    /// a decision under way at the leave wrote one behind the purge, as in a
-    /// gateway.
+    /// The registry also accepts addresses without a scheme. Return `false` on no match.
+    /// Use the removed worker's own URL for the tree purge, as the engine does for prompt
+    /// entries and stage notifications. Size eviction alone can leave stale entries indefinitely.
+    /// As in the gateway, a worker rejoining at that address starts without prompts unless
+    /// a decision in flight at removal writes one after the purge.
     pub fn leave(&self, address: &str) -> bool {
         let Some(left) = self.registry.remove_by_url(address) else {
             return false;
@@ -822,48 +546,26 @@ impl Program {
         true
     }
 
-    /// The program's size pass: each model's tree is held to `tokens`
-    /// tokens ([`ModelTrees::evict_token_trees`]). The bound is the host's,
-    /// as the purge of a worker that left is: the engine calls a tree's
-    /// match and nothing else. A program runs the pass on a timer of its
-    /// own, with its settings' number. This one spawns nothing, and its
-    /// builder calls the pass.
+    /// Limit each model's tree to `tokens` tokens. The caller runs this pass explicitly.
+    /// A host can schedule it on its own timer with its configured limit.
     pub fn trim(&self, tokens: usize) {
         self.trees.evict_token_trees(tokens, |_, _| {});
     }
 
-    /// The program's token tree of `model`: `None` until the engine asked
-    /// for it, and so under a document that reads no sent prefix.
+    /// `None` until the engine asks for the tree. Specs that ignore sent prefixes never ask.
     pub fn tree(&self, model: &str) -> Option<Arc<TokenTree>> {
         self.trees.token_tree(model)
     }
 
-    /// The model's generation as the registry holds it now.
     pub fn published(&self, model: &str) -> Option<Arc<Lists>> {
         self.registry.model_generation(model)
     }
 
-    /// The request of one attempt, as each call for that attempt states it. It
-    /// states what the attempt states ([`Stated`]) of the request its client
-    /// asked, over `lists`: the model's generation as its caller holds it at
-    /// that call.
-    ///
-    /// - The attempt's number is stated, and not counted off the tried
-    ///   workers: a failed attempt of a pair names two workers.
-    /// - A retry states the wire it stays on as its demand
-    ///   ([`Demands::runtime`]). A first attempt demands nothing.
-    /// - An attempt behind a worker's own answer states the route's rule
-    ///   ([`PlaceRequest::admits`]).
-    /// - The request lends what the program's plan says: the single workers'
-    ///   list, a pair's two, or an encode request's three. A model that has no
-    ///   generation lends no list and states no item.
-    /// - The items a request carries are stated with those three lists, at its
-    ///   first attempt alone. A retry states none and is placed as the pair.
-    /// - The generation's ring is lent with its lists ([`Lists::ring`]).
-    /// - A program whose route sends a pair's decode behind its prefill's
-    ///   answer says so here.
-    /// - A request that holds its prompt's token ids states them and its entry
-    ///   in the program's tree, at each attempt alike ([`Asked::tokens`]).
+    /// Fetch the model generation for each call, including a second decode decision.
+    /// Without one, lend no lists or items. Only attempt zero can carry items, and only
+    /// with encode lists. Without items those lists route as a pair.
+    /// Supply prompt tokens and the tree entry on every attempt when available. Here only
+    /// decisions that read the tree consult the entry.
     fn request<'a>(
         &self,
         asked: &'a Asked<'a>,
@@ -880,27 +582,14 @@ impl Program {
             Some(headers) => headers,
             None => &(),
         };
-        // Items go with an encode request's three lists and with no other:
-        // those lists with none stated are placed as their pair, and a model
-        // that lends no list states none. They go out once a request, so the
-        // first attempt alone states them. The type takes no literal outside
-        // the library, so the keys are written over its default.
+        // `EncodeItems` cannot be constructed by struct literal outside the crate.
         let mut items = EncodeItems::default();
         items.keys = asked.items;
         let lends = matches!(lent, WorkerLists::Encode(_));
         let carries = stated.number == 0 && lends && !asked.items.is_empty();
-        // The generation's ring goes with every request. The engine asks it
-        // where the document's ring stage places by a routing value's text,
-        // and for an encode request's items.
         let ring = lists.map(|lists| lists.ring() as &dyn LentRing);
-        // A retry stays on its first worker's wire: the engine holds it to
-        // the workers that state the same number, ahead of every stage.
         let mut demands = Demands::default();
         demands.runtime = stated.wire;
-        // The prompt as the program holds it: its token ids, and the
-        // request itself as its entry in the program's tree. The engine
-        // asks the entry where a decision reads that tree, and of no other
-        // request.
         let mut prompt = Prompt::NONE;
         if asked.tokens.is_some() {
             prompt.tokens = asked.tokens;
@@ -919,16 +608,9 @@ impl Program {
         request
     }
 
-    /// One attempt placed. The engine is asked once, over the generation that
-    /// stands, for the request of that attempt ([`Self::request`]), which
-    /// states `stated`. A caller that keeps its own attempt states a first
-    /// attempt's ([`Stated::default`]).
-    ///
-    /// The answer is the placement, kept with the load guard of each worker
-    /// the request goes to, under the routing key the placement names. A
-    /// pair's decode is counted from here, sent at once or later. An item's
-    /// encoder takes its guard at the item's send, and no sooner
-    /// ([`Self::serve`]).
+    /// Ask once on the current generation. Use [`Stated::default`] for the first attempt.
+    /// [`InFlight`] initially counts the single worker or pair under the placement's routing key.
+    /// The guards take that key before [`Placement::kept`] discards it.
     ///
     /// # Errors
     ///
@@ -938,7 +620,7 @@ impl Program {
         let request = self.request(asked, lists.as_deref(), stated);
         let placement = self.engine.place(&request)?;
         let key = placement.routing_key;
-        let guard = WorkerLoadGuard::with_key(Arc::clone(&placement.worker), key);
+        let guard = placement.guard_ahead(key);
         let decode = placement.decode.as_ref();
         let decode = decode.map(|decode| WorkerLoadGuard::with_key(Arc::clone(decode), key));
         Ok(InFlight {
@@ -948,90 +630,28 @@ impl Program {
         })
     }
 
-    /// One send of the program to `worker`: what it answered ([`Reply`]).
     fn send(&self, worker: &dyn Worker) -> Reply {
         (self.sends)(worker).into()
     }
 
-    /// Serves one client request, in up to [`ATTEMPTS`] attempts. For each
-    /// attempt it places the attempt, says it sent, sends each side of it and
-    /// says each side's end. Where the attempt was answered a status a gateway
-    /// asks again for ([`ASKED_AGAIN`]), it places the next attempt past the
-    /// workers tried.
+    /// Retry single or pair sends on [`ASKED_AGAIN`] up to [`ATTEMPTS`] total attempts.
+    /// This example omits the gateway's retry delay and response flags that can forbid retries.
+    /// Where used, `not-tried` skips tried workers on a side while that side has an eligible
+    /// untried worker on the retry's wire. A lone eligible worker can serve again.
+    /// An empty wire leaves no endpoint. Retries ask the engine even if the rule may exclude all.
     ///
-    /// Both sides of a pair sent at once go out, whatever the first answered.
-    /// The attempt's status is its prefill's where that one failed, and its
-    /// decode's otherwise. A route that sends a pair's decode behind its
-    /// prefill's answer ([`Self::in_turn`]) sends the pair in turn
-    /// ([`Self::sent_in_turn`]): a prefill that failed sends no decode.
+    /// Send all placed items once before the pair. If any fail, return the first failure
+    /// without sending the pair or retrying. As in the gateway, pair retries omit items.
     ///
-    /// A route does more than this: it waits between two attempts, and a
-    /// response can say that it is not to be asked again.
-    ///
-    /// # A retry's wire
-    ///
-    /// A retry stays on the wire of the worker the first attempt went to
-    /// ([`wire`]): each later attempt states that number as its demand. A wire
-    /// that holds one worker keeps it for the retry, and a wire that holds
-    /// none any more leaves the retry no endpoint.
-    ///
-    /// # The route's own rule
-    ///
-    /// A worker that answered the request itself ([`OWN_ANSWER`]) takes no
-    /// further attempt of it. From then on each attempt states the route's own
-    /// rule ([`PlaceRequest::admits`]). The rule refuses the engines that
-    /// answered so, and reads the program's list of them alone.
-    ///
-    /// - A send no worker answered refuses nobody ([`UNANSWERED`]).
-    /// - A tried worker steps aside while another is left. A worker the rule
-    ///   refuses is sent nothing.
-    /// - For a pair the rule is the plain one: the side whose own answer it
-    ///   was is refused, and its partner is not.
-    /// - An attempt reads one side's answer, the side that gave it its status.
-    ///   Sent at once, that is the first that failed in the order of the
-    ///   sends. Behind a prefill that failed, a decode's answer is not its own
-    ///   word on the request.
-    ///
-    /// A gateway's pair route may go further, and refuse the partner where no
-    /// pair is left without the worker that answered.
-    ///
-    /// Where the rule left the request no worker, the engine says so by its
-    /// shed under `admits` ([`Unplaced::Shed`]). The worker's own answer is
-    /// then the client's, as it is: nobody is left to give another. A shed for
-    /// any other cause is answered [`NO_WORKER`], at a retry as at a first
-    /// attempt.
-    ///
-    /// A gateway that keeps such a rule may end the request ahead of that
-    /// call. This program asks the engine once more and reads its word.
-    ///
-    /// # An encode request
-    ///
-    /// The items go out once a request, with its first attempt: each to the
-    /// encoder the placement names for it, ahead of the pair. That order is
-    /// this program's own. A gateway whose workers state a rendezvous launches
-    /// the items beside the pair.
-    ///
-    /// An item is counted on its encoder while its send runs, under no routing
-    /// key, as a gateway's encode stage counts it. The key is the pair's, and
-    /// an encoder that answered holds the request no more. Nothing is said of
-    /// an encoder, since no lease stands for one.
-    ///
-    /// An encoder's failure is the request's answer. Neither side of the pair
-    /// is sent, the placement's drop gives the pair up, and no attempt
-    /// follows.
-    ///
-    /// A retry behind a failed side of the pair states no item and sends none.
-    /// It is placed as the pair alone, with the pair's two workers as tried
-    /// and no encoder, as a gateway's retry is.
+    /// A failed prefill sets the status even if the jointly dispatched decode also fails.
+    /// [`Self::in_turn`] skips decode on prefill failure. After prefill success, decode sets
+    /// the status. Only an [`OWN_ANSWER`] from the side that sets the status excludes its engine.
     pub fn serve(&self, asked: &Asked<'_>) -> Answer {
         let (mut tried, mut sent, mut attempts) = (Vec::new(), Vec::new(), 0u8);
-        // The wire the request stays on, from its first attempt's worker.
         let mut pinned = 0;
-        // The engines that answered the request themselves.
         let mut own_answers = Vec::new();
         loop {
-            // The route's own rule. It answers by reading alone, of a
-            // worker in any state.
+            // During `place` the rule must be read-only and may see workers in any state.
             let rule: WorkerRule<'_> =
                 &|worker: &dyn Worker| !own_answers.iter().any(|noted| noted == worker.base_url());
             let stated = Stated {
@@ -1045,9 +665,6 @@ impl Program {
             let mut attempt = match placed {
                 Ok(attempt) => attempt,
                 Err(unplaced) => {
-                    // The engine's word that the rule left no worker: the
-                    // workers left answered the request themselves, and
-                    // that answer is the client's.
                     let ruled_out = matches!(
                         unplaced,
                         Unplaced::Shed {
@@ -1062,12 +679,11 @@ impl Program {
                     };
                 }
             };
-            // The first send that failed is the attempt's answer. Every item
-            // goes out, whatever an earlier one's encoder answered.
+            // A gateway with rendezvous handoff launches items alongside the pair.
             let mut status = 0;
             for encoder in attempt.placement.encoders.workers() {
                 let reply = {
-                    // Counted on its encoder until the send ends.
+                    // Encoders have no lease to report.
                     let _counted = WorkerLoadGuard::with_key(Arc::clone(encoder), None);
                     self.send(encoder.as_ref())
                 };
@@ -1077,8 +693,7 @@ impl Program {
                 }
             }
             if status >= 400 {
-                // An item goes out once a request: its encoder's failure is
-                // the request's answer, and neither side of the pair is sent.
+                // Dropping the placement releases the unsent pair.
                 return Answer {
                     sent,
                     status,
@@ -1096,8 +711,6 @@ impl Program {
                     let reply = self.send(worker.as_ref());
                     attempt.ended(side, reply);
                     sent.push(worker.url().to_owned());
-                    // The first side that failed gives the attempt its
-                    // status, and that side's answer alone is noted.
                     if status < 400 {
                         status = reply.status();
                         note(&mut own_answers, worker.as_ref(), reply);
@@ -1111,8 +724,6 @@ impl Program {
                     unplaced: None,
                 };
             }
-            // The request kept for a retry was built for the wire of the
-            // worker it went to first: a pair's is its prefill's.
             if pinned == 0 {
                 pinned = wire(attempt.placement.worker.as_ref());
             }
@@ -1121,48 +732,11 @@ impl Program {
         }
     }
 
-    /// A pair's attempt sent in turn, for the attempt that states `stated`:
-    /// the prefill first, and behind its good answer the decode, which the
-    /// engine is asked for again. The answer is the side that gave the attempt
-    /// its status, and what that side's send answered: the prefill where it
-    /// failed, else the decode.
-    ///
-    /// The order is the one the second ask stands on
-    /// ([`Placement::decode_again`]):
-    ///
-    /// 1. The prefill's send is said and made.
-    /// 2. Behind a good answer the program asks the placement whether its
-    ///    decode still stands chosen ([`Placement::decode_chosen`]), as a
-    ///    gateway does ahead of its second ask.
-    /// 3. Where it does, the request is stated again, over the generation that
-    ///    stands then, and the decode is asked ahead of the prefill's end.
-    ///
-    /// The decode's guard stands on the first decode across the second ask, so
-    /// the request says so (`PlaceRequest::counted_on_decode`). The engine
-    /// then reads that decode without this request.
-    ///
-    /// That ask ends one of two ways:
-    ///
-    /// - Where it takes a decode, the guard follows the decode, the prefill's
-    ///   end is said, and the decode's send is said behind it. The guard
-    ///   counts the request under the key that ask read, where the first
-    ///   decision read another ([`Placement::decode_again_keyed`]).
-    /// - Where it takes none, the first decision's decode is sent under the
-    ///   guard it has, and its send is said ahead of the prefill's end.
-    ///
-    /// A decode that does not stand chosen was booked with its prefill. Either
-    /// the document books both sides at once, or the engine books the request
-    /// whole whatever its route says ([`PlaceRequest::decode_again`]). The
-    /// engine would refuse a second ask with no decision made. So the program
-    /// states no request again and sends that decode, in the same order.
-    ///
-    /// The engine hears the decode's dispatch where its send is said
-    /// ([`Placement::sent`]), and not where its guard was made. The prefill's
-    /// own guard goes where its end is said ([`InFlight::prefill_ended`]).
-    ///
-    /// A prefill that failed sends no decode. The decode's guard ends with the
-    /// attempt, and a decode the engine had booked is given up by the
-    /// placement's drop.
+    /// Report prefill dispatch before sending. If prefill fails, dropping the attempt releases
+    /// the decode guard and any decode booking. After success, check `Placement::decode_chosen`
+    /// as the gateway does. Ask again only if chosen, before reporting prefill end.
+    /// If the second ask succeeds, report prefill end before decode dispatch. Otherwise report
+    /// the original decode's dispatch first, as prefill end would release a decode still chosen.
     fn sent_in_turn(
         &self,
         asked: &Asked<'_>,
@@ -1178,15 +752,14 @@ impl Program {
             attempt.prefill_ended(reply);
             return (Side::Prefill, reply);
         }
-        // A decode booked with its prefill does not stand chosen: it is the
-        // decode to send, and no request is stated again for it.
+        // A spec may book both sides together, or the engine may book the whole request
+        // regardless of the route. A second ask would then be refused without a decision.
         let taken = attempt.placement.decode_chosen() && {
             let lists = self.published(asked.model);
             let mut request = self.request(asked, lists.as_deref(), stated);
+            // The first decode still has the guard. Discount one in flight if its ID is listed.
             request.counted_on_decode = true;
-            // The key the ask read, where it is another than the first
-            // decision's, is read off the request: the guard follows the
-            // decode while the request stands.
+            // Apply any borrowed key while `request` lives.
             let keyed = attempt.placement.decode_again_keyed(&request);
             keyed.is_ok_and(|key| {
                 attempt.follow_decode(key);

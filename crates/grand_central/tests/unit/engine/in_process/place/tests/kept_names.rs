@@ -1,15 +1,11 @@
-//! The cases of how the engine's own call reads a request's headers: by
-//! the names its document keeps parsed, and the header a routing value came
-//! from once a request.
+//! Header lookup by parsed name and by text. A routing header listed in the view must keep
+//! its full text there even when the key drops a lineage suffix.
 
 use super::*;
 
-/// The header the cases' own document takes its routing value from.
 const KEY: &str = "x-conversation";
 
-/// A host's own reader of headers as pairs. It answers by a name's text
-/// alone, as a reader written before the engine kept a document's names
-/// parsed does, and notes each name it is asked.
+/// Implements only `header` to exercise the default lookup by text.
 struct Noted<'a> {
     carried: &'a [(&'a str, &'a [u8])],
     asked: RefCell<Vec<String>>,
@@ -21,7 +17,6 @@ impl<'a> Noted<'a> {
         Self { carried, asked }
     }
 
-    /// How many times the header `name` was asked.
     fn reads(&self, name: &str) -> usize {
         let asked = self.asked.borrow();
         asked.iter().filter(|asked| *asked == name).count()
@@ -36,9 +31,6 @@ impl HeaderRead for Noted<'_> {
     }
 }
 
-/// A document whose binding takes its routing value from [`KEY`], then a
-/// client's value from `x-client`. Its view lists `x-tier` and then
-/// [`KEY`]. The lineage suffixes stay on the value or leave it.
 fn shown(strip_lineage: bool) -> InProcess {
     let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
     document.view.headers = vec!["x-tier".to_owned(), KEY.to_owned()];
@@ -47,19 +39,16 @@ fn shown(strip_lineage: bool) -> InProcess {
         client,
         ..KeySourceSpec::default()
     };
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![header(KEY, false), header("x-client", true)],
         strip_lineage,
     });
     engine_of(&document)
 }
 
-/// What a request is made as: its routing value in the clear, its client's
-/// key, and the headers its view shows a stage, each by its place in the
-/// view.
+/// Plain routing key, client key and header values indexed by position in the view.
 type MadeAs = (Option<String>, u64, Vec<(u8, String)>);
 
-/// What the request of `headers` is made as under `engine`.
 fn made_as(engine: &InProcess, headers: &dyn HeaderRead) -> MadeAs {
     let request = PlaceRequest {
         headers,
@@ -73,10 +62,7 @@ fn made_as(engine: &InProcess, headers: &dyn HeaderRead) -> MadeAs {
     (key, facts.client_key, shown.collect())
 }
 
-/// The header a request's routing value came from is read once a request
-/// where the view lists it too: the key's text states the header to a
-/// stage. So it is with the maker's word asked ahead of the making, and
-/// with no word asked. Every other header of the view is read once.
+/// An intact key supplies its view entry even when `states_session_key` ran first.
 #[test]
 fn the_header_a_routing_value_came_from_is_read_once_a_request() {
     let engine = shown(false);
@@ -108,11 +94,7 @@ fn the_header_a_routing_value_came_from_is_read_once_a_request() {
     }
 }
 
-/// The view's entry of the header a routing value came from is that
-/// header's value, byte for byte. The key's text states it where the text
-/// is the header's whole value. Where a lineage suffix left the key, the
-/// header is read for its entry. A value that is no text hands no key and
-/// has no entry, as under any header.
+/// The view rereads the header after stripping. Non-text values supply neither key nor entry.
 #[test]
 fn the_views_entry_of_the_keys_header_is_the_headers_value() {
     let (whole, cut) = (shown(false), shown(true));
@@ -137,11 +119,7 @@ fn the_views_entry_of_the_keys_header_is_the_headers_value() {
     }
 }
 
-/// A reader that provides [`HeaderRead::header`] alone is asked each of
-/// the document's names by its text, as the document writes it, and no
-/// other. Its request is made as an HTTP server's map of the same headers
-/// makes it: the routing value, the client's value, the view's headers
-/// and the worker a request names.
+/// Text-only readers must agree with `HeaderMap`, including for the stock ring's worker header.
 #[test]
 fn a_reader_that_answers_by_text_alone_is_asked_as_the_document_writes() {
     let engine = shown(false);
@@ -175,7 +153,6 @@ fn a_reader_that_answers_by_text_alone_is_asked_as_the_document_writes() {
     made_as(&engine, &headers);
     assert_eq!(*headers.asked.borrow(), [KEY, "x-client", "x-tier", KEY]);
 
-    // The header a request names its worker by, under the stock ring.
     let ring = hosted(preset("consistent_hashing"));
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
@@ -195,10 +172,7 @@ fn a_reader_that_answers_by_text_alone_is_asked_as_the_document_writes() {
     assert_eq!(headers.reads(target::TARGET), 1);
 }
 
-/// A document may write a name longer than an HTTP server's map of
-/// headers holds. The engine keeps no parsed form of it and asks the
-/// request's reader by the name's text, as before: the header hands the
-/// routing value and is shown to a stage.
+/// A spec may contain a name too long for `HeaderName`, so lookup needs a text fallback.
 #[test]
 fn a_name_no_map_of_headers_holds_is_read_by_its_text() {
     let long = "x".repeat(usize::from(u16::MAX) + 1);
@@ -206,7 +180,7 @@ fn a_name_no_map_of_headers_holds_is_read_by_its_text() {
     assert!(parsed.is_err(), "no map of headers holds the name");
     let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
     document.view.headers = vec![long.clone()];
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
             header: Some(long.clone()),
             ..KeySourceSpec::default()
@@ -222,10 +196,6 @@ fn a_name_no_map_of_headers_holds_is_read_by_its_text() {
     assert_eq!(*headers.asked.borrow(), [long.as_str()]);
 }
 
-/// An HTTP server's map of headers answers by a parsed name as it answers
-/// by that name's text: the value, the first value where a name stands
-/// twice, a value that is no text as its bytes, and nothing for a name it
-/// does not hold.
 #[test]
 fn a_map_of_headers_answers_by_a_parsed_name_as_by_its_text() {
     let mut map = HeaderMap::new();
@@ -246,8 +216,6 @@ fn a_map_of_headers_answers_by_a_parsed_name_as_by_its_text() {
     }
 }
 
-/// A request that carries no header answers a parsed name as it answers
-/// that name's text: with nothing.
 #[test]
 fn a_request_with_no_header_answers_a_parsed_name_with_nothing() {
     let name = HeaderName::from_static(KEY);

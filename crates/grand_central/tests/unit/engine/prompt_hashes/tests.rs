@@ -15,27 +15,22 @@ const RECORDED_TOKENS: [u64; 2] = [0xea06_fc71_a5ee_6e88, 0x1fbf_39bd_106b_e0b5]
 const RECORDED_SCOPED_TOKENS: [u64; 2] = [0x3c6f_83b1_c88e_dc76, 0xcbfd_d2b6_595c_c9c6];
 const RECORDED_WINDOWS: [u64; 2] = [0xc67b_5989_9662_3ba3, 0x627b_9253_c3e5_d0f8];
 
-/// The cache-aware preset's document: it reads token blocks and text
-/// windows.
+/// The cache-aware preset reads both token blocks and text windows.
 fn document() -> AppliedSpec {
     let document = PolicySpec::preset("cache_aware").expect("the preset");
     AppliedSpec::validate(&document).expect("the preset validates")
 }
 
-/// The hashes of a prompt under that document, for a model whose block
-/// size of record is [`BLOCK_SIZE`].
 fn hashed(tokens: Option<&[u32]>, text: Option<&str>, seeds: HashSeeds) -> PromptHashes {
     PromptHashes::under_document(&document(), Some(BLOCK_SIZE), tokens, text, seeds)
 }
 
-/// The facts `hashes` writes into a request that holds none.
 fn written(hashes: &PromptHashes) -> RequestFacts<'_> {
     let mut facts = RequestFacts::default();
     hashes.write_to(&mut facts);
     facts
 }
 
-/// The five facts `hashes` writes, as one value to compare.
 fn five(hashes: &PromptHashes) -> (Vec<u64>, HashKind, u32, u64, u32) {
     let facts = written(hashes);
     (
@@ -47,10 +42,7 @@ fn five(hashes: &PromptHashes) -> (Vec<u64>, HashKind, u32, u64, u32) {
     )
 }
 
-/// The block hashes of three prompts, as values of record: a plain
-/// token prompt, the same tokens under a partition's event seed, and a
-/// text prompt. The gateway's case reads the same values through its
-/// own cache partition.
+/// These hashes must match the gateway's results through its own cache partition.
 #[test]
 fn a_prompts_hashes_are_the_recorded_ones() {
     let tokens: Vec<u32> = (1..=40).collect();
@@ -67,15 +59,11 @@ fn a_prompts_hashes_are_the_recorded_ones() {
     let windows = hashed(None, Some(RECORDED_TEXT), HashSeeds::PLAIN);
     let facts = written(&windows);
     assert_eq!(facts.block_hashes, RECORDED_WINDOWS);
-    // A text states no count of tokens. Its length is counted in
-    // characters: a stage of this document reads a request's size.
     let chars = RECORDED_TEXT.chars().count() as u32;
     assert_eq!((facts.prompt_tokens, facts.prompt_chars), (0, chars));
 }
 
-/// A model whose workers state no block size is hashed by the
-/// document's. A size of record wins once there is one, and one of
-/// zero states no hash.
+/// A recorded block size of zero gives no hashes. Only an absent size falls back to the spec.
 #[test]
 fn a_model_with_no_block_size_of_record_is_hashed_by_the_documents() {
     let document = document();
@@ -121,10 +109,7 @@ fn a_tail_shorter_than_a_block_gives_no_hash() {
     assert_eq!(facts.prompt_tokens, BLOCK_SIZE + 1);
 }
 
-/// A prompt that holds no whole block states one block, the hash of
-/// what it has, as the classic's prefix policy keys a short prompt. Two
-/// short prompts are two blocks, and an empty prompt states none. The
-/// token prompt states its ids' count, and the text its 25 characters.
+/// Like the classic prefix policy, hash a short nonempty prompt in full when depth permits.
 #[test]
 fn a_prompt_under_one_block_states_one_block_of_what_it_has() {
     let tokens = |tokens: &[u32]| hashed(Some(tokens), None, HashSeeds::PLAIN);
@@ -158,9 +143,7 @@ fn a_prompt_under_one_block_states_one_block_of_what_it_has() {
     }
 }
 
-/// The hashes write their five facts into a request that holds no
-/// prompt size. A size the request already holds stays, and so does
-/// each length of its text it holds.
+/// Each nonzero token, character or byte count takes precedence independently.
 #[test]
 fn a_prompt_size_the_facts_hold_wins_over_the_hashings_count() {
     let seeds = HashSeeds {
@@ -197,16 +180,10 @@ fn a_prompt_size_the_facts_hold_wins_over_the_hashings_count() {
     assert_eq!((stated.prompt_tokens, lengths), (0, (5, 6)));
 }
 
-/// A prompt of text alone states no count of tokens. Its length in
-/// bytes is at hand and is stated under any document. Its length in
-/// characters is counted only under a document a stage of which reads
-/// a request's size: under any other the text is not passed over.
-/// Token ids win: a prompt that holds both states its ids' count and no
-/// length. The text here is of two-byte characters: a reader that sizes
-/// it by the one rule reads its bytes over four, 20 tokens, under
-/// either document.
+/// For text alone, `prompt_size()` uses four bytes per token even without a character scan.
 #[test]
 fn a_text_alone_states_its_length_in_characters_where_a_stage_reads_a_size() {
+    // Text alone supplies bytes under any spec and no token count. With IDs, omit both lengths.
     let sized = document();
     let plain = PolicySpec::preset("round_robin").expect("the preset");
     let plain = AppliedSpec::validate(&plain).expect("the preset validates");
@@ -225,8 +202,6 @@ fn a_text_alone_states_its_length_in_characters_where_a_stage_reads_a_size() {
     assert_eq!(sizes(&sized, Some(&[3; 9])), (9, (0, 0), 9));
 }
 
-/// The facts a request holds of its prompt beside the size of one block:
-/// the blocks, what they hash, the partition's seed and the three sizes.
 #[cfg(feature = "in-process")]
 fn beside_the_block_size(facts: &RequestFacts<'_>) -> (Vec<u64>, HashKind, u64, [u32; 3]) {
     let sizes = [facts.prompt_tokens, facts.prompt_chars, facts.prompt_bytes];
@@ -238,15 +213,7 @@ fn beside_the_block_size(facts: &RequestFacts<'_>) -> (Vec<u64>, HashKind, u64, 
     )
 }
 
-/// Under a document that reads no block of a request, the sizes written
-/// with no value made are the ones the hashes' value writes: of token ids,
-/// of a text, of both and of neither, into a request that holds no size
-/// and into one that holds each. The size of one block alone differs. The
-/// value writes the model's, and the sizes written alone leave it `0`,
-/// which reads the view's. The two presets here read no block: one reads a
-/// request's size, so a text's characters are counted, and one does not.
-/// The engine's own placing call writes the sizes so: the case builds with
-/// that call.
+/// When no blocks are read, placement uses `sizes_into`. Block size 0 selects the view's size.
 #[cfg(feature = "in-process")]
 #[test]
 fn sizes_written_with_no_value_made_are_the_ones_the_value_writes() {
@@ -317,9 +284,7 @@ fn sizes_written_with_no_value_made_are_the_ones_the_value_writes() {
     );
 }
 
-/// No block is hashed past the depth the document reads, of token
-/// blocks and of text windows. A document that reads no hashes gets
-/// none, and the model's block size is still written.
+/// Even at zero depth, `under_document` records the model's block size for a token prompt.
 #[test]
 fn no_block_is_hashed_past_the_documents_depth() {
     let spec = document();
@@ -346,9 +311,7 @@ fn no_block_is_hashed_past_the_documents_depth() {
     assert_eq!(facts.prompt_tokens, tokens.len() as u32);
 }
 
-/// A text writes its kind, the size of one window and the partition's
-/// seed, which it is hashed under. Another partition moves every window.
-/// The event seed moves none: no worker hashes text.
+/// Workers never hash text, so the event seed cannot affect text windows.
 #[test]
 fn a_text_is_hashed_under_the_partition_seed_alone() {
     let window = BLOCK_SIZE * TEXT_BYTES_PER_TOKEN;
@@ -371,8 +334,6 @@ fn a_text_is_hashed_under_the_partition_seed_alone() {
         .all(|(keyed, other)| keyed != other));
 }
 
-/// The hashing itself reads no document: it hashes by the block size and
-/// the depth it is handed. The values are the recorded ones.
 #[test]
 fn the_hashing_alone_reads_the_block_size_and_the_depth_it_is_handed() {
     let tokens: Vec<u32> = (1..=40).collect();
@@ -392,8 +353,7 @@ fn the_hashing_alone_reads_the_block_size_and_the_depth_it_is_handed() {
     assert_eq!(written(&first).block_hashes, &RECORDED_WINDOWS[..1]);
 }
 
-/// Token ids win over a text, a text is hashed where there are none, and
-/// a prompt with neither has no hashes and asks for no block size.
+/// With neither form, keep the partition seed without asking for a block size.
 #[test]
 fn token_ids_win_over_a_text_and_a_prompt_with_neither_has_no_hashes() {
     let document = document();
@@ -417,7 +377,6 @@ fn token_ids_win_over_a_text_and_a_prompt_with_neither_has_no_hashes() {
         panic!("a prompt with neither asked for the size of a {kind:?} block")
     });
     assert_eq!(five(&neither), five(&plain));
-    // Seeds that differ: the partition's is kept, not the event's.
     let parted = HashSeeds {
         event: 3,
         partition: 7,

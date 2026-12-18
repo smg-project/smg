@@ -1,36 +1,7 @@
 use serde_json::json;
 use symphony::{adapt, CallEnd, Event, Events, FinishReason, Text};
 
-use super::{messages, object_inputs, tool_use_input};
-
-/// An answer's `tool_use.input` is always an object, as the request side
-/// requires it: the parsed object as it is; an empty object for missing
-/// arguments, arguments that are not JSON, and arguments that are JSON
-/// but not an object (a double-encoded string, a bare string, an array, a
-/// number, null).
-#[test]
-fn a_tool_use_input_is_always_an_object() {
-    assert_eq!(
-        tool_use_input(Some(r#"{"city":"Paris"}"#), "call_1"),
-        json!({"city": "Paris"})
-    );
-    assert_eq!(tool_use_input(Some("{}"), "call_1"), json!({}));
-    for arguments in [
-        None,
-        Some("not json"),
-        Some(r#""{\"city\":\"Paris\"}""#),
-        Some(r#""Paris""#),
-        Some(r#"["Paris"]"#),
-        Some("1"),
-        Some("null"),
-    ] {
-        assert_eq!(
-            tool_use_input(arguments, "call_1"),
-            json!({}),
-            "{arguments:?}"
-        );
-    }
-}
+use super::{messages, object_inputs};
 
 /// The Symphony reader's collected answer keeps the same contract: the
 /// adapter holds a whole value of any kind as the block's `input` (an

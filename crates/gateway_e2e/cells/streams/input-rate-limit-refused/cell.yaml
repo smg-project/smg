@@ -1,0 +1,49 @@
+shows: An enforced budget of input tokens passes two streamed chats, then refuses a third with 429 policy_rate_limit_exceeded and the amount input_tokens.
+
+workers:
+  # The realistic engine streams no usage: nothing corrects the gateway's
+  # estimate of a streamed prompt.
+  - name: a
+    args: [--engine, realistic]
+
+script:
+  - send:
+      as: short
+      body: { model: mock-model, max_tokens: 4, messages: [{ role: user, content: hello }], stream: true }
+  # 450 words: the gateway charges 585 tokens, 1.3 a word.
+  - send:
+      as: long
+      body: &long { model: mock-model, max_tokens: 4, messages: [{ role: user, content: "hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello" }], stream: true }
+  - send:
+      as: over
+      body: *long
+
+expect:
+  - answers:
+      of: short
+      status: 200
+      headers:
+        content-type: "text/event-stream"
+  - answers:
+      of: long
+      status: 200
+      headers:
+        content-type: "text/event-stream"
+  # Short by about 171 tokens, refilled at 16.7 a second: a hint of 11
+  # seconds at once, one less for each second the two streams ahead of
+  # the refusal took.
+  - answers:
+      of: over
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 7, max: 11 }
+  - received: { a: 2 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: input, result: refused, amount: input_tokens }
+      is: 1
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: input, result: passed }
+      is: 2

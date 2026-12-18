@@ -1,0 +1,221 @@
+//! Use the gateway's ring rules to walk from a position in `RequestFacts.ring_positions`.
+//! The wire contract uses 150 points per address (`Worker::url`, the row key).
+//! Hash `address#n` with decimal `n` starting at zero and no padding. Positions use the first
+//! eight BLAKE3 bytes as a little-endian integer. The wire leaves ties unspecified. Here the
+//! worker listed first wins a tie.
+//!
+//! The first point at or after a position owns it, wrapping to the lowest point. A walk asks
+//! each worker at most once, clockwise, until accepted or exhausted.
+
+use std::fmt;
+
+use blake3::Hasher;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::{
+    engine::{LentList, WorkerId},
+    policies::consistent_hashing::LentRing,
+};
+
+const POINTS: u16 = 150;
+
+/// Larger rings allocate marks per walk.
+const MARKED_IN_PLACE: usize = 256;
+
+/// Sentinel for an old worker with no position in the new ring.
+const GONE: u32 = u32::MAX;
+
+fn position_of(hashed: &Hasher) -> u64 {
+    let mut first = [0; 8];
+    hashed.finalize_xof().fill(&mut first);
+    u64::from_le_bytes(first)
+}
+
+/// `number` must fit in three decimal digits.
+fn point_of(address: &str, number: u16) -> u64 {
+    let digits = [number / 100, number / 10 % 10, number % 10].map(|digit| b'0' + digit as u8);
+    let from = match number {
+        0..10 => 2,
+        10..100 => 1,
+        _ => 0,
+    };
+    let mut hashed = Hasher::new();
+    hashed.update(address.as_bytes());
+    hashed.update(b"#");
+    hashed.update(&digits[from..]);
+    position_of(&hashed)
+}
+
+/// `moved` must map each old worker to its new index or [`GONE`]. Remapping preserves
+/// point order except at collisions, where the new list order can break ties differently.
+fn carried(before: &[(u64, u32)], moved: &[u32]) -> Vec<(u64, u32)> {
+    let mut points = Vec::with_capacity(before.len());
+    let mut met = false;
+    for &(place, worker) in before {
+        let at = moved[worker as usize];
+        if at == GONE {
+            continue;
+        }
+        met |= points.last().is_some_and(|&(last, _)| last == place);
+        points.push((place, at));
+    }
+    if met {
+        points.sort_unstable();
+    }
+    points
+}
+
+/// Both inputs must be in ring order. Copy runs between joiners to avoid comparing
+/// each retained point when few workers join.
+fn merged(kept: Vec<(u64, u32)>, joined: Vec<(u64, u32)>) -> Box<[(u64, u32)]> {
+    if kept.is_empty() {
+        return joined.into();
+    }
+    if joined.is_empty() {
+        return kept.into();
+    }
+    let mut points = Vec::with_capacity(kept.len() + joined.len());
+    let mut rest = kept.as_slice();
+    for point in joined {
+        let (ahead, behind) = rest.split_at(rest.partition_point(|kept| *kept < point));
+        points.extend_from_slice(ahead);
+        points.push(point);
+        rest = behind;
+    }
+    points.extend_from_slice(rest);
+    points.into()
+}
+
+/// One ring serves all lists in the generation. A decision skips workers outside its list.
+/// [`LentRing::walk`] uses addresses. [`LentRing::walk_ids`] must use the same ids as the
+/// list records so the decision can locate each row, falling back to [`WorkerId::from_address`]
+/// when the host supplies no id.
+pub(crate) struct MembersRing {
+    /// Sorted pairs of ring position and index into `workers`.
+    points: Box<[(u64, u32)]>,
+    /// Keep addresses and ids only. A ring retained beyond its generation must not keep
+    /// departed worker objects alive.
+    workers: Box<[(Box<str>, WorkerId)]>,
+}
+
+/// How many workers and points, and no address: one may hold a credential.
+impl fmt::Debug for MembersRing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MembersRing")
+            .field("workers", &self.workers.len())
+            .field("points", &self.points.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl MembersRing {
+    /// Use each address once, taking its id from the first list that contains it. Points
+    /// depend only on the address, so reuse them from `before` and hash only new addresses.
+    /// The result must match a fresh ring point for point.
+    pub(super) fn over<'a>(
+        lists: impl Iterator<Item = LentList<'a>>,
+        before: Option<&Self>,
+    ) -> Self {
+        let mut workers: Vec<(Box<str>, WorkerId)> = Vec::new();
+        let mut laid = FxHashSet::default();
+        for list in lists {
+            for (at, worker) in list.workers.iter().enumerate() {
+                if !laid.insert(worker.url()) {
+                    continue;
+                }
+                let stated = list.facts.and_then(|facts| facts.get(at)?.id);
+                let id = stated.unwrap_or_else(|| WorkerId::from_address(worker.url()));
+                workers.push((worker.url().into(), id));
+            }
+        }
+        let mut stays = vec![false; workers.len()];
+        let kept = before.map_or_else(Vec::new, |before| before.kept_for(&workers, &mut stays));
+        let joiners = stays.iter().filter(|stays| !**stays).count();
+        let mut joined = Vec::with_capacity(joiners * usize::from(POINTS));
+        for (at, (address, _)) in (0_u32..).zip(&workers) {
+            if stays[at as usize] {
+                continue;
+            }
+            joined.extend((0..POINTS).map(|number| (point_of(address, number), at)));
+        }
+        joined.sort_unstable();
+        Self {
+            points: merged(kept, joined),
+            workers: workers.into(),
+        }
+    }
+
+    /// Mark retained addresses in `stays` at their new indices and return their remapped
+    /// points in ring order.
+    fn kept_for(&self, workers: &[(Box<str>, WorkerId)], stays: &mut [bool]) -> Vec<(u64, u32)> {
+        let places: FxHashMap<&str, u32> = (0_u32..)
+            .zip(workers)
+            .map(|(at, (address, _))| (&**address, at))
+            .collect();
+        let place_of = |address: &str| places.get(address).copied();
+        let moved: Vec<u32> = self
+            .workers
+            .iter()
+            .map(|(address, _)| place_of(address).unwrap_or(GONE))
+            .collect();
+        // No worker stays: a carry would read every point to keep none.
+        if moved.iter().all(|&at| at == GONE) {
+            return Vec::new();
+        }
+        for &at in &moved {
+            if let Some(stays) = stays.get_mut(at as usize) {
+                *stays = true;
+            }
+        }
+        carried(&self.points, &moved)
+    }
+
+    fn walk_from(&self, position: u64, mut take: impl FnMut(usize) -> bool) {
+        let points = &self.points;
+        let start = points.partition_point(|&(at, _)| at < position);
+        let mut in_place = [0_u64; MARKED_IN_PLACE / 64];
+        let mut listed;
+        let marks: &mut [u64] = if self.workers.len() <= MARKED_IN_PLACE {
+            &mut in_place
+        } else {
+            listed = vec![0_u64; self.workers.len().div_ceil(64)];
+            &mut listed
+        };
+        let mut left = self.workers.len();
+        for &(_, worker) in points[start..].iter().chain(&points[..start]) {
+            if left == 0 {
+                return;
+            }
+            let worker = worker as usize;
+            let (word, bit) = (worker / 64, 1_u64 << (worker % 64));
+            if marks[word] & bit != 0 {
+                continue;
+            }
+            marks[word] |= bit;
+            left -= 1;
+            if take(worker) {
+                return;
+            }
+        }
+    }
+}
+
+impl LentRing for MembersRing {
+    fn position(&self, key: &str) -> u64 {
+        let mut hashed = Hasher::new();
+        hashed.update(key.as_bytes());
+        position_of(&hashed)
+    }
+
+    fn walk(&self, position: u64, take: &mut dyn FnMut(&str) -> bool) {
+        self.walk_from(position, |worker| take(&self.workers[worker].0));
+    }
+
+    fn walk_ids(&self, position: u64, take: &mut dyn FnMut(WorkerId) -> bool) {
+        self.walk_from(position, |worker| take(self.workers[worker].1));
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/worker_host/members/ring/tests.rs"]
+mod tests;

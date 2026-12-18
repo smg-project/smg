@@ -1,0 +1,14 @@
+# The canary next decides a quarter of the requests. A request that carries
+# no session key draws afresh: its own seed opens the canary's stream.
+apiVersion: smg.policy/v1
+profiles:
+  stable:
+    pick: round-robin
+  next:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: stable
+    canary:
+      profile: next
+      percent: 25

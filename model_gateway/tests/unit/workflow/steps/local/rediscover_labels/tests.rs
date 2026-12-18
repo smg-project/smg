@@ -30,6 +30,7 @@ fn context(worker: Arc<dyn Worker>, refresh: bool) -> WorkflowContext<WorkerUpda
         updated_workers: None,
         refresh_discovered_labels: refresh,
         fresh_engine_labels: None,
+        expanded_zmq_source: None,
         snapshot: None,
     };
     WorkflowContext::new(WorkflowInstanceId::new(), data)

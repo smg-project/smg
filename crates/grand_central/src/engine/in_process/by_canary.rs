@@ -1,50 +1,43 @@
-//! A single request's decision by its binding's canary profile.
+//! A canary serves its share of single requests. A shadow's answer is only counted.
+//! For a binding with a canary, a pick alone cannot decide the request. Ask the canary
+//! once on the made request, by draw or request facts. The binding's own profile decides
+//! what the canary leaves.
 //!
-//! A binding may name a canary: a second profile that decides a share of
-//! the binding's requests ([`Engine::decides_a_share`]). Where a shadow's
-//! answer is only counted, a canary's serves its request.
+//! [`Engine::decide_by_canary`] shares the binding's records, counts and session pins.
+//! Keyed rows answer for the binding's own profile, so the canary handles any pin
+//! in the whole decision. If it reads an affinity column, it normally uses that profile's
+//! rows. Validation allows two exceptions to sharing the live inputs.
 //!
-//! **The path.** Under a document that names a canary, a single request
-//! of a binding that does comes to its whole decision, where the
-//! document's word of its binding is asked: no pick of a picker alone
-//! answers it. The canary is asked of the request there, by a draw or by
-//! what the request states. One it leaves is decided by the binding's own
-//! profile, as under no canary. One it takes comes here for its whole
-//! decision ([`decide`]).
-//!
-//! **What the canary decides over.** The records, the counts and the
-//! session pins the binding's own profile would read, and the affinity
-//! rows named for that profile where the canary profile reads a column
-//! ([`Engine::decide_by_canary`]). The validator takes a canary only
-//! where those are what its profile would be handed live. The rows a key
-//! names say what the binding's own profile would, so no keyed request is
-//! answered by them here: the canary's whole decision follows the key's
-//! pin itself.
-//!
-//! **What it leaves as it was.** The answer is a live decision's: its
-//! caller issues its lease, its trace names the canary profile, and the
-//! lease's words are told as every lease's are. The prompt is handed on
-//! behind the pick as behind the binding's own.
+//! - If only the canary reads prompt holders, its rules govern the list's holder table.
+//!   Taken requests read holders and record their sends. For the rest, [`Engine::left_by`]
+//!   puts the per-request setting in the shadow slot. [`super::with_shadow::decide`] then
+//!   names no holders, reports no overlap and records no send for the prompt. The canary
+//!   learns of those prompts only through worker cache events.
+//! - A canary may use its own positions on a lent ring. See [`decide_apart`].
 
 use std::{sync::Arc, time::Instant};
 
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
 
 use super::{
-    place::Made,
-    single::{self, WholeDecision},
+    made::Made,
+    single::{self, Stepped, WholeDecision},
     Loaded, PoolMembers,
 };
-use crate::engine::{
-    decision::Decision,
-    decision_engine::{Request, RequestMaker},
-    framework::Engine,
-    records,
-    view::{Constraints, RequestFacts},
+use crate::{
+    engine::{
+        decision::Decision,
+        decision_engine::{Request, RequestMaker},
+        framework::Engine,
+        records,
+        view::{Constraints, RequestFacts},
+    },
+    policies::consistent_hashing::LentRing,
 };
 
-/// The whole decision of a request its binding's canary decides: one call
-/// of [`records::decide_by_canary`].
+/// The lent ring and the request's positions for the canary profile alone.
+type Stated<'a> = Option<(&'a dyn LentRing, &'a [u64])>;
+
 struct ByCanary;
 
 impl WholeDecision for ByCanary {
@@ -63,18 +56,55 @@ impl WholeDecision for ByCanary {
     }
 }
 
-/// The decision of one single request that its binding's canary takes:
-/// the whole decision under the canary's profile ([`single::decide`]).
-/// `maker` is the request's own, handed on for its
-/// entry in a tree or a placement map its host lends.
-///
-/// Nothing is issued here: the caller issues the decision as it issues the
-/// binding's own.
-///
-/// Out of line: the path of a binding that names no canary holds no part
-/// of this one.
+struct ByCanaryApart<'a>(Stated<'a>);
+
+impl WholeDecision for ByCanaryApart<'_> {
+    const KEYED: bool = false;
+
+    fn decide(
+        &mut self,
+        engine: &Engine,
+        records: &records::PoolRecords,
+        workers: &[Arc<dyn Worker>],
+        live: &records::Live<'_>,
+        facts: &mut RequestFacts<'_>,
+        cx: &Constraints<'_>,
+    ) -> Decision {
+        // On `None` from `Made::canary_ring`, each canary ring stage uses its own ring.
+        let (ring, places) = match self.0 {
+            Some((ring, places)) => (Some(ring), places),
+            None => (None, &[][..]),
+        };
+        let mut restated = RequestFacts {
+            ring,
+            ring_positions: places,
+            ..*facts
+        };
+        let decided = WholeDecision::decide(
+            &mut ByCanary,
+            engine,
+            records,
+            workers,
+            live,
+            &mut restated,
+            cx,
+        );
+        // The decision instant is the only fact the call updates.
+        facts.now_micros = restated.now_micros;
+        decided
+    }
+}
+
+/// Decide a request the canary took. Pass its own `maker` for prompt entries in a
+/// host's tree or placement map. [`Stepped`] runs any step before the whole decision.
+/// The canary decision's trace names its profile. The caller issues the lease.
+/// Handle lease events and pass on the prompt after a pick as for the binding's own profile.
 #[inline(never)]
-pub(super) fn decide(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a made request, its list, its maker and the request its call made, the loads, the instant and the road's word of a step"
+)]
+pub(super) fn decide<S: Stepped>(
     own: Loaded<'_, '_>,
     request: &mut Request<'_>,
     members: &PoolMembers,
@@ -82,8 +112,36 @@ pub(super) fn decide(
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
+    stepped: S,
 ) -> Decision {
-    single::decide(own, request, members, maker, late, loads, now, ByCanary)
+    let whole = stepped.whole(ByCanary);
+    single::decide(own, request, members, maker, late, loads, now, whole)
+}
+
+/// Like [`decide`], with the positions of profile index `canary` replacing the binding's
+/// on the lent ring. Use the engine's own `made` request so only the deciding profile's
+/// positions apply. Validation permits this canary only if the host uses the placing
+/// calls or lends no ring. Requests from other makers do not come here.
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the canary's profile, the request its call made, its list, its maker, the loads, the instant and the road's word of a step"
+)]
+pub(super) fn decide_apart<S: Stepped>(
+    own: Loaded<'_, '_>,
+    canary: u16,
+    made: &Made<'_, '_>,
+    request: &mut Request<'_>,
+    members: &PoolMembers,
+    maker: &(impl RequestMaker + ?Sized),
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    stepped: S,
+) -> Decision {
+    let stated = made.canary_ring(&own.document.spec, canary);
+    let whole = stepped.whole(ByCanaryApart(stated));
+    single::decide(own, request, members, maker, Some(made), loads, now, whole)
 }
 
 #[cfg(test)]

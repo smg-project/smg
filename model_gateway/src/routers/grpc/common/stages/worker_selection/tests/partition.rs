@@ -354,6 +354,7 @@ async fn a_pd_pair_needs_a_prefill_with_the_encoder_and_the_fields() {
         pipeline: PipelinePin::Any,
         refs_stripped_decode: false,
         hints: false,
+        detail: false,
     };
     let (status, code) = refusal_code(stage.pd_selection_failure(model_id, failure, media)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -418,6 +419,7 @@ fn an_epd_pair_needs_a_decode_with_vision_and_the_fields() {
         pipeline: PipelinePin::Any,
         refs_stripped_decode: false,
         hints: false,
+        detail: false,
     };
     let Ok((_, _, decode, _)) = pick(refs, false) else {
         panic!("the pair that lists the salt takes the request");
@@ -502,6 +504,7 @@ async fn decode_asked_again(partition: CachePartitionDemand) -> Option<String> {
     first.set_status(WorkerStatus::NotReady);
 
     let routing = RoutingSnapshot {
+        prefill_image_prefix: None,
         context_requirements: ContextRequirements::default(),
         routing_text: None,
         rid: None,
@@ -510,6 +513,7 @@ async fn decode_asked_again(partition: CachePartitionDemand) -> Option<String> {
         decode_needs_vision: false,
         language_model_reads_grids: true,
         cache_partition: partition,
+        runtime_pin: None,
     };
     let ledger = AttemptLedger::default();
     let request = RequestAgain {
@@ -517,6 +521,7 @@ async fn decode_asked_again(partition: CachePartitionDemand) -> Option<String> {
         routing: &routing,
         headers: None,
         tokens: &[1, 2, 3],
+        prefill_prompt_tokens: 0,
         wire: grpc_wire(RuntimeType::Vllm),
         tried: &[],
         ledger: &ledger,

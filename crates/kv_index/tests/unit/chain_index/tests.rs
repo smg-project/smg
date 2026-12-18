@@ -285,7 +285,7 @@ fn dead_runs_and_arrays_are_reused() {
     }
     let stats = index.stats();
     assert!(
-        stats.runs_allocated <= 3,
+        stats.runs_allocated <= ROOT_SHARDS as usize + 2,
         "runs were not recycled: {stats:?}"
     );
     assert!(
@@ -364,6 +364,142 @@ fn the_arena_caps_a_table_and_an_array_at_one_chunk() {
     );
     assert!(arena.array_fits(capacity_for(815_559)));
     assert!(!arena.array_fits(capacity_for(815_560)));
+}
+
+/// A child table of 8 slots or more takes live children only up to the three-quarters load it
+/// is built at: a run whose children reach a power of two from 8 up has grown its table first,
+/// so a lookup of a child it does not hold ends at an empty slot.
+#[test]
+fn a_child_table_holds_its_children_at_three_quarters_load_from_eight_slots() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("id");
+    let w2 = index.intern_worker("w2").expect("id");
+    let mut mw = ChainBlockMap::default();
+    let mut mw2 = ChainBlockMap::default();
+    let head = content(8, 0);
+    let parent_blocks = blocks_of(&[head]);
+    index
+        .apply_stored(w, &parent_blocks, None, &mut mw)
+        .expect("parent block");
+    index
+        .apply_stored(w2, &parent_blocks, None, &mut mw2)
+        .expect("second holder keeps parent shared");
+    let parent_seq = parent_blocks[0].seq_hash;
+    let parent_run = index.head_entry(head.0).expect("parent run").0;
+    let mut stored = 0;
+    for children in [8, 64, 1024] {
+        while stored < children {
+            let child = StoredBlock {
+                content_hash: content(8, stored + 1),
+                seq_hash: SequenceHash(chain_prefix_hash(parent_seq, content(8, stored + 1)).0),
+            };
+            index
+                .apply_stored(w, &[child], Some(parent_seq), &mut mw)
+                .expect("a child block");
+            stored += 1;
+        }
+        let table = index.slab.run(parent_run).children.load(Ordering::Acquire);
+        let slots = index.arena.table_slots(table);
+        assert_eq!(index.arena.table_live(table), children);
+        assert!(
+            children * 4 <= slots * 3,
+            "{children} children in {slots} slots"
+        );
+    }
+}
+
+/// Removals and stores at a steady child count leave tombstones that a claim never takes
+/// back: the table is rebuilt from its live entries before its claimed slots pass seven
+/// eighths of it, so a lookup of a child it does not hold still ends at an empty slot.
+#[test]
+fn a_child_table_is_rebuilt_before_its_tombstones_fill_it() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("id");
+    let w2 = index.intern_worker("w2").expect("id");
+    let mut mw = ChainBlockMap::default();
+    let mut mw2 = ChainBlockMap::default();
+    let head = content(9, 0);
+    let parent_blocks = blocks_of(&[head]);
+    index
+        .apply_stored(w, &parent_blocks, None, &mut mw)
+        .expect("parent block");
+    index
+        .apply_stored(w2, &parent_blocks, None, &mut mw2)
+        .expect("second holder keeps parent shared");
+    let parent_seq = parent_blocks[0].seq_hash;
+    let parent_run = index.head_entry(head.0).expect("parent run").0;
+    let child = |i: usize| {
+        let c = content(9, i + 1);
+        StoredBlock {
+            content_hash: c,
+            seq_hash: SequenceHash(chain_prefix_hash(parent_seq, c).0),
+        }
+    };
+    for i in 0..40 {
+        index
+            .apply_stored(w, &[child(i)], Some(parent_seq), &mut mw)
+            .expect("a child block");
+    }
+    for i in 40..200 {
+        index.apply_removed(w, &[child(i - 40).seq_hash], &mut mw);
+        index
+            .apply_stored(w, &[child(i)], Some(parent_seq), &mut mw)
+            .expect("a child block");
+        let table = index.slab.run(parent_run).children.load(Ordering::Acquire);
+        let slots = index.arena.table_slots(table);
+        let live = index.arena.table_live(table);
+        let claimed = live + index.arena.table_dead(table);
+        assert_eq!(live, 40);
+        assert!(
+            claimed * 8 <= slots * 7,
+            "{claimed} of {slots} slots claimed after store {i}"
+        );
+    }
+}
+
+/// Sharding position 0 across `ROOT_SHARDS` roots lets the index hold far more distinct first
+/// blocks than fit in a single child table, and `is_empty` tracks transitions across all shards.
+#[test]
+fn root_shards_hold_beyond_a_single_child_table_cap() {
+    let mut index = ChainIndex::with_max_workers(8);
+    // 64-word cap -> largest_table_slots() = 16 -> 12 live children per table.
+    index.lower_arena_cap(64);
+    assert_eq!(index.arena.largest_table_slots(), 16);
+    assert!(index.is_empty());
+
+    let w = index.intern_worker("w").expect("id");
+    let mut mw = ChainBlockMap::default();
+    let mut stored = Vec::new();
+    let mut per_shard = [0usize; ROOT_SHARDS as usize];
+    // 200 distinct roots is >16x a single table's 12-child limit; cap per-shard occupancy at 8
+    // so the test stays deterministic under every random `child_key_xor`.
+    let mut next_i = 0usize;
+    while stored.len() < 200 {
+        assert!(
+            next_i < 10_000,
+            "root sharding did not spread 200 distinct hashes across >= 25 shards"
+        );
+        let hash = content(77, next_i);
+        next_i += 1;
+        let shard = index.root_for(hash.0) as usize;
+        if per_shard[shard] >= 8 {
+            continue;
+        }
+        per_shard[shard] += 1;
+        let b = blocks_of(&[hash]);
+        index
+            .apply_stored(w, &b, None, &mut mw)
+            .expect("sharded root fits 200 distinct first blocks");
+        stored.push(b[0]);
+    }
+    assert!(!index.is_empty());
+    assert_eq!(index.stats().cap_refusals, 0);
+    for b in &stored {
+        assert_eq!(scores(&index, &[b.content_hash]), vec![(w, 1)]);
+    }
+    let hashes: Vec<SequenceHash> = stored.iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w, &hashes, &mut mw);
+    assert!(index.is_empty());
 }
 
 /// With the arena's cap lowered to 64 words a run's child table stops at 16 slots and takes
@@ -624,6 +760,69 @@ fn many_children_grow_the_table_and_stay_findable() {
     assert_eq!(index.debug_blocks(), reference.blocks());
 }
 
+/// Child hashes that differ only above their low 32 bits share every low bit of the unkeyed
+/// mix, so they would share one home slot of a child table and lie in one probe run. Under
+/// each of a fixed set of index key words, the keyed mix spreads them over the table, and
+/// every one stays findable.
+#[test]
+fn a_child_home_slot_does_not_follow_from_its_hash_alone() {
+    let firsts: Vec<ContentHash> = (1..=512u64)
+        .map(|i| ContentHash(0x5EED_0000_1234_5678 ^ (i << 32)))
+        .collect();
+    // The key words are drawn by splitmix64 from a fixed seed, so every run reads the same.
+    let mut state = 0x5EED_u64;
+    for _ in 0..16 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut word = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        word = (word ^ (word >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let mut index = ChainIndex::with_max_workers(8);
+        index.child_key_xor = word ^ (word >> 31);
+        a_keyed_index_spreads_its_children(&index, &firsts);
+    }
+}
+
+fn a_keyed_index_spreads_its_children(index: &ChainIndex, firsts: &[ContentHash]) {
+    let w = index.intern_worker("w").expect("id");
+    let mut map = ChainBlockMap::default();
+    let parent = content(99, 0);
+    // Hang the remaining 511 children off one non-root run (`firsts[0]` stays inside the parent
+    // run, so the other 511 branch at offset 1) so they land in a single 1,024-slot child table,
+    // exercising the full low 10-bit spread of `child_key`.
+    for &first in firsts {
+        index
+            .apply_stored(w, &blocks_of(&[parent, first]), None, &mut map)
+            .expect("a child block");
+    }
+    let (parent_run, _) = index.head_entry(parent.0).expect("parent run");
+    let table = index.slab.run(parent_run).children.load(Ordering::Acquire);
+    assert_ne!(table, NONE);
+    let mask = index.arena.table_slots(table) as u64 - 1;
+    let homes: FxHashSet<u64> = index
+        .arena
+        .table_entries(table)
+        .into_iter()
+        .map(|(key, _, _)| key & mask)
+        .collect();
+    assert!(
+        homes.len() * 2 > firsts.len(),
+        "{} homes for {} children",
+        homes.len(),
+        firsts.len()
+    );
+    for &first in firsts {
+        assert_eq!(scores(index, &[parent, first]), vec![(w, 2)]);
+    }
+}
+
+/// Each index draws its own key word when it is made, so two indexes made one after the
+/// other hold different words.
+#[test]
+fn two_new_indexes_hold_different_key_words() {
+    let first = ChainIndex::with_max_workers(8);
+    let second = ChainIndex::with_max_workers(8);
+    assert_ne!(first.child_key_xor, second.child_key_xor);
+}
+
 /// A run with thousands of children, every one of them unlinked in turn: each unlink lands on
 /// its child's slot by the child's key (its offset under the run and its first hash) in a few
 /// probes and never falls back to the scan of the whole table.
@@ -821,11 +1020,11 @@ fn a_staircase_of_prefix_holders_is_a_few_runs() {
 #[test]
 fn stale_table_headers_are_read_without_panicking() {
     let arena = WordArena::new();
-    let child_table = arena.alloc_table(MIN_TABLE_SLOTS);
+    let child_table = arena.alloc_table(MIN_TABLE_SLOTS).expect("room");
     arena.table_put(child_table, 0xabcd, 7, 1);
-    let partial_table = arena.alloc_partials(MIN_TABLE_SLOTS);
+    let partial_table = arena.alloc_partials(MIN_TABLE_SLOTS).expect("room");
     arena.partial_put(partial_table, 3, 5);
-    let forwards_table = arena.alloc_forwards(MIN_TABLE_SLOTS);
+    let forwards_table = arena.alloc_forwards(MIN_TABLE_SLOTS).expect("room");
     arena.forwards_push(forwards_table, 4, 9, 2);
     // Garbage of every shape a recycled header might show: zero, not a power of two, huge.
     for garbage in [
@@ -1120,7 +1319,10 @@ fn the_engine_twin_is_as_large_as_a_recycled_content_array() {
     let mut mw = ChainBlockMap::default();
     // One freed array two classes above what 140 blocks ask for: the content array takes
     // it, the twin must not come out smaller.
-    let big = index.arena.alloc_array([0; 200].into_iter(), 200);
+    let big = index
+        .arena
+        .alloc_array([0; 200].into_iter(), 200)
+        .expect("room");
     index.arena.array_release(big);
     let chain: Vec<ContentHash> = (0..200).map(|p| content(9, p)).collect();
     let blocks = blocks_of(&chain);
@@ -1141,7 +1343,10 @@ fn the_engine_twin_is_as_large_as_a_recycled_content_array() {
         index.arena.array_capacity(block)
     );
     // Words bumped right behind the twin: an overflowing append would land here.
-    let guard = index.arena.alloc_array([7; 8].into_iter(), 8);
+    let guard = index
+        .arena
+        .alloc_array([7; 8].into_iter(), 8)
+        .expect("room");
     index
         .apply_stored(w, &blocks[140..], Some(blocks[139].seq_hash), &mut mw)
         .expect("append");
@@ -1328,23 +1533,28 @@ fn a_child_insert_planned_before_a_split_gives_up() {
     let contents = [content(3, 0).0, content(3, 1).0];
     let block = index
         .arena
-        .alloc_array(contents.iter().copied(), capacity_for(2));
+        .alloc_array(contents.iter().copied(), capacity_for(2))
+        .expect("room");
     let engine = index
         .arena
-        .alloc_array([30, 31].into_iter(), index.arena.array_capacity(block));
-    let child = index.slab.alloc(
-        0,
-        parent,
-        Window {
-            block,
-            base: 0,
-            engine,
-            len: 2,
-            children: NONE,
-            partials: NONE,
-            forwards: NONE,
-        },
-    );
+        .alloc_array([30, 31].into_iter(), index.arena.array_capacity(block))
+        .expect("room");
+    let child = index
+        .slab
+        .alloc(
+            0,
+            parent,
+            Window {
+                block,
+                base: 0,
+                engine,
+                len: 2,
+                children: NONE,
+                partials: NONE,
+                forwards: NONE,
+            },
+        )
+        .expect("room");
     set(index.slab.coverage(child), w);
     assert!(matches!(
         index.insert_child(parent, child, 10, contents[0], planned),
@@ -1570,6 +1780,91 @@ fn a_score_the_cap_cuts_is_drawn_by_position_each_worker_as_likely() {
         least >= Some(&25) && most <= Some(&90),
         "{least:?} to {most:?}"
     );
+}
+
+#[test]
+fn a_single_word_cut_score_is_drawn_by_position_each_worker_as_likely() {
+    let (index, chain) = fleet(64, 8, |_| 8);
+    // Deterministic lowest-position check: always drawing index 0 yields the lowest worker ids.
+    for cap in [3usize, 16] {
+        let mut kept = Vec::new();
+        index.deepest_into(&chain, |h| h.0, &EVERY, cap, |_| 0, &mut kept);
+        let ids: Vec<u32> = kept.iter().map(|&(w, _)| w).collect();
+        assert_eq!(ids, (0..cap as u32).collect::<Vec<_>>());
+    }
+    // Uniformity across all 64 workers in a single coverage word at both small and large caps.
+    for cap in [3usize, 16] {
+        let mut picked = [0u32; 64];
+        for seed in 0..2_000u64 {
+            let (kept, asked) = deepest(&index, &chain, &EVERY, cap, seed);
+            assert_eq!(
+                (kept.len(), asked),
+                (cap, cap as u32),
+                "cap {cap} seed {seed}"
+            );
+            assert!(
+                kept.windows(2).all(|pair| pair[0].0 < pair[1].0),
+                "{kept:?}"
+            );
+            for (worker, score) in kept {
+                assert_eq!(score, 8);
+                picked[worker as usize] += 1;
+            }
+        }
+        let expected = 2_000 * cap / 64;
+        let low = (expected / 2) as u32;
+        let high = (expected * 3 / 2 + 20) as u32;
+        let (least, most) = (picked.iter().min(), picked.iter().max());
+        assert!(
+            least >= Some(&low) && most <= Some(&high),
+            "cap {cap}: {least:?} to {most:?} (expected ~{expected})"
+        );
+    }
+}
+
+/// The branchless `select` helper matches a naive bit scan across every bit position of
+/// edge-case masks and pseudo-random 64-bit words.
+#[test]
+fn select_matches_linear_scan() {
+    fn reference(mut word: u64, nth: u32) -> u32 {
+        for _ in 0..nth {
+            word &= word - 1;
+        }
+        word.trailing_zeros()
+    }
+    let mut words = vec![
+        1u64,
+        1u64 << 63,
+        u64::MAX,
+        0x5555_5555_5555_5555,
+        0xAAAA_AAAA_AAAA_AAAA,
+        0x0101_0101_0101_0101,
+        0x8080_8080_8080_8080,
+        0xFFFF_0000_0000_FFFF,
+        0x0000_FFFF_FFFF_0000,
+    ];
+    for bit in 0..64u32 {
+        words.push(1u64 << bit);
+        words.push(u64::MAX ^ (1u64 << bit));
+    }
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    for _ in 0..512 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        if state != 0 {
+            words.push(state);
+        }
+    }
+    for word in words {
+        for nth in 0..word.count_ones() {
+            assert_eq!(
+                walk::select(word, nth),
+                reference(word, nth),
+                "word={word:#018x} nth={nth}"
+            );
+        }
+    }
 }
 
 /// A few workers deeper than a head the fleet holds are kept whole and the head fills what is
@@ -1965,4 +2260,453 @@ fn two_stores_that_meet_at_the_first_bit_of_a_word_both_land() {
 #[test]
 fn a_directory_entry_is_no_larger_for_the_further_words() {
     assert_eq!(size_of::<OnceLock<RunChunk>>(), 5 * size_of::<usize>());
+}
+
+/// A few words short of the end of the arena no hash array of a new run fits: the store is
+/// declined and counted, and what stood answers as before.
+#[test]
+fn a_store_at_the_end_of_the_arena_is_declined_and_counted() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("id");
+    let mut map = ChainBlockMap::default();
+    let first: Vec<ContentHash> = (0..4).map(|p| content(1, p)).collect();
+    index
+        .apply_stored(w, &blocks_of(&first), None, &mut map)
+        .expect("store");
+    index
+        .arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK - 4) as u64, Ordering::Relaxed);
+    let second: Vec<ContentHash> = (0..4).map(|p| content(2, p)).collect();
+    assert!(matches!(
+        index.apply_stored(w, &blocks_of(&second), None, &mut map),
+        Err(ApplyError::ArenaCapReached { .. })
+    ));
+    assert_eq!(index.stats().cap_refusals, 1);
+    assert_eq!(scores(&index, &first), vec![(w, 4)], "what stood stays");
+    assert_eq!(scores(&index, &second), vec![], "nothing claimed");
+}
+
+/// With every run id taken a hole cannot split its tail into a run of its own: the index forgets
+/// every block of the worker, as at a clear, so it holds no block the worker let go and the
+/// worker's map names no place the index no longer holds for it.
+#[test]
+fn a_hole_with_no_run_id_left_forgets_the_worker() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("id");
+    let mut map = ChainBlockMap::default();
+    let held: Vec<ContentHash> = (0..8).map(|p| content(1, p)).collect();
+    let blocks = blocks_of(&held);
+    index
+        .apply_stored(w, &blocks, None, &mut map)
+        .expect("store");
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    index.apply_removed(w, &[blocks[3].seq_hash], &mut map);
+    assert_eq!(scores(&index, &held), vec![]);
+    assert_eq!(index.current_size(), 0);
+    assert!(map.is_empty());
+}
+
+/// With every run id taken, a store under a block of a forgotten run finds no parent once the
+/// run id is handed out again, where it would otherwise continue the other chain.
+#[test]
+fn a_forgotten_parent_is_not_found_in_a_run_id_handed_out_again() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("id");
+    let mut map = ChainBlockMap::default();
+    let first: Vec<ContentHash> = (0..9).map(|p| content(1, p)).collect();
+    let first_blocks = blocks_of(&first);
+    index
+        .apply_stored(w, &first_blocks[..8], None, &mut map)
+        .expect("store");
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    index.apply_removed(w, &[first_blocks[3].seq_hash], &mut map);
+    let front: Vec<SequenceHash> = first_blocks[..3].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w, &front, &mut map);
+    let second: Vec<ContentHash> = (0..8).map(|p| content(2, p)).collect();
+    index
+        .apply_stored(w, &blocks_of(&second), None, &mut map)
+        .expect("store in the id handed out again");
+    assert!(matches!(
+        index.apply_stored(
+            w,
+            &first_blocks[8..],
+            Some(first_blocks[7].seq_hash),
+            &mut map
+        ),
+        Err(ApplyError::ParentBlockNotFound)
+    ));
+    let mut crossed = second.clone();
+    crossed.push(first[8]);
+    assert_eq!(scores(&index, &crossed), vec![(w, 8)]);
+}
+
+/// A worker that holds nothing of a run and stores a prefix of it needs a partial entry: with
+/// no room left in the arena the store is declined and counted, and the worker holds nothing.
+#[test]
+fn a_prefix_store_with_no_room_for_its_entry_is_declined_and_counted() {
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("id");
+    let b = index.intern_worker("b").expect("id");
+    let mut maps = [ChainBlockMap::default(), ChainBlockMap::default()];
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(1, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(a, &blocks, None, &mut maps[0])
+        .expect("store");
+    index
+        .arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
+    assert!(matches!(
+        index.apply_stored(b, &blocks[..4], None, &mut maps[1]),
+        Err(ApplyError::ArenaCapReached { placed: 0 })
+    ));
+    assert_eq!(index.cap_refusals.load(Ordering::Relaxed), 1);
+    assert_eq!(index.worker_block_count(b), 0);
+    assert_eq!(scores(&index, &chain[..4]), vec![(a, 4)]);
+}
+
+/// A worker that holds a whole run and evicts its tail needs a partial entry for what it keeps:
+/// with no room left in the arena the index forgets the worker, and its count stays with what
+/// the index holds for it.
+#[test]
+fn a_tail_eviction_with_no_room_for_its_entry_forgets_the_worker() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("id");
+    let mut map = ChainBlockMap::default();
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(1, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(w, &blocks, None, &mut map)
+        .expect("store");
+    index
+        .arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
+    let tail: Vec<SequenceHash> = blocks[5..].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w, &tail, &mut map);
+    assert_eq!(index.worker_block_count(w), 0);
+    assert_eq!(scores(&index, &chain), vec![]);
+    assert!(map.is_empty());
+}
+
+/// A store that moves hashes the worker holds mid-run needs a hole split to release the old
+/// places: with every run id taken the index forgets the worker, this store's blocks too, so the
+/// store is declined as at a cap with nothing placed, and counted.
+#[test]
+fn a_store_whose_moves_forget_the_worker_is_declined_with_nothing_placed() {
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("id");
+    let b = index.intern_worker("b").expect("id");
+    let mut map_a = ChainBlockMap::default();
+    let mut map_b = ChainBlockMap::default();
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(1, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(a, &blocks, None, &mut map_a)
+        .expect("store");
+    index
+        .apply_stored(b, &blocks[3..5], None, &mut map_b)
+        .expect("store");
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    assert!(matches!(
+        index.apply_stored(a, &blocks[3..5], None, &mut map_a),
+        Err(ApplyError::ArenaCapReached { placed: 0 })
+    ));
+    assert_eq!(index.cap_refusals.load(Ordering::Relaxed), 1);
+    assert_eq!(index.worker_block_count(a), 0);
+    assert!(map_a.is_empty());
+    assert_eq!(index.worker_block_count(b), 2);
+}
+
+/// Puts the arena at its end with no table on a free list: a table can come from no word, while
+/// the arrays the free lists keep still give a new run its two arrays.
+fn end_the_arena_keeping_free_arrays(index: &ChainIndex) {
+    index
+        .arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
+    for list in &index.arena.free_tables {
+        while list.pop().is_some() {}
+    }
+}
+
+/// A chain under the run of `content(1, 0..4)`: its first two blocks, then two of `stream`, so
+/// each stream is a child of that run at offset 2.
+fn child_of_the_first_run(stream: u64) -> Vec<StoredBlock> {
+    let chain: Vec<ContentHash> = (0..4)
+        .map(|p| content(if p < 2 { 1 } else { stream }, p))
+        .collect();
+    blocks_of(&chain)
+}
+
+/// The hashes of the two blocks a child adds under the first run.
+fn tail_of(blocks: &[StoredBlock]) -> Vec<SequenceHash> {
+    blocks[2..].iter().map(|block| block.seq_hash).collect()
+}
+
+/// A run with no child table takes its first child at the end of the arena, the child's arrays
+/// from a free list: with no words and no free table for a first table, the store is declined
+/// and the index holds what it held.
+#[test]
+fn a_first_child_at_the_end_of_the_arena_is_declined_without_a_table() {
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("id");
+    let b = index.intern_worker("b").expect("id");
+    let mut map_a = ChainBlockMap::default();
+    let mut map_b = ChainBlockMap::default();
+    let first: Vec<ContentHash> = (0..4).map(|p| content(1, p)).collect();
+    index
+        .apply_stored(a, &blocks_of(&first), None, &mut map_a)
+        .expect("store");
+    // A run of two blocks comes and goes: the free lists keep the two arrays a child of two
+    // blocks takes.
+    let spare: Vec<ContentHash> = (0..2).map(|p| content(9, p)).collect();
+    let spare = blocks_of(&spare);
+    index
+        .apply_stored(b, &spare, None, &mut map_b)
+        .expect("store");
+    let gone: Vec<SequenceHash> = spare.iter().map(|block| block.seq_hash).collect();
+    index.apply_removed(b, &gone, &mut map_b);
+    end_the_arena_keeping_free_arrays(&index);
+    let before = index.debug_blocks();
+    assert!(matches!(
+        index.apply_stored(a, &child_of_the_first_run(2), None, &mut map_a),
+        Err(ApplyError::ArenaCapReached { .. })
+    ));
+    assert_eq!(index.debug_blocks(), before);
+}
+
+/// A child table of 16 slots holds 10 live children and 4 tombstones when the arena reaches its
+/// end: one more child finds the table at its claim bound, with no words to grow it nor to
+/// rebuild it at its size, so the store is declined and the index holds what it held.
+#[test]
+fn a_full_table_with_tombstones_at_the_end_of_the_arena_declines_the_store() {
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("id");
+    let mut map = ChainBlockMap::default();
+    let first: Vec<ContentHash> = (0..4).map(|p| content(1, p)).collect();
+    index
+        .apply_stored(a, &blocks_of(&first), None, &mut map)
+        .expect("store");
+    for stream in 10..22 {
+        index
+            .apply_stored(a, &child_of_the_first_run(stream), None, &mut map)
+            .expect("store");
+    }
+    for stream in 10..14 {
+        index.apply_removed(a, &tail_of(&child_of_the_first_run(stream)), &mut map);
+    }
+    for stream in 22..24 {
+        index
+            .apply_stored(a, &child_of_the_first_run(stream), None, &mut map)
+            .expect("store");
+    }
+    end_the_arena_keeping_free_arrays(&index);
+    let before = index.debug_blocks();
+    assert!(matches!(
+        index.apply_stored(a, &child_of_the_first_run(24), None, &mut map),
+        Err(ApplyError::ArenaCapReached { .. })
+    ));
+    assert_eq!(index.debug_blocks(), before);
+}
+
+/// Five of six children leave a table of 8 slots, the fifth at the end of the arena: the table
+/// is then more than half tombstones with no words to rebuild it, so it stands as it is and the
+/// child left in it is still held.
+#[test]
+fn a_half_dead_table_at_the_end_of_the_arena_stands_at_an_unlink() {
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("id");
+    let mut map = ChainBlockMap::default();
+    let first: Vec<ContentHash> = (0..4).map(|p| content(1, p)).collect();
+    index
+        .apply_stored(a, &blocks_of(&first), None, &mut map)
+        .expect("store");
+    for stream in 10..16 {
+        index
+            .apply_stored(a, &child_of_the_first_run(stream), None, &mut map)
+            .expect("store");
+    }
+    for stream in 10..14 {
+        index.apply_removed(a, &tail_of(&child_of_the_first_run(stream)), &mut map);
+    }
+    end_the_arena_keeping_free_arrays(&index);
+    index.apply_removed(a, &tail_of(&child_of_the_first_run(14)), &mut map);
+    assert_eq!(index.worker_block_count(a), 6);
+    let last = child_of_the_first_run(15);
+    assert!(index
+        .debug_blocks()
+        .iter()
+        .any(|block| block.0 == a && block.3 == last[3].seq_hash));
+}
+
+/// Stores and removals of three workers drawn from a fixed stream, with a few thousand words of
+/// the arena and a few dozen run ids left: once they run out stores are declined and a removal
+/// the index cannot follow forgets the worker, and after every step the index holds no block
+/// the plain model does not and each worker's count is what the index holds for it.
+#[test]
+fn at_the_end_of_the_arena_and_the_slab_the_index_never_claims_more_than_the_model() {
+    let index = ChainIndex::with_max_workers(8);
+    let workers: Vec<u32> = ["a", "b", "c"]
+        .iter()
+        .map(|name| index.intern_worker(name).expect("id"))
+        .collect();
+    let mut maps: Vec<ChainBlockMap> = workers.iter().map(|_| ChainBlockMap::default()).collect();
+    let mut reference = ReferenceIndexer::new();
+    index
+        .arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK - 4096) as u64, Ordering::Relaxed);
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK - 48) as u32, Ordering::Relaxed);
+    let mut state = 0x5eed_u64;
+    let mut draw = |under: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % under
+    };
+    for step in 0..600 {
+        let who = draw(3) as usize;
+        let stream = draw(8);
+        let chain: Vec<ContentHash> = (0..2 + draw(15) as usize)
+            .map(|p| content(stream, p))
+            .collect();
+        let blocks = blocks_of(&chain);
+        if draw(3) == 0 {
+            let gone: Vec<SequenceHash> = blocks
+                .iter()
+                .filter(|_| draw(4) == 0)
+                .map(|block| block.seq_hash)
+                .collect();
+            index.apply_removed(workers[who], &gone, &mut maps[who]);
+            reference.apply_removed(workers[who], &gone);
+        } else {
+            let _ = index.apply_stored(workers[who], &blocks, None, &mut maps[who]);
+            reference
+                .apply_stored(workers[who], &blocks, None)
+                .expect("model store");
+        }
+        let held = index.debug_blocks();
+        assert!(held.is_subset(&reference.blocks()), "step {step}");
+        for &worker in &workers {
+            assert_eq!(
+                index.worker_block_count(worker),
+                held.iter().filter(|block| block.0 == worker).count(),
+                "step {step}"
+            );
+        }
+    }
+    assert!(
+        index.cap_refusals.load(Ordering::Relaxed) > 0,
+        "the arena or the slab ran out"
+    );
+}
+
+/// The words of the arena in use: what its bump pointer passed less what its free lists keep,
+/// read from the two counters (the totals of `stats` walk every run id the slab handed out).
+fn words_in_use(index: &ChainIndex) -> usize {
+    index.arena.used() as usize - index.arena.free_words()
+}
+
+/// A store declined at the end of the run slab takes no run id and gives back the two arrays
+/// it took for the run: the slab counts the ids it had and the words in use stand as they did.
+#[test]
+fn a_store_declined_at_the_end_of_the_slab_keeps_no_id_and_no_words() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("id");
+    let mut map = ChainBlockMap::default();
+    let first: Vec<ContentHash> = (0..4).map(|p| content(1, p)).collect();
+    index
+        .apply_stored(w, &blocks_of(&first), None, &mut map)
+        .expect("store");
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    let words = words_in_use(&index);
+    let second: Vec<ContentHash> = (0..4).map(|p| content(2, p)).collect();
+    assert!(matches!(
+        index.apply_stored(w, &blocks_of(&second), None, &mut map),
+        Err(ApplyError::ArenaCapReached { placed: 0 })
+    ));
+    assert_eq!(index.slab.allocated(), RUN_DIR * RUN_CHUNK, "no id taken");
+    assert_eq!(words_in_use(&index), words, "the arrays went back");
+}
+
+/// A hole at the end of the run slab cannot split off its tail: the split gives back the
+/// tables it took, so once the worker is forgotten the words in use stand as they did, and the
+/// other holder keeps the run.
+#[test]
+fn a_split_declined_at_the_end_of_the_slab_gives_back_its_tables() {
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("id");
+    let b = index.intern_worker("b").expect("id");
+    let mut map_a = ChainBlockMap::default();
+    let mut map_b = ChainBlockMap::default();
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(1, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(a, &blocks, None, &mut map_a)
+        .expect("store");
+    index
+        .apply_stored(b, &blocks, None, &mut map_b)
+        .expect("store");
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    let words = words_in_use(&index);
+    index.apply_removed(a, &[blocks[3].seq_hash], &mut map_a);
+    assert_eq!(index.worker_block_count(a), 0);
+    assert_eq!(scores(&index, &chain), vec![(b, 8)]);
+    assert_eq!(words_in_use(&index), words, "the tables went back");
+}
+
+/// One removal reaches two runs of a worker, a hole the slab has no run id left to split off
+/// in one and a tail in the other: the worker is forgotten whichever run the removal reads
+/// first, so its map names no place the index no longer holds for it.
+#[test]
+fn a_removal_over_two_runs_forgets_the_worker_whichever_run_it_reads_first() {
+    for (hole, tail) in [(0, 1), (1, 0)] {
+        for hole_listed_first in [true, false] {
+            let index = ChainIndex::with_max_workers(8);
+            let w = index.intern_worker("w").expect("id");
+            let mut map = ChainBlockMap::default();
+            let chains: Vec<_> = (1..=2)
+                .map(|stream| {
+                    let chain: Vec<ContentHash> = (0..8).map(|p| content(stream, p)).collect();
+                    blocks_of(&chain)
+                })
+                .collect();
+            for chain in &chains {
+                index.apply_stored(w, chain, None, &mut map).expect("store");
+            }
+            index
+                .slab
+                .next
+                .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+            let mut gone = vec![chains[hole][3].seq_hash, chains[tail][7].seq_hash];
+            if !hole_listed_first {
+                gone.reverse();
+            }
+            index.apply_removed(w, &gone, &mut map);
+            let case = format!("hole in run {hole}, listed first: {hole_listed_first}");
+            assert_eq!(index.worker_block_count(w), 0, "{case}");
+            assert!(map.is_empty(), "{case}");
+        }
+    }
 }

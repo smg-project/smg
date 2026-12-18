@@ -1,0 +1,45 @@
+shows: Two bindings that name one admission draw on its one budget, so the second binding's requests find what the first left.
+
+gateway:
+  # The tenant is the value of the `x-smg-tenant-id` header.
+  args: [--trust-tenant-header]
+
+workers:
+  - name: a
+
+script:
+  - send: { as: team, count: 2, headers: { x-smg-tenant-id: team } }
+  - send: { as: others, count: 2 }
+
+expect:
+  - answers:
+      of: team
+      status: 200
+      worker: { a: 2 }
+  # The team's two leave one of 3: a budget for each binding would pass
+  # both.
+  - answers:
+      of: others
+      status: { 200: 1, 429: 1 }
+      worker: { a: 1 }
+  - answers:
+      of: others
+      only: 429
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        # Three a minute frees one request each 20 seconds.
+        retry-after: { min: 15, max: 20 }
+  - received: { a: 3 }
+  - metric:
+      name: smg_policy_admission_rate_limit_counters
+      labels: { admission: pool }
+      is: 1
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: pool, result: passed }
+      is: 3
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: pool, result: refused, amount: requests }
+      is: 1

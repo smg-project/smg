@@ -8,20 +8,60 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    fmt,
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering},
-        Arc,
+        Arc, OnceLock, Weak,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
+use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
+
+/// Observer notified immediately after a worker's live in-flight load counter
+/// rises or falls ([`WorkerRuntime::register_load_observer`]).
+///
+/// Called lock-free outside any `WorkerRuntime` mutex immediately after the
+/// atomic load counter update.
+pub trait WorkerLoadObserver: Send + Sync + fmt::Debug {
+    /// Called immediately after `load_counter` increased.
+    fn on_load_incremented(&self);
+
+    /// Called immediately after `load_counter` decreased.
+    fn on_load_decremented(&self);
+}
+
+/// RAII handle that unregisters a [`WorkerLoadObserver`] from its
+/// [`WorkerRuntime`] on drop.
+#[derive(Debug)]
+pub struct LoadObserverGuard {
+    runtime: Weak<WorkerRuntime>,
+    id: u64,
+}
+
+impl Drop for LoadObserverGuard {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.upgrade() {
+            runtime.unregister_load_observer(self.id);
+        }
+    }
+}
+
+type LoadObserverEntry = (u64, Arc<dyn WorkerLoadObserver>);
 
 // The trait is named only by the doc links of this module.
 #[cfg(doc)]
 use crate::identity::basic::Worker;
-use crate::{identity::basic::WorkerRoutingKeyLoad, worker::WorkerStatus};
+use crate::{
+    identity::basic::WorkerRoutingKeyLoad,
+    kv_events::{
+        port::ResyncReason,
+        stats::{KvBatchDisposition, KvEventStats, KvEventTotals, KvGapOutcome},
+    },
+    worker::WorkerStatus,
+};
 
 /// Why the liveness tracker vetoes a worker (see the `liveness` module).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +220,48 @@ pub(super) fn routing_state_series(
     }
 }
 
+/// Maximum `(Instant, load)` transitions retained per worker for sample-window reconciliation.
+const LOAD_TIMELINE_CAP: usize = 512;
+
+/// Bounded log of `load_counter` transitions on one worker; stays empty until enabled.
+#[derive(Debug, Default)]
+struct LoadTimeline {
+    entries: VecDeque<(Instant, usize)>,
+}
+
+impl LoadTimeline {
+    fn record(&mut self, at: Instant, load: usize) {
+        if let Some(last) = self.entries.back_mut() {
+            if last.0 == at {
+                last.1 = load;
+                return;
+            }
+        }
+        if self.entries.len() >= LOAD_TIMELINE_CAP {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((at, load));
+    }
+
+    /// Local in-flight count across `[start, end]`, or `None` if `start`
+    /// predates retained history or the count changed during `(start, end]`.
+    fn load_at_window(&self, start: Instant, end: Instant) -> Option<usize> {
+        let start_idx = self.entries.partition_point(|&(at, _)| at <= start);
+        if start_idx == 0 {
+            return None;
+        }
+        let baseline = self.entries[start_idx - 1].1;
+        if end <= start {
+            return Some(baseline);
+        }
+        let end_idx = self.entries.partition_point(|&(at, _)| at <= end);
+        self.entries
+            .range(start_idx..end_idx)
+            .all(|&(_, load)| load == baseline)
+            .then_some(baseline)
+    }
+}
+
 /// Shared mutable worker state preserved across same-URL replacements.
 #[derive(Debug)]
 pub struct WorkerRuntime {
@@ -189,6 +271,10 @@ pub struct WorkerRuntime {
     consecutive_successes: AtomicUsize,
     total_pending_probes: AtomicUsize,
     load_counter: AtomicUsize,
+    /// Lazily enabled when load monitoring reads sample-time baselines; dark
+    /// fleets skip the mutex and clock behind one atomic check.
+    load_timeline_enabled: AtomicBool,
+    load_timeline: Mutex<LoadTimeline>,
     /// Bootstrap rooms the PD admission gate has claimed on this worker and
     /// not yet released. Separate from `load_counter` because admission must
     /// *claim* against the engine's running window rather than read it: two
@@ -278,6 +364,15 @@ pub struct WorkerRuntime {
     /// rate window, moved together under one lock so a request's end and
     /// another's start cannot race the interval away (see [`PrefillBook`]).
     prefill: Mutex<PrefillBook>,
+    /// Fast-path flag: true while at least one [`WorkerLoadObserver`] is
+    /// registered, so workers without observers pay one `Acquire` load on load
+    /// changes.
+    has_load_observers: AtomicBool,
+    /// Lock-free snapshot of active load observers.
+    load_observers: ArcSwapOption<Box<[LoadObserverEntry]>>,
+    /// Serializes observer registration and unregistration and mints entry ids.
+    load_observers_write: Mutex<u64>,
+    kv_events: OnceLock<Box<KvEventStats>>,
 }
 
 /// Prefill rate assumed for a worker that has not shown one yet: slow enough
@@ -656,6 +751,19 @@ impl PrefillBook {
     }
 }
 
+/// Outcome of trying to claim PD admission rooms immediately or join the queue.
+#[derive(Debug)]
+#[must_use = "a queued place goes back through `pd_dequeue`"]
+pub enum PdTry {
+    /// Rooms were claimed without entering the queue.
+    Claimed,
+    /// Rooms were not claimed immediately; the caller owns `place` until `pd_dequeue`.
+    Queued {
+        place: u64,
+        wake: Option<Arc<Notify>>,
+    },
+}
+
 /// The PD admission gate's queue on one worker (see [`Worker::pd_enqueue`]):
 /// the places outstanding, oldest first, each with the rooms it needs and
 /// the notifier its wait sleeps on, and the next place number to hand out. A
@@ -665,6 +773,9 @@ impl PrefillBook {
 struct PdQueue {
     next: u64,
     waiting: VecDeque<PdPlace>,
+    /// The fewest rooms any place in `waiting` needs, `None` only while
+    /// `waiting` is empty. Maintained by [`Self::push`] and [`Self::remove`].
+    min_rooms: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -675,6 +786,41 @@ struct PdPlace {
 }
 
 impl PdQueue {
+    fn push(&mut self, rooms: usize) -> (u64, Arc<Notify>) {
+        let place = self.next;
+        self.next += 1;
+        let wake = Arc::new(Notify::new());
+        self.waiting.push_back(PdPlace {
+            place,
+            rooms,
+            wake: Arc::clone(&wake),
+        });
+        self.min_rooms = Some(self.min_rooms.map_or(rooms, |min| min.min(rooms)));
+        (place, wake)
+    }
+
+    fn remove(&mut self, place: u64) -> Option<(usize, Vec<Arc<Notify>>)> {
+        let mut fewest_ahead: Option<usize> = None;
+        let mut found = None;
+        for (idx, waiting) in self.waiting.iter().enumerate() {
+            if waiting.place == place {
+                let could_claim = fewest_ahead.is_none_or(|fewest| waiting.rooms < fewest);
+                found = Some((idx, could_claim));
+                break;
+            }
+            fewest_ahead = Some(fewest_ahead.map_or(waiting.rooms, |min| min.min(waiting.rooms)));
+        }
+        let (at, could_claim) = found?;
+        let rooms = self.waiting.remove(at).map_or(0, |gone| gone.rooms);
+        if could_claim {
+            let (wakes, min_rooms) = self.claimable_wakes_and_min();
+            self.min_rooms = min_rooms;
+            Some((rooms, wakes))
+        } else {
+            Some((rooms, Vec::new()))
+        }
+    }
+
     /// Whether `place` may claim: no older place needs as few rooms as it
     /// does, or fewer. Requests of a size are served in arrival order, and a
     /// request that needs more rooms than the ones behind it never idles the
@@ -682,30 +828,35 @@ impl PdQueue {
     /// claims when its rooms are free together, as it did before the queue
     /// existed. A place that is not queued may not claim.
     fn may_claim(&self, place: u64) -> bool {
-        let mut fewest_ahead = usize::MAX;
+        let mut fewest_ahead: Option<usize> = None;
         for waiting in &self.waiting {
             if waiting.place == place {
-                return waiting.rooms < fewest_ahead;
+                return fewest_ahead.is_none_or(|fewest| waiting.rooms < fewest);
             }
-            fewest_ahead = fewest_ahead.min(waiting.rooms);
+            fewest_ahead = Some(fewest_ahead.map_or(waiting.rooms, |min| min.min(waiting.rooms)));
         }
         false
+    }
+
+    fn may_claim_newcomer(&self, rooms: usize) -> bool {
+        self.min_rooms.is_none_or(|min| rooms < min)
     }
 
     /// The notifiers of the places that may claim now (see
     /// [`Self::may_claim`]): the front, and behind it each place that needs
     /// fewer rooms than every place ahead of it. Woken when rooms are
     /// released and when one of them leaves; the others have nothing to try.
-    fn claimable_wakes(&self) -> Vec<Arc<Notify>> {
-        let mut fewest_ahead = usize::MAX;
+    /// Also returns the minimum `rooms` across the queue (`None` when empty).
+    fn claimable_wakes_and_min(&self) -> (Vec<Arc<Notify>>, Option<usize>) {
+        let mut fewest_ahead: Option<usize> = None;
         let mut wakes = Vec::new();
         for waiting in &self.waiting {
-            if waiting.rooms < fewest_ahead {
+            if fewest_ahead.is_none_or(|fewest| waiting.rooms < fewest) {
                 wakes.push(Arc::clone(&waiting.wake));
-                fewest_ahead = waiting.rooms;
+                fewest_ahead = Some(waiting.rooms);
             }
         }
-        wakes
+        (wakes, fewest_ahead)
     }
 }
 
@@ -721,6 +872,8 @@ impl WorkerRuntime {
             consecutive_successes: AtomicUsize::new(0),
             total_pending_probes: AtomicUsize::new(0),
             load_counter: AtomicUsize::new(0),
+            load_timeline_enabled: AtomicBool::new(false),
+            load_timeline: Mutex::new(LoadTimeline::default()),
             pd_admitted: AtomicUsize::new(0),
             pd_waiting_rooms: AtomicUsize::new(0),
             pd_queue: Mutex::new(PdQueue::default()),
@@ -749,6 +902,10 @@ impl WorkerRuntime {
             tracked_in_flight: AtomicUsize::new(0),
             producing_streams: AtomicUsize::new(0),
             prefill: Mutex::new(PrefillBook::default()),
+            has_load_observers: AtomicBool::new(false),
+            load_observers: ArcSwapOption::empty(),
+            load_observers_write: Mutex::new(0),
+            kv_events: OnceLock::new(),
         }
     }
 
@@ -921,6 +1078,48 @@ impl WorkerRuntime {
 
     pub fn pushes_load_records(&self) -> bool {
         self.pushed_loads.load(Ordering::Relaxed)
+    }
+
+    fn kv_stats(&self) -> &KvEventStats {
+        self.kv_events.get_or_init(Box::default)
+    }
+
+    pub fn init_kv_event_stats(&self, events: bool) {
+        self.kv_stats().init(events);
+    }
+
+    pub fn clear_kv_event_subscription(&self) {
+        if let Some(stats) = self.kv_events.get() {
+            stats.clear_subscription();
+        }
+    }
+
+    pub fn set_kv_events_unavailable(&self, unavailable: bool) {
+        self.kv_stats().set_unavailable(unavailable);
+    }
+
+    pub fn record_kv_event_batch(&self, disposition: KvBatchDisposition) {
+        self.kv_stats().record_batch(disposition);
+    }
+
+    pub fn record_kv_event_resync(&self, reason: ResyncReason) {
+        self.kv_stats().record_resync(reason);
+    }
+
+    pub fn record_kv_event_gap(&self, outcome: KvGapOutcome, missed: u64) {
+        self.kv_stats().record_gap(outcome, missed);
+    }
+
+    pub fn record_kv_event_missed_batches(&self, missed: u64) {
+        self.kv_stats().record_missed_batches(missed);
+    }
+
+    pub fn record_kv_event_stream_error(&self, code: tonic::Code) {
+        self.kv_stats().record_stream_error(code);
+    }
+
+    pub fn kv_event_totals(&self) -> Option<KvEventTotals> {
+        self.kv_events.get().map(|stats| stats.totals())
     }
 
     pub fn note_engine_stall(&self, stalled: bool) {
@@ -1135,27 +1334,154 @@ impl WorkerRuntime {
     // ── Load counter ────────────────────────────────────────────────
 
     pub fn load(&self) -> usize {
-        self.load_counter.load(Ordering::Relaxed)
+        self.load_counter.load(Ordering::Acquire)
+    }
+
+    /// Enable bounded transition recording and seed an anchor if empty.
+    ///
+    /// Samples older than the anchor return `None` from [`Self::load_at_window`].
+    /// Synchronizes with `load_counter` RMWs via `SeqCst` (flag published under
+    /// the lock before reading the counter; counter RMW precedes reading the
+    /// flag) so no racing update is missed.
+    pub fn enable_load_timeline(&self) {
+        if self.load_timeline_enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let mut timeline = self.load_timeline.lock();
+        if !self.load_timeline_enabled.load(Ordering::Relaxed) {
+            self.load_timeline_enabled.store(true, Ordering::SeqCst);
+            if timeline.entries.is_empty() {
+                let load = self.load_counter.load(Ordering::SeqCst);
+                timeline.record(Instant::now(), load);
+            }
+        }
+    }
+
+    /// Reconciled local in-flight count across `[start, end]`, or `None` when
+    /// timeline recording is inactive, `start` predates retained history, or
+    /// local load changed during `(start, end]`.
+    pub fn load_at_window(&self, start: Instant, end: Instant) -> Option<usize> {
+        if !self.load_timeline_enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        self.load_timeline.lock().load_at_window(start, end)
+    }
+
+    #[inline]
+    fn maybe_record_load_transition(&self) {
+        if self.load_timeline_enabled.load(Ordering::SeqCst) {
+            self.record_load_transition();
+        }
+    }
+
+    #[cold]
+    fn record_load_transition(&self) {
+        let mut timeline = self.load_timeline.lock();
+        let at = Instant::now();
+        let load = self.load_counter.load(Ordering::SeqCst);
+        timeline.record(at, load);
     }
 
     pub fn increment_load(&self) {
-        if self.load_counter.fetch_add(1, Ordering::Relaxed) == 0 {
+        let prev = self.load_counter.fetch_add(1, Ordering::SeqCst);
+        self.maybe_record_load_transition();
+        if prev == 0 {
             self.note_busy_started();
         }
+        self.notify_load_observers(true);
     }
 
     pub fn try_increment_load(&self, max: usize) -> bool {
         match self
             .load_counter
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::SeqCst, Ordering::Acquire, |current| {
                 current.checked_add(1).filter(|next| *next <= max)
             }) {
             Ok(0) => {
+                self.maybe_record_load_transition();
                 self.note_busy_started();
+                self.notify_load_observers(true);
                 true
             }
-            Ok(_) => true,
+            Ok(_) => {
+                self.maybe_record_load_transition();
+                self.notify_load_observers(true);
+                true
+            }
             Err(_) => false,
+        }
+    }
+
+    /// Registers an observer notified lock-free after every live load counter
+    /// increment or decrement on this runtime (preserved across same-URL
+    /// replacements that inherit this [`WorkerRuntime`]). Dropping the
+    /// returned guard unregisters the observer immediately.
+    #[must_use]
+    pub fn register_load_observer(
+        self: &Arc<Self>,
+        observer: Arc<dyn WorkerLoadObserver>,
+    ) -> LoadObserverGuard {
+        let mut next_id = self.load_observers_write.lock();
+        *next_id = next_id.wrapping_add(1);
+        let id = *next_id;
+        let current = self.load_observers.load();
+        let mut next = Vec::with_capacity(current.as_ref().map_or(1, |s| s.len() + 1));
+        if let Some(entries) = current.as_deref() {
+            next.extend(entries.iter().cloned());
+        }
+        next.push((id, observer));
+        self.load_observers
+            .store(Some(Arc::new(next.into_boxed_slice())));
+        self.has_load_observers.store(true, Ordering::Release);
+        drop(next_id);
+        LoadObserverGuard {
+            runtime: Arc::downgrade(self),
+            id,
+        }
+    }
+
+    fn unregister_load_observer(&self, id: u64) {
+        let _write = self.load_observers_write.lock();
+        let current = self.load_observers.load();
+        let Some(entries) = current.as_deref() else {
+            self.has_load_observers.store(false, Ordering::Release);
+            return;
+        };
+        let next: Vec<_> = entries
+            .iter()
+            .filter(|(entry_id, _)| *entry_id != id)
+            .cloned()
+            .collect();
+        if next.is_empty() {
+            self.has_load_observers.store(false, Ordering::Release);
+            self.load_observers.store(None);
+        } else {
+            self.load_observers
+                .store(Some(Arc::new(next.into_boxed_slice())));
+        }
+    }
+
+    #[inline]
+    fn notify_load_observers(&self, incremented: bool) {
+        if !self.has_load_observers.load(Ordering::Acquire) {
+            return;
+        }
+        self.notify_load_observers_slow(incremented);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn notify_load_observers_slow(&self, incremented: bool) {
+        let snapshot = self.load_observers.load();
+        let Some(entries) = snapshot.as_deref() else {
+            return;
+        };
+        for (_, observer) in entries {
+            if incremented {
+                observer.on_load_incremented();
+            } else {
+                observer.on_load_decremented();
+            }
         }
     }
 
@@ -1216,15 +1542,21 @@ impl WorkerRuntime {
     pub fn try_decrement_load(&self) -> bool {
         match self
             .load_counter
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::SeqCst, Ordering::Relaxed, |current| {
                 current.checked_sub(1)
             }) {
             Ok(1) => {
+                self.maybe_record_load_transition();
                 // Idle again: nothing in flight to wait for.
                 self.busy_since_ms.store(0, Ordering::Relaxed);
+                self.notify_load_observers(false);
                 true
             }
-            Ok(_) => true,
+            Ok(_) => {
+                self.maybe_record_load_transition();
+                self.notify_load_observers(false);
+                true
+            }
             Err(_) => false,
         }
     }
@@ -1265,25 +1597,45 @@ impl WorkerRuntime {
     /// do. One wakeup per such place, not one per waiter: `notify_one` keeps
     /// a permit for a wait that is between tries, so none is lost.
     fn wake_claimable(&self) {
-        let wakes = self.pd_queue.lock().claimable_wakes();
+        let wakes = self.pd_queue.lock().claimable_wakes_and_min().0;
         for wake in wakes {
             wake.notify_one();
+        }
+    }
+
+    fn enqueue_locked(&self, queue: &mut PdQueue, rooms: usize) -> (u64, Arc<Notify>) {
+        let queued = queue.push(rooms);
+        self.pd_waiting_rooms.fetch_add(rooms, Ordering::Relaxed);
+        queued
+    }
+
+    /// Claim `rooms` without queueing when no older waiter needs as few rooms.
+    #[must_use]
+    pub fn pd_try_claim_immediate(&self, rooms: usize, window: usize) -> bool {
+        let queue = self.pd_queue.lock();
+        queue.may_claim_newcomer(rooms) && self.try_admit_pd(rooms, window)
+    }
+
+    /// Claim `rooms` immediately if unblocked, or enqueue under the same lock.
+    ///
+    /// A returned [`PdTry::Queued`] place must go back through [`Self::pd_dequeue`].
+    pub fn pd_try_admit_or_enqueue(&self, rooms: usize, window: usize) -> PdTry {
+        let mut queue = self.pd_queue.lock();
+        if queue.may_claim_newcomer(rooms) && self.try_admit_pd(rooms, window) {
+            PdTry::Claimed
+        } else {
+            let (place, wake) = self.enqueue_locked(&mut queue, rooms);
+            PdTry::Queued {
+                place,
+                wake: Some(wake),
+            }
         }
     }
 
     /// Join the admission queue at the back, needing `rooms`; the place comes
     /// back through [`Self::pd_dequeue`] on every way out of the wait.
     pub fn pd_enqueue(&self, rooms: usize) -> u64 {
-        let mut queue = self.pd_queue.lock();
-        let place = queue.next;
-        queue.next += 1;
-        queue.waiting.push_back(PdPlace {
-            place,
-            rooms,
-            wake: Arc::new(Notify::new()),
-        });
-        self.pd_waiting_rooms.fetch_add(rooms, Ordering::Relaxed);
-        place
+        self.enqueue_locked(&mut self.pd_queue.lock(), rooms).0
     }
 
     /// Whether `place` may claim: no older place still waiting needs as few
@@ -1301,25 +1653,15 @@ impl WorkerRuntime {
     pub fn pd_dequeue(&self, place: u64) {
         let wakes = {
             let mut queue = self.pd_queue.lock();
-            let Some(at) = queue
-                .waiting
-                .iter()
-                .position(|waiting| waiting.place == place)
-            else {
+            let Some((rooms, wakes)) = queue.remove(place) else {
                 return;
             };
-            let could_claim = queue.may_claim(place);
-            let rooms = queue.waiting.remove(at).map_or(0, |gone| gone.rooms);
             let _ =
                 self.pd_waiting_rooms
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |waiting| {
                         Some(waiting.saturating_sub(rooms))
                     });
-            if could_claim {
-                queue.claimable_wakes()
-            } else {
-                Vec::new()
-            }
+            wakes
         };
         for wake in wakes {
             wake.notify_one();
@@ -2243,5 +2585,163 @@ mod tests {
         runtime.note_admitted();
         assert_eq!(runtime.warmup_growth(900), 0);
         assert_eq!(runtime.warmup_growth(1300), 400);
+    }
+
+    #[test]
+    fn load_timeline_reconciles_windows_and_evicts_past_cap() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut tl = LoadTimeline::default();
+        tl.record(ms(10), 0);
+        tl.record(ms(20), 10);
+        tl.record(ms(20), 10); // same-instant coalesce
+        tl.record(ms(30), 0);
+        tl.record(ms(50), 8);
+
+        for (start, end, want, msg) in [
+            (ms(5), ms(5), None, "before anchor yields None"),
+            (ms(15), ms(15), Some(0), "prior to first arrival was 0"),
+            (ms(25), ms(25), Some(10), "post-sample completions keep 10"),
+            (ms(15), ms(25), None, "window spanning change yields None"),
+            (ms(35), ms(45), Some(0), "unchanged window keeps baseline"),
+            (ms(40), ms(40), Some(0), "post-sample arrivals keep 0"),
+        ] {
+            assert_eq!(tl.load_at_window(start, end), want, "{msg}");
+        }
+
+        // Wrapping LOAD_TIMELINE_CAP evicts older instants so they return None.
+        for i in 0..LOAD_TIMELINE_CAP as u64 {
+            tl.record(ms(60 + i), (i % 2) as usize);
+        }
+        assert_eq!(tl.load_at_window(ms(25), ms(25)), None, "evicted instant");
+
+        // WorkerRuntime stays inert until enabled, then records inc/dec.
+        let runtime = WorkerRuntime::new("http://w1:8000", WorkerStatus::Ready);
+        let before = Instant::now();
+        assert_eq!(runtime.load_at_window(before, before), None, "disabled");
+        runtime.enable_load_timeline();
+        let anchor = Instant::now();
+        assert_eq!(runtime.load_at_window(anchor, anchor), Some(0));
+        assert!(runtime.try_increment_load(10));
+        runtime.increment_load();
+        let at_two = Instant::now();
+        assert_eq!(runtime.load_at_window(at_two, at_two), Some(2));
+        assert!(runtime.try_decrement_load());
+        let at_one = Instant::now();
+        assert_eq!(runtime.load_at_window(at_one, at_one), Some(1));
+    }
+
+    #[test]
+    fn load_observer_receives_load_changes_and_cleans_up_on_drop() {
+        #[derive(Debug, Default)]
+        struct Spy {
+            inc: AtomicUsize,
+            dec: AtomicUsize,
+        }
+
+        impl WorkerLoadObserver for Spy {
+            fn on_load_incremented(&self) {
+                self.inc.fetch_add(1, Ordering::SeqCst);
+            }
+            fn on_load_decremented(&self) {
+                self.dec.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let runtime = Arc::new(WorkerRuntime::new("http://w1:8000", WorkerStatus::Ready));
+        assert!(!runtime.has_load_observers.load(Ordering::Acquire));
+
+        let spy = Arc::new(Spy::default());
+        let reg = runtime.register_load_observer(Arc::clone(&spy) as Arc<dyn WorkerLoadObserver>);
+        assert!(runtime.has_load_observers.load(Ordering::Acquire));
+
+        runtime.increment_load();
+        assert!(runtime.try_increment_load(2));
+        assert!(!runtime.try_increment_load(2));
+        assert_eq!(spy.inc.load(Ordering::SeqCst), 2);
+        assert_eq!(spy.dec.load(Ordering::SeqCst), 0);
+
+        assert!(runtime.try_decrement_load());
+        assert!(runtime.try_decrement_load());
+        assert!(!runtime.try_decrement_load());
+        assert_eq!(spy.dec.load(Ordering::SeqCst), 2);
+
+        drop(reg);
+        assert!(!runtime.has_load_observers.load(Ordering::Acquire));
+        runtime.increment_load();
+        assert!(runtime.try_decrement_load());
+        assert_eq!(spy.inc.load(Ordering::SeqCst), 2);
+        assert_eq!(spy.dec.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn pd_queue_tracks_min_rooms_across_enqueue_and_dequeue() {
+        let runtime = WorkerRuntime::new("grpc://w:30001", WorkerStatus::Ready);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, None);
+        assert!(runtime.pd_queue.lock().may_claim_newcomer(usize::MAX));
+
+        let four = runtime.pd_enqueue(4);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(4));
+        assert!(runtime.pd_queue.lock().may_claim_newcomer(3));
+        assert!(!runtime.pd_queue.lock().may_claim_newcomer(4));
+
+        let two_a = runtime.pd_enqueue(2);
+        let three = runtime.pd_enqueue(3);
+        let two_b = runtime.pd_enqueue(2);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(2));
+        assert!(runtime.pd_queue.lock().may_claim_newcomer(1));
+        assert!(!runtime.pd_queue.lock().may_claim_newcomer(2));
+
+        // Removing a non-minimum keeps the cached minimum untouched.
+        runtime.pd_dequeue(three);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(2));
+
+        // Removing one of two equal minimums keeps 2.
+        runtime.pd_dequeue(two_a);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(2));
+        assert!(!runtime.pd_queue.lock().may_claim_newcomer(2));
+
+        // Removing the last 2 raises the minimum to 4.
+        runtime.pd_dequeue(two_b);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(4));
+        assert!(runtime.pd_queue.lock().may_claim_newcomer(3));
+        assert!(!runtime.pd_queue.lock().may_claim_newcomer(4));
+
+        // Emptying the queue clears the cached minimum.
+        runtime.pd_dequeue(four);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, None);
+        assert!(runtime.pd_queue.lock().may_claim_newcomer(usize::MAX));
+    }
+
+    #[test]
+    fn pd_dequeue_of_blocked_minimum_waiter_keeps_cached_min_rooms_without_rescanning() {
+        let runtime = WorkerRuntime::new("grpc://w:30001", WorkerStatus::Ready);
+        let p0 = runtime.pd_enqueue(2);
+        let p1 = runtime.pd_enqueue(2);
+        let p2 = runtime.pd_enqueue(3);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(2));
+
+        // Lower a trailing entry without updating min_rooms so a full-queue
+        // rescan on a blocked departure would overwrite min_rooms with Some(1).
+        runtime.pd_queue.lock().waiting[2].rooms = 1;
+
+        runtime.pd_dequeue(p1);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(2));
+
+        runtime.pd_dequeue(p0);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(1));
+
+        runtime.pd_dequeue(p2);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, None);
+    }
+
+    #[test]
+    fn pd_queue_handles_usize_max_rooms_as_claimable() {
+        let runtime = WorkerRuntime::new("grpc://w:30001", WorkerStatus::Ready);
+        let p = runtime.pd_enqueue(usize::MAX);
+        assert!(runtime.pd_may_claim(p));
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(usize::MAX));
+        runtime.pd_dequeue(p);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, None);
     }
 }

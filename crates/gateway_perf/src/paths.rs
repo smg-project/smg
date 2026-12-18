@@ -332,7 +332,7 @@ pub static PATHS: LazyLock<Vec<PathSpec>> = LazyLock::new(|| {
 });
 
 pub const DEFAULT_PATHS: &str = "chat,stream,tools,json,messages";
-pub const DEFAULT_GW_ARGS: &str = "--parser symphony --tool-call-parser json";
+pub const DEFAULT_GW_ARGS: &str = "--tool-call-parser json";
 
 /// The path by name.
 pub fn path_named(name: &str) -> Option<&'static PathSpec> {

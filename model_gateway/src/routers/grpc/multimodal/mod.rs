@@ -1,21 +1,17 @@
-//! Multimodal processing integration for gRPC pipeline (chat + messages).
+//! Multimodal processing for the gRPC pipeline (chat + messages), split by phase:
 //!
-//! Bridges the `llm-multimodal` crate with the gRPC router pipeline, split by
-//! processing phase:
-//!
-//! - [`detect`]: find modalities and extract content parts from chat/messages.
+//! - [`detect`]: find modalities and extract content parts.
 //! - [`config`]: model config-file registry and per-router component bundle.
-//! - [`resolve`]: what a request's media needs before the template renders:
-//!   the placeholder tokens for its plan and the model's media-part order.
-//! - [`process`]: fetch media → preprocess → expand placeholder tokens →
-//!   build the lightweight [`MultimodalIntermediate`].
-//! - [`assemble`]: turn the intermediate into backend-specific `MultimodalData`
-//!   once the target backend is known (after worker selection).
+//! - [`resolve`]: what a request's media needs before the template renders: the placeholder
+//!   tokens for its plan and the model's media-part order.
+//! - [`process`]: fetch media → preprocess → expand placeholder tokens → build the lightweight
+//!   [`MultimodalIntermediate`].
+//! - [`assemble`]: turn the intermediate into backend-specific `MultimodalData` once the
+//!   target backend is known (after worker selection).
 //! - [`serialize`]: tensor byte/dtype serialization used by assembly.
-//! - [`transport`]: SHM-vs-inline transport resolution and `/dev/shm`
-//!   namespace verification.
-//! - [`refs`]: router-vs-worker processing resolution and the media-reference
-//!   payload for workers that process media themselves.
+//! - [`transport`]: SHM-vs-inline transport resolution and `/dev/shm` namespace verification.
+//! - [`refs`]: router-vs-worker processing resolution and the media-reference payload for
+//!   workers that process media themselves.
 
 use std::{
     collections::HashSet,
@@ -30,7 +26,7 @@ use axum::response::Response;
 use llm_multimodal::{
     hub::HubFetchError, AudioClip, EncoderFieldLayouts, EncoderInputFormat, ImageFrame,
     MediaConnectorError, MediaErrorCode, MediaFault, Modality, MultiModalError, PlaceholderRange,
-    PreprocessedEncoderInputs, VideoClip,
+    PreprocessedEncoderInputs, TransformError, VideoClip,
 };
 use llm_tokenizer::{Encoding, TokenizerTrait};
 
@@ -38,9 +34,9 @@ use crate::routers::{
     common::retry::mark_non_retryable, error, grpc::proto_wrapper::VLLM_MROPE_GRID_KEYS,
 };
 
-/// Bridges the gateway's tokenizer to the model registry's local tokenizer
-/// seam: `llm-multimodal` deliberately depends on no tokenizer crate, so the
-/// flattening from [`Encoding`] to plain ids lives here, on the caller side.
+/// Adapts the gateway's tokenizer to the model registry's local tokenizer trait:
+/// `llm-multimodal` deliberately depends on no tokenizer crate, so [`Encoding`] is flattened to
+/// plain ids here.
 pub(crate) struct RegistryTokenizer<'a>(pub(crate) &'a dyn TokenizerTrait);
 
 impl llm_multimodal::Tokenizer for RegistryTokenizer<'_> {
@@ -70,6 +66,7 @@ mod inflight;
 mod item_limits;
 mod pixel_cache;
 mod plan;
+mod prefill_prefix;
 mod process;
 mod refs;
 mod resolve;
@@ -106,16 +103,18 @@ pub(crate) use plan::{
     anchor_rendered_markers, prepare_placeholder_tokens, resolve_media_part_order,
     validate_rendered_media_anchors, DeploymentFault, MediaPlan, PlaceholderTokens, RequestRefusal,
 };
+pub(crate) use prefill_prefix::prefill_image_prefix;
 pub(crate) use process::process_multimodal_plan;
 pub(crate) use refs::{
     assemble_media_refs, check_forwarded_references, ensure_selection_supports_media_refs,
-    media_refs_pipeline_pin, models_without_media_processing, pipeline_admits, plan_has_hints,
-    pool_processes_media_refs, registration_lacks_media_processing, resolve_mm_processing_for,
-    worker_accepts_media_refs, worker_applies_hints, worker_supports_ec_transfer, MmProcessing,
-    MmRefsError, GATEWAY_PIPELINE_PROCESSOR,
+    media_refs_pipeline_pin, models_without_media_processing, pipeline_admits, plan_has_detail,
+    plan_has_hints, pool_processes_media_refs, registration_lacks_media_processing,
+    resolve_mm_processing_for, worker_accepts_media_refs, worker_applies_hints,
+    worker_supports_ec_transfer, worker_takes_item_detail, MmProcessing, MmRefsError,
+    GATEWAY_PIPELINE_PROCESSOR,
 };
 #[cfg(test)]
-pub(crate) use refs::{MM_ITEM_HINTS_LABEL, MM_PROCESSOR_LABEL};
+pub(crate) use refs::{MM_ITEM_DETAIL_LABEL, MM_ITEM_HINTS_LABEL, MM_PROCESSOR_LABEL};
 pub(crate) use resolve::{resolve_media, MediaContext, ResolvedMedia};
 pub(crate) use serialize::WireMismatch;
 pub(crate) use settings::{init_mm_settings, mm_settings, MultimodalSettings};
@@ -123,10 +122,10 @@ pub(crate) use transport::{
     init_mm_transport_defaults, mm_image_wire_facts_over, mm_rdma_exporter,
 };
 
-/// The response for an error of assembling or planning a request's
-/// multimodal data: the typed wire mismatch is the gateway's own transient
-/// state (the model's workers changed between preparation and selection),
-/// answered with a retryable status; anything else is the request's.
+/// The response for an error of assembling or planning a request's multimodal data: a typed
+/// [`WireMismatch`] (the model's workers changed between preparation and selection) is the
+/// gateway's own transient state, answered with a retryable status; anything else is the
+/// request's.
 pub(crate) fn assembly_error_response(error: &anyhow::Error) -> Response {
     if WireMismatch::is(error) {
         error::service_unavailable("multimodal_wire_changed", format!("{error}"))
@@ -135,17 +134,13 @@ pub(crate) fn assembly_error_response(error: &anyhow::Error) -> Response {
     }
 }
 
-/// The client-facing message for a media pipeline failure: the route's
-/// sentence and the pipeline's verdict on the request (the connector's own
-/// words for the URL whose fetch ran out of its budget, the clip the decoder
-/// refused, the cap a payload met), without the gateway's stage frames between
-/// them: "failed to finalize the tracker" names a structure the client never
-/// sees. The stage frames sit above the tracker's own typed error, so a
-/// failure with no connector verdict reads that error's own text when the
-/// chain carries one, and the whole chain otherwise: the frames that say what
-/// failed (the config read, the replacement index, the panic) stay in the
-/// client's sentence. The whole chain, stage frames included, is the log
-/// line's at the call site.
+/// The client-facing message for a media pipeline failure: the route's sentence and the
+/// pipeline's verdict on the request (the connector's words for a URL whose fetch ran out of
+/// budget, a clip the decoder refused, a cap a payload met), without the gateway's stage frames
+/// ("failed to finalize the tracker" names a structure the client never sees).
+/// The cause is the connector's verdict if any, else the tracker's own typed error, else the
+/// whole chain, so the frames that say what failed (the config read, the replacement index,
+/// the panic) stay. The call site logs the whole chain, stage frames included.
 pub(crate) fn processing_failed_message(error: &anyhow::Error) -> String {
     let cause = if let Some(media) = media_verdict(error) {
         media.to_string()
@@ -160,10 +155,9 @@ pub(crate) fn processing_failed_message(error: &anyhow::Error) -> String {
     format!("Multimodal processing failed: {cause}")
 }
 
-/// The media connector's own error in a pipeline failure's chain, if any:
-/// the verdict both pipelines answer the client by, the router-side one
-/// directly ([`processing_failed_response`]) and the worker-side one through
-/// the trailers of the worker's refusal (`worker::classify`).
+/// The media connector's own error in a pipeline failure's chain, if any: the verdict both
+/// pipelines answer the client by, router-side through [`processing_failed_response`],
+/// worker-side through the trailers of the worker's refusal (`worker::classify`).
 pub(crate) fn media_verdict(error: &anyhow::Error) -> Option<&MediaConnectorError> {
     error.chain().find_map(|cause| {
         if let Some(media) = cause.downcast_ref::<MediaConnectorError>() {
@@ -176,29 +170,24 @@ pub(crate) fn media_verdict(error: &anyhow::Error) -> Option<&MediaConnectorErro
     })
 }
 
-/// The client's answer for a failure of the router-side media pipeline, by
-/// the connector's verdict on it, the same the worker-side pipeline reports
-/// for the same failure: a failure of the request's own media (a reference it
-/// got wrong, an origin that refuses or answers 4xx, a clip over a size cap)
-/// is a 400 under the media's code (`invalid_multimodal_request` for media
-/// refused as the request sent it, `media_fetch_failed`, `media_too_large`);
-/// a failure of the media's host for now (an origin that does not deliver
-/// within the fetch budget, answers 5xx or breaks the transfer) a 502 under
-/// the same code, so a client can tell what to fix from what to retry, and
-/// terminal for the retry layer (another attempt would meet the same host);
-/// this process's own fault (a scratch file, a decoder it cannot run, a
-/// decode task that died) a 500; a failure with no verdict in its chain (a
-/// part the pipeline does not take, a model it has no spec for) stays a 400
-/// `multimodal_processing_failed`.
-/// An item the engine could never place ([`encoder_budget::ItemOverEncoderBudget`])
-/// is a 400 under a code of its own, so a client can tell the item's size from a
-/// fetch or a decode that failed. A video part on a process without a video
-/// decoder ([`process::VideoDecoderUnavailable`], known at start-up) is the
-/// media stage's own refusal, `400 invalid_multimodal_request` in the words
-/// of a modality the model does not take. An image size the processor's
-/// rule refuses ([`process::ImageSizeRefused`]) is a 400 under the same code,
-/// in the preprocessing's words. A configuration file the model's
-/// hub failed to serve is answered by [`config_unavailable_response`].
+/// The client's answer to a router-side media pipeline failure, by the connector's verdict (the
+/// worker-side pipeline reports the same for the same failure):
+/// - the request's own media (a bad reference, an origin that refuses or answers 4xx, a clip
+///   over a size cap): 400 under the media's code (`invalid_multimodal_request`,
+///   `media_fetch_failed`, `media_too_large`);
+/// - the media host's fault for now (no delivery within the fetch budget, 5xx, a broken
+///   transfer): 502 under the same code, terminal for the retry layer (another attempt would
+///   meet the same host), so a client can tell what to fix from what to retry;
+/// - this process's own fault (a scratch file, a decoder it cannot run, a dead decode task, a
+///   buffer the allocator refused): 500;
+/// - no verdict in the chain (a part the pipeline does not take, a model with no spec): 400
+///   `multimodal_processing_failed`.
+///
+/// Three failures are 400s of their own: [`encoder_budget::ItemOverEncoderBudget`] under its
+/// own code, so a client can tell an item's size from a fetch or decode that failed;
+/// [`process::VideoDecoderUnavailable`] (known at start-up) and [`process::ImageSizeRefused`]
+/// under `invalid_multimodal_request`. A configuration file the model's hub failed to serve is
+/// [`config_unavailable_response`]'s.
 pub(crate) fn processing_failed_response(error: &anyhow::Error) -> Response {
     let message = processing_failed_message(error);
     if encoder_budget::ItemOverEncoderBudget::is(error) {
@@ -228,6 +217,9 @@ pub(crate) fn processing_failed_response(error: &anyhow::Error) -> Response {
         matches!(
             cause.downcast_ref::<MultiModalError>(),
             Some(MultiModalError::Join(_))
+        ) || matches!(
+            cause.downcast_ref::<TransformError>(),
+            Some(TransformError::ReserveRefused(_))
         ) || cause.downcast_ref::<tokio::task::JoinError>().is_some()
     });
     if ours {
@@ -237,13 +229,12 @@ pub(crate) fn processing_failed_response(error: &anyhow::Error) -> Response {
     }
 }
 
-/// Whether `error` carries an explicit verdict that the request's own media
-/// is at fault: the connector's client verdict, an item over the encoder's
-/// budget, a video part on a process that cannot decode video, or an image
-/// size the processor's rule refuses. A failure with no verdict in its chain
-/// does not, though [`processing_failed_response`]
-/// answers it 400 too: that class also holds a model configuration this host
-/// could not load and a processor's own fault, which the client cannot fix.
+/// Whether `error` carries an explicit verdict that the request's own media is at fault: the
+/// connector's client verdict (not for a hub fetch failure), an item over the encoder's budget,
+/// a video part on a process that cannot decode video, or an image size the processor's rule
+/// refuses. A failure with no verdict does not, though [`processing_failed_response`] answers
+/// it 400 too: that class also holds a model configuration this host could not load and a
+/// processor's own fault, which the client cannot fix.
 pub(crate) fn is_request_media_fault(error: &anyhow::Error) -> bool {
     encoder_budget::ItemOverEncoderBudget::is(error)
         || process::VideoDecoderUnavailable::is(error)
@@ -252,15 +243,13 @@ pub(crate) fn is_request_media_fault(error: &anyhow::Error) -> bool {
             && media_verdict(error).is_some_and(|media| media.fault() == MediaFault::Client))
 }
 
-/// The client's answer when the model's hub failed to serve a configuration
-/// file ([`HubFetchError`] in the chain), on every path a request's media
-/// is resolved: a 502 under `multimodal_config_unavailable` with a generic
-/// message, since the fault is upstream of the gateway and the message of the
-/// chain names the hub's address. The response is left retryable: nothing of
-/// the model is kept from the failed attempt, so the next request resolves
-/// the checkpoint again (unlike a media host's transient fault, which the
-/// same host would repeat). The cause (the file, the hub's answer) is for the
-/// log at the call site. `None` for any other failure.
+/// The client's answer when the model's hub failed to serve a configuration file
+/// ([`HubFetchError`] in the chain), on every path that resolves a request's media: a 502 under
+/// `multimodal_config_unavailable` with a generic message, since the fault is upstream of the
+/// gateway and the chain's message names the hub's address. Left retryable: nothing of the
+/// model is kept from the failed attempt, so the next request resolves the checkpoint again (a
+/// passing hub fault may clear; a file the hub announces above the fetch ceiling is refused on
+/// every try). The call site logs the cause. `None` for any other failure.
 pub(crate) fn config_unavailable_response(error: &anyhow::Error) -> Option<Response> {
     HubFetchError::is(error).then(|| {
         error::bad_gateway(
@@ -274,16 +263,13 @@ pub(crate) fn config_unavailable_response(error: &anyhow::Error) -> Option<Respo
 /// The code of a failure of the media pipeline that has no code of its own.
 const PIPELINE_CODE: &str = "multimodal_processing_failed";
 
-/// The client's answer when the placeholder preparation fails for a cause
-/// its site marks as the deployment's own ([`DeploymentFault`]): a
-/// `config.json` this gateway holds and cannot read or parse, a spec's
-/// media limits or its placeholder token that cannot be resolved from the
-/// model's files, a vocabulary that lacks the token. A 500 under the
-/// pipeline's own code with a generic message: a client cannot fix it by
-/// its request, and the cause (the file, the token) is for the log at the
-/// call site. Unmarked failures from resolving the configuration directory
-/// keep their existing answer; these include an absent or inaccessible
-/// configuration as well as local client or cache setup failures.
+/// The client's answer when placeholder preparation fails for a cause its site marks as the
+/// deployment's own ([`DeploymentFault`]): a `config.json` this gateway holds and cannot read
+/// or parse, a spec's media limits or placeholder token that cannot be resolved from the
+/// model's files, a vocabulary that lacks the token. A 500 under the pipeline's code with a
+/// generic message; the call site logs the cause. Unmarked failures resolving the
+/// configuration directory (an absent or inaccessible configuration, local client or cache
+/// setup) keep their existing answer.
 pub(crate) fn preparation_fault_response() -> Response {
     error::internal_error(
         PIPELINE_CODE,
@@ -292,9 +278,8 @@ pub(crate) fn preparation_fault_response() -> Response {
     )
 }
 
-/// The 400 for media the request carries that cannot be prepared, under the
-/// media stage's code (`MediaErrorCode::InvalidRequest`, the one the media
-/// pipeline answers media refused as the request sent it under).
+/// The 400 for media the request carries that cannot be prepared, under
+/// `MediaErrorCode::InvalidRequest` (media refused as the request sent it).
 pub(crate) fn invalid_multimodal_request(error: impl Display) -> Response {
     error::bad_request(
         MediaErrorCode::InvalidRequest.as_str(),
@@ -303,15 +288,13 @@ pub(crate) fn invalid_multimodal_request(error: impl Display) -> Response {
 }
 
 /// Whether verbose multimodal timing logs are enabled (`--log-mm-timing` /
-/// `SMG_LOG_MM_TIMING`). Resolved once at startup; called on every multimodal
-/// request.
+/// `SMG_LOG_MM_TIMING`), resolved once at startup.
 pub(crate) fn log_mm_timing_enabled() -> bool {
     mm_settings().log_mm_timing.value
 }
 
-/// How often the media crate's buffer pool is asked to trim. It frees an
-/// idle buffer at the second tick behind its return to the pool, so 30 to
-/// 60 seconds after the last image request used it.
+/// Period of the media buffer pool trim: the pool frees an idle buffer at the second tick after
+/// its return, so 30 to 60 seconds after the last image request used it.
 const POOL_TRIM_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Trims the media crate's buffer pool for the life of the process: a
@@ -360,9 +343,8 @@ impl Drop for TrimRole {
 /// the role, which comes free when its holder goes with its runtime.
 async fn trim_on_a_period(held: &'static AtomicBool, trim: impl Fn() -> usize) {
     let mut tick = tokio::time::interval(POOL_TRIM_EVERY);
-    // A late tick is not caught up: two ticks stay a period apart, so a
-    // trim frees a buffer only behind a whole period in which no take
-    // needed it.
+    // A late tick is not caught up: ticks stay a period apart, so a trim frees a buffer only
+    // after a whole period in which no take needed it.
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut role = None;
     loop {
@@ -384,34 +366,28 @@ async fn trim_on_a_period(held: &'static AtomicBool, trim: impl Fn() -> usize) {
 pub(crate) struct MultimodalOutput {
     /// Token IDs with placeholder tokens expanded to the correct count per media item.
     pub expanded_token_ids: Vec<u32>,
-    /// Lightweight intermediate holding preprocessing results.
-    /// Assembled into backend-specific `MultimodalData` in request_building.
+    /// Preprocessing results, assembled into backend-specific `MultimodalData` in
+    /// request_building.
     pub intermediate: MultimodalIntermediate,
 }
 
-/// Lightweight intermediate from the preparation stage.
-///
-/// Holds all preprocessing results without serializing tensors to bytes.
-/// The assembly stage converts this into a backend-specific `MultimodalData`
+/// Lightweight intermediate from the preparation stage: all preprocessing results, tensors not
+/// yet serialized. The assembly stage converts it into a backend-specific `MultimodalData`
 /// variant once the target backend is known (after worker selection).
 #[derive(Debug)]
 pub(crate) struct MultimodalIntermediate {
-    /// Independently preprocessed modality batches sharing one expanded prompt.
-    /// A single-modality request is represented by a one-element vector.
+    /// Independently preprocessed modality batches sharing one expanded prompt (one element for
+    /// a single-modality request).
     batches: Vec<PrecomputedMultimodalIntermediate>,
     /// The format the spec's processors emitted the batches in
     /// (`ModelProcessorSpec::encoder_input_format`).
     encoder_input_format: EncoderInputFormat,
-    /// The tokens the expansion wrote into the prompt for the request's
-    /// images, summed over them (each image's whole replacement; the
-    /// template's own markers around an anchor are text tokens): what the
-    /// chat usage reports as `prompt_tokens_details.image_tokens`. `None`
-    /// when no batch is images; a video's or an audio clip's placeholders
-    /// are not image tokens.
+    /// Tokens the expansion wrote for the request's images, summed over each image's whole
+    /// replacement (the template's markers around an anchor are text tokens): the chat usage's
+    /// `prompt_tokens_details.image_tokens`. `None` when no batch is images.
     image_prompt_tokens: Option<u32>,
-    /// Whether the model's language model computes token positions from the
-    /// grid tensors (`ModelProcessorSpec::language_model_reads_grids`).
-    /// `true` until the spec says otherwise.
+    /// Whether the model's language model computes token positions from the grid tensors
+    /// (`ModelProcessorSpec::language_model_reads_grids`); `true` until the spec says otherwise.
     language_model_reads_grids: bool,
 }
 
@@ -471,8 +447,8 @@ impl MultimodalIntermediate {
         self
     }
 
-    /// The spec's answer: whether the model's language model computes token
-    /// positions from the grid tensors.
+    /// The spec's answer: whether the model's language model computes token positions from the
+    /// grid tensors.
     pub(crate) fn language_model_reads_grids(&self) -> bool {
         self.language_model_reads_grids
     }
@@ -501,11 +477,8 @@ impl MultimodalIntermediate {
     }
 }
 
-/// Raw media for one preprocessed batch.
-///
-/// Encoding the modality in the enum prevents contradictory states such as an
-/// audio batch carrying images or an image batch carrying both images and
-/// videos.
+/// Raw media for one preprocessed batch. The enum rules out contradictory states such as an
+/// audio batch carrying images or an image batch carrying both images and videos.
 #[derive(Debug, Clone)]
 pub(crate) enum MediaBatch {
     Images(Vec<Arc<ImageFrame>>),
@@ -558,19 +531,16 @@ pub(crate) struct PrecomputedMultimodalIntermediate {
     pub field_layouts: EncoderFieldLayouts,
     /// Tensor keys that should remain on CPU (vLLM `keep_on_cpu` hint).
     pub keep_on_cpu_keys: Vec<String>,
-    /// Wire key for the primary encoder tensor when the model's forward does
-    /// not take `pixel_values` (DeepSeek-V4.1 takes `patches`); `None` keeps
-    /// the default name.
+    /// Wire key of the primary encoder tensor when the model's forward does not take
+    /// `pixel_values` (DeepSeek-V4.1 takes `patches`); `None` keeps the default name.
     pub encoder_input_key: Option<String>,
 }
 
-/// Sets the decoder availability gauges (`smg_mm_turbojpeg_available`,
-/// `smg_mm_webp_available`) on the recorder in force and returns what they
-/// read: the call [`report_jpeg_decoder`] makes every time it runs, kept
-/// apart so a test can run it against a recorder of its own. The gateway
-/// installs its Prometheus recorder before its report (`server.rs`): a gauge
-/// set before that lands in the no-op recorder and never reaches /metrics,
-/// which is why the gauges are set on every report and not once.
+/// Sets the decoder availability gauges (`smg_mm_turbojpeg_available`, `smg_mm_webp_available`)
+/// on the recorder in force and returns what they read. Kept apart from [`report_jpeg_decoder`]
+/// so a test can run it against a recorder of its own. The gateway installs its Prometheus
+/// recorder before its report (`server.rs`); a gauge set earlier lands in the no-op recorder and
+/// never reaches /metrics, so the gauges are set on every report, not once.
 pub(crate) fn record_decoder_availability() -> (bool, bool) {
     use crate::observability::metrics::Metrics;
     let available = llm_multimodal::jpeg_turbo::turbojpeg_available();
@@ -580,16 +550,15 @@ pub(crate) fn record_decoder_availability() -> (bool, bool) {
     (available, webp)
 }
 
-/// Say once which JPEG and WebP decoders this process has, and publish them:
-/// without libjpeg-turbo the pure-Rust decoder's pixels differ from PIL's by a
-/// few levels, an embedding shift against an engine that decodes with PIL;
-/// without libwebp the WebP fallback is correct but several times slower.
+/// Say once which JPEG and WebP decoders this process has, and publish them: without
+/// libjpeg-turbo the pure-Rust decoder's pixels differ from PIL's by a few levels, an embedding
+/// shift against an engine that decodes with PIL; without libwebp the WebP fallback is correct
+/// but several times slower.
 pub(crate) fn report_jpeg_decoder() {
     static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    // The gauges on every call, the log lines once: a caller that builds the
-    // multimodal components before the start-up installs its recorder would
-    // otherwise consume the once block on the no-op recorder, and the
-    // start-up's own call could set neither gauge.
+    // The gauges on every call, the log lines once: a caller that builds the multimodal
+    // components before start-up installs its recorder would otherwise consume the once block
+    // on the no-op recorder, and start-up's own call could set neither gauge.
     let (available, _webp) = record_decoder_availability();
     ONCE.get_or_init(|| {
         if available {
@@ -619,15 +588,14 @@ pub(crate) fn report_jpeg_decoder() {
     });
 }
 
-/// Apply the operator's TurboJPEG policy to this process. Under `require` a
-/// process whose loader did not find the library does not come up, with the
-/// library and the gauge named, instead of serving the fallback decoder's
-/// pixels behind the one warning above; under `prefer` nothing changes. The
-/// router calls it once at start-up, in every routing mode, before anything
-/// binds (a gRPC router created behind the gateway's try-register would
-/// otherwise log its refusal and the process would start without it), and
-/// again where its components and the worker pipeline are built, for an
-/// embedded or test caller; the line under `require` is said once.
+/// Apply the operator's TurboJPEG policy to this process. Under `require`, a process whose
+/// loader did not find the library does not come up, with the library and the gauge named,
+/// instead of serving the fallback decoder's pixels behind the one warning above; under
+/// `prefer` nothing changes. The router calls it once at start-up, in every routing mode,
+/// before anything binds (a gRPC router created behind the gateway's try-register would
+/// otherwise log its refusal and the process would start without it), and again where its
+/// components and the worker pipeline are built, for an embedded or test caller; the line
+/// under `require` is said once.
 pub(crate) fn enforce_jpeg_decoder_policy(
     policy: llm_multimodal::jpeg_turbo::TurboJpegPolicy,
 ) -> anyhow::Result<()> {

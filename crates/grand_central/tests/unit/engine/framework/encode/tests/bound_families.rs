@@ -32,6 +32,14 @@ fn engine_binds(document: &PolicySpec) -> Option<[bool; 3]> {
     Some(decisions.map(|decision| !unbound(&decision)))
 }
 
+/// A build without the in-process engine refuses admissions.
+fn unlimited() -> RoutingSettings {
+    RoutingSettings {
+        worker_overload_protection: false,
+        ..RoutingSettings::default()
+    }
+}
+
 /// What the document's own rule says of the same three families.
 fn document_binds(document: &PolicySpec) -> [bool; 3] {
     [PlanName::Single, PlanName::PdPair, PlanName::Epd].map(|family| document.binds(family))
@@ -101,7 +109,7 @@ fn a_document_binds_the_families_the_engine_finds_a_binding_for() {
                         policy: main.clone(),
                         connection_mode,
                         enable_igw,
-                        ..RoutingSettings::default()
+                        ..unlimited()
                     };
                     let row = format!("{name}, {mode:?}, {connection_mode:?}, many {enable_igw}");
                     let document = settings.policy_document();
@@ -130,7 +138,7 @@ fn a_document_binds_the_families_the_engine_finds_a_binding_for() {
             mode: unnamed_hashed(),
             policy: unsaid.clone(),
             enable_igw,
-            ..RoutingSettings::default()
+            ..unlimited()
         };
         let document = settings.policy_document().expect("the pair's own document");
         assert_eq!(document_binds(&document), [false, true, false]);
@@ -153,28 +161,29 @@ fn a_document_binds_the_families_the_engine_finds_a_binding_for() {
 fn a_binding_narrowed_by_a_request_fact_does_not_end_the_walk() {
     use crate::stages::registry::StageRegistry;
 
-    let ahead_of_a_pair = |narrowed: &str| -> PolicySpec {
+    let ahead_of_a_pair = |narrowed: &str, labels: &str| -> PolicySpec {
         let text = format!(
             r#"{{"apiVersion":"smg.policy/v1",
                 "view":{{"labels":["tier=gold"]}},
+                "tenants":{{"acme":{{}}}},
                 "profiles":{{"turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
                 "bindings":[
-                  {{"match":{{"model":"*"{narrowed}}},"profile":"turns"}},
+                  {{"match":{{"model":"*"{narrowed}}}{labels},"profile":"turns"}},
                   {{"match":{{"model":"*"}},"plan":"pd-pair",
-                    "profiles":{{"prefill":"turns","decode":"turns"}}}}]}}"#
+                    "profile":{{"prefill":"turns","decode":"turns"}}}}]}}"#
         );
         serde_json::from_str(&text).expect("a well-formed document")
     };
-    let by_tenant = ahead_of_a_pair(r#","tenant":"acme""#);
+    let by_tenant = ahead_of_a_pair(r#","tenant":"acme""#, "");
     assert_eq!(document_binds(&by_tenant), [true, true, false]);
     let catalog = StageRegistry::builtin().holding_labels();
-    for narrowed in ["", r#","labels":["tier=gold"]"#] {
-        let document = ahead_of_a_pair(narrowed);
+    for labels in ["", r#","labels":["tier=gold"]"#] {
+        let document = ahead_of_a_pair("", labels);
         let binds = document_binds(&document);
-        assert_eq!(binds, [true, false, false], "{narrowed}");
+        assert_eq!(binds, [true, false, false], "{labels}");
         let engine = document.validate_in(&catalog, &[]);
         let pair = Bed::new().pair(&engine.expect("the document validates"));
-        assert!(unbound(&pair), "{narrowed}: {pair:?}");
+        assert!(unbound(&pair), "{labels}: {pair:?}");
     }
 }
 

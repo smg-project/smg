@@ -512,11 +512,12 @@ impl Bed {
         let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
         if placer == Placer::Engine {
             // The document the row's settings mean, validated by the
-            // function the gateway's start validates its own with.
+            // function the gateway's start validates its own with. A row
+            // states overload by each worker's flag, under no load limit.
             let settings = RouterConfig {
                 policy: PolicyConfig::RoundRobin,
                 worker_overload_shed: row.shed,
-                ..RouterConfig::default()
+                ..RouterConfig::default().unreported()
             };
             let document = settings
                 .policy_document()
@@ -607,6 +608,7 @@ impl Bed {
             requires_media_refs: request.refs.is_some(),
             pipeline: pin,
             hints: request.hints,
+            detail: false,
         });
         let media = MediaDemands {
             media_refs: request.refs.is_some(),
@@ -616,6 +618,7 @@ impl Bed {
             // Hints ride the references a request forwards: one builder
             // states the two ([`hinted`]).
             hints: request.hints,
+            detail: false,
         };
         let context = request
             .window
@@ -643,10 +646,12 @@ impl Bed {
                 None,
                 None,
                 None,
+                None,
                 wire,
                 &[],
                 placement::Stated::nothing,
                 placement::OwnPlacer(self.stage.policy_registry.engine()),
+                None,
                 None,
             ) {
                 Ok(worker) => worker,
@@ -659,6 +664,7 @@ impl Bed {
                         CachePartitionDemand::default(),
                         context,
                         miss,
+                        None,
                     );
                     return refused(refusal).await;
                 }

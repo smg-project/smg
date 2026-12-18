@@ -277,14 +277,16 @@ pub trait VisionPreProcessor: Send + Sync {
 
     /// Preprocess one decoded video clip represented as borrowed RGB frame
     /// buffers. Implementations can override this to avoid materializing
-    /// `DynamicImage` objects after media decode.
+    /// `DynamicImage` objects after media decode. The default refuses the
+    /// clip in the words of the default
+    /// [`preprocess_video`](Self::preprocess_video).
     fn preprocess_video_rgb(
         &self,
         _frames: &[RgbFrameRef<'_>],
         _clip: &VideoClipOptions,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         Err(TransformError::ShapeError(format!(
-            "{} does not support RGB video preprocessing",
+            "{} does not support video preprocessing",
             self.model_name()
         )))
     }

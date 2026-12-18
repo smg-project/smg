@@ -1,24 +1,7 @@
-//! The classic context-window rows: a pool of regular workers, each with
-//! the context window it registered where it registered one, and a list of
-//! requests of an input and a completion budget, a request that scores a
-//! position and a retry on its wire among them. A row holds the gateway's
-//! answer to each request: the workers it may be placed on, or its refusal.
-//!
-//! The rows replay on the hard demands' bed ([`Bed`]). A worker states its
-//! window where the gateway holds a request to one as it selects: on the
-//! gRPC wire. A worker on another wire states none there, and takes a
-//! request of any size. A request states its two bounds as hard demands
-//! ([`Demands`]): what its input needs, one token more than its prompt
-//! where it scores a position, and its completion budget.
-//!
-//! A refusal replays in the gateway's words ([`refusal`]): a pool whose
-//! windows all hold less than the request has words of its own.
-//!
-//! The rows replay a second way ([`Found`]). There each worker is built as
-//! a worker object on its transport, its card stating the window it
-//! registered, and the window it states is the one the crate's own reading
-//! takes of that object ([`facts`]): what a controller states of a worker
-//! it finds.
+//! Replay the gateway's context-window checks during selection of regular workers.
+//! Only gRPC enforces a registered window here. An unstated window imposes no size limit.
+//! Input and completion must each fit separately. Scoring the position after the prompt
+//! requires one extra input token.
 
 use serde::Deserialize;
 use smg_grand_central::{
@@ -33,12 +16,8 @@ use super::demand_bed::{
     self, pool_refusal, wire_of, Answer, Bed, Pooled, Refusal, Replayed, Runtimes, State, Wire,
 };
 
-/// What these rows record, as a sheet's head names it: the window that
-/// holds a request.
 pub const POLICY: &str = "context-window";
 
-/// The transport on which the gateway holds a request to a worker's window
-/// as it selects.
 const BOUND: &str = "grpc";
 
 #[derive(Debug, Deserialize)]
@@ -46,22 +25,16 @@ struct Worker {
     runtime: String,
     transport: String,
     state: State,
-    /// Absent where the worker registered no window.
     window: Option<u32>,
 }
 
 impl Worker {
-    /// The window the worker states for a request's demands: its own on
-    /// the bound wire, and none on another.
     fn window(&self) -> u32 {
         let bound = self.transport == BOUND;
         self.window.filter(|_| bound).unwrap_or(0)
     }
 
-    /// The window the crate's own reading states of the worker: the worker
-    /// is built as a worker object on its transport, with one card that
-    /// states the window it registered, and [`facts`] reads that object
-    /// over no standing row.
+    /// Read the model card as a controller would on discovery, with no standing worker row.
     fn found_window(&self) -> Result<u32, String> {
         let dialed = match self.transport.as_str() {
             "grpc" => ConnectionMode::Grpc,
@@ -85,28 +58,21 @@ impl Worker {
 struct Asked {
     /// Absent on a first attempt, which stays on no wire.
     wire: Option<Wire>,
-    /// The tokens of the request's prompt.
     #[serde(default)]
     input_tokens: u32,
-    /// Whether the request scores the position behind its prompt.
     #[serde(default)]
     scoring_position: bool,
-    /// Absent where the request names no completion budget.
     output_tokens: Option<u32>,
 }
 
 impl Asked {
-    /// The window the request's input needs: its prompt, and one token more
-    /// where it scores the position behind it.
     fn input_window(&self) -> u32 {
         let scored = u32::from(self.scoring_position);
         self.input_tokens.saturating_add(scored)
     }
 }
 
-/// The gateway's words for a shed under `emptied_by`. Windows that all hold
-/// less than the request: its context is too long for the model. Any other
-/// shed is the pool's ([`pool_refusal`]).
+/// The gateway reports an overlong context when the window check eliminates the last candidate.
 fn refusal(reason: ShedReason, emptied_by: &str) -> Refusal {
     if emptied_by == "context-window" {
         Refusal::of(400, "context_length_exceeded")
@@ -140,8 +106,6 @@ impl Replayed for Row {
 }
 
 impl Row {
-    /// The row's answers over workers that each state the window `window`
-    /// reads of them.
     fn replay_by(
         &self,
         window: impl Fn(&Worker) -> Result<u32, String>,
@@ -178,14 +142,11 @@ impl Row {
     }
 }
 
-/// The rows of a sheet replayed: how many, and what did not replay.
 pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     demand_bed::replay_rows::<Row>(text, source, POLICY)
 }
 
-/// A row replayed the second way: its workers state the windows the
-/// crate's own reading takes of their worker objects
-/// ([`Worker::found_window`]).
+/// Check the same answers using windows read from worker objects.
 #[derive(Debug, Deserialize)]
 #[serde(transparent)]
 pub struct Found(Row);
@@ -204,14 +165,11 @@ impl Replayed for Found {
     }
 }
 
-/// [`replay_rows`] the second way ([`Found`]).
 pub fn replay_rows_found(text: &str, source: &str) -> (usize, Vec<String>) {
     demand_bed::replay_rows::<Found>(text, source, POLICY)
 }
 
-/// The recorded sheet, whole: its rows are few. Each runtime's spelling is
-/// replaced by a token: the replay compares the spellings for equality and
-/// reads none, and the tokens keep the spellings' order.
+/// Complete sheet. Runtime tokens preserve name order. Replay compares names only for equality.
 pub const INLINE: &str = r#"{
   "recorded_from": "a4935a5acd15151641b1988e234016a95fd172da",
   "policy": "context-window",

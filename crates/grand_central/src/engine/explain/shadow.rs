@@ -1,6 +1,4 @@
-//! A binding's shadow profile next to a live decision: its outcome, the
-//! part of a request's budget that must be left for it to run, and its
-//! counts.
+//! Shadow outcomes, budget limits and counts alongside live decisions.
 
 #![cfg_attr(
     not(feature = "in-process"),
@@ -14,14 +12,10 @@ use super::super::{
     view::{RequestFacts, WorkerId},
 };
 
-/// How many of a generation's bindings count their shadows in a row of
-/// their own ([`ShadowCount::binding`]). The bindings behind them count in
-/// the last row.
+/// Number of binding rows per generation. See [`ShadowCount::binding`] for overflow.
 pub const SHADOW_ROWS: usize = 16;
 
-/// One decider's counts of its shadows, on lines of their own: a row a
-/// binding by its position in its generation, a count a kind. A table
-/// for each place a shadow is asked ([`ShadowSide`]).
+/// Each decider's table occupies its own cache lines, with counts by side, row and kind.
 #[derive(Debug, Default)]
 #[repr(align(128))]
 pub(crate) struct ShadowCounts([[[AtomicU64; ShadowKind::COUNT]; SHADOW_ROWS]; ShadowSide::COUNT]);
@@ -33,13 +27,8 @@ impl ShadowCounts {
     }
 }
 
-/// The description of the counter family a host publishes an engine's
-/// shadow counts under, `smg_policy_shadow_decisions_total`: a series a
-/// binding's row, a side and a kind ([`ShadowCount`]). A gateway's metrics
-/// endpoint and a controller's publish this one family. Its labels' texts
-/// are the engine's ([`ShadowSide::as_str`], [`ShadowKind::as_str`]), and
-/// so is this text, which names them. A controller's build alone reads it
-/// here yet: a gateway's endpoint still writes the text itself.
+/// Keep `smg_policy_shadow_decisions_total` help and labels in sync with the gateway's
+/// separate text and the engine's `ShadowSide::as_str` and `ShadowKind::as_str`.
 #[cfg(feature = "controller")]
 pub(crate) const POLICY_SHADOW_DECISIONS_HELP: &str = "Shadow decisions of Grand Central beside \
     live ones, by the binding's place in the policy document from 0 (15 stands for every binding \
@@ -47,12 +36,8 @@ pub(crate) const POLICY_SHADOW_DECISIONS_HELP: &str = "Shadow decisions of Grand
     decode-again) and by kind (agreed, other-target, other-outcome, skipped); a shadow that \
     panicked is not counted";
 
-/// An engine's shadow counts as a host last read them
-/// (`Loaded::shadow_growth`): the number of the document they were read
-/// under, and each count as it stood then, by side, row and kind. A host
-/// that shows the counts as series that only rise keeps one of these for
-/// the engine's life, under the lock of its scrape. It starts with no
-/// count read.
+/// For monotonic series, keep one initially empty record per engine for its lifetime.
+/// Hold the scrape lock across updates (`Loaded::shadow_growth`).
 #[derive(Debug, Default)]
 pub(crate) struct ShadowsRead {
     document: u64,
@@ -60,9 +45,8 @@ pub(crate) struct ShadowsRead {
 }
 
 impl ShadowsRead {
-    /// Starts the record again where `document` is not the number it was
-    /// last read under. A document put in force later starts its counts at
-    /// zero, so each of its counts is growth whole.
+    /// Select the document before counting growth. A new document starts at zero, so its
+    /// first counts are all growth.
     pub(crate) fn under(&mut self, document: u64) {
         if self.document != document {
             self.document = document;
@@ -70,9 +54,8 @@ impl ShadowsRead {
         }
     }
 
-    /// What `count` grew by since the read before, of the document named
-    /// last ([`Self::under`]). The record keeps the count as read now. A
-    /// count that reads under its last read grew by nothing.
+    /// Growth since the last read for the document selected by [`Self::under`].
+    /// A lower count contributes zero and becomes the next baseline.
     pub(crate) fn grew(&mut self, count: ShadowCount) -> u64 {
         let row = (count.binding as usize).min(SHADOW_ROWS - 1);
         let last = &mut self.counts[count.side.index()][row][count.kind.index()];
@@ -82,36 +65,28 @@ impl ShadowsRead {
     }
 }
 
-/// Where a shadow is asked: the table it is counted in, and the side a
-/// host shows its counts by.
+/// The shadow's position in the live decision determines its table and metric label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ShadowSide {
-    /// Beside a single request's decision.
     Single,
     /// Beside the prefill side of a pair, at the pair's first decision.
     Prefill,
     /// Beside the decode side of a pair, at the pair's first decision.
     Decode,
-    /// Beside a decode decided after its prefill, at that second
-    /// decision. A first decision that asked its decode side counted it
-    /// beside the decode it named first: the two are never one count.
+    /// Decode decided again after prefill. Count separately even if the first decision
+    /// also asked the decode shadow.
     DecodeAgain,
 }
 
 impl ShadowSide {
-    /// How many sides there are: the tables of a decider's counts, and
-    /// the width of a row's word of which sides it counts by.
+    /// Each row reserves one position per side.
     pub(crate) const COUNT: usize = 4;
 
-    /// Every side, in the order of its place: the order a host is told a
-    /// binding's counts.
+    /// Report a binding's counts in index order.
     pub(crate) const ALL: [Self; Self::COUNT] =
         [Self::Single, Self::Prefill, Self::Decode, Self::DecodeAgain];
 
-    /// The side's place among the sides, under [`Self::COUNT`]. Every side
-    /// is named here: one added to the enum does not build until it takes
-    /// a place.
     pub(crate) const fn index(self) -> usize {
         match self {
             Self::Single => 0,
@@ -121,8 +96,6 @@ impl ShadowSide {
         }
     }
 
-    /// Where the shadow of `side` of a pair is asked at the pair's first
-    /// decision.
     pub(crate) const fn of_pair(side: PairSide) -> Self {
         match side {
             PairSide::Prefill => Self::Prefill,
@@ -130,7 +103,6 @@ impl ShadowSide {
         }
     }
 
-    /// The side's label.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -142,32 +114,24 @@ impl ShadowSide {
     }
 }
 
-/// One count of an engine's shadow decisions, as a host is told it
-/// (`InProcess::shadow_counts`).
+/// One shadow count as reported by `InProcess::shadow_counts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ShadowCount {
-    /// The row of the binding the shadow is of: the binding's position in
-    /// its document, from 0. Every binding from the last row on is told as
-    /// that row, [`SHADOW_ROWS`] less one.
+    /// Zero-based binding position in the document, capped at [`SHADOW_ROWS`] minus one.
+    /// The last row combines all bindings from that position onward.
     pub binding: u32,
-    /// Where the shadow was asked.
     pub side: ShadowSide,
-    /// How the shadow's decision stood beside the live one.
     pub kind: ShadowKind,
     /// How many shadow decisions the engine counted so, under its document.
     pub count: u64,
 }
 
-/// What a request's budget must still hold at the end of its live
-/// decision for its shadow to be asked. A shadow asked with less could
-/// take a served answer past its budget, where the decider's last read
-/// refuses it.
+/// Minimum remaining budget to ask a shadow after a live decision with a stated budget.
+/// With less, a shadow could make the controller refuse a late answer at its final check.
 pub(crate) const SHADOW_FLOOR: Duration = Duration::from_millis(1);
 
-/// What a request's own budget holds, as its host states it, for the
-/// floor a shadow is held to ([`SHADOW_FLOOR`]): a request that states
-/// none has no floor to hold.
+/// A request with no stated budget is exempt from [`SHADOW_FLOOR`].
 pub(crate) fn budget_left(facts: &RequestFacts<'_>) -> Duration {
     match facts.budget_micros {
         0 => Duration::MAX,
@@ -175,19 +139,16 @@ pub(crate) fn budget_left(facts: &RequestFacts<'_>) -> Duration {
     }
 }
 
-/// What a decision's shadow said beside it, where one was due.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Shadowed {
     /// The position of the request's binding in its generation.
     pub(crate) binding: u32,
-    /// The shadow's decision beside the live one, and
-    /// [`ShadowKind::Skipped`] where the shadow was due and not asked.
+    /// Use [`ShadowKind::Skipped`] when a shadow was due but was not asked.
     pub(crate) kind: ShadowKind,
     /// The first target of the shadow's pick.
     pub(crate) first: Option<WorkerId>,
 }
 
-/// What became of a decision's shadow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Shadow {
     /// None was due: the request's binding asks none, or the door made

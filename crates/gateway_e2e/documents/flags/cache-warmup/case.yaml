@@ -1,0 +1,13 @@
+kind: printed
+flags:
+  - --policy
+  - cache_aware
+  - --worker-warmup-secs
+  - "45"
+  - --selection-temperature
+  - "0.25"
+  - --cache-threshold
+  - "0.5"
+  - --balance-prefix-margin-tokens
+  - "64"
+expected: spec.yaml

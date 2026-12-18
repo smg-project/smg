@@ -36,52 +36,17 @@ use crate::{
 pub(crate) type Lends<'a> = &'a dyn Fn(u16) -> Option<(&'a dyn LentRing, &'a [u64])>;
 
 /// [`super::decide`] for a request whose binding names a shadow profile:
-/// the live decision, and the shadow's outcome. `shadow` is what the engine
-/// says of the binding ([`Engine::shadow_for`]): its position, and how its
-/// shadow profile reads the affinity rows the live decision is handed; and
-/// what the request lends that profile alone ([`Lends`]).
-///
-/// Every worker's record is written, once ([`PoolRecords::write`]), for the
-/// two decisions: the shadow profile reads the pool, so a live profile that
-/// draws is not handed the drawn workers' records alone. Its draw is made
-/// over the whole write, which gives the pick the short write gives.
-///
-/// A standing veto stated beside the records is written into them where
-/// the live profile or the shadow profile shows its rows to a plugin, as
-/// [`super::decide`] writes it ([`super::vetoes::written`]). Both
-/// decisions then read the same records under the same constraints.
-///
-/// A shadow profile is not run in three cases, and its decision is counted
-/// as skipped ([`ShadowKind::Skipped`]). A request with less than
-/// [`SHADOW_FLOOR`] of its stated budget left keeps that for its answer.
-/// A shadow profile that shows its rows to a plugin waits for the plugin's
-/// answer: the engine asks it only of a request that has the plugins'
-/// frames left beside that floor ([`Engine::shadow`]), and it is stated
-/// here what the request has left behind its live decision
-/// ([`left_behind`]). A shadow the engine declines for its frames is
-/// counted as skipped too ([`ShadowKind::of`]).
-/// And the affinity rows the live decision was handed are not the shadow
-/// profile's where that profile would be handed others: rows of another
-/// warm-up ruling or another record ([`ShadowRows::Apart`]), or rows of
-/// its own ([`ShadowRows::Own`]), which no caller builds for a shadow
-/// here. A caller states the last for one request too: a head of a lent
-/// placement map stands by the live profile's test, and a shadow profile
-/// not known to be held to that test would be named rows of its own
-/// (`in_process::with_shadow`). A shadow profile that reads no affinity
-/// column runs without the rows named for the live one
-/// ([`ShadowRows::Unnamed`]).
-///
-/// A shadow profile that reads a ring beside a live profile that reads
-/// none is stated its own place on the ring the request is lent
-/// ([`Engine::shadow_ring_profile`]). It is stated here, inside the
-/// shadow's run: behind the live decision, behind the floor, and under the
-/// catch, so a lender that panics is the shadow's fault.
-///
-/// A shadow profile that panics is caught here: the live decision stands
-/// as decided. The thread's buffers are kept, as behind a live decision
-/// that panics: each entry writes the scratch it reads, and the keeping
-/// entry forgets the kept session reading first. The word on a trace's
-/// best rows alone is shared: the live decision's stands for its shadow.
+/// the live decision, then the shadow's outcome. `shadow` is the binding's
+/// position and rows word ([`Engine::shadow_for`]) and its [`Lends`].
+/// Every worker's record is written once, for both decisions; a live draw
+/// over it gives the pick a short write gives. A standing veto is written in
+/// where a profile shows its rows to a plugin ([`super::vetoes::written`]).
+/// The shadow is [`ShadowKind::Skipped`] under [`SHADOW_FLOOR`] of budget
+/// left, under [`ShadowRows::Own`] or [`ShadowRows::Apart`], or declined for
+/// its frames ([`ShadowKind::of`]). A panic in its run, a lender's included,
+/// is caught: the live decision stands; the buffers are kept, as each entry
+/// writes the scratch it reads and the keeping entry first forgets the kept
+/// session reading. The shadow reads the live decision's best-rows word.
 pub(crate) fn decide(
     engine: &Engine,
     pool: &PoolRecords,
@@ -96,10 +61,37 @@ pub(crate) fn decide(
     // rows to a plugin: out of line, so the road of every other request
     // holds neither.
     if cx.stalled.is_empty() && !shadow.1.shown() {
-        decide_as::<false>(engine, pool, workers, live, facts, cx, shadow)
+        decide_as::<false, false>(engine, pool, workers, live, facts, cx, shadow)
     } else {
         decide_apart(engine, pool, workers, live, facts, cx, shadow)
     }
+}
+
+/// [`decide`] where only the live decision finds the binding: under a
+/// document that matches by a fact of the request, a binding its model's
+/// requests can take names a shadow ([`Engine::SHADOW_BY_REQUEST`]). The
+/// live decision keeps the place of a binding whose own profile decided
+/// ([`Engine::decide_keeping_by_request`]); that binding's shadow word is
+/// read there ([`Engine::shadow_found`]) and its shadow decides as under
+/// [`decide`] ([`Engine::shadow_kept`]), so the binding is found once.
+///
+/// No shadow is due where the binding names none, its canary took the
+/// request, or no binding took it; every record is written regardless. The
+/// document's check refuses a shadow that reads who holds a prompt beside
+/// such a match, so none is named rows of its own. `lends` is as for [`decide`].
+pub(crate) fn decide_by_request(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+    cx: &Constraints<'_>,
+    lends: Lends<'_>,
+) -> (Decision, Shadow) {
+    facts.now_micros = live.now_micros;
+    // The binding and its word are the live decision's to find.
+    let unfound = (u32::MAX, ShadowRows::Apart, lends);
+    decide_as::<true, true>(engine, pool, workers, live, facts, cx, unfound)
 }
 
 /// [`decide`] under a standing veto stated beside the records, or for a
@@ -116,15 +108,16 @@ fn decide_apart(
     cx: &Constraints<'_>,
     shadow: (u32, ShadowRows, Lends<'_>),
 ) -> (Decision, Shadow) {
-    decide_as::<true>(engine, pool, workers, live, facts, cx, shadow)
+    decide_as::<true, false>(engine, pool, workers, live, facts, cx, shadow)
 }
 
-/// The body of [`decide`]. `APART` is the decision under a veto to write
-/// or beside a shadow profile that shows its rows ([`decide_apart`]): it
-/// holds the write and the clock read of that shadow, and the decision of
-/// every other request holds neither. In line in each of the two.
+/// The body of [`decide`]. `APART` holds the veto write and the clock read
+/// of a shadow that shows its rows ([`decide_apart`]); the decision of every
+/// other request holds neither. `FOUND` reads the binding's place and its
+/// shadow's word behind the live decision ([`decide_by_request`]), in place
+/// of the first two fields of `shadow`.
 #[inline(always)]
-fn decide_as<const APART: bool>(
+fn decide_as<const APART: bool, const FOUND: bool>(
     engine: &Engine,
     pool: &PoolRecords,
     workers: &[Arc<dyn Worker>],
@@ -134,13 +127,6 @@ fn decide_as<const APART: bool>(
     shadow: (u32, ShadowRows, Lends<'_>),
 ) -> (Decision, Shadow) {
     let (binding, reads, lends) = shadow;
-    let counted = move |kind, first| {
-        Shadow::Said(Shadowed {
-            binding,
-            kind,
-            first,
-        })
-    };
     // The closure takes its captures by value, as [`super::decide`]'s does:
     // a borrow of one would be the address of this body's own copy of it.
     with_buffers(move |buffers: &mut Buffers| {
@@ -155,7 +141,7 @@ fn decide_as<const APART: bool>(
         } = buffers;
         let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
         if engine.turns_a_set() {
-            scratch.whole(pool.whole_rows(rows));
+            pool.say_whole(rows, scratch);
         }
         let written;
         let cx = if !APART || cx.stalled.is_empty() {
@@ -164,7 +150,28 @@ fn decide_as<const APART: bool>(
             written = super::vetoes::written(engine, facts.model, facts.phase, rows, cx);
             &written
         };
-        let decided = engine.decide_keeping(facts, &pool_facts, rows, cx, scratch);
+        let decided = if FOUND {
+            engine.decide_keeping_by_request(facts, &pool_facts, rows, cx, scratch)
+        } else {
+            engine.decide_keeping(facts, &pool_facts, rows, cx, scratch)
+        };
+        // Behind a decision that found its binding, the shadow is the one
+        // of the binding at the place it kept.
+        let (binding, reads) = if FOUND {
+            match engine.shadow_found(scratch) {
+                Some(found) => found,
+                None => return (decided, Shadow::NotDue),
+            }
+        } else {
+            (binding, reads)
+        };
+        let counted = move |kind, first| {
+            Shadow::Said(Shadowed {
+                binding,
+                kind,
+                first,
+            })
+        };
         let left = budget_left(facts);
         // A shadow profile that shows its rows to a plugin waits for an
         // answer. It is stated what the request has left behind the live
@@ -190,7 +197,14 @@ fn decide_as<const APART: bool>(
             ShadowRows::Sides => return (decided, Shadow::NotDue),
         };
         let ran = catch_unwind(AssertUnwindSafe(|| {
-            let lent = engine.shadow_ring_profile(binding, facts, rows);
+            // The engine's word first: under a document none of whose
+            // single bindings names a shadow on a ring, the shadow looks
+            // up no binding to learn that it is stated no place.
+            let lent = if engine.names_a_shadow_on_a_ring() {
+                engine.shadow_ring_profile(binding, facts, rows)
+            } else {
+                None
+            };
             let stated;
             let facts = match lent.and_then(lends) {
                 Some((ring, places)) => {
@@ -203,6 +217,8 @@ fn decide_as<const APART: bool>(
                 }
                 None => facts,
             };
+            // Behind a decision that kept its binding's place the shadow
+            // reads its binding there, and looks none up.
             if reads == ShadowRows::Unnamed {
                 // A profile that reads no affinity column is named no row,
                 // live or as a shadow: the names would turn its pick to a
@@ -211,7 +227,13 @@ fn decide_as<const APART: bool>(
                     named: None,
                     ..*facts
                 };
-                engine.shadow(&unnamed, &pool_facts, rows, cx, scratch)
+                if FOUND {
+                    engine.shadow_kept(&unnamed, &pool_facts, rows, cx, scratch)
+                } else {
+                    engine.shadow(&unnamed, &pool_facts, rows, cx, scratch)
+                }
+            } else if FOUND {
+                engine.shadow_kept(facts, &pool_facts, rows, cx, scratch)
             } else {
                 engine.shadow(facts, &pool_facts, rows, cx, scratch)
             }
@@ -236,20 +258,16 @@ fn decide_as<const APART: bool>(
     })
 }
 
-/// `facts` as a shadow profile that shows its rows to a plugin is stated
-/// them ([`ShadowRows::SameShown`], [`ShadowRows::UnnamedShown`], and a
-/// pair's side of that kind): with what the request has left behind its
-/// live decision, whose instant on `clock` is `decided_micros`.
+/// `facts` for a shadow profile that shows its rows to a plugin
+/// ([`ShadowRows::SameShown`], [`ShadowRows::UnnamedShown`], and a pair's
+/// side of that kind), with the budget the request has left behind its live
+/// decision, whose instant on `clock` is `decided_micros`.
 ///
 /// The engine asks such a shadow only of a request that has its plugins'
-/// frames left, by the budget it is handed ([`Engine::shadow`]). The budget
-/// a request came with is the time it had at its host's receipt, and a live
-/// decision that waited on a plugin of its own spent a part of it. So the
-/// time since the decision's instant is read here, on the decision's own
-/// clock, and the shadow is handed the rest: none left reads as none.
-///
-/// One clock read, for a shadow of this kind alone. Cold and out of line: a
-/// shadow profile that shows its rows to no plugin never comes here.
+/// frames left by this budget ([`Engine::shadow`]). The stated budget is the
+/// time at the host's receipt, and a live decision that waited on a plugin
+/// spent part of it, so the time since the decision's instant is read on its
+/// own clock and taken off: none left reads as none.
 #[cold]
 #[inline(never)]
 pub(crate) fn left_behind<'a>(

@@ -1,0 +1,13 @@
+# A request of 1000 prompt tokens or fewer uses the profile short; every
+# other request uses long.
+apiVersion: smg.policy/v1
+profiles:
+  short:
+    pick: round-robin
+  long:
+    pick: round-robin
+bindings:
+  - match: { model: "*", prompt_tokens: { max: 1000 } }
+    profile: short
+  - match: { model: "*" }
+    profile: long

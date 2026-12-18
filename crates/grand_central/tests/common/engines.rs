@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mock_worker::config::Config;
+use mock_worker::{config::Config, grpc};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinSet};
 
 use crate::net::loopback;
@@ -34,36 +34,33 @@ pub async fn mock_engine(ranks: u16) -> Result<(SocketAddr, oneshot::Sender<()>)
     serve(ranks, true).await
 }
 
-/// [`mock_engine`] for an engine that serves no stream of its load records,
-/// the mock worker out of its realistic mode: a host reads its load by its
-/// poll alone, at every tick.
+/// A worker that refuses subscriptions so the host must poll it.
 pub async fn polled_engine(
     ranks: u16,
 ) -> Result<(SocketAddr, oneshot::Sender<()>), std::io::Error> {
     serve(ranks, false).await
 }
 
-/// Serves the engine of [`engine_config`], in the mock worker's realistic
-/// mode or out of it.
 async fn serve(
     ranks: u16,
-    realistic: bool,
+    streams_load: bool,
 ) -> Result<(SocketAddr, oneshot::Sender<()>), std::io::Error> {
     let listener = TcpListener::bind(loopback()).await?;
     let addr = listener.local_addr()?;
-    let cfg = Arc::new(Config {
-        realistic,
-        ..engine_config(addr.port(), ranks)
-    });
+    // A port handed out again keeps a finished engine's overrides, its
+    // count of load polls among them.
+    mock_worker::overrides::fresh_for_port(addr.port());
+    let cfg = Arc::new(engine_config(addr.port(), ranks));
     let (stop, stopped) = oneshot::channel();
     let mut served = JoinSet::new();
-    served.spawn(mock_worker::grpc::serve_with_listener_until(
-        cfg,
-        listener,
-        async move {
-            let _ = stopped.await;
-        },
-    ));
+    let shutdown = async move {
+        let _ = stopped.await;
+    };
+    if streams_load {
+        served.spawn(grpc::serve_with_listener_until(cfg, listener, shutdown));
+    } else {
+        served.spawn(grpc::serve_polled_until(cfg, listener, shutdown));
+    }
     served.detach_all();
     Ok((addr, stop))
 }

@@ -93,32 +93,10 @@ fn test_priority_header_constant() {
     assert_eq!(PRIORITY_HEADER, "x-smg-priority");
 }
 
-/// A class's band is a hundred for each class from `default`, the numbers
-/// the plugin contract names for a request's priority: the number a policy
-/// spec's `match.priority` names it by.
+/// A class's band is a hundred for each class from `default`: the numbers
+/// of a policy spec's unwritten priority table, and what the gateway writes
+/// for a tenant's cap in the spec it builds.
 #[test]
 fn test_band_counts_from_default() {
     assert_eq!(Class::ALL.map(Class::band), [-100, 0, 100, 200]);
-}
-
-/// The admitted class is the header's class under the tenant's highest. A
-/// request with no header asks for `default`, an unknown word is
-/// `default`'s, and no header lifts a request over its tenant's clamp.
-#[test]
-fn test_admitted_is_the_headers_class_under_the_clamp() {
-    for (header, max_class, admitted) in [
-        (None, Class::System, Class::Default),
-        (None, Class::Bulk, Class::Bulk),
-        (Some("system"), Class::System, Class::System),
-        (Some("system"), Class::Default, Class::Default),
-        (Some(" Interactive "), Class::System, Class::Interactive),
-        (Some("bulk"), Class::Interactive, Class::Bulk),
-        (Some("urgent"), Class::System, Class::Default),
-    ] {
-        assert_eq!(
-            Class::admitted(header, max_class),
-            admitted,
-            "{header:?} under {max_class:?}"
-        );
-    }
 }

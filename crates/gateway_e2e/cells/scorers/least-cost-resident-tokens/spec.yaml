@@ -1,0 +1,30 @@
+# Cost is the tokens a worker reports resident in its KV cache.
+# The setup binding's admission refuses nothing: its load limit shows the
+# running counts the engine has read, and it rotates over the workers so each
+# takes one setup request.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-setup]
+  max_report_age_ms: 5000
+profiles:
+  default:
+    filter: [healthy]
+    score:
+      - least-cost:
+          terms: { load.resident_tokens: 1 }
+          unreported: missing-as-zero
+    pick: best
+  setup:
+    pick: round-robin
+admissions:
+  setup:
+    load_limits:
+      single:
+        - limit: 64
+          metrics: [{ name: load.running }]
+bindings:
+  - match: { model: "*", header: { name: x-setup, values: ["on"] } }
+    profile: setup
+    admission: setup
+  - match: { model: "*" }
+    profile: default

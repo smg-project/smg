@@ -1,0 +1,18 @@
+# Requests of 100 prompt tokens or more and at most 500 uncached tokens use
+# the profile both; every other request uses rest. The spec keeps no index
+# of cache events, so no worker is known to hold any prefix: a request's
+# uncached tokens are its whole prompt.
+apiVersion: smg.policy/v1
+profiles:
+  both:
+    pick: round-robin
+  rest:
+    pick: round-robin
+bindings:
+  - match:
+      model: "*"
+      prompt_tokens: { min: 100 }
+      uncached_tokens: { max: 500 }
+    profile: both
+  - match: { model: "*" }
+    profile: rest

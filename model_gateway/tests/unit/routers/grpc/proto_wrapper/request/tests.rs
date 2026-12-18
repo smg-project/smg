@@ -426,6 +426,49 @@ fn split_prepared_leaves_a_pair_of_another_wire_as_it_stands() {
     }
 }
 
+/// The decode side of a prepared pair is cloned without the prompt its split
+/// clears: the ids and the text stay on the prefill side alone, and the split
+/// pair puts the bytes of a pair cloned whole on its wire. A request without
+/// a control, or of another wire, is cloned as `clone_without_mm_pixels`
+/// clones it.
+#[test]
+fn a_prepared_decode_side_is_cloned_without_the_prompt_its_split_clears() {
+    let prompted = |mut request: sglang::GenerateRequest| {
+        request.tokenized = Some(sglang::TokenizedInput {
+            original_text: "Hello world".into(),
+            input_ids: vec![1, 2, 3],
+        });
+        ProtoGenerateRequest::Sglang(Box::new(request))
+    };
+    let tokens = |request: &ProtoGenerateRequest| sglang_of(request).tokenized.clone();
+
+    let mut prefill = prompted(prepared_request(90_000));
+    let mut whole = prefill.clone_without_mm_pixels();
+    let mut decode = prefill.clone_without_mm_pixels_or_prepared_prompt();
+    assert_eq!(tokens(&decode), Some(sglang::TokenizedInput::default()));
+    assert_eq!(tokens(&prefill), tokens(&whole));
+    let mut prefill_of_whole = prefill.clone();
+    ProtoGenerateRequest::split_prepared(&mut prefill, &mut decode).unwrap();
+    ProtoGenerateRequest::split_prepared(&mut prefill_of_whole, &mut whole).unwrap();
+    assert_eq!(
+        (wire_bytes(&prefill), wire_bytes(&decode)),
+        (wire_bytes(&prefill_of_whole), wire_bytes(&whole))
+    );
+
+    let mut plain = prompted(sglang::GenerateRequest::default());
+    assert_eq!(
+        wire_bytes(&plain.clone_without_mm_pixels_or_prepared_prompt()),
+        wire_bytes(&plain.clone_without_mm_pixels())
+    );
+    assert_eq!(tokens(&plain).unwrap().input_ids, [1, 2, 3]);
+    for mut other in requests_of_the_other_wires() {
+        assert_eq!(
+            wire_bytes(&other.clone_without_mm_pixels_or_prepared_prompt()),
+            wire_bytes(&other.clone_without_mm_pixels())
+        );
+    }
+}
+
 /// A request of another wire carries no prepared control: the attach lays
 /// nothing on it and refuses nothing, where the SGLang wire refuses the same
 /// call for a deadline that has passed.
@@ -448,4 +491,72 @@ fn attach_prepared_layout_lays_nothing_on_another_wire() {
         (tonic::Code::DeadlineExceeded, "prepared request expired")
     );
     assert!(sglang_of(&decode).prepared_input.is_empty());
+}
+
+/// One request of each wire that carries the request's stops: `stop` the
+/// string stops, and the stop id 7.
+fn stopping_wires(stop: &[&str]) -> [ProtoGenerateRequest; 5] {
+    let stop: Vec<String> = stop.iter().map(|stop| (*stop).to_string()).collect();
+    let stop_token_ids = vec![7];
+    [
+        ProtoGenerateRequest::Sglang(Box::new(sglang::GenerateRequest {
+            sampling_params: Some(sglang::SamplingParams {
+                stop: stop.clone(),
+                stop_token_ids: stop_token_ids.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+        ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+            sampling_params: Some(vllm::SamplingParams {
+                stop: stop.clone(),
+                stop_token_ids: stop_token_ids.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+        ProtoGenerateRequest::Trtllm(Box::new(trtllm::GenerateRequest {
+            stop: stop.clone(),
+            stop_token_ids: stop_token_ids.clone(),
+            ..Default::default()
+        })),
+        ProtoGenerateRequest::TokenSpeed(Box::new(tokenspeed::GenerateRequest {
+            sampling_params: Some(tokenspeed::SamplingParams {
+                stop,
+                stop_token_ids: stop_token_ids.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+        ProtoGenerateRequest::Mlx(Box::new(mlx::GenerateRequest {
+            sampling_params: Some(mlx::SamplingParams {
+                stop_token_ids,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    ]
+}
+
+/// Taking the string stops off a request hands back every one it carried and
+/// leaves the request as one built without them, byte for byte, on every
+/// wire: the stop ids stay. MLX's message carries no string stop and hands
+/// back none.
+#[test]
+fn taking_the_string_stops_leaves_the_request_as_one_built_without_them() {
+    let carried = ["STOP", "END"];
+    for (mut request, bare) in stopping_wires(&carried)
+        .into_iter()
+        .zip(stopping_wires(&[]))
+    {
+        let carries = !matches!(request, ProtoGenerateRequest::Mlx(_));
+        let expected: &[&str] = if carries { &carried } else { &[] };
+        assert_eq!(request.take_stop_strings(), expected, "every string stop");
+        assert_eq!(
+            wire_bytes(&request),
+            wire_bytes(&bare),
+            "the stop ids stay, the strings go"
+        );
+        assert!(request.take_stop_strings().is_empty(), "none is left");
+    }
 }

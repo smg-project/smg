@@ -107,7 +107,7 @@ impl Filter for NotOverloaded {
     }
 }
 
-/// The prefill capacity window has a slot (a host-supplied bit).
+/// The worker has room under its role limits and a slot in the host window.
 #[derive(Debug)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct HasCapacity;
@@ -126,8 +126,8 @@ impl Filter for HasCapacity {
         true
     }
 
-    fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
-        c.has_capacity
+    fn keep(&self, facts: &RequestFacts<'_>, c: &Candidate, cx: &Constraints<'_>) -> bool {
+        c.has_capacity && NotOverloaded.keep(facts, c, cx)
     }
 }
 
@@ -775,7 +775,7 @@ impl RowTests {
             } else if filter.is::<NotOverloaded>() {
                 Self::NOT_OVERLOADED
             } else if filter.is::<HasCapacity>() {
-                Self::HAS_CAPACITY
+                Self::HAS_CAPACITY | Self::NOT_OVERLOADED
             } else if filter.is::<HasRoom>() {
                 Self::HAS_ROOM
             } else if filter.is::<NotTried>() {

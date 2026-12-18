@@ -116,10 +116,19 @@ fn test_wasm_instantiation_performance_threshold() {
 
 /// A task as a call queues it, and the receiver its caller waits on.
 fn queued_task() -> (WasmTask, oneshot::Receiver<Result<WasmComponentOutput>>) {
+    component_task([0; 32], Vec::new())
+}
+
+/// A task of the component under `sha256_hash`, compiled from `wasm_bytes` where the worker
+/// holds none under that key, and the receiver its caller waits on.
+fn component_task(
+    sha256_hash: [u8; 32],
+    wasm_bytes: Vec<u8>,
+) -> (WasmTask, oneshot::Receiver<Result<WasmComponentOutput>>) {
     let (response, answer) = oneshot::channel();
     let task = WasmTask::ExecuteComponent {
-        sha256_hash: [0; 32],
-        wasm_bytes: Arc::new(Vec::new()),
+        sha256_hash,
+        wasm_bytes: Arc::new(wasm_bytes),
         attach_point: WasmModuleAttachPoint::Middleware(MiddlewareAttachPoint::OnResponse),
         input: WasmComponentInput::MiddlewareResponse(Response {
             status: 200,
@@ -163,4 +172,42 @@ fn only_the_last_worker_to_leave_closes_the_pool_and_drops_its_queue() {
     assert_eq!(receiver.len(), 0);
     assert!(matches!(answer.try_recv(), Err(TryRecvError::Closed)));
     assert!(matches!(later_answer.try_recv(), Err(TryRecvError::Closed)));
+}
+
+/// The smallest component: its preamble alone. It compiles, and it exports no world.
+const EMPTY_COMPONENT: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+
+#[tokio::test]
+async fn a_task_whose_caller_stopped_waiting_is_not_run() {
+    // A worker keeps the component a task compiles under the key of that task, so a later task
+    // that names the key with no bytes gets past compiling only where an earlier task with that
+    // key ran. One such probe a key counts the tasks that ran with no caller left.
+    let keys = [[1; 32], [2; 32], [3; 32]];
+    let (sender, receiver) = async_channel::unbounded();
+    for key in keys {
+        let (task, answer) = component_task(key, EMPTY_COMPONENT.to_vec());
+        drop(answer);
+        assert!(sender.try_send(task).is_ok());
+    }
+    let mut probes = Vec::new();
+    for key in keys {
+        let (task, answer) = component_task(key, Vec::new());
+        assert!(sender.try_send(task).is_ok());
+        probes.push(answer);
+    }
+    // No sender is left: the worker leaves once it has taken every queued task.
+    drop(sender);
+    WasmThreadPool::worker_loop(0, receiver, WasmRuntimeConfig::default()).await;
+
+    let mut ran_with_no_caller = 0;
+    for probe in probes {
+        let answer = probe.await.expect("a caller that waits is answered");
+        if !matches!(
+            answer,
+            Err(WasmError::Runtime(WasmRuntimeError::CompileFailed(_)))
+        ) {
+            ran_with_no_caller += 1;
+        }
+    }
+    assert_eq!(ran_with_no_caller, 0);
 }

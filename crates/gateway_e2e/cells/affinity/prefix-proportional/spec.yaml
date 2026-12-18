@@ -1,0 +1,40 @@
+# Three gRPC workers: `a` holds 10 blocks (deepest, heavily loaded), `b` holds
+# 8 blocks (runner-up, lightly loaded), `c` holds none (idle). Under equal
+# weights for prefix-affinity and least-load, proportional scoring lifts `b`
+# from 0.5 to 0.9 so `b` beats `c`; without it, `b` and `c` tie at 0.5 and
+# idle `c` wins.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin, x-setup]
+  labels: [max_context_length=65536, max_context_length=49152]
+  max_report_age_ms: 5000
+profiles:
+  cache:
+    filter: [healthy]
+    score:
+      - prefix-affinity: { weight: 1, proportional: true, source: index }
+      - least-load: { weight: 1 }
+    pick: best
+  pinned:
+    filter: [healthy]
+    pick: round-robin
+  setup:
+    pick: round-robin
+admissions:
+  setup:
+    load_limits:
+      single:
+        - limit: 64
+          metrics: [{ name: load.running }]
+bindings:
+  - match: { model: "*", header: { name: x-setup, values: ["on"] } }
+    profile: setup
+    admission: setup
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_context_length=65536]
+    profile: pinned
+  - match: { model: "*", header: { name: x-pin, values: [b] } }
+    labels: [max_context_length=49152]
+    profile: pinned
+  - match: { model: "*" }
+    profile: cache

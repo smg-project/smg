@@ -60,8 +60,8 @@ struct Figures {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// A poll's answer: a row a rank, in rank order, `None` where the
-    /// answer omits the rank.
+    /// One slot per rank. The recorded all-null vector means zero ranks.
+    /// An empty vector models a managed engine still awaiting its first row.
     Poll(Vec<Option<Figures>>),
     /// A poll that brought no report.
     NoReport,
@@ -97,24 +97,29 @@ struct Sheet {
     rows: Vec<Row>,
 }
 
-/// A poll's answer as an engine sends it: one entry for each rank it names.
+/// A poll omitting every rank can still advertise its managed width.
 fn answer(ranks: u16, figures: &[Option<Figures>]) -> WorkerLoadResponse {
-    WorkerLoadResponse {
-        dp_rank_count: i32::from(ranks),
-        loads: figures
-            .iter()
-            .enumerate()
-            .filter_map(|(at, figures)| {
-                figures.map(|figures| SchedulerLoadSnapshot {
-                    dp_rank: i32::try_from(at).expect("a rank fits the report's field"),
-                    num_waiting_reqs: i32::try_from(figures.waiting)
-                        .expect("a recorded count fits the report's field"),
-                    token_usage: figures.usage,
-                    active_token_usage: figures.active,
-                    ..SchedulerLoadSnapshot::default()
-                })
+    let loads: Vec<SchedulerLoadSnapshot> = figures
+        .iter()
+        .enumerate()
+        .filter_map(|(at, figures)| {
+            figures.map(|figures| SchedulerLoadSnapshot {
+                dp_rank: i32::try_from(at).expect("a rank fits the report's field"),
+                num_waiting_reqs: i32::try_from(figures.waiting)
+                    .expect("a recorded count fits the report's field"),
+                token_usage: figures.usage,
+                active_token_usage: figures.active,
+                ..SchedulerLoadSnapshot::default()
             })
-            .collect(),
+        })
+        .collect();
+    WorkerLoadResponse {
+        dp_rank_count: if !figures.is_empty() && loads.is_empty() {
+            0
+        } else {
+            i32::from(ranks)
+        },
+        loads,
         ..WorkerLoadResponse::default()
     }
 }
@@ -391,6 +396,20 @@ pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
         })
         .collect();
     (sheet.rows.len(), defects)
+}
+
+/// Replay the recorded no-reading case with a managed width as well.
+#[test]
+fn an_empty_managed_poll_gives_no_overload_reading() {
+    let sheet: Sheet = serde_json::from_str(INLINE).expect("the inline rows");
+    let mut row = sheet
+        .rows
+        .into_iter()
+        .find(|row| row.name == "an-answer-that-names-no-rank-reads-as-no-report")
+        .expect("the empty poll case");
+    row.steps[1] = Step::Poll(vec![]);
+    assert_eq!(answer(row.ranks, &[]).dp_rank_count, 2);
+    assert_eq!(defects_of(&row), Vec::<String>::new());
 }
 
 /// Every row held apart is an inline row, so every run of the suite checks

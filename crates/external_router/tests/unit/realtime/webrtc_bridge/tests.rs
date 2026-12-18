@@ -1,7 +1,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use super::*;
-use crate::test_support::{http_client, RefusedAddress};
+use crate::test_support::{answering, http_client, RefusedAddress};
 
 const TXN: [u8; 12] = [
     0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae,
@@ -186,6 +186,94 @@ async fn a_packet_buffered_before_the_far_channel_opens_keeps_its_bytes() {
     }
 }
 
+/// A datagram the peer state does not accept is not read as activity of
+/// the call, on either side.
+#[tokio::test]
+async fn a_datagram_the_peer_state_does_not_accept_is_no_activity() {
+    let now = Instant::now();
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let bind = || UdpSocket::bind(SocketAddr::new(loopback, 0));
+    let mut bridge = WebRtcBridge {
+        client_rtc: RtcConfig::new().build(now),
+        client_socket: bind().await.expect("a loopback socket"),
+        client_candidate_addr: SocketAddr::new(loopback, 1),
+        upstream_rtc: RtcConfig::new().build(now),
+        upstream_socket: bind().await.expect("a loopback socket"),
+        upstream_candidate_addr: SocketAddr::new(loopback, 2),
+        client_channel: None,
+        upstream_channel: None,
+        upstream_channel_ready: false,
+        upstream_audio_mid: None,
+        client_audio_mid: None,
+        pending_to_client: Vec::new(),
+        pending_to_upstream: Vec::new(),
+        call_id: "call".to_string(),
+        cancel_token: CancellationToken::new(),
+    };
+    let source = SocketAddr::new(loopback, 9);
+    let datagram = [0x80, 0x00, 0x00];
+    for side in [Side::Client, Side::Upstream] {
+        let label = WebRtcBridge::side_label(side);
+        assert!(
+            !bridge.handle_udp_recv(Ok((datagram.len(), source)), &datagram, side),
+            "{label}"
+        );
+    }
+}
+
+/// A datagram the peer state accepts is still activity of the call, on
+/// either side: the first connectivity check of a peer that holds the ICE
+/// credentials of that side.
+#[tokio::test]
+async fn a_datagram_the_peer_state_accepts_is_activity() {
+    let now = Instant::now();
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let bind = || UdpSocket::bind(SocketAddr::new(loopback, 0));
+    let mut bridge = WebRtcBridge {
+        client_rtc: RtcConfig::new().build(now),
+        client_socket: bind().await.expect("a loopback socket"),
+        client_candidate_addr: SocketAddr::new(loopback, 1),
+        upstream_rtc: RtcConfig::new().build(now),
+        upstream_socket: bind().await.expect("a loopback socket"),
+        upstream_candidate_addr: SocketAddr::new(loopback, 2),
+        client_channel: None,
+        upstream_channel: None,
+        upstream_channel_ready: false,
+        upstream_audio_mid: None,
+        client_audio_mid: None,
+        pending_to_client: Vec::new(),
+        pending_to_upstream: Vec::new(),
+        call_id: "call".to_string(),
+        cancel_token: CancellationToken::new(),
+    };
+    for side in [Side::Client, Side::Upstream] {
+        let label = WebRtcBridge::side_label(side);
+        let addr = bridge.candidate_addr(side);
+        let host = Candidate::host(addr, Protocol::Udp).expect("a candidate");
+        let rtc = bridge.rtc(side);
+        rtc.add_local_candidate(host.clone());
+        let credentials = rtc.direct_api().local_ice_credentials();
+        let mut peer = a_loopback_peer(9);
+        peer.direct_api().set_remote_ice_credentials(credentials);
+        peer.add_remote_candidate(host);
+        let check = (0..100)
+            .find_map(|_| match peer.poll_output().expect("an output") {
+                Output::Transmit(transmit) => Some(transmit),
+                Output::Timeout(at) => {
+                    peer.handle_input(Input::Timeout(at)).expect("a timeout");
+                    None
+                }
+                Output::Event(_) => None,
+            })
+            .expect("a connectivity check");
+        let datagram = &check.contents[..];
+        assert!(
+            bridge.handle_udp_recv(Ok((datagram.len(), check.source)), datagram, side),
+            "{label}"
+        );
+    }
+}
+
 /// An offer nothing answers fails without the request URL in its text,
 /// which the setup's failure line writes. The HTTP client's own error
 /// text ends with the URL, its query kept.
@@ -203,4 +291,82 @@ async fn an_offer_nothing_answers_goes_without_the_clients_url() {
     let text = error.to_string();
     assert!(!text.contains("s3cret"), "{text}");
     assert!(!text.contains(&refused.addr().to_string()), "{text}");
+}
+
+/// A peer with one host candidate on `port` of the loopback address.
+fn a_loopback_peer(port: u16) -> Rtc {
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let mut peer = RtcConfig::new().build(Instant::now());
+    peer.add_local_candidate(Candidate::host(addr, Protocol::Udp).expect("a candidate"));
+    peer
+}
+
+/// An audio offer of a loopback peer on `port`.
+fn an_audio_offer(port: u16) -> SdpOffer {
+    let mut offerer = a_loopback_peer(port);
+    let mut api = offerer.sdp_api();
+    api.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+    let (offer, _pending) = api.apply().expect("an offer");
+    offer
+}
+
+/// `sdp` with each `sha-256` fingerprint line renamed `sha-1`.
+fn sha1_alone(sdp: &str) -> String {
+    let renamed = sdp.replace("a=fingerprint:sha-256 ", "a=fingerprint:sha-1 ");
+    assert!(renamed.contains("a=fingerprint:sha-1 "), "{renamed}");
+    renamed
+}
+
+/// An upstream answer that names no sha-256 fingerprint fails the send:
+/// the certificate of the far peer is checked by that digest alone.
+#[tokio::test]
+async fn an_answer_with_no_sha256_fingerprint_fails_the_send() {
+    let offer = an_audio_offer(50000);
+    let offer_text = offer.to_sdp_string();
+    let answer = a_loopback_peer(50001)
+        .sdp_api()
+        .accept_offer(offer)
+        .expect("an answer");
+    let answer_text = sha1_alone(&answer.to_sdp_string());
+    let upstream = answering(201, Box::leak(answer_text.into_boxed_str()), false).await;
+    let url = format!("http://{upstream}/v1/realtime/calls");
+
+    let Err(BridgeSetupError::Other(error)) =
+        send_sdp_to_upstream(&http_client(), &url, "Bearer k", &offer_text, None, "m").await
+    else {
+        panic!("an answer that names sha-1 alone is taken");
+    };
+    assert_eq!(
+        error.to_string(),
+        "upstream SDP answer names no sha-256 fingerprint"
+    );
+}
+
+/// A client offer that names no sha-256 fingerprint fails the setup ahead
+/// of any socket or upstream request: the bridge filters both legs itself.
+#[tokio::test]
+async fn a_client_offer_with_no_sha256_fingerprint_fails_the_setup() {
+    let offer = sha1_alone(&an_audio_offer(50000).to_sdp_string());
+    let refused = RefusedAddress::reserve();
+    let url = format!("http://{}/v1/realtime/calls", refused.addr());
+
+    let Err(BridgeSetupError::Other(error)) = WebRtcBridge::setup(
+        &offer,
+        &url,
+        "Bearer k",
+        None,
+        "call".to_string(),
+        &http_client(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        None,
+        "m",
+    )
+    .await
+    else {
+        panic!("a client offer that names sha-1 alone is taken");
+    };
+    assert_eq!(
+        error.to_string(),
+        "client SDP offer names no sha-256 fingerprint"
+    );
 }

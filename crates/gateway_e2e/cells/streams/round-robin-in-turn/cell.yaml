@@ -1,0 +1,39 @@
+shows: Under a round-robin profile nine streamed chats sent one by one are served in turn, and nine sent at once three to each worker, all as event streams.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+
+script:
+  # One after the other, so each pick is the next in turn.
+  - send:
+      as: turns
+      count: 9
+      body: { model: mock-model, max_tokens: 8, messages: [{ role: user, content: hello }], stream: true }
+  # Nine picks at once take nine turns of the one cursor.
+  - send:
+      as: together
+      count: 9
+      at_once: true
+      body: { model: mock-model, max_tokens: 8, messages: [{ role: user, content: hello }], stream: true }
+
+expect:
+  - answers:
+      of: turns
+      status: 200
+      worker: { a: 3, b: 3, c: 3 }
+      in_turn: true
+      headers:
+        content-type: "text/event-stream"
+  - answers:
+      of: together
+      status: 200
+      worker: { a: 3, b: 3, c: 3 }
+      headers:
+        content-type: "text/event-stream"
+  - received: { a: 6, b: 6, c: 6 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: rr }
+      is: 18

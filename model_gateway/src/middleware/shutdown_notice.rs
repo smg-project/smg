@@ -1,17 +1,9 @@
-//! The answer to a request that is still waiting for its handler when the
-//! graceful shutdown's drain gives up: `503` in the gateway's error envelope
-//! with the code [`SERVER_SHUTTING_DOWN_CODE`]. Without it the request's
-//! future is dropped with its connection when the listeners close what still
-//! stands, and its client reads a connection closed with nothing on it,
-//! which it cannot tell from a crash.
+//! Poll the handler first so a ready response wins. If it still waits and graceful shutdown
+//! has given up draining, return a 503 with [`SERVER_SHUTTING_DOWN_CODE`]. Closing the connection
+//! without a response would look like a crash. Streams whose headers are out are unaffected.
 //!
-//! The layer sits inside the Messages envelope, the access log and the HTTP
-//! metrics: the answer leaves in the route's error shape, is logged and is
-//! counted as a handler's answer. While the gateway serves it decides
-//! nothing: the handler is polled first and its answer always wins; a
-//! request registers for the wake when its handler first parks and reads one
-//! flag at each later poll. A response whose head is out (a stream) has left
-//! the layer and is not touched.
+//! Install inside the Messages envelope, access log and HTTP metrics so they format, log and
+//! count the refusal like a handler response.
 
 use std::{
     convert::Infallible,
@@ -28,11 +20,8 @@ use tower::{Layer, Service};
 
 use crate::{observability::inflight_tracker::InFlightRequestTracker, routers::error};
 
-/// The `code` of the `503` a request gets when the shutdown's drain gave up
-/// on it before its handler answered.
 pub const SERVER_SHUTTING_DOWN_CODE: &str = "server_shutting_down";
 
-/// Answers the requests the shutdown's drain gave up on: see the module.
 #[derive(Clone)]
 pub struct ShutdownNoticeLayer {
     tracker: Arc<InFlightRequestTracker>,
@@ -55,7 +44,6 @@ impl<S> Layer<S> for ShutdownNoticeLayer {
     }
 }
 
-/// The service [`ShutdownNoticeLayer`] wraps the routes in.
 #[derive(Clone)]
 pub struct ShutdownNotice<S> {
     inner: S,
@@ -85,17 +73,13 @@ where
 }
 
 pin_project! {
-    /// A route's response, or the shutdown's `503` once the drain gave up
-    /// while the handler still waited. The handler's future runs in place;
-    /// dropped with this one, it ends its call to the worker.
+    /// Dropping this future drops the handler and ends its worker call.
     pub struct NoticeFuture<F> {
         #[pin]
         inner: F,
         tracker: Arc<InFlightRequestTracker>,
-        // The wake at the giving up, made when the handler first parks.
         #[pin]
         given_up: Option<OwnedNotified>,
-        // The waker that wake holds: registered again under another alone.
         registered: Option<Waker>,
     }
 }
@@ -111,9 +95,8 @@ where
         if let Poll::Ready(answer) = this.inner.poll(cx) {
             return Poll::Ready(answer);
         }
-        // The handler waits, and what it waits for may never move: the
-        // giving up itself has to wake this request. Registered before the
-        // flag is read, so a giving up on either side of it is seen.
+        // The handler may never wake. Register on its first pending poll and again if the waker
+        // changes. Check the flag after registration to catch a drain that already gave up.
         let waker = cx.waker();
         if !this
             .registered
@@ -137,7 +120,9 @@ where
     }
 }
 
-fn shutting_down() -> Response {
+/// Policy admission uses the same response when the step closes on a waiting request
+/// (`routers::common::placement::turn`).
+pub(crate) fn shutting_down() -> Response {
     error::service_unavailable(
         SERVER_SHUTTING_DOWN_CODE,
         "The server is shutting down and did not answer the request",

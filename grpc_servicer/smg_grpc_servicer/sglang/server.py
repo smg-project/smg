@@ -46,15 +46,18 @@ from smg_grpc_servicer.sglang.rust import (
     KV_EVENTS_ENV,
     METRICS_PORT_ENV,
     SERVICER_IMPL_ENV,
+    bootstrap_ports,
     default_kv_events_config,
     serve_rust,
     servicer_impl_source,
 )
+from smg_grpc_servicer.sglang.rust_encode import refuse_a_frontend_receiver
 from smg_grpc_servicer.sglang.scheduler_launcher import (
     SchedulerStartError,
     launch_scheduler_process_only,
     terminate_scheduler_processes,
 )
+from smg_grpc_servicer.sglang.scheduler_metrics import sidecar_port
 from smg_grpc_servicer.sglang.scheduler_watchdog import wait_for_scheduler_shutdown
 from smg_grpc_servicer.sglang.servicer import SGLangSchedulerServicer
 from smg_grpc_servicer.sglang.warmup import WARMUP_ENV, warmup_inputs, warmup_wire
@@ -94,6 +97,7 @@ async def _cleanup_failed_startup(
     health_servicer,
     request_manager: GrpcRequestManager,
     scheduler_procs,
+    encode_dispatch=None,
 ):
     """Release resources retained by an incomplete gRPC startup."""
     if health_servicer is not None:
@@ -114,6 +118,9 @@ async def _cleanup_failed_startup(
         await request_manager.shutdown()
     except Exception:
         logger.exception("Failed to shut down request manager after startup failure")
+
+    if encode_dispatch is not None:
+        encode_dispatch.shutdown()
 
 
 def handshake_model_info(server_args: ServerArgs, scheduler_info: dict, facts: Any) -> dict:
@@ -149,6 +156,17 @@ def handshake_model_info(server_args: ServerArgs, scheduler_info: dict, facts: A
         "id2label_json": id2label_json,
         "num_labels": num_labels or 0,
     }
+
+
+def _http_sidecar_ports(
+    server_args: Any, on_request_manager_ready: Callable | None
+) -> tuple[int, ...]:
+    """The port SGLang's HTTP sidecar (/metrics, admin and profiling) binds
+    once ``on_request_manager_ready`` fires (:func:`sidecar_port`). Empty
+    without the callback: then nothing starts the sidecar."""
+    if on_request_manager_ready is None:
+        return ()
+    return (sidecar_port(server_args),)
 
 
 async def serve_grpc(
@@ -200,10 +218,22 @@ async def serve_grpc(
         # servicer are built from them, so SubscribeKvEvents relays the events
         # a cache-aware router routes by (the rule, the opt-out and the log
         # line of `RustLauncher.serve`); a host with no free block of ports
-        # is refused here as on the Rust path.
-        if default_kv_events_config(server_args) is not None:
+        # is refused here as on the Rust path. The publishers' ports are drawn
+        # clear of the listeners bound after the draw too: a prefill side's
+        # bootstrap server (below), and SGLang's HTTP sidecar, which the
+        # embedding process binds from `on_request_manager_ready` after the
+        # schedulers started, whether or not metrics are on. The gRPC port is
+        # kept clear by the draw itself.
+        beside = (
+            *bootstrap_ports(server_args),
+            *_http_sidecar_ports(server_args, on_request_manager_ready),
+        )
+        # Declare before publish() below; SGLang refuses post-publish declarations.
+        if default_kv_events_config(server_args, exclude=beside, skip_multinode=True) is not None:
             announce_kv_events_default("SGLang", KV_EVENTS_ENV, logger)
         prepare_model_metadata(server_args)
+        if getattr(server_args, "language_only", False):
+            refuse_a_frontend_receiver(server_args, "Python")
     except ServicerConfigError as error:
         # A knob the servicer cannot use: one named ERROR line and exit code
         # 2, before any scheduler or engine work, not a traceback.
@@ -260,6 +290,7 @@ async def serve_grpc(
 
     server = None
     health_servicer = None
+    servicer = None
     try:
         # Load model config to get HF config info (same as TokenizerManager does)
         model_config = ModelConfig.from_server_args(server_args)
@@ -441,6 +472,7 @@ async def serve_grpc(
             health_servicer,
             request_manager,
             scheduler_procs,
+            encode_dispatch=servicer.encode_dispatch if servicer is not None else None,
         )
         raise
 

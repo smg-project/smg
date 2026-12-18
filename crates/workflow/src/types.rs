@@ -1,17 +1,11 @@
-//! Core workflow types and definitions
-
 use std::{collections::HashMap, fmt, time::Duration};
 
 use chrono::{DateTime, Utc};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Trait for workflow data that can be passed through workflow steps.
-///
-/// Implementing this trait allows your data type to be used as the typed
-/// context for a workflow. The data must be serializable for state persistence.
-///
-/// # Example
+/// Data shared by workflow steps. Persistence and recovery require serializable
+/// state except for fields marked `#[serde(skip)]`.
 ///
 /// ```ignore
 /// #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,7 +79,6 @@ impl fmt::Display for StepId {
     }
 }
 
-/// Retry policy configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetryPolicy {
     pub max_attempts: u32,
@@ -104,29 +97,24 @@ impl Default for RetryPolicy {
     }
 }
 
-/// Backoff strategy for retries
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum BackoffStrategy {
-    /// Fixed delay between retries
     Fixed(Duration),
-    /// Exponential backoff with base and max duration
     Exponential { base: Duration, max: Duration },
-    /// Linear backoff with increment and max duration
     Linear { increment: Duration, max: Duration },
 }
 
-/// Action to take when a step fails
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FailureAction {
-    /// Stop the entire workflow
+    /// Fails the workflow once it settles. Independent steps can still run.
     FailWorkflow,
-    /// Skip this step and continue to the next
+    /// Treats the failure as a skip so dependent steps can proceed.
     ContinueNextStep,
-    /// Keep retrying indefinitely until manual intervention
+    /// Replaces the policy limit with `u32::MAX` attempts. Only retryable failures
+    /// qualify, and cancellation stops further attempts.
     RetryIndefinitely,
 }
 
-/// Workflow execution status
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkflowStatus {
     Pending,
@@ -137,7 +125,6 @@ pub enum WorkflowStatus {
     Cancelled,
 }
 
-/// Step execution status
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StepStatus {
     Pending,
@@ -150,7 +137,6 @@ pub enum StepStatus {
     Cancelled,
 }
 
-/// State of a workflow step
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StepState {
     pub status: StepStatus,
@@ -172,7 +158,6 @@ impl Default for StepState {
     }
 }
 
-/// Workflow instance state
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(
     serialize = "D: Serialize",
@@ -205,16 +190,7 @@ impl<D: WorkflowData> WorkflowState<D> {
     }
 }
 
-/// Shared context passed between workflow steps.
-///
-/// The context contains typed workflow data that is fully serializable,
-/// enabling state persistence and workflow recovery.
-///
-/// # Type Parameter
-///
-/// `D` - The workflow-specific data type implementing `WorkflowData`.
-/// This type holds all the state needed by workflow steps and must be
-/// serializable (except for fields marked with `#[serde(skip)]`).
+/// `D` holds all state the steps share. See [`WorkflowData`] for persistence requirements.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(
     serialize = "D: Serialize",
@@ -231,7 +207,6 @@ impl<D: WorkflowData> WorkflowContext<D> {
     }
 }
 
-/// Result returned by a step execution
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepResult {
     Success,
@@ -239,7 +214,6 @@ pub enum StepResult {
     Skip,
 }
 
-/// Error kinds for workflow operations
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum WorkflowError {
     #[error("Workflow not found: {0}")]

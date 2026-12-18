@@ -1,5 +1,4 @@
-//! The `random` policy: how it is composed, and its picker. The engine draws
-//! with the picker too, under a sessions rule whose assignment is random.
+//! The `random` picker also serves random session assignment.
 
 use crate::{
     document::spec::ProfileSpec,
@@ -16,8 +15,6 @@ use crate::{
     Draw,
 };
 
-/// How the `random` policy is composed: its filters, its scorers and its
-/// picker.
 pub(crate) fn profile() -> ProfileSpec {
     ProfileSpec {
         filter: standard_filters(),
@@ -28,10 +25,9 @@ pub(crate) fn profile() -> ProfileSpec {
     }
 }
 
-/// A uniform draw over the survivors from the decision's seed, then further
-/// distinct draws as alternates. A place's pick is draws of the calling
-/// thread's own, drawn again while the worker drawn is refused,
-/// `DRAW_BOUND` at most, and names no alternate ([`Picker::pick_alone`]).
+/// [`Picker::pick`] uses the decision seed to draw a pick and alternates uniformly
+/// without replacement from survivors.
+/// [`Picker::pick_alone`] uses the calling thread's draws and returns no alternate.
 #[derive(Debug, Default)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct Random;
@@ -43,7 +39,6 @@ impl Picker for Random {
         "random"
     }
 
-    // Picks by its draw.
     fn refuses_by_reports(&self) -> bool {
         false
     }
@@ -52,19 +47,14 @@ impl Picker for Random {
         true
     }
 
-    // Its draw is its whole rule: a pick alone reads no row.
     fn picks_alone(&self) -> bool {
         true
     }
 
-    /// One uniform draw over the pool, drawn again while its worker is
-    /// refused, `DRAW_BOUND` draws at most: a uniform draw over the
-    /// workers `keep` keeps, of the calling thread's own (`draw_alone`).
-    /// Past the bound the pool is left to its caller's pass
-    /// ([`Self::pick_among`]).
-    ///
-    /// In line: a caller that knows the picker builds the first draw in,
-    /// and a pool whose first draw lands runs no draw behind it.
+    /// Retry uniform pool draws on refusal, up to `DRAW_BOUND` draws in all. The picker
+    /// needs only `keep`'s verdict. Leave the fallback to the caller, whose pass draws
+    /// uniformly among survivors via [`Self::pick_among`].
+    /// Inline the first draw so a first hit skips the retry loop.
     #[inline]
     fn pick_alone(
         &self,
@@ -74,18 +64,13 @@ impl Picker for Random {
         draw_alone(pool, keep)
     }
 
-    /// A uniform draw among the workers a pass kept.
     fn pick_among(&self, _: u64, passed: usize) -> usize {
         draw_among(passed)
     }
 
-    /// The pick is a uniform draw over the pool, drawn again while its row
-    /// is refused: a uniform draw over the rows the whole pass keeps. Each
-    /// alternate is one further draw among the rows not drawn yet, handed
-    /// out when every filter keeps it and dropped when one refuses. The
-    /// rows handed out are distinct and uniform over the rows the pass
-    /// keeps, and a pool with rows refused hands out fewer alternates than
-    /// the pass would: the bound is spent on the pick alone.
+    /// Retry uniform pool draws up to `DRAW_BOUND` refusals for the primary pick alone.
+    /// Each alternate draw excludes the pick and all earlier alternate draws, even refusals.
+    /// Dropping refused alternates preserves uniformity but may yield fewer than a full pass.
     fn draw_first(
         &self,
         _: &RequestFacts<'_>,
@@ -99,8 +84,6 @@ impl Picker for Random {
             return false;
         };
         kept.push(pick as u32);
-        // The rows drawn so far, ascending: a draw below the count of the
-        // rows left names one of them by stepping over these.
         let mut drawn = [pick; MAX_TARGETS];
         for len in 1..MAX_TARGETS.min(candidates.len()) {
             let row = step_over(&mut drawn, len, draw.below(candidates.len() - len));
@@ -134,29 +117,23 @@ impl Picker for Random {
     ) {
         let mut draw = Draw::new(facts.seed);
         let n = kept.len();
-        // The positions taken so far, ascending.
         let mut taken = [usize::MAX; MAX_TARGETS];
         for slot in 0..MAX_TARGETS.min(n) {
-            // The j-th position among those not taken yet: a partial
-            // Fisher-Yates without the copy of the survivor list.
+            // Partial Fisher-Yates avoids copying the survivor list.
             let chosen = step_over(&mut taken, slot, draw.below(n - slot));
             out.push(target_of(&candidates[kept[chosen] as usize]));
         }
     }
 }
 
-/// The `j`-th position not among `taken[..len]`, which stand ascending,
-/// entered among them in its place. Neither the step over a position
-/// taken nor the entry branches on `j`: a drawn value is no pattern a
-/// branch can learn, and a branch missed costs more than every step here.
+/// Return the `j`-th untaken position and insert it in ascending order. `taken[..len]`
+/// must already be sorted. Both steps avoid costly branches on the unpredictable draw.
 #[inline]
 fn step_over(taken: &mut [usize; MAX_TARGETS], len: usize, j: usize) -> usize {
     let mut row = j;
     for &at in &taken[..len] {
         row += usize::from(row >= at);
     }
-    // Entered by least and greatest: each position above the row moves up
-    // one place.
     let mut held = row;
     for at in &mut taken[..len] {
         let (least, greatest) = ((*at).min(held), (*at).max(held));

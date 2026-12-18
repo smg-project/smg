@@ -42,8 +42,8 @@ VLLM_TOOL_PARSER="${BFCL_VLLM_TOOL_PARSER:-hermes}"
 VLLM_REASONING_PARSER="${BFCL_VLLM_REASONING_PARSER:-}"   # empty = none (non-thinking SKU)
 # SMG (arm B) parser flags — SMG registry names, NOT vLLM's.
 # `-` not `:-`: an explicit empty value passes through (omits the flag → SMG
-# auto-detect, e.g. the gpt_oss table for gpt-oss); only an unset var defaults to qwen.
-SMG_TOOL_PARSER="${BFCL_SMG_TOOL_PARSER-qwen}"
+# auto-detect, e.g. the gpt_oss table for gpt-oss); only an unset var defaults to qwen3.
+SMG_TOOL_PARSER="${BFCL_SMG_TOOL_PARSER-qwen3}"
 SMG_REASONING_PARSER="${BFCL_SMG_REASONING_PARSER:-}"
 
 # Extra args appended to every vLLM process (both arms). e.g.

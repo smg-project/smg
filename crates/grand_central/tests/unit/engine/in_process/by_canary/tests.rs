@@ -25,8 +25,8 @@ use super::super::{
 };
 use crate::{
     document::spec::{
-        AffinitySource, AppliedSpec, Assignment, Needs, PolicySpec, PrefixAffinityParams,
-        ProfileSpec, ScoreStage, SpecError, WarmupSliceParams,
+        AffinitySource, AppliedSpec, Assignment, CanarySpec, ConsistentHashParams, Needs,
+        PolicySpec, PrefixAffinityParams, ProfileSpec, ScoreStage, SpecError, WarmupSliceParams,
     },
     engine::{
         decision::{Decision, ShadowKind},
@@ -49,6 +49,9 @@ use crate::{
     Draw,
 };
 
+mod across_specs;
+mod own_rows;
+
 /// The place of the binding's own profile among the document's, which
 /// orders its profiles by name.
 const LIVE: u16 = 0;
@@ -68,6 +71,7 @@ fn document(percent: u8, rest: &str) -> PolicySpec {
             "live": {{ "filter": ["healthy", "not-overloaded", "not-tried"], "pick": "round-robin" }},
             "next": {{ "filter": ["healthy", "not-overloaded", "not-tried"], "score": ["least-requests"], "pick": "best" }}
           }},
+          "sessions": {{ "sticky": {{ "sticky_header": "x-session-id" }} }},
           "bindings": [
             {{ "match": {{ "model": "*" }}, "profile": "live",
                "canary": {{ "profile": "next", "percent": {percent} }}{rest} }}
@@ -148,7 +152,6 @@ fn a_canary_decides_the_seeds_its_draw_takes() {
             assert!(!decision.trace().drew_first(), "seed {seed}");
             taken += 1;
         } else {
-            // The binding's own stages decided: the list's turn.
             assert!(decision.trace().drew_first(), "seed {seed}");
             turned[first(&decision) as usize] += 1;
         }
@@ -163,25 +166,6 @@ fn a_canary_decides_the_seeds_its_draw_takes() {
         "{taken} of 1000 at a share of 20"
     );
     assert!(turned.iter().all(|&turns| turns > 0), "{turned:?}");
-}
-
-/// A canary names its profile as its binding does: under the `single` plan
-/// by `profile`, or by `profiles` with the key `single`. The two spellings
-/// decide alike, each over a list of its own: every seed on the same side,
-/// by the same pick.
-#[test]
-fn a_canary_named_under_profiles_decides_as_one_named_by_profile() {
-    let mut spelled = document(20, "");
-    let canary = serde_json::json!({ "profiles": { "single": "next" }, "percent": 20 });
-    spelled.bindings[0].canary = serde_json::from_value(canary).ok();
-    assert!(spelled.bindings[0].canary.is_some(), "the canary reads");
-    let spelled = AppliedSpec::validate(&spelled).expect("the document validates");
-    let engines = [engine(20, ""), InProcess::new(spelled)];
-    let lists = [list(), list()].map(PublishedList::new);
-    for seed in 0..200 {
-        let decide = |at: usize| whole(&engines[at], &lists[at], stated(seed, None));
-        assert_eq!(decide(0), decide(1), "seed {seed}");
-    }
 }
 
 /// A request that carries a session key is the canary's by its key, at
@@ -273,7 +257,6 @@ fn a_canary_binding_takes_the_whole_decision_for_every_request() {
             "seed {seed}"
         );
     }
-    // Under no canary the same profile's place is one pick of its picker.
     let mut plain = document(1, "");
     plain.bindings[0].canary = None;
     let plain = AppliedSpec::validate(&plain).expect("the document validates");
@@ -306,6 +289,7 @@ fn served(engine: &InProcess, members: &PublishedList, request: Request<'_>) -> 
             tokens_in: 0,
             tokens_out: 0,
             duration_micros: 0,
+            tokens_cached: 0,
         },
         now,
     );
@@ -319,17 +303,15 @@ fn served(engine: &InProcess, members: &PublishedList, request: Request<'_>) -> 
 /// follows the pin as the binding's own does.
 #[test]
 fn a_canarys_decision_is_issued_and_its_key_is_pinned() {
-    let rule = r#", "sessions": { "sticky_header": "x-session-id" }"#;
+    let rule = r#", "sessions": "sticky""#;
     let engine = engine(50, rule);
     let list = list();
     let members = PublishedList::new(Arc::clone(&list));
-    // One key on each side of the draw.
     let key_on = |canary: bool| {
         let keys = (0..).map(|at| format!("session-{at}"));
         let mut keys = keys.filter(|key| drawn(Identity::plain(key).hash, 50) == canary);
         keys.next().expect("a key on that side")
     };
-    // One request under `key`, sent and served.
     let sent = |key: &str, seed: u64| served(&engine, &members, stated(seed, Some(key)));
     let (canary, live) = (key_on(true), key_on(false));
     assert_eq!(sent(&canary, 1), (Some(NEXT), IDLE));
@@ -416,7 +398,7 @@ fn a_canary_that_reads_no_affinity_decides_without_the_bindings_named_rows() {
 fn a_canary_takes_the_one_pick_of_a_request_with_no_key_away() {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     document.generation = 1;
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     rule.expect("the stock rule").assignment = Assignment::Random;
     let alone = |document: &PolicySpec| {
         let spec = AppliedSpec::validate(document).expect("the document validates");
@@ -470,7 +452,6 @@ fn a_canarys_lookup_reads_its_lists_table_again_a_second_later() {
     let tokens: Vec<u32> = (0..1_024).collect();
     let hashes = engine.prompt_hashes(MODEL, Some(&tokens), None, HashSeeds::PLAIN);
     let began = Instant::now();
-    // The list's reads once the canary decided a request `later`.
     let reads_at = |later: Duration| {
         let mut asked = stated(7, None);
         hashes.write_to(&mut asked.facts);
@@ -499,7 +480,6 @@ fn a_kept_canary_decisions_record_names_the_canary_profile_and_its_stages() {
     let engine = InProcess::new(spec);
     let list = list();
     let members = PublishedList::new(Arc::clone(&list));
-    // The names of a kept decision on one side of the draw.
     let names = |canary: bool| {
         let mut seeds = (0..).filter(|&seed| drawn(seed, 50) == canary);
         let seed = seeds.next().expect("a seed on that side");
@@ -608,47 +588,89 @@ fn a_bindings_needs_hold_its_own_its_shadows_and_its_canarys() {
     assert_eq!(row.map(|(_, _, needs)| *needs), Some(all));
 }
 
-/// What this build does not decide is refused by the canary's own path:
-/// a canary whose profile would be named affinity rows of its own, and
-/// one that reads a hash ring its binding's profile reads none of.
+/// What this build does not decide is refused by the canary's own path: a
+/// canary profile that reads a hash ring by a place of its own under a
+/// lender with a maker of its own. A canary profile that is named affinity
+/// rows behind a binding's own profile that reads none is taken, and so is
+/// one that reads less than its binding's profile.
+///
+/// A canary profile reads a hash ring by a place of its own behind an own
+/// profile that reads none, behind one that reads the ring by another form,
+/// and behind one of the prefix form that cuts a request by another depth.
+/// A host that lends no ring takes each: every ring stage places by its
+/// own ring there. So does a lender that asks by the placing calls, whose
+/// requests state the canary profile's places for the requests the canary
+/// takes. A lender that does not say that sum states a request one list
+/// of places, and refuses each in the words it always did.
 #[test]
 fn a_canary_its_profile_cannot_decide_for_is_refused_by_its_path() {
-    let refused = |live: &str, canary: &str| {
+    let refused_in = |catalog: &StageRegistry, live: &str, canary: &str, depth: Option<u32>| {
         let mut document = PolicySpec::preset(live).expect("a built-in preset");
         let other = PolicySpec::preset(canary).expect("a built-in preset");
         document.view = other.view.clone();
         document.index = other.index.clone();
-        let (name, profile) = other.profiles.into_iter().next().expect("its profile");
-        let binding = serde_json::json!({ "profile": name, "percent": 5 });
-        document.profiles.insert(name, profile);
+        let (_, mut profile) = other.profiles.into_iter().next().expect("its profile");
+        if let Some(depth) = depth {
+            profile.score[0] = ScoreStage::ConsistentHash(ConsistentHashParams {
+                prefix_tokens: Some(depth),
+                ..ConsistentHashParams::default()
+            })
+            .into();
+        }
+        let binding = serde_json::json!({ "profile": "zz-next", "percent": 5 });
+        document.profiles.insert("zz-next".into(), profile);
         document.bindings[0].canary = serde_json::from_value(binding).ok();
         document.generation = 1;
-        match AppliedSpec::validate(&document) {
+        match AppliedSpec::validate_in(&document, catalog, &[]) {
             Err(SpecError::NotInBuild { path, what }) => Some((path, what)),
             Ok(_) => None,
             Err(other) => panic!("refused as {other:?}"),
         }
     };
+    let stock = StageRegistry::builtin();
+    let refused = |live: &str, canary: &str| refused_in(&stock, live, canary, None);
     let path = || "bindings[0].canary.profile".to_owned();
-    assert_eq!(
-        refused("least_load", "cache_aware"),
-        Some((
-            path(),
-            "a canary profile that reads affinity rows of its own"
-        ))
-    );
-    assert_eq!(
-        refused("least_load", "consistent_hashing"),
-        Some((
-            path(),
-            "a canary profile that reads a hash ring by a place of its own"
-        ))
-    );
+    // A canary profile that reads affinity rows behind a binding's own
+    // profile that reads none is taken: the place's holders are its own.
+    assert_eq!(refused("least_load", "cache_aware"), None);
+    assert_eq!(refused("round_robin", "cache_aware"), None);
+    assert_eq!(refused("random", "cache_aware"), None);
     // A canary that reads less than its binding's profile decides: no
     // affinity column, no ring.
     assert_eq!(refused("cache_aware", "least_load"), None);
     assert_eq!(refused("consistent_hashing", "least_load"), None);
     assert_eq!(refused("round_robin", "power_of_two"), None);
+
+    // A ring place of its own, in its three shapes: beside no ring, by
+    // another form, and by another depth of the prefix form.
+    let lender = StageRegistry::builtin().lending_rings();
+    let by_calls = StageRegistry::builtin()
+        .lending_rings()
+        .asking_by_placing_calls();
+    let apart = Some((
+        path(),
+        "a canary profile that reads a hash ring by a place of its own",
+    ));
+    for (live, canary, depth) in [
+        ("least_load", "consistent_hashing", None),
+        ("least_load", "prefix_hash", None),
+        ("consistent_hashing", "prefix_hash", None),
+        ("prefix_hash", "consistent_hashing", None),
+        ("prefix_hash", "prefix_hash", Some(16)),
+    ] {
+        let shape = format!("{canary} behind {live}, {depth:?}");
+        assert_eq!(refused_in(&stock, live, canary, depth), None, "{shape}");
+        assert_eq!(refused_in(&by_calls, live, canary, depth), None, "{shape}");
+        assert_eq!(refused_in(&lender, live, canary, depth), apart, "{shape}");
+    }
+    // A canary of the binding's own depth reads the ring by the binding's
+    // place, under every host.
+    for catalog in [&stock, &by_calls, &lender] {
+        assert_eq!(
+            refused_in(catalog, "prefix_hash", "prefix_hash", None),
+            None
+        );
+    }
 }
 
 /// The spec in force says what a canary binding's request reads. A request
@@ -698,8 +720,11 @@ fn document_by(form: &str, rest: &str) -> PolicySpec {
     let mut document = document(1, rest);
     document.view.headers.push("x-canary".to_owned());
     let canary = format!(r#"{{ "profile": "next", {form} }}"#);
-    document.bindings[0].canary = serde_json::from_str(&canary).ok();
-    assert!(document.bindings[0].canary.is_some(), "{canary}");
+    let canary: CanarySpec = serde_json::from_str(&canary).expect("a canary");
+    for tenant in &canary.tenants {
+        document.tenants.entry(tenant.clone()).or_default();
+    }
+    document.bindings[0].canary = Some(canary);
     document
 }
 
@@ -788,7 +813,7 @@ fn a_canary_by_a_header_decides_the_requests_that_carry_it() {
 /// without it. A fresh key that carries the header reads the load.
 #[test]
 fn a_pinned_key_keeps_its_worker_on_either_side_of_the_header() {
-    let rule = r#", "sessions": { "sticky_header": "x-session-id" }"#;
+    let rule = r#", "sessions": "sticky""#;
     let engine = InProcess::new(stating_tenants(&document_by(PRESENT, rule)));
     let list = list();
     let members = PublishedList::new(Arc::clone(&list));
@@ -930,7 +955,6 @@ fn a_canary_beside_a_request_match_decides_its_own_bindings_requests() {
 #[test]
 fn a_canary_on_the_binding_behind_a_request_match_decides_that_bindings_requests() {
     let mut document = document_by_size(50);
-    // The canary moves from the binding that asks to the one behind it.
     let canary = document.bindings[0].canary.take();
     document.bindings[1].canary = canary;
     let spec = AppliedSpec::validate(&document).expect("the document validates");
@@ -1155,9 +1179,12 @@ fn a_canary_that_shows_its_rows_is_taken_where_it_reads_what_the_binding_is_hand
     let as_it_is = |_: &mut ProfileSpec| {};
     let shows = |profile: &mut ProfileSpec| profile.filter.push("shown".into());
     let reads = |profile: &mut ProfileSpec| profile.filter.push("shown-column".into());
+    // Each refusal here is of a canary profile that would read the column
+    // another way than the binding's own profile: none of them is named
+    // rows behind a profile that reads none, the one shape taken.
     let own_rows = Some((
         "bindings[0].canary.profile".to_owned(),
-        "a canary profile that reads affinity rows of its own",
+        "a canary profile that reads affinity rows another way than its binding's profile (both must read the same rows: where a `sample` parts them, write `pick: best` on both profiles, or one `sample` on both)",
     ));
     // Neither profile is named a row. The canary's reads no column, or the
     // column whole with no warming row to rule.
@@ -1254,7 +1281,7 @@ fn a_pairs_canary_profile_that_shows_its_rows_is_taken_and_its_place_says_so() {
             let profile = document.profiles.get_mut(shows);
             profile.expect("a profile").filter.push("shown".into());
         }
-        let share = serde_json::json!({ "profiles": { side: "zz-next" }, "percent": 5 });
+        let share = serde_json::json!({ "profile": { side: "zz-next" }, "percent": 5 });
         document.bindings[0].canary = serde_json::from_value(share).ok();
         assert!(document.bindings[0].canary.is_some());
         document.generation = 1;
@@ -1267,25 +1294,27 @@ fn a_pairs_canary_profile_that_shows_its_rows_is_taken_and_its_place_says_so() {
     for side in ["prefill", "decode"] {
         assert_eq!(said(side, None), [false; 2], "{side}");
     }
-    // The binding's own decode profile shows its rows.
     assert_eq!(said("prefill", Some("decode")), [false, true]);
 }
 
-/// An `epd` binding's canary is its pair's, so each of its two profiles is
-/// held to its side as a pair's canary profile is. One that reads another
-/// column than its side's pool carries and one that reads a hash ring by a
-/// place of its own are each refused by that side's path. One that shows
-/// its rows to a plugin is taken, and the binding's places say so as a
-/// pair's do: the prefill side's at both phases, the decode side's at the
-/// decode's alone. A profile that does none of the three is taken on
-/// either side, and leaves the word unsaid.
+/// An `epd` binding's canary names a profile a side, its encode side's
+/// among them, and each is held to its side as a pair's canary profile is:
+/// the encode side's against the binding's own encode profile. One that
+/// reads another column than its side's pool carries and one that reads a
+/// hash ring by a place of its own are each refused by that side's path.
+/// One that shows its rows to a plugin is taken, and the binding's places
+/// say so as a pair's do: the prefill side's at every phase, the decode
+/// side's at the decode's alone, and the encode side's at the encode's
+/// alone. A profile that does none of the three is taken on any side, and
+/// leaves the word unsaid.
 #[test]
 fn an_epd_bindings_canary_profile_is_held_to_its_side_as_a_pairs_is() {
     let (stages, ..) = shown_stages();
     let stages = stages.following_first_decisions();
     // What the validator answers where the canary names the profile of the
     // preset `of` for `side`, with the stage that shows its rows or less
-    // it: the refusal, or the word at the prefill's phase and the decode's.
+    // it: the refusal, or the word at the prefill's phase, the decode's
+    // and the encode's.
     let answer = |side: &str, of: &str, shows: bool| {
         let own = "least_load";
         let document = PolicySpec::epd_presets(own, own, own);
@@ -1299,7 +1328,7 @@ fn an_epd_bindings_canary_profile_is_held_to_its_side_as_a_pairs_is() {
             next.filter.push("shown".into());
         }
         document.profiles.insert("zz-next".into(), next);
-        let share = serde_json::json!({ "profiles": { side: "zz-next" }, "percent": 5 });
+        let share = serde_json::json!({ "profile": { side: "zz-next" }, "percent": 5 });
         document.bindings[0].canary = serde_json::from_value(share).ok();
         assert!(document.bindings[0].canary.is_some());
         document.generation = 1;
@@ -1307,17 +1336,21 @@ fn an_epd_bindings_canary_profile_is_held_to_its_side_as_a_pairs_is() {
             Err(SpecError::NotInBuild { path, what }) => Err((path, what)),
             Ok(spec) => {
                 let said = |phase| spec.engine().reads_for(MODEL, phase).1;
-                Ok([Phase::Prefill, Phase::Decode].map(said))
+                Ok([Phase::Prefill, Phase::Decode, Phase::Encode].map(said))
             }
             Err(other) => panic!("refused as {other:?}"),
         }
     };
-    for (side, shown) in [("prefill", [true, true]), ("decode", [false, true])] {
-        let path = format!("bindings[0].canary.profiles.{side}");
+    for (side, shown) in [
+        ("prefill", [true, true, true]),
+        ("decode", [false, true, false]),
+        ("encode", [false, false, true]),
+    ] {
+        let path = format!("bindings[0].canary.profile.{side}");
         for (of, what) in [
             (
                 "cache_aware",
-                "a canary profile that reads affinity rows of its own",
+                "a canary profile that reads affinity rows of its own on a pair's side",
             ),
             (
                 "consistent_hashing",
@@ -1328,7 +1361,7 @@ fn an_epd_bindings_canary_profile_is_held_to_its_side_as_a_pairs_is() {
             assert_eq!(answer(side, of, false), refused, "{side}, {of}");
         }
         assert_eq!(answer(side, "least_load", true), Ok(shown), "{side}");
-        assert_eq!(answer(side, "least_load", false), Ok([false; 2]), "{side}");
+        assert_eq!(answer(side, "least_load", false), Ok([false; 3]), "{side}");
     }
 }
 
@@ -1364,7 +1397,7 @@ fn a_canary_that_reads_holders_is_refused_beside_a_request_match_behind_a_profil
     let own_rows = |at: usize| {
         Some((
             format!("bindings[{at}].canary.profile"),
-            "a canary profile that reads affinity rows of its own",
+            "a canary profile that reads affinity rows of its own in a document that matches by a fact of the request",
         ))
     };
     assert_eq!(answer(document_by_size(5), false), own_rows(0));
@@ -1507,11 +1540,8 @@ fn a_canary_that_shows_its_rows_rules_its_warming_rows_by_its_own_numbers() {
         (0..16).map(miss).collect()
     };
 
-    // As the binding's own, the profile sends every miss to the thin worker.
     assert_eq!(sent(&as_own), [(Some(LIVE), THIN); 16]);
-    // As the canary behind the binding's own profile, the same.
     assert_eq!(sent(&with_canary), [(Some(NEXT), THIN); 16]);
-    // So does the canary of two rulings that shows no row itself.
     assert_eq!(sent(&two_rulings), [(Some(NEXT), THIN); 16]);
     // Behind a profile that reads no affinity column the canary is handed
     // the column filled all the same: the needs of the binding's place

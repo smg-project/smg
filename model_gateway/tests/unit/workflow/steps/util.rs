@@ -1,7 +1,5 @@
-//! The gateway's connector under the worker crate's registration steps: a
-//! mock gRPC engine for the cases that dial one, and the cases of the reach,
-//! the runtime detection and the metadata read on the gateway's own
-//! connector and a served engine.
+//! Worker registration tests use the gateway's `BackendConnector` and a mock gRPC engine
+//! for reachability, runtime detection and metadata reads.
 
 use std::sync::Arc;
 
@@ -9,17 +7,15 @@ use smg_worker::identity::basic::RuntimeType;
 
 use crate::routers::grpc::backend_client::BackendConnector;
 
-/// A mock gRPC engine on an ephemeral loopback port for the probes' tests,
-/// answering its health check as its overrides say (healthy until told
-/// otherwise): its `grpc://` URL and those overrides.
+/// Returns the mock's `grpc://` URL on an ephemeral loopback port and its overrides.
+/// Health checks report healthy by default.
 #[cfg(test)]
 pub(crate) async fn mock_grpc_engine() -> (String, Arc<mock_worker::overrides::WorkerOverrides>) {
     mock_grpc_engine_on(mock_worker::config::SchedulerWire::TokenSpeed).await
 }
 
-/// [`mock_grpc_engine`] speaking `wire`'s proto, for the reads that pick a
-/// client by the runtime's name: the engine's model info and server info
-/// answer as its overrides say (served until told otherwise).
+/// Like [`mock_grpc_engine`] for reads that select a client by runtime name.
+/// The mock serves model and server info unless overridden.
 #[cfg(test)]
 pub(crate) async fn mock_grpc_engine_on(
     wire: mock_worker::config::SchedulerWire,
@@ -27,8 +23,7 @@ pub(crate) async fn mock_grpc_engine_on(
     serve_mock(wire, Vec::new()).await
 }
 
-/// [`mock_grpc_engine_on`] whose worker states `value` of `name` under
-/// `unit` in every load report it makes: the engine's `grpc://` URL.
+/// Returns the mock's `grpc://` URL. Every load report includes `value` for `name` in `unit`.
 #[cfg(test)]
 pub(crate) async fn mock_grpc_engine_stating(
     wire: mock_worker::config::SchedulerWire,
@@ -46,8 +41,6 @@ pub(crate) async fn mock_grpc_engine_stating(
     url
 }
 
-/// A mock gRPC engine on `wire` whose one worker states `values` by name in
-/// every load report it makes.
 #[cfg(test)]
 #[expect(
     clippy::disallowed_methods,
@@ -75,8 +68,7 @@ async fn serve_mock(
         worker_load_values: [(format!("grpc:{port}"), values)].into(),
         ..mock_worker::config::Config::default()
     });
-    // A port an earlier test's engine served on keeps that engine's
-    // overrides; this engine starts from fresh ones.
+    // A reused port can retain another test's overrides.
     let overrides = mock_worker::overrides::fresh_for_port(port);
     tokio::spawn(mock_worker::grpc::serve_with_listener(config, listener));
     (format!("grpc://127.0.0.1:{port}"), overrides)
@@ -98,7 +90,6 @@ mod tests {
     use super::*;
     use crate::server::http_client;
 
-    /// The worker crate's gRPC metadata read on the gateway's connector.
     async fn fetch_grpc_metadata(
         url: &str,
         runtime_type: &str,
@@ -118,15 +109,8 @@ mod tests {
         .map(|(labels, runtime)| (labels, runtime.unwrap_or_default()))
     }
 
-    /// An endpoint that cannot be reached at the transport level must
-    /// short-circuit before the per-runtime fan-out, so one unreachable worker
-    /// costs one dial rather than five.
-    ///
-    /// TCP port 0 cannot be owned by a listener: binding it asks the OS for an
-    /// ephemeral nonzero port. This makes the local transport failure
-    /// deterministic without a bind-then-drop port-reuse race.
-    /// The fan-out aggregate can only be constructed after all runtime probes
-    /// run, so the transport error proves the gate returned first.
+    /// Binding port 0 assigns a nonzero port, so dialing 0 avoids a reuse race. A failed
+    /// transport check costs one dial. The aggregate error requires all runtime probes to finish.
     #[tokio::test]
     async fn unreachable_transport_short_circuits_the_runtime_fanout() {
         let connector = BackendConnector::shared();
@@ -150,12 +134,7 @@ mod tests {
         }
     }
 
-    /// An engine that answers its health check but reports itself not healthy
-    /// (its model still loading, say) is not reachable yet: the runtime it
-    /// speaks answers with the engine's reason, the fan-out fails with it,
-    /// and passes once the engine reports healthy. This is the worker crate's
-    /// reach on the gateway's connector and a served engine; the single
-    /// check's own text is that crate's case.
+    /// An unhealthy reply identifies the runtime but fails reachability with the engine's reason.
     #[tokio::test]
     async fn an_engine_that_reports_not_healthy_is_not_reachable_yet() {
         let (url, engine) = mock_grpc_engine().await;
@@ -186,10 +165,6 @@ mod tests {
             .expect("a healthy engine is reachable");
     }
 
-    /// A runtime that answers its health RPC with `healthy: false` (its
-    /// engine still loading) is identified all the same, by the worker
-    /// crate's step on the gateway's connector; an endpoint nobody answers
-    /// on names every runtime's reason.
     #[tokio::test]
     async fn grpc_detection_identifies_a_runtime_that_reports_not_healthy() {
         use openai_protocol::worker::WorkerSpec;
@@ -242,10 +217,8 @@ mod tests {
         }
     }
 
-    /// For an address the door takes, the host and port the probes dial are
-    /// the ones every line names. Where a client and the gateway's own type
-    /// read an address apart (a caller's rank suffix, whose digits a client
-    /// dials as the host), the door refuses it.
+    /// For accepted URLs, probes must dial the logged host and port. Validation rejects
+    /// rank suffixes whose digits a client would interpret as the host.
     #[test]
     fn the_probes_dial_the_host_a_line_names() {
         use crate::config::validate_worker_url;
@@ -292,7 +265,6 @@ mod tests {
                 "{address} is refused at the door"
             );
         }
-        // The gRPC channel reads the digits as its host too.
         let address = "grpc://127.0.0.1:61845@2130706433";
         let channel: http::Uri = grpc_reachable_url(address)
             .expect(address)
@@ -304,9 +276,7 @@ mod tests {
             validate_worker_url(address).is_err(),
             "{address} is refused at the door"
         );
-        // To the gateway's type these two hold no userinfo, only a host and
-        // its rank: a token alone, a user and a password of digits. A line
-        // would name each whole.
+        // `Endpoint` sees host and rank, leaving a token or a user with a numeric password visible.
         for address in [
             "http://s3cret-token@8080",
             "http://s3cret-user:8080@2130706433",
@@ -323,15 +293,9 @@ mod tests {
         labels.get(key).map(String::as_str)
     }
 
-    /// The crate's mock gRPC engine of each proto, as the probes' tests use
-    /// it: its model id names its model, tokenizer and served name.
     const MOCK_MODEL: &str = "probe-model";
-    /// The mock engine's context length, as it reports it.
     const MOCK_CONTEXT: &str = "32768";
 
-    /// The gRPC read of each proto: the model info's fields become labels,
-    /// the server info adds its own (a vLLM engine's KV connector, an SGLang
-    /// engine's version), and the runtime read is the one asked for.
     #[tokio::test]
     async fn the_grpc_read_takes_the_model_info_and_the_server_info_of_each_proto() {
         use mock_worker::config::SchedulerWire;
@@ -363,12 +327,8 @@ mod tests {
         assert_eq!(label(&labels, server_label), Some("mock"));
     }
 
-    /// A server-info label each proto's engine reports when its server info
-    /// is served, so a read without one shows the gap. The vLLM mock sends
-    /// an empty KV connector, which the flattening drops, so the connector
-    /// is patched in first; the SGLang mock sends its version. The served
-    /// read's test takes its label here too, so the gap proofs' label is
-    /// one a served read is shown to carry.
+    /// Use the same label to prove both presence and absence of server info. Flattening drops
+    /// vLLM's empty connector, so patch it first. SGLang supplies its version.
     fn with_server_label(
         engine: &mock_worker::overrides::WorkerOverrides,
         runtime: &str,
@@ -386,9 +346,7 @@ mod tests {
         }
     }
 
-    /// An engine without a server info (an `Unimplemented` answer) keeps its
-    /// model labels on a plain read and on a strict one, and has no server
-    /// label: the call is a gap, not a failure, on both protos.
+    /// Both protocols tolerate `Unimplemented` for server info even in strict mode.
     #[tokio::test]
     async fn an_engine_without_server_info_keeps_its_model_labels_on_a_plain_and_a_strict_read() {
         use mock_worker::{config::SchedulerWire, overrides::InfoAnswer};
@@ -424,9 +382,6 @@ mod tests {
         }
     }
 
-    /// A server info that fails leaves a gap on a plain read (the model
-    /// labels, no server label) and fails a strict read, named, on both
-    /// protos.
     #[tokio::test]
     async fn a_failing_server_info_leaves_a_gap_for_registration_and_fails_a_strict_read_by_name() {
         use mock_worker::{config::SchedulerWire, overrides::InfoAnswer};
@@ -460,9 +415,7 @@ mod tests {
         }
     }
 
-    /// A model info that fails fails the read, named, strict or not: the
-    /// model's fields are what registration reads, so there is no gap to
-    /// leave, on both protos.
+    /// Registration needs the model fields, so even a plain read must fail if model info fails.
     #[tokio::test]
     async fn a_failing_model_info_fails_the_grpc_read_by_name() {
         use mock_worker::{config::SchedulerWire, overrides::InfoAnswer};
@@ -491,8 +444,6 @@ mod tests {
         }
     }
 
-    /// An engine that refuses the connection fails the read at the dial,
-    /// named, strict or not.
     #[tokio::test]
     async fn an_engine_that_refuses_the_connection_fails_the_grpc_read_at_the_dial() {
         use smg_worker::test_support::RefusedAddress;

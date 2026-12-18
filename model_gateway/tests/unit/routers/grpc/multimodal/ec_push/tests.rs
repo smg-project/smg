@@ -7,7 +7,7 @@ use super::*;
 #[test]
 fn the_encoders_copy_of_the_prompt_mints_one_transfer_id_per_media_hash() {
     use crate::routers::grpc::backend_client::BasicWorkerBuilder;
-    let original = vllm::GenerateRequest {
+    let mut original = vllm::GenerateRequest {
         request_id: "req-1".into(),
         stream: true,
         kv_transfer_params_json: Some("{}".into()),
@@ -19,8 +19,11 @@ fn the_encoders_copy_of_the_prompt_mints_one_transfer_id_per_media_hash() {
     };
     let encoder: Arc<dyn Worker> =
         Arc::new(BasicWorkerBuilder::new("grpc://127.0.0.1:9000").build());
-    let (request, params) =
-        encoder_request(&original, encoder.as_ref(), Some("tcp://127.0.0.1:9001"));
+    let (request, params) = encoder_request(
+        &mut original,
+        encoder.as_ref(),
+        Some("tcp://127.0.0.1:9001"),
+    );
     assert!(request.request_id.starts_with("req-1-encode-"));
     assert!(!request.stream);
     assert!(request.kv_transfer_params.is_none() && request.kv_transfer_params_json.is_none());
@@ -35,7 +38,7 @@ fn the_encoders_copy_of_the_prompt_mints_one_transfer_id_per_media_hash() {
         request.ec_transfer_params_json.as_deref(),
         Some(params.to_string().as_str())
     );
-    let (request, params) = encoder_request(&original, encoder.as_ref(), None);
+    let (request, params) = encoder_request(&mut original, encoder.as_ref(), None);
     assert_eq!(params, json!({}));
     assert_eq!(request.ec_transfer_params_json.as_deref(), Some("{}"));
 }
@@ -306,4 +309,59 @@ async fn dropped_push_releases_every_shard() {
             .await
             .unwrap();
     }
+}
+
+/// The encoder's copy takes the prompt's ids and media over without copying
+/// them, and the original keeps the sampling and KV transfer params the copy
+/// replaces.
+#[test]
+fn the_encoders_copy_takes_the_ids_and_media_without_copying_them() {
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+    let mut original = vllm::GenerateRequest {
+        request_id: "req-1".into(),
+        input: Some(vllm::generate_request::Input::Tokenized(
+            vllm::TokenizedInput {
+                original_text: "describe".into(),
+                input_ids: vec![11, 9, 12],
+            },
+        )),
+        media_refs: Some(vllm::MediaRefs {
+            items: vec![vllm::MediaRef {
+                url: "data:image/png;base64,AAAA".into(),
+                ..Default::default()
+            }],
+        }),
+        sampling_params: Some(vllm::SamplingParams {
+            max_tokens: Some(64),
+            stop: vec!["end".into()],
+            ..Default::default()
+        }),
+        kv_transfer_params_json: Some("{}".into()),
+        ..Default::default()
+    };
+    let Some(vllm::generate_request::Input::Tokenized(prompt)) = &original.input else {
+        panic!("a tokenized prompt");
+    };
+    let ids = prompt.input_ids.as_ptr();
+    let url = original.media_refs.as_ref().expect("references").items[0]
+        .url
+        .as_ptr();
+    let encoder: Arc<dyn Worker> =
+        Arc::new(BasicWorkerBuilder::new("grpc://127.0.0.1:9000").build());
+    let (request, _) = encoder_request(&mut original, encoder.as_ref(), None);
+    let Some(vllm::generate_request::Input::Tokenized(prompt)) = &request.input else {
+        panic!("a tokenized prompt");
+    };
+    assert_eq!(prompt.input_ids, [11, 9, 12]);
+    assert_eq!(prompt.original_text, "describe");
+    assert_eq!(prompt.input_ids.as_ptr(), ids, "the ids are moved in");
+    let refs = request.media_refs.as_ref().expect("references");
+    assert_eq!(refs.items[0].url, "data:image/png;base64,AAAA");
+    assert_eq!(refs.items[0].url.as_ptr(), url, "the url is moved in");
+    let sampling = original
+        .sampling_params
+        .expect("the original's sampling params");
+    assert_eq!(sampling.max_tokens, Some(64));
+    assert_eq!(sampling.stop, ["end"]);
+    assert_eq!(original.kv_transfer_params_json.as_deref(), Some("{}"));
 }

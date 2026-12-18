@@ -5,7 +5,7 @@ use smg_worker::runtime::StallReason;
 
 use super::*;
 use crate::{
-    document::spec::OverloadSpec,
+    document::spec::{OverloadSpec, ProfileNames},
     engine::decision::{LiftedVeto, ShedReason},
 };
 
@@ -330,7 +330,7 @@ fn a_pick_of_two_draws_over_eight_workers_and_not_over_seven() {
         live.write::<false>(eight[fixed.position as usize].as_ref(), row);
     };
     let mut rows = vec![Candidate::default(); pool.len()];
-    let decision = engine.decide_drawn(
+    let decision = engine.decide_drawn::<false>(
         drawn.expect("a pick of two over eight workers is its draw's"),
         &facts,
         &unsaid,
@@ -363,10 +363,11 @@ fn pair_filtered_by(filter: Option<FilterSpec>) -> (AppliedSpec, AppliedSpec) {
     let mut alone = PolicySpec::preset("power_of_two").expect("a built-in preset");
     let mut mixed = PolicySpec::preset("least_load").expect("a built-in preset");
     let mut bound = alone.bindings[0].clone();
-    let named = bound.profile.replace("pair".to_owned());
+    let named = bound.profile.replace("pair".into());
+    let named = named.as_ref().and_then(ProfileNames::one);
     let pair = alone
         .profiles
-        .get_mut(&named.expect("a binding of one profile"))
+        .get_mut(named.expect("a binding of one profile"))
         .expect("the profile it names");
     pair.filter.extend(filter);
     mixed.profiles.insert("pair".to_owned(), pair.clone());
@@ -739,13 +740,14 @@ fn a_request_held_to_places_is_written_whole_on_every_other_road() {
     // A profile that holds a filter the engine does not fold into its one
     // test of a row, here the room rule, draws from the floor on: the
     // request below is its draw's but for the places. Such a filter may be
-    // a host's own, and the rule for a list whose every place is refused
-    // looks at every row, so every record is written.
+    // a host's own, which is handed the whole list and may read any row of
+    // it, so every record is written.
     let decided = std::thread::spawn(|| {
         let rule = FilterSpec::Params(FilterStage::HasRoom(HasRoomParams {
             used: [("load.waiting_uncached_tokens".to_owned(), 1.0)].into(),
-            capacity: Capacity::Fixed(1_000.0),
+            capacity_per_worker: Some(Capacity::Fixed(1_000.0)),
             headroom: 0.0,
+            capacity: None,
         }));
         let ((spec, _), clock) = (pair_filtered_by(Some(rule)), DecisionClock::new());
         let size = 4 * DRAW_FROM;
@@ -900,8 +902,8 @@ fn decide_over_older_rows(name: &str, shed: bool, refused: Refused, older: bool)
 }
 
 /// Where a hard filter refuses every place, the engine's rule for such a
-/// list looks at every row of it: whether any is over its thresholds, and
-/// whether any is doubted. On this road a row at no place holds what the
+/// list reads the rows at its places: whether one is over its thresholds,
+/// and whether one is doubted. On this road a row at no place holds what the
 /// thread's last whole write left on it. Here one such row reads over its
 /// thresholds and one doubted where their workers say neither now, and
 /// then the other way about. Under a binding that steers and one that
@@ -1059,9 +1061,12 @@ fn a_request_a_canary_leaves_held_to_places_reads_the_rows_at_its_places_alone()
             // The canary's profile is a copy of the binding's own: half
             // the requests that carry no key are the canary's.
             let mut document = PolicySpec::preset("power_of_two").expect("a built-in preset");
-            let own = document.bindings[0].profile.clone();
+            let own = document.bindings[0]
+                .profile
+                .as_ref()
+                .and_then(ProfileNames::one);
             let own = own.expect("a binding of one profile");
-            let copy = document.profiles.get(&own).expect("the profile it names");
+            let copy = document.profiles.get(own).expect("the profile it names");
             let copy = copy.clone();
             document.profiles.insert("next".into(), copy);
             let share = r#"{ "profile": "next", "percent": 50 }"#;
@@ -1214,8 +1219,9 @@ fn a_pick_of_two_beside_another_profile_draws_from_the_floor_of_every_profile() 
 fn a_pick_of_two_with_a_filter_of_another_kind_draws_from_the_floor_of_every_profile() {
     let rule = FilterSpec::Params(FilterStage::HasRoom(HasRoomParams {
         used: [("load.waiting_uncached_tokens".to_owned(), 1.0)].into(),
-        capacity: Capacity::Fixed(1_000.0),
+        capacity_per_worker: Some(Capacity::Fixed(1_000.0)),
         headroom: 0.0,
+        capacity: None,
     }));
     let ((alone, mixed), clock) = (pair_filtered_by(Some(rule)), DecisionClock::new());
     let decided = |spec: &AppliedSpec,
@@ -1320,7 +1326,7 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
         live.write::<false>(workers[fixed.position as usize].as_ref(), row);
     };
     let mut rows = vec![Candidate::default(); pool.len()];
-    let decision = spec.engine().decide_drawn(
+    let decision = spec.engine().decide_drawn::<false>(
         drawn,
         &facts,
         &unsaid,
@@ -1360,4 +1366,92 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
         .engine()
         .drawn_for(&facts, &unsaid, pool.len())
         .is_none());
+}
+
+/// A pick of two by the fewest session keys is its draw's before the
+/// records are written, as it is behind them, under the plain picker and
+/// under the one that compares the requests in flight first. The record a
+/// draw writes of a worker carries the worker's count of session keys,
+/// read off the worker's object. So over workers whose counts differ the
+/// draw hands out the whole write's targets for every seed. Of 512 ready
+/// workers a decision writes two records under either picker, whatever
+/// the list holds of the workers' reports, and counts no other worker's
+/// keys. Of the two workers drawn the one that holds fewer keys leads.
+#[test]
+fn a_pick_of_two_by_sessions_counts_the_keys_of_the_two_workers_it_draws() {
+    let by_sessions = |pick: &'static str| {
+        let mut document = PolicySpec::preset("power_of_two").expect("a built-in preset");
+        for profile in document.profiles.values_mut() {
+            profile.score = vec!["fewest-sessions".into()];
+            profile.pick = PickSpec::from(pick);
+        }
+        document
+    };
+    // A worker holds as many keys as its place leaves over five.
+    let keyed = |workers: &[Arc<dyn Worker>]| {
+        for (at, worker) in workers.iter().enumerate() {
+            for key in 0..at % 5 {
+                worker.increment_routing_key_load(&format!("talk-{at}-{key}"));
+            }
+        }
+    };
+    let (workers, loads) = mixed_fleet(64);
+    keyed(&workers);
+    for pick in ["power-of-two", "power-of-two-count-first"] {
+        let document = by_sessions(pick);
+        for converted in [false, true] {
+            let draws = assert_drawn_as_written(&document, &workers, &loads, None, 400, converted);
+            assert_eq!(draws, 400, "{pick}: every decision is its draw's");
+        }
+    }
+
+    // Of 512 workers that are all ready, each decision writes the two
+    // records of its draw and no other, under either picker: with no
+    // report, with reports the list holds no rows of, and with reports
+    // whose rows it holds before the draws. No worker holds a request in
+    // flight, so the counts of the picker that compares them first are
+    // equal, and the scores decide there too: the fewer keys lead.
+    let workers = fleet(512);
+    keyed(&workers);
+    let queued: Vec<i32> = (0..512).map(|at| (at * 37 + 11) % 97 * 40).collect();
+    let (loads, _) = reports(&queued, Duration::from_millis(5));
+    let cx = Constraints::default();
+    for pick in ["power-of-two", "power-of-two-count-first"] {
+        let (spec, clock) = (applied_of(by_sessions(pick)), DecisionClock::new());
+        assert!(spec.engine().needs().active_sessions);
+        for (reported, converted) in [(false, false), (true, false), (true, true)] {
+            let state = format!("{pick}, reported {reported}, rows held {converted}");
+            let loads = reported.then_some(&loads);
+            let pool = PoolRecords::new(&workers, &spec, &clock);
+            if converted {
+                let live = Live::at(spec.engine(), &clock, Instant::now(), loads, None);
+                let _ = pool.write(&workers, &live, &mut Vec::new());
+            }
+            assert_eq!(held(&pool).is_some(), converted, "{state}");
+            let mut apart = 0;
+            for seed in 0..64u64 {
+                let live = Live::at(spec.engine(), &clock, Instant::now(), loads, None);
+                let mut facts = RequestFacts {
+                    seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+                    ..single()
+                };
+                RECORDS_WRITTEN.with(|written| written.set(0));
+                let decision = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
+                let records = RECORDS_WRITTEN.with(Cell::get);
+                assert_eq!(records, 2, "{state}, seed {seed}: of 512 workers");
+                assert!(decision.trace().drew_first(), "{state}, seed {seed}");
+                let keys: Vec<usize> = targets(&decision)
+                    .iter()
+                    .map(|&(at, _)| workers[at as usize].routing_key_load())
+                    .collect();
+                assert_eq!(keys.len(), 2, "{state}, seed {seed}: two targets");
+                assert!(
+                    keys[0] <= keys[1],
+                    "{state}, seed {seed}: the fewer of {keys:?} lead"
+                );
+                apart += u32::from(keys[0] != keys[1]);
+            }
+            assert!(apart > 0, "{state}: no two workers drawn held other counts");
+        }
+    }
 }

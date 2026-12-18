@@ -1,24 +1,23 @@
-//! PD pairing descriptors: what a prefill and a decode must agree on for a
-//! KV handoff to work (#2483).
+//! PD pairing descriptors: what a prefill and a decode must agree on for a KV handoff to work.
 //!
-//! A rendezvous only succeeds between two workers of one runtime that share
-//! a KV transport (NIXL vs Mooncake) and a compatible KV layout, and normally
-//! an engine version. Each PD worker carries a [`PdPairing`] derived from the
-//! labels its engine reports at discovery, or from an explicit
-//! `pairing_protocol` the operator sets: on the worker spec, as a worker
-//! label, or in the engine's own environment (`SMG_PAIRING_PROTOCOL`, which
-//! the gRPC servicers report in server info and so reaches the same label).
-//! Placement pairs a prefill only with a decode whose descriptor is
-//! compatible.
-//! [`PdPairingMode::Lenient`] refuses only a known difference in runtime,
-//! transport or a KV layout fact, so a fleet that reports nothing keeps
-//! working and a rolling engine upgrade keeps pairing;
-//! [`PdPairingMode::Strict`] also refuses a component one side does not
-//! report and a version difference; [`PdPairingMode::Off`] pairs on nothing.
-//! The mode judges the KV handoff alone. What a wire cannot carry at all, a
-//! pair of two known runtimes where the requests are runtime-specific, is
-//! that wire's fact: it holds in every mode, where the pairs are made
-//! (the host's pair index).
+//! A rendezvous only succeeds between two workers of one runtime that share a KV transport
+//! (NIXL vs Mooncake) and a compatible KV layout, and normally an engine version.
+//!
+//! - Each PD worker carries a [`PdPairing`] derived from the labels its engine reports at
+//!   discovery, or from an explicit `pairing_protocol` the operator sets: on the worker spec,
+//!   as a worker label, or in the engine's environment (`SMG_PAIRING_PROTOCOL`, which the gRPC
+//!   servicers report in server info, so it reaches the same label).
+//! - Placement pairs a prefill only with a decode whose descriptor is compatible.
+//! - [`PdPairingMode::Lenient`] refuses only a known difference in runtime, transport or a KV
+//!   layout fact, so a fleet that reports nothing keeps working and a rolling engine upgrade
+//!   keeps pairing.
+//! - [`PdPairingMode::Strict`] also refuses a component one side does not report and a version
+//!   difference.
+//! - [`PdPairingMode::Off`] pairs on nothing.
+//!
+//! The mode judges the KV handoff alone. What a wire cannot carry at all (a pair of two known
+//! runtimes where the requests are runtime-specific) is that wire's fact: it holds in every
+//! mode, where the pairs are made (the host's pair index).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -29,21 +28,17 @@ use crate::{
     worker::{RuntimeType, WorkerSpec},
 };
 
-/// Label under which the pairing protocol arrives when it is not on the
-/// worker spec: set by the operator as a worker label, or reported by the
-/// engine's servicer from its `SMG_PAIRING_PROTOCOL` environment. A worker
-/// label wins over the reported value, since config labels are merged over
-/// discovered ones.
+/// The label that carries the pairing protocol when the worker spec has none. A worker label
+/// wins over a reported value, since config labels are merged over discovered ones.
 pub const PAIRING_PROTOCOL_LABEL: &str = "pairing_protocol";
 
-/// The KV layout facts engines report: the short name used in the pairing
-/// key, the canonical label, and alias labels (one engine's `block_size` is
-/// the page size before canonicalisation).
+/// The KV layout facts engines report: short name (in the pairing key), canonical label, and
+/// alias labels (one engine's `block_size` is the page size).
 const LAYOUT_FACTS: [(&str, &str, &[&str]); 4] = [
     ("dtype", "kv_cache_dtype", &[]),
     ("page", "page_size", &["block_size"]),
-    ("attn", "attention_backend", &[]),
-    ("model", "model_dtype", &[]),
+    ("attn", "attention_backend", &["dsv4_attn_backend"]),
+    ("model", "model_dtype", &["dtype"]),
 ];
 
 /// The canonical labels of the KV layout facts, in the order a descriptor
@@ -90,17 +85,12 @@ impl PairingMismatch {
 /// How a KV transport moves blocks between the workers of a pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KvTransferProfile {
-    /// A rendezvous or side channel per pair: the prefill hands its blocks
-    /// to the one decode the request names (a bootstrap address, a peer's
-    /// side channel, a transfer id), so the gateway tags the sides and probes
-    /// the port the partners meet on.
+    /// A rendezvous or side channel per pair: the prefill hands its blocks to the one decode
+    /// the request names, so the gateway tags the sides and probes the port they meet on.
     P2p,
-    /// A store the deployment shares, keyed by prefix hash: the prefill
-    /// writes its blocks to the store and whichever decode follows reads
-    /// them back. Nothing is agreed per pair and nothing listens for a
-    /// partner, so the gateway mints nothing: it tags no side, hands no
-    /// bootstrap port and probes none; it only runs the decode after the
-    /// prefill. Whether the blocks arrive is the store's business.
+    /// A store the deployment shares, keyed by prefix hash: the prefill writes, a later decode
+    /// reads. The gateway tags no side, hands no bootstrap port and probes none; whether the
+    /// blocks arrive is the store's business.
     Store,
 }
 
@@ -201,6 +191,11 @@ impl PdPairing {
         self.explicit.as_deref()
     }
 
+    /// The prepared-input contract the worker states, when it states one.
+    pub fn prepared(&self) -> Option<&str> {
+        self.prepared.as_deref()
+    }
+
     /// The KV transport, when known.
     pub fn transport(&self) -> Option<&str> {
         self.transport.as_deref()
@@ -289,18 +284,15 @@ impl PdPairing {
 
     /// The first component the two descriptors disagree on, if any.
     ///
-    /// Prepared-input compatibility (`sglang_prepared_key`) is checked in every
-    /// mode, including `Off`: a managed worker exports/consumes prepared decode
-    /// layouts and cannot pair with an unmanaged worker or a different prepared
-    /// contract. Unmanaged workers both have `None`, so normal PD is unchanged.
+    /// Prepared-input compatibility (`sglang_prepared_key`) is checked in every mode, including
+    /// `Off`: a managed worker exports or consumes prepared decode layouts, so it cannot pair
+    /// with an unmanaged worker or a different prepared contract.
     ///
-    /// Runtime, transport and each KV layout fact are hard facts: a known
-    /// difference refuses the pair in every mode but `Off`, a fact one side
-    /// reports and the other does not only under `Strict`, and a layout fact
-    /// neither side reports is not compared. Version is a soft fact: engines
-    /// report it unevenly (one engine's gRPC server info carries none) and a
-    /// rolling upgrade legitimately mixes versions, so it counts only under
-    /// `Strict`, and only when both sides report one.
+    /// Runtime, transport and each KV layout fact are hard facts: a known difference refuses
+    /// the pair in every mode but `Off`, a fact one side reports and the other does not only
+    /// under `Strict`, and a layout fact neither side reports is not compared. Version is a soft
+    /// fact: engines report it unevenly and a rolling upgrade mixes versions, so it counts only
+    /// under `Strict`, and only when both sides report one.
     pub fn mismatch(&self, other: &Self, mode: PdPairingMode) -> Option<PairingMismatch> {
         if self.prepared != other.prepared {
             return Some(PairingMismatch::PreparedInput);
@@ -318,10 +310,9 @@ impl PdPairing {
         ) {
             return Some(mismatch);
         }
-        // Two explicit protocols are the operators' assertion, compared
-        // whole: equal ones settle the pair. One explicit protocol cannot be
-        // checked against derived facts: strict refuses, lenient falls
-        // through to the facts rather than pairing blindly.
+        // Two explicit protocols are the operators' assertion, compared whole: equal ones
+        // settle the pair. One explicit protocol cannot be checked against derived facts:
+        // strict refuses, lenient falls through to the facts.
         match Agreement::of(self.explicit.as_deref(), other.explicit.as_deref()) {
             Agreement::Agree => return None,
             Agreement::Differ => return Some(PairingMismatch::Explicit),
@@ -354,8 +345,6 @@ impl PdPairing {
                 return Some(mismatch);
             }
         }
-        // The soft fact: a version difference counts only under `Strict`, and
-        // only when both sides report one.
         let versions = Agreement::of(self.version.as_deref(), other.version.as_deref());
         (strict && versions == Agreement::Differ).then_some(PairingMismatch::Version)
     }
@@ -377,11 +366,9 @@ fn vllm_connector(spec: &WorkerSpec) -> Option<String> {
         .or_else(|| non_empty(spec.labels.get("kv_connector")))
 }
 
-/// The transfer profile by runtime: where a runtime names a
-/// connector, its name says whether it writes to a store (see
-/// [`connector_profile`]); the other runtimes' transfer
-/// backends all rendezvous per pair. Unknown when the transport
-/// is.
+/// The transfer profile by runtime: where a runtime names a connector, its name says whether
+/// it writes to a store (see [`connector_profile`]); the other runtimes' transfer backends all
+/// rendezvous per pair. Unknown when the transport is.
 fn profile_of(spec: &WorkerSpec, transport_known: bool) -> Option<KvTransferProfile> {
     match spec.runtime_type {
         RuntimeType::Vllm => vllm_connector(spec).map(|connector| connector_profile(&connector)),
@@ -396,12 +383,11 @@ fn profile_of(spec: &WorkerSpec, transport_known: bool) -> Option<KvTransferProf
     }
 }
 
-/// The connectors whose workers meet in a store the deployment shares, by
-/// exact name or family prefix: the Mooncake store, the shared-storage
-/// connector, the FlexKV and 3FS families. Connectors whose blocks stay in
-/// the engine (offloading) or whose disaggregated mode is a per-pair push
-/// the request has to address (the LMCache family) are not listed: they
-/// keep the unknown-connector handling.
+/// The connectors whose workers meet in a shared store, by exact name or family prefix: the
+/// Mooncake store, the shared-storage connector, the FlexKV and 3FS families. Connectors whose
+/// blocks stay in the engine (offloading) or whose disaggregated mode is a per-pair push the
+/// request has to address (the LMCache family) are not listed: they keep the
+/// unknown-connector handling.
 const STORE_CONNECTORS: [&str; 2] = ["MooncakeStoreConnector", "SharedStorageConnector"];
 const STORE_CONNECTOR_FAMILIES: [&str; 2] = ["FlexKV", "HF3FS"];
 
@@ -450,9 +436,8 @@ fn transport_of(spec: &WorkerSpec) -> Option<String> {
     }
 }
 
-/// The transports a connector name may carry: `NixlConnector`,
-/// `MooncakeConnector` and `MoRIIOConnector`, with their variants, name the
-/// transport they contain.
+/// The transports a connector name may carry: `NixlConnector`, `MooncakeConnector`,
+/// `MoRIIOConnector` and their variants name the transport they contain.
 const CONNECTOR_TRANSPORTS: [&str; 3] = ["nixl", "mooncake", "moriio"];
 
 /// A connector name folded to its transport, and a store variant to
@@ -474,6 +459,21 @@ fn normalise_connector(connector: &str) -> String {
     }
 }
 
+/// Canonicalize a model-dtype string (`model_dtype` or SGLang's `dtype` arg)
+/// into a comparable spelling, returning `None` when the value is unresolved
+/// (`auto`) so lenient pairing treats it as unreported rather than a mismatch.
+fn normalise_model_dtype(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    let stripped = lower.strip_prefix("torch.").unwrap_or(lower.as_str());
+    match stripped {
+        "auto" => None,
+        "half" | "fp16" => Some("float16".to_string()),
+        "bf16" => Some("bfloat16".to_string()),
+        "float" | "fp32" => Some("float32".to_string()),
+        other => Some(other.to_string()),
+    }
+}
+
 /// The KV layout facts the engine reports, by short name; a fact the labels
 /// do not carry is absent.
 fn kv_layout_of(labels: &HashMap<String, String>) -> BTreeMap<&'static str, String> {
@@ -482,8 +482,15 @@ fn kv_layout_of(labels: &HashMap<String, String>) -> BTreeMap<&'static str, Stri
         .filter_map(|(short, label, aliases)| {
             std::iter::once(label)
                 .chain(aliases.iter())
-                .find_map(|name| non_empty(labels.get(*name)))
-                .map(|value| (*short, value.to_ascii_lowercase()))
+                .find_map(|name| {
+                    let value = non_empty(labels.get(*name))?;
+                    if *short == "model" {
+                        normalise_model_dtype(&value)
+                    } else {
+                        Some(value.to_ascii_lowercase())
+                    }
+                })
+                .map(|value| (*short, value))
         })
         .collect()
 }
@@ -520,7 +527,7 @@ mod tests {
         assert_eq!(pairing.version(), Some("0.27.1"));
         assert_eq!(
             pairing.key(),
-            "vllm/nixl/dtype=auto,page=16,attn=flash_attn,model=torch.bfloat16"
+            "vllm/nixl/dtype=auto,page=16,attn=flash_attn,model=bfloat16"
         );
         // The connector may also arrive as a discovered label.
         let s = spec(
@@ -879,6 +886,101 @@ mod tests {
         assert_eq!(
             PairingMismatch::Unknown("attention_backend").describe(),
             "unknown attention_backend"
+        );
+    }
+
+    #[test]
+    fn dsv4_attn_backend_and_dtype_aliases_feed_canonical_layout_facts() {
+        let a = PdPairing::derive(&spec(
+            RuntimeType::Sglang,
+            &[
+                ("version", "0.5.23"),
+                ("disaggregation_transfer_backend", "mooncake"),
+                ("kv_cache_dtype", "fp8_e4m3"),
+                ("page_size", "256"),
+                ("dsv4_attn_backend", "flashmla_mega"),
+                ("dtype", "bfloat16"),
+            ],
+        ));
+        let same = PdPairing::derive(&spec(
+            RuntimeType::Sglang,
+            &[
+                ("version", "0.5.23"),
+                ("disaggregation_transfer_backend", "mooncake"),
+                ("kv_cache_dtype", "fp8_e4m3"),
+                ("page_size", "256"),
+                ("attention_backend", "flashmla_mega"),
+                ("model_dtype", "bfloat16"),
+            ],
+        ));
+        let other_attn = PdPairing::derive(&spec(
+            RuntimeType::Sglang,
+            &[
+                ("version", "0.5.23"),
+                ("disaggregation_transfer_backend", "mooncake"),
+                ("kv_cache_dtype", "fp8_e4m3"),
+                ("page_size", "256"),
+                ("dsv4_attn_backend", "fa3"),
+                ("dtype", "bfloat16"),
+            ],
+        ));
+        let other_dtype = PdPairing::derive(&spec(
+            RuntimeType::Sglang,
+            &[
+                ("version", "0.5.23"),
+                ("disaggregation_transfer_backend", "mooncake"),
+                ("kv_cache_dtype", "fp8_e4m3"),
+                ("page_size", "256"),
+                ("dsv4_attn_backend", "flashmla_mega"),
+                ("dtype", "float16"),
+            ],
+        ));
+        assert!(a.compatible(&same, PdPairingMode::Strict));
+        assert_eq!(
+            a.mismatch(&other_attn, PdPairingMode::Lenient),
+            Some(PairingMismatch::KvLayout("attention_backend"))
+        );
+        assert_eq!(
+            a.mismatch(&other_dtype, PdPairingMode::Lenient),
+            Some(PairingMismatch::KvLayout("model_dtype"))
+        );
+    }
+
+    #[test]
+    fn model_dtype_canonicalizes_spellings_and_treats_auto_as_unreported() {
+        let base = |dtype_key: &str, dtype_val: &str| {
+            PdPairing::derive(&spec(
+                RuntimeType::Sglang,
+                &[
+                    ("version", "0.5.23"),
+                    ("disaggregation_transfer_backend", "mooncake"),
+                    ("kv_cache_dtype", "fp8_e4m3"),
+                    ("page_size", "256"),
+                    ("attention_backend", "flashmla_mega"),
+                    (dtype_key, dtype_val),
+                ],
+            ))
+        };
+
+        // Equivalent spellings (torch.* prefix and half/bf16/float aliases) agree in strict mode.
+        assert!(base("dtype", "half")
+            .compatible(&base("model_dtype", "torch.float16"), PdPairingMode::Strict));
+        assert!(base("dtype", "bf16").compatible(
+            &base("model_dtype", "torch.bfloat16"),
+            PdPairingMode::Strict
+        ));
+        assert!(base("dtype", "float")
+            .compatible(&base("model_dtype", "torch.float32"), PdPairingMode::Strict));
+
+        // Unresolved `--dtype auto` is unreported: lenient pairs it with a concrete dtype,
+        // while strict still rejects the unknown layout fact.
+        let auto = base("dtype", "auto");
+        let bf16 = base("model_dtype", "bfloat16");
+        assert!(auto.kv_layout().all(|(k, _)| k != "model_dtype"));
+        assert!(auto.compatible(&bf16, PdPairingMode::Lenient));
+        assert_eq!(
+            auto.mismatch(&bf16, PdPairingMode::Strict),
+            Some(PairingMismatch::Unknown("model_dtype"))
         );
     }
 }

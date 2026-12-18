@@ -1,8 +1,4 @@
-//! What a holder keeps of a registry's generation: the members, and where
-//! the build holds the engine over worker lists, the members by role, each
-//! role's list with its cell, its facts and its reach, the pair classes of
-//! its prefill and decode lists, and the columns an encode request's
-//! decision reads beside its encoder and prefill lists.
+//! Registry generations and the lists a host lends to the in-process engine.
 
 use std::sync::Arc;
 #[cfg(feature = "in-process")]
@@ -15,33 +11,19 @@ use super::reach::{ListReach, Reach};
 #[cfg(feature = "in-process")]
 use crate::engine::{FixedFacts, LentList, PublishedList, Role};
 
-/// What a host keeps of a registry's generation: the members.
-///
-/// Where the build holds the engine over worker lists (the `in-process`
-/// feature), the value also keeps the members by role, for the holder to
-/// lend (`Objects::lent`): each role's list in the registry's order, with a
-/// cell of its own and with what the holder's rows say of each worker. The
-/// reach of each list is cut with it (`Objects::reach`). They
-/// stand for as long as the generation does. A membership change publishes
-/// another generation, whose cells are empty.
-///
-/// The registry makes the value under its own guard, where no member is
-/// read and no lock taken. So the lists are cut behind that, at the
-/// generation's first ask.
+/// The registry constructs a generation under its guard. Read no member and take no lock
+/// there. With `in-process`, defer cutting role lists, facts and reach until first use.
+/// Each list keeps its own cell for the generation's lifetime. Membership changes publish
+/// a new generation with empty cells.
 #[derive(Debug)]
 pub struct Members {
     members: Arc<[Arc<dyn Worker>]>,
-    /// The pair classes of the prefill and decode lists, one set a pairing
-    /// mode.
+    /// One set of prefill and decode pair classes per pairing mode.
     #[cfg(feature = "in-process")]
     pairs: pairs::PairSets,
-    /// The columns an encode request's decision reads beside the encoder
-    /// and prefill lists: derived at the first ask, once.
+    /// Derived on first use for decisions over the encoder and prefill lists.
     #[cfg(feature = "in-process")]
-    encode: OnceLock<EncodeColumns>,
-    /// The members by role: each role's list with its cell, its facts and
-    /// its reach, cut at the generation's first ask, all four by one pass
-    /// over the members.
+    encode: OnceLock<Box<EncodeColumns>>,
     #[cfg(feature = "in-process")]
     by_role: OnceLock<Cut>,
 }
@@ -64,29 +46,25 @@ impl Generation for Members {
     }
 }
 
-/// What a holder states of one member where the generation's lists are
-/// cut: what its row says of the worker, and who can dial it.
+/// The holder supplies row facts and [`Reach`] (wires and gateways) together.
 #[cfg(feature = "in-process")]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Stated {
-    /// What is lent with the worker's list.
     pub(super) facts: FixedFacts,
-    /// The wires the worker states and the gateways that dial it.
     pub(super) reach: Reach,
 }
 
-/// What one pass over a generation's members cuts, each at its role's
-/// place: the role's workers that the holder answered for, published with
-/// the cell beside them and with what it stated of each, and the reach of
-/// the same workers at the same places.
+/// Workers, facts and reach must align at each position within a role.
 #[cfg(feature = "in-process")]
 #[derive(Debug)]
 struct Cut {
     lists: [PublishedList; 4],
     reach: [ListReach; 4],
+    /// Indirection keeps the cell at two words while weak references retain the allocation.
+    /// The host can keep the ring for reuse past this generation.
+    ring: OnceLock<Arc<MembersRing>>,
 }
 
-/// A role's place among a generation's lists and cells.
 #[cfg(feature = "in-process")]
 const fn place(role: Role) -> usize {
     match role {
@@ -99,12 +77,9 @@ const fn place(role: Role) -> usize {
 
 #[cfg(feature = "in-process")]
 impl Members {
-    /// The members of `role`, lent with the cell beside them and with what
-    /// was stated of each. At the generation's first ask `state` says what
-    /// is known of the members, one answer a member in their order, and the
-    /// lists are cut with it: a member it answers `None` for is in no list.
-    /// Asks that meet there wait for the one that cuts. No later ask calls
-    /// `state`.
+    /// The first call to `lent`, [`Self::reach`] or [`Self::ring`] cuts all roles in one pass.
+    /// `state` must supply one answer per member in registry order. `None` excludes that member.
+    /// Concurrent calls wait for initialization. Later calls skip `state`.
     pub(super) fn lent(
         &self,
         role: Role,
@@ -114,10 +89,7 @@ impl Members {
         self.by_role.get_or_init(cut).lists[place(role)].lent()
     }
 
-    /// The reach of the list [`Self::lent`] lends for `role`: one worker's
-    /// reach at each place of that list, and as many as the list. The two
-    /// are cut by one pass, at the generation's first ask of either, and
-    /// `state` is asked there as `lent` asks it.
+    /// One entry per worker in [`Self::lent`] order. The same `state` contract applies.
     pub(super) fn reach(
         &self,
         role: Role,
@@ -127,10 +99,24 @@ impl Members {
         &self.by_role.get_or_init(cut).reach[place(role)]
     }
 
-    /// Each role's members that `stated` answers for, in the members'
-    /// order, with what it says of each, and the reach of each role's
-    /// list. Answers of another count than the members are refused, in
-    /// every build: a pass cut short would leave workers out unseen.
+    /// Build the shared ring only on first use. A generation with no request positions needs
+    /// none. [`Self::lent`] governs `state`. Only the initializer calls `before` for a ring the
+    /// host kept from an earlier generation. See [`MembersRing::over`] for point reuse.
+    pub(super) fn ring(
+        &self,
+        state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
+        before: impl FnOnce() -> Option<Arc<MembersRing>>,
+    ) -> &Arc<MembersRing> {
+        let cut = || self.cut(&state(&self.members));
+        let cut = self.by_role.get_or_init(cut);
+        let laid = || {
+            let lists = cut.lists.iter().map(PublishedList::lent);
+            Arc::new(MembersRing::over(lists, before().as_deref()))
+        };
+        cut.ring.get_or_init(laid)
+    }
+
+    /// Check the count in every build. A short zip would silently omit workers.
     fn cut(&self, stated: &[Option<Stated>]) -> Cut {
         assert_eq!(stated.len(), self.members.len(), "one answer a member");
         let mut workers: [Vec<Arc<dyn Worker>>; 4] = Default::default();
@@ -151,6 +137,7 @@ impl Members {
                 PublishedList::stating(workers.into(), facts.into())
             }),
             reach: reach.map(ListReach::new),
+            ring: OnceLock::new(),
         }
     }
 }
@@ -160,9 +147,13 @@ mod encode;
 #[cfg(feature = "in-process")]
 mod pairs;
 #[cfg(feature = "in-process")]
+mod ring;
+#[cfg(feature = "in-process")]
 pub use encode::EncodeColumns;
 #[cfg(feature = "in-process")]
 pub use pairs::OpenAdmission;
+#[cfg(feature = "in-process")]
+pub(crate) use ring::MembersRing;
 
 #[cfg(test)]
 #[path = "../../tests/unit/worker_host/members/tests/mod.rs"]

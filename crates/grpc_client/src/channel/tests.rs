@@ -1,9 +1,13 @@
+mod credentials;
+#[cfg(feature = "engine-port")]
+mod policy;
+
 use std::{
     future::{poll_fn, Future},
     io,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     task::{Context, Poll},
@@ -11,6 +15,7 @@ use std::{
 };
 
 use http_body::Frame;
+use smg_worker::worker::EngineDial;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
     net::{TcpListener, TcpStream},
@@ -19,14 +24,15 @@ use tokio::{
 use tonic::codegen::{http, Body as _, Bytes, Service};
 
 use super::{
+    bearer,
     connection::{
         drive, open, spent_clock_waker, Connection, End, CLOCK_POLLS, CONNECTION_WINDOW,
         KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, STREAM_WINDOW,
     },
     dial_failure_without_peer, is_keep_alive_timeout, is_transport_failure,
-    normalize_grpc_endpoint, testing, BoxError, Channel, RecvBody, Shared, DEFAULT_CONNECT_TIMEOUT,
+    normalize_grpc_endpoint, testing, BoxError, Channel, RecvBody, DEFAULT_CONNECT_TIMEOUT,
 };
-use crate::{tokenspeed_proto, TokenSpeedSchedulerClient};
+use crate::{tokenspeed_proto, NoopTraceInjector, TokenSpeedSchedulerClient};
 
 #[test]
 fn default_connect_timeout_is_below_the_kernel_syn_ceiling() {
@@ -163,7 +169,10 @@ where
 
 /// A channel over `io` with the given receive windows, the connection
 /// driven with the production keep-alive; the peer is the test's.
-async fn channel_over(io: DuplexStream, stream_window: u32, connection_window: u32) -> Channel {
+async fn channel_over<IO>(io: IO, stream_window: u32, connection_window: u32) -> Channel
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
     channel_over_with(
         io,
         stream_window,
@@ -174,14 +183,16 @@ async fn channel_over(io: DuplexStream, stream_window: u32, connection_window: u
     .await
 }
 
-/// `channel_over` with the keep-alive of the test's choice.
-async fn channel_over_with(
-    io: DuplexStream,
+async fn channel_over_with<IO>(
+    io: IO,
     stream_window: u32,
     connection_window: u32,
     interval: Duration,
     timeout: Duration,
-) -> Channel {
+) -> Channel
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
     let (requests, mut driver) = open(io, stream_window, connection_window)
         .await
         .expect("h2 handshake");
@@ -192,15 +203,14 @@ async fn channel_over_with(
     tokio::spawn(async move {
         let _ = drive(driver, pings, interval, timeout, &ended).await;
     });
-    Channel {
-        shared: Arc::new(Shared {
-            origin: "http://unused.invalid".parse().expect("uri"),
-            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
-            live: Mutex::new(Some(Connection { requests, end })),
-            dial: tokio::sync::Mutex::new(None),
-            dials: AtomicU64::new(0),
-        }),
-    }
+    let channel = Channel::unconnected("http://unused.invalid", DEFAULT_CONNECT_TIMEOUT)
+        .expect("a plain origin");
+    *channel
+        .shared
+        .live
+        .lock()
+        .expect("the test channel's connection lock") = Some(Connection { requests, end });
+    channel
 }
 
 /// A gRPC request on `path` with `body`.
@@ -449,6 +459,117 @@ async fn the_authority_on_the_wire_is_the_host_and_port_without_the_userinfo() {
     peer.stop().await;
 }
 
+// --- the worker's API key ----------------------------------------------
+
+/// A loopback gRPC peer that answers OK and keeps the headers of every
+/// request, as h2's server decoded them from the HEADERS frame.
+async fn header_peer() -> (String, Arc<Mutex<Vec<http::HeaderMap>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let url = format!(
+        "http://{}",
+        listener.local_addr().expect("the bound address")
+    );
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&heard);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only peer, ended with the test's runtime"
+    )]
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let kept = Arc::clone(&kept);
+            #[expect(clippy::disallowed_methods, reason = "test-only peer connection")]
+            tokio::spawn(serve_grpc_ok(stream, move |request| {
+                kept.lock()
+                    .expect("the heard headers")
+                    .push(request.headers().clone());
+            }));
+        }
+    });
+    (url, heard)
+}
+
+/// A channel dialled with a worker's API key sends it on every call as
+/// `authorization: Bearer KEY`, the form an HTTP worker's key takes. A
+/// channel with no key sends the headers it sent before: the keyed call's
+/// headers are the bare call's and that one.
+#[tokio::test]
+async fn a_keyed_channel_sends_the_key_on_every_call_and_a_bare_one_sends_none() {
+    let (url, heard) = header_peer().await;
+    let dial = EngineDial::default().with_api_key("made-up-key");
+    let keyed = TokenSpeedSchedulerClient::connect_with(&url, Arc::new(NoopTraceInjector), &dial)
+        .await
+        .expect("the peer accepts the dial");
+    keyed.health_check().await.expect("the peer answers OK");
+    keyed.health_check().await.expect("the peer answers OK");
+    let bare = TokenSpeedSchedulerClient::connect(&url)
+        .await
+        .expect("the peer accepts the dial");
+    bare.health_check().await.expect("the peer answers OK");
+
+    let heard = heard.lock().expect("the heard headers").clone();
+    let [first, second, plain] = heard.as_slice() else {
+        panic!("three requests, heard {}", heard.len());
+    };
+    for keyed in [first, second] {
+        let key = keyed
+            .get(http::header::AUTHORIZATION)
+            .expect("the key rides the call");
+        assert_eq!(key, "Bearer made-up-key");
+        let mut less = keyed.clone();
+        less.remove(http::header::AUTHORIZATION);
+        assert_eq!(&less, plain);
+    }
+    assert!(
+        plain.get(http::header::AUTHORIZATION).is_none(),
+        "{plain:?}"
+    );
+}
+
+/// Marking the header sensitive keeps it out of the h2 index and debug output.
+#[test]
+fn the_key_is_made_once_a_channel_and_marked_sensitive() {
+    let channel = |key| {
+        let dial = EngineDial::for_key(key);
+        Channel::unconnected_with("grpc://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT, &dial)
+    };
+    let keyed = channel(Some("made-up-key")).expect("valid key");
+    let made = keyed.shared.authorization.as_ref().expect("key's header");
+    assert!(made.is_sensitive());
+    assert!(!format!("{made:?}").contains("made-up-key"), "{made:?}");
+    for key in [None, Some("")] {
+        let bare = channel(key).expect("anonymous");
+        assert!(bare.shared.authorization.is_none());
+    }
+    for key in [
+        "made-up-key ",
+        "made-up-key\t",
+        "made-up\nkey",
+        "made-up\u{7f}",
+    ] {
+        let refused = channel(Some(key)).err().expect("invalid header");
+        assert!(!refused.to_string().contains("made-up"));
+    }
+}
+
+/// Beneath the dial's own rule, the header's maker refuses a key that is no
+/// valid header value (a space or tab at its end, a line break), in words
+/// that hold no part of it.
+#[test]
+fn the_header_maker_refuses_a_key_that_is_no_header_value_in_words_without_it() {
+    for key in ["made-up-key ", "made-up-key\t", "made-up\nkey"] {
+        let Err(refused) = bearer(key) else {
+            panic!("a key that is no header value was taken");
+        };
+        let text = format!("{refused} {refused:?}");
+        assert!(!text.contains("made-up"), "{text}");
+        assert!(text.contains("API key"), "{text}");
+    }
+}
+
 /// A request body that fails on its first frame (an encoder refusing a
 /// message) ends the call with the body's error at once, the stream
 /// reset: nothing waits for an answer the peer cannot give.
@@ -618,6 +739,120 @@ async fn a_one_message_request_is_one_data_frame_that_ends_the_stream() {
     assert_eq!(
         frames[1].2, 5,
         "a gRPC frame of an empty message: {frames:?}"
+    );
+}
+
+/// The client's side of a pipe that keeps where each of its writes ended
+/// in the byte stream; a vectored write is taken whole, as a socket takes
+/// it.
+struct WriteEnds {
+    io: DuplexStream,
+    written: usize,
+    ends: Arc<Mutex<Vec<usize>>>,
+}
+
+impl tokio::io::AsyncRead for WriteEnds {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for WriteEnds {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_write_vectored(cx, &[io::IoSlice::new(buf)])
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let whole: Vec<u8> = bufs.iter().flat_map(|buf| buf.iter().copied()).collect();
+        let this = &mut *self;
+        let written = std::task::ready!(Pin::new(&mut this.io).poll_write(cx, &whole))?;
+        this.written += written;
+        this.ends.lock().expect("the write ends").push(this.written);
+        Poll::Ready(Ok(written))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+/// The HEADERS and the DATA of a one-message request leave in one write:
+/// h2 gives a stream no send capacity before it has written the stream's
+/// HEADERS, so a body write that waited for capacity let the connection
+/// write the HEADERS alone and the DATA in a second write.
+#[tokio::test]
+async fn a_one_message_request_leaves_in_one_write() {
+    const HEADERS: u8 = 0x1;
+    const END_STREAM: u8 = 0x1;
+    let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+    let ends = Arc::new(Mutex::new(Vec::new()));
+    let io = WriteEnds {
+        io: client_io,
+        written: 0,
+        ends: Arc::clone(&ends),
+    };
+    let mut channel = channel_over(io, STREAM_WINDOW, CONNECTION_WINDOW).await;
+    #[expect(clippy::disallowed_methods, reason = "test-only peer, joined below")]
+    let peer = tokio::spawn(async move {
+        let mut preface = [0u8; 24];
+        server_io
+            .read_exact(&mut preface)
+            .await
+            .expect("the preface");
+        // The server's SETTINGS, so the client's request goes out.
+        write_frame(&mut server_io, 0x4, 0, 0, &[]).await;
+        let mut read = preface.len();
+        let mut headers_at = None;
+        loop {
+            let (kind, flags, id, payload) = read_frame(&mut server_io).await.expect("a frame");
+            let at = read;
+            read += 9 + payload.len();
+            if id != 0 && kind == HEADERS {
+                headers_at = Some(at);
+            }
+            if id != 0 && flags & END_STREAM != 0 {
+                // The pipe goes back open: its close would end the call.
+                return (
+                    headers_at.expect("the HEADERS ahead of the end"),
+                    read,
+                    server_io,
+                );
+            }
+        }
+    });
+    let body = tonic::body::Body::new(OneFrame(Some(Bytes::from(vec![1u8; 1024]))));
+    let answer = tokio::time::timeout(
+        Duration::from_millis(500),
+        call(&mut channel, request("/a.B/C", body)),
+    );
+    let (headers_at, end, _server_io) = tokio::select! {
+        sent = peer => sent.expect("peer task"),
+        _ = answer => panic!("the peer answers nothing"),
+    };
+    let ends = ends.lock().expect("the write ends").clone();
+    assert!(
+        !ends.iter().any(|&at| headers_at < at && at < end),
+        "a write ended inside the request ({headers_at}..{end}): {ends:?}"
     );
 }
 

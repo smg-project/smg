@@ -149,7 +149,10 @@ impl Bed {
             worker_overload_shed: shed,
             ..RouterConfig::default()
         };
+        // The pool states its overload by each worker's flag, and reports no
+        // load: the engine reads the flags under no load limit.
         let document = config
+            .unreported()
             .policy_document()
             .expect("the settings mean a document");
         let worker_registry = Arc::new(WorkerRegistry::new());
@@ -180,7 +183,7 @@ impl Bed {
         // The router is built as the gateway builds it, by its own
         // constructor over a context: a field the router gains is filled
         // there, and this file names none of them.
-        let context = app_context_for_tests(config, worker_registry, None);
+        let context = app_context_for_tests(config, worker_registry);
         let router = Router::new(&context)
             .await
             .expect("the router builds over a test context");
@@ -201,7 +204,7 @@ impl Bed {
             ..Default::default()
         };
         self.router
-            .select_transcription_worker(own, None, MODEL, inputs)
+            .select_transcription_worker(own, None, MODEL, inputs, None)
     }
 
     /// The route's answer to a transcription of the pool's model: the

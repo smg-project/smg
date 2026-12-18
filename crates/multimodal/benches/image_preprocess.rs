@@ -1,10 +1,6 @@
-//! Benchmark: SMG image preprocessing vs HF processor baseline.
-//!
-//! Measures the time for model-specific image preprocessing (resize, normalize,
-//! patchify) at various image sizes. Compare results with the companion Python
-//! script `scripts/bench_image_preprocess.py` which benchmarks HF transformers.
-//!
-//! Run:  cargo bench -p llm-multimodal --bench image_preprocess
+//! Time model-specific image resizing, normalization and patching across image sizes.
+//! Compare `cargo bench -p llm-multimodal --bench image_preprocess` with the Hugging Face
+//! Transformers baseline in `scripts/bench_image_preprocess.py`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -33,12 +29,8 @@ use llm_multimodal::{
     Modality,
 };
 
-/// Returns an iteration's output buffer to the crate's pool, as a request does
-/// once its tensor has been sent: the patch tensor or the wire goes back
-/// through the crate's own return path, a float tensor is dropped. Without
-/// this every iteration takes the pool's cold path (a class-sized zeroed
-/// allocation that the bench's allocator maps fresh each time), which is not
-/// what a request pays after the first one of its class.
+/// Recycle patch and wire buffers as after a send to avoid timing a fresh zeroed allocation
+/// for the size class on every iteration. Float tensors are dropped.
 fn returned(inputs: PreprocessedEncoderInputs) {
     match inputs.encoder_input {
         EncoderInput::U8 { patches, .. } => {
@@ -50,7 +42,6 @@ fn returned(inputs: PreprocessedEncoderInputs) {
     }
 }
 
-/// Create a synthetic RGB image with some variation (not all zeros).
 fn make_test_image(width: u32, height: u32) -> DynamicImage {
     let img = RgbImage::from_fn(width, height, |x, y| {
         image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
@@ -98,7 +89,6 @@ fn bench_qwen3_vl(c: &mut Criterion) {
     }
     group.finish();
 
-    // Batch benchmarks
     let mut group = c.benchmark_group("qwen3_vl_batch");
     for batch_size in [3, 5, 10] {
         let owned: Vec<DynamicImage> = (0..batch_size)
@@ -115,7 +105,6 @@ fn bench_qwen3_vl(c: &mut Criterion) {
     }
     group.finish();
 
-    // Extreme: very small and very large
     let mut group = c.benchmark_group("qwen3_vl_extreme");
     let extremes: &[(u32, u32, &str)] = &[
         (32, 32, "tiny_32x32"),
@@ -134,11 +123,9 @@ fn bench_qwen3_vl(c: &mut Criterion) {
     group.finish();
 }
 
-/// A clip's frames through the video path at three frame sizes off the family's
-/// 32-pixel grid, so that every frame is resized to it (a frame already on the
-/// grid is patchified from its borrowed bytes and never reaches the resize),
-/// the frames patchified two by two into one pooled buffer. The throughput is
-/// per frame, in the process's CPU time.
+/// These sizes force a resize to the 32-pixel grid. Frames already at their target size
+/// skip resizing and use borrowed bytes. Pairs of frames share one pooled patch buffer.
+/// Throughput is frames per CPU-second.
 fn bench_qwen3_vl_video(c: &mut Criterion<CpuTime>) {
     const FRAMES: usize = 8;
     let config = PreProcessorConfig::from_json(
@@ -230,11 +217,9 @@ fn bench_llama4(c: &mut Criterion) {
 fn bench_individual_steps(c: &mut Criterion) {
     let sizes: &[(u32, u32)] = &[(640, 480), (1024, 768), (1920, 1080)];
 
-    // Step 1: Resize only
     let mut group = c.benchmark_group("step_resize");
     for &(w, h) in sizes {
         let image = make_test_image(w, h);
-        // Qwen3-VL target: smart_resize result
         let processor = Qwen3VLProcessor::new();
         let (th, tw) = processor.smart_resize(h as usize, w as usize).unwrap();
         group.bench_with_input(
@@ -247,10 +232,8 @@ fn bench_individual_steps(c: &mut Criterion) {
     }
     group.finish();
 
-    // Step 2: to_tensor only
     let mut group = c.benchmark_group("step_to_tensor");
     for &(w, h) in sizes {
-        // Use a pre-resized image to isolate to_tensor cost
         let image = make_test_image(w, h);
         group.bench_with_input(
             BenchmarkId::new("rgb8", format!("{w}x{h}")),
@@ -262,7 +245,6 @@ fn bench_individual_steps(c: &mut Criterion) {
     }
     group.finish();
 
-    // Step 3: normalize only
     let mut group = c.benchmark_group("step_normalize");
     let mean = [0.5, 0.5, 0.5];
     let std = [0.5, 0.5, 0.5];
@@ -295,14 +277,12 @@ fn bench_llama4_steps(c: &mut Criterion) {
             });
     let processor = Llama4VisionProcessor::from_preprocessor_config(&config);
 
-    // 1024x768 is the worst case (1.8x slower than HF)
     let sizes: &[(u32, u32)] = &[(640, 480), (1024, 768), (1920, 1080)];
 
     let mut group = c.benchmark_group("llama4_steps");
     for &(w, h) in sizes {
         let image = make_test_image(w, h);
 
-        // Full preprocess
         group.bench_with_input(
             BenchmarkId::new("full_preprocess", format!("{w}x{h}")),
             &image,
@@ -312,9 +292,8 @@ fn bench_llama4_steps(c: &mut Criterion) {
             },
         );
 
-        // Just resize: the generic bilinear resizer. `full_preprocess` runs
-        // it only for an image with an empty side; every other image goes
-        // through the crate's torch `uint8` kernel, which a bench cannot name.
+        // This generic bilinear path handles empty sides in full_preprocess. For these sizes,
+        // full_preprocess uses the private torch uint8 resizer, inaccessible to the benchmark.
         group.bench_with_input(
             BenchmarkId::new("resize_only", format!("{w}x{h}")),
             &image,
@@ -323,7 +302,6 @@ fn bench_llama4_steps(c: &mut Criterion) {
             },
         );
 
-        // to_tensor_and_normalize on tile-sized image
         let tile_img = make_test_image(336, 336);
         group.bench_with_input(
             BenchmarkId::new("tensor_normalize_336", format!("{w}x{h}")),
@@ -391,7 +369,6 @@ fn bench_to_rgb8(c: &mut Criterion) {
     }
     group.finish();
 
-    // Also test when image is already RGB8 (should be free)
     let mut group = c.benchmark_group("step_to_rgb8_noop");
     for &(w, h) in sizes {
         let image = make_test_image(w, h);
@@ -410,14 +387,12 @@ fn bench_to_rgb8(c: &mut Criterion) {
 fn bench_resize_detailed(c: &mut Criterion) {
     let processor = Qwen3VLProcessor::new();
 
-    // Benchmark: make_test_image + resize + convert back to DynamicImage
     let mut group = c.benchmark_group("step_resize_full_pipeline");
     let sizes: &[(u32, u32)] = &[(640, 480), (1024, 768), (1920, 1080)];
     for &(w, h) in sizes {
         let image = make_test_image(w, h);
         let (th, tw) = processor.smart_resize(h as usize, w as usize).unwrap();
 
-        // fir resize (our path)
         group.bench_with_input(
             BenchmarkId::new("fir", format!("{w}x{h}->{tw}x{th}")),
             &image,
@@ -426,7 +401,6 @@ fn bench_resize_detailed(c: &mut Criterion) {
             },
         );
 
-        // image crate resize (old path, for comparison)
         group.bench_with_input(
             BenchmarkId::new("image_crate", format!("{w}x{h}->{tw}x{th}")),
             &image,
@@ -440,11 +414,8 @@ fn bench_resize_detailed(c: &mut Criterion) {
 
 // ── The wire write: two passes against one ───────────────────────
 
-/// The process's CPU time as the measurement of the wire groups. On a loaded
-/// host the wall clock counts the other tenants' slices of the core; the CPU
-/// clock counts this process's work alone, on every thread it ran on (the
-/// preprocessing pool's included), which is also the cost the gateway pays
-/// per image. Pinned to one core it is the wall time of the work.
+/// CPU nanoseconds across all process threads, including the preprocessing pool, exclude
+/// other processes' time slices. On one pinned core this measures time spent doing the work.
 struct CpuTime;
 
 fn process_cpu_time() -> Duration {
@@ -481,7 +452,6 @@ impl Measurement for CpuTime {
     }
 }
 
-/// Nanoseconds of CPU time in the unit of their magnitude.
 struct CpuTimeFormatter;
 
 impl ValueFormatter for CpuTimeFormatter {
@@ -507,7 +477,6 @@ impl ValueFormatter for CpuTimeFormatter {
         throughput: &Throughput,
         values: &mut [f64],
     ) -> &'static str {
-        // Bytes (or elements) per CPU-second, scaled by the typical rate.
         let (count, what) = match *throughput {
             Throughput::Bytes(bytes) | Throughput::BytesDecimal(bytes) => (bytes as f64, "B"),
             Throughput::Bits(bits) => (bits as f64, "bit"),
@@ -538,15 +507,10 @@ impl ValueFormatter for CpuTimeFormatter {
     }
 }
 
-/// The wire dtypes the arms are measured in: the half-width float the
-/// vector formula writes, the single, and (on the classes the table below
-/// marks) the half the tables write.
+/// The vector formula writes bf16. Selected classes also measure table-based f16 writes.
 const WIRE_DTYPES: [EncoderDtype; 2] = [EncoderDtype::BFloat16, EncoderDtype::Float32];
 
-/// One image class through both arms, per wire dtype: the two passes
-/// (`preprocess` to the patch bytes, then the write in the wire's dtype, as
-/// assembly performs it) and the one pass (`preprocess_wire`). Both arms end
-/// with the wire bytes going back to the pool; the bytes are the same.
+/// For each dtype, `preprocess_wire` must match the bytes from the two-pass assembly path.
 fn bench_wire_arms<P: VisionPreProcessor>(
     group: &mut BenchmarkGroup<'_, CpuTime>,
     processor: &P,
@@ -601,10 +565,8 @@ fn bench_wire_arms<P: VisionPreProcessor>(
     }
 }
 
-/// The class label of a source size: the size alone when the size rule
-/// leaves it (the arms then differ by the patch layout and the write alone),
-/// else the size and its target (a resize in both arms first, as most
-/// images have).
+/// A target in the label means both paths resize first. Otherwise only patch layout and
+/// writing differ.
 fn wire_class(w: u32, h: u32, target: (usize, usize)) -> String {
     let (th, tw) = target;
     if (tw as u32, th as u32) == (w, h) {
@@ -616,17 +578,14 @@ fn wire_class(w: u32, h: u32, target: (usize, usize)) -> String {
 
 // ── DeepSeek V4.1: one image per size class ──────────────────────
 
-/// The per-image cost of the patch processor (the contain fit or stretch to
-/// the planned grid, then the normalised patches) on one image of each size
-/// class, in CPU time: what an image pays before its request can leave.
+/// Per-image CPU time includes fitting or stretching to the grid and normalizing patches.
 fn bench_deepseek_v41(c: &mut Criterion<CpuTime>) {
     let config = PreProcessorConfig::from_json(
         r#"{"patch_size": 14, "min_pixels": 295936, "downsample_ratio": 3, "max_image_tokens": 1024}"#,
     )
     .unwrap();
     let processor = DeepseekV41Processor::from_preprocessor_config(&config);
-    // (class, width, height): the medians of the size classes an image
-    // corpus falls into, from a small diagram to a 4k-side scan.
+    // Median dimensions of each size class in an image corpus.
     let classes: &[(&str, u32, u32)] = &[
         ("small", 300, 232),
         ("medium", 640, 480),
@@ -661,11 +620,9 @@ fn bench_deepseek_v41(c: &mut Criterion<CpuTime>) {
 
 // ── Step3-VL: one image per size class ───────────────────────────
 
-/// The per-image cost of the global-view-and-crops processor (the Pillow
-/// resizes, the crops, the normalized antialiased resize of the view to 728
-/// and of every crop to 504) on one image of each size class, in CPU time:
-/// the crop count grows with the size, from none on a small diagram to
-/// thirty on a capped 4k-side scan.
+/// Per-image CPU time includes Pillow resizes and normalized antialiased resizing to 728 px
+/// for the global view and 504 px per crop. These cases range from zero crops to 30 after
+/// capping the 4K scan.
 fn bench_step3_vl(c: &mut Criterion<CpuTime>) {
     let processor = Step3VLProcessor::new();
     let classes: &[(&str, u32, u32)] = &[
@@ -699,8 +656,7 @@ fn bench_step3_vl(c: &mut Criterion<CpuTime>) {
 
 // ── One image request at one thread: decode and preprocess ───────
 
-/// `image` encoded as a baseline JPEG at quality 90, the form most requests
-/// carry.
+/// Baseline JPEG at quality 90 matches the usual request format.
 fn jpeg_bytes(image: &DynamicImage) -> Bytes {
     let mut encoded = Vec::new();
     JpegEncoder::new_with_quality(&mut encoded, 90)
@@ -709,11 +665,7 @@ fn jpeg_bytes(image: &DynamicImage) -> Bytes {
     Bytes::from(encoded)
 }
 
-/// The crate's share of one image request, as a request pays it: the encoded
-/// bytes become a frame, the frame decodes on first use (through TurboJPEG
-/// when its library loads, else the pure-Rust decoder), the family's
-/// processor writes the bfloat16 wire in one pass where it has one (else the
-/// patch tensor and then the wire), and the wire bytes go back to the pool.
+/// First access tries TurboJPEG when loaded, with the pure-Rust JPEG decoder as fallback.
 fn decode_and_preprocess<P: VisionPreProcessor>(processor: &P, encoded: &Bytes, size: ImageSize) {
     let frame = ImageFrame::encoded(
         encoded.clone(),
@@ -727,9 +679,8 @@ fn decode_and_preprocess<P: VisionPreProcessor>(processor: &P, encoded: &Bytes, 
     wire_request(processor, &images);
 }
 
-/// One request's share of a processor: the one-pass bfloat16 wire where the
-/// processor writes it, else the patch tensor and the wire write; the wire
-/// bytes go back to the pool as a sent payload returns them.
+/// As after a send, recycle the bf16 wire buffer. Processors without a one-pass write
+/// produce patches for a separate wire write.
 fn wire_request<P: VisionPreProcessor>(processor: &P, images: &[&DynamicImage]) {
     let inputs = processor
         .preprocess_wire(images, EncoderDtype::BFloat16)
@@ -743,13 +694,9 @@ fn wire_request<P: VisionPreProcessor>(processor: &P, images: &[&DynamicImage]) 
     );
 }
 
-/// The Gemma 4 processor on the request's path per image class, in CPU time
-/// at one thread: the plain sizes, the budget's own square (768x768 maps to
-/// itself under the resize rule, so that row is the one-pass write alone), a
-/// square over the budget (896x896 is 3136 patches against 2520: a downscale
-/// to 768x768 plus the write) and a batch of ten; every other image resizes
-/// to the fixed patch budget, so those rows read the resample and the patch
-/// write of about 1.9 M elements each.
+/// At one thread, 768x768 isolates the one-pass write. At 896x896, 3136 patches exceed the
+/// 2520 budget, forcing a resize to 768x768. The other sizes also include resampling and a
+/// write of about 1.9 million elements per image.
 fn bench_gemma4(c: &mut Criterion<CpuTime>) {
     let processor = Gemma4Processor::new();
     let mut group = c.benchmark_group("gemma4_preprocess");
@@ -782,12 +729,7 @@ fn bench_gemma4(c: &mut Criterion<CpuTime>) {
     group.finish();
 }
 
-/// One 1024x768 image through decode and preprocess per family, as a colour
-/// JPEG and as a greyscale JPEG, in CPU time at one thread: the class a
-/// comparison with the published crate once read slower at one thread while
-/// the larger sizes read faster, so a change to the decode or the wire path
-/// shows here before it shows in a service. The source is the synthetic
-/// image of the other groups, encoded here (the greyscale from its luma).
+/// Use one thread to track CPU time for the 1024x768 case, sensitive to decode and wire costs.
 #[expect(
     clippy::print_stderr,
     reason = "the decoder the rows ran through is printed once beside them"
@@ -842,10 +784,8 @@ fn bench_decode_preprocess(c: &mut Criterion<CpuTime>) {
     group.finish();
 }
 
-/// The processors that emit pixel bytes write the wire in two passes or in
-/// one; this group is the speed of each per image class and wire dtype on
-/// the sizes of the groups above (the plain sizes, the extremes) and the
-/// sizes just off a target that resize to it.
+/// For pixel-byte processors, include sizes just off a resize target as well as common
+/// and extreme sizes.
 fn bench_wire_write(c: &mut Criterion<CpuTime>) {
     let config = PreProcessorConfig::from_json(
         r#"{"do_resize": true, "size": {"shortest_edge": 3136, "longest_edge": 12845056}}"#,
@@ -902,9 +842,8 @@ fn bench_wire_write(c: &mut Criterion<CpuTime>) {
     }
     group.finish();
 
-    // The processor that normalizes in `bfloat16` steps, whose vector
-    // formula is its own: one tile without a resize, a full canvas with the
-    // global view, and a photo that resizes first.
+    // Llama 4 normalizes in bf16 steps with its own vector formula. Cover an unscaled tile,
+    // a full canvas with a global view and a photo that needs resizing.
     let llama4 = Llama4VisionProcessor::from_preprocessor_config(
         &PreProcessorConfig::from_json(
             r#"{"do_resize": true, "size": {"height": 336, "width": 336}}"#,

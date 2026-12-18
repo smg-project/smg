@@ -1,0 +1,14 @@
+# A ring keyed by a header, with no sessions rule: each request of a key
+# goes to the key's first owner that passes the filter.
+apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources: [{ header: x-key }]
+profiles:
+  ring:
+    filter: [healthy]
+    score: [consistent-hash]
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: ring

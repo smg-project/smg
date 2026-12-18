@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Error, Result};
+use anyhow::{Context, Error, Result};
 use tracing::debug;
 
 use crate::{
@@ -546,9 +546,8 @@ async fn load_tokenizer(
     readings: Readings,
 ) -> Result<Arc<dyn traits::Tokenizer>> {
     // Parse off the runtime. Await the download here so it stops when this future is dropped.
-    // Check if it's a file path
     let path = Path::new(model_name_or_path);
-    if path.exists() {
+    if is_local_tokenizer(model_name_or_path)? {
         let (source, chat_template) = (
             model_name_or_path.to_owned(),
             chat_template_path.map(str::to_owned),
@@ -571,7 +570,7 @@ async fn load_tokenizer(
     }
 
     // Check if it's a GPT model name that should use Tiktoken
-    if !starts_as_a_path(model_name_or_path) && is_likely_openai_model(model_name_or_path) {
+    if is_likely_openai_model(model_name_or_path) {
         // Try tiktoken first, but fall back to HuggingFace if it fails
         let name = model_name_or_path.to_owned();
         match off_the_runtime(move || TiktokenTokenizer::from_model_name(&name)).await {
@@ -583,11 +582,6 @@ async fn load_tokenizer(
                 );
             }
         }
-    }
-
-    // A path that is not on this host fails here: the Hub is never asked for it.
-    if names_a_path(model_name_or_path) {
-        return Err(Error::msg(format!("File not found: {model_name_or_path}")));
     }
 
     // Try to download tokenizer files from HuggingFace
@@ -774,6 +768,16 @@ pub fn note_worker_bundle(tokenizer: &dyn traits::Tokenizer, dir: &Path) {
     }
 }
 
+fn is_local_tokenizer(name: &str) -> Result<bool> {
+    let exists = Path::new(name)
+        .try_exists()
+        .with_context(|| format!("Failed to check tokenizer path: {name}"))?;
+    if !exists && names_a_path(name) {
+        return Err(Error::msg(format!("File not found: {name}")));
+    }
+    Ok(exists)
+}
+
 /// Whether `name` can only be a path, never a repository id (`owner/name`):
 /// absolute, relative to `.` or `~`, or more than one separator. The Python
 /// binding's loader holds the same rule; the gateway's `names_a_local_path`
@@ -857,9 +861,7 @@ pub fn create_tokenizer_with_chat_template_blocking(
     model_name_or_path: &str,
     chat_template_path: Option<&str>,
 ) -> Result<Arc<dyn traits::Tokenizer>> {
-    // Check if it's a file path
-    let path = Path::new(model_name_or_path);
-    if path.exists() {
+    if is_local_tokenizer(model_name_or_path)? {
         return create_tokenizer_reading(
             model_name_or_path,
             chat_template_path,
@@ -869,7 +871,7 @@ pub fn create_tokenizer_with_chat_template_blocking(
 
     // Check if it's a GPT model name that should use Tiktoken
     // Try tiktoken first, but fall back to HuggingFace if it fails
-    if !starts_as_a_path(model_name_or_path) && is_likely_openai_model(model_name_or_path) {
+    if is_likely_openai_model(model_name_or_path) {
         match TiktokenTokenizer::from_model_name(model_name_or_path) {
             Ok(tokenizer) => return Ok(Arc::new(tokenizer)),
             Err(e) => {
@@ -1288,19 +1290,40 @@ mod tests {
         }
     }
 
-    /// A path that is not on this host is no model name either: its last
-    /// segment picks no built-in vocabulary. The blocking factory hands the
-    /// name on to the async one, so one load holds both to the rule.
-    #[test]
-    fn a_path_that_does_not_exist_is_not_read_as_an_openai_model_name() {
-        let dir = tempfile::tempdir().unwrap();
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_path_that_does_not_exist_is_not_read_as_an_openai_model_name() {
+        let dir = tempfile::tempdir().expect("temporary directory");
         let missing = dir.path().join("gpt-4o");
-        let name = missing.to_str().unwrap();
-        let error = create_tokenizer(name)
-            .err()
-            .expect("nothing to load")
-            .to_string();
-        assert_eq!(error, format!("File not found: {name}"));
+        for name in ["models/local/gpt-4o", missing.to_str().expect("UTF-8 path")] {
+            for result in [create_tokenizer(name), create_tokenizer_async(name).await] {
+                let error = result
+                    .err()
+                    .unwrap_or_else(|| panic!("loaded {name} as an OpenAI model"));
+                assert_eq!(error.to_string(), format!("File not found: {name}"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_path_lookup_error_does_not_select_an_openai_model() {
+        use std::io;
+
+        let name = "org\0/gpt-4o";
+        for result in [create_tokenizer(name), create_tokenizer_async(name).await] {
+            let error = result.err().expect("invalid tokenizer path");
+            let cause = error.downcast_ref::<io::Error>().expect("I/O error");
+            assert_eq!(cause.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains(name), "{error:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repository_id_can_select_an_openai_model() {
+        let name = "org/gpt-4o";
+        for result in [create_tokenizer(name), create_tokenizer_async(name).await] {
+            let tokenizer = result.expect("built-in GPT-4o tokenizer");
+            assert_eq!(tokenizer.vocab_size(), 200_019);
+        }
     }
 
     #[tokio::test]

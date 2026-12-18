@@ -1,4 +1,6 @@
-use tokio::sync::watch;
+use std::time::Duration;
+
+use tokio::task::JoinSet;
 
 use super::*;
 
@@ -49,4 +51,37 @@ fn a_monitor_that_is_gone_leaves_its_last_snapshot() {
     drop(monitor);
     assert!(Arc::ptr_eq(loads.newest(), &last));
     assert!(Arc::ptr_eq(loads.newest(), &last));
+}
+
+/// The task that tells the store's engine waits for its stop. A monitor
+/// that is gone publishes no more and ends no task: a task of the serve
+/// that ends ahead of the stop ends the serve. The case's clock is
+/// paused. An hour of it passes behind the monitor's end with no stop
+/// said, and the task stands. Behind the stop it has ended with no more
+/// of that clock passed.
+#[tokio::test(start_paused = true)]
+async fn the_engines_teller_outlasts_its_monitor_and_ends_at_its_stop() {
+    let (monitor, channel) = watch::channel(Arc::new(LoadSnapshot::default()));
+    let (stop, stopped) = watch::channel(false);
+    let mut task = JoinSet::new();
+    task.spawn(tell_engine(Arc::new(MemoryStore::new()), channel, stopped));
+    monitor.send_replace(Arc::new(LoadSnapshot::default()));
+    drop(monitor);
+    let early = tokio::time::timeout(Duration::from_secs(3_600), task.join_next()).await;
+    assert!(
+        early.is_err(),
+        "the task ended with no stop said: {early:?}"
+    );
+    let said = tokio::time::Instant::now();
+    stop.send(true).expect("the task holds the receiver");
+    tokio::time::timeout(Duration::from_secs(20), task.join_next())
+        .await
+        .expect("the task ends within 20 s of its stop")
+        .expect("one task")
+        .expect("it ended by itself");
+    assert_eq!(
+        said.elapsed(),
+        Duration::ZERO,
+        "the task ended in the instant its stop was said"
+    );
 }

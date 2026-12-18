@@ -4903,8 +4903,9 @@ fn background_without_storage_is_accepted() {
     }
 }
 
-/// `top_p` above 1 and more than four `stop` sequences (an extension of the
-/// Responses request) name the bound crossed, as on Chat Completions.
+/// `top_p` above 1, more than four `stop` sequences and a `stop` sequence
+/// longer than its bound (an extension of the Responses request) name the
+/// bound crossed, as on Chat Completions.
 #[test]
 fn bounds_crossed_are_named_as_the_public_api_names_them() {
     for (field, value, code) in [
@@ -4915,6 +4916,7 @@ fn bounds_crossed_are_named_as_the_public_api_names_them() {
             json!(["a", "b", "c", "d", "e"]),
             "array_above_max_length",
         ),
+        ("stop", json!(["s".repeat(1025)]), "stop_sequence_too_long"),
     ] {
         let mut body = json!({"model": "m", "input": "hi"});
         body[field] = value;
@@ -4922,7 +4924,11 @@ fn bounds_crossed_are_named_as_the_public_api_names_them() {
         let errors = request.validate().unwrap_err();
         assert_eq!(errors.field_errors()[field][0].code, code, "{field}");
     }
-    for (field, value) in [("top_p", json!(1.0)), ("stop", json!(["a", "b", "c", "d"]))] {
+    for (field, value) in [
+        ("top_p", json!(1.0)),
+        ("stop", json!(["a", "b", "c", "d"])),
+        ("stop", json!(["s".repeat(1024)])),
+    ] {
         let mut body = json!({"model": "m", "input": "hi"});
         body[field] = value;
         assert!(

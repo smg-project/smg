@@ -1,0 +1,15 @@
+# Requests that carry x-pin: long may go only to a worker labelled with
+# the long context, which no worker of the cell is.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_model_len=65536]
+profiles:
+  turns:
+    pick: round-robin
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [long] } }
+    labels: [max_model_len=65536]
+    profile: turns
+  - match: { model: "*" }
+    profile: turns
