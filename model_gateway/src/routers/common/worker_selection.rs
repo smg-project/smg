@@ -15,9 +15,10 @@ use smg_external_router::ExternalRouterSpec;
 use smg_worker::{
     health::overload::STAGE_SELECTION,
     identity::{
-        basic::{try_http_client, RuntimeType, Worker},
+        basic::{try_http_client, Worker},
         endpoint::Endpoint,
     },
+    registry::RoutingSnapshot,
 };
 use tokio::sync::OnceCell;
 
@@ -25,7 +26,7 @@ use crate::routers::{
     common::{
         header_utils::{apply_provider_headers, extract_auth_header},
         overload,
-        snapshot::{WorkerRegistry, WorkerRegistryExt},
+        snapshot::WorkerRegistry,
     },
     error,
 };
@@ -89,25 +90,29 @@ impl<'a> WorkerSelector<'a> {
         inventory: &OpenAiInventoryRefresh,
     ) -> Result<(), Response> {
         let router = smg_external_router::known::OPENAI;
-        let workers_now = || {
-            let mut workers = self.external_model_workers(Some(&router));
+        let has_model = |fleet: &RoutingSnapshot| {
+            if self.registry.contains_model(model_id) {
+                return true;
+            }
+            let filter = fleet.several_providers().then_some(&router);
+            fleet.serving_carded(model_id).any(|(worker, served_as)| {
+                filter.is_none_or(|router| served_as.taken_by(|provider| router.takes(provider)))
+                    && worker.is_healthy()
+            })
+        };
+        let workers_of = |fleet: &RoutingSnapshot| {
+            let mut workers = Self::external_model_workers_of(fleet, Some(&router));
             workers.sort_unstable_by_key(|worker| Arc::as_ptr(worker).cast::<()>());
             workers
-        };
-        // A lazy refresh sets model cards without changing the model index.
-        let has_model = |workers: &[Arc<dyn Worker>]| {
-            self.registry.contains_model(model_id)
-                || workers
-                    .iter()
-                    .any(|worker| worker.any_model(&mut |card| card.matches(model_id)))
         };
         if self.registry.contains_model(model_id) {
             return Ok(());
         }
-        let mut workers = workers_now();
-        if has_model(&workers) {
+        let fleet = self.registry.global_generation();
+        if has_model(fleet.routing()) {
             return Ok(());
         }
+        let mut workers = workers_of(fleet.routing());
 
         let unavailable = || {
             error::service_unavailable(
@@ -124,10 +129,11 @@ impl<'a> WorkerSelector<'a> {
                     .complete
                     .get_or_init(|| self.refresh_external_models(&refresh.workers, None))
                     .await;
-                workers = workers_now();
-                if has_model(&workers) {
+                let fleet = self.registry.global_generation();
+                if has_model(fleet.routing()) {
                     return Ok(());
                 }
+                workers = workers_of(fleet.routing());
                 if same_workers(&refresh.workers, &workers) {
                     return Err(if complete {
                         error::model_not_found(model_id)
@@ -143,7 +149,7 @@ impl<'a> WorkerSelector<'a> {
         match result {
             Ok(result) => result,
             // Workers can publish their cards before all reads finish.
-            Err(_) if has_model(&workers_now()) => Ok(()),
+            Err(_) if has_model(self.registry.global_generation().routing()) => Ok(()),
             Err(_) => Err(unavailable()),
         }
     }
@@ -171,18 +177,16 @@ impl<'a> WorkerSelector<'a> {
         &self,
         req: &SelectWorkerRequest<'_>,
     ) -> Result<Arc<dyn Worker>, Response> {
-        if let Some(worker) = self.find_best_worker(req) {
+        let fleet = self.registry.global_generation();
+        if let Some(worker) = Self::find_best_worker(fleet.routing(), req) {
             return Ok(worker);
         }
 
         // Shed before the refresh, not after. Refresh-on-miss is the expensive
-        // branch — a second registry walk plus a `/v1/models` fan-out under a
-        // 5 s timeout — and a fleet whose every worker is vetoed will not be
-        // un-vetoed by re-reading model lists. Without this, saturation turns
-        // each of these requests into three registry walks and up to 5 s of
-        // network wait to reach a 503 that carries neither the shed error code
-        // nor the shed counter.
-        if let Some(verdict) = self.all_overloaded_verdict(req) {
+        // branch — a `/v1/models` fan-out under a 5 s timeout — and a fleet
+        // whose every worker is vetoed will not be un-vetoed by re-reading
+        // model lists.
+        if let Some(verdict) = self.all_overloaded_verdict(fleet.routing(), req) {
             return verdict;
         }
 
@@ -192,12 +196,14 @@ impl<'a> WorkerSelector<'a> {
         );
 
         let auth = extract_auth_header(req.headers, None);
-        let external_workers = self.external_model_workers(req.router.as_ref());
+        let external_workers =
+            Self::external_model_workers_of(fleet.routing(), req.router.as_ref());
         self.refresh_external_models(&external_workers, auth.as_ref())
             .await;
 
-        self.find_best_worker(req).ok_or_else(|| {
-            if self.any_worker_supports_model(req) {
+        let fleet = self.registry.global_generation();
+        Self::find_best_worker(fleet.routing(), req).ok_or_else(|| {
+            if Self::any_worker_supports_model(fleet.routing(), req) {
                 error::service_unavailable(
                     "service_unavailable",
                     format!(
@@ -211,37 +217,30 @@ impl<'a> WorkerSelector<'a> {
         })
     }
 
-    /// The pool selection walks. `require_available` adds the `is_available()`
-    /// veto; the shed path takes the same pool without it, so the shed verdict
-    /// always describes exactly what selection saw.
-    fn candidate_pool(
-        &self,
-        req: &SelectWorkerRequest<'_>,
-        require_available: bool,
-    ) -> Vec<Arc<dyn Worker>> {
-        let workers: Vec<_> = self
-            .registry
-            .get_routing_workers()
-            .iter()
-            .filter(|worker| Self::matches_worker_filters(worker, req))
-            .filter(|worker| !require_available || worker.is_available())
-            .cloned()
-            .collect();
-        let candidates = match &req.router {
-            Some(router) => filter_by_router(workers, router),
-            None => workers,
-        };
-        candidates
-            .into_iter()
-            .filter(|w| w.supports_model(req.model_id))
-            .filter(|w| !req.require_realtime_capable || w.is_realtime_capable())
-            .collect()
+    /// Workers in `fleet` serving `req.model_id` that pass its filters.
+    fn model_workers<'s>(
+        fleet: &'s RoutingSnapshot,
+        req: &'s SelectWorkerRequest<'s>,
+    ) -> impl Iterator<Item = &'s Arc<dyn Worker>> {
+        let router = req.router.as_ref().filter(|_| fleet.several_providers());
+        fleet
+            .serving(req.model_id)
+            .filter(move |(_, served_as)| {
+                router.is_none_or(|router| served_as.taken_by(|provider| router.takes(provider)))
+            })
+            .map(|(worker, _)| worker)
+            .filter(move |worker| Self::matches_worker_filters(worker, req))
+            .filter(move |worker| !req.require_realtime_capable || worker.is_realtime_capable())
     }
 
-    fn find_best_worker(&self, req: &SelectWorkerRequest<'_>) -> Option<Arc<dyn Worker>> {
-        self.candidate_pool(req, true)
-            .into_iter()
-            .min_by_key(|w| w.load())
+    fn find_best_worker(
+        fleet: &RoutingSnapshot,
+        req: &SelectWorkerRequest<'_>,
+    ) -> Option<Arc<dyn Worker>> {
+        Self::model_workers(fleet, req)
+            .filter(|worker| worker.is_available())
+            .min_by_key(|worker| worker.load())
+            .cloned()
     }
 
     /// The verdict on a pool whose every worker is vetoed, judged on the miss
@@ -252,9 +251,10 @@ impl<'a> WorkerSelector<'a> {
     /// routable), so the usual miss handling continues.
     fn all_overloaded_verdict(
         &self,
+        fleet: &RoutingSnapshot,
         req: &SelectWorkerRequest<'_>,
     ) -> Option<Result<Arc<dyn Worker>, Response>> {
-        let candidates = self.candidate_pool(req, false);
+        let candidates: Vec<_> = Self::model_workers(fleet, req).cloned().collect();
         let shedding = self.registry.overload_shed_enabled();
         if let Some(shed) = overload::shed_if_all_overloaded(&candidates, req.model_id, shedding) {
             return Some(Err(shed));
@@ -265,38 +265,26 @@ impl<'a> WorkerSelector<'a> {
 
     /// Check if any healthy worker supports the model (regardless of circuit breaker).
     /// Used to distinguish "model not found" from "all workers circuit-broken".
-    fn any_worker_supports_model(&self, req: &SelectWorkerRequest<'_>) -> bool {
-        let workers: Vec<_> = self
-            .registry
-            .get_routing_workers()
-            .iter()
-            .filter(|worker| Self::matches_worker_filters(worker, req))
-            .filter(|worker| worker.is_healthy())
-            .cloned()
-            .collect();
-        let candidates = match &req.router {
-            Some(router) => filter_by_router(workers, router),
-            None => workers,
-        };
-        candidates.iter().any(|w| {
-            w.supports_model(req.model_id)
-                && (!req.require_realtime_capable || w.is_realtime_capable())
-        })
+    fn any_worker_supports_model(fleet: &RoutingSnapshot, req: &SelectWorkerRequest<'_>) -> bool {
+        Self::model_workers(fleet, req).any(|worker| worker.is_healthy())
     }
 
-    /// Only include workers the router takes, so a caller's key stays
-    /// within its provider.
-    fn external_model_workers(&self, router: Option<&ExternalRouterSpec>) -> Vec<Arc<dyn Worker>> {
-        self.registry
-            .get_routing_workers()
-            .iter()
-            .filter(|worker| {
-                worker.metadata().spec.runtime_type == RuntimeType::External
-                    && worker.is_healthy()
-                    && router.is_none_or(|router| router.takes(worker.default_provider()))
-            })
+    /// Only include workers whose reached provider the router takes, so a
+    /// caller's key stays within its provider.
+    fn external_model_workers_of(
+        fleet: &RoutingSnapshot,
+        router: Option<&ExternalRouterSpec>,
+    ) -> Vec<Arc<dyn Worker>> {
+        fleet
+            .external_reaching(|provider| router.is_none_or(|router| router.takes(provider)))
+            .filter(|worker| worker.is_healthy())
             .cloned()
             .collect()
+    }
+
+    #[cfg(test)]
+    fn external_model_workers(&self, router: Option<&ExternalRouterSpec>) -> Vec<Arc<dyn Worker>> {
+        Self::external_model_workers_of(self.registry.global_generation().routing(), router)
     }
 
     /// Each worker uses its own configured key when the caller sends none.
@@ -325,34 +313,6 @@ impl<'a> WorkerSelector<'a> {
         tokio::time::timeout(MODEL_REFRESH_TIMEOUT, join_all(futures))
             .await
             .is_ok_and(|results| results.iter().all(Result::is_ok))
-    }
-}
-
-/// In multi-provider setups, keep only the workers `router` takes. In
-/// single-provider (or no-provider) setups, return all workers unchanged.
-fn filter_by_router(
-    workers: Vec<Arc<dyn Worker>>,
-    router: &ExternalRouterSpec,
-) -> Vec<Arc<dyn Worker>> {
-    let mut first_provider: Option<Option<ProviderType>> = None;
-    let has_multiple_providers = workers.iter().any(|w| {
-        let provider = w.default_provider().cloned();
-        match first_provider {
-            None => {
-                first_provider = Some(provider);
-                false
-            }
-            Some(ref first) => *first != provider,
-        }
-    });
-
-    if has_multiple_providers {
-        workers
-            .into_iter()
-            .filter(|w| router.takes(w.default_provider()))
-            .collect()
-    } else {
-        workers
     }
 }
 
@@ -442,10 +402,15 @@ async fn refresh_worker_models(
 mod tests {
     use openai_protocol::worker::WorkerSpec;
     use smg_external_router::known;
-    use smg_worker::{identity::basic::WorkerType, test_support::no_health_check};
+    use smg_worker::{
+        identity::basic::{RuntimeType, WorkerType},
+        test_support::no_health_check,
+    };
 
     use super::*;
-    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+    use crate::routers::{
+        common::snapshot::WorkerRegistryExt, grpc::backend_client::BasicWorkerBuilder,
+    };
 
     // Wildcard model support (no `.models()`), so `supports_model` is always true;
     // this isolates the realtime-capability gate.
@@ -867,5 +832,302 @@ mod tests {
             "Failed to parse models response from http://127.0.0.1:{port}/v1/models: "
         )));
         assert!(!logs.contain("s3cret"));
+    }
+
+    #[tokio::test]
+    async fn a_pick_reads_the_models_workers_not_the_fleet() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::routers::common::snapshot::test_support::counted;
+
+        async fn reads_of_one_pick(fleet: u16) -> usize {
+            let registry = WorkerRegistry::new();
+            let reads = Arc::new(AtomicUsize::new(0));
+            let served = 20000 + fleet / 2;
+            for port in 20000..20000 + fleet {
+                let model = if port == served {
+                    "gpt-x"
+                } else {
+                    "other-model"
+                };
+                let spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+                    "url": format!("http://127.0.0.1:{port}"),
+                    "runtime_type": "external",
+                    "provider": "openai",
+                    "models": [{"id": model}],
+                }))
+                .expect("worker spec");
+                let inner = BasicWorkerBuilder::from_spec(spec)
+                    .health_config(no_health_check())
+                    .build();
+                registry
+                    .register(counted(inner, Arc::clone(&reads)))
+                    .expect("register");
+            }
+            reads.store(0, Ordering::Relaxed);
+            let picked = WorkerSelector::new(&registry)
+                .select_worker(&SelectWorkerRequest {
+                    model_id: "gpt-x",
+                    router: Some(known::OPENAI),
+                    ..Default::default()
+                })
+                .await
+                .expect("the gpt-x worker");
+            assert_eq!(picked.url(), format!("http://127.0.0.1:{served}"));
+            reads.load(Ordering::Relaxed)
+        }
+
+        assert_eq!(reads_of_one_pick(512).await, reads_of_one_pick(8).await);
+    }
+
+    #[tokio::test]
+    async fn a_cached_prewarm_hit_reads_the_models_workers_not_the_fleet() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use openai_protocol::model_card::ModelCard;
+
+        use crate::routers::common::snapshot::test_support::counted;
+
+        async fn reads_of_one_prewarm(fleet: u16) -> usize {
+            let registry = WorkerRegistry::new();
+            let reads = Arc::new(AtomicUsize::new(0));
+            let served_spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+                "url": "http://127.0.0.1:21000",
+                "runtime_type": "external",
+                "provider": "openai",
+            }))
+            .expect("worker spec");
+            let served: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::from_spec(served_spec)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            registry.register(Arc::clone(&served)).expect("register");
+            assert!(registry.refresh_models(&served, vec![ModelCard::new("refreshed-x")]));
+            assert!(!registry.contains_model("refreshed-x"));
+
+            for offset in 1..fleet {
+                let port = 21000 + offset;
+                let spec: WorkerSpec = if offset % 2 == 0 {
+                    serde_json::from_value(serde_json::json!({
+                        "url": format!("http://127.0.0.1:{port}"),
+                        "runtime_type": "external",
+                        "provider": "openai",
+                        "models": [{"id": "other-model"}],
+                    }))
+                } else {
+                    serde_json::from_value(serde_json::json!({
+                        "url": format!("http://127.0.0.1:{port}"),
+                        "runtime_type": "external",
+                        "provider": "openai",
+                    }))
+                }
+                .expect("worker spec");
+                let inner = BasicWorkerBuilder::from_spec(spec)
+                    .health_config(no_health_check())
+                    .build();
+                registry
+                    .register(counted(inner, Arc::clone(&reads)))
+                    .expect("register");
+            }
+            reads.store(0, Ordering::Relaxed);
+            WorkerSelector::new(&registry)
+                .discover_openai_model("refreshed-x", &OpenAiInventoryRefresh::default())
+                .await
+                .expect("refreshed model is confirmed from fleet index");
+            reads.load(Ordering::Relaxed)
+        }
+
+        assert_eq!(
+            reads_of_one_prewarm(512).await,
+            reads_of_one_prewarm(8).await
+        );
+    }
+
+    #[tokio::test]
+    async fn a_router_takes_a_worker_by_its_cards_provider_whatever_other_workers_status() {
+        use openai_protocol::worker::WorkerStatus;
+
+        let registry = WorkerRegistry::new();
+        let spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+            "url": "http://127.0.0.1:18092",
+            "runtime_type": "external",
+            "models": [{"id": "claude-x", "provider": "anthropic"}],
+        }))
+        .expect("worker spec");
+        let proxy = BasicWorkerBuilder::from_spec(spec).health_config(no_health_check());
+        registry.register_or_replace(Arc::new(proxy.build()));
+        let openai = provider_worker("http://127.0.0.1:18093", "openai", "gpt-4o");
+        registry.register_or_replace(Arc::clone(&openai));
+
+        for status in [WorkerStatus::Ready, WorkerStatus::NotReady] {
+            openai.set_status(status);
+            let picked = WorkerSelector::new(&registry)
+                .select_worker(&SelectWorkerRequest {
+                    model_id: "claude-x",
+                    router: Some(known::ANTHROPIC),
+                    ..Default::default()
+                })
+                .await
+                .expect("the Anthropic router takes the proxy");
+            assert_eq!(picked.url(), "http://127.0.0.1:18092", "{status:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_router_takes_an_unnamed_worker_by_its_url_whatever_other_workers_status() {
+        use openai_protocol::worker::WorkerStatus::{NotReady, Ready};
+        use RuntimeType::{External, Sglang};
+
+        for (runtime, router, status, taken) in [
+            (External, known::ANTHROPIC, Ready, true),
+            (External, known::ANTHROPIC, NotReady, true),
+            (External, known::OPENAI, Ready, true),
+            (External, known::OPENAI, NotReady, true),
+            (External, known::GEMINI, Ready, false),
+            (External, known::GEMINI, NotReady, false),
+            (Sglang, known::ANTHROPIC, Ready, false),
+            (Sglang, known::OPENAI, Ready, true),
+            (Sglang, known::GEMINI, Ready, false),
+        ] {
+            let registry = WorkerRegistry::new();
+            let unnamed = BasicWorkerBuilder::new("https://api.anthropic.com")
+                .runtime_type(runtime)
+                .health_config(no_health_check());
+            registry.register_or_replace(Arc::new(unnamed.build()));
+            let openai = provider_worker("http://127.0.0.1:18094", "openai", "gpt-4o");
+            registry.register_or_replace(Arc::clone(&openai));
+            openai.set_status(status);
+            let picked = WorkerSelector::new(&registry)
+                .select_worker(&SelectWorkerRequest {
+                    model_id: "claude-x",
+                    router: Some(router),
+                    ..Default::default()
+                })
+                .await
+                .ok();
+            let picked = picked.as_ref().map(|worker| worker.url());
+            let wanted = taken.then_some("https://api.anthropic.com");
+            assert_eq!(
+                picked, wanted,
+                "{runtime:?} {} {status:?}",
+                router.router_id
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_miss_refreshes_the_workers_that_reach_the_routers_provider() {
+        let registry = WorkerRegistry::new();
+        for url in ["https://api.anthropic.com", "http://127.0.0.1:18095"] {
+            let unnamed = BasicWorkerBuilder::new(url)
+                .runtime_type(RuntimeType::External)
+                .health_config(no_health_check());
+            registry.register_or_replace(Arc::new(unnamed.build()));
+        }
+        registry.register_or_replace(provider_worker(
+            "http://127.0.0.1:18096",
+            "openai",
+            "gpt-4o",
+        ));
+
+        for (router, wanted) in [
+            (
+                known::OPENAI,
+                &["http://127.0.0.1:18095", "http://127.0.0.1:18096"][..],
+            ),
+            (known::ANTHROPIC, &["https://api.anthropic.com"][..]),
+            (known::GEMINI, &[][..]),
+        ] {
+            let selector = WorkerSelector::new(&registry);
+            let mut refreshed: Vec<_> = selector
+                .external_model_workers(Some(&router))
+                .iter()
+                .map(|worker| worker.url().to_owned())
+                .collect();
+            refreshed.sort();
+            assert_eq!(refreshed, wanted, "{}", router.router_id);
+        }
+    }
+
+    #[tokio::test]
+    async fn prewarm_accepts_a_cached_model_where_selection_takes_its_worker() {
+        use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
+
+        for (runtime, status) in [
+            (RuntimeType::External, WorkerStatus::Ready),
+            (RuntimeType::External, WorkerStatus::NotReady),
+            (RuntimeType::Sglang, WorkerStatus::Ready),
+            (RuntimeType::Sglang, WorkerStatus::NotReady),
+        ] {
+            let registry = WorkerRegistry::new();
+            let unnamed: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("https://api.anthropic.com")
+                    .runtime_type(runtime)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            registry.register_or_replace(Arc::clone(&unnamed));
+            registry.register_or_replace(provider_worker(
+                "http://127.0.0.1:18097",
+                "openai",
+                "gpt-4o",
+            ));
+            assert!(registry.refresh_models(&unnamed, vec![ModelCard::new("claude-x")]));
+            unnamed.set_status(status);
+
+            let selector = WorkerSelector::new(&registry);
+            let picked = selector
+                .select_worker(&SelectWorkerRequest {
+                    model_id: "claude-x",
+                    router: Some(known::OPENAI),
+                    ..Default::default()
+                })
+                .await;
+            let prewarmed = selector
+                .discover_openai_model("claude-x", &OpenAiInventoryRefresh::default())
+                .await;
+            let taken = status == WorkerStatus::Ready;
+            assert_eq!(
+                (picked.is_ok(), prewarmed.is_ok()),
+                (taken, taken),
+                "{runtime:?} {status:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn refreshed_models_and_aliases_update_selection_without_re_registering() {
+        use openai_protocol::model_card::ModelCard;
+
+        let registry = WorkerRegistry::new();
+        let worker = provider_worker("http://127.0.0.1:18098", "openai", "gpt-old");
+        registry.register(Arc::clone(&worker)).expect("register");
+
+        assert!(registry.refresh_models(
+            &worker,
+            vec![ModelCard::new("gpt-new").with_alias("gpt-new-alias")],
+        ));
+
+        let selector = WorkerSelector::new(&registry);
+        for model_id in ["gpt-new", "gpt-new-alias"] {
+            let picked = selector
+                .select_worker(&SelectWorkerRequest {
+                    model_id,
+                    router: Some(known::OPENAI),
+                    ..Default::default()
+                })
+                .await
+                .expect("refreshed model is selectable");
+            assert_eq!(picked.url(), "http://127.0.0.1:18098", "{model_id}");
+        }
+        assert!(selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "gpt-old",
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await
+            .is_err());
     }
 }
