@@ -37,15 +37,15 @@ pub const REQUEST_TIMEOUT_CODE: &str = "call_upstream_timeout";
 /// (`--request-timeout-secs`, a worker's `timeout_secs`, a call's own bound) ran out while the
 /// request connected, waited for the head, or read the body.
 ///
-/// Not a connect timeout (a connect failure: the worker was never reached, another may be), nor
-/// an OS-level timeout below the client (the worker's connection failing); both are the worker's
-/// fault and are routed around. A total timeout that expires while connect is still pending
-/// reads as the request's own (the client marks no phase): the budget is per attempt, and a
-/// replay could not fit in what is left. So the clients keep the connect timeout below the
-/// request timeout (worker clients and the shared external-provider client, clamped where a
-/// configuration would not), and a dark host fails as a connect timeout. Whole seconds cannot
-/// go below one: under a 1 s request timeout the two timers race, and a dark host may read as
-/// the request's own.
+/// Not a connect timeout (the worker was never reached; another may be), nor an OS-level timeout
+/// below the client (the worker's connection failing): both are routed around.
+///
+/// A total timeout that expires while connect is still pending reads as the request's own (the
+/// client marks no phase): the budget is per attempt, so a replay could not fit in what is left.
+/// So worker clients and the shared external-provider client keep the connect timeout below the
+/// request timeout (clamped where a configuration would not), and a dark host fails as a connect
+/// timeout. Whole seconds cannot go below one: under a 1 s request timeout the two timers race,
+/// and a dark host may read as the request's own.
 pub fn is_request_timeout(error: &reqwest::Error) -> bool {
     if !error.is_timeout() || error.is_connect() {
         return false;
@@ -79,7 +79,6 @@ pub fn is_retryable_response(response: &Response) -> bool {
     response.extensions().get::<NonRetryable>().is_none() && is_retryable_status(response.status())
 }
 
-/// Computes exponential backoff with optional jitter.
 #[derive(Debug, Clone)]
 pub struct BackoffCalculator;
 
@@ -110,7 +109,6 @@ pub enum RetryError {
     MaxRetriesExceeded,
 }
 
-/// A thin async retry executor for generic operations.
 #[derive(Debug, Clone, Default)]
 pub struct RetryExecutor;
 
