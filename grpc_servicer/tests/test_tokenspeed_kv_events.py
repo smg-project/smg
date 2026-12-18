@@ -291,8 +291,18 @@ def _subscribe_method(namespace):
 async def test_servicer_hands_config_server_args_and_cursor_to_the_relay():
     calls = []
 
-    async def fake_subscribe(config, server_args, start, context, *, load_source=None):
-        calls.append((config, server_args, start, context, load_source))
+    async def fake_subscribe(
+        config,
+        server_args,
+        start,
+        context,
+        *,
+        load_source=None,
+        load_records_before_first_batch=False,
+    ):
+        calls.append(
+            (config, server_args, start, context, load_source, load_records_before_first_batch)
+        )
         yield common_pb2.KvEventBatch(sequence_number=1)
 
     method = _subscribe_method({"subscribe_kv_events": fake_subscribe})
@@ -306,11 +316,81 @@ async def test_servicer_hands_config_server_args_and_cursor_to_the_relay():
         _kv_events_config=config, server_args=server_args, _load_record=load_record
     )
     context = SimpleNamespace()
-    request = common_pb2.SubscribeKvEventsRequest(start_sequence_number=7)
+    request = common_pb2.SubscribeKvEventsRequest(
+        start_sequence_number=7, load_records_before_first_batch=True
+    )
     batches = [batch async for batch in method(servicer, request, context)]
     assert [b.sequence_number for b in batches] == [1]
     # The servicer's load record rides the stream: its source goes to the relay.
-    assert calls == [(config, server_args, 7, context, load_record)]
+    assert calls == [(config, server_args, 7, context, load_record, True)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_kv_config", [False, True])
+async def test_servicer_serves_loads_only_without_kv_events(has_kv_config):
+    from smg_grpc_servicer import load_record as load_record_mod
+    from smg_grpc_servicer.tokenspeed.config_view import EngineConfigView
+
+    aborted = []
+    delivered = 0
+
+    class Context:
+        def cancelled(self):
+            return delivered >= 2
+
+        async def send_initial_metadata(self, metadata):
+            pass
+
+        async def abort(self, code, message):
+            aborted.append((code, message))
+            raise asyncio.CancelledError
+
+    async def fake_subscribe(
+        config,
+        server_args,
+        start,
+        context,
+        *,
+        load_source=None,
+        load_records_before_first_batch=False,
+    ):
+        yield common_pb2.KvEventBatch(
+            sequence_number=1,
+            events=[common_pb2.KvCacheEvent(event_id=1, cleared=common_pb2.KvCacheCleared())],
+        )
+
+    method = _subscribe_method(
+        {
+            "EngineConfigView": EngineConfigView,
+            "subscribe_kv_events": fake_subscribe,
+            "dp_rank_count": ts_kv_events.dp_rank_count,
+            "stream_load_records": load_record_mod.stream_load_records,
+        }
+    )
+
+    def load_record(dp_rank):
+        return common_pb2.EngineLoad(running_requests=dp_rank + 1, token_usage=0.5)
+
+    config = SimpleNamespace(endpoint="tcp://*:5557", topic="kv") if has_kv_config else None
+    servicer = SimpleNamespace(
+        _kv_events_config=config,
+        server_args=_dp_args(2),
+        async_llm=SimpleNamespace(load_snapshot_store=object()),
+        _load_record=load_record,
+    )
+    request = common_pb2.SubscribeKvEventsRequest(loads_only=True)
+    batches = []
+    async for batch in method(servicer, request, Context()):
+        delivered += 1
+        batches.append(batch)
+
+    assert aborted == []
+    assert [(b.dp_rank, b.sequence_number, list(b.events)) for b in batches] == [
+        (0, 0, []),
+        (1, 0, []),
+    ]
+    assert all(b.load.load_only for b in batches)
+    assert [b.load.running_requests for b in batches] == [1, 2]
 
 
 @pytest.mark.asyncio
@@ -329,6 +409,140 @@ async def test_servicer_without_a_publisher_is_unimplemented():
             pass
     assert aborted[0][0] == grpc.StatusCode.UNIMPLEMENTED
     assert "--kv-events-config" in aborted[0][1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("server_args", "async_llm"),
+    [
+        (
+            SimpleNamespace(disaggregation_mode="encode", mapping=SimpleNamespace()),
+            SimpleNamespace(load_snapshot_store=object()),
+        ),
+        (_dp_args(2), SimpleNamespace()),
+    ],
+)
+async def test_servicer_rejects_loads_only_on_encode_or_missing_snapshot_store(
+    server_args, async_llm
+):
+    from smg_grpc_servicer import load_record as load_record_mod
+    from smg_grpc_servicer.tokenspeed.config_view import EngineConfigView
+
+    aborted = []
+    metadata_sent = []
+
+    class Context:
+        def cancelled(self):
+            return True
+
+        async def send_initial_metadata(self, metadata):
+            metadata_sent.append(metadata)
+
+        async def abort(self, code, message):
+            aborted.append((code, message))
+            raise asyncio.CancelledError
+
+    method = _subscribe_method(
+        {
+            "EngineConfigView": EngineConfigView,
+            "dp_rank_count": ts_kv_events.dp_rank_count,
+            "stream_load_records": load_record_mod.stream_load_records,
+        }
+    )
+    servicer = SimpleNamespace(
+        _kv_events_config=None,
+        server_args=server_args,
+        async_llm=async_llm,
+        _load_record=lambda dp_rank: None,
+    )
+    with pytest.raises(asyncio.CancelledError):
+        async for _ in method(
+            servicer, common_pb2.SubscribeKvEventsRequest(loads_only=True), Context()
+        ):
+            pass
+
+    assert metadata_sent == []
+    assert aborted and aborted[0][0] == grpc.StatusCode.UNIMPLEMENTED
+
+
+@pytest.mark.asyncio
+async def test_servicer_retries_loads_only_when_snapshot_temporarily_unavailable():
+    from smg_grpc_servicer import load_record as load_record_mod
+    from smg_grpc_servicer.tokenspeed.config_view import EngineConfigView
+
+    metadata_sent = []
+    delivered = 0
+    calls = 0
+
+    class Context:
+        def cancelled(self):
+            return delivered >= 1
+
+        async def send_initial_metadata(self, metadata):
+            metadata_sent.append(metadata)
+
+        async def abort(self, code, message):
+            raise AssertionError(f"unexpected abort: {code} {message}")
+
+    def fast_stream(*args, **kwargs):
+        return load_record_mod.stream_load_records(*args, load_tick=0.005, **kwargs)
+
+    method = _subscribe_method(
+        {
+            "EngineConfigView": EngineConfigView,
+            "dp_rank_count": ts_kv_events.dp_rank_count,
+            "stream_load_records": fast_stream,
+        }
+    )
+
+    def load_record(dp_rank):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return None
+        return common_pb2.EngineLoad(running_requests=2, token_usage=0.5)
+
+    servicer = SimpleNamespace(
+        _kv_events_config=None,
+        server_args=_dp_args(1),
+        async_llm=SimpleNamespace(load_snapshot_store=object()),
+        _load_record=load_record,
+    )
+    batches = []
+    async for batch in method(
+        servicer, common_pb2.SubscribeKvEventsRequest(loads_only=True), Context()
+    ):
+        delivered += 1
+        batches.append(batch)
+
+    assert metadata_sent == [()]
+    assert calls >= 2
+    assert [(b.dp_rank, b.sequence_number, b.load.running_requests) for b in batches] == [(0, 0, 2)]
+
+
+@pytest.mark.asyncio
+async def test_subscribe_kv_events_forwards_load_records_before_first_batch(monkeypatch):
+    seen = []
+
+    async def fake_relay(sources, engine, start, context, **options):
+        seen.append((sources, engine, start, context, options))
+        yield common_pb2.KvEventBatch(sequence_number=1)
+
+    monkeypatch.setattr(ts_kv_events, "relay", fake_relay)
+    config = ts_kv_events.ResolvedKvEventsConfig(endpoint="tcp://*:5557", topic="kv")
+    context = SimpleNamespace()
+    batches = [
+        batch
+        async for batch in ts_kv_events.subscribe_kv_events(
+            config,
+            _dp_args(1),
+            3,
+            context,
+            load_records_before_first_batch=True,
+        )
+    ]
+    assert [b.sequence_number for b in batches] == [1]
+    assert seen[0][4]["load_records_before_first_batch"] is True
 
 
 # --- Two ranks, two endpoints, through the transport module -----------------

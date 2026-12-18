@@ -315,3 +315,42 @@ async def test_get_loads_rejects_unmanaged_rank_with_invalid_argument(dp4):
         await namespace["GetLoads"](
             NS(engine=dp4, _loads=None), pb.GetLoadsRequest(dp_rank=9), NS(abort=abort)
         )
+
+
+def test_supports_load_records_distinguishes_disabled_from_empty_snapshots(dp4):
+    """Compatible loggers with empty snapshots stay supported; disabled ones do not."""
+    assert loads.supports_load_records(dp4) is True
+    # Temporarily empty per-rank dict and None scalar snapshot remain supported.
+    assert loads.supports_load_records(engine([NS(last_scheduler_stats_dict={})], (0, 1))) is True
+    assert (
+        loads.supports_load_records(engine([NS(last_scheduler_stats=None, aggregated=False)], (0,)))
+        is True
+    )
+    assert (
+        loads.supports_load_records(
+            engine([NS(per_engine_stat_loggers={4: NS(last_scheduler_stats=None)})], (4, 5))
+        )
+        is True
+    )
+    # Disabled stats, Prometheus-only loggers, wrong ranks and multi-rank scalars are unsupported.
+    dp4.logger_manager.stat_loggers = []
+    assert loads.supports_load_records(dp4) is False
+    dp4.logger_manager = None
+    assert loads.supports_load_records(dp4) is False
+    assert loads.supports_load_records(engine([NS()], (0,))) is False
+    assert loads.supports_load_records(engine([NS(last_scheduler_stats=stats())], (0, 1))) is False
+    assert (
+        loads.supports_load_records(
+            engine([NS(last_scheduler_stats=stats(), aggregated=True)], (0,))
+        )
+        is False
+    )
+    assert (
+        loads.supports_load_records(
+            engine([NS(last_scheduler_stats=stats(), engine_index=0)], (5,))
+        )
+        is False
+    )
+    no_ranks = engine([NS(last_scheduler_stats_dict={0: stats()})])
+    del no_ranks.logger_manager.engine_indexes
+    assert loads.supports_load_records(no_ranks) is False

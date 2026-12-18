@@ -1,15 +1,11 @@
-//! A band's queue orders that choose among the tickets that fit, in a
-//! gateway: one case an order for a `single` request. The cases of `fifo`
-//! and `first-fit` stand in the family's root, and these file their
-//! requests as those do: a load limit of ten tokens on one worker, a queue
-//! of two tickets, and requests that state their size by their tokens. The
-//! case of `tenant-fair` files three requests of two tenants, so its queue
-//! takes three tickets, and each request states its tenant.
+//! Queue orders that choose among the tickets that fit, in a gateway. The `single` cases file
+//! requests as the `fifo` and `first-fit` cases in the family's root do: a load limit of ten
+//! tokens on one worker, a queue of two tickets, sizes stated by tokens. The `tenant-fair` case
+//! files three requests of two tenants, so its queue takes three tickets.
 //!
-//! Four more cases file pairs, on a `pd-pair` binding whose load limit
-//! reads the prefill workers: one each of `first-fit`, `best-fit` and
-//! `tenant-fair`, and one of a queue's threshold, where a band's starved
-//! pair goes ahead of a higher band's.
+//! Four more cases file pairs, on a `pd-pair` binding whose load limit reads the prefill workers:
+//! `first-fit`, `best-fit`, `tenant-fair`, and a queue's threshold, where a band's starved pair
+//! goes ahead of a higher band's.
 
 use super::*;
 
@@ -71,8 +67,8 @@ fn ordered_on_three(order: &str) -> (Arc<WorkerRegistry>, PolicyRegistry) {
     single_under(&ordered_spec_on_three(order))
 }
 
-/// One ask of the gateway's engine for a request of the tenant `tenant` in
-/// the band -100 whose prompt is two tokens, with `hold` lent.
+/// One ask of the gateway's engine for a two-token request of `tenant` in band -100, with
+/// `hold` lent.
 fn ask_two_as(
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
@@ -147,8 +143,8 @@ fn on_a_pair(mut document: PolicySpec) -> PolicySpec {
     document
 }
 
-/// A gateway's one prefill and one decode, its policies under `document`
-/// on a `pd-pair` binding ([`on_a_pair`]), and the index of its pairs.
+/// A gateway's one prefill and one decode, its policies under `document` on a `pd-pair`
+/// binding ([`on_a_pair`]), and the index of its pairs.
 fn pair_under(document: PolicySpec) -> (Arc<WorkerRegistry>, PolicyRegistry, Arc<PdPairIndex>) {
     let registry = Arc::new(one_pair());
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
@@ -157,9 +153,8 @@ fn pair_under(document: PolicySpec) -> (Arc<WorkerRegistry>, PolicyRegistry, Arc
     (registry, policies, pairs)
 }
 
-/// One ask of the gateway's engine for a pair of the tenant `tenant` in
-/// the band -100 whose prompt is `size` tokens, with `hold` lent. An empty
-/// `tenant` states none.
+/// One ask of the gateway's engine for a `size`-token pair of `tenant` in band -100, with
+/// `hold` lent. An empty `tenant` states none.
 fn ask_pair_sized(
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
@@ -262,8 +257,8 @@ async fn a_starved_pair_of_a_band_is_tried_first_past_its_threshold() {
     let placed = ask(0, &hold).expect("the higher band is placed at its turn");
 
     let mut next = held(0);
-    // A second past the threshold: under a paused clock a ticket's age
-    // reads a moment short of the time slept.
+    // A second past the threshold: under a paused clock a ticket's age reads a moment short
+    // of the time slept.
     tokio::time::sleep(Duration::from_secs(11)).await;
     drop(placed);
     let hold = low.await.expect("the starved pair's turn comes");

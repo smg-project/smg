@@ -111,6 +111,10 @@ fn a_promotion_to_ready_puts_an_open_circuit_breaker_on_trial() {
             Some((WorkerStatus::NotReady, WorkerStatus::Ready)),
             "by_probe={by_probe}"
         );
+        assert!(
+            worker.published_available(),
+            "by_probe={by_probe}: readmitting the breaker republishes smg_worker_state"
+        );
         assert_eq!(
             worker.circuit_breaker_state(),
             CircuitState::HalfOpen,
