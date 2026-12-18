@@ -46,28 +46,35 @@
 //!   incarnation) the call fails with `OUT_OF_RANGE`, and the gateway clears
 //!   and resubscribes from zero. A relay that started after the publisher
 //!   holds no history from before its start, so a cursor from before it is
-//!   `OUT_OF_RANGE` too.
+//!   `OUT_OF_RANGE` too. After a confirmed cache flush
+//!   (`KvEventRelay::confirm_rank_flush`), live streams receive a per-rank
+//!   `KvCacheCleared` batch (`snapshot: None`) stamped at that rank's current
+//!   cursor (existing gateway cursors admit a clearing batch at `seq == last`
+//!   as a per-rank `Restart`, clearing only that rank without resyncing
+//!   untouched ranks), and a resume cursor at or before that flush sequence is
+//!   refused with `OUT_OF_RANGE` (a cursor equal to the flush sequence cannot
+//!   tell whether the subscriber already applied the clear).
 //! - zero means no cursor. When the window holds every batch the publisher
 //!   ever numbered (it starts at 0, nothing lost or evicted) the subscriber
 //!   gets all of it, which is the publisher's whole state. Once the window no
-//!   longer starts there (it rolled past its caps, has a hole, or the relay
-//!   started after the publisher) the subscriber gets a state snapshot
-//!   instead: the live blocks as the relay recorded them, cut at the last
-//!   relayed sequence under the same lock that admits batches, sent as
-//!   chunks marked `KvSnapshotChunk` with consecutive sequence numbers
-//!   ending at that cut (chunk 0 begins with `AllBlocksCleared`, the stores
-//!   follow parents first), then live events from the next sequence: no
-//!   gap, no duplicate. The gateway applies the chunks as a `snapshot`
-//!   resync. Only the cut is taken in the subscribe call: the copy runs on
-//!   the blocking pool in short holds of that lock. Subscribers from zero
-//!   that come while a snapshot is built or served share it, and get each
-//!   rank's window since its cut after its chunks, so the same holds for
-//!   them; a restart since the cut, a window that no longer reaches back
-//!   to it, a rank whose unknown count changed since it (the chunks'
-//!   `unknown_before` would be stale) or a failed build starts a snapshot
-//!   of their own. A stale cursor below the window stays `OUT_OF_RANGE`:
-//!   the gateway clears, resubscribes from zero and receives the snapshot.
-//!   Before anything was relayed, zero is live only.
+//!   longer starts there (it rolled past its caps, has a hole, was cleared by
+//!   a confirmed cache flush, or the relay started after the publisher) the
+//!   subscriber gets a state snapshot instead: the live blocks as the relay
+//!   recorded them, cut at the last relayed sequence under the same lock that
+//!   admits batches, sent as chunks marked `KvSnapshotChunk` with consecutive
+//!   sequence numbers ending at that cut (chunk 0 begins with
+//!   `AllBlocksCleared`, the stores follow parents first), then live events
+//!   from the next sequence: no gap, no duplicate. The gateway applies the
+//!   chunks as a `snapshot` resync. Only the cut is taken in the subscribe
+//!   call: the copy runs on the blocking pool in short holds of that lock.
+//!   Subscribers from zero that come while a snapshot is built or served share
+//!   it, and get each rank's window since its cut after its chunks, so the
+//!   same holds for them; a restart or cache flush since the cut, a window
+//!   that no longer reaches back to it, a rank whose unknown count changed
+//!   since it (the chunks' `unknown_before` would be stale) or a failed build
+//!   starts a snapshot of their own. A stale cursor below the window stays
+//!   `OUT_OF_RANGE`: the gateway clears, resubscribes from zero and receives
+//!   the snapshot. Before anything was relayed, zero is live only.
 //!
 //! The publisher's own sequence numbers are kept, per rank. A sequence the
 //! relay did not receive is asked of that rank's replay socket (vLLM's and
@@ -176,7 +183,7 @@ use crate::{
     engine_link::EngineLink,
     kv_history::{EncodedBatch, History, Window},
     kv_state::{LiveState, RankCut, SnapshotChunks, SnapshotCopy},
-    kv_wire::{low64_big_endian, Counts as WireCounts, Normalizer, WireBatch, WireEvent},
+    kv_wire::{is_engine_clear, low64_big_endian, Counts as WireCounts, Normalizer, WireBatch},
     servicer::{KvRelayState, Shared as ServicerShared},
     BoxStream,
 };
@@ -1080,9 +1087,33 @@ struct RankRecord {
     /// counted; [`Self::unknown_before`] is what a snapshot reports.
     unknown_before: u64,
     /// Whether a relayed batch of this incarnation carried the engine's
-    /// `AllBlocksCleared`: nothing from before it is live, so the sequences
-    /// before the record no longer matter to a snapshot.
+    /// `AllBlocksCleared` or a confirmed cache flush cleared the rank: nothing
+    /// from before it is live, so the sequences before the record no longer
+    /// matter to a snapshot.
     cleared: bool,
+    /// The cursor at the last confirmed cache flush
+    /// (`KvEventRelay::confirm_rank_flush`): nothing relayed before it is live,
+    /// and a resume or un-cleared lag refill at or before it is refused.
+    flushed_at: Option<u64>,
+    /// Highest sequence discarded after an unprimed flush: refuses external
+    /// resumes at or below it while leaving live lag refills served from `history`.
+    unprimed_flushed_at: Option<u64>,
+    /// Monotonic per-rank boundary bumped on every confirmed flush and restart;
+    /// publisher tasks compare against it to drop pre-flush batches and clear
+    /// `Normalizer` block metadata.
+    flush_epoch: u64,
+    /// Highest `Shared::flush_attempts` whose confirmation cleared this rank;
+    /// monotonic so a live batch read after `begin_flush` can keep its
+    /// post-clear stores if confirmation lands during decode.
+    confirmed_attempt: u64,
+    /// Effective live clears emitted for this rank in this incarnation.
+    clear_epoch: u64,
+    /// Set when a flush confirmed while `cursor` was `None`, so pre-start
+    /// replay discards all replayed batches.
+    flushed_unprimed: bool,
+    /// Monotonic count of batches carrying an engine-owned `AllBlocksCleared`
+    /// relayed on this rank (never reset on restart).
+    wire_clears: u64,
     /// What a replay relayed past the last live batch: the publisher's live
     /// copies of those sequences may still be queued on the socket (the
     /// start replay pages on to the engine's newest batch while the socket
@@ -1158,6 +1189,11 @@ struct Shared {
     state: LiveState,
     /// Counts the publishers' restarts; a rank's sequences compare within one.
     generation: u64,
+    /// Counts confirmed cache flushes; invalidates pre-flush snapshot builds
+    /// without inflating restart incarnations.
+    flush_generation: u64,
+    /// Monotonic counter bumped by `begin_flush` (and test `clear_cache`).
+    flush_attempts: u64,
     counts: RelayCounts,
     /// Per source, its normalizer's counters as of its last relayed batch:
     /// what was forwarded, dropped by reason, and the engine-hash check's
@@ -1173,6 +1209,9 @@ struct Shared {
     /// The snapshot being built or served, which a subscriber from zero
     /// joins.
     snapshot_build: Weak<SnapshotBuild>,
+    /// Test hook run immediately after `decode` on a live batch before admission.
+    #[cfg(test)]
+    on_live_decode: Option<Box<dyn FnMut(u64) + Send>>,
 }
 
 /// How the publisher task classified a sequence against the cursor.
@@ -1220,6 +1259,13 @@ impl RankRecord {
             started_at: None,
             unknown_before: 0,
             cleared: false,
+            flushed_at: None,
+            unprimed_flushed_at: None,
+            flush_epoch: 0,
+            confirmed_attempt: 0,
+            clear_epoch: 0,
+            flushed_unprimed: false,
+            wire_clears: 0,
             replayed_ahead: None,
         }
     }
@@ -1290,6 +1336,29 @@ impl RankRecord {
         }
     }
 
+    /// Record `sequence` in `history`, advance `cursor`, and track `replayed_ahead`.
+    fn advance_sequence(
+        &mut self,
+        sequence: u64,
+        encoded: EncodedBatch,
+        replayed: Option<PayloadDigest>,
+    ) {
+        self.history.push(sequence, encoded);
+        if self.started_at.is_none() {
+            self.started_at = Some(sequence);
+        }
+        self.cursor = Some(sequence);
+        self.flushed_unprimed = false;
+        match replayed {
+            None => self.replayed_ahead = None,
+            Some(digest) => self
+                .replayed_ahead
+                .get_or_insert_with(ReplayedAhead::default)
+                .digests
+                .push((sequence, digest)),
+        }
+    }
+
     /// A live batch under `seq` was a duplicate: whether it is the live copy
     /// of a batch a replay relayed, read for the first time, which is the
     /// engine's progress as a live batch is.
@@ -1311,6 +1380,11 @@ impl Shared {
         record.started_at = None;
         record.unknown_before = 0;
         record.cleared = false;
+        record.flushed_at = None;
+        record.unprimed_flushed_at = None;
+        record.flush_epoch += 1;
+        record.clear_epoch = 0;
+        record.flushed_unprimed = false;
         record.replayed_ahead = None;
         self.state.clear_rank(dp_rank);
         self.counts.publisher_restarts += 1;
@@ -1339,7 +1413,7 @@ impl Shared {
             && self
                 .ranks
                 .iter()
-                .all(|record| record.history.is_empty() || record.history.complete_from_start())
+                .all(|record| record.cursor.is_none() || record.history.complete_from_start())
     }
 
     fn window(&self) -> usize {
@@ -1376,14 +1450,20 @@ fn lock(shared: &parking_lot::Mutex<Shared>) -> MutexGuard<'_, Shared> {
 #[derive(Clone)]
 enum Live {
     Batch(Arc<LiveBatch>),
-    Restart { generation: u64 },
+    Cleared {
+        clear_epoch: u64,
+        batch: Arc<common::KvEventBatch>,
+    },
+    Restart {
+        generation: u64,
+    },
 }
 
 /// A relayed batch on its way to the receivers the channel had when it was
 /// sent. Each of them claims it once; the last to claim takes the batch as
 /// it is and the others copy it, so with one subscriber per relay (one
 /// gateway per engine) no batch is copied on its way out. The count is exact
-/// because [`Relaying::relay`] reads it and sends under the lock in which
+/// because [`Relaying::relay_from`] and [`Relaying::relay_flushed`] read it and send under the lock in which
 /// [`KvEventRelay::subscribe`] adds a receiver, and it moves under the
 /// slot's own lock, so the claims land in the order that lock grants them
 /// and the last of them finds the batch still there. A receiver that lags
@@ -1504,12 +1584,16 @@ impl KvEventRelay {
                 ranks,
                 state: LiveState::new(),
                 generation: 0,
+                flush_generation: 0,
+                flush_attempts: 0,
                 counts: RelayCounts::default(),
                 wire: vec![WireCounts::default(); config.sources.len()],
                 event_id: 0,
                 failed: None,
                 subscribed: 0,
                 snapshot_build: Weak::new(),
+                #[cfg(test)]
+                on_live_decode: None,
             })),
             config: Arc::new(config),
             live,
@@ -1568,9 +1652,14 @@ impl KvEventRelay {
         lock(&self.shared).state.ranks()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_on_live_decode(&self, hook: impl FnMut(u64) + Send + 'static) {
+        lock(&self.shared).on_live_decode = Some(Box::new(hook));
+    }
+
     /// Record `batches` as relayed without a publisher, each under the source
     /// of its rank (the first source when none matches): the history, the
-    /// live state and the cursor as [`Relaying::relay`] would leave them.
+    /// live state and the cursor as [`Relaying::relay_from`] would leave them.
     #[cfg(test)]
     fn preload(&self, batches: impl IntoIterator<Item = common::KvEventBatch>) {
         let mut shared = lock(&self.shared);
@@ -1651,6 +1740,135 @@ impl KvEventRelay {
             tasks.push(handle);
         }
     }
+}
+
+/// Per-rank flush attempt and wire-clear counts taken before sending
+/// `reset_prefix_cache`, so [`KvEventRelay::confirm_rank_flush`] preserves
+/// post-reset stores from a rank whose engine already emitted `AllBlocksCleared`.
+pub(crate) struct FlushBoundary {
+    attempt: u64,
+    wire_clears: Vec<u64>,
+}
+
+impl Shared {
+    /// Clear rank `index`'s live blocks and history at its current cursor after
+    /// a confirmed cache flush.
+    ///
+    /// Covers relayed batches and any in-flight replay or decode (via
+    /// `flush_epoch` and `flushed_unprimed`). Because `reset_prefix_cache`
+    /// returns only a boolean without a sequence number, an unprimed flush
+    /// (e.g. under lazy start) discards the entire pre-start replay up to the
+    /// first subscribe, and a pre-flush batch still in kernel/ZMQ transit when
+    /// confirmation lands remains bounded by vLLM's deferred `AllBlocksCleared`.
+    fn clear_rank(
+        &mut self,
+        index: usize,
+        rank: i32,
+        attempt: u64,
+        live: &broadcast::Sender<Live>,
+        label: &str,
+    ) {
+        let record = &mut self.ranks[index];
+        record.flush_epoch += 1;
+        record.confirmed_attempt = record.confirmed_attempt.max(attempt);
+        let Some(through) = record.cursor else {
+            record.flushed_unprimed = true;
+            return;
+        };
+        let blocks = self.state.blocks();
+        record.history.clear();
+        self.state.clear_rank(Some(rank));
+        record.cleared = true;
+        record.flushed_unprimed = false;
+        record.unprimed_flushed_at = None;
+        if record.flushed_at == Some(through) {
+            return;
+        }
+        record.flushed_at = Some(through);
+        record.clear_epoch += 1;
+        self.flush_generation += 1;
+        let batch = Arc::new(common::KvEventBatch {
+            sequence_number: through,
+            timestamp: unix_seconds(),
+            events: vec![common::KvCacheEvent {
+                event_id: 0,
+                data: Some(common::kv_cache_event::Data::Cleared(
+                    common::KvCacheCleared::default(),
+                )),
+            }],
+            dp_rank: Some(rank),
+            snapshot: None,
+            load: None,
+        });
+        let subscribers = live.receiver_count();
+        if subscribers > 0 {
+            let _ = live.send(Live::Cleared {
+                clear_epoch: record.clear_epoch,
+                batch,
+            });
+        }
+        info!(
+            endpoint = %label,
+            rank,
+            through,
+            blocks_before = blocks,
+            subscribers,
+            "KV event relay rank cleared after cache flush"
+        );
+    }
+}
+
+impl KvEventRelay {
+    /// Capture a flush attempt id and each rank's wire-clear count immediately
+    /// before issuing `reset_prefix_cache`.
+    pub(crate) fn begin_flush(&self) -> FlushBoundary {
+        let mut shared = lock(&self.shared);
+        shared.flush_attempts += 1;
+        FlushBoundary {
+            attempt: shared.flush_attempts,
+            wire_clears: shared.ranks.iter().map(|r| r.wire_clears).collect(),
+        }
+    }
+
+    /// Clear `rank` after its engine confirmed `reset_prefix_cache`, unless the
+    /// rank already relayed an engine-owned `AllBlocksCleared` since `boundary`.
+    pub(crate) fn confirm_rank_flush(&self, rank: i32, boundary: &FlushBoundary) {
+        let Some(index) = self
+            .config
+            .sources
+            .iter()
+            .position(|source| source.rank == rank)
+        else {
+            return;
+        };
+        let mut shared = lock(&self.shared);
+        if boundary
+            .wire_clears
+            .get(index)
+            .is_some_and(|&before| shared.ranks[index].wire_clears > before)
+        {
+            return;
+        }
+        shared.clear_rank(
+            index,
+            rank,
+            boundary.attempt,
+            &self.live,
+            self.config.label(),
+        );
+    }
+
+    /// Clear every rank's live blocks and history after a confirmed cache flush.
+    #[cfg(test)]
+    pub(crate) fn clear_cache(&self) {
+        let mut shared = lock(&self.shared);
+        shared.flush_attempts += 1;
+        let attempt = shared.flush_attempts;
+        let label = self.config.label();
+        for (index, source) in self.config.sources.iter().enumerate() {
+            shared.clear_rank(index, source.rank, attempt, &self.live, label);
+        }
+    }
 
     /// Handle one `SubscribeKvEvents` call: the windows after the cursor, or
     /// a state snapshot, then live events; see the module docs for the
@@ -1665,7 +1883,7 @@ impl KvEventRelay {
         let label = self.config.label();
         // Declared before the lock's guard, so dropped after it.
         let mut rejected_build = None;
-        let (rx, serve) = {
+        let (rx, generation, serve) = {
             let mut shared = lock(&self.shared);
             if let Some(error) = &shared.failed {
                 return Err(Status::internal(format!(
@@ -1676,6 +1894,7 @@ impl KvEventRelay {
             // the history read below and the live stream, and every batch
             // sent from here on counts this receiver ([`LiveBatch`]).
             let rx = self.live.subscribe();
+            let generation = shared.generation;
             let serve = if cursor == 0 {
                 if shared.complete_from_start() {
                     shared.counts.served_from_history += 1;
@@ -1718,6 +1937,16 @@ impl KvEventRelay {
                                     ))
                                 })
                                 .collect();
+                            let clear_epochs: BTreeMap<Option<i32>, u64> = self
+                                .config
+                                .sources
+                                .iter()
+                                .zip(&shared.ranks)
+                                .filter_map(|(source, record)| {
+                                    record.cursor?;
+                                    Some((Some(source.rank), record.clear_epoch))
+                                })
+                                .collect();
                             // Only the cut here: the copy runs in steps on
                             // the blocking pool.
                             let copy = shared.state.begin_snapshot();
@@ -1725,7 +1954,9 @@ impl KvEventRelay {
                             let (done, built) = watch::channel(None);
                             let build = Arc::new(SnapshotBuild {
                                 cuts,
+                                clear_epochs,
                                 generation: shared.generation,
+                                flush_generation: shared.flush_generation,
                                 timestamp: unix_seconds(),
                                 built,
                             });
@@ -1781,6 +2012,20 @@ impl KvEventRelay {
                         "SubscribeKvEvents: the relay has no publisher to resume from",
                     ));
                 };
+                if let Some(flushed_at) = record
+                    .flushed_at
+                    .max(record.unprimed_flushed_at)
+                    .filter(|&at| cursor <= at)
+                {
+                    shared.counts.out_of_range += 1;
+                    let message = format!(
+                        "SubscribeKvEvents: the cache of {label} was flushed at sequence \
+                         {flushed_at}, at or after cursor {cursor}; resubscribe from zero for a \
+                         state snapshot"
+                    );
+                    info!(counts = ?shared.counts, "{message}");
+                    return Err(Status::out_of_range(message));
+                }
                 match record.history.after(cursor) {
                     Ok(batches) => {
                         let last_sent = BTreeMap::from([(Some(source.rank), cursor)]);
@@ -1824,7 +2069,7 @@ impl KvEventRelay {
                     }
                 }
             };
-            (rx, serve)
+            (rx, generation, serve)
         };
         let (replay, sent, snapshot) = match serve {
             Serve::History { batches, last_sent } => {
@@ -1863,7 +2108,9 @@ impl KvEventRelay {
             snapshot,
             replay: replay.into(),
             rx,
+            generation,
             sent,
+            observed_clear: BTreeMap::new(),
             ranks: self
                 .config
                 .sources
@@ -1924,15 +2171,21 @@ impl KvEventRelay {
             // A build whose sender is gone without an outcome stopped.
             None => build.built.has_changed().is_err(),
         };
-        if failed || build.generation != shared.generation {
+        if failed
+            || build.generation != shared.generation
+            || build.flush_generation != shared.flush_generation
+        {
             return None;
         }
         let mut replay = Vec::new();
         for (source, record) in self.config.sources.iter().zip(&shared.ranks) {
             let since = match build.cuts.get(&Some(source.rank)) {
                 Some(cut) if cut.unknown_before != record.unknown_before() => return None,
+                Some(cut) if record.cursor == Some(cut.through) && record.history.is_empty() => {
+                    Vec::new()
+                }
                 Some(cut) => record.history.after(cut.through).ok()?,
-                None if record.history.is_empty() => Vec::new(),
+                None if record.cursor.is_none() => Vec::new(),
                 None if record.history.complete_from_start() => record.history.all(),
                 None => return None,
             };
@@ -1947,9 +2200,15 @@ impl KvEventRelay {
 struct SnapshotBuild {
     /// Each rank's cursor and unknown count at the cut.
     cuts: BTreeMap<Option<i32>, RankCut>,
+    /// Each cut rank's `clear_epoch` at the cut so subscribers serving this
+    /// snapshot know they already observed its flushes.
+    clear_epochs: BTreeMap<Option<i32>, u64>,
     /// The relay's restart count at the cut: a restart since leaves it
     /// unjoinable.
     generation: u64,
+    /// The relay's flush generation at the cut: a confirmed cache flush since
+    /// leaves it unjoinable without inflating restart incarnations.
+    flush_generation: u64,
     timestamp: f64,
     /// The build's outcome once done; the sender dropped without one is a
     /// build that stopped.
@@ -2141,9 +2400,15 @@ struct Subscriber {
     snapshot: SnapshotPhase,
     replay: VecDeque<EncodedBatch>,
     rx: broadcast::Receiver<Live>,
+    /// Publisher restart generation when this stream subscribed; a lag refill
+    /// refuses to bridge across a restart even if new empty batches fill `history`.
+    generation: u64,
     /// Per rank, the last sequence sent (or the cursor the subscriber came
     /// with): what a live batch is a duplicate of.
     sent: BTreeMap<Option<i32>, u64>,
+    /// Per rank, the highest `clear_epoch` already delivered to this stream
+    /// (via a post-flush snapshot or a live clear batch).
+    observed_clear: BTreeMap<Option<i32>, u64>,
     /// The ranks of the relay's sources, in source order.
     ranks: Vec<i32>,
     shared: Arc<parking_lot::Mutex<Shared>>,
@@ -2321,6 +2586,12 @@ impl Subscriber {
                     // Each rank's live batches continue after its cut.
                     self.sent
                         .extend(build.cuts.iter().map(|(rank, cut)| (*rank, cut.through)));
+                    self.observed_clear.extend(
+                        build
+                            .clear_epochs
+                            .iter()
+                            .map(|(rank, epoch)| (*rank, *epoch)),
+                    );
                     self.snapshot = SnapshotPhase::Serving {
                         _build: build,
                         chunks,
@@ -2384,6 +2655,12 @@ impl Subscriber {
                     self.sent.insert(live.rank, live.sequence);
                     return Some(Ok(self.stamped(batch)));
                 }
+                Ok(Live::Cleared { clear_epoch, batch }) => {
+                    let batch = (*batch).clone();
+                    self.sent.insert(batch.dp_rank, batch.sequence_number);
+                    self.observed_clear.insert(batch.dp_rank, clear_epoch);
+                    return Some(Ok(self.stamped(batch)));
+                }
                 Ok(Live::Restart { generation }) => {
                     self.done = true;
                     return Some(Err(Status::data_loss(format!(
@@ -2398,29 +2675,52 @@ impl Subscriber {
                     // after a subscription from zero: a resumed stream has one
                     // rank, seeded with its cursor) is owed its whole window,
                     // which only a window from the publisher's start can be.
-                    let refill = {
+                    let refill: Result<Vec<EncodedBatch>, Option<u64>> = {
                         let mut shared = lock(&self.shared);
                         shared.counts.subscribers_lagged += 1;
-                        let mut batches = Vec::new();
-                        let mut refilled = Ok(());
-                        for (rank, record) in self.ranks.iter().zip(&shared.ranks) {
-                            let owed = match self.sent.get(&Some(*rank)) {
-                                Some(&last) => record.history.after(last),
-                                None if record.history.is_empty() => Ok(Vec::new()),
-                                None if record.history.complete_from_start() => {
-                                    Ok(record.history.all())
-                                }
-                                None => Err(Window::Empty),
-                            };
-                            match owed {
-                                Ok(owed) => batches.extend(owed),
-                                Err(window) => {
-                                    refilled = Err(window);
-                                    break;
+                        if shared.generation == self.generation {
+                            let mut batches = Vec::new();
+                            let mut refilled = Ok(());
+                            for (rank, record) in self.ranks.iter().zip(&shared.ranks) {
+                                let owed = match self.sent.get(&Some(*rank)) {
+                                    Some(&last) => match record.flushed_at {
+                                        Some(at) if last < at => Err(Window::Empty),
+                                        Some(at) if last == at => {
+                                            let observed = self
+                                                .observed_clear
+                                                .get(&Some(*rank))
+                                                .copied()
+                                                .unwrap_or(0);
+                                            if observed < record.clear_epoch {
+                                                Err(Window::Empty)
+                                            } else if record.cursor == Some(last)
+                                                && record.history.is_empty()
+                                            {
+                                                Ok(Vec::new())
+                                            } else {
+                                                record.history.after(last)
+                                            }
+                                        }
+                                        _ => record.history.after(last),
+                                    },
+                                    None if record.cursor.is_none() => Ok(Vec::new()),
+                                    None if record.history.complete_from_start() => {
+                                        Ok(record.history.all())
+                                    }
+                                    None => Err(Window::Empty),
+                                };
+                                match owed {
+                                    Ok(owed) => batches.extend(owed),
+                                    Err(_) => {
+                                        refilled = Err(None);
+                                        break;
+                                    }
                                 }
                             }
+                            refilled.map(|()| batches)
+                        } else {
+                            Err(Some(shared.generation))
                         }
-                        refilled.map(|()| batches)
                     };
                     match refill {
                         Ok(batches) => {
@@ -2432,7 +2732,15 @@ impl Subscriber {
                             );
                             self.replay = batches.into();
                         }
-                        Err(_) => {
+                        Err(Some(generation)) => {
+                            self.done = true;
+                            return Some(Err(Status::data_loss(format!(
+                                "SubscribeKvEvents: publisher at {} restarted (incarnation \
+                                 {generation}); resubscribe from zero",
+                                self.endpoint
+                            ))));
+                        }
+                        Err(None) => {
                             self.done = true;
                             return Some(Err(Status::data_loss(format!(
                                 "SubscribeKvEvents: subscriber of {} fell {skipped} batches \
@@ -2487,6 +2795,7 @@ async fn run(
             return;
         }
     };
+    let seen_flush_epoch = lock(&shared).ranks[index].flush_epoch;
     let mut relay = Relaying {
         config: &config,
         source,
@@ -2494,6 +2803,7 @@ async fn run(
         shared: &shared,
         live: &live,
         normalizer: Normalizer::from_env(),
+        seen_flush_epoch,
         progress: &load_source,
     };
     if index == 0 {
@@ -2543,11 +2853,22 @@ async fn run(
         let Some((sequence, payload)) = split_frames(&message) else {
             continue;
         };
+        let (op_epoch, seen_attempt) = {
+            let shared = lock(&shared);
+            (shared.ranks[index].flush_epoch, shared.flush_attempts)
+        };
         let decoded = decode(payload, sequence);
+        #[cfg(test)]
+        {
+            let hook = lock(&shared).on_live_decode.take();
+            if let Some(mut hook) = hook {
+                hook(sequence);
+                lock(&shared).on_live_decode = Some(hook);
+            }
+        }
         let startup_clear = matches!(
             &decoded,
-            Decoded::Batch(batch)
-                if matches!(batch.events.first(), Some(WireEvent::AllBlocksCleared { .. }))
+            Decoded::Batch(batch) if batch.events.first().is_some_and(is_engine_clear)
         );
         let (first, mut admission) = {
             let shared = lock(&shared);
@@ -2558,7 +2879,7 @@ async fn run(
             )
         };
         if first && admission == Admission::Accept && joined_late(sequence, startup_clear) {
-            relay.recover_start(sequence).await;
+            relay.recover_start(sequence, op_epoch).await;
             // The replay may have given this sequence too.
             admission = lock(&shared).ranks[index].admit_live(sequence, startup_clear, payload);
         }
@@ -2571,12 +2892,12 @@ async fn run(
             primed = true;
         }
         if let Admission::Gap { from, to } = admission {
-            relay.recover_gap(from..=to).await;
+            relay.recover_gap(from..=to, op_epoch).await;
             // The replay may have run past the live sequence.
             admission = lock(&shared).ranks[index].admit_live(sequence, startup_clear, payload);
         }
         match admission {
-            Admission::Accept => relay.relay_live(sequence, decoded),
+            Admission::Accept => relay.relay_live(sequence, decoded, op_epoch, seen_attempt),
             Admission::Duplicate => {
                 // The live copy of a replayed batch was published while the
                 // replay ran: the engine's progress, once per copy.
@@ -2591,10 +2912,19 @@ async fn run(
             }
             Admission::Gap { .. } => {}
             Admission::Restart { reason, last } => {
-                let (generation, counts) = {
+                let (generation, restart_epoch, flushed_before, counts) = {
                     let mut shared = lock(&shared);
+                    let flushed_before = shared.ranks[index].flush_epoch != op_epoch;
                     let generation = shared.restart_rank(index, Some(source.rank));
-                    (generation, shared.counts.clone())
+                    if flushed_before {
+                        shared.ranks[index].flushed_unprimed = true;
+                    }
+                    (
+                        generation,
+                        shared.ranks[index].flush_epoch,
+                        flushed_before,
+                        shared.counts.clone(),
+                    )
                 };
                 warn!(
                     endpoint = %source.endpoint,
@@ -2608,18 +2938,37 @@ async fn run(
                 );
                 let _ = live.send(Live::Restart { generation });
                 relay.normalizer = Normalizer::from_env();
+                relay.seen_flush_epoch = restart_epoch;
                 // The SUB re-joins a restarted publisher a moment late too.
                 if joined_late(sequence, startup_clear) {
-                    relay.recover_start(sequence).await;
+                    relay.recover_start(sequence, restart_epoch).await;
                     if lock(&shared).ranks[index].admit_live(sequence, startup_clear, payload)
                         != Admission::Accept
                     {
                         continue;
                     }
                 }
-                relay.relay_live(sequence, decoded);
+                let batch_epoch = if flushed_before {
+                    op_epoch
+                } else {
+                    restart_epoch
+                };
+                relay.relay_live(sequence, decoded, batch_epoch, seen_attempt);
             }
         }
+    }
+}
+
+/// Trim `events` to start at its last clear matching `is_clear`: `None` if no
+/// clear is present, `Some(true)` if earlier events were drained, `Some(false)`
+/// if it already started with that clear.
+fn trim_to_last_clear<T>(events: &mut Vec<T>, is_clear: impl Fn(&T) -> bool) -> Option<bool> {
+    let pos = events.iter().rposition(is_clear)?;
+    if pos > 0 {
+        events.drain(..pos);
+        Some(true)
+    } else {
+        Some(false)
     }
 }
 
@@ -2658,22 +3007,33 @@ struct Relaying<'a> {
     live: &'a broadcast::Sender<Live>,
     /// This rank's normalizer (its state is the rank's own).
     normalizer: Normalizer,
+    /// Last `RankRecord::flush_epoch` the normalizer observed; when the rank
+    /// flushes, block metadata is cleared while keeping groups and counters.
+    seen_flush_epoch: u64,
     /// Where a batch read live off the socket is reported as the engine's
     /// progress (the servicer's load source), once installed.
     progress: &'a OnceLock<Arc<dyn LoadSource>>,
 }
 
 impl Relaying<'_> {
-    /// [`Self::relay`] for a batch read live off the publisher socket, in
+    fn sync_normalizer(&mut self, flush_epoch: u64) {
+        if self.seen_flush_epoch != flush_epoch {
+            self.normalizer.clear_blocks(Some(self.source.rank));
+            self.seen_flush_epoch = flush_epoch;
+        }
+    }
+
+    /// [`Self::relay_from`] for a batch read live off the publisher socket, in
     /// the publisher's sequence: the engine's progress, which the load
     /// source's engine link is told of first, so the load record the batch
     /// itself carries to a subscriber already counts from it. The replay
-    /// paths relay through [`Self::relay`] alone: what the engine's replay
-    /// gives back is history, not progress (its live copy, read later as a
-    /// duplicate, is progress, once: [`RankRecord::live_copy_read`]).
-    fn relay_live(&mut self, sequence: u64, decoded: Decoded) {
+    /// paths call [`Self::relay_from`] (or [`Self::relay_flushed`]) directly:
+    /// what the engine's replay gives back is history, not progress (its live
+    /// copy, read later as a duplicate, is progress, once:
+    /// [`RankRecord::live_copy_read`]).
+    fn relay_live(&mut self, sequence: u64, decoded: Decoded, op_epoch: u64, seen_attempt: u64) {
         self.note_progress();
-        self.relay_from(sequence, decoded, None);
+        self.relay_from(sequence, decoded, None, op_epoch, seen_attempt);
     }
 
     /// Tell the load source's engine link the engine progressed.
@@ -2683,64 +3043,96 @@ impl Relaying<'_> {
         }
     }
 
-    /// [`Self::relay_from`] for a batch the engine's replay gave back as
-    /// `payload`.
-    fn relay(&mut self, sequence: u64, payload: &[u8]) {
-        let decoded = decode(payload, sequence);
-        self.relay_from(sequence, decoded, Some(PayloadDigest::of(payload)));
-    }
-
     /// Normalize, remember and broadcast one batch under `sequence`, stamped
     /// with this source's rank (the socket's rank wins over the payload's,
     /// as in the Python relay: it is what the gateway keys its cursors by).
     /// A replayed batch (its payload's digest `replayed`) extends the rank's
     /// [`RankRecord::replayed_ahead`]; a live one (none) ends it.
-    fn relay_from(&mut self, sequence: u64, decoded: Decoded, replayed: Option<PayloadDigest>) {
-        let (batch, undecodable) = match decoded {
+    fn relay_from(
+        &mut self,
+        sequence: u64,
+        decoded: Decoded,
+        replayed: Option<PayloadDigest>,
+        op_epoch: u64,
+        seen_attempt: u64,
+    ) {
+        let mut admit_epoch = op_epoch;
+        let (mut batch, undecodable) = match decoded {
             Decoded::Batch(mut batch) => {
                 batch.dp_rank = Some(self.source.rank);
                 // The batch's run of event ids, reserved under the lock;
                 // the normalization runs off it.
-                let mut event_id = {
+                let reserved = {
                     let mut shared = lock(self.shared);
-                    let first = shared.event_id;
-                    shared.event_id += batch.events.len() as u64;
-                    first
+                    let current_epoch = shared.ranks[self.index].flush_epoch;
+                    let confirmed = shared.ranks[self.index].confirmed_attempt;
+                    let allow = current_epoch == op_epoch
+                        || (replayed.is_none()
+                            && seen_attempt >= confirmed
+                            && trim_to_last_clear(&mut batch.events, is_engine_clear).is_some());
+                    if allow {
+                        let first = shared.event_id;
+                        shared.event_id += batch.events.len() as u64;
+                        Some((current_epoch, first))
+                    } else {
+                        None
+                    }
                 };
+                let Some((epoch, mut event_id)) = reserved else {
+                    self.relay_flushed(sequence, replayed);
+                    return;
+                };
+                admit_epoch = epoch;
+                self.sync_normalizer(epoch);
                 (
                     self.normalizer
                         .normalize_batch(batch, sequence, &mut event_id),
                     false,
                 )
             }
-            Decoded::Undecodable => (
-                common::KvEventBatch {
-                    sequence_number: sequence,
-                    dp_rank: Some(self.source.rank),
-                    ..common::KvEventBatch::default()
-                },
-                true,
-            ),
+            Decoded::Undecodable => {
+                if lock(self.shared).ranks[self.index].flush_epoch != op_epoch {
+                    self.relay_flushed(sequence, replayed);
+                    return;
+                }
+                (
+                    common::KvEventBatch {
+                        sequence_number: sequence,
+                        dp_rank: Some(self.source.rank),
+                        ..common::KvEventBatch::default()
+                    },
+                    true,
+                )
+            }
         };
         // Encoded off the lock: its hold is the push of a ready value, the
         // state's apply and the send.
-        let encoded = EncodedBatch::new(&batch);
-        {
+        let mut encoded = EncodedBatch::new(&batch);
+        let committed_epoch = {
             let mut shared = lock(self.shared);
+            let current_epoch = shared.ranks[self.index].flush_epoch;
+            if current_epoch != admit_epoch {
+                let preserve = replayed.is_none()
+                    && seen_attempt >= shared.ranks[self.index].confirmed_attempt;
+                match preserve
+                    .then(|| {
+                        trim_to_last_clear(&mut batch.events, |event| {
+                            matches!(event.data, Some(common::kv_cache_event::Data::Cleared(_)))
+                        })
+                    })
+                    .flatten()
+                {
+                    Some(true) => encoded = EncodedBatch::new(&batch),
+                    Some(false) => {}
+                    None => {
+                        drop(shared);
+                        self.relay_flushed(sequence, replayed);
+                        return;
+                    }
+                }
+            }
             let record = &mut shared.ranks[self.index];
-            record.history.push(sequence, encoded);
-            if record.started_at.is_none() {
-                record.started_at = Some(sequence);
-            }
-            record.cursor = Some(sequence);
-            match replayed {
-                None => record.replayed_ahead = None,
-                Some(digest) => record
-                    .replayed_ahead
-                    .get_or_insert_with(ReplayedAhead::default)
-                    .digests
-                    .push((sequence, digest)),
-            }
+            record.advance_sequence(sequence, encoded, replayed);
             if clears_rank(&batch) {
                 // The engine's cache is empty: nothing the batches before
                 // the record stored is live, so the snapshots cover the
@@ -2748,6 +3140,7 @@ impl Relaying<'_> {
                 // the replay paths settle the count after relaying what the
                 // replay gave, a clear among those batches included).
                 record.cleared = true;
+                record.wire_clears += 1;
             }
             shared.state.apply(&batch);
             shared.counts.relayed += 1;
@@ -2775,15 +3168,74 @@ impl Relaying<'_> {
                     .live
                     .send(Live::Batch(Arc::new(LiveBatch::new(batch, receivers))));
             }
+            current_epoch
+        };
+        self.seen_flush_epoch = committed_epoch;
+    }
+
+    /// Relay one replayed batch, discarding it if a flush invalidated this replay.
+    fn relay_replayed(
+        &mut self,
+        sequence: u64,
+        payload: &[u8],
+        op_epoch: u64,
+        flushed: bool,
+    ) -> PayloadDigest {
+        let digest = PayloadDigest::of(payload);
+        if flushed {
+            self.relay_flushed(sequence, Some(digest));
+        } else {
+            self.relay_from(
+                sequence,
+                decode(payload, sequence),
+                Some(digest),
+                op_epoch,
+                0,
+            );
         }
+        digest
+    }
+
+    /// Advance the rank across a pre-flush sequence without repopulating
+    /// `LiveState`: record an empty batch in `history` and broadcast it so
+    /// cursors stay contiguous while `flushed_at` stays at the live clear.
+    fn relay_flushed(&mut self, sequence: u64, replayed: Option<PayloadDigest>) {
+        let batch = common::KvEventBatch {
+            sequence_number: sequence,
+            timestamp: unix_seconds(),
+            events: Vec::new(),
+            dp_rank: Some(self.source.rank),
+            snapshot: None,
+            load: None,
+        };
+        let encoded = EncodedBatch::new(&batch);
+        let flush_epoch = {
+            let mut shared = lock(self.shared);
+            let record = &mut shared.ranks[self.index];
+            let flush_epoch = record.flush_epoch;
+            record.advance_sequence(sequence, encoded, replayed);
+            record.cleared = true;
+            if record.flushed_at.is_none() {
+                record.unprimed_flushed_at = Some(sequence);
+            }
+            shared.counts.relayed += 1;
+            let receivers = self.live.receiver_count();
+            if receivers > 0 {
+                let _ = self
+                    .live
+                    .send(Live::Batch(Arc::new(LiveBatch::new(batch, receivers))));
+            }
+            flush_epoch
+        };
+        self.sync_normalizer(flush_epoch);
     }
 
     /// The publisher skipped `gap` on the socket: fill it from the engine's
     /// replay; what it does not give becomes holes.
-    async fn recover_gap(&mut self, gap: RangeInclusive<u64>) {
+    async fn recover_gap(&mut self, gap: RangeInclusive<u64>, op_epoch: u64) {
         let (from, to) = (*gap.start(), *gap.end());
         lock(self.shared).counts.publisher_gaps += 1;
-        let filled = self.fill(gap, false).await;
+        let filled = self.fill(gap, false, op_epoch).await;
         let counts = lock(self.shared).counts.clone();
         warn!(
             endpoint = %self.source.endpoint,
@@ -2801,8 +3253,8 @@ impl Relaying<'_> {
     /// subscription reached it (ZMQ delivers nothing from before a join):
     /// ask its replay for everything before, and record what even the replay
     /// no longer had as unknown before the record's start.
-    async fn recover_start(&mut self, first_seen: u64) {
-        let filled = self.fill(0..=first_seen - 1, true).await;
+    async fn recover_start(&mut self, first_seen: u64, op_epoch: u64) {
+        let filled = self.fill(0..=first_seen - 1, true, op_epoch).await;
         let counts = {
             let mut shared = lock(self.shared);
             shared.ranks[self.index].unknown_before = filled.unknown_before;
@@ -2865,6 +3317,10 @@ impl Relaying<'_> {
         let Some(endpoint) = self.source.replay_endpoint.clone() else {
             return true;
         };
+        let (op_epoch, mut flushed) = {
+            let record = &lock(self.shared).ranks[self.index];
+            (record.flush_epoch, record.flushed_unprimed)
+        };
         let mut replay = Replay::new_overlapping(
             &endpoint,
             0,
@@ -2896,11 +3352,19 @@ impl Relaying<'_> {
                     Some((_, anchor_payload))
                         if PayloadDigest::of(anchor_payload) == prev_digest => {}
                     Some(_) => {
-                        let (generation, counts) = {
+                        let (generation, restart_epoch, counts) = {
                             let mut shared = lock(self.shared);
+                            let flushed_during = shared.ranks[self.index].flush_epoch != op_epoch;
                             let generation =
                                 shared.restart_rank(self.index, Some(self.source.rank));
-                            (generation, shared.counts.clone())
+                            if flushed_during {
+                                shared.ranks[self.index].flushed_unprimed = true;
+                            }
+                            (
+                                generation,
+                                shared.ranks[self.index].flush_epoch,
+                                shared.counts.clone(),
+                            )
                         };
                         warn!(
                             endpoint = %self.source.endpoint,
@@ -2913,6 +3377,7 @@ impl Relaying<'_> {
                         );
                         let _ = self.live.send(Live::Restart { generation });
                         self.normalizer = Normalizer::from_env();
+                        self.seen_flush_epoch = restart_epoch;
                         return false;
                     }
                     None => {
@@ -2947,12 +3412,14 @@ impl Relaying<'_> {
                         // A live batch got in first and settled the start.
                         return true;
                     }
+                    flushed |= shared.ranks[self.index].flush_epoch != op_epoch
+                        || shared.ranks[self.index].flushed_unprimed;
                     // Before the first batch is visible: a snapshot taken
                     // between pages must not read the history as whole.
                     shared.ranks[self.index].unknown_before = unknown_before;
                 }
                 if unknown_before > 0 {
-                    self.lose(0, head - 1);
+                    self.lose(0, head - 1, flushed);
                 }
                 first = Some(head);
                 expected = head;
@@ -2982,18 +3449,24 @@ impl Relaying<'_> {
                     rolled = true;
                     break 'pages;
                 }
-                self.relay(sequence, &payload);
+                flushed |= lock(self.shared).ranks[self.index].flush_epoch != op_epoch;
+                let digest = self.relay_replayed(sequence, &payload, op_epoch, flushed);
                 taken += 1;
                 last = sequence;
-                prev_tail = Some((sequence, PayloadDigest::of(&payload)));
+                prev_tail = Some((sequence, digest));
                 expected = sequence + 1;
             }
         }
         let Some(first) = first else {
-            if lock(self.shared).ranks[self.index].cursor.is_some() {
+            let mut shared = lock(self.shared);
+            let record = &mut shared.ranks[self.index];
+            if record.cursor.is_some() {
                 return true;
             }
             if replay.complete() {
+                if record.flush_epoch == op_epoch {
+                    record.flushed_unprimed = false;
+                }
                 info!(
                     endpoint = %self.source.endpoint,
                     rank = self.source.rank,
@@ -3047,13 +3520,17 @@ impl Relaying<'_> {
     /// longer reaches is recorded as the rank's `unknown_before` before any
     /// batch or hole of the gap is visible, so a snapshot taken between pages
     /// never reads the history as whole.
-    async fn fill(&mut self, gap: RangeInclusive<u64>, at_start: bool) -> Filled {
+    async fn fill(&mut self, gap: RangeInclusive<u64>, at_start: bool, op_epoch: u64) -> Filled {
         let (from, to) = (*gap.start(), *gap.end());
         let mut expected = from;
         let mut filled = Filled {
             recovered: 0,
             lost: 0,
             unknown_before: 0,
+        };
+        let mut flushed = {
+            let record = &lock(self.shared).ranks[self.index];
+            record.flush_epoch != op_epoch || (at_start && record.flushed_unprimed)
         };
         let mut first_known = None;
         if let Some(endpoint) = self.source.replay_endpoint.clone() {
@@ -3084,6 +3561,7 @@ impl Relaying<'_> {
                     if sequence < expected {
                         continue;
                     }
+                    flushed |= lock(self.shared).ranks[self.index].flush_epoch != op_epoch;
                     if first_known.is_none() {
                         first_known = Some(sequence);
                         if at_start {
@@ -3092,32 +3570,42 @@ impl Relaying<'_> {
                     }
                     if expected < sequence {
                         filled.lost += sequence - expected;
-                        self.lose(expected, sequence - 1);
+                        self.lose(expected, sequence - 1, flushed);
                     }
-                    self.relay(sequence, &payload);
+                    self.relay_replayed(sequence, &payload, op_epoch, flushed);
                     filled.recovered += 1;
                     expected = sequence + 1;
                 }
             }
         }
+        flushed |= lock(self.shared).ranks[self.index].flush_epoch != op_epoch;
         filled.unknown_before = first_known.map_or(to + 1 - from, |first| first - from);
         if at_start && first_known.is_none() {
             lock(self.shared).ranks[self.index].unknown_before = filled.unknown_before;
         }
         if expected <= to {
             filled.lost += to + 1 - expected;
-            self.lose(expected, to);
+            self.lose(expected, to, flushed);
         }
         lock(self.shared).counts.gap_batches_recovered += filled.recovered;
         filled
     }
 
-    /// `from..=to` passed without batches: holes in the rank's window.
-    fn lose(&mut self, from: u64, to: u64) {
+    /// `from..=to` passed without batches: holes in the rank's window (also
+    /// marking the rank cleared when a cache flush already invalidated these
+    /// pre-flush sequences, without advancing `flushed_at`).
+    fn lose(&mut self, from: u64, to: u64, flushed: bool) {
         let mut shared = lock(self.shared);
         let record = &mut shared.ranks[self.index];
         record.history.push_lost_range(from, to);
         record.cursor = Some(to);
+        if flushed {
+            record.cleared = true;
+            record.flushed_unprimed = false;
+            if record.flushed_at.is_none() {
+                record.unprimed_flushed_at = Some(to);
+            }
+        }
         shared.counts.gap_batches_lost += to + 1 - from;
     }
 }
