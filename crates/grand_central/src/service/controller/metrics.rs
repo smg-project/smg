@@ -314,18 +314,6 @@ struct HeldLoads {
     loads: LoadReceiver,
 }
 
-#[derive(Default)]
-struct RankAggregate {
-    running: f64,
-    waiting: f64,
-    token_usage: f64,
-    weighted_usage: f64,
-    cache_hit_rate: f64,
-    kv_capacity_tokens: i64,
-    sized_rows: u32,
-    rows: u32,
-}
-
 impl HeldLoads {
     fn render(&self, page: &mut String) {
         let recorder = PrometheusBuilder::new().build_recorder();
@@ -380,59 +368,33 @@ impl HeldLoads {
             let Some(report) = loads.report_or_kept_for(&worker) else {
                 continue;
             };
-            let mut ranks = BTreeMap::<_, RankAggregate>::new();
-            for row in report.current_ranks() {
-                let agg = ranks.entry(row.dp_rank).or_default();
-                agg.running += f64::from(row.num_running_reqs);
-                agg.waiting += f64::from(row.num_waiting_reqs);
-                agg.token_usage += row.token_usage;
-                agg.cache_hit_rate += row.cache_hit_rate;
-                if row.max_total_num_tokens > 0 {
-                    agg.kv_capacity_tokens += i64::from(row.max_total_num_tokens);
-                    agg.weighted_usage += row.token_usage * f64::from(row.max_total_num_tokens);
-                    agg.sized_rows += 1;
-                }
-                agg.rows += 1;
-            }
             let address = worker_label(&id, worker.as_ref());
             let role =
                 Label::from_static_parts("role", registered_engine_role(*worker.worker_type()));
-            for (rank, agg) in ranks {
+            for (rank, agg) in report.rank_load_metrics() {
                 let rank = Label::new("dp_rank", Arc::<str>::from(rank.to_string()));
-                let all_sized = agg.sized_rows == agg.rows;
-                let (token_usage, cache_hit_rate) = if agg.rows == 1 {
-                    (agg.token_usage, agg.cache_hit_rate)
-                } else {
-                    let rows = f64::from(agg.rows);
-                    let usage = if all_sized {
-                        agg.weighted_usage / agg.kv_capacity_tokens as f64
-                    } else {
-                        agg.token_usage / rows
-                    };
-                    (usage, agg.cache_hit_rate / rows)
-                };
                 for model in &models {
                     let labels = vec![address.clone(), model.clone(), rank.clone(), role.clone()];
                     sample(
                         Key::from_parts(ENGINE_RUNNING_REQUESTS, labels.clone()),
-                        agg.running,
+                        agg.num_running_reqs as f64,
                     );
                     sample(
                         Key::from_parts(ENGINE_WAITING_REQUESTS, labels.clone()),
-                        agg.waiting,
+                        agg.num_waiting_reqs as f64,
                     );
                     sample(
                         Key::from_parts(ENGINE_TOKEN_USAGE, labels.clone()),
-                        token_usage,
+                        agg.token_usage,
                     );
                     sample(
                         Key::from_parts(ENGINE_CACHE_HIT_RATE, labels.clone()),
-                        cache_hit_rate,
+                        agg.cache_hit_rate,
                     );
-                    if all_sized {
+                    if let Some(capacity) = agg.kv_capacity_tokens {
                         sample(
                             Key::from_parts(ENGINE_KV_CAPACITY_TOKENS, labels),
-                            agg.kv_capacity_tokens as f64,
+                            capacity as f64,
                         );
                     }
                 }
