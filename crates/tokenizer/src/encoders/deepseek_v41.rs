@@ -51,7 +51,7 @@ pub use super::deepseek_v32::ThinkingMode;
 use super::{
     deepseek_common::{
         after_last_user, at_or_after_last_user, drop_thinking_messages_keeping, has_tools,
-        is_tool_result, merge_tool_messages, push_arguments_dsml, push_tools_and_response_format,
+        merge_tool_messages, push_arguments_dsml, push_tools_and_response_format,
         render_system_message, render_v4_tools_template, sort_tool_results_by_call_order,
         task_sp_token, text, to_json, tool_schemas, tools_from_openai_format, DsmlTags,
         IncomingBlocks, Turn, KEPT_ROLES,
@@ -515,13 +515,14 @@ fn holds_tool_results_alone(message: &Value) -> bool {
 /// The results are read as the merge and the sort will read them, after the
 /// marks come off: a role or a block type with a mark inside, in its key or
 /// its value, reads as `tool` or `tool_result` to them, so it does here too.
-/// Without a mark in the messages, that costs one more scan of their strings
-/// and no copy.
+/// The marks are skipped in place, key by key (`awaited_tool_results`): the
+/// cost grows with the number of keys, not with the text, since no content
+/// string is read, and nothing is copied.
 fn drop_empty_system_messages(messages: &mut Vec<Value>) {
     if !messages.iter().any(is_empty_system) {
         return;
     }
-    let mut awaited = awaited_tool_results(&marks::without_marks(messages)).into_iter();
+    let mut awaited = awaited_tool_results(messages).into_iter();
     messages.retain(|message| {
         let among_awaited_results = awaited.next().unwrap_or(false);
         among_awaited_results || !is_empty_system(message)
@@ -534,30 +535,38 @@ fn drop_empty_system_messages(messages: &mut Vec<Value>) {
 /// (`sort_tool_results_by_call_order`), up to the next assistant message
 /// with a list of calls, whatever id each answers and whatever messages
 /// stand between: every tool message, and every user message whose content
-/// blocks hold a tool result. `messages` are the conversation with the marks
-/// off, as the sort reads it. Empty when nothing but results stands there:
+/// blocks hold a tool result. Empty when nothing but results stands there:
 /// such a request allocates nothing here. Every request the gateway renders
 /// for a conversation DeepSeek's API accepts is one: the API takes tool
 /// messages only right after their calls, and the gateway sends no content
 /// blocks.
+///
+/// The messages are read as the merge and the sort will read them, with the
+/// marks off, but in place: each key looked up (`role`, `tool_calls`,
+/// `content_blocks`, a block's `type`) and each role and block type is
+/// compared with the marks skipped, so it answers as on the stripped
+/// messages without copying them or reading any other string.
 fn awaited_tool_results(messages: &[Value]) -> Vec<bool> {
     let mut awaited = Vec::new();
     // The first place still waiting for a result: after the last assistant
     // message with tool calls, then after its latest result.
     let mut waiting_from = None;
     for (index, message) in messages.iter().enumerate() {
-        let is_result = match text(message, "role") {
-            "assistant" => {
-                if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+        let is_result = match marks::get_without_marks(message, "role").and_then(Value::as_str) {
+            Some(role) if marks::matches_without_marks(role, "assistant") => {
+                if let Some(calls) =
+                    marks::get_without_marks(message, "tool_calls").and_then(Value::as_array)
+                {
                     waiting_from = (!calls.is_empty()).then_some(index + 1);
                 }
                 false
             }
-            "tool" => true,
-            "user" => message
-                .get("content_blocks")
-                .and_then(Value::as_array)
-                .is_some_and(|blocks| blocks.iter().any(is_tool_result)),
+            Some(role) if marks::matches_without_marks(role, "tool") => true,
+            Some(role) if marks::matches_without_marks(role, "user") => {
+                marks::get_without_marks(message, "content_blocks")
+                    .and_then(Value::as_array)
+                    .is_some_and(|blocks| blocks.iter().any(is_tool_result_without_marks))
+            }
             _ => false,
         };
         if let (true, Some(from)) = (is_result, waiting_from) {
@@ -569,6 +578,15 @@ fn awaited_tool_results(messages: &[Value]) -> Vec<bool> {
         }
     }
     awaited
+}
+
+/// Whether `block` is a tool result once its marks are off, the block the
+/// sort reads with `is_tool_result`: its `type`, key and value, compared
+/// with the marks skipped.
+fn is_tool_result_without_marks(block: &Value) -> bool {
+    marks::get_without_marks(block, "type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| marks::matches_without_marks(kind, "tool_result"))
 }
 
 /// Whether `message` is a system message with nothing to render: its
@@ -2459,6 +2477,79 @@ mod tests {
                     "<｜Assistant｜></think>",
                 ),
                 "{messages:?}"
+            );
+        }
+    }
+
+    /// The other keys the wait reads are read with the marks skipped too: a
+    /// mark in the assistant's `tool_calls` key, in a user message's
+    /// `content_blocks` key or in a block's `type` key leaves the prompt of
+    /// `[calls a and b, tool b, system "", a's result]` as it is with the
+    /// marks taken off first, the two results apart. Read as sent, each would
+    /// hide the calls or a's result, so the empty message would go, and the
+    /// two results would merge and sort a's ahead of b's.
+    #[test]
+    fn an_empty_system_message_stays_while_a_result_behind_a_marked_key_is_awaited() {
+        let shot = |name: &str| {
+            let url = format!("https://example.com/{name}.png");
+            json!([
+                { "type": "image_url", "image_url": { "url": url } },
+                { "type": "text", "text": format!("about-{name}") },
+            ])
+        };
+        let call = |id: &str| {
+            json!({
+                "id": id,
+                "type": "function",
+                "function": { "name": "shot", "arguments": "{}" },
+            })
+        };
+        let calls = json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [call("a"), call("b")],
+        });
+        let result_of_a = json!({ "role": "tool", "tool_call_id": "a", "content": shot("A") });
+        for (calls, result_of_a) in [
+            (
+                json!({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_\u{FDD1}calls": [call("a"), call("b")],
+                }),
+                result_of_a,
+            ),
+            (
+                calls.clone(),
+                json!({ "role": "user", "content_\u{FDD0}blocks": [
+                    { "type": "tool_result", "tool_use_id": "a", "content": shot("A") },
+                ] }),
+            ),
+            (
+                calls.clone(),
+                json!({ "role": "user", "content_blocks": [
+                    { "ty\u{FDD1}pe": "tool_result", "tool_use_id": "a", "content": shot("A") },
+                ] }),
+            ),
+        ] {
+            let messages = [
+                user("take the screenshots"),
+                calls,
+                json!({ "role": "tool", "tool_call_id": "b", "content": shot("B") }),
+                system(""),
+                result_of_a,
+            ];
+            let out = encode_messages(&messages, ThinkingMode::Chat, &params(None)).unwrap();
+            let unmarked_first = encode_messages(
+                &marks::without_marks(&messages),
+                ThinkingMode::Chat,
+                &params(None),
+            )
+            .unwrap();
+            assert_eq!(out, unmarked_first, "{messages:?}");
+            assert!(
+                out.contains("about-B</tool_result><｜System｜><｜User｜><tool_result>"),
+                "{out}"
             );
         }
     }

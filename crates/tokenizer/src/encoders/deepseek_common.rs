@@ -382,7 +382,7 @@ pub(super) fn sort_tool_results_by_call_order(messages: Vec<Value>) -> Vec<Value
 
 /// Whether `block`, one of a user message's content blocks, is a tool
 /// result: the blocks [`sort_tool_results_by_call_order`] sorts.
-pub(super) fn is_tool_result(block: &Value) -> bool {
+fn is_tool_result(block: &Value) -> bool {
     block.get("type").and_then(|v| v.as_str()) == Some("tool_result")
 }
 

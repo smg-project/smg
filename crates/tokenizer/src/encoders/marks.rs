@@ -55,14 +55,22 @@ pub(crate) fn has_marks(text: &str) -> bool {
 /// a request string a client wrote marks into. Borrowed when there is none.
 pub(crate) fn strip(text: &str) -> Cow<'_, str> {
     if has_marks(text) {
-        Cow::Owned(
-            text.chars()
-                .filter(|c| !matches!(*c, START | END))
-                .collect(),
-        )
+        Cow::Owned(unmarked(text).collect())
     } else {
         Cow::Borrowed(text)
     }
+}
+
+/// The characters of `text` other than the marks.
+fn unmarked(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars().filter(|c| !matches!(*c, START | END))
+}
+
+/// Whether `text` reads as `plain` once its marks are off: what
+/// `strip(text) == plain` answers, without the copy. `plain` holds no mark.
+pub(crate) fn matches_without_marks(text: &str, plain: &str) -> bool {
+    debug_assert!(!has_marks(plain), "{plain:?}");
+    text == plain || (text.len() > plain.len() && unmarked(text).eq(plain.chars()))
 }
 
 /// `spelling` as a control token: the marks around it.
@@ -135,6 +143,22 @@ fn stripped(value: &Value) -> Value {
             .collect(),
         other => other.clone(),
     }
+}
+
+/// What the object `value` holds under `key` once its keys lose their
+/// marks, found in place: the value [`without_marks`] would leave there,
+/// before its own marks come off. Of the keys that read as `key`, the last
+/// in the object's order wins, as in the copy, where a later key replaces
+/// an earlier one. `None` when `value` is no object or no key reads as `key`.
+/// The keys are read from the last until one reads as `key`: a short
+/// comparison per key, and no copy.
+pub(crate) fn get_without_marks<'v>(value: &'v Value, key: &str) -> Option<&'v Value> {
+    value
+        .as_object()?
+        .iter()
+        .rev()
+        .find(|(name, _)| matches_without_marks(name, key))
+        .map(|(_, value)| value)
 }
 
 /// The byte both marks hold in the middle (`EF B7 90` and `EF B7 91`).
@@ -469,6 +493,50 @@ mod tests {
                 "tools": [{"function": {"name": "f", "parameters": {"k": "v"}}}],
             })
         );
+    }
+
+    /// The in-place reads answer as the stripped copy does: a comparison as
+    /// `strip` then `==`, a lookup as `without_marks` then `get`, also where
+    /// two keys read alike once unmarked, in either order.
+    #[test]
+    fn reading_in_place_answers_as_the_stripped_copy_does() {
+        for (text, plain) in [
+            ("tool", "tool"),
+            ("to\u{FDD0}ol", "tool"),
+            ("\u{FDD0}tool\u{FDD1}", "tool"),
+            ("t\u{FDD1}o\u{FDD0}o\u{FDD1}l", "tool"),
+            ("tools", "tool"),
+            ("too", "tool"),
+            ("to\u{FDD0}", "tool"),
+            ("tool_result", "tool"),
+            ("tool", "tool_result"),
+            ("\u{FDD0}", ""),
+            ("", ""),
+            ("x", ""),
+        ] {
+            assert_eq!(
+                matches_without_marks(text, plain),
+                strip(text) == plain,
+                "{text:?} as {plain:?}"
+            );
+        }
+        for object in [
+            json!({"role": "user"}),
+            json!({"ro\u{FDD0}le": "tool"}),
+            json!({"role": "user", "ro\u{FDD0}le": "tool"}),
+            json!({"ro\u{FDD0}le": "tool", "role": "user"}),
+            json!({"\u{FDD0}role": "a", "role": "b", "role\u{FDD1}": "c"}),
+            json!({"content": "role", "rolex": "d"}),
+            json!("role"),
+            json!(["role"]),
+        ] {
+            let copy = without_marks(std::slice::from_ref(&object));
+            assert_eq!(
+                get_without_marks(&object, "role").map(stripped),
+                copy[0].get("role").cloned(),
+                "{object:?}"
+            );
+        }
     }
 
     #[test]
