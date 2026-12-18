@@ -76,6 +76,529 @@ impl Rng {
     }
 }
 
+/// Deterministic 128-bit digest over `(ids, output, prefix_mismatches)` used to
+/// pin exact parity with `main` (`66a5ed7bd`) without hand-modeling window quirks.
+struct MainDigest(u64, u64);
+
+impl MainDigest {
+    const fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325, 0x8422_2325_cbf2_9ce4)
+    }
+
+    fn mix(&mut self, mut x: u64) {
+        self.0 ^= x;
+        self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        self.1 = (self.1.rotate_left(13) ^ (x ^ (x >> 31))).wrapping_mul(0x1000_0000_01b3);
+    }
+
+    fn record_bytes(&mut self, bytes: &[u8]) {
+        self.mix(bytes.len() as u64);
+        for chunk in bytes.chunks(8) {
+            let mut buf = [0u8; 8];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            self.mix(u64::from_le_bytes(buf));
+        }
+    }
+
+    fn record_unseeded(&mut self, ids: &[u32], out: &str, mm: u32) {
+        self.mix(ids.len() as u64);
+        for &id in ids {
+            self.mix(u64::from(id));
+        }
+        self.record_bytes(out.as_bytes());
+        self.mix(u64::from(mm));
+    }
+
+    fn record_seeded(&mut self, seed: &[u32], tail: &[u32], out: &str, mm: u32) {
+        self.mix(seed.len() as u64);
+        for &id in seed {
+            self.mix(u64::from(id));
+        }
+        self.mix(tail.len() as u64);
+        for &id in tail {
+            self.mix(u64::from(id));
+        }
+        self.record_bytes(out.as_bytes());
+        self.mix(u64::from(mm));
+    }
+
+    fn finish(self) -> (u64, u64) {
+        (self.0, self.1)
+    }
+}
+
+fn lookup_digest(table: &[(&str, bool, u64, u64)], name: &str, skip: bool) -> (u64, u64) {
+    table
+        .iter()
+        .find(|&&(n, s, _, _)| n == name && s == skip)
+        .map(|&(_, _, h0, h1)| (h0, h1))
+        .expect("missing recorded main digest")
+}
+
+/// Exact `(stream, prefix_mismatches)` 128-bit digests recorded on `main`
+/// (`66a5ed7bd`) across all 57,682 unseeded lists (identical under `tokenizers-v1`).
+const MAIN_PARITY_UNSEEDED_DIGESTS: &[(&str, bool, u64, u64)] = &[
+    (
+        "byte_level",
+        false,
+        0xc87e_5f93_ef9d_2f66,
+        0xc8d4_b979_5630_10dd,
+    ),
+    (
+        "byte_level",
+        true,
+        0x2814_0bd4_0cae_1807,
+        0x238e_ea2c_4042_507c,
+    ),
+    (
+        "byte_fallback_replace_direct",
+        false,
+        0x6b65_c934_28a8_35a0,
+        0xb804_b6db_a290_13ea,
+    ),
+    (
+        "byte_fallback_replace_direct",
+        true,
+        0x5aa8_f84c_cca2_abf2,
+        0xc8c7_5b46_d07e_919b,
+    ),
+    (
+        "byte_fallback_strip_direct",
+        false,
+        0xbacc_96cc_f61d_286f,
+        0x7790_a497_97dc_91fd,
+    ),
+    (
+        "byte_fallback_strip_direct",
+        true,
+        0x11c7_2a99_ca27_8cba,
+        0x699d_0982_e538_4848,
+    ),
+    (
+        "byte_fallback_replace_dup_byte",
+        false,
+        0x0f0f_bd13_299e_e190,
+        0xd398_2ceb_2761_e63b,
+    ),
+    (
+        "byte_fallback_replace_dup_byte",
+        true,
+        0x6677_9265_5b86_bdb8,
+        0x97df_6b41_a259_3044,
+    ),
+    (
+        "byte_fallback_strip_dup_byte",
+        false,
+        0xc183_f05d_083d_6396,
+        0xf29a_3db5_c626_9610,
+    ),
+    (
+        "byte_fallback_strip_dup_byte",
+        true,
+        0x4e33_c003_860e_d518,
+        0x5a94_04da_9570_1217,
+    ),
+    (
+        "byte_fallback_replace",
+        false,
+        0x8f4e_b681_e501_90c4,
+        0xfd74_6df4_119a_c26c,
+    ),
+    (
+        "byte_fallback_replace",
+        true,
+        0xb79a_592a_db30_f306,
+        0x124a_bbda_4e95_a1e5,
+    ),
+    (
+        "byte_fallback_strip",
+        false,
+        0xdc61_6d88_da13_6c35,
+        0xf283_a03e_7447_3024,
+    ),
+    (
+        "byte_fallback_strip",
+        true,
+        0x1ab5_9dce_d99e_eb44,
+        0xfc34_f9a7_cb75_22b5,
+    ),
+    (
+        "byte_fallback_strip_empty_only",
+        false,
+        0x666c_3231_15df_9681,
+        0x77f9_2a5b_c272_c606,
+    ),
+    (
+        "byte_fallback_strip_empty_only",
+        true,
+        0x788a_2ad5_1a17_10fa,
+        0xd170_20e3_a8b6_3ee0,
+    ),
+    (
+        "byte_fallback_strip_special_byte_only",
+        false,
+        0xb3ac_d482_e4f8_3205,
+        0x058d_ff1e_f57a_646f,
+    ),
+    (
+        "byte_fallback_strip_special_byte_only",
+        true,
+        0x9c40_58f8_f061_7dd7,
+        0x3688_92a2_9f28_8ae0,
+    ),
+    (
+        "metaspace_always",
+        false,
+        0x54cb_27bf_00df_2851,
+        0x2aae_142d_766d_3f47,
+    ),
+    (
+        "metaspace_always",
+        true,
+        0xea5b_1b73_1688_797d,
+        0x3d09_feb5_51c6_77b8,
+    ),
+    (
+        "metaspace_first",
+        false,
+        0xa4bc_cfe1_1785_5ab3,
+        0x1f7a_eb54_d9af_5e79,
+    ),
+    (
+        "metaspace_first",
+        true,
+        0x6dd1_1e8f_1465_b971,
+        0xb1e5_3bcb_bd92_5002,
+    ),
+    (
+        "metaspace_never",
+        false,
+        0x9409_3af6_1dda_4cc0,
+        0xeaaa_b7b3_a226_adaa,
+    ),
+    (
+        "metaspace_never",
+        true,
+        0x6ffb_39e9_cb88_4765,
+        0x843e_447e_cf9b_6ea7,
+    ),
+    (
+        "wordpiece_cleanup",
+        false,
+        0xb8e7_672a_d7e3_d225,
+        0x2f29_29d0_592b_14b6,
+    ),
+    (
+        "wordpiece_cleanup",
+        true,
+        0x534f_dda1_9290_68c9,
+        0x1b86_2934_f2ba_4984,
+    ),
+    (
+        "wordpiece_raw",
+        false,
+        0xfc60_9591_f4e7_3d1d,
+        0x5857_c8ef_1e07_12d7,
+    ),
+    (
+        "wordpiece_raw",
+        true,
+        0xc0d7_e8a2_9a58_ebac,
+        0xe862_d9f4_03e6_9475,
+    ),
+    (
+        "tiktoken",
+        false,
+        0xdb9c_ca30_054d_ab64,
+        0x234c_1c50_fc4d_6da2,
+    ),
+    (
+        "tiktoken",
+        true,
+        0x3f03_9779_5229_9a9a,
+        0xd359_54f6_3ec8_819a,
+    ),
+];
+
+/// Exact `(out, prefix_mismatches)` 128-bit digests recorded on `main`
+/// (`66a5ed7bd`) across all 6,664 seeded call sequences (identical under `tokenizers-v1`).
+const MAIN_PARITY_SEEDED_DIGESTS: &[(&str, bool, u64, u64)] = &[
+    (
+        "byte_level",
+        false,
+        0xb8d6_9d41_8762_5ecc,
+        0xa4e9_20c9_1a2d_77a1,
+    ),
+    (
+        "byte_level",
+        true,
+        0x1e9c_31a4_621b_ceba,
+        0x7c8e_0ce4_782e_185d,
+    ),
+    (
+        "byte_fallback_replace_direct",
+        false,
+        0x9e80_7aaa_9364_922e,
+        0x5e4f_378e_7581_3669,
+    ),
+    (
+        "byte_fallback_replace_direct",
+        true,
+        0x2398_e903_5aa9_a12f,
+        0xbad7_83e5_31ba_764f,
+    ),
+    (
+        "byte_fallback_strip_direct",
+        false,
+        0xa165_2b6f_b01f_8072,
+        0x06e7_2f5a_7915_5747,
+    ),
+    (
+        "byte_fallback_strip_direct",
+        true,
+        0x6c2e_4725_2c36_dde7,
+        0x671d_4892_a99b_2dcb,
+    ),
+    (
+        "byte_fallback_replace_dup_byte",
+        false,
+        0xad96_adf6_d132_4fb8,
+        0xdb1b_7c03_bd87_d9ed,
+    ),
+    (
+        "byte_fallback_replace_dup_byte",
+        true,
+        0xad96_adf6_d132_4fb8,
+        0xdb1b_7c03_bd87_d9ed,
+    ),
+    (
+        "byte_fallback_strip_dup_byte",
+        false,
+        0x1990_37af_bc9d_7df4,
+        0x7969_14bc_5977_4a60,
+    ),
+    (
+        "byte_fallback_strip_dup_byte",
+        true,
+        0x09cf_53f5_8315_6ab4,
+        0x987d_5525_69c6_e01e,
+    ),
+    (
+        "byte_fallback_replace",
+        false,
+        0x747a_1c6c_d8d3_0b19,
+        0xf1c9_32cc_e3d7_7e34,
+    ),
+    (
+        "byte_fallback_replace",
+        true,
+        0xb0f3_4cc7_ea5b_3db2,
+        0xee4f_f4ca_a124_d6e7,
+    ),
+    (
+        "byte_fallback_strip",
+        false,
+        0x996f_c0c8_f2c7_65cb,
+        0xc6cd_d5d7_0d28_3e68,
+    ),
+    (
+        "byte_fallback_strip",
+        true,
+        0x210c_2e10_90e0_c584,
+        0x9dbf_dce7_6295_1b91,
+    ),
+    (
+        "byte_fallback_strip_empty_only",
+        false,
+        0x8fed_5ec1_2e8c_fadc,
+        0x601d_fcd3_08bc_7232,
+    ),
+    (
+        "byte_fallback_strip_empty_only",
+        true,
+        0xa639_0424_743d_cb7e,
+        0x60d7_0dd2_70e0_b709,
+    ),
+    (
+        "byte_fallback_strip_special_byte_only",
+        false,
+        0xfd78_28d4_c2a1_b5aa,
+        0xe7d5_87e0_06d4_878a,
+    ),
+    (
+        "byte_fallback_strip_special_byte_only",
+        true,
+        0x6f1e_dd5f_bd13_aed8,
+        0xa653_4b2e_f038_1d0c,
+    ),
+    (
+        "metaspace_always",
+        false,
+        0x2923_266e_3f8e_bd36,
+        0xc46b_3f83_4ccc_f9c2,
+    ),
+    (
+        "metaspace_always",
+        true,
+        0x2db0_f21a_7c0a_60c8,
+        0x5eae_69b6_aa48_1a41,
+    ),
+    (
+        "metaspace_first",
+        false,
+        0x2923_266e_3f8e_bd36,
+        0xc46b_3f83_4ccc_f9c2,
+    ),
+    (
+        "metaspace_first",
+        true,
+        0x2db0_f21a_7c0a_60c8,
+        0x5eae_69b6_aa48_1a41,
+    ),
+    (
+        "metaspace_never",
+        false,
+        0xabfa_6539_3783_453c,
+        0x7ac1_6508_d9b2_ebb2,
+    ),
+    (
+        "metaspace_never",
+        true,
+        0x1662_39c4_1b55_15a6,
+        0x0803_2cc3_2fbb_2388,
+    ),
+    (
+        "wordpiece_cleanup",
+        false,
+        0xd561_ee3e_7fc8_08ce,
+        0xb0ee_c0d2_d77b_f5d8,
+    ),
+    (
+        "wordpiece_cleanup",
+        true,
+        0x74c9_dc0f_97a1_2c40,
+        0xa278_6cf0_fd8b_c90f,
+    ),
+    (
+        "wordpiece_raw",
+        false,
+        0x8f2e_365e_7d14_2231,
+        0xcba7_78b9_9fe7_bb90,
+    ),
+    (
+        "wordpiece_raw",
+        true,
+        0x045c_c232_90ac_50f3,
+        0xa2c0_7abf_b80a_3d48,
+    ),
+    (
+        "tiktoken",
+        false,
+        0x605c_82f7_654b_9ab2,
+        0xc505_1981_4722_d3a0,
+    ),
+    (
+        "tiktoken",
+        true,
+        0x0684_9b56_4ab8_c091,
+        0x9b39_e9bc_704f_54de,
+    ),
+];
+
+/// Exact 128-bit digests recorded on `main` (`66a5ed7bd`) over the 99,640-stream
+/// exhaustive ByteFallback quirk space (`{1, 7, 11, 15, 36, sp_bos}` len `1..=5`
+/// plus `[11] + {7, 11, 15, 36, sp_bos}^5`, identical under `tokenizers-v1`).
+const MAIN_QUIRK_SPACE_DIGESTS: &[(&str, bool, u64, u64)] = &[
+    (
+        "byte_fallback_replace_direct",
+        false,
+        0x8e51_c2a8_f096_a40a,
+        0x84ae_78e4_ba88_c555,
+    ),
+    (
+        "byte_fallback_replace_direct",
+        true,
+        0xa1ab_3146_616d_8fb4,
+        0xec24_e7f9_86b4_a8a8,
+    ),
+    (
+        "byte_fallback_strip_direct",
+        false,
+        0xa197_251c_18d5_94b6,
+        0x48c5_cfaf_2e81_1df6,
+    ),
+    (
+        "byte_fallback_strip_direct",
+        true,
+        0x74dc_bd27_dfaf_98fe,
+        0xc1c7_7bef_d892_c3fa,
+    ),
+    (
+        "byte_fallback_replace_dup_byte",
+        false,
+        0x296b_690e_fa77_0dd2,
+        0xa457_c6cd_9667_106e,
+    ),
+    (
+        "byte_fallback_replace_dup_byte",
+        true,
+        0x29ab_3f57_75c0_2803,
+        0xfdb0_fa14_a524_b268,
+    ),
+    (
+        "byte_fallback_strip_dup_byte",
+        false,
+        0xa1d4_ff11_8b4c_e9e3,
+        0xb4a1_3736_09db_31ac,
+    ),
+    (
+        "byte_fallback_strip_dup_byte",
+        true,
+        0x2013_543d_afb3_b992,
+        0xb6ae_a662_dddc_3867,
+    ),
+];
+
+/// Exhaustive ByteFallback quirk sequences: length `1..=5` over
+/// `{1, 7, 11, 15, 36, sp_bos}` (`9,330`) plus `[11] + {7, 11, 15, 36, sp_bos}^5` (`3,125`).
+fn quirk_space_lists(sp_bos: u32) -> Vec<Vec<u32>> {
+    fn dfs(alpha: &[u32], target: usize, cur: &mut Vec<u32>, out: &mut Vec<Vec<u32>>) {
+        if cur.len() == target {
+            out.push(cur.clone());
+            return;
+        }
+        for &id in alpha {
+            cur.push(id);
+            dfs(alpha, target, cur, out);
+            cur.pop();
+        }
+    }
+    let alpha6 = [1u32, 7, 11, 15, 36, sp_bos];
+    let alpha5 = [7u32, 11, 15, 36, sp_bos];
+    let mut lists = Vec::with_capacity(12_455);
+    let mut cur = Vec::with_capacity(6);
+    for len in 1..=5 {
+        dfs(&alpha6, len, &mut cur, &mut lists);
+    }
+    cur.push(11);
+    dfs(&alpha5, 6, &mut cur, &mut lists);
+    cur.pop();
+    lists
+}
+
+fn stream_fast_into(tok: &Arc<dyn TokenizerTrait>, ids: &[u32], skip: bool) -> (String, u32) {
+    let mut seq = Sequence::new_with_options(Arc::clone(tok), skip);
+    let mut out = String::new();
+    for &id in ids {
+        let _ = seq.append_token_into(id, &mut out).expect("step");
+    }
+    out.push_str(&seq.finish().expect("finish"));
+    (out, seq.prefix_mismatches())
+}
+
 /// GPT-2 `bytes_to_unicode` mapping so a `ByteLevel` vocabulary can hold any
 /// arbitrary raw byte sequence.
 fn byte_level_piece(bytes: &[u8]) -> String {
@@ -250,218 +773,9 @@ impl VocabFixture {
         run.len() - trailing_incomplete_utf8_start(&run)
     }
 
-    /// Whether `ids` contains a contiguous `ByteFallback` `<0xHH>` run with a
-    /// valid UTF-8 prefix followed by an invalid or incomplete byte (Class 2).
-    fn bf_has_collapsed_byte_run(&self, ids: &[u32], skip: bool) -> bool {
-        let mut run: Vec<u8> = Vec::new();
-        let check_run = |r: &[u8]| -> bool {
-            if r.len() < 2 || std::str::from_utf8(r).is_ok() {
-                return false;
-            }
-            (1..r.len()).any(|split| std::str::from_utf8(&r[..split]).is_ok())
-        };
-        for &id in ids {
-            match self.bf_bytes.get(id as usize).copied().flatten() {
-                Some((_, true)) if skip => {}
-                Some((byte, _)) => run.push(byte),
-                None => {
-                    if skip
-                        && self.tok.decode(&[id], true).is_ok_and(|s| s.is_empty())
-                        && self.tok.decode(&[id], false).is_ok_and(|s| !s.is_empty())
-                    {
-                        continue;
-                    }
-                    if check_run(&run) {
-                        return true;
-                    }
-                    run.clear();
-                }
-            }
-        }
-        check_run(&run)
-    }
-
-    /// Whether `ids` triggers Class 3 on `ByteFallback + Strip`: a `<0x20>` byte
-    /// token followed (after optional skipped specials)
-    /// by a piece starting with space, where `Strip` eats one extra space.
-    fn bf_strip_has_0x20_before_space(&self, ids: &[u32], skip: bool) -> bool {
-        if self.kind != Kind::ByteFallbackStrip {
-            return false;
-        }
-        let mut saw_0x20 = false;
-        for &id in ids {
-            if let Some((0x20, false)) = self.bf_bytes.get(id as usize).copied().flatten() {
-                if saw_0x20 {
-                    return true;
-                }
-                saw_0x20 = true;
-                continue;
-            }
-            if saw_0x20 {
-                let piece = self.tok.id_to_token(id).unwrap_or_default();
-                let is_skipped = skip
-                    && self.tok.decode(&[id], true).is_ok_and(|s| s.is_empty())
-                    && self.tok.decode(&[id], false).is_ok_and(|s| !s.is_empty());
-                if piece.is_empty() || is_skipped {
-                    continue;
-                }
-                if piece.starts_with(' ') || piece.starts_with('\u{2581}') {
-                    return true;
-                }
-                saw_0x20 = false;
-            }
-        }
-        false
-    }
-
-    /// Computes the exact expected streamed output and `prefix_mismatches()`
-    /// for a `ByteFallback` sequence whose contiguous byte run collapses after
-    /// emitting a valid UTF-8 prefix (Class 2) or loses a Strip space (Class 3).
-    fn expected_bf_collapsed_stream(&self, ids: &[u32], skip: bool) -> (String, u32) {
-        let strip = self.kind == Kind::ByteFallbackStrip;
-        let is_skipped = |id: u32| -> bool {
-            skip && self.tok.decode(&[id], true).is_ok_and(|s| s.is_empty())
-                && self.tok.decode(&[id], false).is_ok_and(|s| !s.is_empty())
-        };
-        let active: Vec<u32> = ids
-            .iter()
-            .copied()
-            .filter(|&id| {
-                if let Some((_, true)) = self.bf_bytes.get(id as usize).copied().flatten() {
-                    !skip
-                } else {
-                    !is_skipped(id) && self.tok.id_to_token(id).is_some()
-                }
-            })
-            .collect();
-
-        let mut out = String::new();
-        let mut expected_mm = 0u32;
-        let mut at_start = true;
-        let mut strip_next_space = false;
-        let mut prev_held_fffd = false;
-        let mut i = 0;
-        while i < active.len() {
-            if self
-                .bf_bytes
-                .get(active[i] as usize)
-                .copied()
-                .flatten()
-                .is_some()
-            {
-                let mut run = Vec::new();
-                let mut run_ids = Vec::new();
-                while i < active.len() {
-                    if let Some((b, _)) = self.bf_bytes.get(active[i] as usize).copied().flatten() {
-                        run.push(b);
-                        run_ids.push(active[i]);
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let at_end = i == active.len();
-                let mut pos = 0;
-                let mut emitted_in_run = false;
-                let mut held_stripped_space = false;
-                let mut last_emitted_strip_space = false;
-                while pos < run.len() {
-                    let b0 = run[pos];
-                    let need = if b0 < 0x80 {
-                        1
-                    } else if (0xC2..=0xDF).contains(&b0) {
-                        2
-                    } else if (0xE0..=0xEF).contains(&b0) {
-                        3
-                    } else if (0xF0..=0xF4).contains(&b0) {
-                        4
-                    } else {
-                        0
-                    };
-                    if need > 0 && pos + need <= run.len() {
-                        if let Ok(s) = std::str::from_utf8(&run[pos..pos + need]) {
-                            let ch = s.chars().next().expect("valid scalar");
-                            if ch != '\u{FFFD}' {
-                                if strip && (at_start || strip_next_space) && ch == ' ' {
-                                    held_stripped_space = true;
-                                    strip_next_space = false;
-                                    at_start = false;
-                                    last_emitted_strip_space = true;
-                                } else {
-                                    out.push(ch);
-                                    at_start = false;
-                                    emitted_in_run = true;
-                                    held_stripped_space = false;
-                                    last_emitted_strip_space =
-                                        strip && ch == ' ' && !prev_held_fffd;
-                                    strip_next_space = strip && ch == ' ' && !prev_held_fffd;
-                                }
-                                prev_held_fffd = false;
-                                pos += need;
-                                continue;
-                            }
-                        }
-                    }
-                    // Remaining tail of this byte run fails UTF-8 or is incomplete.
-                    // Four or more registered pending bytes trigger `lost_pending_run`
-                    // (`huggingface.rs:3738`), flushing every byte immediately with no
-                    // EOF cut and without re-emitting a stripped leading `<0x20>`.
-                    let raw_tail = &run[pos..];
-                    let raw_tail_ids = &run_ids[pos..];
-                    let lost_run = raw_tail.len() >= 4
-                        && raw_tail_ids.iter().all(|&id| self.bf_id_registered(id));
-                    let mut tail = raw_tail;
-                    if at_end && !lost_run {
-                        let cut = trailing_incomplete_utf8_start(tail);
-                        let cut_all_in_table = raw_tail_ids[cut..]
-                            .iter()
-                            .all(|&id| self.bf_id_registered(id));
-                        if cut_all_in_table {
-                            tail = &tail[..cut];
-                        }
-                    }
-                    if !tail.is_empty() {
-                        if (emitted_in_run && !last_emitted_strip_space)
-                            || (lost_run && held_stripped_space)
-                        {
-                            expected_mm += 1;
-                        }
-                        if held_stripped_space && !lost_run {
-                            out.push('\u{FFFD}');
-                        }
-                        for _ in tail {
-                            out.push('\u{FFFD}');
-                        }
-                        at_start = false;
-                        strip_next_space = false;
-                        prev_held_fffd = true;
-                    }
-                    break;
-                }
-            } else {
-                let piece = self.tok.id_to_token(active[i]).unwrap_or_default();
-                let replaced = piece.replace('\u{2581}', " ");
-                let slice = if strip && (at_start || strip_next_space) {
-                    replaced.strip_prefix(' ').unwrap_or(replaced.as_str())
-                } else {
-                    replaced.as_str()
-                };
-                if !replaced.is_empty() {
-                    at_start = false;
-                    strip_next_space = false;
-                    prev_held_fffd = replaced.ends_with('\u{FFFD}');
-                }
-                out.push_str(slice);
-                i += 1;
-            }
-        }
-        (out, expected_mm)
-    }
-
-    /// Asserts unseeded stream parity against whole `decode` for `ids`,
-    /// accounting strictly for the documented baseline unseeded classes and
-    /// comparing step by step against `window_twin` whenever present.
-    fn assert_unseeded(&self, ids: &[u32], skip: bool) {
+    /// Compares step-by-step text, `prefix_mismatches()`, and `finish()`
+    /// against `window_twin` whenever present.
+    fn assert_window_twin(&self, ids: &[u32], skip: bool) {
         if let Some(ref twin) = self.window_twin {
             let mut s_main = Sequence::new_with_options(Arc::clone(&self.tok), skip);
             let mut s_twin = Sequence::new_with_options(Arc::clone(twin), skip);
@@ -492,9 +806,20 @@ impl VocabFixture {
                 self.name
             );
         }
+    }
+
+    /// Asserts unseeded stream parity against whole `decode` (plus exact Class 1
+    /// EOF cut and `window_twin`), folding every `(ids, stream, mm)` into `digest`
+    /// so ByteFallback window-road quirks pin exact `main` (`66a5ed7bd`) output.
+    fn assert_unseeded(&self, ids: &[u32], skip: bool, digest: Option<&mut MainDigest>) {
+        self.assert_window_twin(ids, skip);
 
         let whole = self.tok.decode(ids, skip).expect("whole decode");
         let (stream, mm) = run_unseeded(&self.tok, ids, skip, self.rejects_unknown);
+        let has_digest = digest.is_some();
+        if let Some(d) = digest {
+            d.record_unseeded(ids, &stream, mm);
+        }
         if stream == whole {
             return;
         }
@@ -522,7 +847,7 @@ impl VocabFixture {
                 );
             }
             Kind::ByteFallbackReplace | Kind::ByteFallbackStrip => {
-                // Class 1: trailing incomplete UTF-8 prefix dropped at finish().
+                // Class 1: exact registered trailing incomplete UTF-8 cut at finish().
                 let cut_bytes = self.bf_trailing_incomplete_cut_len(ids, skip);
                 let cut_suffix = "\u{FFFD}".repeat(cut_bytes);
                 if cut_bytes > 0 {
@@ -537,42 +862,11 @@ impl VocabFixture {
                         }
                     }
                 }
-                // Class 2: valid byte-token prefix already emitted before an
-                // invalid/incomplete byte collapses the contiguous run in whole decode.
-                if self.bf_has_collapsed_byte_run(ids, skip) {
-                    let (expected, expected_mm) = self.expected_bf_collapsed_stream(ids, skip);
-                    assert_eq!(
-                        stream, expected,
-                        "[{} skip={skip}] collapsed byte-run output mismatch: ids={ids:?} whole={whole:?} mm={mm}",
-                        self.name
-                    );
-                    assert_eq!(
-                        mm, expected_mm,
-                        "[{} skip={skip}] collapsed byte-run mismatch count drift: ids={ids:?} stream={stream:?}",
-                        self.name
-                    );
-                    return;
-                }
-                // Class 3 (pre-existing window-road bug): ByteFallback+Strip
-                // deletes exactly one space at each affected mid-stream `<0x20>`
-                // boundary; never allow dropping additional spaces.
-                if self.bf_strip_has_0x20_before_space(ids, skip) {
-                    let (expected, expected_mm) = self.expected_bf_collapsed_stream(ids, skip);
-                    assert_eq!(
-                        stream, expected,
-                        "[{} skip={skip}] Strip Class 3 output mismatch: ids={ids:?} whole={whole:?} mm={mm}",
-                        self.name
-                    );
-                    assert_eq!(
-                        mm, expected_mm,
-                        "[{} skip={skip}] Strip Class 3 mismatch count drift: ids={ids:?} stream={stream:?}",
-                        self.name
-                    );
-                    return;
-                }
-                assert_eq!(
-                    stream, whole,
-                    "[{} skip={skip}] unexpected ByteFallback mismatch: ids={ids:?} mm={mm}",
+                // Quirk classes (collapsed runs, Strip space loss, lost runs) are
+                // pinned verbatim to `main` (`66a5ed7bd`) via `MAIN_PARITY_UNSEEDED_DIGESTS`.
+                assert!(
+                    has_digest,
+                    "[{} skip={skip}] unexpected ByteFallback mismatch outside digest pin: ids={ids:?} stream={stream:?} whole={whole:?} mm={mm}",
                     self.name
                 );
             }
@@ -1349,61 +1643,68 @@ fn all_fixtures() -> Vec<VocabFixture> {
     ]
 }
 
-/// Runs exhaustive singles, pairs, triples (with and without an ordinary piece
-/// between and around them), and a fixed-seed pseudo-random walk on one
-/// fixture, returning total id lists checked.
-fn exercise_unseeded_fixture(f: &VocabFixture, full_triples: bool) -> usize {
-    let mut lists = 0usize;
+/// Builds the deterministic unseeded id list sequence for one fixture and `skip` mode.
+fn unseeded_lists_for_fixture(f: &VocabFixture, full_triples: bool, skip: bool) -> Vec<Vec<u32>> {
     let triple_slice = if full_triples {
         &f.triple_odd[..]
     } else {
         &f.triple_odd[..f.triple_odd.len().min(5)]
     };
-    for skip in [false, true] {
-        // Singles and framed singles.
-        for &a in &f.all_ids {
-            f.assert_unseeded(&[a], skip);
-            f.assert_unseeded(&[f.ordinary, a, f.ordinary], skip);
-            lists += 2;
+    let mut lists = Vec::new();
+    for &a in &f.all_ids {
+        lists.push(vec![a]);
+        lists.push(vec![f.ordinary, a, f.ordinary]);
+    }
+    for &a in &f.pair_odd {
+        for &b in &f.pair_odd {
+            lists.push(vec![a, b]);
+            lists.push(vec![f.ordinary, a, b, f.ordinary]);
+            lists.push(vec![a, f.ordinary, b]);
         }
-        // Exhaustive pairs over `pair_odd` in three framings.
-        for &a in &f.pair_odd {
-            for &b in &f.pair_odd {
-                f.assert_unseeded(&[a, b], skip);
-                f.assert_unseeded(&[f.ordinary, a, b, f.ordinary], skip);
-                f.assert_unseeded(&[a, f.ordinary, b], skip);
-                lists += 3;
-            }
-        }
-        // Exhaustive triples: bare `[a, b, c]` plus framed `[ord, a, b, c, ord]`
-        // and `[a, ord, b, ord, c]`.
-        for &a in triple_slice {
-            for &b in triple_slice {
-                for &c in triple_slice {
-                    f.assert_unseeded(&[a, b, c], skip);
-                    if full_triples {
-                        f.assert_unseeded(&[f.ordinary, a, b, c, f.ordinary], skip);
-                        f.assert_unseeded(&[a, f.ordinary, b, f.ordinary, c], skip);
-                        lists += 3;
-                    } else {
-                        lists += 1;
-                    }
+    }
+    for &a in triple_slice {
+        for &b in triple_slice {
+            for &c in triple_slice {
+                lists.push(vec![a, b, c]);
+                if full_triples {
+                    lists.push(vec![f.ordinary, a, b, c, f.ordinary]);
+                    lists.push(vec![a, f.ordinary, b, f.ordinary, c]);
                 }
             }
         }
-        // Deterministic PRNG walk across the full vocabulary (lengths 1..=20).
-        let walk_len = if full_triples { 400 } else { 200 };
-        let mut rng = Rng::new(WALK_SEED ^ (f.name.len() as u64) ^ u64::from(skip));
-        for _ in 0..walk_len {
-            let len = 1 + rng.index(20);
-            let ids: Vec<u32> = (0..len)
+    }
+    let walk_len = if full_triples { 400 } else { 200 };
+    let mut rng = Rng::new(WALK_SEED ^ (f.name.len() as u64) ^ u64::from(skip));
+    for _ in 0..walk_len {
+        let len = 1 + rng.index(20);
+        lists.push(
+            (0..len)
                 .map(|_| f.all_ids[rng.index(f.all_ids.len())])
-                .collect();
-            f.assert_unseeded(&ids, skip);
-            lists += 1;
-        }
+                .collect(),
+        );
     }
     lists
+}
+
+/// Runs exhaustive singles, pairs, triples, and a fixed-seed walk on one fixture,
+/// verifying whole-decode / Class-1 parity and exact `main` (`66a5ed7bd`) digest.
+fn exercise_unseeded_fixture(f: &VocabFixture, full_triples: bool) -> usize {
+    let mut total = 0usize;
+    for skip in [false, true] {
+        let mut digest = MainDigest::new();
+        let lists = unseeded_lists_for_fixture(f, full_triples, skip);
+        for ids in &lists {
+            f.assert_unseeded(ids, skip, Some(&mut digest));
+        }
+        assert_eq!(
+            digest.finish(),
+            lookup_digest(MAIN_PARITY_UNSEEDED_DIGESTS, f.name, skip),
+            "[{} skip={skip}] unseeded stream digest drifted from main (66a5ed7bd); run `--ignored diagnose_main_baseline_digests`",
+            f.name
+        );
+        total += lists.len();
+    }
+    total
 }
 
 /// Runs stateful call sequences on one `Sequence` instance: seeds of `0`, `1`,
@@ -1418,6 +1719,7 @@ fn exercise_call_sequences(f: &VocabFixture) -> usize {
         let mut all_seeds: Vec<Vec<u32>> = vec![Vec::new()];
         all_seeds.extend(f.seeds_1.iter().cloned());
         all_seeds.extend(f.seeds_8.iter().cloned());
+        let mut seeded_digest = MainDigest::new();
 
         for seed in &all_seeds {
             // Immediate finish on a non-empty seed must emit nothing.
@@ -1433,13 +1735,8 @@ fn exercise_call_sequences(f: &VocabFixture) -> usize {
                 seq_checks += 1;
             }
 
-            let seed_whole = f.tok.decode(seed, skip).expect("seed decode");
             for &t1 in &f.triple_odd {
                 let tail = [t1, f.ordinary];
-                let mut combined = seed.clone();
-                combined.extend_from_slice(&tail);
-                let comb_whole = f.tok.decode(&combined, skip).expect("comb decode");
-
                 let mut seq = if seed.is_empty() {
                     Sequence::new_with_options(Arc::clone(&f.tok), skip)
                 } else {
@@ -1478,91 +1775,7 @@ fn exercise_call_sequences(f: &VocabFixture) -> usize {
                 }
                 out.push_str(&fin);
                 seq_checks += 1;
-
-                let common_prefix_len = |a: &str, b: &str| -> usize {
-                    a.chars()
-                        .zip(b.chars())
-                        .take_while(|(x, y)| x == y)
-                        .map(|(x, _)| x.len_utf8())
-                        .sum()
-                };
-                if let Some(expected_suffix) = comb_whole.strip_prefix(seed_whole.as_str()) {
-                    if out != expected_suffix {
-                        // main (baseline) Class 4: seed ending in U+FFFD or
-                        // incomplete UTF-8 withholds the trailing replacement
-                        // (or whole seed on generic window) until tail settles.
-                        let seed_held_fffd = seed_whole.ends_with('\u{FFFD}')
-                            && out.ends_with(expected_suffix)
-                            && comb_whole.ends_with(out.as_str())
-                            && {
-                                let trim_shared = common_prefix_len(
-                                    seed_whole.trim_end_matches('\u{FFFD}'),
-                                    &comb_whole,
-                                );
-                                let fffd_prefix =
-                                    out.strip_suffix(expected_suffix).is_some_and(|p| {
-                                        !p.is_empty() && p.chars().all(|c| c == '\u{FFFD}')
-                                    });
-                                (fffd_prefix && out.len() <= comb_whole.len() - trim_shared)
-                                    || out == comb_whole
-                            };
-                        // main (baseline) Class 3 (seeded): ByteFallback+Strip
-                        // seeded with `<0x20>` strips one space from a space-led tail.
-                        let bf_strip_0x20_seed = f.kind == Kind::ByteFallbackStrip
-                            && seed.as_slice() == [11]
-                            && expected_suffix.strip_prefix(' ') == Some(out.as_str());
-                        // main (baseline) Class 2 (seeded): unseeded/seeded
-                        // ByteFallback collapse when tail has valid+invalid bytes.
-                        let bf_collapse =
-                            matches!(f.kind, Kind::ByteFallbackReplace | Kind::ByteFallbackStrip)
-                                && f.bf_has_collapsed_byte_run(&combined, skip)
-                                && if seed.as_slice() == [11] {
-                                    out == run_unseeded(&f.tok, &tail, skip, f.rejects_unknown).0
-                                } else {
-                                    f.expected_bf_collapsed_stream(&combined, skip)
-                                        .0
-                                        .strip_prefix(seed_whole.as_str())
-                                        == Some(out.as_str())
-                                };
-                        assert!(
-                            seed_held_fffd || bf_strip_0x20_seed || bf_collapse,
-                            "[{} skip={skip}] unexpected seeded mismatch: seed={seed:?} tail={tail:?} out={out:?} expected={expected_suffix:?}",
-                            f.name
-                        );
-                    }
-                } else {
-                    // `comb_whole` did not start with `seed_whole`: either the
-                    // seed ended inside an incomplete UTF-8 character (Class 4)
-                    // or a completed ByteFallback byte seed was isolated from
-                    // subsequent invalid bytes (Class 5).
-                    let covers_exact = |expected: &str| {
-                        let shared = common_prefix_len(&seed_whole, expected);
-                        expected.ends_with(out.as_str())
-                            && (out.len() == expected.len() - shared || out == expected)
-                    };
-                    let incomplete_seed = seed_whole.ends_with('\u{FFFD}')
-                        && match f.kind {
-                            Kind::ByteLevel | Kind::Tiktoken => {
-                                covers_exact(&f.expected_byte_stream_whole(&combined, skip))
-                            }
-                            Kind::ByteFallbackReplace | Kind::ByteFallbackStrip => {
-                                covers_exact(&comb_whole)
-                                    || covers_exact(
-                                        &f.expected_bf_collapsed_stream(&combined, skip).0,
-                                    )
-                            }
-                            _ => covers_exact(&comb_whole),
-                        };
-                    let bf_seed_isolated =
-                        matches!(f.kind, Kind::ByteFallbackReplace | Kind::ByteFallbackStrip)
-                            && seed.as_slice() == [11]
-                            && out == run_unseeded(&f.tok, &tail, skip, f.rejects_unknown).0;
-                    assert!(
-                        incomplete_seed || bf_seed_isolated,
-                        "[{} skip={skip}] unexpected non-prefix combined decode: seed={seed:?} tail={tail:?} seed_w={seed_whole:?} comb_w={comb_whole:?} out={out:?}",
-                        f.name
-                    );
-                }
+                seeded_digest.record_seeded(seed, &tail, &out, seq.prefix_mismatches());
 
                 // Reuse the exact same `Sequence` after `finish()` + `clear()`
                 // (`reset()`): output must equal a fresh unseeded stream and
@@ -1583,6 +1796,12 @@ fn exercise_call_sequences(f: &VocabFixture) -> usize {
                 seq_checks += 1;
             }
         }
+        assert_eq!(
+            seeded_digest.finish(),
+            lookup_digest(MAIN_PARITY_SEEDED_DIGESTS, f.name, skip),
+            "[{} skip={skip}] seeded call-sequence digest drifted from main (66a5ed7bd); run `--ignored diagnose_main_baseline_digests`",
+            f.name
+        );
 
         // 2. Rejected / unknown id mid-stream (both plain and while a multi-byte
         //    character is withheld), followed by valid steps, finish, clear, and
@@ -1827,9 +2046,12 @@ fn byte_fallback_odd_piece_adversarial_cases() {
             assert_eq!(s_dir.finish().unwrap(), s_win.finish().unwrap());
             assert_eq!(s_dir.prefix_mismatches(), s_win.prefix_mismatches());
 
-            // Exact collapsed-run check: `[1, 11, 36, 1]` keeps trailing `"x"`,
-            // `[15, 16, 17, 15]` streams `"日"` and cuts trailing `<0xE6>` (`0` U+FFFD),
-            // and `[12, 36, 36, 36, 36]` emits `"A"` plus all 4 lost-run replacements.
+            // Readable pinned rows verified against `main` (`66a5ed7bd`):
+            // `[1, 11, 36, 1]` keeps trailing `"x"`, `[15, 16, 17, 15]` cuts
+            // trailing `<0xE6>` (`0` U+FFFD), `[12, 36*4]` emits 4 lost-run U+FFFD,
+            // and `[11, sp_bos, 36*4]` under Strip keeps `mm = 0` when BOS sits
+            // before the pending bytes (`huggingface.rs:3797`).
+            let sp_bos = f.tok.token_to_id("<s>").expect("bos");
             for (ids, expect_out, expect_mm) in [
                 (&[1u32, 11, 36, 1][..], "x \u{FFFD}x", u32::from(!strip)),
                 (&[15u32, 16, 17, 15][..], "\u{65E5}", 0),
@@ -1842,21 +2064,48 @@ fn byte_fallback_odd_piece_adversarial_cases() {
                 let (out, mm) = run_unseeded(&f.tok, ids, skip, false);
                 assert_eq!(out, expect_out, "[{name} skip={skip}] ids={ids:?}");
                 assert_eq!(mm, expect_mm, "[{name} skip={skip}] ids={ids:?}");
-                f.assert_unseeded(ids, skip);
+                f.assert_window_twin(ids, skip);
             }
 
-            // Pin `[11, 7, 15]` on direct Strip (`<0x20>`, `"▁▁"`, registered `<0xE6>`):
-            // leading `<0x20>` stays in the window so both spaces remain (`"  "`).
             if strip {
+                let bos_run = [11u32, sp_bos, 36, 36, 36, 36];
+                let expect_bos = if skip {
+                    "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"
+                } else {
+                    "<s>\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"
+                };
+                let (out_bos, mm_bos) = run_unseeded(&f.tok, &bos_run, skip, false);
+                assert_eq!(out_bos, expect_bos, "[{name} skip={skip}] [11, bos, 36*4]");
+                assert_eq!(mm_bos, 0, "[{name} skip={skip}] [11, bos, 36*4]");
+                f.assert_window_twin(&bos_run, skip);
+
+                // Leading `<0x20>` stays in the window so `[11, 7, 15]` keeps both spaces.
                 let (s_tri, mm_tri) = run_unseeded(&f.tok, &[11, 7, 15], skip, false);
                 assert_eq!(s_tri, "  ", "[{name} skip={skip}] [11, 7, 15]");
                 assert_eq!(mm_tri, 0, "[{name} skip={skip}] [11, 7, 15]");
-                f.assert_unseeded(&[11, 7, 15], skip);
+                f.assert_window_twin(&[11, 7, 15], skip);
                 let (s_mid, mm_mid) = run_unseeded(&f.tok, &[1, 11, 7, 15], skip, false);
                 assert_eq!(s_mid, "x  ", "[{name} skip={skip}] [1, 11, 7, 15]");
                 assert_eq!(mm_mid, 0, "[{name} skip={skip}] [1, 11, 7, 15]");
-                f.assert_unseeded(&[1, 11, 7, 15], skip);
+                f.assert_window_twin(&[1, 11, 7, 15], skip);
             }
+
+            // Byte-ended seed `[1, 6, 2, 11, 9, 3, 15, 16]` + tail `[17, 1]` must
+            // stream only `"日x"` (`mm = 0`), never replaying settled prompt text.
+            let seed = vec![1u32, 6, 2, 11, 9, 3, 15, 16];
+            let mut s_seed = Sequence::with_tokens_and_options(Arc::clone(&f.tok), seed, skip);
+            let mut seed_out = s_seed.append_token(17).expect("seed step 17");
+            seed_out.push_str(&s_seed.append_token(1).expect("seed step 1"));
+            seed_out.push_str(&s_seed.finish().expect("seed finish"));
+            assert_eq!(
+                seed_out, "\u{65E5}x",
+                "[{name} skip={skip}] byte-ended seed"
+            );
+            assert_eq!(
+                s_seed.prefix_mismatches(),
+                0,
+                "[{name} skip={skip}] byte-ended seed mm"
+            );
         }
     }
 
@@ -1977,19 +2226,25 @@ fn byte_fallback_odd_piece_adversarial_cases() {
                 let (out, mm) = run_unseeded(&f.tok, ids, skip, false);
                 assert_eq!(out, expect, "[{name} skip={skip}] ids={ids:?}");
                 assert_eq!(mm, 0, "[{name} skip={skip}] ids={ids:?}");
-                f.assert_unseeded(ids, skip);
+                f.assert_unseeded(ids, skip, None);
             }
             if strip {
                 // Leading `<0x20>` + `"▁▁"` + unregistered `<0xE6>` keeps both spaces
-                // (`"  \u{FFFD}"`), while mid-stream `[1, 11, 7, 15]` deletes one space.
-                for (ids, expect) in [
-                    (&[11u32, 7, 15][..], "  \u{FFFD}"),
-                    (&[1u32, 11, 7, 15][..], "x  \u{FFFD}"),
+                // (`"  \u{FFFD}"`), `[1, 11, 7, 15]` deletes one space, and
+                // `[11, 36*4, 15]` flushes 4 replacements before id 15 arrives (5, `mm = 1`).
+                for (ids, expect, expect_mm) in [
+                    (&[11u32, 7, 15][..], "  \u{FFFD}", 0u32),
+                    (&[1u32, 11, 7, 15][..], "x  \u{FFFD}", 0),
+                    (
+                        &[11u32, 36, 36, 36, 36, 15][..],
+                        "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}",
+                        1,
+                    ),
                 ] {
                     let (out, mm) = run_unseeded(&f.tok, ids, skip, false);
                     assert_eq!(out, expect, "[{name} skip={skip}] ids={ids:?}");
-                    assert_eq!(mm, 0, "[{name} skip={skip}] ids={ids:?}");
-                    f.assert_unseeded(ids, skip);
+                    assert_eq!(mm, expect_mm, "[{name} skip={skip}] ids={ids:?}");
+                    f.assert_window_twin(ids, skip);
                 }
             }
         }
@@ -2093,6 +2348,35 @@ fn pin_main_baseline_stream_vs_whole_decode_classes() {
         "x\u{65E5} x"
     );
     assert_eq!(dir_seed_out, "\u{65E5} x");
+
+    // Pre-existing window-road bug (`main` `66a5ed7bd`): under Strip, a leading
+    // `<0x20>` followed by 4+ invalid bytes drops `<0x20>`'s U+FFFD when
+    // `lost_pending_run` flushes only pending bytes (4 vs whole's 5, `mm = 1`).
+    assert_eq!(
+        bf_strip
+            .tok
+            .decode(&[11, 36, 36, 36], false)
+            .expect("decode"),
+        "\u{FFFD}".repeat(4)
+    );
+    assert_eq!(
+        run_unseeded(&bf_strip.tok, &[11, 36, 36, 36], false, false),
+        ("\u{FFFD}".repeat(4), 0)
+    );
+    assert_eq!(
+        bf_strip
+            .tok
+            .decode(&[11, 36, 36, 36, 36], false)
+            .expect("decode"),
+        "\u{FFFD}".repeat(5)
+    );
+    let lost_strip = run_unseeded(&bf_strip.tok, &[11, 36, 36, 36, 36], false, false);
+    assert_eq!(
+        lost_strip,
+        run_unseeded(bf_strip_twin, &[11, 36, 36, 36, 36], false, false),
+        "direct stream must match window road on pre-existing Strip lost-run count"
+    );
+    assert_eq!(lost_strip, ("\u{FFFD}".repeat(4), 1));
 
     // Class 4 (main baseline): a seed ending in U+FFFD or an incomplete UTF-8
     // prefix withholds that trailing text and releases it once a generated step
@@ -2243,4 +2527,167 @@ fn odd_piece_stream_parity_suite() {
         total_lists,
         total_sequences
     );
+}
+
+/// Pins exact `(stream, prefix_mismatches)` parity against `main` (`66a5ed7bd`)
+/// across all 99,640 exhaustive ByteFallback quirk-space streams.
+#[test]
+fn byte_fallback_quirk_space_matches_main_baseline() {
+    let fixtures = [
+        build_byte_fallback("byte_fallback_replace_direct", false, false, false),
+        build_byte_fallback("byte_fallback_strip_direct", true, false, false),
+        build_byte_fallback_with_options(
+            "byte_fallback_replace_dup_byte",
+            false,
+            false,
+            false,
+            true,
+        ),
+        build_byte_fallback_with_options("byte_fallback_strip_dup_byte", true, false, false, true),
+    ];
+    let mut total = 0usize;
+    for f in &fixtures {
+        let sp_bos = f.tok.token_to_id("<s>").expect("bos");
+        let lists = quirk_space_lists(sp_bos);
+        for skip in [false, true] {
+            let mut digest = MainDigest::new();
+            for ids in &lists {
+                let (out, mm) = stream_fast_into(&f.tok, ids, skip);
+                digest.record_unseeded(ids, &out, mm);
+                total += 1;
+            }
+            assert_eq!(
+                digest.finish(),
+                lookup_digest(MAIN_QUIRK_SPACE_DIGESTS, f.name, skip),
+                "[{} skip={skip}] quirk-space digest drifted from main (66a5ed7bd); run `--ignored diagnose_main_baseline_digests`",
+                f.name
+            );
+        }
+    }
+    assert_eq!(total, 99_640);
+}
+
+/// Prints updated `main` digest tables and the first differing input for any
+/// moved `(fixture, skip)` digest (run manually with `--ignored --nocapture`).
+#[test]
+#[ignore]
+fn diagnose_main_baseline_digests() {
+    for f in &all_fixtures() {
+        let full_triples = matches!(
+            f.name,
+            "byte_level"
+                | "byte_fallback_replace"
+                | "byte_fallback_strip"
+                | "metaspace_always"
+                | "wordpiece_cleanup"
+                | "tiktoken"
+        );
+        for skip in [false, true] {
+            let mut d = MainDigest::new();
+            let lists = unseeded_lists_for_fixture(f, full_triples, skip);
+            for ids in &lists {
+                let (out, mm) = stream_fast_into(&f.tok, ids, skip);
+                d.record_unseeded(ids, &out, mm);
+            }
+            let got = d.finish();
+            let want = lookup_digest(MAIN_PARITY_UNSEEDED_DIGESTS, f.name, skip);
+            println!(
+                "UNSEEDED ({:?}, {skip}, 0x{:016x}, 0x{:016x}) match={}",
+                f.name,
+                got.0,
+                got.1,
+                got == want
+            );
+            if got != want {
+                if let Some(ref twin) = f.window_twin {
+                    for ids in &lists {
+                        let a = stream_fast_into(&f.tok, ids, skip);
+                        let b = stream_fast_into(twin, ids, skip);
+                        if a != b {
+                            println!(
+                                "  FIRST_TWIN_DIFF [{} skip={skip}] ids={ids:?} head={a:?} twin={b:?}",
+                                f.name
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut all_seeds: Vec<Vec<u32>> = vec![Vec::new()];
+            all_seeds.extend(f.seeds_1.iter().cloned());
+            all_seeds.extend(f.seeds_8.iter().cloned());
+            let mut sd = MainDigest::new();
+            for seed in &all_seeds {
+                for &t1 in &f.triple_odd {
+                    let tail = [t1, f.ordinary];
+                    let mut seq = if seed.is_empty() {
+                        Sequence::new_with_options(Arc::clone(&f.tok), skip)
+                    } else {
+                        Sequence::with_tokens_and_options(Arc::clone(&f.tok), seed.clone(), skip)
+                    };
+                    let mut out = String::new();
+                    for &id in &tail {
+                        out.push_str(&seq.append_token(id).expect("step"));
+                    }
+                    out.push_str(&seq.finish().expect("finish"));
+                    sd.record_seeded(seed, &tail, &out, seq.prefix_mismatches());
+                }
+            }
+            let sgot = sd.finish();
+            let swant = lookup_digest(MAIN_PARITY_SEEDED_DIGESTS, f.name, skip);
+            println!(
+                "SEEDED ({:?}, {skip}, 0x{:016x}, 0x{:016x}) match={}",
+                f.name,
+                sgot.0,
+                sgot.1,
+                sgot == swant
+            );
+        }
+    }
+    for f in [
+        build_byte_fallback("byte_fallback_replace_direct", false, false, false),
+        build_byte_fallback("byte_fallback_strip_direct", true, false, false),
+        build_byte_fallback_with_options(
+            "byte_fallback_replace_dup_byte",
+            false,
+            false,
+            false,
+            true,
+        ),
+        build_byte_fallback_with_options("byte_fallback_strip_dup_byte", true, false, false, true),
+    ] {
+        let sp_bos = f.tok.token_to_id("<s>").expect("bos");
+        let lists = quirk_space_lists(sp_bos);
+        for skip in [false, true] {
+            let mut d = MainDigest::new();
+            for ids in &lists {
+                let (out, mm) = stream_fast_into(&f.tok, ids, skip);
+                d.record_unseeded(ids, &out, mm);
+            }
+            let got = d.finish();
+            let want = lookup_digest(MAIN_QUIRK_SPACE_DIGESTS, f.name, skip);
+            println!(
+                "QUIRK ({:?}, {skip}, 0x{:016x}, 0x{:016x}) match={}",
+                f.name,
+                got.0,
+                got.1,
+                got == want
+            );
+            if got != want {
+                if let Some(ref twin) = f.window_twin {
+                    for ids in &lists {
+                        let a = stream_fast_into(&f.tok, ids, skip);
+                        let b = stream_fast_into(twin, ids, skip);
+                        if a != b {
+                            println!(
+                                "  FIRST_QUIRK_TWIN_DIFF [{} skip={skip}] ids={ids:?} head={a:?} twin={b:?}",
+                                f.name
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
