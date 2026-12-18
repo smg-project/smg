@@ -2286,11 +2286,17 @@ mod tests {
             "default MoonViT f16 verdict must match target capability"
         );
 
-        // Non-reproducing config: affine rounding disagrees with the 768-byte f16 table
-        // on both FMA and mul+add (`std = 0.003`, `mean = 0.2`), so the formula must decline.
+        // Non-reproducing config: `normalized_levels` equals `wire_norm.table_f32()` on all
+        // 768 float16 words, yet both FMA and mul+add affine rounding disagree with the table.
         let mut mismatch = default_params;
-        mismatch.mean = [0.2; 3];
-        mismatch.std = [0.003; 3];
+        mismatch.mean = [18.0 / 255.0; 3];
+        mismatch.std = [0.118; 3];
+        let mm_norm = wire_norm(&mismatch);
+        assert_eq!(
+            on_wire::<FLOAT16>(normalized_levels(&mismatch.mean, &mismatch.std)),
+            on_wire::<FLOAT16>(mm_norm.table_f32()),
+            "mismatch fixture must reach F16Formula::reproducing"
+        );
         assert!(
             !MoonVitF16Road::for_params(&mismatch).is_formula(),
             "non-reproducing norm must decline float16 formula"
