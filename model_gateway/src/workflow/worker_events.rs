@@ -113,7 +113,6 @@ async fn reconcile_worker_stream_event(
     };
     match event {
         None => {
-            monitor.retire_unheld().await;
             mesh_ids.clear();
             let mut mesh_workers = Vec::new();
             for (id, worker) in context.worker_registry.get_all_with_ids() {
@@ -122,6 +121,9 @@ async fn reconcile_worker_stream_event(
                     mesh_workers.push(worker);
                 }
             }
+            // After the snapshot: a mesh worker removed before it is unheld here, and one
+            // removed after it is in `mesh_ids` when its `Removed` event arrives.
+            monitor.retire_unheld().await;
             reconcile_kv_streams(
                 &context.policy_registry,
                 monitor,

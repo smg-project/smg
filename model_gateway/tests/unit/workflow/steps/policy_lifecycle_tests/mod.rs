@@ -1584,3 +1584,144 @@ async fn a_classic_model_policy_change_reconciles_existing_mesh_worker_streams()
     );
     monitor.stop().await;
 }
+
+/// A mesh worker removed while `event = None` recovery (startup or lag) is
+/// mid-way through `retire_unheld` (after `retire_unheld` already spared its
+/// URL) must still have its stream retired when its queued `Removed` event is
+/// drained.
+#[tokio::test]
+async fn recovery_retires_a_mesh_worker_removed_during_retire_unheld() {
+    use std::time::Duration;
+
+    use smg_worker::{
+        kv_events::SubscriptionKind,
+        registry::{RemoteWorkerState, WorkerId},
+    };
+
+    use crate::{config::PolicyConfig, workflow::worker_events::spawn_worker_event_reactions};
+
+    const MODEL: &str = "qwen3";
+    const RETIRING_COUNT: usize = 8;
+    const VICTIM_COUNT: usize = 32;
+    let config = RouterConfig::builder()
+        .policy(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096))
+        .disable_tokenizer_autoload(true)
+        .build_unchecked();
+    let mut context = AppContext::clone(&app_context_for_tests(
+        config,
+        Arc::new(WorkerRegistry::new()),
+    ));
+    let monitor = Arc::new(KvEventMonitor::new());
+    context
+        .policy_registry
+        .set_kv_event_monitor(Some(Arc::clone(&monitor)));
+    context.kv_event_monitor = Some(Arc::clone(&monitor));
+    monitor.set_worker_registry(&context.worker_registry);
+    let app_context = Arc::new(context);
+
+    let import = |id: &str, url: &str| {
+        let worker = BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(MODEL))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build();
+        app_context
+            .worker_registry
+            .on_remote_worker_state(&RemoteWorkerState {
+                worker_id: id.to_string(),
+                model_id: MODEL.to_string(),
+                url: url.to_string(),
+                health: true,
+                version: 1,
+                spec: serde_json::to_vec(&worker.metadata().spec).expect("serializable spec"),
+            });
+    };
+
+    let retiring: Vec<(String, String)> = (0..RETIRING_COUNT)
+        .map(|i| {
+            (
+                format!("peer-retire-{i}"),
+                format!("grpc://127.0.0.1:{}", 4000 + i),
+            )
+        })
+        .collect();
+    let victims: Vec<(String, String)> = (0..VICTIM_COUNT)
+        .map(|i| {
+            (
+                format!("peer-victim-{i}"),
+                format!("grpc://127.0.0.1:{}", 4100 + i),
+            )
+        })
+        .collect();
+    for (id, url) in retiring.iter().chain(victims.iter()) {
+        import(id, url);
+        let worker = app_context
+            .worker_registry
+            .get_by_url(url)
+            .expect("imported worker");
+        monitor
+            .on_worker_added(&worker, SubscriptionKind::Events)
+            .await;
+    }
+    // Remove the retiring set before starting `spawn_worker_event_reactions` so
+    // the initial `event = None` recovery enters `retire_unheld` with an empty
+    // broadcast buffer (subsequent victim removals will not overflow it).
+    for (id, _) in &retiring {
+        app_context
+            .worker_registry
+            .remove_remote(&WorkerId::from_string(id.clone()))
+            .expect("retiring worker removed");
+    }
+
+    spawn_worker_event_reactions(&app_context);
+
+    // Wait until `retire_unheld` is partway through the retiring set (having
+    // already checked and spared roughly half of the victims), then remove all
+    // victims while `retire_unheld` is still running.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut started = 0usize;
+        for (_, url) in &retiring {
+            if monitor.slot_ids(url).await.0.is_none() {
+                started += 1;
+            }
+        }
+        if started >= RETIRING_COUNT / 2 || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    for (id, _) in &victims {
+        app_context
+            .worker_registry
+            .remove_remote(&WorkerId::from_string(id.clone()))
+            .expect("victim worker removed");
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let mut remaining = 0usize;
+        for (_, url) in &victims {
+            if monitor.slot_ids(url).await != (None, None) {
+                remaining += 1;
+            }
+        }
+        if remaining == 0 || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for (_, url) in &victims {
+        assert_eq!(
+            monitor.slot_ids(url).await,
+            (None, None),
+            "victim mesh worker {url} removed during retire_unheld must have its stream retired"
+        );
+    }
+    monitor.stop().await;
+}

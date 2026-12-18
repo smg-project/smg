@@ -854,3 +854,97 @@ async fn a_policy_reload_swapping_events_between_sides_retires_before_opening() 
     );
     monitor.stop().await;
 }
+
+/// If a policy reload lands while a bulk `reconcile_kv_streams` walk is
+/// mid-flight (for example during startup or lag recovery), the walk must
+/// notice the policy generation change and re-reconcile instead of leaving a
+/// stale stream open after the watcher finishes.
+#[tokio::test]
+async fn reconcile_kv_streams_rechecks_policy_generation_after_concurrent_reload() {
+    use smg_grand_central::document::PolicySpec;
+    use smg_worker::kv_events::SubscriptionKind;
+
+    use crate::workflow::steps::shared::reconcile_kv_streams;
+
+    const URL: &str = "grpc://127.0.0.1:23";
+    let initial = PolicySpec::preset("power_of_two").expect("power_of_two preset");
+    let initial_json = serde_json::to_string(&initial).expect("serializable spec");
+    let file = spec_file("routing.json", &initial_json);
+    let settings = RouterConfig {
+        disable_load_monitoring: true,
+        ..RouterConfig::default()
+    };
+    let start = AppContext::from_config(config_with(&file.path, settings), 60, None, None);
+    let app = Box::pin(start).await.expect("the gateway starts");
+    let monitor = app
+        .kv_event_monitor
+        .as_ref()
+        .expect("gateway keeps a KV event monitor");
+    let engine = app
+        .policy_registry
+        .engine()
+        .expect("gateway runs Grand Central");
+
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(URL)
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .build(),
+    );
+    app.worker_registry
+        .register(Arc::clone(&worker))
+        .expect("worker registers");
+    monitor
+        .on_worker_added(&worker, SubscriptionKind::Events)
+        .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while monitor.get_indexer(MODEL).is_none() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(monitor.get_indexer(MODEL).is_some());
+
+    // Start a bulk walk under gen 1 (`power_of_two` -> `Loads`). Its first poll
+    // begins retiring the `Events` stream and suspends while the old task exits.
+    let mut walk = Box::pin(reconcile_kv_streams(
+        &app.policy_registry,
+        monitor,
+        app.worker_monitor.as_deref(),
+        vec![Arc::clone(&worker)],
+    ));
+    assert!(
+        futures::poll!(walk.as_mut()).is_pending(),
+        "bulk walk suspends while retiring the previous Events stream"
+    );
+    assert!(
+        monitor.slot_ids(URL).await.1.is_some(),
+        "previous Events stream is in Removing state while walk is suspended"
+    );
+
+    // Push gen 2 (`round_robin` under --disable-load-monitoring -> `None`) and
+    // let the spec reconciler finish retiring the slot before `walk` resumes.
+    let mut rr = PolicySpec::preset("round_robin").expect("round_robin preset");
+    rr.generation = engine.spec().generation() + 1;
+    let rr_spec = AppliedSpec::validate(&rr).expect("valid round_robin spec");
+    app.policy_registry
+        .put_pushed(engine, &app.worker_registry, rr, rr_spec)
+        .expect("put_pushed applies round_robin");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while monitor.slot_ids(URL).await != (None, None) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(monitor.slot_ids(URL).await, (None, None));
+    // Give the spec reconciler task a chance to return to waiting on `changes`.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    walk.await;
+    assert_eq!(
+        monitor.subscription_kind(URL).await,
+        None,
+        "bulk walk must not leave a stale Loads stream open after a concurrent reload to None"
+    );
+    assert_eq!(monitor.slot_ids(URL).await, (None, None));
+    monitor.stop().await;
+}

@@ -111,18 +111,33 @@ pub(crate) async fn reconcile_kv_streams(
     worker_monitor: Option<&WorkerMonitor>,
     workers: Vec<Arc<dyn Worker>>,
 ) {
-    let mut opens_events = Vec::new();
-    for worker in workers {
-        let needs_kv_events = policies.worker_needs_kv_events(worker.as_ref());
-        let kind = desired_kv_stream_kind(&worker, worker_monitor, needs_kv_events);
-        if kind == Some(SubscriptionKind::Events) {
-            opens_events.push(worker);
-        } else {
-            monitor.reconcile_worker(&worker, kind).await;
+    loop {
+        let generation = policies.spec_generation();
+        let mut opens_events = Vec::new();
+        for worker in &workers {
+            if policies.spec_generation() != generation {
+                break;
+            }
+            let needs_kv_events = policies.worker_needs_kv_events(worker.as_ref());
+            let kind = desired_kv_stream_kind(worker, worker_monitor, needs_kv_events);
+            if kind == Some(SubscriptionKind::Events) {
+                opens_events.push(worker);
+            } else {
+                monitor.reconcile_worker(worker, kind).await;
+            }
         }
-    }
-    for worker in opens_events {
-        reconcile_kv_stream(policies, monitor, worker_monitor, &worker).await;
+        if policies.spec_generation() != generation {
+            continue;
+        }
+        for worker in opens_events {
+            if policies.spec_generation() != generation {
+                break;
+            }
+            reconcile_kv_stream(policies, monitor, worker_monitor, worker).await;
+        }
+        if policies.spec_generation() == generation {
+            break;
+        }
     }
 }
 

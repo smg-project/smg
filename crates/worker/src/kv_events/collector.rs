@@ -2451,6 +2451,72 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconcile_worker_none_clears_engine_stalled_so_wedged_veto_lifts() {
+        use crate::{
+            common_proto::EngineLoad,
+            health::liveness,
+            runtime::StallReason,
+            test_support::{LoadReaders, Script, ScriptedEngine, WorkerMonitor},
+        };
+
+        let batch = KvEventBatch {
+            sequence_number: 1,
+            dp_rank: Some(0),
+            load: Some(EngineLoad {
+                running_requests: 1,
+                load_only: true,
+                engine_silence_ms: Some(120_000),
+                engine_reports_steps: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let engine = ScriptedEngine::new(Script::Stream(vec![Ok(batch)]));
+        let url = "grpc://127.0.0.1:32";
+        let worker = engine.worker(url);
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(Arc::clone(&worker)).expect("register");
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            false,
+        ));
+        let host = Arc::new(RecordingHost::default());
+        let collector = Arc::new(KvEventCollector::new(Arc::clone(&host)));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&monitor);
+
+        collector
+            .reconcile_worker(&worker, Some(SubscriptionKind::Loads))
+            .await;
+        let runtime = worker.runtime_state().expect("worker runtime");
+        wait_until("the silence report arms engine_stalled and Wedged", || {
+            runtime.engine_stalled() && worker.stall_reason() == Some(StallReason::Wedged)
+        })
+        .await;
+
+        collector.reconcile_worker(&worker, None).await;
+        assert!(
+            !runtime.engine_stalled(),
+            "stopping a stream clears the load-record engine_stalled flag"
+        );
+        liveness::sweep_with(
+            &worker,
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            Duration::from_secs(15),
+        );
+        assert_eq!(
+            worker.stall_reason(),
+            None,
+            "an idle worker whose feed was deliberately stopped must not stay permanently Wedged"
+        );
+        collector.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_concurrent_removal_waits_for_the_first_removal_to_finish() {
         let host = Arc::new(RecordingHost::default());
         let collector = Arc::new(KvEventCollector::new(Arc::clone(&host)));
@@ -2480,19 +2546,20 @@ mod tests {
         }
         assert!(collector.slot_ids(&url).await.1.is_some());
 
-        let second = tokio::time::timeout(
-            Duration::from_millis(100),
-            collector.on_worker_removed(&url),
-        )
-        .await;
+        let second = collector.on_worker_removed(&url);
+        tokio::pin!(second);
         assert!(
-            second.is_err(),
+            tokio::time::timeout(Duration::from_millis(100), &mut second)
+                .await
+                .is_err(),
             "a second removal must wait until the in-flight removal finishes cleanup"
         );
 
         drop(permits);
+        tokio::time::timeout(Duration::from_secs(2), &mut second)
+            .await
+            .expect("the waiting second removal wakes once the first finishes cleanup");
         first.await.expect("first removal finishes");
-        collector.on_worker_removed(&url).await;
         assert_eq!(collector.slot_ids(&url).await, (None, None));
         assert_eq!(host.calls()[2], "model_left unknown");
         collector.stop().await;

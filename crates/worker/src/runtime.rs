@@ -1069,11 +1069,12 @@ impl WorkerRuntime {
         self.pushed_loads.store(true, Ordering::Relaxed);
     }
 
-    /// The monitor that took this worker's load records stopped: the worker
-    /// reads as one whose stream never pushed, until that stream's next
-    /// record ([`Self::note_load_record`]).
+    /// The monitor or stream that took this worker's load records stopped: the
+    /// worker reads as one whose stream never pushed and whose latest record
+    /// reported no stall, until a stream delivers another record.
     pub(crate) fn forget_load_records(&self) {
         self.pushed_loads.store(false, Ordering::Relaxed);
+        self.engine_stalled.store(false, Ordering::Relaxed);
     }
 
     pub fn pushes_load_records(&self) -> bool {
