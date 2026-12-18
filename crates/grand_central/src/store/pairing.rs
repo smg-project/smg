@@ -151,8 +151,8 @@ type Offer<'a> = (bool, Option<&'a str>, &'a PairingDescriptor);
 /// strings that hold no buffer takes a slow path (about 200 ns by a probe, against 3 for
 /// strings of four bytes). A name is compared as handed and never read: whoever makes a member
 /// hands the reading. A worker host hands the worker crate's reading of a row's engine kind (one
-/// name for every spelling of a runtime, `""` for none, the row's own text for a kind it does
-/// not know). A descriptor's free text is what the door normalizes.
+/// name for every spelling it knows of a runtime, `""` for none, the row's own text for a kind it
+/// does not know). A descriptor's free text is what the door normalizes.
 pub(crate) fn known(runtime: &str) -> Option<&str> {
     (!runtime.is_empty()).then_some(runtime)
 }
@@ -631,8 +631,8 @@ impl Offered {
     /// as its first worker comes.
     fn number<'a>(&mut self, pool: &[Member<'a>], numbering: &mut Numbering) {
         numbering.clear();
-        // Neighbours in a pool mostly share an offer: one compare with the offer before
-        // it takes its slot, and the numbering is asked only where the two differ.
+        // Neighbours in a pool mostly share an offer: a worker whose offer is the previous one
+        // takes that slot by one compare, and the numbering is asked only where the two differ.
         let mut before: Option<(Offer<'a>, u32)> = None;
         for (at, member) in pool.iter().enumerate() {
             let offer = member.offer();
