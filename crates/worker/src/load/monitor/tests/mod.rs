@@ -4627,6 +4627,104 @@ async fn a_polled_annotated_rollup_sums_shared_ranks_and_updates_when_it_shrinks
     assert!(waiting.ends_with(" 2"), "{after_shrink}");
 }
 
+#[tokio::test]
+async fn a_partial_poll_that_excludes_a_pushed_rank_clears_its_engine_gauges() {
+    for flushed in [true, false] {
+        for flush_after in [false, true] {
+            let rendered = render_with_recorder(|| {
+                let (registry, monitor) = build_monitor();
+                let worker = ready_worker("http://w:1", "m");
+                registry.register(Arc::clone(&worker)).unwrap();
+                let now = Instant::now();
+                let before = now - Duration::from_secs(1);
+                monitor.apply_pushed_load(&worker, 0, &pushed(1), before);
+                monitor.apply_pushed_load(&worker, 1, &pushed(8), before);
+                if flushed {
+                    monitor.flush_pushed();
+                }
+                let mut partial = answer_of(0, 2);
+                partial.dp_rank_count = 2;
+                let engine = vec![(Arc::clone(&worker), Some(partial))];
+                let run = monitor.polls.lock().run;
+                let members = std::slice::from_ref(&worker);
+                assert!(monitor.publish_polled(
+                    run,
+                    worker.model_id(),
+                    members,
+                    vec![PollAnswer::new(now, None, engine)]
+                ));
+                if flush_after {
+                    monitor.apply_pushed_load(
+                        &worker,
+                        0,
+                        &pushed(3),
+                        now + Duration::from_millis(10),
+                    );
+                    monitor.flush_pushed();
+                }
+            });
+            let expected_rank0 = if flush_after { " 3" } else { " 2" };
+            assert!(
+                running_series_of(&rendered, 0).ends_with(expected_rank0),
+                "flushed={flushed}, flush_after={flush_after}:\n{rendered}"
+            );
+            if flushed {
+                assert!(
+                    running_series_of(&rendered, 1).ends_with(" -1"),
+                    "flushed={flushed}, flush_after={flush_after}:\n{rendered}"
+                );
+            } else {
+                assert!(
+                    !rendered.contains("dp_rank=\"1\""),
+                    "unpublished excluded rank must not export a series (flush_after={flush_after}):\n{rendered}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_partial_poll_never_exports_an_excluded_pushed_rank_after_not_ready_transition() {
+    for flush_after in [false, true] {
+        let rendered = render_with_recorder(|| {
+            let (registry, monitor) = build_monitor();
+            let worker = ready_worker("http://w:1", "m");
+            let id = registry.register(Arc::clone(&worker)).unwrap();
+            registry.transition_status(&id, WorkerStatus::NotReady);
+            let now = Instant::now();
+            let before = now - Duration::from_secs(1);
+            monitor.apply_pushed_load(&worker, 0, &pushed(1), before);
+            registry.transition_status(&id, WorkerStatus::Ready);
+            monitor.apply_pushed_load(&worker, 1, &pushed(8), before);
+
+            let mut partial = answer_of(0, 2);
+            partial.dp_rank_count = 2;
+            let engine = vec![(Arc::clone(&worker), Some(partial))];
+            let run = monitor.polls.lock().run;
+            let members = std::slice::from_ref(&worker);
+            assert!(monitor.publish_polled(
+                run,
+                worker.model_id(),
+                members,
+                vec![PollAnswer::new(now, None, engine)]
+            ));
+            if flush_after {
+                monitor.apply_pushed_load(&worker, 0, &pushed(3), now + Duration::from_millis(10));
+                monitor.flush_pushed();
+            }
+        });
+        let expected_rank0 = if flush_after { " 3" } else { " 2" };
+        assert!(
+            running_series_of(&rendered, 0).ends_with(expected_rank0),
+            "flush_after={flush_after}:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("dp_rank=\"1\""),
+            "flush_after={flush_after}:\n{rendered}"
+        );
+    }
+}
+
 /// A rollup with repeated rank IDs clears each written rank without
 /// creating series for unseen ranks.
 #[test]

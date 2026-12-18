@@ -1269,7 +1269,7 @@ pub(super) fn single<'a>(
 /// The first ask of a call for a request that states a route's rule ([`PlaceRequest::admits`]):
 /// [`ask`], behind the rule's hold ahead ([`hold_ahead`]) under a profile whose picker takes turns
 /// ([`Picker::takes_turns`](crate::engine::Picker::takes_turns)) or one of whose scorers orders by
-/// its rows ([`Scorer::orders_by_its_rows`](crate::engine::Scorer::orders_by_its_rows)).
+/// its rows ([`Scorer::orders_by_its_rows_at`](crate::engine::Scorer::orders_by_its_rows_at)).
 ///
 /// # Invariants
 ///

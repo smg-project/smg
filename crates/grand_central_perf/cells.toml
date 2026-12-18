@@ -249,6 +249,12 @@ args = "--cell round_robin_sessions --workers {workers} --callers 1 --decisions 
 counts = [20000, 60000]
 
 [[cell]]
+name = "sessions-held"
+part = "A returning session on a labelled binding: places defer the keyed path, so the full path finds the pin among the matching half of the pool."
+program = "in_process"
+args = "--cell round_robin_sessions --workers {workers} --callers 1 --decisions {count} --entry place_keyed --upkeep-thread 0 --labels 2"
+
+[[cell]]
 name = "consistent-hashing"
 part = "A keyed decision under the `consistent_hashing` preset at the engine's own entry, placed on the host's lent ring."
 program = "in_process"
@@ -587,7 +593,7 @@ counts = [5000, 15000]
 
 [[cell]]
 name = "spec-apply"
-part = "Validate and apply the next generation with an unchanged profile, then decide on a fresh list. Subtract `spec-validate` for application, including registry reads without new worker joins."
+part = "Validate and apply the next generation with an unchanged profile, then publish the list again with a fresh cell before deciding, as the gateway does. Subtract `spec-validate` for application, including registry reads without new worker joins."
 program = "in_process"
 args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --upkeep-thread 0 --rebuild apply'
 control = "spec-validate"

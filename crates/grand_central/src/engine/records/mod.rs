@@ -1318,6 +1318,11 @@ impl PoolRecords {
         self.places.of_id(id)
     }
 
+    /// Prebuilt id-to-row index for this list, or `None` where two rows carry one id.
+    pub(crate) fn places_by_id(&self) -> Option<&FxHashMap<WorkerId, u32>> {
+        self.places.by_id()
+    }
+
     /// The row of a held worker in this list: `position` while that slot carries `id`,
     /// else the first row carrying `id`, in O(1) via the list's id map. Returns `None`
     /// only when no row of the list carries `id`.
@@ -1649,6 +1654,7 @@ impl PoolRecords {
             reported,
             engines: Engines::new(self.number, &self.engine_rows, &self.engine_ends),
             word: live.word,
+            places: self.places.by_id(),
         }
     }
 
