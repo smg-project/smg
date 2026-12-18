@@ -3350,11 +3350,14 @@ mod tests {
         assert_eq!(got_mixed, want_mixed);
     }
 
-    /// Unfilled pooled video buffers overwrite every byte across 1, 2, 3, and 33 frames
-    /// and odd sizes; no pattern or sentinel byte reaches output, and mid-clip errors clear it.
+    /// Unfilled pooled video buffers reuse recycled storage on unresized and resized clips
+    /// across 1, 2, 3, and 33 frames, leave no pattern byte, and clear on mid-clip errors.
     #[test]
     fn video_unfilled_buffer_leaves_no_pattern_byte_and_clears_on_error() {
-        use crate::buffer_pool::{self, BufferPool, SENTINEL};
+        use crate::{
+            buffer_pool::{self, BufferPool, SENTINEL},
+            encoder_inputs::EncoderInputView,
+        };
 
         static POOL: BufferPool = BufferPool::new();
         const PATTERN: u8 = 0x5A;
@@ -3364,41 +3367,80 @@ mod tests {
                 .unwrap();
         let params = proc.params_for(Modality::Video).unwrap();
 
-        for (w, h) in [(255usize, 197usize), (33, 31)] {
+        let check_case = |p: &Glm53FlashProcessor,
+                          w: usize,
+                          h: usize,
+                          nf: usize,
+                          require_pooled: bool,
+                          require_resized: bool| {
+            let pp = p.params_for(Modality::Video).unwrap();
             // Keep source pixels distinct from both `PATTERN` and `SENTINEL`.
             let stride = w * h * 3;
-            let raw: Vec<u8> = (0..stride + 33 * 19)
+            let raw: Vec<u8> = (0..stride + nf * 19)
                 .map(|i| ((i * 37 + 11) % 64) as u8)
                 .collect();
-            for nf in [1usize, 2, 3, 33] {
-                let frames: Vec<RgbFrameRef<'_>> = (0..nf)
-                    .map(|k| RgbFrameRef {
-                        width: w as u32,
-                        height: h as u32,
-                        data: &raw[k * 19..k * 19 + stride],
-                    })
-                    .collect();
-                let geom = params.input_geometry(true, nf, true, h, w).unwrap();
-                let (gh, gw) = params.patch_grid(geom);
-                let expected = nf.div_ceil(params.temporal) * gh * gw * params.features();
+            let frames: Vec<RgbFrameRef<'_>> = (0..nf)
+                .map(|k| RgbFrameRef {
+                    width: w as u32,
+                    height: h as u32,
+                    data: &raw[k * 19..k * 19 + stride],
+                })
+                .collect();
+            let geom = pp.input_geometry(true, nf, true, h, w).unwrap();
+            if require_resized {
+                assert_ne!(geom.content, (h, w), "{w}x{h} nf={nf} must resize");
+                assert_ne!(geom.content, geom.target, "{w}x{h} nf={nf} must pad edges");
+            }
+            let (gh, gw) = pp.patch_grid(geom);
+            let expected = nf.div_ceil(pp.temporal) * gh * gw * pp.features();
+            let mut poisoned_ptr = std::ptr::null();
+            if require_pooled || expected >= buffer_pool::SMALLEST {
+                assert!(
+                    expected >= buffer_pool::SMALLEST,
+                    "{w}x{h} nf={nf} expected={expected} below pool minimum"
+                );
                 let cap = buffer_pool::allocation_capacity(expected);
                 let poisoned = vec![PATTERN; cap];
+                poisoned_ptr = poisoned.as_ptr();
                 POOL.recycle(poisoned);
-
-                let out = buffer_pool::with_pool(&POOL, || {
-                    proc.preprocess_video_rgb(&frames, &clip).unwrap()
-                });
-                let got = out.encoder_input.write_as(EncoderDtype::Uint8);
-                assert_eq!(got.len(), expected, "{w}x{h} nf={nf}");
-                assert!(
-                    !got.contains(&PATTERN) && !got.contains(&SENTINEL),
-                    "unwritten pattern/sentinel byte leaked at {w}x{h} nf={nf}"
-                );
-                // Compare against an independent zero-initialized non-video reference encode.
-                let mut ref_vals = vec![0u8; 1];
-                encode::<false, _>(&frames, nf, params, &proc.pixels, &mut ref_vals).unwrap();
-                assert_eq!(got, &ref_vals[1..], "byte mismatch at {w}x{h} nf={nf}");
             }
+
+            let out =
+                buffer_pool::with_pool(&POOL, || p.preprocess_video_rgb(&frames, &clip).unwrap());
+            let out_ptr = match out.encoder_input.view() {
+                EncoderInputView::U8 { patches, .. } => patches.as_slice().unwrap().as_ptr(),
+                _ => panic!("expected U8 encoder input"),
+            };
+            if !poisoned_ptr.is_null() {
+                assert_eq!(
+                    out_ptr, poisoned_ptr,
+                    "pooled video take must reuse recycled poisoned buffer at {w}x{h} nf={nf}"
+                );
+            }
+            let got = out.encoder_input.write_as(EncoderDtype::Uint8);
+            assert_eq!(got.len(), expected, "{w}x{h} nf={nf}");
+            assert!(
+                !got.contains(&PATTERN) && !got.contains(&SENTINEL),
+                "unwritten pattern/sentinel byte leaked at {w}x{h} nf={nf}"
+            );
+            // Compare against an independent zero-initialized non-video reference encode.
+            let mut ref_vals = vec![0u8; 1];
+            encode::<false, _>(&frames, nf, pp, &p.pixels, &mut ref_vals).unwrap();
+            assert_eq!(got, &ref_vals[1..], "byte mismatch at {w}x{h} nf={nf}");
+        };
+
+        for nf in [1usize, 2, 3, 33] {
+            check_case(&proc, 255, 197, nf, true, false);
+            check_case(&proc, 33, 31, nf, nf == 33, false);
+        }
+
+        // Budget-forced downscale through ClipResize into a pooled class with edge padding.
+        let resized_cfg =
+            PreProcessorConfig::from_json(r#"{"do_resize":true,"max_video_tokens":200}"#).unwrap();
+        let resized_proc =
+            Glm53FlashProcessor::from_config_for(&resized_cfg, Modality::Video).unwrap();
+        for nf in [2usize, 3] {
+            check_case(&resized_proc, 641, 473, nf, true, true);
         }
 
         // A mid-clip error after frame group 0 clears the unfilled buffer before returning Err.
