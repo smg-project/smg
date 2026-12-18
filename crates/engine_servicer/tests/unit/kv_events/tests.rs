@@ -1387,6 +1387,10 @@ fn restart_rules_read_the_same_on_every_wire() {
         started_at: Some(0),
         unknown_before: 0,
         cleared: false,
+        flushed_at: None,
+        unprimed_flushed_at: None,
+        flush_epoch: 0,
+        flushed_unprimed: false,
         replayed_ahead: None,
     };
     let restart = |reason| Admission::Restart { reason, last: 500 };
@@ -3135,6 +3139,7 @@ async fn a_build_nobody_waits_for_stops_before_its_first_step() {
         let build = Arc::new(SnapshotBuild {
             cuts: BTreeMap::new(),
             generation: shared.generation,
+            flush_generation: shared.flush_generation,
             timestamp: 0.0,
             built,
         });
@@ -3165,6 +3170,7 @@ async fn a_build_whose_subscribers_leave_as_its_copy_completes_counts_as_abandon
         let build = Arc::new(SnapshotBuild {
             cuts: BTreeMap::new(),
             generation: shared.generation,
+            flush_generation: shared.flush_generation,
             timestamp: 0.0,
             built,
         });
@@ -3205,6 +3211,7 @@ async fn a_snapshot_build_that_panics_ends_its_subscribers_and_is_not_joined() {
         let build = Arc::new(SnapshotBuild {
             cuts: BTreeMap::from([(Some(0), cut), (Some(1), cut)]),
             generation: shared.generation,
+            flush_generation: shared.flush_generation,
             timestamp: 0.0,
             built,
         });
@@ -4988,4 +4995,865 @@ async fn owned_clear_before_unowned_clear_at_cursor_still_restarts() {
     let second = read(&mut fresh).await;
     assert_eq!(second.sequence_number, 1);
     assert_eq!(stored_hashes(&second), vec![(Some(30), vec![31])]);
+}
+
+/// `clear_cache` clears every rank, stays idempotent while idle, and keeps sequence order.
+#[tokio::test]
+async fn clear_cache_clears_all_ranks_is_idempotent_and_continues_live() {
+    let mut lab = start_rank_lab(2, 100).await;
+    let mut stream = lab.subscribe(0).expect("live");
+    lab.relay.clear_cache();
+    assert!(
+        timeout(Duration::from_millis(50), stream.next())
+            .await
+            .is_err(),
+        "no clear before any batch was relayed"
+    );
+
+    lab.prime().await;
+    lab.publish(0, 1, &store_payload(1.0, &[10], None)).await;
+    lab.publish(0, 2, &store_payload(2.0, &[20], Some(10)))
+        .await;
+    lab.publish(1, 1, &store_payload(1.0, &[100], None)).await;
+    wait_relayed(&lab.relay, 5).await;
+    assert_eq!(tagged(&mut stream, 5).await.len(), 5);
+    assert_eq!(lab.relay.live_ranks(), 2);
+
+    lab.relay.clear_cache();
+    assert_eq!(lab.relay.live_ranks(), 0);
+    let first = read(&mut stream).await;
+    let second = read(&mut stream).await;
+    assert_eq!((first.dp_rank, first.sequence_number), (Some(0), 2));
+    assert_eq!(first.snapshot, None);
+    assert!(is_cleared(&first.events[0]));
+    assert_eq!((second.dp_rank, second.sequence_number), (Some(1), 1));
+    assert_eq!(second.snapshot, None);
+    assert!(is_cleared(&second.events[0]));
+
+    lab.relay.clear_cache();
+    assert!(
+        timeout(Duration::from_millis(50), stream.next())
+            .await
+            .is_err(),
+        "a repeated flush while idle emits nothing"
+    );
+
+    lab.publish(0, 3, &store_payload(3.0, &[30], None)).await;
+    lab.publish(1, 2, &store_payload(2.0, &[101], None)).await;
+    let mut live = tagged(&mut stream, 2).await;
+    live.sort_unstable();
+    assert_eq!(live, vec![(Some(0), 3), (Some(1), 2)]);
+}
+
+/// Pre-flush resume cursors return `OUT_OF_RANGE` and lagged streams return `DATA_LOSS`.
+#[tokio::test]
+async fn clear_cache_rejects_pre_flush_cursors_and_lagged_subscribers_across_flush() {
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(4));
+    let mut lab = start_rank_lab(1, 100).await;
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(LIVE_CHANNEL));
+
+    lab.prime().await;
+    lab.publish(0, 1, &store_payload(1.0, &[10], None)).await;
+    wait_relayed(&lab.relay, 2).await;
+    let mut lagged = lab.subscribe(0).expect("live");
+    assert_eq!(tagged(&mut lagged, 2).await.len(), 2);
+
+    lab.relay.clear_cache();
+    for seq in 2..=6 {
+        lab.publish(0, seq, &store_payload(seq as f64, &[seq as i64 * 10], None))
+            .await;
+    }
+    wait_relayed(&lab.relay, 7).await;
+
+    let err = lab
+        .subscribe(1)
+        .err()
+        .expect("cursor at flush sequence is refused");
+    assert_eq!(err.code(), tonic::Code::OutOfRange);
+
+    let mut resumed = lab.subscribe(2).expect("post-flush cursor resumes");
+    assert_eq!(
+        tagged(&mut resumed, 4).await,
+        vec![(Some(0), 3), (Some(0), 4), (Some(0), 5), (Some(0), 6)]
+    );
+
+    let status = read_error(&mut lagged).await;
+    assert_eq!(status.code(), tonic::Code::DataLoss);
+}
+
+/// A delayed gap replay and the live batch held behind it must not repopulate
+/// the relay when a cache flush confirms while the replay is in flight.
+#[tokio::test]
+async fn clear_cache_drops_delayed_gap_replay_and_held_live_batch_across_flush() {
+    let mut lab = start_lab(100, true).await;
+    lab.prime().await;
+    lab.publish(1, &store_payload(1.0, &[10], None)).await;
+    wait_relayed(&lab.relay, 2).await;
+    let mut stream = lab.subscribe(0).expect("live");
+    assert_eq!(
+        tagged(&mut stream, 2).await,
+        vec![(Some(0), 0), (Some(0), 1)]
+    );
+
+    // Live batch 4 opens a gap for 2..=3; hold the replay response across a flush.
+    let frames = lab
+        .publish_until_replay_requested(4, &store_payload(4.0, &[40], None), 2)
+        .await;
+    lab.relay.clear_cache();
+    assert_eq!(lab.relay.live_ranks(), 0);
+    let clear = read(&mut stream).await;
+    assert_eq!((clear.dp_rank, clear.sequence_number), (Some(0), 1));
+    assert!(is_cleared(&clear.events[0]));
+
+    lab.send_replay(
+        &frames,
+        &[
+            (2, store_payload(2.0, &[20], None)),
+            (3, store_payload(3.0, &[30], None)),
+        ],
+    )
+    .await;
+    wait_relayed(&lab.relay, 5).await;
+
+    assert_eq!(
+        lab.relay.live_ranks(),
+        0,
+        "delayed pre-flush replay and held live batch must not repopulate live state"
+    );
+    let mut after = lab.subscribe(0).expect("post-flush snapshot");
+    let snap = read(&mut after).await;
+    assert_eq!(snap.sequence_number, 4);
+    assert_eq!(snap.snapshot.expect("snapshot").blocks, 0);
+    assert!(stored_hashes(&snap).is_empty());
+
+    let err = lab
+        .subscribe(1)
+        .err()
+        .expect("cursor at flush point is refused");
+    assert_eq!(err.code(), tonic::Code::OutOfRange);
+    let _resumed = lab
+        .subscribe(4)
+        .expect("cursor past flush point resumes from recorded empty history");
+
+    lab.publish(5, &store_payload(5.0, &[50], None)).await;
+    wait_relayed(&lab.relay, 6).await;
+    assert_eq!(lab.relay.live_ranks(), 1);
+    let post = read(&mut after).await;
+    assert_eq!(post.sequence_number, 5);
+    assert_eq!(stored_hashes(&post), vec![(None, vec![50])]);
+}
+
+/// A flush confirmed while a rank is still unprimed must abort a pending start
+/// replay without populating pre-flush blocks, and a later non-clearing live
+/// batch's `recover_start` replay must still discard those pre-flush sequences.
+#[tokio::test]
+async fn clear_cache_drops_unprimed_replay_delayed_across_flush() {
+    let mut lab = start_lab_unanswered(100, true).await;
+    let frames = lab.replay_requested(0).await;
+
+    lab.relay.clear_cache();
+    lab.send_replay(
+        &frames,
+        &[
+            (0, store_payload(0.0, &[10], None)),
+            (1, store_payload(1.0, &[20], Some(10))),
+        ],
+    )
+    .await;
+
+    let err = lab
+        .subscribe(1)
+        .err()
+        .expect("cursor at flushed pre-prime batch is refused");
+    assert_eq!(err.code(), tonic::Code::OutOfRange);
+
+    let start_frames = lab
+        .publish_until_replay_requested(2, &store_payload(2.0, &[30], None), 0)
+        .await;
+    lab.send_replay(
+        &start_frames,
+        &[
+            (0, store_payload(0.0, &[10], None)),
+            (1, store_payload(1.0, &[20], Some(10))),
+        ],
+    )
+    .await;
+    wait_relayed(&lab.relay, 3).await;
+    assert_eq!(lab.relay.live_ranks(), 1);
+
+    let mut sub = lab.subscribe(0).expect("subscribe from zero");
+    let mut hashes = Vec::new();
+    for expected_seq in 0..=2 {
+        let batch = read(&mut sub).await;
+        assert_eq!(batch.sequence_number, expected_seq);
+        for (_, h) in stored_hashes(&batch) {
+            hashes.extend(h);
+        }
+    }
+    assert_eq!(
+        hashes,
+        vec![30],
+        "pre-flush sequences replayed during recover_start must not repopulate live state"
+    );
+}
+
+/// Synthetic clear resets the publisher's normalizer block metadata without
+/// dropping cumulative counters, so re-storing the same block after a flush is
+/// not counted as a duplicate.
+#[tokio::test]
+async fn clear_cache_resets_normalizer_block_metadata_without_losing_counts() {
+    let mut lab = start_rank_lab(1, 100).await;
+    lab.prime().await;
+    lab.publish(0, 1, &store_payload(1.0, &[42], None)).await;
+    wait_relayed(&lab.relay, 2).await;
+    let forwarded_before = lab.relay.wire_counts().forwarded_stored;
+    assert_eq!(lab.relay.wire_counts().duplicate_stores, 0);
+
+    lab.relay.clear_cache();
+    lab.publish(0, 2, &store_payload(2.0, &[42], None)).await;
+    wait_relayed(&lab.relay, 3).await;
+
+    let wire = lab.relay.wire_counts();
+    assert_eq!(
+        wire.duplicate_stores, 0,
+        "re-storing a block after clear_cache must not count as a duplicate"
+    );
+    assert_eq!(wire.forwarded_stored, forwarded_before + 1);
+}
+
+/// A cache flush invalidates pre-flush snapshot builds without inflating the
+/// publisher restart incarnation reported on the next real restart.
+#[tokio::test]
+async fn clear_cache_does_not_inflate_publisher_restart_incarnation() {
+    let mut lab = start_rank_lab(1, 100).await;
+    lab.prime().await;
+    lab.publish(0, 1, &store_payload(1.0, &[10], None)).await;
+    lab.publish(0, 2, &store_payload(2.0, &[20], Some(10)))
+        .await;
+    wait_relayed(&lab.relay, 3).await;
+
+    let mut live = lab.subscribe(0).expect("live");
+    assert_eq!(tagged(&mut live, 3).await.len(), 3);
+
+    lab.relay.clear_cache();
+    let cleared = read(&mut live).await;
+    assert!(is_cleared(&cleared.events[0]));
+
+    // Real publisher restart: sequence counter jumps back to 0.
+    lab.publish(0, 0, &store_payload(3.0, &[30], None)).await;
+    let status = read_error(&mut live).await;
+    assert_eq!(status.code(), tonic::Code::DataLoss);
+    assert!(
+        status.message().contains("incarnation 1"),
+        "flush must not inflate restart incarnation: {}",
+        status.message()
+    );
+}
+
+/// Two subscribers from zero after a flush share the zero-block snapshot build
+/// without rebuilding while history remains empty.
+#[tokio::test]
+async fn clear_cache_shares_zero_block_snapshot_across_post_flush_subscribers() {
+    let mut lab = start_rank_lab(1, 100).await;
+    lab.prime().await;
+    lab.publish(0, 1, &store_payload(1.0, &[10], None)).await;
+    wait_relayed(&lab.relay, 2).await;
+
+    lab.relay.clear_cache();
+
+    let mut first = lab.subscribe(0).expect("first post-flush subscriber");
+    let mut second = lab.subscribe(0).expect("second post-flush subscriber");
+    let snap1 = read(&mut first).await;
+    let snap2 = read(&mut second).await;
+    assert_eq!(snap1.sequence_number, 1);
+    assert_eq!(snap2.sequence_number, 1);
+    assert_eq!(snap1.snapshot.expect("snap1").blocks, 0);
+    assert_eq!(snap2.snapshot.expect("snap2").blocks, 0);
+    assert_eq!(lab.relay.counts().snapshots_built, 1);
+}
+
+/// A cache flush confirming while a live batch is being decoded must discard
+/// that pre-flush batch instead of capturing the post-flush epoch afterward.
+#[tokio::test]
+async fn clear_cache_drops_live_batch_flushed_during_decode() {
+    let mut lab = start_rank_lab(1, 100).await;
+    lab.prime().await;
+    lab.publish(0, 1, &store_payload(1.0, &[10], None)).await;
+    wait_relayed(&lab.relay, 2).await;
+
+    let relay = Arc::clone(&lab.relay);
+    lab.relay.set_on_live_decode(move |seq| {
+        if seq == 2 {
+            relay.clear_cache();
+        }
+    });
+
+    lab.publish(0, 2, &store_payload(2.0, &[20], Some(10)))
+        .await;
+    wait_relayed(&lab.relay, 3).await;
+
+    assert_eq!(
+        lab.relay.live_ranks(),
+        0,
+        "live batch decoded across a flush must not repopulate live state"
+    );
+
+    lab.publish(0, 3, &store_payload(3.0, &[30], None)).await;
+    wait_relayed(&lab.relay, 4).await;
+    assert_eq!(lab.relay.live_ranks(), 1);
+}
+
+/// Two flushes before a lazy-started relay primes: flush A produced
+/// `[AllBlocksCleared, Store(X)]`, then flush B succeeded while idle. Start
+/// replay must not treat flush A's clear as post-flush B and resurrect X.
+#[tokio::test]
+async fn clear_cache_unprimed_two_flushes_drops_earlier_clear_blocks() {
+    let mut publisher = PubSocket::new();
+    let endpoint = publisher
+        .bind("tcp://127.0.0.1:0")
+        .await
+        .expect("publisher binds")
+        .to_string();
+    let mut router = RouterSocket::new();
+    let replay_endpoint = router
+        .bind("tcp://127.0.0.1:0")
+        .await
+        .expect("router binds")
+        .to_string();
+    let relay = KvEventRelay::new(RelayConfig {
+        sources: vec![RankSource {
+            rank: 0,
+            endpoint,
+            replay_endpoint: Some(replay_endpoint),
+            topic: None,
+        }],
+        topic: "kv".to_string(),
+        history_batches: 100,
+        history_bytes: 64 << 20,
+        replay_timeout: Duration::from_secs(2),
+        replay_idle: Duration::from_millis(250),
+        load_tick: DEFAULT_LOAD_TICK,
+        heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
+        heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
+    });
+    // Flush A, then engine step [AllBlocksCleared, Store(20)], then flush B while idle.
+    relay.clear_rank(0);
+    relay.clear_rank(0);
+    relay.start();
+    for _ in 0..250 {
+        if relay.subscribed() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(relay.subscribed());
+    let mut lab = Lab {
+        publisher,
+        router: Some(router),
+        relay,
+    };
+
+    assert_eq!(
+        lab.relay.live_ranks(),
+        0,
+        "unprimed flush skips startup replay while idle"
+    );
+    assert_eq!(
+        lab.subscribe(1)
+            .err()
+            .expect("pre-flush cursor is refused")
+            .code(),
+        tonic::Code::OutOfRange
+    );
+
+    let clear_a_and_store = rmp_serde::to_vec_named(&serde_json::json!([1.0, [
+        {"type": "AllBlocksCleared"},
+        {
+            "type": "BlockStored",
+            "block_hashes": [20],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+    let frames = lab
+        .publish_until_replay_requested(3, &store_payload(3.0, &[40], None), 0)
+        .await;
+    lab.send_replay(
+        &frames,
+        &[
+            (0, store_payload(0.0, &[10], None)),
+            (1, clear_a_and_store),
+            (2, store_payload(2.0, &[30], Some(20))),
+        ],
+    )
+    .await;
+    wait_relayed(&lab.relay, 4).await;
+
+    assert_eq!(lab.relay.live_ranks(), 1);
+    let mut sub = lab.subscribe(0).expect("subscribe from zero");
+    let mut hashes = Vec::new();
+    for expected_seq in 0..=3 {
+        let batch = read(&mut sub).await;
+        assert_eq!(batch.sequence_number, expected_seq);
+        for (_, h) in stored_hashes(&batch) {
+            hashes.extend(h);
+        }
+    }
+    assert_eq!(
+        hashes,
+        vec![40],
+        "flush A's replayed AllBlocksCleared must not resurrect blocks wiped by flush B"
+    );
+}
+
+/// A residency-agent (`ownership: "kvcr"`) `AllBlocksCleared` is dropped by the
+/// normalizer and must never end pre-flush suppression during start replay.
+#[tokio::test]
+async fn clear_cache_unprimed_replay_ignores_kvcr_clear() {
+    let mut publisher = PubSocket::new();
+    let endpoint = publisher
+        .bind("tcp://127.0.0.1:0")
+        .await
+        .expect("publisher binds")
+        .to_string();
+    let mut router = RouterSocket::new();
+    let replay_endpoint = router
+        .bind("tcp://127.0.0.1:0")
+        .await
+        .expect("router binds")
+        .to_string();
+    let relay = KvEventRelay::new(RelayConfig {
+        sources: vec![RankSource {
+            rank: 0,
+            endpoint,
+            replay_endpoint: Some(replay_endpoint),
+            topic: None,
+        }],
+        topic: "kv".to_string(),
+        history_batches: 100,
+        history_bytes: 64 << 20,
+        replay_timeout: Duration::from_secs(2),
+        replay_idle: Duration::from_millis(250),
+        load_tick: DEFAULT_LOAD_TICK,
+        heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
+        heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
+    });
+    relay.clear_cache();
+    relay.start();
+    for _ in 0..250 {
+        if relay.subscribed() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(relay.subscribed());
+    let mut lab = Lab {
+        publisher,
+        router: Some(router),
+        relay,
+    };
+
+    let kvcr_clear_and_store = rmp_serde::to_vec_named(&serde_json::json!([1.0, [
+        {"type": "AllBlocksCleared", "ownership": "kvcr"},
+        {
+            "type": "BlockStored",
+            "block_hashes": [20],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+    let frames = lab
+        .publish_until_replay_requested(3, &store_payload(3.0, &[40], None), 0)
+        .await;
+    lab.send_replay(
+        &frames,
+        &[
+            (0, store_payload(0.0, &[10], None)),
+            (1, kvcr_clear_and_store),
+            (2, store_payload(2.0, &[30], Some(20))),
+        ],
+    )
+    .await;
+    wait_relayed(&lab.relay, 4).await;
+
+    let mut sub = lab.subscribe(0).expect("subscribe from zero");
+    let mut hashes = Vec::new();
+    for expected_seq in 0..=3 {
+        let batch = read(&mut sub).await;
+        assert_eq!(batch.sequence_number, expected_seq);
+        for (_, h) in stored_hashes(&batch) {
+            hashes.extend(h);
+        }
+    }
+    assert_eq!(
+        hashes,
+        vec![40],
+        "kvcr AllBlocksCleared must not admit pre-flush stores during start replay"
+    );
+}
+
+/// Empty batches recorded in history after a publisher restart and flush must
+/// not let a lagged subscriber refill across incarnations instead of getting
+/// DATA_LOSS.
+#[tokio::test]
+async fn clear_cache_lag_refill_rejects_restart_across_flushed_empty_history() {
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(2));
+    let mut lab = start_lab(100, true).await;
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(LIVE_CHANNEL));
+
+    lab.prime().await;
+    lab.publish(1, &store_payload(1.0, &[10], None)).await;
+    lab.publish(2, &store_payload(2.0, &[20], Some(10))).await;
+    wait_relayed(&lab.relay, 3).await;
+
+    let mut live = lab.subscribe(0).expect("live");
+    assert_eq!(read(&mut live).await.sequence_number, 0);
+    assert_eq!(read(&mut live).await.sequence_number, 1);
+    assert_eq!(read(&mut live).await.sequence_number, 2);
+
+    // Publisher restarts at 0, then jumps to 3 while recovering 1..=2.
+    lab.publish(0, &store_payload(3.0, &[30], None)).await;
+    wait_relayed(&lab.relay, 4).await;
+    lab.publish(3, &store_payload(4.0, &[40], Some(30))).await;
+    let frames = lab.replay_requested(1).await;
+
+    // Flush at cursor 0 of the new incarnation; empty batches 1..=3 overflow
+    // the 2-slot live channel past both Restart and Cleared.
+    lab.relay.clear_cache();
+    lab.send_replay(
+        &frames,
+        &[
+            (1, store_payload(3.1, &[31], None)),
+            (2, store_payload(3.2, &[32], None)),
+        ],
+    )
+    .await;
+    wait_relayed(&lab.relay, 7).await;
+
+    let status = read_error(&mut live).await;
+    assert_eq!(
+        status.code(),
+        tonic::Code::DataLoss,
+        "lag refill across publisher restart + flushed empty history must return DATA_LOSS"
+    );
+}
+
+/// A flush confirming while a restart batch is being decoded must still restart
+/// the incarnation while discarding the pre-flush stores of that batch.
+#[tokio::test]
+async fn clear_cache_drops_restart_batch_flushed_during_decode() {
+    let mut lab = start_rank_lab(1, 100).await;
+    lab.prime().await;
+    lab.publish(0, 1, &store_payload(1.0, &[10], None)).await;
+    lab.publish(0, 2, &store_payload(2.0, &[20], Some(10)))
+        .await;
+    wait_relayed(&lab.relay, 3).await;
+
+    let mut live = lab.subscribe(0).expect("live");
+    assert_eq!(tagged(&mut live, 3).await.len(), 3);
+
+    let relay = Arc::clone(&lab.relay);
+    lab.relay.set_on_live_decode(move |seq| {
+        if seq == 0 {
+            relay.clear_cache();
+        }
+    });
+
+    // Restart counter back to 0 while clear_cache confirms during decode.
+    lab.publish(0, 0, &store_payload(3.0, &[99], None)).await;
+    wait_relayed(&lab.relay, 4).await;
+
+    let clear = read(&mut live).await;
+    assert!(is_cleared(&clear.events[0]));
+    let status = read_error(&mut live).await;
+    assert_eq!(status.code(), tonic::Code::DataLoss);
+    assert_eq!(
+        lab.relay.live_ranks(),
+        0,
+        "restart batch flushed during decode must not admit pre-flush stores"
+    );
+}
+
+/// When an unprimed flush confirms while startup replay is pending and the
+/// engine publishes a fresh post-reset `[AllBlocksCleared, Store(X)]` on both
+/// replay and live PUB, the startup replay must not discard it into
+/// `replayed_ahead` and drop its live copy as a duplicate.
+#[tokio::test]
+async fn clear_cache_unprimed_pending_replay_preserves_post_flush_live_store() {
+    let mut lab = start_lab_unanswered(100, true).await;
+    let frames = lab.replay_requested(0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut live = lab.subscribe(0).expect("live");
+
+    let clear_and_store = rmp_serde::to_vec_named(&serde_json::json!([1.0, [
+        {"type": "AllBlocksCleared"},
+        {
+            "type": "BlockStored",
+            "block_hashes": [99],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+
+    lab.relay.clear_cache();
+    lab.publish(1, &clear_and_store).await;
+    lab.send_replay(
+        &frames,
+        &[
+            (0, store_payload(0.0, &[10], None)),
+            (1, clear_and_store.clone()),
+        ],
+    )
+    .await;
+    wait_relayed(&lab.relay, 1).await;
+
+    assert_eq!(lab.relay.counts().publisher_restarts, 0);
+    assert_eq!(
+        lab.relay.live_ranks(),
+        1,
+        "fresh post-flush store arriving on replay and live SUB must not be dropped"
+    );
+    let batch = read(&mut live).await;
+    assert_eq!(batch.sequence_number, 1);
+    assert!(is_cleared(&batch.events[0]));
+    assert_eq!(stored_hashes(&batch), vec![(None, vec![99])]);
+
+    let mut snap_sub = lab.subscribe(0).expect("snapshot");
+    let snap = read(&mut snap_sub).await;
+    assert_eq!(stored_hashes(&snap), vec![(None, vec![99])]);
+}
+
+/// An unprimed flush before `start()` must not let startup replay discard a
+/// fresh post-subscribe `[AllBlocksCleared, Store(X)]` that arrives on both
+/// replay and live PUB.
+#[tokio::test]
+async fn clear_cache_unprimed_before_start_preserves_post_subscribe_store() {
+    let mut publisher = PubSocket::new();
+    let endpoint = publisher
+        .bind("tcp://127.0.0.1:0")
+        .await
+        .expect("publisher binds")
+        .to_string();
+    let mut router = RouterSocket::new();
+    let replay_endpoint = router
+        .bind("tcp://127.0.0.1:0")
+        .await
+        .expect("router binds")
+        .to_string();
+    let relay = KvEventRelay::new(RelayConfig {
+        sources: vec![RankSource {
+            rank: 0,
+            endpoint,
+            replay_endpoint: Some(replay_endpoint),
+            topic: None,
+        }],
+        topic: "kv".to_string(),
+        history_batches: 100,
+        history_bytes: 64 << 20,
+        replay_timeout: Duration::from_secs(2),
+        replay_idle: Duration::from_millis(250),
+        load_tick: DEFAULT_LOAD_TICK,
+        heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
+        heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
+    });
+    relay.clear_rank(0);
+
+    let clear_and_store = rmp_serde::to_vec_named(&serde_json::json!([1.0, [
+        {"type": "AllBlocksCleared"},
+        {
+            "type": "BlockStored",
+            "block_hashes": [99],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+    let replay_clear = clear_and_store.clone();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the mock replay responder is aborted before the test returns"
+    )]
+    let replay_task = tokio::spawn(async move {
+        if let Ok(Ok(request)) = timeout(Duration::from_secs(2), router.recv()).await {
+            let frames = replay_request_frames(&request, 0);
+            for (sequence, payload) in [
+                (0u64, store_payload(0.0, &[10], None)),
+                (1u64, replay_clear),
+            ] {
+                let mut reply = ZmqMessage::from(frames[0].clone());
+                reply.push_back(Vec::new().into());
+                reply.push_back(b"kv".to_vec().into());
+                reply.push_back(sequence.to_be_bytes().to_vec().into());
+                reply.push_back(payload.into());
+                let _ = router.send(reply).await;
+            }
+            let mut end = ZmqMessage::from(frames[0].clone());
+            end.push_back(Vec::new().into());
+            end.push_back(b"kv".to_vec().into());
+            end.push_back(END_SEQUENCE.to_vec().into());
+            end.push_back(Vec::new().into());
+            let _ = router.send(end).await;
+        }
+    });
+
+    relay.start();
+    for _ in 0..250 {
+        if relay.subscribed() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(relay.subscribed());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut lab = Lab {
+        publisher,
+        router: None,
+        relay,
+    };
+    let mut live = lab.subscribe(0).expect("live");
+    lab.publish(1, &clear_and_store).await;
+    wait_relayed(&lab.relay, 1).await;
+    replay_task.abort();
+
+    assert_eq!(lab.relay.counts().publisher_restarts, 0);
+    assert_eq!(
+        lab.relay.live_ranks(),
+        1,
+        "post-subscribe store after an unprimed flush must not be discarded by startup replay"
+    );
+    let batch = read(&mut live).await;
+    assert_eq!(batch.sequence_number, 1);
+    assert_eq!(stored_hashes(&batch), vec![(None, vec![99])]);
+}
+
+/// A cache flush confirming between pages of `prime_from_replay` must stop
+/// startup paging so a post-flush `[AllBlocksCleared, Store(X)]` on the next
+/// page is not discarded into `replayed_ahead`, while any pre-flush gap before
+/// it is discarded without resurrecting stale blocks.
+#[tokio::test]
+async fn clear_cache_mid_start_replay_pages_preserves_post_flush_live_store() {
+    let mut lab = start_lab_unanswered(100, true).await;
+    let req1 = lab.replay_requested(0).await;
+    let mut live = lab.subscribe(0).expect("live");
+
+    let payload0 = store_payload(0.0, &[10], None);
+    lab.send_truncated_replay(&req1, &[(0, payload0.clone())])
+        .await;
+    wait_relayed(&lab.relay, 1).await;
+    let b0 = read(&mut live).await;
+    assert_eq!(b0.sequence_number, 0);
+
+    let req2 = lab.replay_requested(0).await;
+    lab.relay.clear_cache();
+    let clear = read(&mut live).await;
+    assert_eq!(clear.sequence_number, 0);
+    assert!(is_cleared(&clear.events[0]));
+
+    let clear_and_store = rmp_serde::to_vec_named(&serde_json::json!([2.0, [
+        {"type": "AllBlocksCleared"},
+        {
+            "type": "BlockStored",
+            "block_hashes": [99],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+    let pre_flush_1 = store_payload(1.0, &[20], None);
+    lab.publish(2, &clear_and_store).await;
+    lab.send_replay(
+        &req2,
+        &[
+            (0, payload0),
+            (1, pre_flush_1.clone()),
+            (2, clear_and_store.clone()),
+        ],
+    )
+    .await;
+
+    // Answer the gap replay for sequence 1 if the relay aborted page 2 and took
+    // sequence 2 live.
+    let router = lab.router.as_mut().expect("router");
+    for _ in 0..250 {
+        if lab.relay.counts().relayed >= 3 {
+            break;
+        }
+        if let Ok(Ok(request)) = timeout(Duration::from_millis(20), router.recv()).await {
+            let frames = replay_request_frames(&request, 1);
+            let mut reply = ZmqMessage::from(frames[0].clone());
+            reply.push_back(Vec::new().into());
+            reply.push_back(b"kv".to_vec().into());
+            reply.push_back(1u64.to_be_bytes().to_vec().into());
+            reply.push_back(pre_flush_1.clone().into());
+            router.send(reply).await.expect("send gap batch");
+            let mut end = ZmqMessage::from(frames[0].clone());
+            end.push_back(Vec::new().into());
+            end.push_back(b"kv".to_vec().into());
+            end.push_back(END_SEQUENCE.to_vec().into());
+            end.push_back(Vec::new().into());
+            router.send(end).await.expect("send gap end");
+        }
+    }
+    assert_eq!(lab.relay.counts().relayed, 3);
+    assert_eq!(lab.relay.counts().publisher_restarts, 0);
+    assert_eq!(
+        lab.relay.live_ranks(),
+        1,
+        "post-flush live store must survive a flush between start replay pages"
+    );
+    let b1 = read(&mut live).await;
+    assert_eq!(b1.sequence_number, 1);
+    assert!(
+        b1.events.is_empty(),
+        "pre-flush gap before live startup clear must stay empty"
+    );
+    let b2 = read(&mut live).await;
+    assert_eq!(b2.sequence_number, 2);
+    assert_eq!(stored_hashes(&b2), vec![(None, vec![99])]);
+
+    let mut snap_sub = lab.subscribe(0).expect("snapshot");
+    let snap = read(&mut snap_sub).await;
+    assert_eq!(stored_hashes(&snap), vec![(None, vec![99])]);
+}
+
+/// An undecodable first batch after an idle flush must still synchronize the
+/// normalizer so a repeated store is not counted as a duplicate.
+#[tokio::test]
+async fn clear_cache_undecodable_first_batch_still_resets_normalizer() {
+    let mut lab = start_rank_lab(1, 100).await;
+    lab.prime().await;
+    lab.publish(0, 1, &store_payload(1.0, &[42], None)).await;
+    wait_relayed(&lab.relay, 2).await;
+    assert_eq!(lab.relay.wire_counts().duplicate_stores, 0);
+
+    lab.relay.clear_cache();
+    lab.publish(0, 2, b"not-valid-msgpack").await;
+    wait_relayed(&lab.relay, 3).await;
+    assert_eq!(lab.relay.counts().undecodable_batches, 1);
+
+    lab.publish(0, 3, &store_payload(3.0, &[42], None)).await;
+    wait_relayed(&lab.relay, 4).await;
+    assert_eq!(
+        lab.relay.wire_counts().duplicate_stores,
+        0,
+        "undecodable batch after idle flush must not skip normalizer clear_blocks"
+    );
 }
