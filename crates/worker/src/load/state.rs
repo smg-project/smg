@@ -473,6 +473,10 @@ impl LoadSnapshot {
                 let mut sample = Reading::new(Arc::new(load), at, SampleState::Live);
                 if let Some(worker) = source.upgrade() {
                     sample.measure_decode(worker.as_ref(), &mut counts);
+                } else {
+                    // URL-only test reports may stand in for a decoder.
+                    sample.unmeasured_decode = true;
+                    counts.unmeasured += 1;
                 }
                 let entry = LoadEntry {
                     source,
@@ -1471,6 +1475,11 @@ mod tests {
         assert!(!state.snapshot().all_decodes_measured());
         let (old, before) = publish(0.75);
         assert!(old.all_decodes_measured());
+        let unknown = LoadSnapshot::from_loads_for_test(vec![(
+            "http://unknown".into(),
+            one_rank_load(0, 0.5, 0.0),
+        )]);
+        assert!(!unknown.all_decodes_measured());
         state.publish(vec![(Arc::clone(&worker), Empty)]);
         let (new, after) = publish(0.25);
         assert_eq!(before, after);

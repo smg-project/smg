@@ -8,7 +8,7 @@
 //! last report. That credit is shared code in `tracking`: `RankCredit` and
 //! the sent record.
 
-use std::sync::Arc;
+use std::{cell::Cell, sync::Arc};
 
 use crate::{
     document::spec::{Needs, ProfileSpec},
@@ -54,6 +54,12 @@ pub struct LeastLoad {
     /// Whether the count is the stage's own. The stage's hooks feed its
     /// own count. The engine feeds a profile's.
     feeds: bool,
+}
+
+thread_local! {
+    /// Positions and count-based waits only. Reuse the deciding thread's
+    /// scratch when a later report could turn off the floor.
+    static COUNT_WAITS: Cell<Vec<(u32, f32)>> = const { Cell::new(Vec::new()) };
 }
 
 /// The rows that wait which a walk lists by their places ([`Walked`]): the
@@ -359,24 +365,30 @@ impl LeastLoad {
         sends: &impl ReportedSends,
         walked: &mut Walked,
     ) {
-        // On mixed snapshots only, leave measured decoders' credit in their
-        // output slots until the last surviving report has had its say.
         let mut kv = facts.decode_kv;
-        let mut deferred = 0;
+        // A reporting pair took the shortcut. A smaller whole comparison
+        // here has at most one report, so it needs no alternative price.
+        let mixed = (!SUMS || rows.len() > 2) && kv.is_some_and(|v| !v.covered);
+        let mut fallback = None;
         for (at, (slot, &i)) in out.iter_mut().zip(rows).enumerate() {
             let c = &candidates[i as usize];
             *slot = match load(c) {
                 Some(report) => {
                     let credit = self.credit_of(facts, c, report, sends);
-                    if c.role == Role::Decode && kv.is_some_and(|v| !v.covered) {
-                        if c.decode_slot.is_some() {
-                            deferred = at + 1;
-                            *slot = credit;
-                            continue;
-                        }
-                        kv = None;
-                    }
                     let owed = self.owed_of(c, report, credit, kv);
+                    if mixed && kv.is_some() && c.role == Role::Decode {
+                        if c.decode_slot.is_none() {
+                            kv = None;
+                        } else {
+                            let base = self.owed_work(report, credit, 0);
+                            if base < owed {
+                                let wait = self.wait_of(report, base, self.default_throughput);
+                                fallback
+                                    .get_or_insert_with(|| COUNT_WAITS.take())
+                                    .push((at as u32, wait));
+                            }
+                        }
+                    }
                     // Decode and aggregated (`Single`) `gen_throughput` grows with
                     // the batch (and dips during prefill stalls on aggregated
                     // servers), so draining at it cancels `running` and routes
@@ -406,12 +418,14 @@ impl LeastLoad {
                 }
             };
         }
-        for (slot, &i) in out[..deferred].iter_mut().zip(rows) {
-            let c = &candidates[i as usize];
-            if let Some(report) = load(c).filter(|_| c.role == Role::Decode) {
-                let owed = self.owed_of(c, report, *slot, kv);
-                *slot = self.wait_of(report, owed, self.default_throughput);
+        if let Some(mut waits) = fallback {
+            if kv.is_none() {
+                for &(at, wait) in &waits {
+                    out[at as usize] = wait;
+                }
             }
+            waits.clear();
+            COUNT_WAITS.set(waits);
         }
     }
 
@@ -490,7 +504,7 @@ impl LeastLoad {
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> TieBand {
         // One load of the tally, read once ahead of the walk; no writer
-        // waits on it. No allocation. Rows that wait for the mean rate or the
+        // waits on it. Rows that wait for the mean rate or the
         // peer baseline are costed after the walk, once that is known.
         let mut walked = Walked::default();
         if self.sent.limited() {

@@ -177,7 +177,12 @@ fn decode_prices_active_kv_after_credit_release() {
                 assert_eq!(scores, [0.0, 1.0]);
             }
             let mut all = [0.0; 3];
-            ll.score(&facts, pool, &kept(3), &mut all);
+            let reads = Cell::new(0);
+            ll.score_with(&facts, pool, &kept(3), &mut all, |row| {
+                reads.set(reads.get() + 1);
+                row.load.as_ref()
+            });
+            assert_eq!(reads.get(), 3);
             assert_eq!(all[0] > all[1], third == Some(0));
             if third.is_none() {
                 assert_eq!(
