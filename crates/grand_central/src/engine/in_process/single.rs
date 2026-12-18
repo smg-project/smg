@@ -228,12 +228,12 @@ pub(super) fn alone_by_request(
     let eligible = |state: RoutingState| state.eligible();
     let pos = match asks {
         AloneAsks::Nothing | AloneAsks::SessionKeyByPicker
-            if asks == AloneAsks::Nothing || !made.states_key_at(spec, at, headers, false) =>
+            if asks == AloneAsks::Nothing || !made.states_key_at(spec, at, false) =>
         {
-            own.pick_ahead_bounded(profile, members, eligible)
+            own.pick_direct(profile, members, eligible)
         }
         AloneAsks::SessionKey | AloneAsks::RingKey
-            if !made.states_key_at(spec, at, headers, asks == AloneAsks::RingKey) =>
+            if !made.states_key_at(spec, at, asks == AloneAsks::RingKey) =>
         {
             own.pick_assigned(members, eligible)
         }

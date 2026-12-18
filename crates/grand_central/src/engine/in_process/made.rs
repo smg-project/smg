@@ -302,25 +302,19 @@ impl<'r, 'a> Made<'r, 'a> {
     }
 
     #[inline]
-    pub(super) fn states_key_at(
-        &self,
-        spec: &AppliedSpec,
-        at: u32,
-        headers: Option<&[Header<'a>]>,
-        by_client: bool,
-    ) -> bool {
+    pub(super) fn states_key_at(&self, spec: &AppliedSpec, at: u32, by_client: bool) -> bool {
         let unkeyed = self.of_call.is_some_and(|c| c.unkeyed);
         let Some(sources) = (!unkeyed).then(|| spec.key_sources_at(at)).flatten() else {
             return false;
         };
-        let read = ShownRead(spec, headers, ByKeptName::of(self.request));
+        let read = ShownRead(spec, self.headers.get(), ByKeptName::of(self.request));
         let session = sources.session(&read, self.request.request_id);
         self.said.set(session);
         self.said_under.set(Some(spec.generation()));
         if session.is_some() || !by_client {
             return session.is_some();
         }
-        let client = sources.client(&read.2);
+        let client = sources.client(&read);
         self.said_client.set(Some(client));
         client.is_some()
     }
@@ -795,30 +789,35 @@ impl<'r, 'a> Made<'r, 'a> {
         let Some(sources) = sources.filter(|_| !unkeyed()) else {
             return DerivedKeys::default();
         };
+        if let Some(shown) = self.headers.get() {
+            return match self.keys_shown(spec, sources, shown, said.is_none()) {
+                (Some((key, text)), _) => DerivedKeys::keyed(key, place(text, Some(key.source))),
+                (None, client) => DerivedKeys::of_client(client, place),
+            };
+        }
         let headers = ByKeptName::of(request);
         let session = match said {
             Some(_) => None,
-            None => match self.headers.get() {
-                Some(shown) => self.session_shown(spec, sources, shown.as_slice(), headers),
-                None => sources.session(&headers, request.request_id),
-            },
+            None => sources.session(&headers, request.request_id),
         };
         sources.derive_keys_from(session, headers, place)
     }
 
     #[cold]
     #[inline(never)]
-    fn session_shown(
+    fn keys_shown(
         &self,
         spec: &AppliedSpec,
         sources: &KeySources,
-        shown: &[Header<'a>],
-        headers: ByKeptName<'a>,
-    ) -> Option<(DerivedKey<'a>, &'a str)> {
-        sources.session(
-            &ShownRead(spec, Some(shown), headers),
-            self.request.request_id,
-        )
+        shown: &super::request::ShownHeaders<'a>,
+        said_none: bool,
+    ) -> (Option<(DerivedKey<'a>, &'a str)>, Option<&'a str>) {
+        let read = ShownRead(spec, Some(shown), ByKeptName::of(self.request));
+        let session = said_none
+            .then(|| sources.session(&read, self.request.request_id))
+            .flatten();
+        let client = session.is_none().then(|| sources.client(&read)).flatten();
+        (session, client)
     }
 
     /// The profile the request is placed by on a lent ring where no one binding answers for its

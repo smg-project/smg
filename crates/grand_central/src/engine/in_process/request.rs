@@ -100,7 +100,7 @@ impl<'a> SourceRead<'a> for ByKeptName<'a> {
 /// Reads view headers from a `ShownHeaders` snapshot, falling back to `ByKeptName` for others.
 pub(super) struct ShownRead<'r, 'a>(
     pub(super) &'r AppliedSpec,
-    pub(super) Option<&'r [Header<'a>]>,
+    pub(super) Option<&'r ShownHeaders<'a>>,
     pub(super) ByKeptName<'a>,
 );
 
@@ -108,9 +108,11 @@ impl<'a> ShownRead<'_, 'a> {
     #[inline]
     fn shown(&self, name: &str) -> Option<Option<&'a [u8]>> {
         let shown = self.1?;
-        let at = self.0.view_headers().position(|n| n == name)?;
-        let found = shown.iter().find(|h| usize::from(h.name) == at);
-        Some(found.map(|h| h.value.as_bytes()))
+        let at = u8::try_from(self.0.view_headers().position(|n| n == name)?).ok()?;
+        let found = shown.as_slice().iter().find(|h| h.name == at);
+        Some(found.map(|h| h.value.as_bytes()).or_else(|| {
+            ((shown.1[(at >> 6) as usize] & (1 << (at & 63))) != 0).then_some(&[0xFF][..])
+        }))
     }
 }
 
@@ -139,22 +141,30 @@ impl<'a> SourceRead<'a> for &'a dyn HeaderRead {
 }
 
 /// Index headers by position in the view (at most 256). Use `own` first,
-/// falling back to the request header only if its value is UTF-8.
+/// falling back to the request header only if its value is UTF-8; non-UTF-8
+/// presence is tracked in the bitset so [`ShownRead`] distinguishes invalid
+/// UTF-8 from absence.
 #[inline]
 pub(super) fn shown<'a>(
     spec: &AppliedSpec,
     read: &'a dyn HeaderRead,
     own: impl Fn(&str) -> Option<&'a str>,
 ) -> ShownHeaders<'a> {
+    let mut bad = [0u64; 4];
     let stated = |((name, kept), at): ((&str, &KeptName), u8)| {
         let value = match own(name) {
             Some(text) => text,
-            None => std::str::from_utf8(kept.read(name, &read)?).ok()?,
+            None => std::str::from_utf8(kept.read(name, &read)?)
+                .ok()
+                .or_else(|| {
+                    bad[usize::from(at >> 6)] |= 1 << (at & 63);
+                    None
+                })?,
         };
         Some(Header { name: at, value })
     };
     let listed = spec.view_headers_kept().zip(0..=u8::MAX);
-    listed.filter_map(stated).collect()
+    ShownHeaders(listed.filter_map(stated).collect(), bad)
 }
 
 const HEADERS_KEPT_INLINE: usize = 4;
@@ -162,7 +172,10 @@ const HEADERS_KEPT_INLINE: usize = 4;
 /// Keep view order. A spill moves all headers to the heap, with room for
 /// twice [`HEADERS_KEPT_INLINE`] in the first allocation.
 #[derive(Debug)]
-pub(super) enum ShownHeaders<'a> {
+pub(super) struct ShownHeaders<'a>(ShownList<'a>, [u64; 4]);
+
+#[derive(Debug)]
+enum ShownList<'a> {
     Inline {
         len: usize,
         headers: [Header<'a>; HEADERS_KEPT_INLINE],
@@ -172,14 +185,14 @@ pub(super) enum ShownHeaders<'a> {
 
 impl<'a> ShownHeaders<'a> {
     pub(super) fn as_slice(&self) -> &[Header<'a>] {
-        match self {
-            Self::Inline { len, headers } => &headers[..*len],
-            Self::Spilled(headers) => headers,
+        match &self.0 {
+            ShownList::Inline { len, headers } => &headers[..*len],
+            ShownList::Spilled(headers) => headers,
         }
     }
 }
 
-impl<'a> FromIterator<Header<'a>> for ShownHeaders<'a> {
+impl<'a> FromIterator<Header<'a>> for ShownList<'a> {
     fn from_iter<I: IntoIterator<Item = Header<'a>>>(found: I) -> Self {
         let mut found = found.into_iter();
         let mut headers = [Header::default(); HEADERS_KEPT_INLINE];
