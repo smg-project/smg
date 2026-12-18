@@ -550,30 +550,40 @@ fn a_plugins_scorer_says_no_gate_of_its_own() {
         Some(Box::new(crate::stages::SessionAffinity)),
     );
     assert!(affinity.reads_session_pins());
+    assert!(affinity.orders_by_its_rows());
+    for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
+        assert!(affinity.orders_by_its_rows_at(phase), "{phase:?}");
+    }
 }
 
 #[test]
 fn a_plugins_scorer_forwards_orders_by_its_rows_from_its_fallback() {
-    use crate::{document::spec::BucketParams, policies::bucket::Bucket};
+    use crate::{
+        document::spec::BucketParams,
+        policies::bucket::Bucket,
+        stages::{LeastRequests, ResidentWork},
+    };
 
     let bare = PluginScorer::new(Arc::new(Quiet::default()), None);
     assert!(!bare.orders_by_its_rows());
-    assert!(!bare.orders_by_its_rows_at(Phase::Single));
-
-    let least_requests = PluginScorer::new(
-        Arc::new(Quiet::default()),
-        Some(Box::new(crate::stages::LeastRequests)),
-    );
-    assert!(!least_requests.orders_by_its_rows());
-    assert!(!least_requests.orders_by_its_rows_at(Phase::Single));
-
-    let affinity = PluginScorer::new(
-        Arc::new(Quiet::default()),
-        Some(Box::new(crate::stages::SessionAffinity)),
-    );
-    assert!(affinity.orders_by_its_rows());
     for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
-        assert!(affinity.orders_by_its_rows_at(phase), "{phase:?}");
+        assert!(!bare.orders_by_its_rows_at(phase), "{phase:?}");
+    }
+
+    let least_requests =
+        PluginScorer::new(Arc::new(Quiet::default()), Some(Box::new(LeastRequests)));
+    assert!(!least_requests.orders_by_its_rows());
+    for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
+        assert!(!least_requests.orders_by_its_rows_at(phase), "{phase:?}");
+    }
+
+    let resident = PluginScorer::new(
+        Arc::new(Quiet::default()),
+        Some(Box::new(ResidentWork::new(0))),
+    );
+    assert!(resident.orders_by_its_rows());
+    for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
+        assert!(resident.orders_by_its_rows_at(phase), "{phase:?}");
     }
 
     let bucket = PluginScorer::new(
@@ -738,6 +748,126 @@ fn a_plugins_scorer_limits_bucket_fallback_row_hold_to_prefill() {
         asked.get(),
         1,
         "single request checks admits only on picked target"
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[tokio::test(start_paused = true)]
+async fn a_plugins_scorer_holds_ruled_single_requests_for_row_dependent_fallback() {
+    use std::{cell::RefCell, collections::HashMap, time::Duration};
+
+    use smg_worker::{
+        identity::basic::Worker,
+        load::state::{one_rank_load, TestFeed},
+        test_support::ready_worker,
+    };
+
+    use crate::{
+        document::AppliedSpec,
+        engine::{
+            framework::HeldAhead,
+            in_process::{lists::PublishedList, InProcess, WorkerLists},
+            records::worker_id,
+            PlaceRequest,
+        },
+        stages::ResidentWork,
+    };
+
+    let mut catalog = StageRegistry::builtin();
+    catalog
+        .scorer("quiet", || {
+            Box::new(PluginScorer::new(
+                Arc::new(Quiet::default()),
+                Some(Box::new(ResidentWork::new(0))),
+            ))
+        })
+        .expect("custom plugin scorer registers");
+
+    let json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "plugin": {
+                "filter": ["healthy", "not-tried"],
+                "score": ["quiet"],
+                "pick": "best"
+            }
+        },
+        "bindings": [{ "match": { "model": "single-*" }, "profile": "plugin" }]
+    });
+    let doc: PolicySpec = serde_json::from_value(json).expect("spec parses");
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("spec validates");
+
+    assert_eq!(
+        spec.engine().turns_for("single-a", Phase::Single),
+        HeldAhead::Yes(false),
+        "ResidentWork fallback must hold ruled single requests ahead of scoring"
+    );
+
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+    let workers: Arc<[Arc<dyn Worker>]> = (0..3)
+        .map(|i| ready_worker(&format!("http://worker-{i}:8000"), "single-a"))
+        .collect();
+    let listed: Vec<WorkerId> = workers.iter().map(|w| worker_id(w.as_ref())).collect();
+
+    // Worker 0 reports 90k resident tokens, worker 1 has no report and 1 in flight,
+    // and refused worker 2 reports 0 resident tokens. Counting worker 2 would set
+    // worker 1's uncounted fallback floor to 0 and select worker 1 over worker 0.
+    let reports: HashMap<_, _> = [(0, 90_000), (2, 0)]
+        .into_iter()
+        .map(|(at, resident)| {
+            let url = format!("http://worker-{at}:8000");
+            let mut report = one_rank_load(0, 0.1, 1_000.0);
+            report.loads[0].num_resident_tokens = Some(resident);
+            (url, report)
+        })
+        .collect();
+    let mut channel = None;
+    let feed = TestFeed::attached_to(|loads| channel = loads);
+    feed.publish(&reports);
+    engine.set_loads(channel.expect("the feed's channel"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and ends the task"
+    )]
+    let task = tokio::spawn(engine.run());
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    workers[1].increment_load();
+
+    let narrowed: Arc<[Arc<dyn Worker>]> = workers[..2].iter().cloned().collect();
+    let prefiltered = PublishedList::new(narrowed);
+    let alone = engine
+        .place(&PlaceRequest::of(
+            "single-a",
+            WorkerLists::Single(prefiltered.lent()),
+        ))
+        .expect("prefiltered placed")
+        .id();
+
+    let members = PublishedList::new(Arc::clone(&workers));
+    let refused = listed[2];
+    let asked = RefCell::new(Vec::new());
+    let admits = |worker: &dyn Worker| {
+        let id = worker_id(worker);
+        asked.borrow_mut().push(id);
+        id != refused
+    };
+    let request = PlaceRequest {
+        admits: Some(&admits),
+        ..PlaceRequest::of("single-a", WorkerLists::Single(members.lent()))
+    };
+    let placed = engine.place(&request).expect("ruled placed").id();
+    task.abort();
+
+    assert_eq!(alone, listed[0], "prefiltered pool selects worker 0");
+    assert_eq!(
+        placed, alone,
+        "ruled placement must match prefiltered pool and exclude refused worker 2"
+    );
+    assert_eq!(
+        *asked.borrow(),
+        [&listed[..], &[placed]].concat(),
+        "admits runs over the whole list ahead of scoring, then the pick"
     );
 }
 
