@@ -780,3 +780,248 @@ fn direct_engine_decide_and_custom_filter_resolve_session_affinity() {
     );
     assert_eq!(picked(&decision).0, 1);
 }
+
+#[test]
+fn nested_epd_encode_decisions_do_not_inherit_outer_session_pins() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::{
+        engine::framework::{
+            EncodeItems, EncodePlaced, EncodePool, EncoderFacts, PairPools, PairTable,
+        },
+        store::EncodeHandoff,
+    };
+
+    #[derive(Debug)]
+    struct ReenterEncode {
+        inner: Arc<AppliedSpec>,
+        picked_decide: Arc<Mutex<Option<WorkerId>>>,
+        picked_pair: Arc<Mutex<Option<WorkerId>>>,
+    }
+    impl Lifecycle for ReenterEncode {}
+    impl Filter for ReenterEncode {
+        fn name(&self) -> &'static str {
+            "reenter-encode"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+            if c.position != 0 {
+                return true;
+            }
+            let inner = self.inner.engine();
+            let mut encoders = [
+                Candidate {
+                    ec_compatible: true,
+                    ..Candidate::ready(0, WorkerId(10), Role::Encode)
+                },
+                Candidate {
+                    ec_compatible: true,
+                    ..Candidate::ready(1, WorkerId(20), Role::Encode)
+                },
+            ];
+            encoders[0].in_flight = 5;
+            let pool_facts = PoolFacts {
+                pool_size: 2,
+                generation: 1,
+                ..PoolFacts::default()
+            };
+            let mut scratch = Scratch::new();
+
+            let encode_facts = RequestFacts {
+                model: "model-a",
+                phase: Phase::Encode,
+                session_key: Identity::plain("nested-encode"),
+                now_micros: 100,
+                ..RequestFacts::default()
+            };
+            let decision = inner.decide(
+                &encode_facts,
+                &pool_facts,
+                &encoders,
+                &Constraints::default(),
+                &mut scratch,
+            );
+            let direct = decision
+                .pick()
+                .and_then(|pick| pick.targets.first())
+                .map(|target| target.id);
+            *self.picked_decide.lock().expect("lock") = direct;
+
+            let prefills = [Candidate {
+                pair_class: 1,
+                ..Candidate::ready(0, WorkerId(100), Role::Prefill)
+            }];
+            let decodes = [Candidate {
+                pair_class: 1,
+                ..Candidate::ready(0, WorkerId(200), Role::Decode)
+            }];
+            let pair_facts = RequestFacts {
+                model: "model-a",
+                phase: Phase::Prefill,
+                session_key: Identity::plain("nested-pair"),
+                now_micros: 100,
+                ..RequestFacts::default()
+            };
+            let pools = PairPools {
+                prefills: &prefills,
+                decodes: &decodes,
+                table: PairTable::default(),
+                ..PairPools::default()
+            };
+            let enc_facts = [
+                EncoderFacts {
+                    class: 1,
+                    handoff: EncodeHandoff::Rendezvous,
+                    references: false,
+                },
+                EncoderFacts {
+                    class: 1,
+                    handoff: EncodeHandoff::Rendezvous,
+                    references: false,
+                },
+            ];
+            let encode = EncodePool {
+                encoders: &encoders,
+                facts: &enc_facts,
+                prefill_classes: &[1],
+                ..EncodePool::default()
+            };
+            let keys = [Identity::plain("item-a")];
+            let items = EncodeItems {
+                keys: &keys,
+                ..EncodeItems::default()
+            };
+            let mut placed = EncodePlaced::new();
+            let _ = inner.decide_encode_pair(
+                &pair_facts,
+                &pool_facts,
+                pools,
+                encode,
+                items,
+                &Constraints::default(),
+                &Constraints::default(),
+                &Constraints::default(),
+                &mut scratch,
+                &mut placed,
+            );
+            let pair_enc = placed.encoders().first().map(|target| target.id);
+            *self.picked_pair.lock().expect("lock") = pair_enc;
+            true
+        }
+    }
+
+    let inner_json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "profiles": {
+            "weighted": {
+                "filter": ["healthy"],
+                "score": [
+                    { "session-affinity": { "weight": 3.0 } },
+                    { "least-requests": { "weight": 1.0 } }
+                ],
+                "pick": "best"
+            }
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "plan": "epd",
+            "profile": {
+                "encode": "weighted",
+                "prefill": "weighted",
+                "decode": "weighted"
+            }
+        }]
+    });
+    let inner_doc: PolicySpec = serde_json::from_value(inner_json).expect("inner spec parses");
+    let inner = Arc::new(AppliedSpec::validate(&inner_doc).expect("inner spec validates"));
+
+    let picked_decide = Arc::new(Mutex::new(None));
+    let picked_pair = Arc::new(Mutex::new(None));
+    let mut catalog = StageRegistry::builtin();
+    let (inner_clone, decide_clone, pair_clone) = (
+        Arc::clone(&inner),
+        Arc::clone(&picked_decide),
+        Arc::clone(&picked_pair),
+    );
+    catalog
+        .filter("reenter-encode", move || {
+            Box::new(ReenterEncode {
+                inner: Arc::clone(&inner_clone),
+                picked_decide: Arc::clone(&decide_clone),
+                picked_pair: Arc::clone(&pair_clone),
+            })
+        })
+        .expect("custom filter registers");
+
+    let outer_json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "profiles": {
+            "outer": {
+                "filter": ["healthy", "reenter-encode"],
+                "score": [
+                    { "session-affinity": { "weight": 3.0 } },
+                    { "least-requests": { "weight": 1.0 } }
+                ],
+                "pick": "best"
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "outer" }]
+    });
+    let outer_doc: PolicySpec = serde_json::from_value(outer_json).expect("outer spec parses");
+    let outer = AppliedSpec::validate_in(&outer_doc, &catalog, &[]).expect("outer spec validates");
+    let engine = outer.engine();
+    seed_two_pins(
+        engine,
+        Phase::Single,
+        "outer-talk",
+        WorkerId(10),
+        WorkerId(0),
+        100,
+    );
+
+    let mut rows = [
+        Candidate::ready(0, WorkerId(10), Role::Single),
+        Candidate::ready(1, WorkerId(20), Role::Single),
+    ];
+    rows[0].in_flight = 5;
+    let facts = RequestFacts {
+        now_micros: 100,
+        session_key: Identity::plain("outer-talk"),
+        ..single()
+    };
+    let pool_facts = PoolFacts {
+        pool_size: 2,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let mut scratch = Scratch::new();
+    let decision = engine.decide(
+        &facts,
+        &pool_facts,
+        &rows,
+        &Constraints::default(),
+        &mut scratch,
+    );
+
+    assert_eq!(
+        (
+            *picked_decide.lock().expect("lock"),
+            *picked_pair.lock().expect("lock"),
+        ),
+        (Some(WorkerId(20)), Some(WorkerId(20))),
+        "nested EPD encode paths must ignore outer session pins"
+    );
+    assert_eq!(
+        picked(&decision).0,
+        0,
+        "outer decision must retain its own pin after nested EPD encode calls"
+    );
+}

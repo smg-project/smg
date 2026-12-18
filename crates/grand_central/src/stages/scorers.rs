@@ -389,6 +389,10 @@ impl Scorer for SessionAffinity {
         false
     }
 
+    fn orders_by_its_rows(&self) -> bool {
+        true
+    }
+
     fn reads_session_pins(&self) -> bool {
         true
     }

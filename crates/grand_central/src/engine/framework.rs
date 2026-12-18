@@ -1607,7 +1607,7 @@ pub(super) struct SessionPinsGuard {
 
 impl SessionPinsGuard {
     #[inline]
-    fn enter(pins: SessionPins) -> Option<Self> {
+    pub(super) fn enter(pins: SessionPins) -> Option<Self> {
         let was = ACTIVE_SESSION_PINS.get();
         if was == pins {
             return None;
@@ -15015,6 +15015,7 @@ impl Engine {
             (binding.plan, facts.phase),
             (Plan::Epd { .. }, Phase::Encode)
         ) {
+            let _pins = SessionPinsGuard::enter([WorkerId(0); 2]);
             return run_encode(profile, index, facts, pool, set, cx, &mut scratch.single);
         }
         let _pins = self.arm_live_pins(facts, KEEPS, false, scratch);

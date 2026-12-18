@@ -553,6 +553,24 @@ fn a_plugins_scorer_says_no_gate_of_its_own() {
 }
 
 #[test]
+fn a_plugins_scorer_forwards_orders_by_its_rows_from_its_fallback() {
+    let bare = PluginScorer::new(Arc::new(Quiet::default()), None);
+    assert!(!bare.orders_by_its_rows());
+
+    let least_requests = PluginScorer::new(
+        Arc::new(Quiet::default()),
+        Some(Box::new(crate::stages::LeastRequests)),
+    );
+    assert!(!least_requests.orders_by_its_rows());
+
+    let affinity = PluginScorer::new(
+        Arc::new(Quiet::default()),
+        Some(Box::new(crate::stages::SessionAffinity)),
+    );
+    assert!(affinity.orders_by_its_rows());
+}
+
+#[test]
 fn the_scorer_adapter_returns_the_band_its_plugin_answered() {
     let facts = RequestFacts::default();
     let candidates = [Candidate::default()];

@@ -449,6 +449,12 @@ impl<B: BoundPlugin> Scorer for PluginScorer<B> {
         Some(self.bound.as_ref())
     }
 
+    fn orders_by_its_rows(&self) -> bool {
+        self.fallback
+            .as_ref()
+            .is_some_and(|fallback| fallback.orders_by_its_rows())
+    }
+
     fn reads_session_pins(&self) -> bool {
         self.fallback
             .as_ref()
