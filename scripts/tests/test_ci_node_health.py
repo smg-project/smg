@@ -219,7 +219,7 @@ def test_queue_wait_uses_job_created_to_started(mod):
                     ),
                     _job(
                         "e2e-1gpu / run",
-                        "1-gpu-h100",
+                        "smg-org-1-gpu-h100",
                         NOW - timedelta(minutes=60),
                         NOW - timedelta(minutes=10),
                     ),
@@ -229,13 +229,19 @@ def test_queue_wait_uses_job_created_to_started(mod):
                         NOW - timedelta(minutes=60),
                         NOW - timedelta(minutes=59),
                     ),
+                    _job(
+                        "unit-tests",
+                        "smg-org-ci-cpu",
+                        NOW - timedelta(minutes=60),
+                        NOW - timedelta(minutes=58),
+                    ),
                 ]
             },
             **NO_ACTIVE_RUNS,
         }
     )
     findings, stats = mod.github_findings(gh, NOW)
-    assert sorted(stats.waits_min) == [50.0, 70.0]  # the CPU job is not counted
+    assert sorted(stats.waits_min) == [50.0, 70.0]  # the CPU jobs are not counted
     assert stats.sampled_runs == 1
     assert [f.check.key for f in findings] == ["queue_wait"]
     assert findings[0].detail.startswith("p50 60 min")
@@ -276,14 +282,23 @@ def test_queued_h100_job_in_old_in_progress_run_is_starved(mod):
                     _job(
                         "e2e-1gpu / run", "1-gpu-h100", NOW - timedelta(minutes=5), status="queued"
                     ),
+                    _job(
+                        "e2e-2gpu / run",
+                        "smg-org-2-gpu-h100",
+                        NOW - timedelta(hours=2),
+                        status="queued",
+                    ),
                 ]
             },
         }
     )
     findings, stats = mod.github_findings(gh, NOW)
-    assert stats.queued_h100 == 2  # both queued H100 jobs are counted
+    assert stats.queued_h100 == 3  # queued H100 jobs of both runner families are counted
     assert stats.active_runs == 1
-    assert [(f.check.key, f.scope) for f in findings] == [("runner_starved", "4-gpu-h100")]
+    assert [(f.check.key, f.scope) for f in findings] == [
+        ("runner_starved", "4-gpu-h100"),
+        ("runner_starved", "smg-org-2-gpu-h100"),
+    ]
     assert "queued 180 min" in findings[0].detail
 
 
@@ -709,9 +724,10 @@ def test_main_dry_run_reports_monitor_blind_when_prometheus_is_down(mod, monkeyp
             {"actions/runs": {"workflow_runs": []}, **NO_ACTIVE_RUNS, **NO_ISSUES}
         ),
     )
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     rc = mod.main(["--dry-run", "--repo", "x/y"])
     assert rc == 1
-    assert "monitor_blind" in capsys.readouterr().out
+    assert "[dry-run] create monitor_blind:" in capsys.readouterr().out
 
 
 def test_npd_unknown_does_not_open_issues(mod):
@@ -722,18 +738,54 @@ def test_npd_unknown_does_not_open_issues(mod):
 # --- failed runner snapshots -------------------------------------------------
 
 
+LEGACY_POOLS = ("1-gpu-h100", "2-gpu-h100", "4-gpu-h100", "k8s-runner-cpu")
+ORGANIZATION_POOLS = (
+    "smg-org-1-gpu-h100",
+    "smg-org-2-gpu-h100",
+    "smg-org-4-gpu-h100",
+    "smg-org-ci-cpu",
+    "smg-org-review",
+)
+ALL_POOLS = (*LEGACY_POOLS, "k8s-runner-review", *ORGANIZATION_POOLS)
+
+
+def _clean_pools(names=ALL_POOLS):
+    return [{"name": name, "failed": 0, "examples": []} for name in names]
+
+
 def _runner_snapshot(pools=None, checked_at=None):
     return json.dumps(
         {
             "checked_at": (checked_at or NOW).isoformat(),
-            "pools": pools
-            if pools is not None
-            else [
-                {"name": name, "failed": 0, "examples": []}
-                for name in ("1-gpu-h100", "2-gpu-h100", "4-gpu-h100", "k8s-runner-cpu")
-            ],
+            "pools": pools if pools is not None else _clean_pools(),
         }
     )
+
+
+def test_snapshot_pools_match_the_trigger_contract(mod):
+    assert mod.RUNNER_POOLS == ALL_POOLS
+    assert mod.ORGANIZATION_RUNNER_POOLS == ORGANIZATION_POOLS
+
+
+def test_snapshot_reports_the_failures_of_its_pools(mod):
+    pools = _clean_pools()
+    pools[1] = {
+        "name": "2-gpu-h100",
+        "failed": 1,
+        "examples": [{"name": "runner-a", "reason": "InvalidPod", "message": "refused"}],
+    }
+    findings, evaluated = mod.runner_failure_findings(_runner_snapshot(pools), NOW)
+    assert [(f.check.key, f.scope) for f in findings] == [("runner_failed", "2-gpu-h100")]
+    assert evaluated == {"runner_failed", "runner_monitor_blind"}
+
+
+def test_organization_pool_failure_is_reported_without_examples(mod):
+    pools = _clean_pools()
+    pools[-1] = {"name": "smg-org-review", "failed": 2, "examples": []}
+    findings, _ = mod.runner_failure_findings(_runner_snapshot(pools), NOW)
+    assert [(f.scope, f.detail) for f in findings] == [
+        ("smg-org-review", "2 Failed runner(s) occupy pool slots")
+    ]
 
 
 def test_failed_runner_snapshot_reports_pool_count_and_error(mod):
@@ -774,14 +826,42 @@ def test_missing_snapshot_does_not_treat_unchecked_pools_as_healthy(mod):
         _runner_snapshot(checked_at=NOW + timedelta(minutes=10)),
         _runner_snapshot(pools=[{"name": "1-gpu-h100", "failed": 0, "examples": []}]),
         _runner_snapshot(
+            pools=[{"name": name, "failed": True, "examples": []} for name in ALL_POOLS]
+        ),
+        _runner_snapshot(pools=_clean_pools(ALL_POOLS[:-1])),
+        _runner_snapshot(pools=_clean_pools((*ALL_POOLS[:-1], ALL_POOLS[0]))),
+        _runner_snapshot(pools=_clean_pools(LEGACY_POOLS)),
+        _runner_snapshot(
             pools=[
-                {"name": name, "failed": True, "examples": []}
-                for name in ("1-gpu-h100", "2-gpu-h100", "4-gpu-h100", "k8s-runner-cpu")
+                *_clean_pools(LEGACY_POOLS[:-1]),
+                {
+                    "name": "k8s-runner-cpu",
+                    "failed": 1,
+                    "examples": [{"name": "r", "reason": "Failed", "message": "evicted"}],
+                },
+            ]
+        ),
+        _runner_snapshot(pools=_clean_pools((*LEGACY_POOLS, "smg-org-review"))),
+        _runner_snapshot(pools=_clean_pools((*ALL_POOLS, "smg-org-runner-cpu"))),
+        _runner_snapshot(
+            pools=[
+                *_clean_pools(ALL_POOLS[:-1]),
+                {
+                    "name": "smg-org-review",
+                    "failed": 1,
+                    "examples": [{"name": "r", "reason": "Failed", "message": "private"}],
+                },
+            ]
+        ),
+        _runner_snapshot(
+            pools=[
+                *_clean_pools(ALL_POOLS[1:]),
+                {"name": "1-gpu-h100", "failed": 1, "examples": []},
             ]
         ),
     ],
 )
-def test_invalid_snapshot_alerts_and_cannot_close_failed_runner_issue(mod, snapshot):
+def test_refused_snapshot_alerts_and_leaves_the_failed_runner_issue_alone(mod, snapshot):
     findings, evaluated = mod.runner_failure_findings(snapshot, NOW)
     assert [f.check.key for f in findings] == ["runner_monitor_blind"]
     assert evaluated == {"runner_monitor_blind"}
@@ -791,10 +871,58 @@ def test_invalid_snapshot_alerts_and_cannot_close_failed_runner_issue(mod, snaps
         NOW - timedelta(hours=5),
         NOW - timedelta(hours=5),
         None,
-        {"1-gpu-h100": NOW - timedelta(hours=5)},
+        {"k8s-runner-cpu": NOW - timedelta(hours=5), "smg-org-review": NOW - timedelta(hours=5)},
     )
     ops = mod.plan_ops([old], mod.group_by_check(findings), NOW, "run", evaluated=evaluated)
-    assert not any(op.kind == "close" and op.number == 99 for op in ops)
+    assert not any(op.number == 99 for op in ops)
+
+
+@pytest.mark.parametrize(
+    ("pools", "code", "expected"),
+    [
+        (LEGACY_POOLS, 1, [("update", 98)]),
+        (None, 0, []),
+        (ALL_POOLS, 0, [("close", 99), ("close", 98)]),
+    ],
+    ids=["old trigger", "no snapshot", "ten-pool trigger"],
+)
+def test_main_closes_runner_issues_only_on_a_ten_pool_snapshot(
+    mod, monkeypatch, pools, code, expected
+):
+    ops = []
+    monkeypatch.setattr(mod, "apply_ops", lambda gh, planned, dry_run: ops.extend(planned))
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    if pools:
+        snapshot = _runner_snapshot(_clean_pools(pools), datetime.now(UTC))
+        monkeypatch.setenv("RUNNER_FAILURES_JSON", snapshot)
+    else:
+        monkeypatch.delenv("RUNNER_FAILURES_JSON", raising=False)
+    first = datetime.now(UTC) - timedelta(hours=5)
+    issue = _issue(mod, 99, "runner_failed", first, first, nodes=["smg-org-review"])
+    blind = _issue(mod, 98, "runner_monitor_blind", first, first, nodes=["runner-status"])
+    disk = _issue(mod, 97, "disk_full", first, first, nodes=["10.0.98.28"])
+    stale = _issue(mod, 96, "stale_queued_runs", first, first)
+    prom = FakeProm({mod.H100_NODES_QUERY: [_sample({"node": "10.0.98.28"}, 8)]})
+    monkeypatch.setattr(mod, "Prom", lambda *a, **k: prom)
+    monkeypatch.setattr(
+        mod,
+        "GitHub",
+        lambda *a, **k: FakeGitHub(
+            {
+                "actions/runs": {"workflow_runs": []},
+                **NO_ACTIVE_RUNS,
+                **NO_ISSUES,
+                "issues?state=open": [issue, blind, disk, stale],
+            }
+        ),
+    )
+    assert mod.main(["--dry-run", "--repo", "x/y"]) == code
+    planned = [(op.kind, op.number) for op in ops]
+    # A refused snapshot updates the open blind issue, a missing one touches neither issue,
+    # and only a ten-pool snapshot closes them. The runner checks join the checks that ran:
+    # the disk issue (a Prometheus check that found 10.0.98.28 clear) and the queue issue
+    # (always evaluated) close in every case, and nothing else is planned.
+    assert planned == [*expected, ("close", 97), ("close", 96)]
 
 
 @pytest.mark.parametrize("github_summary", [False, True])
