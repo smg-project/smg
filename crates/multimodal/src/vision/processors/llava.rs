@@ -9,7 +9,7 @@ use serde_json::Value;
 use super::qwen_vl_base::pixel_norm;
 use crate::{
     buffer_pool,
-    encoder_inputs::{EncoderDtype, EncoderInput, PixelNorm},
+    encoder_inputs::{f32_to_f16_bits, EncoderDtype, EncoderInput, PixelNorm},
     pixel_convert::{F16FormulaVerdict, PatchFormula, PatchGrid, StripWriter, WireWriter},
     vision::{
         preprocessor_config::PreProcessorConfig,
@@ -52,6 +52,7 @@ struct WireRoadCounts {
     formula_planes: usize,
     f16_planes: usize,
     f32_planes: usize,
+    striped_tail_pixels: usize,
     direct: usize,
     u16_table: usize,
     next_table: usize,
@@ -66,6 +67,7 @@ thread_local! {
             formula_planes: 0,
             f16_planes: 0,
             f32_planes: 0,
+            striped_tail_pixels: 0,
             direct: 0,
             u16_table: 0,
             next_table: 0,
@@ -696,52 +698,6 @@ impl LlavaProcessor {
         Ok(())
     }
 
-    /// Writes each image's `[3, h, w]` planes into `wire` through stack-strip
-    /// channel splitting and `writer`, out of line from the `bfloat16` roads.
-    #[inline(never)]
-    fn write_wire_images_striped<W: StripWriter>(
-        &self,
-        images: &[&DynamicImage],
-        first: Cow<'_, DynamicImage>,
-        (w, h): (u32, u32),
-        wire: &mut [u8],
-        image_bytes: usize,
-        writer: &W,
-    ) -> Result<(), TransformError> {
-        let splitter = RgbSplitter::detect();
-        let mut scratch = [[0u8; PLANES_STRIP_PIXELS]; 3];
-        let mut first = Some(first);
-        let mut slots = wire.chunks_exact_mut(image_bytes.max(1));
-        for image in images {
-            let prepared = match first.take() {
-                Some(prepared) => prepared,
-                None => self.prepared_image(image)?,
-            };
-            let (pw, ph) = prepared.dimensions();
-            if (pw, ph) != (w, h) {
-                return Err(TransformError::InvalidShape {
-                    expected: format!("[3, {h}, {w}]"),
-                    actual: vec![3, ph as usize, pw as usize],
-                });
-            }
-            if image_bytes > 0 {
-                if let Some(slot) = slots.next() {
-                    #[cfg(test)]
-                    record_wire_road(|c| {
-                        if writer.element_size() == 2 {
-                            c.f16_planes += 1;
-                        } else {
-                            c.f32_planes += 1;
-                        }
-                    });
-                    let (_, _, raw) = rgb_bytes(&prepared);
-                    write_rgb_planes_striped(slot, &raw, splitter, &mut scratch, writer);
-                }
-            }
-        }
-        Ok(())
-    }
-
     #[inline(never)]
     fn write_wire_images_by_table(
         &self,
@@ -753,54 +709,80 @@ impl LlavaProcessor {
         dtype: EncoderDtype,
     ) -> Result<(), TransformError> {
         let image_pixels = (w as usize).saturating_mul(h as usize);
-        if dtype == EncoderDtype::BFloat16 && image_pixels >= FORMULA_PLANES_MIN_PIXELS {
-            if let Some(formula) = &self.transforms.patch_formula {
-                return self.write_wire_images_by_formula_planes(
+        match dtype {
+            EncoderDtype::BFloat16 => {
+                if image_pixels >= FORMULA_PLANES_MIN_PIXELS {
+                    if let Some(formula) = &self.transforms.patch_formula {
+                        return self.write_wire_images_by_formula_planes(
+                            images,
+                            first,
+                            (w, h),
+                            wire,
+                            image_bytes,
+                            formula,
+                        );
+                    }
+                }
+                if images.len().saturating_mul(image_pixels) <= DIRECT_BF16_MAX_PIXELS {
+                    return self.write_wire_images_direct(
+                        images,
+                        first,
+                        (w, h),
+                        wire,
+                        image_bytes,
+                        dtype,
+                    );
+                }
+            }
+            EncoderDtype::Float16 => {
+                if image_pixels >= F16_STRIPED_PLANES_MIN_PIXELS {
+                    if let Some(formula) = self.transforms.f16_formula.formula() {
+                        return striped_planes::write_wire_images_striped(
+                            self,
+                            images,
+                            first,
+                            (w, h),
+                            wire,
+                            image_bytes,
+                            &formula,
+                        );
+                    }
+                }
+                if images.len().saturating_mul(image_pixels) <= DIRECT_F16_MAX_PIXELS {
+                    return self.write_wire_images_direct(
+                        images,
+                        first,
+                        (w, h),
+                        wire,
+                        image_bytes,
+                        dtype,
+                    );
+                }
+            }
+            EncoderDtype::Float32 => {
+                if image_pixels >= F32_STRIPED_PLANES_MIN_PIXELS {
+                    if let Some(writer) = &self.transforms.f32_writer {
+                        return striped_planes::write_wire_images_striped(
+                            self,
+                            images,
+                            first,
+                            (w, h),
+                            wire,
+                            image_bytes,
+                            writer.as_ref(),
+                        );
+                    }
+                }
+                return self.write_wire_images_direct(
                     images,
                     first,
                     (w, h),
                     wire,
                     image_bytes,
-                    formula,
+                    dtype,
                 );
             }
-        }
-        match dtype {
-            EncoderDtype::Float16 if image_pixels >= F16_STRIPED_PLANES_MIN_PIXELS => {
-                if let Some(formula) = self.transforms.f16_formula.formula() {
-                    return self.write_wire_images_striped(
-                        images,
-                        first,
-                        (w, h),
-                        wire,
-                        image_bytes,
-                        &formula,
-                    );
-                }
-            }
-            EncoderDtype::Float32 if image_pixels >= F32_STRIPED_PLANES_MIN_PIXELS => {
-                if let Some(writer) = &self.transforms.f32_writer {
-                    return self.write_wire_images_striped(
-                        images,
-                        first,
-                        (w, h),
-                        wire,
-                        image_bytes,
-                        writer.as_ref(),
-                    );
-                }
-            }
-            _ => {}
-        }
-        let total_pixels = images.len().saturating_mul(image_pixels);
-        let direct = match dtype {
-            EncoderDtype::Float32 => true,
-            EncoderDtype::BFloat16 => total_pixels <= DIRECT_BF16_MAX_PIXELS,
-            EncoderDtype::Float16 => total_pixels <= DIRECT_F16_MAX_PIXELS,
-            EncoderDtype::Uint8 => false,
-        };
-        if direct {
-            return self.write_wire_images_direct(images, first, (w, h), wire, image_bytes, dtype);
+            EncoderDtype::Uint8 => {}
         }
         let mut tables = [[0u16; 256]; 3];
         if !WireWriter::fill_u16_table(&mut tables, &self.transforms.table, dtype) {
@@ -1172,9 +1154,12 @@ impl LlavaNextProcessor {
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         let transforms = &self.base.transforms;
         let samples = self.samples(images)?;
-        let (wire, shape) = batch_patches_by_planes(&samples.per_image, writer, |sample| {
-            self.patch_pixels(sample)
-        })?;
+        let (wire, shape) = striped_planes::batch_patches_by_planes(
+            &samples.per_image,
+            writer,
+            &transforms.table,
+            |sample| self.patch_pixels(sample),
+        )?;
         let norm = PixelNorm {
             channel_block: shape[3] * shape[4],
             ..transforms.norm
@@ -1665,97 +1650,197 @@ fn f32_planes_writer(norm: &PixelNorm) -> Option<Arc<WireWriter>> {
     }
 }
 
-/// Splits interleaved RGB `raw` in stack-resident strips and writes three
-/// contiguous planes into `dst` through `writer`.
-fn write_rgb_planes_striped<W: StripWriter>(
-    dst: &mut [u8],
-    raw: &[u8],
-    splitter: RgbSplitter,
-    scratch: &mut [[u8; PLANES_STRIP_PIXELS]; 3],
-    writer: &W,
-) {
-    let pixels = raw.len() / 3;
-    let elem = writer.element_size();
-    let plane_bytes = pixels * elem;
-    debug_assert_eq!(raw.len(), pixels * 3);
-    debug_assert_eq!(dst.len(), 3 * plane_bytes);
-    if pixels == 0 {
-        return;
-    }
-    let (r_plane, rest) = dst.split_at_mut(plane_bytes);
-    let (g_plane, b_plane) = rest.split_at_mut(plane_bytes);
-    let [r_buf, g_buf, b_buf] = scratch;
-    let strip_rgb = PLANES_STRIP_PIXELS * 3;
-    let strip_out = PLANES_STRIP_PIXELS * elem;
-    for (((rgb, r_out), g_out), b_out) in raw
-        .chunks(strip_rgb)
-        .zip(r_plane.chunks_mut(strip_out))
-        .zip(g_plane.chunks_mut(strip_out))
-        .zip(b_plane.chunks_mut(strip_out))
-    {
-        let n = rgb.len() / 3;
-        splitter.split(rgb, &mut r_buf[..n], &mut g_buf[..n], &mut b_buf[..n]);
-        writer.write_run(r_out, &r_buf[..n], 0);
-        writer.write_run(g_out, &g_buf[..n], 1);
-        writer.write_run(b_out, &b_buf[..n], 2);
-    }
-}
-
-/// [`batch_patches_into_wire`] written through stack-strip channel splitting
-/// and `writer`, preserving patch preparation and wire reservation order.
-fn batch_patches_by_planes<'a, W: StripWriter>(
-    samples_per_image: &'a [Vec<DynamicImage>],
-    writer: &W,
-    mut pixels: impl FnMut(&'a DynamicImage) -> Cow<'a, DynamicImage>,
-) -> Result<(Vec<u8>, [usize; 5]), TransformError> {
-    let num_images = samples_per_image.len();
-    let max_patches = samples_per_image.iter().map(Vec::len).max().unwrap_or(0);
-    let mut first = samples_per_image.iter().flatten().next().map(&mut pixels);
-    let Some((w, h)) = first.as_ref().map(|patch| patch.dimensions()) else {
-        return Err(TransformError::EmptyBatch);
+/// Submodule isolating striped `float16`/`float32` plane writers in their own
+/// codegen unit so `LlavaProcessor::write_batch_wire` keeps its default-profile
+/// inlining layout.
+mod striped_planes {
+    use super::{
+        batch_len, buffer_pool, f32_to_f16_bits, rgb_bytes, Cow, DynamicImage, GenericImageView,
+        LlavaProcessor, RgbSplitter, StripWriter, TransformError, PLANES_STRIP_PIXELS,
     };
-    let shape = [num_images, max_patches, 3, h as usize, w as usize];
-    let elem = writer.element_size();
-    let len = batch_len(&shape, elem, "LLaVA-NeXT patch output")?;
-    let patch_bytes = 3 * h as usize * w as usize * elem;
-    let mut wire = buffer_pool::try_take(len).map_err(|error| {
-        TransformError::ReserveRefused(format!("cannot reserve LLaVA-NeXT patch output: {error}"))
-    })?;
-    let splitter = RgbSplitter::detect();
-    let mut scratch = [[0u8; PLANES_STRIP_PIXELS]; 3];
-    let mut patches = wire.chunks_exact_mut(patch_bytes.max(1));
-    for samples in samples_per_image {
-        for sample in samples {
-            let patch = first.take().unwrap_or_else(|| pixels(sample));
-            let (patch_w, patch_h) = patch.dimensions();
-            if (patch_w, patch_h) != (w, h) {
+
+    /// Writes each image's `[3, h, w]` planes into `wire` through stack-strip
+    /// channel splitting and `writer`, out of line from the `bfloat16` roads.
+    #[inline(never)]
+    pub(super) fn write_wire_images_striped<W: StripWriter>(
+        processor: &LlavaProcessor,
+        images: &[&DynamicImage],
+        first: Cow<'_, DynamicImage>,
+        (w, h): (u32, u32),
+        wire: &mut [u8],
+        image_bytes: usize,
+        writer: &W,
+    ) -> Result<(), TransformError> {
+        let splitter = RgbSplitter::detect();
+        let mut scratch = [[0u8; PLANES_STRIP_PIXELS]; 3];
+        let mut first = Some(first);
+        let mut slots = wire.chunks_exact_mut(image_bytes.max(1));
+        for image in images {
+            let prepared = match first.take() {
+                Some(prepared) => prepared,
+                None => processor.prepared_image(image)?,
+            };
+            let (pw, ph) = prepared.dimensions();
+            if (pw, ph) != (w, h) {
                 return Err(TransformError::InvalidShape {
                     expected: format!("[3, {h}, {w}]"),
-                    actual: vec![3, patch_h as usize, patch_w as usize],
+                    actual: vec![3, ph as usize, pw as usize],
                 });
             }
-            if patch_bytes > 0 {
-                if let Some(slot) = patches.next() {
+            if image_bytes > 0 {
+                if let Some(slot) = slots.next() {
                     #[cfg(test)]
-                    record_wire_road(|c| {
-                        if elem == 2 {
+                    super::record_wire_road(|c| {
+                        if writer.element_size() == 2 {
                             c.f16_planes += 1;
                         } else {
                             c.f32_planes += 1;
                         }
                     });
-                    let (_, _, raw) = rgb_bytes(&patch);
-                    write_rgb_planes_striped(slot, &raw, splitter, &mut scratch, writer);
+                    let (_, _, raw) = rgb_bytes(&prepared);
+                    write_rgb_planes_striped(
+                        slot,
+                        &raw,
+                        splitter,
+                        &mut scratch,
+                        writer,
+                        &processor.transforms.table,
+                    );
                 }
             }
         }
-        if patch_bytes > 0 {
-            for slot in patches.by_ref().take(max_patches - samples.len()) {
-                slot.fill(0);
+        Ok(())
+    }
+
+    /// Splits interleaved RGB `raw` in stack-resident 16-pixel-aligned strips
+    /// through `writer`, writing any `1..=15` leftover pixels directly from
+    /// `table` with plain indexed stores so no profile calls into a tail zip.
+    pub(super) fn write_rgb_planes_striped<W: StripWriter>(
+        dst: &mut [u8],
+        raw: &[u8],
+        splitter: RgbSplitter,
+        scratch: &mut [[u8; PLANES_STRIP_PIXELS]; 3],
+        writer: &W,
+        table: &[[f32; 256]; 3],
+    ) {
+        let pixels = raw.len() / 3;
+        let elem = writer.element_size();
+        let plane_bytes = pixels * elem;
+        debug_assert_eq!(raw.len(), pixels * 3);
+        debug_assert_eq!(dst.len(), 3 * plane_bytes);
+        if pixels == 0 {
+            return;
+        }
+        let (r_plane, rest) = dst.split_at_mut(plane_bytes);
+        let (g_plane, b_plane) = rest.split_at_mut(plane_bytes);
+        let [r_buf, g_buf, b_buf] = scratch;
+        let vec_pixels = pixels & !15;
+        let mut offset = 0;
+        while offset < vec_pixels {
+            let n = (vec_pixels - offset).min(PLANES_STRIP_PIXELS);
+            let rgb_start = offset * 3;
+            let out_start = offset * elem;
+            let out_end = out_start + n * elem;
+            splitter.split(
+                &raw[rgb_start..rgb_start + n * 3],
+                &mut r_buf[..n],
+                &mut g_buf[..n],
+                &mut b_buf[..n],
+            );
+            writer.write_run(&mut r_plane[out_start..out_end], &r_buf[..n], 0);
+            writer.write_run(&mut g_plane[out_start..out_end], &g_buf[..n], 1);
+            writer.write_run(&mut b_plane[out_start..out_end], &b_buf[..n], 2);
+            offset += n;
+        }
+        let tail_pixels = pixels - vec_pixels;
+        if tail_pixels > 0 {
+            #[cfg(test)]
+            super::record_wire_road(|c| c.striped_tail_pixels += tail_pixels);
+            let (tail_rgb, _) = raw[vec_pixels * 3..].as_chunks::<3>();
+            let out_off = vec_pixels * elem;
+            if elem == 4 {
+                let (r_t, _) = r_plane[out_off..].as_chunks_mut::<4>();
+                let (g_t, _) = g_plane[out_off..].as_chunks_mut::<4>();
+                let (b_t, _) = b_plane[out_off..].as_chunks_mut::<4>();
+                for i in 0..tail_pixels {
+                    let p = tail_rgb[i];
+                    r_t[i] = table[0][usize::from(p[0])].to_le_bytes();
+                    g_t[i] = table[1][usize::from(p[1])].to_le_bytes();
+                    b_t[i] = table[2][usize::from(p[2])].to_le_bytes();
+                }
+            } else {
+                let (r_t, _) = r_plane[out_off..].as_chunks_mut::<2>();
+                let (g_t, _) = g_plane[out_off..].as_chunks_mut::<2>();
+                let (b_t, _) = b_plane[out_off..].as_chunks_mut::<2>();
+                for i in 0..tail_pixels {
+                    let p = tail_rgb[i];
+                    r_t[i] = f32_to_f16_bits(table[0][usize::from(p[0])]).to_le_bytes();
+                    g_t[i] = f32_to_f16_bits(table[1][usize::from(p[1])]).to_le_bytes();
+                    b_t[i] = f32_to_f16_bits(table[2][usize::from(p[2])]).to_le_bytes();
+                }
             }
         }
     }
-    Ok((wire, shape))
+
+    /// [`super::batch_patches_into_wire`] written through stack-strip splitting
+    /// and `writer`, preserving patch preparation and wire reservation order.
+    pub(super) fn batch_patches_by_planes<'a, W: StripWriter>(
+        samples_per_image: &'a [Vec<DynamicImage>],
+        writer: &W,
+        table: &[[f32; 256]; 3],
+        mut pixels: impl FnMut(&'a DynamicImage) -> Cow<'a, DynamicImage>,
+    ) -> Result<(Vec<u8>, [usize; 5]), TransformError> {
+        let num_images = samples_per_image.len();
+        let max_patches = samples_per_image.iter().map(Vec::len).max().unwrap_or(0);
+        let mut first = samples_per_image.iter().flatten().next().map(&mut pixels);
+        let Some((w, h)) = first.as_ref().map(|patch| patch.dimensions()) else {
+            return Err(TransformError::EmptyBatch);
+        };
+        let shape = [num_images, max_patches, 3, h as usize, w as usize];
+        let elem = writer.element_size();
+        let len = batch_len(&shape, elem, "LLaVA-NeXT patch output")?;
+        let patch_bytes = 3 * h as usize * w as usize * elem;
+        let mut wire = buffer_pool::try_take(len).map_err(|error| {
+            TransformError::ReserveRefused(format!(
+                "cannot reserve LLaVA-NeXT patch output: {error}"
+            ))
+        })?;
+        let splitter = RgbSplitter::detect();
+        let mut scratch = [[0u8; PLANES_STRIP_PIXELS]; 3];
+        let mut patches = wire.chunks_exact_mut(patch_bytes.max(1));
+        for samples in samples_per_image {
+            for sample in samples {
+                let patch = first.take().unwrap_or_else(|| pixels(sample));
+                let (patch_w, patch_h) = patch.dimensions();
+                if (patch_w, patch_h) != (w, h) {
+                    return Err(TransformError::InvalidShape {
+                        expected: format!("[3, {h}, {w}]"),
+                        actual: vec![3, patch_h as usize, patch_w as usize],
+                    });
+                }
+                if patch_bytes > 0 {
+                    if let Some(slot) = patches.next() {
+                        #[cfg(test)]
+                        super::record_wire_road(|c| {
+                            if elem == 2 {
+                                c.f16_planes += 1;
+                            } else {
+                                c.f32_planes += 1;
+                            }
+                        });
+                        let (_, _, raw) = rgb_bytes(&patch);
+                        write_rgb_planes_striped(slot, &raw, splitter, &mut scratch, writer, table);
+                    }
+                }
+            }
+            if patch_bytes > 0 {
+                for slot in patches.by_ref().take(max_patches - samples.len()) {
+                    slot.fill(0);
+                }
+            }
+        }
+        Ok((wire, shape))
+    }
 }
 
 fn batch_patches_by_formula<'a>(
@@ -4802,14 +4887,34 @@ mod tests {
             if let Some(f16) = proc.transforms.f16_formula.formula() {
                 let mut got = vec![0xA5u8; pixels * 3 * 2];
                 let mut want = vec![0x5Au8; pixels * 3 * 2];
-                write_rgb_planes_striped(&mut got, &raw, splitter, &mut scratch, &f16);
+                let _ = take_wire_road_counts();
+                striped_planes::write_rgb_planes_striped(
+                    &mut got,
+                    &raw,
+                    splitter,
+                    &mut scratch,
+                    &f16,
+                    &proc.transforms.table,
+                );
+                let c = take_wire_road_counts();
+                assert_eq!(c.striped_tail_pixels, pixels & 15, "f16 tail at {pixels}");
                 WireWriter::write_u16_planes(&mut want, rgb, &f16_tables);
                 assert_eq!(got, want, "f16 striped mismatch at {pixels} pixels");
             }
             if let Some(f32w) = &proc.transforms.f32_writer {
                 let mut got = vec![0xA5u8; pixels * 3 * 4];
                 let mut want = vec![0x5Au8; pixels * 3 * 4];
-                write_rgb_planes_striped(&mut got, &raw, splitter, &mut scratch, f32w.as_ref());
+                let _ = take_wire_road_counts();
+                striped_planes::write_rgb_planes_striped(
+                    &mut got,
+                    &raw,
+                    splitter,
+                    &mut scratch,
+                    f32w.as_ref(),
+                    &proc.transforms.table,
+                );
+                let c = take_wire_road_counts();
+                assert_eq!(c.striped_tail_pixels, pixels & 15, "f32 tail at {pixels}");
                 assert!(WireWriter::write_planes_from_table(
                     &mut want,
                     rgb,
@@ -4817,6 +4922,59 @@ mod tests {
                     EncoderDtype::Float32
                 ));
                 assert_eq!(got, want, "f32 striped mismatch at {pixels} pixels");
+            }
+        }
+
+        // Pin tail-road counts through public `preprocess_wire` on 128/129/135 f32 and 16/17/23 f16.
+        let pass = LlavaProcessor::new().with_preprocessor_config(&PreProcessorConfig {
+            do_resize: Some(false),
+            do_center_crop: Some(false),
+            ..Default::default()
+        });
+        if pass.transforms.f32_writer.is_some() {
+            for (w, expect_tail) in [(128u32, 0usize), (129, 1), (135, 7)] {
+                let img = lcg_rgb_image(w, 1, w + 7);
+                let _ = take_wire_road_counts();
+                let got = pass
+                    .preprocess_wire(&[&img], EncoderDtype::Float32)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float32)
+                    .unwrap();
+                let c = take_wire_road_counts();
+                assert_eq!(c.f32_planes, 1, "{w}x1 f32: {c:?}");
+                assert_eq!(c.striped_tail_pixels, expect_tail, "{w}x1 f32 tail: {c:?}");
+                let want = pass
+                    .preprocess(&[&img])
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float32)
+                    .unwrap();
+                assert!(got == want, "{w}x1 f32 bytes");
+            }
+        }
+        if pass.transforms.f16_formula.formula().is_some() {
+            for (w, expect_tail) in [(16u32, 0usize), (17, 1), (23, 7)] {
+                let img = lcg_rgb_image(w, 1, w + 11);
+                let _ = take_wire_road_counts();
+                let got = pass
+                    .preprocess_wire(&[&img], EncoderDtype::Float16)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float16)
+                    .unwrap();
+                let c = take_wire_road_counts();
+                assert_eq!(c.f16_planes, 1, "{w}x1 f16: {c:?}");
+                assert_eq!(c.striped_tail_pixels, expect_tail, "{w}x1 f16 tail: {c:?}");
+                let want = pass
+                    .preprocess(&[&img])
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float16)
+                    .unwrap();
+                assert!(got == want, "{w}x1 f16 bytes");
             }
         }
 
