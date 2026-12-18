@@ -3695,10 +3695,10 @@ fn unpairable(
     ))
 }
 
-/// A pair's admission as Grand Central reads it of this gateway, a
-/// worker at a time and live: a prefill's capacity by the request's prefill
-/// admission, where its route set one, and a decode's room by its gate
-/// ([`pd_admission::has_free_room`]).
+/// A pair's admission as Grand Central reads it of this gateway, live: a
+/// prefill's capacity by the request's prefill admission, where its route set
+/// one, and a decode's room by its gate ([`pd_admission::has_free_room`]). A
+/// side with no active gate is answered whole by [`PairAdmission::open_sides`].
 struct PairGates<'a> {
     prefills: &'a [Arc<dyn Worker>],
     decodes: &'a [Arc<dyn Worker>],
@@ -3729,6 +3729,13 @@ impl PairAdmission for PairGates<'_> {
         self.decodes
             .get(decode)
             .is_some_and(|worker| pd_admission::has_free_room(worker.as_ref()))
+    }
+
+    // Each side reported open agrees with every place it skips: `has_capacity`
+    // is true when `capacity` is `None`, and `has_free_room` is true for every
+    // decode while PD admission is disabled (`admission_window` returns `None`).
+    fn open_sides(&self) -> (bool, bool) {
+        (self.capacity.is_none(), pd_admission::is_disabled())
     }
 }
 
@@ -3761,6 +3768,10 @@ impl PairAdmission for ClaimedGates<'_> {
             .get(decode)
             .is_some_and(|worker| self.claimed.counts(worker))
             || self.gates.has_room(decode)
+    }
+
+    fn open_sides(&self) -> (bool, bool) {
+        self.gates.open_sides()
     }
 }
 
@@ -5238,3 +5249,7 @@ mod unknown_profile;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/common/placement/tried_workers.rs"]
 mod tried_workers;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/common/placement/open_sides.rs"]
+mod open_sides;
