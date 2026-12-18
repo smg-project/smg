@@ -79,7 +79,10 @@ fn hostile_and_mismatched_video_clips_refuse_without_buffer_or_weight_allocation
     let good = pattern_rgb(64, 48, 1);
     let other = pattern_rgb(48, 32, 2);
 
-    // `EmptyBatch` is a unit error variant with no message String, so 0 B is exact.
+    // `EmptyBatch` is a unit error variant with no message String, so 0 B is exact
+    // once a first call has warmed the clip byte limit's `OnceLock` (reading a set
+    // `SMG_VIDEO_MAX_DECODED_BYTES` allocates its value String on first use).
+    drop(proc.preprocess_video_rgb(&[], &clip));
     let (empty_res, empty_bytes, _) = counted(|| proc.preprocess_video_rgb(&[], &clip));
     assert!(
         matches!(empty_res, Err(TransformError::EmptyBatch)),
