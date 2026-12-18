@@ -30,7 +30,7 @@ fn a_limit_without_a_reader_is_refused_at_the_profiles_field() {
         Some(SpecError::BadField {
             path: "profiles.random.sent_ttl_ms".into(),
             value: "71".into(),
-            reason: "a limit any stage of this profile reads",
+            reason: "a limit a stage of this profile or a bound admission load limit reads",
         })
     );
 }
@@ -61,7 +61,7 @@ fn a_report_delay_without_a_reader_is_refused_at_the_profiles_field() {
         Some(SpecError::BadField {
             path: "profiles.random.sent_report_delay_ms".into(),
             value: "71".into(),
-            reason: "a delay any stage of this profile reads",
+            reason: "a delay a stage of this profile or a bound admission load limit reads",
         })
     );
 }
