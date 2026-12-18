@@ -636,5 +636,8 @@ async fn earlier_observation_failure_is_not_erased_by_a_later_mismatch() {
         "503 followed by valid mismatch must fail observation, got: {err:#}"
     );
     let text = format!("{err:#}");
+    assert!(text.contains("a `/workers` read failed:"), "{text}");
     assert!(text.contains("HTTP 503"), "{text}");
+    assert!(text.contains("it last listed:"), "{text}");
+    assert!(text.contains("\"id\":\"wid-b\""), "{text}");
 }

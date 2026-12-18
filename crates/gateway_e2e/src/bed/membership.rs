@@ -261,8 +261,10 @@ impl Bed {
         }
         self.all_alive()?;
         if let Some(detail) = last_failed {
+            let listed =
+                last_observed.map_or_else(String::new, |row| format!("; it last listed: {row}"));
             bail!(
-                "{expired}; it last listed: {detail}\n{}",
+                "{expired}; a `/workers` read failed: {detail}{listed}\n{}",
                 self.program_tails()
             );
         }
