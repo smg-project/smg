@@ -933,6 +933,70 @@ CONTINUED = {
         },
         [],
     ),
+    "its lines respelled as the next block's, which moves unchanged, one only respaced": (
+        {
+            "src/a.rs": joined(
+                "// a\n/* Set up */\n/* c */\n", "fn a() {}\n", "// Setup\n", letters("cdefg"), FN
+            ),
+            "src/b.rs": "fn keep() {}\n",
+        },
+        {
+            "src/a.rs": joined("// a\n// Set up\n// c\n", "fn a() {}\n"),
+            "src/b.rs": joined("fn keep() {}\n", "// Setup\n", letters("cdefg"), FN),
+        },
+        [],
+    ),
+    "two blocks moved and edited to three files, the longest new one fitting only the longer": (
+        {
+            "src/a.rs": joined("fn keep() {}\n", letters("a_b_c_defghijkl").replace(" _", ""), FN),
+            "src/b.rs": joined("fn keep() {}\n", letters("abcdefg"), "fn b() {}\n"),
+        },
+        {
+            "src/a.rs": "fn keep() {}\n",
+            "src/b.rs": "fn keep() {}\n",
+            "src/c.rs": joined(letters("abcdef"), FN),
+            "src/d.rs": joined(letters("ghijkl"), FN),
+            "src/e.rs": joined(letters("a_b_c_de").replace(" _", ""), FN),
+        },
+        [],
+    ),
+    "a block under its cap reordered, its moved lines copied from a longer block made longer": (
+        {
+            "src/a.rs": joined(letters("abcde"), FN),
+            "src/b.rs": joined("fn keep() {}\n", letters("abfghij"), "fn b() {}\n"),
+        },
+        {
+            "src/a.rs": joined(letters("cdeab"), FN),
+            "src/b.rs": joined("fn keep() {}\n", letters("fghijk"), "fn b() {}\n"),
+            "src/c.rs": joined(letters("ab"), "fn c() {}\n"),
+        },
+        [("src/b.rs", 2, 6, 5)],
+    ),
+    "a short block moved from a removed block, its words also in one reworded at its length": (
+        {
+            "src/a.rs": joined(letters("abcdef"), FN),
+            "src/b.rs": joined("fn keep() {}\n", letters("efg"), "fn b() {}\n"),
+        },
+        {
+            "src/a.rs": joined(letters("abcdxy"), FN),
+            "src/b.rs": "fn keep() {}\n",
+            "src/c.rs": joined(letters("ef"), "fn b() {}\n"),
+        },
+        [],
+    ),
+    "two short blocks copied from the spare of two blocks made longer, the first fits one only": (
+        {
+            "src/a.rs": joined(letters("abcdefghij"), FN),
+            "src/b.rs": joined("fn keep() {}\n", letters("abklmno"), "fn b() {}\n"),
+        },
+        {
+            "src/a.rs": joined(letters("efghij"), FN),
+            "src/b.rs": joined("fn keep() {}\n", letters("klmnop"), "fn b() {}\n"),
+            "src/c.rs": joined(letters("abcd"), "fn c() {}\n"),
+            "src/d.rs": joined(letters("abc"), "fn d() {}\n"),
+        },
+        [("src/b.rs", 2, 6, 5)],
+    ),
 }
 
 
