@@ -232,6 +232,71 @@ fn lookup_baseline(
         .find(|r| r.fixture == name && r.skip == skip)
 }
 
+fn baseline_mismatch_report(
+    kind: BaselineKind,
+    f: &VocabFixture,
+    skip: bool,
+    rows: &[(Vec<u32>, Vec<u32>)],
+    got: (usize, (u64, u64), &[u64]),
+    rec: &RecordedBaseline,
+) -> Option<String> {
+    let (got_rows, got_digest, got_blocks) = got;
+    if got_rows == rec.rows && got_digest == rec.digest && got_blocks == rec.blocks {
+        return None;
+    }
+    let regen_cmd = "cargo test -p llm-tokenizer --test odd_piece_streams -- --ignored --nocapture diagnose_main_baseline_digests";
+    if let Some(bad_block) = got_blocks
+        .iter()
+        .zip(rec.blocks.iter())
+        .position(|(a, b)| a != b)
+    {
+        let start = bad_block * CHECKPOINT_BLOCK;
+        let end = ((bad_block + 1) * CHECKPOINT_BLOCK).min(rows.len());
+        let twin_hint = f
+            .window_twin
+            .as_ref()
+            .filter(|_| start < end)
+            .and_then(|twin| {
+                rows[start..end].iter().enumerate().find_map(|(off, (seed, ids))| {
+                    let mut a = BlockDigestTracker::new();
+                    let mut b = BlockDigestTracker::new();
+                    let (_, sa, ma, wa) = observe_stream(&f.tok, seed, ids, skip, false, Some(&mut a));
+                    let (_, sb, mb, wb) = observe_stream(twin, seed, ids, skip, false, Some(&mut b));
+                    (a.finish().1 != b.finish().1).then(|| {
+                        format!(
+                            " first twin diff at row {} seed={seed:?} ids={ids:?} head=({sa:?},mm={ma},w={wa:?}) twin=({sb:?},mm={mb},w={wb:?});",
+                            start + off
+                        )
+                    })
+                })
+            })
+            .unwrap_or_default();
+        return Some(format!(
+            "[{} {} skip={skip}] baseline digest drifted from main (66a5ed7bd) at block {bad_block} (rows {start}..{end});{twin_hint} run `ODD_PIECE_DUMP_BLOCK=\"{}:{}:{skip}:{bad_block}\" {regen_cmd}`",
+            kind.label(),
+            f.name,
+            kind.label(),
+            f.name,
+        ));
+    }
+    if got_rows != rec.rows || got_blocks.len() != rec.blocks.len() {
+        return Some(format!(
+            "[{} {} skip={skip}] baseline row/block count moved (rows {got_rows} vs {}, blocks {} vs {}); regenerate with `{regen_cmd}`",
+            kind.label(),
+            f.name,
+            rec.rows,
+            got_blocks.len(),
+            rec.blocks.len(),
+        ));
+    }
+    Some(format!(
+        "[{} {} skip={skip}] aggregate digest moved ({got_digest:?} != {:?}), no block moved: recorded tables are inconsistent; regenerate with `{regen_cmd}`",
+        kind.label(),
+        f.name,
+        rec.digest,
+    ))
+}
+
 fn verify_baseline(
     kind: BaselineKind,
     f: &VocabFixture,
@@ -241,49 +306,15 @@ fn verify_baseline(
 ) {
     let (got_rows, got_digest, got_blocks) = tracker.finish();
     let rec = lookup_baseline(kind, f.name, skip).expect("missing recorded main baseline");
-    if got_rows == rec.rows && got_digest == rec.digest && got_blocks.as_slice() == rec.blocks {
-        return;
-    }
-    let bad_block = got_blocks
-        .iter()
-        .zip(rec.blocks.iter())
-        .position(|(a, b)| a != b)
-        .unwrap_or_else(|| got_blocks.len().min(rec.blocks.len()));
-    let start = bad_block * CHECKPOINT_BLOCK;
-    let end = ((bad_block + 1) * CHECKPOINT_BLOCK).min(rows.len());
-    let twin_hint = f.window_twin.as_ref().and_then(|twin| {
-        rows[start..end].iter().enumerate().find_map(|(off, (seed, ids))| {
-            let mut a = BlockDigestTracker::new();
-            let mut b = BlockDigestTracker::new();
-            let (_, sa, ma, wa) = observe_stream(&f.tok, seed, ids, skip, false, Some(&mut a));
-            let (_, sb, mb, wb) = observe_stream(twin, seed, ids, skip, false, Some(&mut b));
-            (a.finish().1 != b.finish().1).then(|| {
-                format!(
-                    " first twin diff at row {} seed={seed:?} ids={ids:?} head=({sa:?},mm={ma},w={wa:?}) twin=({sb:?},mm={mb},w={wb:?});",
-                    start + off
-                )
-            })
-        })
-    });
-    let hint = twin_hint.unwrap_or_default();
-    assert_eq!(
-        (got_rows, got_digest),
-        (rec.rows, rec.digest),
-        "[{} {} skip={skip}] baseline digest drifted from main (66a5ed7bd) at block {bad_block} (rows {start}..{end});{hint} run `ODD_PIECE_DUMP_BLOCK=\"{}:{}:{skip}:{bad_block}\" cargo test -p llm-tokenizer --test odd_piece_streams -- --ignored --nocapture diagnose_main_baseline_digests`",
-        kind.label(),
-        f.name,
-        kind.label(),
-        f.name,
+    let report = baseline_mismatch_report(
+        kind,
+        f,
+        skip,
+        rows,
+        (got_rows, got_digest, got_blocks.as_slice()),
+        rec,
     );
-    assert_eq!(
-        got_blocks.as_slice(),
-        rec.blocks,
-        "[{} {} skip={skip}] checkpoint block {bad_block} (rows {start}..{end}) drifted; run `ODD_PIECE_DUMP_BLOCK=\"{}:{}:{skip}:{bad_block}\" cargo test -p llm-tokenizer --test odd_piece_streams -- --ignored --nocapture diagnose_main_baseline_digests`",
-        kind.label(),
-        f.name,
-        kind.label(),
-        f.name,
-    );
+    assert!(report.is_none(), "{}", report.unwrap_or_default());
 }
 
 // BEGIN RECORDED MAIN (66a5ed7bd) TABLES — regenerated by `diagnose_main_baseline_digests`.
@@ -694,31 +725,34 @@ fn observe_stream(
     if let Some(t) = tracker.as_deref_mut() {
         t.begin_row(seed, ids);
     }
-    let mut step_buf = String::new();
     let mut out = String::new();
+    let mut prev_bytes = Vec::new();
     for &id in ids {
-        step_buf.clear();
+        let before_len = out.len();
+        prev_bytes.clear();
+        prev_bytes.extend_from_slice(out.as_bytes());
         let appended = seq_into
-            .append_token_into(id, &mut step_buf)
+            .append_token_into(id, &mut out)
             .expect("append_token_into");
+        assert!(
+            out.len() >= before_len && &out.as_bytes()[..before_len] == prev_bytes.as_slice(),
+            "append_token_into overwrote prior output on seed={seed:?} ids={ids:?} id={id}"
+        );
+        let added = &out[before_len..];
         assert_eq!(
             appended,
-            !step_buf.is_empty(),
-            "append_token_into bool drift on seed={seed:?} ids={ids:?} id={id} buf={step_buf:?}"
+            !added.is_empty(),
+            "append_token_into bool drift on seed={seed:?} ids={ids:?} id={id} buf={added:?}"
         );
         let mm = seq_into.prefix_mismatches();
         if let Some(ref mut own) = seq_own {
             let own_step = own.append_token(id).expect("append_token");
-            assert_eq!(
-                own_step, step_buf,
-                "append_token vs append_token_into drift"
-            );
+            assert_eq!(own_step, added, "append_token vs append_token_into drift");
             assert_eq!(own.prefix_mismatches(), mm);
         }
         if let Some(t) = tracker.as_deref_mut() {
-            t.record_step(&step_buf, appended, mm);
+            t.record_step(added, appended, mm);
         }
-        out.push_str(&step_buf);
     }
     let fin = seq_into.finish().expect("finish");
     let final_mm = seq_into.prefix_mismatches();
@@ -787,12 +821,7 @@ fn trailing_incomplete_utf8_start(bytes: &[u8]) -> usize {
 
 /// Stream `ids` through both `Sequence::append_token` and
 /// `Sequence::append_token_into`, returning `(stream_text, prefix_mismatches)`.
-fn run_unseeded(
-    tok: &Arc<dyn TokenizerTrait>,
-    ids: &[u32],
-    skip: bool,
-    _rejects_unknown: bool,
-) -> (String, u32) {
+fn run_unseeded(tok: &Arc<dyn TokenizerTrait>, ids: &[u32], skip: bool) -> (String, u32) {
     let (_, out, mm, _) = observe_stream(tok, &[], ids, skip, true, None);
     (out, mm)
 }
@@ -1898,7 +1927,7 @@ fn exercise_call_sequences(f: &VocabFixture) -> (usize, usize) {
                 reset_out.push_str(&seq.append_token(id).expect("post-reset step"));
             }
             reset_out.push_str(&seq.finish().expect("post-reset finish"));
-            let (fresh_out, _) = run_unseeded(&f.tok, &post_reset, skip, f.rejects_unknown);
+            let (fresh_out, _) = run_unseeded(&f.tok, &post_reset, skip);
             assert_eq!(
                 reset_out, fresh_out,
                 "[{} skip={skip}] state leaked across finish+clear: seed={seed:?} tail={tail:?}",
@@ -1990,7 +2019,7 @@ fn byte_fallback_odd_piece_adversarial_cases() {
             let ids = [1u32, 6, empty, 36, 36, 36, 36, 15];
             let whole = f.tok.decode(&ids, skip).expect("whole");
             assert_eq!(whole, format!("x {}", "\u{FFFD}".repeat(5)));
-            let (stream, mm) = run_unseeded(&f.tok, &ids, skip, false);
+            let (stream, mm) = run_unseeded(&f.tok, &ids, skip);
             if f.kind == Kind::ByteFallbackStrip {
                 assert_eq!(
                     stream, whole,
@@ -2014,7 +2043,7 @@ fn byte_fallback_odd_piece_adversarial_cases() {
             let ids_5ff = [1u32, 6, empty, 36, 36, 36, 36, 36];
             let whole_5ff = f.tok.decode(&ids_5ff, skip).expect("whole 5ff");
             assert_eq!(whole_5ff, format!("x {}", "\u{FFFD}".repeat(5)));
-            let (stream_5ff, mm_5ff) = run_unseeded(&f.tok, &ids_5ff, skip, false);
+            let (stream_5ff, mm_5ff) = run_unseeded(&f.tok, &ids_5ff, skip);
             assert_eq!(stream_5ff, whole_5ff);
             assert_eq!(mm_5ff, 0);
 
@@ -2066,7 +2095,7 @@ fn byte_fallback_odd_piece_adversarial_cases() {
             long_ids.extend(std::iter::repeat_n(36u32, 20));
             long_ids.push(15);
             let long_whole = f.tok.decode(&long_ids, skip).expect("long whole");
-            let (long_stream, _) = run_unseeded(&f.tok, &long_ids, skip, false);
+            let (long_stream, _) = run_unseeded(&f.tok, &long_ids, skip);
             if f.kind == Kind::ByteFallbackStrip {
                 assert_eq!(long_stream, long_whole);
                 assert_eq!(long_stream, format!("x {}", "\u{FFFD}".repeat(21)));
@@ -2086,7 +2115,7 @@ fn byte_fallback_odd_piece_adversarial_cases() {
             ];
             for &run in invalid_runs {
                 let w = f.tok.decode(run, skip).expect("decode");
-                let (s, _) = run_unseeded(&f.tok, run, skip, false);
+                let (s, _) = run_unseeded(&f.tok, run, skip);
                 assert_eq!(s, w, "[{} skip={skip}] run={run:?}", f.name);
             }
         }
@@ -2100,7 +2129,7 @@ fn byte_fallback_odd_piece_adversarial_cases() {
             // ["x", "▁", <0x42> (special), <0xFF>, <0xFF>, <0xFF>, <0xFF>, <0xE6>]
             let ids = [1u32, 6, sp42, 36, 36, 36, 36, 15];
             let whole = f.tok.decode(&ids, skip).expect("whole");
-            let (stream, _) = run_unseeded(&f.tok, &ids, skip, false);
+            let (stream, _) = run_unseeded(&f.tok, &ids, skip);
             if skip {
                 assert_eq!(whole, format!("x {}", "\u{FFFD}".repeat(5)));
                 assert_eq!(
@@ -2167,7 +2196,7 @@ fn byte_fallback_odd_piece_adversarial_cases() {
                     1,
                 ),
             ] {
-                let (out, mm) = run_unseeded(&f.tok, ids, skip, false);
+                let (out, mm) = run_unseeded(&f.tok, ids, skip);
                 assert_eq!(out, expect_out, "[{name} skip={skip}] ids={ids:?}");
                 assert_eq!(mm, expect_mm, "[{name} skip={skip}] ids={ids:?}");
                 f.assert_window_twin(ids, skip);
@@ -2180,17 +2209,17 @@ fn byte_fallback_odd_piece_adversarial_cases() {
                 } else {
                     "<s>\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"
                 };
-                let (out_bos, mm_bos) = run_unseeded(&f.tok, &bos_run, skip, false);
+                let (out_bos, mm_bos) = run_unseeded(&f.tok, &bos_run, skip);
                 assert_eq!(out_bos, expect_bos, "[{name} skip={skip}] [11, bos, 36*4]");
                 assert_eq!(mm_bos, 0, "[{name} skip={skip}] [11, bos, 36*4]");
                 f.assert_window_twin(&bos_run, skip);
 
                 // Leading `<0x20>` stays in the window so `[11, 7, 15]` keeps both spaces.
-                let (s_tri, mm_tri) = run_unseeded(&f.tok, &[11, 7, 15], skip, false);
+                let (s_tri, mm_tri) = run_unseeded(&f.tok, &[11, 7, 15], skip);
                 assert_eq!(s_tri, "  ", "[{name} skip={skip}] [11, 7, 15]");
                 assert_eq!(mm_tri, 0, "[{name} skip={skip}] [11, 7, 15]");
                 f.assert_window_twin(&[11, 7, 15], skip);
-                let (s_mid, mm_mid) = run_unseeded(&f.tok, &[1, 11, 7, 15], skip, false);
+                let (s_mid, mm_mid) = run_unseeded(&f.tok, &[1, 11, 7, 15], skip);
                 assert_eq!(s_mid, "x  ", "[{name} skip={skip}] [1, 11, 7, 15]");
                 assert_eq!(mm_mid, 0, "[{name} skip={skip}] [1, 11, 7, 15]");
                 f.assert_window_twin(&[1, 11, 7, 15], skip);
@@ -2330,7 +2359,7 @@ fn byte_fallback_odd_piece_adversarial_cases() {
                 (&[1u32, 14][..], "x\u{FFFD}"),
                 (&[1u32, 41][..], "x"),
             ] {
-                let (out, mm) = run_unseeded(&f.tok, ids, skip, false);
+                let (out, mm) = run_unseeded(&f.tok, ids, skip);
                 assert_eq!(out, expect, "[{name} skip={skip}] ids={ids:?}");
                 assert_eq!(mm, 0, "[{name} skip={skip}] ids={ids:?}");
                 f.assert_unseeded(ids, skip, None);
@@ -2348,7 +2377,7 @@ fn byte_fallback_odd_piece_adversarial_cases() {
                         1,
                     ),
                 ] {
-                    let (out, mm) = run_unseeded(&f.tok, ids, skip, false);
+                    let (out, mm) = run_unseeded(&f.tok, ids, skip);
                     assert_eq!(out, expect, "[{name} skip={skip}] ids={ids:?}");
                     assert_eq!(mm, expect_mm, "[{name} skip={skip}] ids={ids:?}");
                     f.assert_window_twin(ids, skip);
@@ -2367,11 +2396,11 @@ fn pin_main_baseline_stream_vs_whole_decode_classes() {
     // `Sequence::finish` while whole `decode` renders U+FFFD.
     let bl = build_byte_level();
     assert_eq!(bl.tok.decode(&[1, 14], false).expect("decode"), "x\u{FFFD}");
-    assert_eq!(run_unseeded(&bl.tok, &[1, 14], false, false).0, "x");
+    assert_eq!(run_unseeded(&bl.tok, &[1, 14], false).0, "x");
 
     let tk = build_tiktoken();
     assert_eq!(tk.tok.decode(&[0, 10], false).expect("decode"), "x\u{FFFD}");
-    assert_eq!(run_unseeded(&tk.tok, &[0, 10], false, true).0, "x");
+    assert_eq!(run_unseeded(&tk.tok, &[0, 10], false).0, "x");
 
     let bf_rep = build_byte_fallback("byte_fallback_replace_direct", false, false, false);
     bf_rep.assert_expected_road();
@@ -2379,7 +2408,7 @@ fn pin_main_baseline_stream_vs_whole_decode_classes() {
         bf_rep.tok.decode(&[1, 15], false).expect("decode"),
         "x\u{FFFD}"
     );
-    assert_eq!(run_unseeded(&bf_rep.tok, &[1, 15], false, false).0, "x");
+    assert_eq!(run_unseeded(&bf_rep.tok, &[1, 15], false).0, "x");
 
     // Class 2 (baseline): contiguous ByteFallback `<0xHH>` run whose
     // valid UTF-8 prefix already emitted before an invalid byte collapses the
@@ -2388,7 +2417,7 @@ fn pin_main_baseline_stream_vs_whole_decode_classes() {
         bf_rep.tok.decode(&[1, 11, 13, 1], false).expect("decode"),
         "x\u{FFFD}\u{FFFD}x"
     );
-    let (s_col, mm_col) = run_unseeded(&bf_rep.tok, &[1, 11, 13, 1], false, false);
+    let (s_col, mm_col) = run_unseeded(&bf_rep.tok, &[1, 11, 13, 1], false);
     assert_eq!(s_col, "x \u{FFFD}x");
     assert_eq!(mm_col, 1);
 
@@ -2403,10 +2432,10 @@ fn pin_main_baseline_stream_vs_whole_decode_classes() {
         bf_strip.tok.decode(&[1, 11, 4, 1], false).expect("decode"),
         "x  x"
     );
-    let unseeded_strip = run_unseeded(&bf_strip.tok, &[1, 11, 4, 1], false, false);
+    let unseeded_strip = run_unseeded(&bf_strip.tok, &[1, 11, 4, 1], false);
     assert_eq!(
         unseeded_strip,
-        run_unseeded(bf_strip_twin, &[1, 11, 4, 1], false, false),
+        run_unseeded(bf_strip_twin, &[1, 11, 4, 1], false),
         "direct stream must match the generic window road on pre-existing Strip space loss"
     );
     assert!(
@@ -2469,7 +2498,7 @@ fn pin_main_baseline_stream_vs_whole_decode_classes() {
         "\u{FFFD}".repeat(4)
     );
     assert_eq!(
-        run_unseeded(&bf_strip.tok, &[11, 36, 36, 36], false, false),
+        run_unseeded(&bf_strip.tok, &[11, 36, 36, 36], false),
         ("\u{FFFD}".repeat(4), 0)
     );
     assert_eq!(
@@ -2479,10 +2508,10 @@ fn pin_main_baseline_stream_vs_whole_decode_classes() {
             .expect("decode"),
         "\u{FFFD}".repeat(5)
     );
-    let lost_strip = run_unseeded(&bf_strip.tok, &[11, 36, 36, 36, 36], false, false);
+    let lost_strip = run_unseeded(&bf_strip.tok, &[11, 36, 36, 36, 36], false);
     assert_eq!(
         lost_strip,
-        run_unseeded(bf_strip_twin, &[11, 36, 36, 36, 36], false, false),
+        run_unseeded(bf_strip_twin, &[11, 36, 36, 36, 36], false),
         "direct stream must match window road on pre-existing Strip lost-run count"
     );
     assert_eq!(lost_strip, ("\u{FFFD}".repeat(4), 1));
@@ -2578,17 +2607,17 @@ fn overflow_pieces_hold_stream_parity_across_all_decoders() {
     let tk = Arc::new(TiktokenTokenizer::from_dir(tk_dir.path()).expect("tiktoken"))
         as Arc<dyn TokenizerTrait>;
 
-    for (name, tok, rejects) in [
-        ("byte_level", bl, false),
-        ("byte_fallback_strip", bf_strip, false),
-        ("metaspace", ms, false),
-        ("wordpiece", wp, false),
-        ("tiktoken", tk, true),
+    for (name, tok) in [
+        ("byte_level", bl),
+        ("byte_fallback_strip", bf_strip),
+        ("metaspace", ms),
+        ("wordpiece", wp),
+        ("tiktoken", tk),
     ] {
         for skip in [false, true] {
             let ids = [1u32, 2, 1];
             let whole = tok.decode(&ids, skip).expect("whole overflow decode");
-            let (stream, mm) = run_unseeded(&tok, &ids, skip, rejects);
+            let (stream, mm) = run_unseeded(&tok, &ids, skip);
             assert_eq!(stream.len(), whole.len(), "{name} skip={skip} len");
             assert_eq!(stream, whole, "{name} skip={skip} overflow parity");
             assert_eq!(mm, 0);
@@ -2657,6 +2686,36 @@ fn byte_fallback_quirk_space_matches_main_baseline() {
     assert_eq!(total, 99_640);
 }
 
+/// Verifies `baseline_mismatch_report` reports an inconsistent aggregate digest
+/// without slicing past checkpoints or panicking.
+#[test]
+fn baseline_mismatch_report_handles_aggregate_only_drift() {
+    let f = build_byte_fallback("byte_fallback_replace_direct", false, false, false);
+    let rows = baseline_rows(&f, BaselineKind::Seeded, false);
+    let rec = lookup_baseline(BaselineKind::Seeded, f.name, false).expect("recorded baseline");
+    assert_eq!(rows.len(), rec.rows);
+    assert_eq!(rec.blocks.len(), 1);
+    let doctored = RecordedBaseline {
+        fixture: rec.fixture,
+        skip: rec.skip,
+        rows: rec.rows,
+        digest: (rec.digest.0, rec.digest.1 ^ 1),
+        blocks: rec.blocks,
+    };
+    let msg = baseline_mismatch_report(
+        BaselineKind::Seeded,
+        &f,
+        false,
+        &rows,
+        (rec.rows, rec.digest, rec.blocks),
+        &doctored,
+    )
+    .expect("aggregate mismatch must be reported");
+    assert!(msg.contains("aggregate digest moved"), "msg={msg}");
+    assert!(msg.contains("no block moved"), "msg={msg}");
+    assert!(msg.contains("diagnose_main_baseline_digests"), "msg={msg}");
+}
+
 /// Regenerates all three `main` (`66a5ed7bd`) digest tables unchanged on the
 /// baseline, or dumps one block's full rows when `ODD_PIECE_DUMP_BLOCK` is set.
 #[test]
@@ -2716,6 +2775,11 @@ fn diagnose_main_baseline_digests() {
             .expect("fixture not found");
         let rows = baseline_rows(f, kind, skip);
         let start = block * CHECKPOINT_BLOCK;
+        assert!(
+            start < rows.len(),
+            "block {block} out of range for {} rows",
+            rows.len()
+        );
         let end = ((block + 1) * CHECKPOINT_BLOCK).min(rows.len());
         for (idx, (seed, ids)) in rows[start..end].iter().enumerate() {
             dump_row(start + idx, &f.tok, seed, ids, skip);
