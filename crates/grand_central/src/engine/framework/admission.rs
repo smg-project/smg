@@ -1566,18 +1566,23 @@ fn runtime_state_of(worker: &dyn Worker) -> Option<Arc<WorkerRuntime>> {
     worker.runtime_state()
 }
 
+fn url_of(worker: &dyn Worker) -> &str {
+    #[cfg(test)]
+    tests::run_the_url_step();
+    worker.url()
+}
+
 /// Staged `(reported, sends)` units committed to [`Stated::before_end`] at restate commit.
 type BeforeEnd = (f64, [i128; 3]);
 
 /// Balances `WorkerLoad::restating` across [`Held::restate`], restoring drained
-/// sends and prior `stated`/`near` on unwind before [`Since::restated`].
+/// sends and prior `stated`/`near` on unwind before [`Since::commit_restate`].
 #[derive(Default)]
 struct RestatingGuard<'a> {
     since: Option<&'a Since>,
     taken: (i64, i64, i64),
     prev_near: Option<(i64, i64, i64)>,
     prev_stated: [Option<((f64, f64), f64)>; put_out::RULES],
-    committed: bool,
 }
 
 impl Drop for RestatingGuard<'_> {
@@ -1585,25 +1590,21 @@ impl Drop for RestatingGuard<'_> {
         let Some(since) = self.since.take() else {
             return;
         };
-        if !self.committed {
-            since.load.on.more(self.taken);
-            since.load.sent.more(self.taken);
-            for (stated, prev) in since.load.stated.iter().zip(self.prev_stated) {
-                if let Some(((load, sends), cap)) = prev {
-                    stated.load.store(load.to_bits(), SeqCst);
-                    stated.sends.store(sends.to_bits(), SeqCst);
-                    stated.cap.store(cap.to_bits(), SeqCst);
-                }
+        since.load.on.more(self.taken);
+        since.load.sent.more(self.taken);
+        for (stated, prev) in since.load.stated.iter().zip(self.prev_stated) {
+            if let Some(((load, sends), cap)) = prev {
+                stated.load.store(load.to_bits(), SeqCst);
+                stated.sends.store(sends.to_bits(), SeqCst);
+                stated.cap.store(cap.to_bits(), SeqCst);
             }
-            if let Some(near) = self.prev_near {
-                since.load.near.state(near);
-            }
+        }
+        if let Some(near) = self.prev_near {
+            since.load.near.state(near);
         }
         since.load.restating.fetch_add(1, SeqCst);
         let rejudge = since.load.rejudge.swap(false, SeqCst);
-        if !self.committed || rejudge {
-            since.recheck_unwind(rejudge);
-        }
+        since.recheck_unwind(rejudge);
     }
 }
 
@@ -1836,13 +1837,10 @@ impl Held {
             } else {
                 member.parts.fill(None);
             }
-            restating.committed = true;
-            let mut cleared = since.restated(was, is);
-            load.restating.fetch_add(1, SeqCst);
-            restating.since = None;
-            if load.rejudge.swap(false, SeqCst) {
-                cleared |= since.rejudged();
-            }
+            let cleared = since.commit_restate(was, is, || {
+                load.restating.fetch_add(1, SeqCst);
+                restating.since = None;
+            });
             if (cleared || (sized_pool && (wake_sized || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
             {
@@ -1992,6 +1990,9 @@ impl Held {
             .iter()
             .filter(|member| member.since.stands_in(limits, rule.pool))
         {
+            if member.since.load.over.load(SeqCst) & (NOT_READY | uncounted_bit(at)) != 0 {
+                continue;
+            }
             if let Some(Some((used, cap, _))) = member.parts.get(at) {
                 if rule.unbound(*cap) {
                     held.2 += 1;
@@ -2105,10 +2106,11 @@ fn rebind_held(
 ) -> Option<Option<Arc<WorkerRuntime>>> {
     let old_valid = held.valid_through;
     let old_worker = Arc::clone(&held.worker);
+    let old_url = url_of(&*old_worker);
+    let new_url = url_of(&**worker);
     let runtime = held.stand_as(worker, key, wake, also_reads_in_flight);
-    let new_url = worker.url();
-    if old_worker.url() != new_url {
-        unindex_url(by_url, old_worker.url(), key);
+    if old_url != new_url {
+        unindex_url(by_url, old_url, key);
         index_url(by_url, new_url, key);
     }
     held.valid_through = 0;
@@ -2684,9 +2686,10 @@ impl Admitted {
                     held.join(load_limits, pool, key, wake, runtime.as_ref());
                 }
                 Entry::Vacant(entry) => {
+                    let url = url_of(&**worker);
                     let mut next = Held::of(worker);
                     next.join(load_limits, pool, key, wake, None);
-                    index_url(by_url, worker.url(), key);
+                    index_url(by_url, url, key);
                     entry.insert(next);
                 }
             }
