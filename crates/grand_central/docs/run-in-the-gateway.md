@@ -299,7 +299,7 @@ Three signs show that Grand Central places the gateway's requests.
 At the start, one log line begins `Grand Central decides in process`.
 While the gateway runs, `/policy/explain/{id}` answers each caller it admits with a record, or with a 404 whose code is not `GRAND_CENTRAL_OFF`.
 [Reading a decision](#reading-a-decision) says whom the route answers.
-Under your own spec, the `policy` label of `smg_worker_selection_total` holds a profile's name.
+Under your own spec, the `policy` label of `smg_worker_selection_total` holds a profile's name (or `other` past the process-wide profile label limit; [the metrics page](metrics.md#the-selections-policy-label) has every case).
 
 A restart reads the spec again.
 At the stop signal the gateway fails `/readiness`, and still takes new connections for five seconds by default (`--shutdown-settle-secs`), and never for more than half of `--shutdown-grace-period-secs`.
@@ -379,6 +379,7 @@ Most of the gateway's metrics keep their names, and the shipped dashboard reads 
 The request, HTTP, worker health, cache-event and prefill-decode families are unchanged.
 `smg_worker_selection_total{policy}` stays.
 Under your own spec its `policy` label holds the profile's name, for a single request and for each side of a pair.
+Past the process-wide profile label limit it collapses to `other`; [the metrics page](metrics.md#the-selections-policy-label) has every case.
 
 Some families are new with Grand Central:
 
