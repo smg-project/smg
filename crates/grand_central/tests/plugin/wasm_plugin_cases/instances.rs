@@ -1,6 +1,14 @@
-//! The instances kept per decider: a thread's own and a named decider's, a
-//! warm-up, a place left lent, a new build, and which instance hears what a
-//! thread tells.
+//! The instances kept per decider: a thread's own and a named decider's, a warm-up, a place left
+//! lent, a new build, and which instance hears what a thread tells.
+//!
+//! A lazy `init` and a warm-up run on the wall clock, and the host ends one at its frame's
+//! deadline. A test that reads one makes a try or a pair again: a try whose counts show an
+//! instantiation begun that made no instance, in a decision that took the frame or more on that
+//! clock, says so ([`made_again`]) and is made again: under [`tried`], [`TRIES`] at most, each try
+//! searching anew where it searches for a place; in the hold case's own search, [`PLACES`] pairs at
+//! most, the last going on. The thread's own clock can count that time as the thread's (see
+//! `loaded`), so the witness reads the wall clock. The try that stands, the last included, asserts
+//! every other read.
 
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -59,17 +67,8 @@ fn panic_in_a_line_of(plugin: &str) {
         .push(format!("plugin=\"{plugin}\""));
 }
 
-/// A warm-up makes its thread's instance, a thread that neither warmed nor
-/// decided holds none, and a thread whose instance went pays for one in its
-/// next decision.
-///
-/// The warm-up and that decision's lazy one are each an `init`, on the wall
-/// clock. A warm-up the host ended at its frame's deadline is made again and
-/// counted, an instantiation more ([`the_last_warm_up`]). A lazy one it
-/// ended there is the one instantiation the decision began and no instance
-/// made, in a decision that took the frame or more on that clock: such a try
-/// says so and is made again ([`tried`]). The decision's pick is asserted in
-/// each try, and every other read in the try that stands, the last one too.
+/// A warm-up makes its thread's instance, a thread that neither warmed nor decided holds none, and
+/// a thread whose instance went pays for one in its next decision.
 #[test]
 fn warm_creates_the_threads_instance_and_a_cold_thread_counts_its_first_decision() {
     tried(warm_creates_the_threads_instance_and_a_cold_thread_counts_its_first_decision_in_a_try);
@@ -133,6 +132,9 @@ fn warm_creates_the_threads_instance_and_a_cold_thread_counts_its_first_decision
         matches!(decision, Decision::Pick(_)),
         "the plugin or its fallback picks (try {made}): {decision:?}"
     );
+    // A warm-up the host ended at its frame's deadline is made again and counted, one instantiation
+    // more (`the_last_warm_up`); a lazy `init` it ended is the one instantiation the decision began
+    // and no instance made.
     if (begun, paid) == (1, 0)
         && a_slow_try_an_instance_short_is_made_again(CASE, (begun, paid), took, made >= TRIES)
     {
@@ -146,15 +148,13 @@ fn warm_creates_the_threads_instance_and_a_cold_thread_counts_its_first_decision
     true
 }
 
-/// One loaded plugin in two engine builds, as a spec applied again leaves
-/// it: a thread decides under the old build and the plugin fails that
-/// decision, then the thread's next decision is the new build's first. It is
-/// another decision to the plugin: its stages are asked, not bypassed for
-/// the old build's failure. A plugin keys its part in a decision by the
-/// decision's number alone, so the numbers come from the open decisions its
-/// runtime was built over, as wide as the plugin's sharing: counted per
-/// build, the new build's first decision on the thread would carry the
-/// number of the old build's.
+/// One loaded plugin in two engine builds, as a spec applied again leaves it: a thread decides
+/// under the old build and the plugin fails that decision, then the thread's next decision is the
+/// new build's first. It is another decision to the plugin: its stages are asked, not bypassed for
+/// the old build's failure. A plugin keys its part in a decision by the decision's number alone, so
+/// the numbers come from the open decisions its runtime was built over, as wide as the plugin's
+/// sharing: counted per build, the new build's first decision on the thread would carry the old
+/// build's number.
 #[test]
 fn a_new_builds_first_decision_on_a_thread_is_not_the_old_builds_last() {
     const CASE: &str = "a new build's first decision on a thread";
@@ -183,12 +183,9 @@ fn a_new_builds_first_decision_on_a_thread_is_not_the_old_builds_last() {
                 .join()
                 .expect("the deciding thread")
         });
-        // Both instances the old build's decision makes come of an `init`, on
-        // the wall clock: the cold slot's, and the close's rebuild. An `init`
-        // the host ended took its frame on that clock, and the decision with
-        // it. The thread's own clock can count that time the thread's
-        // ([`loaded`] says where), so the witness is read on the clock of the
-        // bound.
+        // Both instances the old build's decision makes come of an `init`: the cold slot's and the
+        // close's rebuild. One the host ended took its frame on the wall clock, and the decision
+        // with it.
         let made_both = (failed.traps, failed.lazy_instantiations);
         if made_both != (1, 2) && took >= INIT_FRAME && made < TRIES {
             made_again(
@@ -247,10 +244,9 @@ impl Longest {
     }
 }
 
-/// The clock of a pair's decisions keeps the longest span, a span that
-/// unwinds among them: the witness of a slow turn reads it ([`LeftLent`]).
-/// Each claim is read on a clock that kept nothing before it, so a nap the
-/// runner stretched stands in for no other span.
+/// The clock of a pair's decisions keeps the longest span, also one that unwinds: the witness of a
+/// slow turn reads it ([`LeftLent`]). Each claim is read on a clock that kept nothing before it, so
+/// a nap the runner stretched stands in for no other span.
 #[test]
 fn the_longest_span_is_kept_also_where_a_span_unwinds() {
     let nap = std::time::Duration::from_millis(5);
@@ -299,30 +295,24 @@ fn the_longest_span_is_kept_also_where_a_span_unwinds() {
     assert!(stayed, "a clocked span stays behind a shorter clocked one");
 }
 
-/// A plugin one of whose working places a thread left lent to decider 1 at
-/// its exit, with the engine that decides on it. The thread made a decision
-/// as decider 1 whose close the host stopped half-way, by a panic inside
-/// the destructor's log line: the close did not reach the give-back, and
-/// the thread exited with the decider's instance in its place.
+/// A plugin one of whose working places a thread left lent to decider 1 at its exit, with the
+/// engine that decides on it: the thread decided as decider 1 and a panic inside the destructor's
+/// log line stopped its close before the give-back, so it exited with the decider's instance in its
+/// place.
 ///
-/// `thread_local` hands a new thread the lowest id that is free, and the
-/// first thread's is free at its join, which returns behind the thread's
-/// destructors, that crate's among them. The suite's other threads take and
-/// free ids all the while, and that crate keys every map of its kind by the
-/// one id, so an entry of the case's own says whether a later thread stands
-/// in the first's place. A pair that shared none is made again, [`PLACES`]
-/// pairs at most a search, and a case asserts that one pair did. The calling
-/// thread takes its id ahead of the first thread: its place is its own.
+/// `thread_local` gives a new thread the lowest free id, and the first thread's is free at its
+/// join, behind that crate's destructors. Other suite threads take and free ids meanwhile, and that
+/// crate keys every map of its kind by the one id, so an entry of the case's own says whether a
+/// later thread stands in the first's place. A pair that shared none is made again, [`PLACES`]
+/// pairs at most a search. The calling thread takes its id first: its place is its own.
 struct LeftLent {
     plugin: Arc<Plugin>,
     engine: Engine,
     candidates: Vec<Candidate>,
     place: thread_local::ThreadLocal<std::cell::Cell<bool>>,
-    /// The longest of the decisions it clocked, on the wall clock: the first
-    /// thread's, and each turn of [`Self::heard_as_decider_1`]. A decision a
-    /// case makes on the plugin another way is not in it. An `init` the host
-    /// ended at its frame's deadline took the frame on that clock, and the
-    /// decision that paid it took no less.
+    /// The longest decision it clocked, on the wall clock: the first thread's and each turn of
+    /// [`Self::heard_as_decider_1`]. A decision a case makes on the plugin another way is not in
+    /// it.
     longest: Longest,
 }
 
@@ -332,9 +322,8 @@ impl LeftLent {
         Self::of(&runtime(), row)
     }
 
-    /// As [`Self::by_a_thread_that_exited`], the plugin loaded from `row` on
-    /// `runtime`: a guest of the row's mode writes a log line in its
-    /// destructor.
+    /// As [`Self::by_a_thread_that_exited`], loaded from `row` on `runtime`: a guest of the row's
+    /// mode writes a log line in its destructor.
     fn of(runtime: &Arc<Runtime>, row: PluginSpec) -> Self {
         let name = row.name.clone();
         let plugin = loaded(runtime, row);
@@ -404,10 +393,10 @@ impl LeftLent {
         [anew, listed]
     }
 
-    /// What the witness of an `init` that made no instance reads of the
-    /// pair ([`a_slow_try_an_instance_short_is_made_again`]): the
-    /// instantiations begun past the load's with the instances they made,
-    /// and the longest of the clocked decisions.
+    /// What the witness of an `init` that made no instance reads of the pair
+    /// ([`a_slow_try_an_instance_short_is_made_again`]): the instantiations begun past the load's
+    /// with the instances they made, and the longest clocked decision (one that paid an `init` the
+    /// host ended at its frame's deadline took the frame or more on that clock).
     fn begun_and_made(&self) -> ((u64, u64), std::time::Duration) {
         let stats = self.plugin.stats();
         (
@@ -420,11 +409,9 @@ impl LeftLent {
     }
 }
 
-/// A thread under no name holds no instance but its own, where it takes the
-/// working place of a thread that exited with a named decider's state lent
-/// ([`LeftLent`]). The thread that takes the place reads the mark the first
-/// left there: under no name it is not warm, and decider 1's state is at
-/// its rest again for the thread that next acts as decider 1.
+/// A thread under no name holds no instance but its own where it takes the working place of a
+/// thread that exited with a named decider's state lent ([`LeftLent`]): it is not warm, and decider
+/// 1's state is at its rest again for the thread that next acts as decider 1.
 #[test]
 fn a_thread_under_no_name_gives_back_the_state_its_place_was_left_with() {
     // One pair: whether the second thread stood in the first's place, and
@@ -444,16 +431,13 @@ fn a_thread_under_no_name_gives_back_the_state_its_place_was_left_with() {
     );
 }
 
-/// A state that comes back late does not replace the one that rests. The
-/// first thread exits with decider 1's instance in its place ([`LeftLent`]).
-/// Decider 1 then takes its turns on the case's own thread: its rest is
-/// empty, so its first decision makes an instance. One member is then told,
-/// and its second decision hears the list as it stands. The thread that
-/// takes the first thread's place gives back what it finds there, late. The
-/// rest keeps the instance of the later turns: it is level with the feed,
-/// and decider 1's third decision hears nothing. The instance the first
-/// thread left never heard the feed: put over the newer one, it would hear
-/// the list there.
+/// A state that comes back late does not replace the one that rests. The first thread exits with
+/// decider 1's instance in its place ([`LeftLent`]). Decider 1 then takes its turns on the case's
+/// own thread (its rest is empty, so the first decision makes an instance), one member is told, and
+/// the second decision hears the list as it stands. The thread that takes the first thread's place
+/// gives back what it finds there, late: the rest keeps the later turns' instance, level with the
+/// feed, and decider 1's third decision hears nothing. The instance the first thread left never
+/// heard the feed: put over the newer one, it would hear the list there.
 #[test]
 fn a_state_given_back_late_does_not_replace_the_one_at_rest() {
     // One pair: whether the second thread stood in the first's place and
@@ -483,28 +467,14 @@ fn a_state_given_back_late_does_not_replace_the_one_at_rest() {
     );
 }
 
-/// A turn under the decider's own name in a place left lent runs on the
-/// state at rest. The first thread exits with decider 1's instance in its
-/// place ([`LeftLent`]). Decider 1 takes two turns on the case's own
-/// thread, and two more members are told. The thread that takes the first
-/// thread's place then acts as decider 1 itself. The hold
-/// it finds there is stale, since the rest names the other place: it drops
-/// it and decides on the state at rest, which hears the two changes. That
-/// state rests behind the turn: decider 1's next decision on the case's
-/// thread hears nothing. On the instance the first thread left, the turn
-/// would hear the list as one snapshot and its close would come late: the
-/// next decision would hear the two changes again.
-///
-/// The second of the pair's two instances is made by decider 1's first turn
-/// on the case's thread: a lazy `init`, on the wall clock. An `init` the
-/// host ended at its frame's deadline took the frame on that clock, and the
-/// turn with it; a later turn then makes an instance more. The thread's own
-/// clock can count that time the thread's ([`loaded`] says where), so the
-/// witness is read on the clock of the bound. A try whose pair began an
-/// instantiation that made no instance, where one of its clocked decisions
-/// took the init frame or more, says so and is made again ([`tried`]): each
-/// try searches anew. Every other read is asserted, and so is the last
-/// try's.
+/// A turn under the decider's own name in a place left lent runs on the state at rest. The first
+/// thread exits with decider 1's instance in its place ([`LeftLent`]); decider 1 takes two turns on
+/// the case's own thread and two more members are told. The thread that takes the first thread's
+/// place then acts as decider 1: the hold it finds is stale, since the rest names the other place,
+/// so it drops it and decides on the state at rest, which hears the two changes and rests behind
+/// the turn (decider 1's next decision on the case's thread hears nothing). On the instance the
+/// first thread left, the turn would hear the list as one snapshot and its close would come late:
+/// the next decision would hear the two changes again.
 #[test]
 fn a_turn_under_the_same_name_in_a_place_left_lent_runs_on_the_state_at_rest() {
     const CASE: &str = "a turn under the same name in a place left lent";
@@ -536,9 +506,11 @@ fn a_turn_under_the_same_name_in_a_place_left_lent_runs_on_the_state_at_rest() {
             (shared, before, turn, after, instantiations)
         });
         let made_ones = Some((true, [0, 1], (2, false), 0, 2));
-        // What an `init` the host ended leaves: an instantiation begun past
-        // the load's that made no instance. The counts do not say that the
-        // host ended it: the wall clock beside them says how long one took.
+        // The pair's second instance is made by decider 1's first turn on the case's thread: a lazy
+        // `init`. One the host ended took the frame on the wall clock and the turn with it; a later
+        // turn then makes an instance more. What it leaves is an instantiation begun past the
+        // load's that made no instance: the counts do not say the host ended it, the wall clock
+        // beside them does.
         if a_slow_try_an_instance_short_is_made_again(CASE, counts, longest, made >= TRIES) {
             return false;
         }
@@ -550,28 +522,16 @@ fn a_turn_under_the_same_name_in_a_place_left_lent_runs_on_the_state_at_rest() {
     });
 }
 
-/// A hold of the same decider is checked by the open that reaches the bring,
-/// also where the open breaker turned the decision's first open away. The
-/// first thread exits with decider 1's instance in its place ([`LeftLent`]),
-/// and decider 1 takes a turn on the case's own thread: the rest names that
-/// place. A warm-up then faults on a snapshot of five and opens the breaker,
-/// and four members go. The thread that takes the first thread's place
-/// decides a pair as decider 1. Its prefill side meets the open breaker, the
-/// cool-down ends inside that side's scope, and the decode side's open is
-/// the first to reach the bring. The hold it finds is stale: it drops it and
-/// decides on the state at rest, which hears the list as it stands and rests
-/// behind the decision, so decider 1's next decision on the case's thread
-/// hears nothing. On the instance the first thread left, the close would
-/// come late, and that next decision would hear the list again.
-///
-/// Two instances of a pair are made by an `init` on the wall clock: decider
-/// 1's, by its first turn on the case's thread, and the warm-up's own. One
-/// the host ended at its frame's deadline shows in what the pair reads: the
-/// turn began an instantiation that made no instance and took the init
-/// frame or more on that clock, or the warm-up returns the end itself. Such
-/// a pair says so in one line and is made again, as a pair that shared no
-/// place is: [`PLACES`] pairs at most. The last of them is not made again:
-/// it goes on, and a warm-up the host ended fails it there.
+/// A hold of the same decider is checked by the open that reaches the bring, also where the open
+/// breaker turned the decision's first open away. The first thread exits with decider 1's instance
+/// in its place ([`LeftLent`]), and decider 1 takes a turn on the case's own thread: the rest names
+/// that place. A warm-up then faults on a snapshot of five and opens the breaker, and four members
+/// go. The thread that takes the first thread's place decides a pair as decider 1: its prefill side
+/// meets the open breaker, the cool-down ends inside that side's scope, and the decode side's open
+/// is the first to reach the bring. The hold it finds is stale: it drops it and decides on the
+/// state at rest, which hears the list as it stands and rests behind the decision, so decider 1's
+/// next decision on the case's thread hears nothing. On the instance the first thread left, the
+/// close would come late and that next decision would hear the list again.
 #[test]
 fn a_hold_is_checked_by_the_open_that_reaches_the_bring_behind_an_open_breaker() {
     use smg_grand_central::tracking::Membership;
@@ -581,10 +541,13 @@ fn a_hold_is_checked_by_the_open_that_reaches_the_bring_behind_an_open_breaker()
     // The host's clock is the case's own: the cool-down ends when the
     // prefill side's scope says so.
     static CLOCK: AtomicU64 = AtomicU64::new(START);
-    // One pair: whether the second thread stood in the first's place, what
-    // decider 1's first turn here heard, the warm-up's fault, what the pair
-    // decision heard and bypassed, and what decider 1's next turn here heard.
-    // A pair one of whose two `init`s the host ended is none, but the last.
+    // One pair: whether the second thread stood in the first's place, what decider 1's first turn
+    // here heard, the warm-up's fault, what the pair decision heard and bypassed, and what decider
+    // 1's next turn here heard. Two instances of a pair are made by an `init`: decider 1's, by its
+    // first turn on the case's thread, and the warm-up's own. One the host ended shows in what the
+    // pair reads: the turn began an instantiation that made no instance and took the init frame or
+    // more, or the warm-up returns the end itself. Such a pair is made again, except the last: it
+    // goes on, and a warm-up the host ended fails it there.
     let pair = |last: bool| {
         CLOCK.store(START, Ordering::Relaxed);
         let runtime = Arc::new(
@@ -661,27 +624,20 @@ fn a_hold_is_checked_by_the_open_that_reaches_the_bring_behind_an_open_breaker()
     );
 }
 
-/// An event told under the decider's own name in a place left lent reaches
-/// the state at rest: the start of a told event checks the hold as a
-/// decision's first open does. The staging is the case's above. The thread
-/// that takes the first thread's place tells one dispatch as decider 1: the
-/// state at rest comes, hears the two changes and then the event, and rests
-/// behind it, so decider 1's next decision hears nothing. On the instance
-/// the first thread left, the event would be heard behind one snapshot and
-/// stay in the place: the next decision would hear the two changes.
-///
-/// The pair's second instance is a lazy `init` of decider 1's first turn,
-/// as in the case of a turn above, and its witness is that case's: a try
-/// whose pair began an instantiation that made no instance, where one of
-/// its clocked decisions took the init frame or more on the wall clock,
-/// says so and is made again ([`tried`]). Every other read is asserted, and
-/// so is the last try's.
+/// An event told under the decider's own name in a place left lent reaches the state at rest: the
+/// start of a told event checks the hold as a decision's first open does. The staging is that of
+/// the turn case above; the thread that takes the first thread's place tells one dispatch as
+/// decider 1: the state at rest comes, hears the two changes and then the event, and rests behind
+/// it, so decider 1's next decision hears nothing. On the instance the first thread left, the
+/// event would be heard behind one snapshot and stay in the place: the next decision would hear the
+/// two changes.
 #[test]
 fn an_event_told_under_the_same_name_in_a_place_left_lent_reaches_the_state_at_rest() {
     const CASE: &str = "an event told under the same name in a place left lent";
     tried(|made| {
-        // One pair, as above: the second thread's `observe` calls are its
-        // told event's.
+        // One pair, as in the case of a turn above: the second thread's `observe` calls are its
+        // told event's. The pair's second instance is a lazy `init` of decider 1's first turn, and
+        // its witness is that case's.
         let pair = || {
             let left = LeftLent::by_a_thread_that_exited("same-name-told");
             let before = left.two_turns_then_two_members();
@@ -766,20 +722,11 @@ fn a_named_warm_up_leaves_the_state_at_its_deciders_rest() {
     );
 }
 
-/// A named decider's kept instance is its name's, on whichever thread acts
-/// as it. Three threads act as one decider in turn: the first decides, the
-/// second is told a dispatch and decides, the third decides, and each pick
-/// names the row at the count the instance heard. A second name has an
-/// instance of its own, which heard nothing. The apply's own instance went
-/// to the first decider that needed one: the instances made are the deciders.
-///
-/// The second name's instance is a lazy `init`, on the wall clock: one the
-/// host ended at its frame's deadline is an instantiation begun and no
-/// instance made, in a decision that took the frame or more on that clock,
-/// and the fallback picks. A try that counts the one and clocks the other
-/// says so and is made again ([`tried`]): that each decision picked is
-/// asserted there too. Every other read is asserted in the try that stands,
-/// the last one too.
+/// A named decider's kept instance is its name's, on whichever thread acts as it. Three threads act
+/// as one decider in turn: the first decides, the second is told a dispatch and decides, the third
+/// decides, and each pick names the row at the count the instance heard. A second name has an
+/// instance of its own, which heard nothing. The apply's own instance went to the first decider
+/// that needed one: the instances made are the deciders.
 #[test]
 fn a_named_deciders_instance_is_its_names_on_whichever_thread_acts_as_it() {
     const CASE: &str = "a named decider's instance";
@@ -793,8 +740,9 @@ fn a_named_deciders_instance_is_its_names_on_whichever_thread_acts_as_it() {
         );
         let engine = plugin_engine(&plugin);
         let candidates = pool(4);
-        // One thread a call, acting as the decider of that number: its pick,
-        // and how long its decision took on the wall clock.
+        // One thread a call, acting as the decider of that number: its pick, and how long its
+        // decision took on the wall clock. The second name's instance is a lazy `init`; if the host
+        // ended it, the fallback picks, and each pick is asserted in every try.
         let acting = |number: u8, dispatch: bool| {
             std::thread::scope(|scope| {
                 scope
@@ -863,17 +811,9 @@ fn a_named_deciders_instance_is_its_names_on_whichever_thread_acts_as_it() {
     });
 }
 
-/// A thread that decides under no name and also acts as a named decider
-/// keeps the two apart: its own instance stands aside while it acts, and is
-/// as it left it after.
-///
-/// The named decider's instance is a lazy `init` of its first decision, on
-/// the wall clock: one the host ended at its frame's deadline is the one
-/// instantiation the decision began and no instance made, in a decision that
-/// took the frame or more on that clock, and the fallback picks. A try that
-/// counts the one and clocks the other says so and is made again
-/// ([`tried`]). That the decision picked is asserted in each try, and every
-/// other read in the try that stands, the last one too.
+/// A thread that decides under no name and also acts as a named decider keeps the two apart: its
+/// own instance stands aside while it acts, and is as it left it after. The named decider's
+/// instance is a lazy `init` of its first decision.
 #[test]
 fn a_threads_own_instance_stands_aside_while_it_acts_as_a_named_decider() {
     tried(a_threads_own_instance_stands_aside_while_it_acts_as_a_named_decider_in_a_try);
@@ -929,11 +869,9 @@ fn a_threads_own_instance_stands_aside_while_it_acts_as_a_named_decider_in_a_try
     true
 }
 
-/// A thread that names no decider and never decided with the plugin only
-/// tells: its lease event has no instance to reach and makes none. The
-/// event is dropped and counted, and the plugin's first drop writes its one
-/// warning. The thread that loaded is told as before: the apply's instance
-/// is its own.
+/// A thread that names no decider and never decided with the plugin only tells: its lease event has
+/// no instance to reach and makes none. The event is dropped and counted, and the plugin's first
+/// drop writes its one warning. The thread that loaded is told: the apply's instance is its own.
 #[test]
 fn a_thread_that_only_tells_makes_no_instance_and_its_events_are_dropped() {
     let runtime = runtime();
@@ -982,17 +920,9 @@ fn a_thread_that_only_tells_makes_no_instance_and_its_events_are_dropped() {
     );
 }
 
-/// A thread that decided or warmed under no name is a decider of its own:
-/// what it tells reaches the instance it decides on.
-///
-/// The thread that decides first makes its instance in that decision, a
-/// lazy `init` on the wall clock: one the host ended at its frame's deadline
-/// is the one instantiation the decision began and no instance made, in a
-/// decision that took the frame or more on that clock, and the thread's
-/// dispatch then has no instance to reach. A try that counts the one and
-/// clocks the other says so and is made again ([`tried`]). That both of the
-/// thread's decisions picked is asserted in each try, and every other read
-/// in the try that stands, the last one too.
+/// A thread that decided or warmed under no name is a decider of its own: what it tells reaches the
+/// instance it decides on. The thread that decides first makes its instance in that decision, so a
+/// host-ended `init` leaves its dispatch no instance to reach.
 #[test]
 fn a_thread_that_decided_or_warmed_under_no_name_hears_what_it_tells() {
     tried(a_thread_that_decided_or_warmed_under_no_name_hears_what_it_tells_in_a_try);
@@ -1064,11 +994,10 @@ fn a_thread_that_decided_or_warmed_under_no_name_hears_what_it_tells_in_a_try(ma
     true
 }
 
-/// A pair decided as a named decider keeps the decider's instance on the
-/// thread until the plugin's last close of the decision: each side's
-/// resource is dropped on it. So two pairs decided by two threads that act
-/// as one decider use the fuel two pairs use under no name, to the unit, on
-/// one instance.
+/// A pair decided as a named decider keeps the decider's instance on the thread until the plugin's
+/// last close of the decision: each side's resource is dropped on it. So two pairs decided by two
+/// threads that act as one decider use the fuel two pairs use under no name, to the unit, on one
+/// instance.
 #[test]
 fn a_named_pair_decision_keeps_its_instance_to_the_plugins_last_close() {
     let runtime = runtime();
@@ -1114,16 +1043,8 @@ fn a_named_pair_decision_keeps_its_instance_to_the_plugins_last_close() {
     );
 }
 
-/// A warm-up whose telling faults the instance leaves no mark for a decision:
-/// the next decision on that thread makes an instance at its open and is the
-/// plugin's own, not the fallback's.
-///
-/// That instance is a lazy `init`, on the wall clock: one the host ended at
-/// its frame's deadline is an instantiation begun and no instance made, in
-/// a decision that took the frame or more on that clock, and the fallback
-/// picks. A try that counts the one and clocks the other says so and is
-/// made again ([`tried`]): that its decision picked is asserted there too.
-/// Every other read is asserted in the try that stands, the last one too.
+/// A warm-up whose telling faults the instance leaves no mark for a decision: the next decision on
+/// that thread makes an instance at its open and is the plugin's own, not the fallback's.
 #[test]
 fn a_warm_up_whose_telling_faults_leaves_the_next_decision_the_plugins_own() {
     use smg_grand_central::tracking::Membership;
@@ -1299,18 +1220,8 @@ fn a_thread_that_turns_to_another_name_gives_the_held_one_back_first() {
     );
 }
 
-/// A thread that still holds a named decider's instance when its name ends
-/// gives it back before it acts under no name: what it then tells reaches
-/// its own instance and not the decider's.
-///
-/// The named decider's instance is made by the first dispatch told as it, a
-/// lazy `init` on the wall clock: one the host ended at its frame's deadline
-/// is an instantiation begun and no instance made, the dispatch is heard by
-/// none, and the second dispatch begins the instantiation again. A try
-/// whose two dispatches began two instantiations and made fewer instances,
-/// and took the frame or more on that clock, says so and is made again
-/// ([`tried`]). Every other read is asserted in the try that stands, the
-/// last one too.
+/// A thread that still holds a named decider's instance when its name ends gives it back before it
+/// acts under no name: what it then tells reaches its own instance and not the decider's.
 #[test]
 fn a_thread_whose_name_ends_gives_the_held_decider_back_before_it_acts_as_itself() {
     tried(a_thread_whose_name_ends_gives_the_held_decider_back_before_it_acts_as_itself_in_a_try);
@@ -1344,6 +1255,8 @@ fn a_thread_whose_name_ends_gives_the_held_decider_back_before_it_acts_as_itself
         stats.instantiations - stood.instantiations,
         stats.lazy_instantiations - stood.lazy_instantiations,
     );
+    // A host-ended `init` leaves the first dispatch heard by none, and the second begins the
+    // instantiation again: two begun, fewer instances made.
     if begun == 2
         && a_slow_try_an_instance_short_is_made_again(CASE, (begun, paid), took, made >= TRIES)
     {
@@ -1373,13 +1286,11 @@ fn a_thread_whose_name_ends_gives_the_held_decider_back_before_it_acts_as_itself
     true
 }
 
-/// Both opens of a decision run on the instance its bring brought. A
-/// thread acts as a decider whose instance heard two dispatches, and
-/// decides a pair. Between the pair's two opens another thread takes a
-/// whole turn as that decider: the rest then names that thread's place and
-/// keeps an instance that heard none. The pair's second side still decides
-/// on the instance its first side brought. An open that checked that hold
-/// would find it stale, drop it and decide on the instance at rest.
+/// Both opens of a decision run on the instance its bring brought. A thread acts as a decider whose
+/// instance heard two dispatches and decides a pair; between the pair's two opens another thread
+/// takes a whole turn as that decider, so the rest names that thread's place and keeps an instance
+/// that heard none. The second side still decides on the instance its first side brought: an open
+/// that checked that hold would find it stale and decide on the instance at rest.
 #[test]
 fn both_opens_of_a_pair_decide_on_the_instance_its_bring_brought() {
     let runtime = runtime();
@@ -1506,8 +1417,8 @@ fn a_named_deciders_latency_window_is_one_on_whichever_thread_acts_as_it() {
     );
 }
 
-/// The thread that loaded is told as before, also after it forgot the
-/// load's instance: the next event it tells makes an instance and is heard.
+/// The thread that loaded is told also after it forgot the load's instance: the next event it tells
+/// makes an instance and is heard.
 #[test]
 fn the_thread_that_loaded_hears_what_it_tells_after_it_forgot_its_instance() {
     let runtime = runtime();

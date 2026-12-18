@@ -1,6 +1,6 @@
 //! The merged response stream of one request: its choices polled together, ended early by
-//! the `Abort` RPC or by shutdown. Engine-neutral: each servicer's `Generate` builds one
-//! over its own choice streams; the cancellation semantics ([`CancelReason`]) live here.
+//! the `Abort` RPC or by shutdown. Engine-neutral; the cancellation semantics ([`CancelReason`])
+//! live here.
 
 use std::{
     collections::VecDeque,
@@ -61,10 +61,10 @@ where
     }
 }
 
-/// The choices of one request: the one choice of a request without fan-out, polled in
-/// place, or the `SelectAll` merge of an `n > 1` fan-out. The merge re-queues a choice
-/// behind every item it yields (a task node allocated, the choice moved out and back per
-/// output), which a single choice never needs; it lives inline, boxed once with the stream.
+/// The choices of one request: the one choice of a request without fan-out, polled in place,
+/// or the `SelectAll` merge of an `n > 1` fan-out. The merge re-queues a choice behind every
+/// item it yields (a task node allocated, the choice moved out and back per output), which a
+/// single choice never needs.
 pub(crate) enum Choices<C> {
     /// The one choice of a request without fan-out; `None` once it ended.
     One(Option<C>),
@@ -217,20 +217,18 @@ where
                 if let Some(response) = aborted.pop_front() {
                     return Poll::Ready(Some(Ok(response)));
                 }
-                // A shutdown that cut a choice still open ends the stream with its
-                // status; a plain abort just ends it.
                 return Poll::Ready(this.cut.take().map(|status| {
                     this.metrics.failed(status.code());
                     Err(status)
                 }));
             }
-            // The cancellation names its cause. An `Abort` RPC ends the request as the
-            // Python servicer does: each open choice's `Complete(finish_reason = "abort")`.
-            // A shutdown with the request still open is its engine side going away (the
-            // lifecycle owner stopped the pair after the engine exited, or a drain's grace
-            // ran out): no completion the caller could read as a short answer, so the
-            // stream ends with UNAVAILABLE, which the Router classes as the worker's failure.
-            // Either way dropping the choices aborts the engine side.
+            // The cancellation names its cause. An `Abort` RPC ends each open choice with
+            // `Complete(finish_reason = "abort")`, as the Python servicer does. A shutdown with
+            // the request still open is its engine side going away (the lifecycle owner stopped
+            // the pair after the engine exited, or a drain's grace ran out): the stream ends with
+            // UNAVAILABLE, which the Router classes as the worker's failure, not a completion the
+            // caller could read as a short answer. Either way dropping the choices aborts the
+            // engine side.
             if let Poll::Ready(reason) = Pin::new(&mut this.cancel).poll(cx) {
                 if reason == Ok(CancelReason::Shutdown) {
                     // A choice the engine (or a stop string) finished before this poll
