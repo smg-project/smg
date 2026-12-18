@@ -130,7 +130,7 @@ fn both_shadows_and_a_later_decode_use_the_promoted_pairs_refusal() {
             );
             check(shadow, overloaded);
         }
-        let held = prefill.id;
+        let held = (prefill.id, prefill.position);
         let again = engine.decide_decode(&req, &pool, pools, held, None, &cx, scratch);
         assert!(again.pick().is_some());
         let later =
@@ -160,7 +160,7 @@ fn a_later_decode_shadow_reads_every_partner_its_call_read_past_a_doubt() {
         classed(doubted(2, 0), 2),
     ];
     let (pool, cx) = (PoolFacts::default(), Constraints::default());
-    let held = prefills[1].id;
+    let held = (prefills[1].id, prefills[1].position);
     let mut among_first = 0;
     for seed in 0..16 {
         let (req, scratch) = (facts(seed), &mut Scratch::new());
@@ -205,7 +205,11 @@ fn a_pairs_decode_shadow_is_put_to_its_bindings_rule() {
             decodes: &decodes,
             ..PairPools::default()
         };
-        let (held, side, scratch) = (prefills[0].id, PairSide::Decode, &mut Scratch::new());
+        let (held, side, scratch) = (
+            (prefills[0].id, prefills[0].position),
+            PairSide::Decode,
+            &mut Scratch::new(),
+        );
         // What a twin said beside `live`: its first decode and the veto
         // its trace names. A twin that speaks names the live decode.
         let beside = |live: &Decision, twin: Option<Decision>| {
@@ -264,7 +268,11 @@ fn a_pairs_decode_shadow_reads_its_bindings_word() {
     let said = |shed: bool| {
         let healthy: Vec<Box<dyn Filter>> = vec![Box::new(Healthy)];
         let engine = pair_engine_of(shed, [vetoes(), healthy]);
-        let (held, side, scratch) = (prefills[0].id, PairSide::Decode, &mut Scratch::new());
+        let (held, side, scratch) = (
+            (prefills[0].id, prefills[0].position),
+            PairSide::Decode,
+            &mut Scratch::new(),
+        );
         let first = engine.decide_pair(&req, &pool, pools, &cx, &cx, scratch);
         let live = first.pick().expect("a pair");
         assert_eq!(live.trace.lifted, LiftedVeto::None);
@@ -1061,7 +1069,7 @@ fn a_sides_shadow_that_shows_its_rows_runs_under_its_own_scope_where_its_frames_
             );
             shadow.map(|shadow| order(&shadow)[0] == [pair.0, pair.1][side.index()])
         });
-        let held = prefills[pair.0 as usize].id;
+        let held = (prefills[pair.0 as usize].id, pair.0);
         let again = engine.decide_decode(&req, &pool, pools, held, None, &cx, scratch);
         let shut =
             engine.shadow_decode_later(0, &req, &pool, pools, held, None, &cx, scratch, &|_| None);
@@ -1165,7 +1173,7 @@ fn a_sides_shadow_that_shows_its_rows_says_none_over_a_mask_beside_its_rows() {
             );
             shadow.is_some()
         });
-        let held = prefills[pair.0 as usize].id;
+        let held = (prefills[pair.0 as usize].id, pair.0);
         let _ = engine.decide_decode(&req, &pool, pools, held, None, decode_cx, scratch);
         let later = engine.shadow_decode_later_as::<true>(
             0,

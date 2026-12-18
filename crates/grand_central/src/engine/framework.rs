@@ -115,7 +115,7 @@ use engines::{run_engines, run_owned};
 pub(crate) use issuing::{Apart, Issuing, Stated, Stood};
 pub use keyed::PoolRows;
 #[cfg(feature = "in-process")]
-pub(crate) use pair::FollowsBy;
+pub(crate) use pair::{prefill_row, FollowsBy};
 pub use pair_pools::{FirstPartners, FirstPartnersError, PairPools, PairTable, PairTableError};
 #[cfg(feature = "in-process")]
 pub(crate) use request_match::TenantBands;
