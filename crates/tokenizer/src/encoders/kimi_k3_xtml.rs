@@ -35,7 +35,7 @@
 //! literal anchor spelled inside message text stays text, as the checkpoint's
 //! own encoder keeps it.
 
-use std::{cell::Cell, collections::HashMap};
+use std::{borrow::Cow, cell::Cell, collections::HashMap};
 
 use anyhow::{anyhow, Result};
 use serde::{ser::SerializeMap, Serialize, Serializer};
@@ -245,18 +245,19 @@ fn render_xtml(
     // role and would skip it; the same rule here.
     let developer = developer_messages_as_system(messages);
     let messages = developer.as_deref().unwrap_or(messages);
-    // Re-sort tool results by tool_call_id, then normalize each message
-    // (coerce tool-call arguments) — both side-effect free, mirroring the
-    // Python entry point. Tool schemas are written with sorted keys.
-    let reordered = normalize_xtml_tool_result_messages(messages);
-    let normalized: Vec<Value> = reordered.iter().map(normalize_message).collect();
+    // Re-sort tool results by `tool_call_id` only when a run actually changes
+    // order or resolved tool name; tool-call arguments normalize on the fly.
+    let reordered = normalize_xtml_tool_result_messages_if_needed(messages);
+    let messages = reordered.as_deref().unwrap_or(messages);
 
     // Top-level tools declaration, written with sorted keys by `push_tool_declare`.
     let tools: Option<&[Value]> = params.tools.filter(|t| !t.is_empty());
 
     let thinking = resolve_thinking(params.template_kwargs, params.thinking);
 
-    let mut out: Vec<PromptSegment> = Vec::new();
+    let extra = if tools.is_some() { 100 } else { 36 };
+    let mut out: Vec<PromptSegment> =
+        Vec::with_capacity(messages.len().saturating_mul(22).saturating_add(extra));
 
     if let Some(tools) = tools {
         push_tool_declare(&mut out, tools, false)?;
@@ -278,7 +279,7 @@ fn render_xtml(
     // a missing name by position, mirroring the Python module-local state.
     let mut cursor = ToolCallCursor::default();
 
-    for message in &normalized {
+    for message in messages {
         let obj = match message.as_object() {
             Some(o) => o,
             None => continue,
@@ -371,19 +372,18 @@ fn push_effort_directive(
     Ok(())
 }
 
-/// A `message` tag's attributes: the role and, when the message carries a
-/// non-empty `name`, the name.
-fn message_attrs(role: &str, obj: &Map<String, Value>) -> Vec<(&'static str, String)> {
-    let mut attrs = vec![("role", role.to_string())];
+/// Opens a `message` tag with its role and optional non-empty `name` attribute.
+fn push_open_message(out: &mut Vec<PromptSegment>, role: &str, obj: &Map<String, Value>) {
     if let Some(name) = nonempty_name(obj) {
-        attrs.push(("name", name));
+        push_open_tag(out, "message", &[("role", role), ("name", name)]);
+    } else {
+        push_open_tag(out, "message", &[("role", role)]);
     }
-    attrs
 }
 
 /// A whole `message` element: the open tag with `attrs`, the content, the
 /// close tag and the end-of-message marker.
-fn push_message(out: &mut Vec<PromptSegment>, attrs: &[(&str, String)], content: Option<&Value>) {
+fn push_message(out: &mut Vec<PromptSegment>, attrs: &[(&str, &str)], content: Option<&Value>) {
     push_open_tag(out, "message", attrs);
     push_content(out, content);
     push_close_tag(out, "message");
@@ -392,7 +392,10 @@ fn push_message(out: &mut Vec<PromptSegment>, attrs: &[(&str, String)], content:
 
 /// A user message: a `message` element with its role and name.
 fn push_user_message(out: &mut Vec<PromptSegment>, obj: &Map<String, Value>) {
-    push_message(out, &message_attrs("user", obj), obj.get("content"));
+    push_open_message(out, "user", obj);
+    push_content(out, obj.get("content"));
+    push_close_tag(out, "message");
+    push_end_of_msg(out);
 }
 
 /// A system message: a dynamic tool declaration when it carries tools, a
@@ -405,7 +408,10 @@ fn push_system_message(out: &mut Vec<PromptSegment>, obj: &Map<String, Value>) -
     {
         push_tool_declare(out, tools, true)?;
     } else {
-        push_message(out, &message_attrs("system", obj), obj.get("content"));
+        push_open_message(out, "system", obj);
+        push_content(out, obj.get("content"));
+        push_close_tag(out, "message");
+        push_end_of_msg(out);
     }
     Ok(())
 }
@@ -415,7 +421,7 @@ fn push_system_message(out: &mut Vec<PromptSegment>, obj: &Map<String, Value>) -
 /// position (the Python module-local state).
 #[derive(Default)]
 struct ToolCallCursor<'a> {
-    current_tool_calls: Option<&'a Vec<Value>>,
+    current_tool_calls: Option<&'a [Value]>,
     tool_index: usize,
 }
 
@@ -423,7 +429,10 @@ impl<'a> ToolCallCursor<'a> {
     /// An assistant turn: its tool calls are the current ones, the result
     /// count starts over.
     fn start_turn(&mut self, assistant: &'a Map<String, Value>) {
-        self.current_tool_calls = assistant.get("tool_calls").and_then(Value::as_array);
+        self.current_tool_calls = assistant
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice);
         self.tool_index = 0;
     }
 
@@ -435,19 +444,28 @@ impl<'a> ToolCallCursor<'a> {
 
     /// The name of the call the result at `index` answers, by position, when
     /// the current turn made that many calls and the call names a function.
-    fn name_by_position(&self, index: usize) -> Option<String> {
-        let tcs = self.current_tool_calls?;
-        if index <= tcs.len() {
-            let tc = &tcs[index - 1];
-            let fnobj = function_or_self(tc);
-            fnobj
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        } else {
-            None
+    fn name_by_position(&self, index: usize) -> Option<&'a str> {
+        name_by_position(self.current_tool_calls?, index)
+    }
+}
+
+fn name_by_position(tool_calls: &[Value], index: usize) -> Option<&str> {
+    let tc = tool_calls.get(index.checked_sub(1)?)?;
+    function_or_self(tc).get("name").and_then(Value::as_str)
+}
+
+/// Formats `n` in base 10 into a stack buffer with no heap allocation.
+fn format_usize(mut n: usize, buf: &mut [u8; 20]) -> &str {
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
         }
     }
+    std::str::from_utf8(&buf[pos..]).unwrap_or_default()
 }
 
 /// A tool message: a `message` element with the tool's name (its own `tool`
@@ -463,7 +481,6 @@ fn push_tool_message(
         .get("tool")
         .and_then(Value::as_str)
         .or_else(|| obj.get("name").and_then(Value::as_str))
-        .map(str::to_string)
         .or_else(|| cursor.name_by_position(tool_index))
         .ok_or_else(|| {
             anyhow!(
@@ -471,13 +488,11 @@ fn push_tool_message(
                  or match a preceding assistant tool_call by order."
             )
         })?;
+    let mut idx_buf = [0u8; 20];
+    let idx_str = format_usize(tool_index, &mut idx_buf);
     push_message(
         out,
-        &[
-            ("role", "tool".to_string()),
-            ("tool", tool_name),
-            ("index", tool_index.to_string()),
-        ],
+        &[("role", "tool"), ("tool", tool_name), ("index", idx_str)],
         obj.get("content"),
     );
     Ok(())
@@ -490,7 +505,7 @@ fn push_assistant_message(
     obj: &Map<String, Value>,
     thinking: bool,
 ) -> Result<()> {
-    push_open_tag(out, "message", &message_attrs("assistant", obj));
+    push_open_message(out, "assistant", obj);
     render_assistant_segments(out, obj, thinking)?;
     push_close_tag(out, "message");
     push_end_of_msg(out);
@@ -527,7 +542,7 @@ fn push_tool_choice(
 /// the turn starts in (`think` or `response`) opened; the span of that
 /// opener is what the reference bills as pending.
 fn push_generation_prompt(out: &mut Vec<PromptSegment>, thinking: bool) -> std::ops::Range<usize> {
-    push_open_tag(out, "message", &[("role", "assistant".to_string())]);
+    push_open_tag(out, "message", &[("role", "assistant")]);
     let start = out.len();
     push_open_tag(out, if thinking { "think" } else { "response" }, &[]);
     start..out.len()
@@ -549,6 +564,19 @@ fn push_text(out: &mut Vec<PromptSegment>, text: &str) {
     }
 }
 
+fn push_text_owned(out: &mut Vec<PromptSegment>, text: String) {
+    if !text.is_empty() {
+        out.push(PromptSegment::text(text));
+    }
+}
+
+fn push_text_cow(out: &mut Vec<PromptSegment>, text: Cow<'_, str>) {
+    match text {
+        Cow::Borrowed(s) => push_text(out, s),
+        Cow::Owned(s) => push_text_owned(out, s),
+    }
+}
+
 /// Message text (`_append_text` in the reference): ordinary BPE, special
 /// spellings included. A `<|media_pad|>` typed in a message stays text, as
 /// the checkpoint's own encoder keeps it; the anchors the media pipeline
@@ -557,21 +585,40 @@ fn push_message_text(out: &mut Vec<PromptSegment>, text: &str) {
     push_text(out, text);
 }
 
-fn escape_attr_value(value: &str) -> String {
-    value.replace('&', "&amp;").replace('"', "&quot;")
+fn escape_attr_value(value: &str) -> Cow<'_, str> {
+    if !value.as_bytes().iter().any(|&b| b == b'&' || b == b'"') {
+        return Cow::Borrowed(value);
+    }
+    let mut out = String::with_capacity(value.len() + 5);
+    let mut last = 0;
+    for (idx, b) in value.bytes().enumerate() {
+        let repl = match b {
+            b'&' => "&amp;",
+            b'"' => "&quot;",
+            _ => continue,
+        };
+        out.push_str(&value[last..idx]);
+        out.push_str(repl);
+        last = idx + 1;
+    }
+    out.push_str(&value[last..]);
+    Cow::Owned(out)
 }
 
 fn push_attr(out: &mut Vec<PromptSegment>, key: &str, value: &str) {
-    push_text(out, &format!(" {key}"));
+    let mut spaced = String::with_capacity(key.len() + 1);
+    spaced.push(' ');
+    spaced.push_str(key);
+    push_text_owned(out, spaced);
     push_text(out, "=\"");
-    push_text(out, &escape_attr_value(value));
+    push_text_cow(out, escape_attr_value(value));
     push_text(out, "\"");
 }
 
-fn push_open_tag(out: &mut Vec<PromptSegment>, tag: &str, attrs: &[(&str, String)]) {
+fn push_open_tag(out: &mut Vec<PromptSegment>, tag: &str, attrs: &[(&str, &str)]) {
     push_control(out, OPEN_TOKEN);
     push_text(out, tag);
-    for (key, value) in attrs {
+    for &(key, value) in attrs {
         push_attr(out, key, value);
     }
     push_control(out, SEP_TOKEN);
@@ -593,12 +640,25 @@ fn push_internal_system_message(out: &mut Vec<PromptSegment>, message_type: &str
     push_open_tag(
         out,
         "message",
-        &[
-            ("role", "system".to_string()),
-            ("type", message_type.to_string()),
-        ],
+        &[("role", "system"), ("type", message_type)],
     );
     push_text(out, body.trim());
+    push_close_tag(out, "message");
+    push_end_of_msg(out);
+}
+
+/// Emits an internal system message, moving an already-trimmed owned body.
+fn push_internal_system_message_owned(
+    out: &mut Vec<PromptSegment>,
+    message_type: &str,
+    body: String,
+) {
+    push_open_tag(
+        out,
+        "message",
+        &[("role", "system"), ("type", message_type)],
+    );
+    push_text_owned(out, body);
     push_close_tag(out, "message");
     push_end_of_msg(out);
 }
@@ -646,17 +706,7 @@ fn push_tool_declare(out: &mut Vec<PromptSegment>, tools: &[Value], dynamic: boo
              ```json\n{compact}\n```"
         )
     };
-    push_open_tag(
-        out,
-        "message",
-        &[
-            ("role", "system".to_string()),
-            ("type", "tool-declare".to_string()),
-        ],
-    );
-    push_text(out, &body);
-    push_close_tag(out, "message");
-    push_end_of_msg(out);
+    push_internal_system_message_owned(out, "tool-declare", body);
     Ok(())
 }
 
@@ -677,7 +727,7 @@ fn push_thinking_effort(out: &mut Vec<PromptSegment>, effort: &str) {
         ),
         effort = effort,
     );
-    push_internal_system_message(out, "thinking-effort", &body);
+    push_internal_system_message_owned(out, "thinking-effort", body);
 }
 
 /// Emit the `response-format` internal system message for `json_object` /
@@ -724,11 +774,23 @@ fn push_response_format(
                  The JSON data must match the following schema:\n\
                  ```json\n{schema}\n```"
             );
-            push_internal_system_message(out, "response-format", &body);
+            push_internal_system_message_owned(out, "response-format", body);
         }
         _ => {}
     }
     Ok(())
+}
+
+fn push_call_arguments(out: &mut Vec<PromptSegment>, args: &Map<String, Value>) {
+    for (key, value) in args {
+        push_open_tag(
+            out,
+            "argument",
+            &[("key", key.as_str()), ("type", xtml_type(value))],
+        );
+        push_text_cow(out, xtml_value(value));
+        push_close_tag(out, "argument");
+    }
 }
 
 fn render_assistant_segments(
@@ -749,10 +811,7 @@ fn render_assistant_segments(
             .or_else(|| msg.get("reasoning"));
         push_open_tag(out, "think", &[]);
         if let Some(rc) = reasoning {
-            let rc_str = plain_string(rc);
-            if !rc_str.is_empty() {
-                push_message_text(out, &rc_str);
-            }
+            push_text_cow(out, plain_string(rc));
         }
         push_close_tag(out, "think");
     }
@@ -767,33 +826,24 @@ fn render_assistant_segments(
         .filter(|a| !a.is_empty())
     {
         push_open_tag(out, "tools", &[]);
+        let mut idx_buf = [0u8; 20];
         for (idx, tool_call) in tool_calls.iter().enumerate() {
-            let index = idx + 1;
+            let idx_str = format_usize(idx + 1, &mut idx_buf);
             let fnobj = function_or_self(tool_call);
             let name = fnobj
                 .get("name")
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow!("Kimi K3 tool call is missing a function name"))?;
-            push_open_tag(
-                out,
-                "call",
-                &[("tool", name.to_string()), ("index", index.to_string())],
-            );
-            let json_block = fnobj.get("_xtml_json_block").and_then(Value::as_str);
-            if let Some(block) = json_block {
-                push_open_tag(out, "json", &[("type", "object".to_string())]);
-                push_message_text(out, block);
-                push_close_tag(out, "json");
-            } else if let Some(args) = fnobj.get("arguments").and_then(Value::as_object) {
-                for (key, value) in args {
-                    push_open_tag(
-                        out,
-                        "argument",
-                        &[("key", key.clone()), ("type", xtml_type(value))],
-                    );
-                    push_message_text(out, &xtml_value(value));
-                    push_close_tag(out, "argument");
+            push_open_tag(out, "call", &[("tool", name), ("index", idx_str)]);
+            match resolve_tool_arguments(fnobj.get("arguments")) {
+                NormalizedArgs::JsonBlock(block) => {
+                    push_open_tag(out, "json", &[("type", "object")]);
+                    push_message_text(out, block);
+                    push_close_tag(out, "json");
                 }
+                NormalizedArgs::Borrowed(args) => push_call_arguments(out, args),
+                NormalizedArgs::Owned(args) => push_call_arguments(out, &args),
+                NormalizedArgs::Empty => {}
             }
             push_close_tag(out, "call");
         }
@@ -813,18 +863,17 @@ fn function_or_self(tool_call: &Value) -> &Value {
     }
 }
 
-fn nonempty_name(obj: &Map<String, Value>) -> Option<String> {
+fn nonempty_name(obj: &Map<String, Value>) -> Option<&str> {
     obj.get("name")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
 }
 
 // ---------------------------------------------------------------------------
 // XTML value typing
 // ---------------------------------------------------------------------------
 
-fn xtml_type(value: &Value) -> String {
+fn xtml_type(value: &Value) -> &'static str {
     match value {
         Value::Bool(_) => "boolean",
         Value::Null => "null",
@@ -833,25 +882,24 @@ fn xtml_type(value: &Value) -> String {
         Value::Object(_) => "object",
         Value::Array(_) => "array",
     }
-    .to_string()
 }
 
 /// `_xtml_value`: strings pass through verbatim; everything else is written as
 /// the reference's `json.dumps(value, ensure_ascii=False)` writes it, so an
 /// object or array value has `", "` and `": "` between its items and keeps the
 /// key order of the call.
-fn xtml_value(value: &Value) -> String {
+fn xtml_value(value: &Value) -> Cow<'_, str> {
     match value {
-        Value::String(s) => s.clone(),
-        other => json_dumps::to_string(other),
+        Value::String(s) => Cow::Borrowed(s.as_str()),
+        other => Cow::Owned(json_dumps::to_string(other)),
     }
 }
 
 /// `str(value)` for text emission: strings verbatim, everything else JSON.
-fn plain_string(value: &Value) -> String {
+fn plain_string(value: &Value) -> Cow<'_, str> {
     match value {
-        Value::String(s) => s.clone(),
-        other => serde_json::to_string(other).unwrap_or_default(),
+        Value::String(s) => Cow::Borrowed(s.as_str()),
+        other => Cow::Owned(serde_json::to_string(other).unwrap_or_default()),
     }
 }
 
@@ -867,13 +915,13 @@ fn is_truthy(value: &Value) -> bool {
 }
 
 /// `str(scalar)` used for tool-call-id keys.
-fn scalar_str(value: &Value) -> String {
+fn scalar_str(value: &Value) -> Cow<'_, str> {
     match value {
-        Value::String(s) => s.clone(),
-        Value::Bool(true) => "True".to_string(),
-        Value::Bool(false) => "False".to_string(),
-        Value::Null => "None".to_string(),
-        other => other.to_string(),
+        Value::String(s) => Cow::Borrowed(s.as_str()),
+        Value::Bool(true) => Cow::Borrowed("True"),
+        Value::Bool(false) => Cow::Borrowed("False"),
+        Value::Null => Cow::Borrowed("None"),
+        other => Cow::Owned(other.to_string()),
     }
 }
 
@@ -896,10 +944,6 @@ fn json_compact(value: &impl Serialize, spelled_apart: &Cell<bool>) -> Result<St
             .map_err(Into::into);
     }
     Ok(text)
-}
-
-fn empty_object() -> Value {
-    Value::Object(Map::new())
 }
 
 /// A value that serializes with the keys of every object in ascending order
@@ -958,86 +1002,127 @@ impl Serialize for SortedKeys<'_> {
 // Message normalization (side-effect free — inputs are never mutated)
 // ---------------------------------------------------------------------------
 
-/// Coerce a tool call's `arguments` into `(object, optional_raw_json_block)`.
-///
-/// Mirrors Python's `normalize_tool_arguments`, but is infallible: malformed
-/// argument types that the Python reference would `raise` on instead degrade to
-/// empty arguments (or, for unparsable strings, a raw JSON block), so a single
-/// bad tool call cannot abort the whole render.
-fn normalize_tool_arguments(arguments: Option<&Value>) -> (Value, Option<String>) {
+/// Resolved form of one tool call's `arguments` field without cloning messages.
+enum NormalizedArgs<'a> {
+    Empty,
+    Borrowed(&'a Map<String, Value>),
+    Owned(Map<String, Value>),
+    JsonBlock(&'a str),
+}
+
+/// Coerce a tool call's `arguments` into a borrowed/parsed object or raw JSON
+/// block without mutating or cloning the enclosing message.
+fn resolve_tool_arguments(arguments: Option<&Value>) -> NormalizedArgs<'_> {
     match arguments {
-        None | Some(Value::Null) => (empty_object(), None),
-        Some(Value::Object(m)) => (Value::Object(m.clone()), None),
+        None | Some(Value::Null) => NormalizedArgs::Empty,
+        Some(Value::Object(map)) => NormalizedArgs::Borrowed(map),
         Some(Value::String(s)) => {
-            // An empty string is no arguments; a blank one is not JSON and is
-            // kept as a raw block below.
             if s.is_empty() {
-                return (empty_object(), None);
+                return NormalizedArgs::Empty;
             }
             match serde_json::from_str::<Value>(s) {
-                Ok(Value::Object(m)) => (Value::Object(m), None),
-                // Non-object JSON (Python raises); keep the raw text as a block.
-                Ok(_) => (empty_object(), Some(s.clone())),
-                // Unparsable (Python's `except: return {}, arguments`).
-                Err(_) => (empty_object(), Some(s.clone())),
+                Ok(Value::Object(map)) => NormalizedArgs::Owned(map),
+                Ok(_) | Err(_) => NormalizedArgs::JsonBlock(s.as_str()),
             }
         }
-        // Non-str/non-dict (Python raises TypeError); drop to empty arguments.
-        Some(_) => (empty_object(), None),
+        Some(_) => NormalizedArgs::Empty,
     }
 }
 
-/// Normalize any `tool_calls[].arguments` of a message.
-fn normalize_message(message: &Value) -> Value {
-    let obj = match message.as_object() {
-        Some(o) => o,
-        None => return message.clone(),
-    };
-    let mut normalized = obj.clone();
-
-    let tool_calls = match normalized.get("tool_calls").and_then(Value::as_array) {
-        Some(tc) if !tc.is_empty() => tc.clone(),
-        _ => return Value::Object(normalized),
-    };
-
-    let mut normalized_calls: Vec<Value> = Vec::with_capacity(tool_calls.len());
-    for tool_call in &tool_calls {
-        let tc_obj = match tool_call.as_object() {
-            Some(o) => o,
-            None => {
-                normalized_calls.push(tool_call.clone());
-                continue;
-            }
+/// First-match lookup of `key` in `tool_calls` by `id`, returning its 1-based
+/// position and function name without allocating an index vector.
+fn lookup_tool_call<'a>(tool_calls: &'a [Value], key: &str) -> Option<(usize, Option<&'a str>)> {
+    for (pos0, tool_call) in tool_calls.iter().enumerate() {
+        let Some(tc_obj) = tool_call.as_object() else {
+            continue;
         };
-        let mut tc = tc_obj.clone();
-        match tc.get("function").and_then(|f| f.as_object()).cloned() {
-            Some(mut fnmap) => {
-                let (args, json_block) = normalize_tool_arguments(fnmap.get("arguments"));
-                fnmap.insert("arguments".to_string(), args);
-                apply_json_block(&mut fnmap, json_block);
-                tc.insert("function".to_string(), Value::Object(fnmap));
-            }
-            None => {
-                let (args, json_block) = normalize_tool_arguments(tc.get("arguments"));
-                tc.insert("arguments".to_string(), args);
-                apply_json_block(&mut tc, json_block);
-            }
+        let Some(call_id) = tc_obj.get("id").filter(|v| !v.is_null()) else {
+            continue;
+        };
+        if scalar_str(call_id).as_ref() == key {
+            let name = function_or_self(tool_call)
+                .get("name")
+                .and_then(Value::as_str);
+            return Some((pos0 + 1, name));
         }
-        normalized_calls.push(Value::Object(tc));
     }
-    normalized.insert("tool_calls".to_string(), Value::Array(normalized_calls));
-    Value::Object(normalized)
+    None
 }
 
-fn apply_json_block(map: &mut Map<String, Value>, json_block: Option<String>) {
-    match json_block {
-        None => {
-            map.remove("_xtml_json_block");
+/// Returns `true` when [`normalize_xtml_tool_result_messages`] would reorder a
+/// `tool` run or change the tool name resolved by [`push_tool_message`].
+fn needs_tool_result_normalization(messages: &[Value]) -> bool {
+    if !messages.iter().any(|m| role_of(m) == Some("tool")) {
+        return false;
+    }
+    let mut current_tool_calls: Option<&[Value]> = None;
+    let mut tool_index = 0usize;
+    let mut i = 0;
+    while i < messages.len() {
+        let message = &messages[i];
+        let role = role_of(message);
+        if role == Some("assistant") {
+            current_tool_calls = message
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+                .map(Vec::as_slice);
+            tool_index = 0;
+            i += 1;
+            continue;
         }
-        Some(block) => {
-            map.insert("_xtml_json_block".to_string(), Value::String(block));
+        if role != Some("tool") {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i < messages.len() && role_of(&messages[i]) == Some("tool") {
+            i += 1;
+        }
+        let run_base_index = tool_index;
+        tool_index += i - run_start;
+        let Some(tcs) = current_tool_calls else {
+            continue;
+        };
+        let mut prev_pos = 0usize;
+        let mut run_needs_change = false;
+        let mut unresolved = false;
+        for (offset, tool_message) in messages[run_start..i].iter().enumerate() {
+            let matched = tool_message
+                .get("tool_call_id")
+                .or_else(|| tool_message.get("id"))
+                .filter(|v| !v.is_null())
+                .and_then(|id| lookup_tool_call(tcs, &scalar_str(id)));
+            let Some((pos, name)) = matched else {
+                unresolved = true;
+                break;
+            };
+            if pos < prev_pos {
+                run_needs_change = true;
+            }
+            prev_pos = pos;
+            if let Some(nm) = name {
+                let resolved = tool_message
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .or_else(|| tool_message.get("name").and_then(Value::as_str))
+                    .or_else(|| name_by_position(tcs, run_base_index + offset + 1));
+                if resolved != Some(nm) {
+                    run_needs_change = true;
+                }
+            }
+        }
+        if !unresolved && run_needs_change {
+            return true;
         }
     }
+    false
+}
+
+/// Returns `Some(reordered)` only when tool-result normalization changes order
+/// or a resolved tool name; otherwise `None` so callers borrow `messages`.
+fn normalize_xtml_tool_result_messages_if_needed(messages: &[Value]) -> Option<Vec<Value>> {
+    needs_tool_result_normalization(messages).then(|| normalize_xtml_tool_result_messages(messages))
 }
 
 /// Map assistant `tool_calls[].id` to `(1-based position, function name)`.
@@ -1060,7 +1145,7 @@ fn tool_call_id_index(tool_calls: &Value) -> Vec<(String, usize, Option<String>)
             Some(v) if !v.is_null() => v,
             _ => continue,
         };
-        let key = scalar_str(call_id);
+        let key = scalar_str(call_id).into_owned();
         if index.iter().any(|(k, _, _)| k == &key) {
             continue;
         }
@@ -2315,4 +2400,5 @@ mod tests {
         );
         assert!(rendered.contains("Answer in one word."), "{rendered}");
     }
+
 }
