@@ -155,6 +155,7 @@ impl Booking<'_> {
     fn release_turn(&mut self) {
         if self.turn {
             self.turn = false;
+            self.load_limits.unclaim_turn(self.pools);
             self.load_limits.unbook(self.pools);
         }
     }
@@ -165,6 +166,7 @@ impl Drop for Booking<'_> {
         if self.turn {
             self.turn = false;
             let held = self.load_limits.begin_unbook_hold();
+            self.load_limits.unclaim_turn(self.pools);
             self.load_limits.unbook(self.pools);
             if held {
                 self.load_limits.mark_unobservable_stale();

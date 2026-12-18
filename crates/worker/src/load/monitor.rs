@@ -3020,13 +3020,18 @@ impl<G: Generation> WorkerMonitor<G> {
             return Err(no_gauges);
         }
 
-        match worker.metadata().spec.runtime_type {
+        let sampled = tokio::time::Instant::now().into_std();
+        let answer = match worker.metadata().spec.runtime_type {
             RuntimeType::Vllm => Self::fetch_http_load_vllm(worker).await,
             RuntimeType::Sglang => Self::fetch_http_load_sglang(worker).await,
             // Custom engines expose no gauge schema we can parse; the native
             // routes above were their only path.
             _ => Err(no_gauges),
-        }
+        };
+        answer.map(|mut load| {
+            load.sampled_at.get_or_insert(sampled);
+            load
+        })
     }
 
     /// Probe one native load route.
@@ -3080,6 +3085,7 @@ impl<G: Generation> WorkerMonitor<G> {
 
     /// What a native load route answers `request`.
     async fn read_native_loads(request: reqwest::RequestBuilder) -> NativeLoads {
+        let sampled = tokio::time::Instant::now().into_std();
         let resp = match request.send().await {
             Ok(resp) => resp,
             // Transport error or timeout: says nothing about the route.
@@ -3130,6 +3136,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 mut response,
             }) => {
                 response.loads = loads;
+                response.sampled_at.get_or_insert(sampled);
                 // Native HTTP `/v1/loads` and `/loads` JSON responses do not carry
                 // a `dp_rank_count_verified` field, so keep them unverified.
                 response.dp_rank_count_unverified = true;
@@ -3300,11 +3307,13 @@ impl<G: Generation> WorkerMonitor<G> {
         // group's poll (the group awaits every worker's poll together). A
         // poll that times out is a slow worker, not a dead one: the keepalive
         // on the connection is what reports those.
+        let sampled = tokio::time::Instant::now().into_std();
         match tokio::time::timeout(LOAD_POLL_DEADLINE, backend_client.get_loads()).await {
             Ok(Ok(mut load)) => {
                 for member in members {
                     liveness::on_contact(member);
                 }
+                load.sampled_at.get_or_insert(sampled);
                 load.source = LoadReportSource::Poll;
                 Ok(load)
             }
@@ -3340,8 +3349,10 @@ impl<G: Generation> WorkerMonitor<G> {
         worker: &Arc<dyn Worker>,
         source: &dyn LoadSource,
     ) -> Result<WorkerLoadResponse, FetchFailure> {
+        let sampled = tokio::time::Instant::now().into_std();
         match tokio::time::timeout(LOAD_POLL_DEADLINE, source.get_loads()).await {
             Ok(Ok(mut load)) => {
+                load.sampled_at.get_or_insert(sampled);
                 load.source = LoadReportSource::Poll;
                 Ok(load)
             }

@@ -294,6 +294,60 @@ impl LoadLimits {
         })
     }
 
+    /// Reserves one returning booked turn across the enforced pools in `pools`
+    /// when every such pool still has more free workers at `level` than turns
+    /// already placing, or when the admission is unstaffed. Paired with
+    /// [`Self::unclaim_turn`] when the request finishes placing or unwinds.
+    #[inline(always)]
+    pub(crate) fn claim_turn(&self, pools: u8, level: usize) -> bool {
+        let on = pools & self.enforced_queue_pools() & (FIRST | DECODES);
+        if on == 0 {
+            return true;
+        }
+        if on == FIRST {
+            let room = &self.pools[0];
+            let prev = room.placing.fetch_add(1, SeqCst);
+            let stands = self.unstaffed()
+                || (!self.unbooking_closed()
+                    && room
+                        .free
+                        .get(level)
+                        .is_some_and(|free| i64::from(free.load(SeqCst)) > i64::from(prev)));
+            if !stands {
+                room.placing.fetch_sub(1, SeqCst);
+            }
+            return stands;
+        }
+        let mut stands = true;
+        for (pool, room) in self.pools.iter().enumerate() {
+            if on & (1 << pool) == 0 {
+                continue;
+            }
+            let prev = room.placing.fetch_add(1, SeqCst);
+            let unbooking = self.unbooking_closed();
+            let free = room.free.get(level).map_or(0, |free| free.load(SeqCst));
+            stands &= self.unstaffed() || (!unbooking && i64::from(free) > i64::from(prev));
+        }
+        if !stands {
+            self.unclaim_turn(pools);
+        }
+        stands
+    }
+
+    /// Releases a returning-turn claim taken by [`Self::claim_turn`] without
+    /// unbooking `turns_out`.
+    pub(crate) fn unclaim_turn(&self, pools: u8) {
+        let on = pools & self.enforced_queue_pools() & (FIRST | DECODES);
+        if on == 0 {
+            return;
+        }
+        for (pool, room) in self.pools.iter().enumerate() {
+            if on & (1 << pool) != 0 {
+                room.placing.fetch_sub(1, SeqCst);
+            }
+        }
+    }
+
     /// Ends a turn on the pools of `pools`: the request's placing call
     /// picked its workers, or gave the request up. Where a level stands
     /// closed the latch is set by the counts again ([`Self::latched`]),
