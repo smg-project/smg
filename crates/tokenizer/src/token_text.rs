@@ -3271,12 +3271,13 @@ pub(crate) mod tests {
             let hf =
                 HfTokenizer::from_bytes(serde_json::to_vec(&json).expect("json")).expect("tok");
             let table = TokenTextTable::build(&hf).expect("table");
-            let smg: Arc<dyn Tokenizer> = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf));
+            let smg: Arc<dyn Tokenizer> =
+                Arc::new(HuggingFaceTokenizer::from_tokenizer(hf.clone()));
             for skip in [false, true] {
                 for ids in &streams {
                     let full_table = table.render(ids, skip);
-                    let full_smg = smg.decode(ids, skip).expect("decode");
-                    assert_eq!(full_table, full_smg, "{label} full skip={skip} ids={ids:?}");
+                    let full_hf = hf.decode(ids, skip).expect("hf decode");
+                    assert_eq!(full_table, full_hf, "{label} full skip={skip} ids={ids:?}");
                     let (want_steps, want_tail) = window_stream(smg.as_ref(), &[], ids, skip);
                     let mut stream = TokenTextStream::new(Arc::clone(&table), skip);
                     let got_steps: Vec<(bool, String)> = ids
@@ -3294,6 +3295,24 @@ pub(crate) mod tests {
                     );
                     assert_eq!(tail, want_tail, "{label} tail skip={skip} ids={ids:?}");
                 }
+            }
+        }
+        #[cfg(debug_assertions)]
+        {
+            let hf = word_piece(true);
+            let table = TokenTextTable::build(&hf).expect("wp table");
+            for bad in [
+                Later::overflow(Token::Text, 3),
+                Later::overflow(Token::Special, 1),
+                Later::ABSENT,
+            ] {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = table.packed_later_text(bad);
+                }));
+                assert!(
+                    res.is_err(),
+                    "packed_later_text must debug-assert against {bad:?}"
+                );
             }
         }
     }
