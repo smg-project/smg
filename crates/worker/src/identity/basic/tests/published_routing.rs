@@ -614,12 +614,10 @@ fn duplicate_member_pool_never_exposes_torn_counts_during_transition() {
                 solo_dup.try_snapshot().is_none(),
                 "try_snapshot must reject mid-transition on [w, w]"
             );
-            if pause_point == HOOK_MID_COUNT_MOVE {
-                assert!(
-                    !solo_dup.all_available(),
-                    "decrement-before-increment keeps all_available() false mid-move"
-                );
-            }
+            assert!(
+                !solo_dup.all_available(),
+                "all_available() must reject mid-transition on [w, w] at pause point {pause_point}"
+            );
             release.fire();
             writer.join().expect("writer finished");
         });
@@ -649,6 +647,7 @@ fn duplicate_member_pool_never_exposes_torn_counts_during_transition() {
         let worker_ref = &worker;
         let stop_ref = &stop;
         scope.spawn(move || {
+            let _stop_writer = StopOnDrop(stop_ref);
             for _ in 0..5_000 {
                 if stop_ref.load(Ordering::Relaxed) {
                     break;
@@ -656,7 +655,6 @@ fn duplicate_member_pool_never_exposes_torn_counts_during_transition() {
                 let _ = worker_ref.set_overloaded(true);
                 let _ = worker_ref.set_overloaded(false);
             }
-            stop_ref.store(true, Ordering::Release);
         });
         while !stop.load(Ordering::Acquire) {
             if let Some(snap) = pair_dup.try_snapshot() {
@@ -754,6 +752,7 @@ fn overlapping_pools_never_disagree_in_coherent_pair_and_triple() {
         let shared_ref = &shared;
         let stop_ref = &stop;
         scope.spawn(move || {
+            let _stop_writer = StopOnDrop(stop_ref);
             for _ in 0..5_000 {
                 if stop_ref.load(Ordering::Relaxed) {
                     break;
@@ -761,7 +760,6 @@ fn overlapping_pools_never_disagree_in_coherent_pair_and_triple() {
                 let _ = shared_ref.set_overloaded(true);
                 let _ = shared_ref.set_overloaded(false);
             }
-            stop_ref.store(true, Ordering::Release);
         });
         while !stop.load(Ordering::Acquire) {
             if let Some((a, far)) = PoolRoutingSummary::coherent_pair(&pool_a, &far_pool) {
@@ -909,4 +907,50 @@ fn coherent_pair_and_triple_reject_writer_paused_interleavings() {
             "coherent_triple accepted impossible state (stall_pool={stall_pool_idx}): {result:?}"
         );
     }
+}
+
+#[test]
+fn all_available_rejects_in_flight_two_writer_interleaving() {
+    let worker_a = test_worker("http://all-avail-a:8000");
+    let worker_b = test_worker("http://all-avail-b:8000");
+    worker_a.set_status(WorkerStatus::Ready);
+    worker_b.set_status(WorkerStatus::Ready);
+    assert!(worker_b.set_overloaded(true));
+    let summary = summary_of(&[Arc::clone(&worker_a), Arc::clone(&worker_b)]);
+    assert!(!summary.all_available());
+
+    let entered = Arc::new(Signal::default());
+    let release = Arc::new(Signal::default());
+    thread::scope(|scope| {
+        let _release_on_drop = FireOnDrop(Arc::clone(&release));
+        let worker_a_ref = &worker_a;
+        let entered_w = Arc::clone(&entered);
+        let release_w = Arc::clone(&release);
+        let writer = scope.spawn(move || {
+            let _entered_on_drop = FireOnDrop(Arc::clone(&entered_w));
+            let _hook = set_hook(move |point| {
+                if point == HOOK_AFTER_MARK_IN_FLIGHT {
+                    entered_w.fire();
+                    release_w.wait();
+                }
+            });
+            let _ = worker_a_ref.set_stall(Some(StallReason::Unreachable));
+        });
+        entered.wait();
+        assert!(worker_b.set_overloaded(false));
+        assert!(
+            !summary.all_available(),
+            "all_available() accepted pool while worker A's stall was in flight at hook 9"
+        );
+        release.fire();
+        writer.join().expect("writer finished");
+    });
+
+    assert!(!summary.all_available());
+    let snap = summary.try_snapshot().expect("quiescent snapshot");
+    assert_eq!(snap.count(PublishedRouting::Available), 1);
+    assert_eq!(snap.count(PublishedRouting::Other), 1);
+
+    assert!(worker_a.set_stall(None));
+    assert!(summary.all_available());
 }

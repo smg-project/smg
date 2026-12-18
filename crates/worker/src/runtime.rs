@@ -306,11 +306,12 @@ impl PoolRoutingSummary {
         summary
     }
 
-    /// Whether every member is [`PublishedRouting::Available`] in one atomic load
-    /// (writers decrement `counts[before]` before incrementing `counts[after]`).
+    /// Whether every member is [`PublishedRouting::Available`] in one coherent,
+    /// non-blocking snapshot; returns `false` if a writer is in flight or raced.
     #[inline]
     pub fn all_available(&self) -> bool {
-        self.counts[PublishedRouting::Available as usize].load(Ordering::Acquire) == self.len
+        self.try_snapshot()
+            .is_some_and(PoolRoutingSnapshot::all_available)
     }
 
     /// Non-blocking coherent read across `N` summaries (no retry loop).
