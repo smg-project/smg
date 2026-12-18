@@ -1008,6 +1008,23 @@ def test_a_block_is_compared_with_the_old_block_it_continues(tree, before, after
     assert [(b.path, b.line, b.length, b.was) for b in result.blocks] == reported
 
 
+ACROSS_FILES = {name: case for name, case in CONTINUED.items() if len({*case[0], *case[1]}) > 1}
+
+
+@pytest.mark.parametrize("before,after,reported", ACROSS_FILES.values(), ids=ACROSS_FILES.keys())
+def test_the_order_of_the_file_names_changes_no_reported_length(
+    tree, before, after, reported
+) -> None:
+    """A tie may give a reported block to another file, never another length or count."""
+    paths = sorted({*before, *after})
+    renamed = dict(zip(paths, reversed(paths)))
+    tree.write({renamed[path]: text for path, text in before.items()})
+    tree.base = tree.commit("before")
+    result = tree.measure({renamed[path]: text for path, text in after.items()})
+    found = sorted((b.line, b.length, b.was) for b in result.blocks)
+    assert found == sorted((line, length, was) for _, line, length, was in reported)
+
+
 @pytest.mark.parametrize("seed", ["0", "3"])
 def test_a_tie_between_removed_blocks_is_broken_alike_under_any_hash_seed(tree, seed) -> None:
     before, after, _ = CONTINUED[
