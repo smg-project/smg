@@ -321,7 +321,7 @@ async fn a_standby_that_takes_the_lead_over_its_leaders_rows_holds_no_watch() {
     );
     // The election's report tells the store a take ahead of its term.
     let taken = clock();
-    standby.store.lead_taken();
+    standby.store.lead_taken(2, true);
     standby.store.set_term(2);
     standby.lag.forget();
     standby.role.send_replace(Some(2));
@@ -353,6 +353,131 @@ async fn a_standby_that_takes_the_lead_over_its_leaders_rows_holds_no_watch() {
         "{word:?}"
     );
     assert!(!standby.store.list_unproven(taken) && !standby.store.decides_nothing(taken));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unsynced_standby_holds_a_resumed_watch_over_its_rows_until_settled() {
+    let leader = leader();
+    let id = leader.register(0, 1, "model-a");
+    stand(&leader.objects, &leader.store, id, WorkerStatus::Ready);
+    let mut standby = standby();
+    standby.follows(&leader);
+    assert_eq!(
+        standby.elector.tick(Instant::now()).expect("a tick"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    standby.store.lead_taken(2, false);
+    standby.store.set_term(2);
+    standby.store.lead_opened(clock());
+    standby.lag.forget();
+    standby.role.send_replace(Some(2));
+    let source = Source {
+        store: Arc::clone(&standby.store),
+        objects: Arc::clone(&standby.objects),
+        feed: standby.feed.clone(),
+        fence: standby.elector.fence(),
+        role: standby.role.subscribe(),
+        term: Some(2),
+        follows: Arc::clone(&standby.sync),
+    };
+    let lost = Position {
+        seq: standby.feed.log.head().seq + 5,
+        term: 2,
+    };
+    let mut stream = open(
+        source,
+        &standby.readers,
+        &told("gateway-a"),
+        Start::After(lost),
+        Vec::new(),
+    )
+    .expect("a seat for the watch");
+    parks(&mut stream, Waker::noop());
+    assert!(standby.store.decides_nothing(clock()));
+    time::sleep(SETTLE + LOOK + QUARTER).await;
+    let word = next(&mut stream).await;
+    assert!(
+        matches!(word.event, Some(Event::SnapshotRequired(_))),
+        "{word:?}"
+    );
+    assert!(!standby.store.decides_nothing(clock()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_unsynced_takeover_cannot_inherit_an_earlier_leads_settle_time() {
+    let leader = leader();
+    let id = leader.register(0, 1, "model-a");
+    stand(&leader.objects, &leader.store, id, WorkerStatus::Ready);
+    let mut standby = standby();
+    standby.follows(&leader);
+    assert_eq!(
+        standby.elector.tick(Instant::now()).expect("a tick"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    standby.store.lead_taken(2, false);
+    standby.store.set_term(2);
+    standby.store.lead_opened(clock());
+    standby.lag.forget();
+    standby.role.send_replace(Some(2));
+    standby
+        .feed
+        .start(standby.role.subscribe(), Arc::clone(&standby.store));
+    // Let Looks record the first lead's proof epoch (first tick at LOOK) and stop just before settlement.
+    time::sleep(SETTLE + QUARTER).await;
+    assert!(standby.store.list_unproven(clock()));
+
+    // A later unsynced takeover opens while the role channel coalesces None into Some(4).
+    standby.store.lead_taken(4, false);
+    standby.store.set_term(4);
+    standby.store.lead_opened(clock());
+    standby.role.send_replace(None);
+    standby.role.send_replace(Some(4));
+    time::sleep(LOOK + QUARTER).await;
+    assert!(
+        standby.store.list_unproven(clock()),
+        "the new unsynced takeover inherited the earlier settle timestamp"
+    );
+    time::sleep(SETTLE + LOOK).await;
+    assert!(!standby.store.list_unproven(clock()));
+}
+
+#[test]
+fn a_delayed_look_starts_settling_only_after_the_lead_opens() {
+    let run = leader();
+    let id = run.register(0, 1, "model-a");
+    stand(&run.objects, &run.store, id, WorkerStatus::Ready);
+    run.store.lead_taken(2, false);
+
+    let t0 = Instant::now();
+    let clock = Arc::new(Mutex::new(t0));
+    let guard = run.store.lock_workers();
+    let (started_tx, started_rx) = mpsc::channel();
+    let look_store = Arc::clone(&run.store);
+    let look_clock = Arc::clone(&clock);
+    let waiter = thread::spawn(move || {
+        let mut looks = Looks::default();
+        started_tx.send(()).expect("signal start");
+        looks.look(&look_store, || *look_clock.lock());
+        looks
+    });
+    started_rx.recv().expect("thread started");
+    thread::sleep(Duration::from_millis(20));
+
+    let opened = t0 + SETTLE;
+    *clock.lock() = opened;
+    run.store.lead_opened(opened);
+    drop(guard);
+
+    let mut looks = waiter.join().expect("look thread");
+    let before_settle = opened + SETTLE - Duration::from_millis(1);
+    looks.look(&run.store, || before_settle);
+    assert!(
+        run.store.list_unproven(before_settle),
+        "a look blocked before lead_opened credited its wait toward SETTLE"
+    );
+    let at_settle = opened + SETTLE;
+    looks.look(&run.store, || at_settle);
+    assert!(!run.store.list_unproven(at_settle));
 }
 
 /// A membership or status change resets the settle time, as does a look without proof.

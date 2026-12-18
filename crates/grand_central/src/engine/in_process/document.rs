@@ -37,7 +37,7 @@ use crate::{
         sticky_sessions::SessionVerdict,
         view::fingerprint,
     },
-    names::numbered,
+    names::{numbered, ProfileCollapses},
     stages::Lifecycle,
     store::{GatewayId, StaleGeneration},
     tracking::{
@@ -500,7 +500,15 @@ impl InForce {
 
     /// What the engine holds of `spec`, under the next number of the
     /// process.
-    pub(super) fn of(mut spec: AppliedSpec) -> Self {
+    pub(super) fn of(spec: AppliedSpec) -> Self {
+        let generation = spec.generation();
+        let mut collapses = ProfileCollapses::default();
+        let document = Self::build(spec, &mut collapses);
+        collapses.warn(generation);
+        document
+    }
+
+    fn build(mut spec: AppliedSpec, collapses: &mut ProfileCollapses) -> Self {
         let applied = next_applied();
         // The generation says the number it is held under: a request's
         // maker is handed the generation alone, and finds a list's value
@@ -520,7 +528,7 @@ impl InForce {
             name: named.name,
             document: named.spec.map(|spec| Self {
                 thread_keeps_under: applied,
-                ..Self::of(spec)
+                ..Self::build(spec, collapses)
             }),
         });
         let named = named.collect();
@@ -558,7 +566,7 @@ impl InForce {
         // One row a profile: its label, and what a leased placement it
         // decided is told. The document's word on an end is every row's.
         let told = |at| Told::of(tells_ends, !engine.placed_by_rule(at));
-        let labels = labels::of(&spec);
+        let labels = labels::of(&spec, collapses);
         let labels = labels.iter().zip(0u16..);
         let labels = labels.map(|(label, at)| (*label, told(at))).collect();
         let (first_ask, single_first) = FirstAsk::of(
@@ -1101,9 +1109,10 @@ impl InProcess {
     /// Profile labels that `spec` produces when applied, including override variants.
     #[must_use]
     pub fn labels_of(spec: &AppliedSpec) -> Box<[&'static str]> {
-        let mut labels = labels::of(spec).into_vec();
+        let mut collapses = ProfileCollapses::default();
+        let mut labels = labels::of(spec, &mut collapses).into_vec();
         for named in spec.named_specs() {
-            for &label in &labels::of(named) {
+            for &label in &labels::of(named, &mut collapses) {
                 if !labels.contains(&label) {
                     labels.push(label);
                 }
