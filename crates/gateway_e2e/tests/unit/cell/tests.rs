@@ -2382,7 +2382,7 @@ fn not_under_accepts_neighbouring_spec_files() {
     assert_eq!(files, vec!["least-requests.yaml", "round-robin.yaml"]);
     let entries = cell.not_under.flatten().expect("`not_under` entries");
     assert_eq!(
-        entries[0].why.as_deref(),
+        entries[0].why.as_ref().and_then(Option::as_deref),
         Some("Counts requests in flight rather than sessions.")
     );
     assert_eq!(entries[1].why, None);
@@ -2436,6 +2436,32 @@ expect: [{ answers: { of: one, status: 200 } }]
     fs::remove_file(dir.join("neighbor.yaml")).unwrap();
     let err = format!("{:#}", load(root.path(), &dir).unwrap_err());
     assert!(err.contains("neighbor.yaml"), "{err}");
+}
+
+#[test]
+fn not_under_refuses_null_axis_and_why_keys() {
+    let top = |line: &str| edited("workers:", &format!("{line}\nworkers:"));
+    for (text, want) in [
+        (
+            top("not_under: [{ file: other.yaml, mode: ~ }]"),
+            "entry 1 of `not_under`: cannot combine `file` with axis keys",
+        ),
+        (
+            top("not_under: [{ mode: ~ }]"),
+            "entry 1 of `not_under`: `not_under` with axis keys is not supported yet",
+        ),
+        (
+            top("not_under: [{ file: other.yaml, why: ~ }]"),
+            "entry 1 of `not_under`: `why` is null",
+        ),
+        (
+            top("not_under: [{ file: ~ }]"),
+            "entry 1 of `not_under`: `file` is null",
+        ),
+    ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
 }
 
 #[test]

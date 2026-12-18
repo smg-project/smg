@@ -4,6 +4,7 @@
 use serde::Deserialize;
 
 use super::Wire;
+use crate::written::{key_written, Written};
 
 /// Values of the axes: a case is the cell run under one value of each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -32,13 +33,18 @@ pub enum Mode {
 pub struct NotUnder {
     /// A plain file name in the cell's folder holding a neighbouring spec
     /// under which the cell's expectations must fail.
-    pub file: Option<String>,
-    pub mode: Option<Mode>,
-    pub wire: Option<Wire>,
-    pub gateways: Option<u32>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub file: Written<String>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub mode: Written<Mode>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub wire: Written<Wire>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub gateways: Written<u32>,
     /// Why the cell must fail under that spec, or does not mean the same in
     /// those cases.
-    pub why: Option<String>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub why: Written<String>,
 }
 
 impl NotUnder {

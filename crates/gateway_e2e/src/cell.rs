@@ -269,8 +269,8 @@ impl Loaded {
         }
     }
 
-    /// Checks the cell and that every `spec` step names a loaded file that
-    /// differs from the spec in force.
+    /// Checks the cell and that every `spec` step or `not_under` entry names a
+    /// loaded file that differs from the spec in force.
     pub fn check(&self) -> Result<()> {
         self.cell.check()?;
         spec_change::check_loaded(&self.cell, &self.spec_text, &self.specs)
@@ -492,7 +492,7 @@ impl Cell {
             .and_then(Option::as_deref)
             .into_iter()
             .flatten()
-            .filter_map(|entry| entry.file.as_deref())
+            .filter_map(|entry| entry.file.as_ref().and_then(Option::as_deref))
     }
 
     /// The cell held against itself: every name it uses is one it defines.
@@ -539,8 +539,10 @@ impl Cell {
                     );
                     return Err(not_supported_yet("`not_under` with axis keys")).with_context(at);
                 }
-                let Some(file) = entry.file.as_deref() else {
-                    bail!("{}: `not_under` entry must name `file`", at());
+                let file = match &entry.file {
+                    Some(Some(file)) => file.as_str(),
+                    Some(None) => bail!("{}: `file` is null", at()),
+                    None => bail!("{}: `not_under` entry must name `file`", at()),
                 };
                 spec_change::check_not_under_file(file).with_context(at)?;
                 ensure!(
@@ -548,8 +550,12 @@ impl Cell {
                     "{}: `{file}` is listed twice in `not_under`",
                     at()
                 );
-                if let Some(why) = &entry.why {
-                    ensure!(!why.trim().is_empty(), "{}: `why` says nothing", at());
+                match &entry.why {
+                    Some(None) => bail!("{}: `why` is null", at()),
+                    Some(Some(why)) => {
+                        ensure!(!why.trim().is_empty(), "{}: `why` says nothing", at());
+                    }
+                    None => {}
                 }
             }
             if self.script.iter().any(|step| matches!(step, Step::Spec(_))) {
