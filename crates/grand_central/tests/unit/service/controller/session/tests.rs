@@ -1626,3 +1626,38 @@ fn applied(bed: &Bed, document: &str) {
         .apply(document.as_bytes().to_vec(), Format::Yaml)
         .expect("the document validates");
 }
+
+#[tokio::test]
+async fn a_welcome_lists_each_models_block_size_of_record() {
+    use crate::worker_host::tests::block_size_of_record;
+
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let tables = bed
+        .shared
+        .objects
+        .kv_tables()
+        .expect("the bed's objects keep KV tables");
+    block_size_of_record(&tables, "model-b", Some(256));
+    block_size_of_record(&tables, "model-a", Some(64));
+
+    let mut session = open(bed.addr).await;
+    let welcome = session.welcomed(1).await;
+    assert_eq!(
+        welcome.hashing,
+        vec![
+            proto::ModelHashing {
+                model: "model-a".to_owned(),
+                block_size: 64,
+                kind: proto::HashKind::Token.into(),
+                seed_rule: String::new(),
+            },
+            proto::ModelHashing {
+                model: "model-b".to_owned(),
+                block_size: 256,
+                kind: proto::HashKind::Token.into(),
+                seed_rule: String::new(),
+            },
+        ]
+    );
+}

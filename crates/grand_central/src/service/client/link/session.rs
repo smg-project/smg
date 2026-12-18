@@ -27,10 +27,11 @@ use std::{
     time::Duration,
 };
 
+use arc_swap::ArcSwapOption;
 use parking_lot::{Mutex, MutexGuard};
 use prost::{length_delimiter_len, Message as _};
 use rustc_hash::FxHashMap;
-use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
+use smg_worker::{health::circuit_breaker::CircuitBreakerConfig, UNKNOWN_MODEL_ID};
 use tokio::{
     sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard},
     task::JoinHandle,
@@ -48,7 +49,7 @@ use super::{
 use crate::{
     engine::{
         framework::admission::put_out::Mark,
-        in_process::{DigestInForce, Waiter},
+        in_process::{overlap::ModelBlockSizes, DigestInForce, Waiter},
         view::WorkerId,
     },
     service::{
@@ -58,8 +59,8 @@ use crate::{
         proto::{
             busy, completed, controller_frame, decide_answer, decision, gateway_frame,
             gateway_veto, released, ControllerFrame, DecideAnswer, DecideRequest, Decision,
-            GatewayFrame, GatewayVeto, HelloPage, Released, Side, SpecAck, SpecPush, VetoAssertion,
-            Welcome,
+            GatewayFrame, GatewayVeto, HashKind, HelloPage, ModelHashing, Released, Side, SpecAck,
+            SpecPush, VetoAssertion, Welcome,
         },
         protocol::{
             frame_ranges::{MAX_FRAME, VETOES_MAX},
@@ -81,6 +82,10 @@ pub(super) struct Shared {
     // 0 until one states a count, and 1 where no controller is to state one. Written under
     // the state's lock (`Self::count`).
     gateways: watch::Sender<u32>,
+    // Per-model token block sizes told by the latest `Welcome.hashing`.
+    hashing: ArcSwapOption<ModelBlockSizes>,
+    has_hashing: AtomicBool,
+    hashing_updates: watch::Sender<Option<Arc<ModelBlockSizes>>>,
     // Whether the host turned the saying of its breaker vetoes on
     // (`Link::say_breaker_vetoes`). It is never turned off.
     says_breaker: AtomicBool,
@@ -196,6 +201,23 @@ fn waited(frame: gateway_frame::Frame, late: bool) -> gateway_frame::Frame {
     }
 }
 
+fn hashing_of(hashing: &[ModelHashing]) -> Option<Arc<ModelBlockSizes>> {
+    let mut map = FxHashMap::default();
+    for entry in hashing {
+        if entry.model.is_empty() || entry.block_size == 0 {
+            continue;
+        }
+        if !matches!(
+            HashKind::try_from(entry.kind),
+            Ok(HashKind::Unspecified | HashKind::Token)
+        ) {
+            continue;
+        }
+        map.insert(Box::<str>::from(entry.model.as_str()), entry.block_size);
+    }
+    (!map.is_empty()).then(|| Arc::new(map))
+}
+
 impl Shared {
     /// A link's state ahead of its first session.
     pub(super) fn new() -> Arc<Self> {
@@ -234,6 +256,9 @@ impl Shared {
             dialing: AsyncMutex::new(()),
             spec: watch::Sender::new(None),
             gateways: watch::Sender::new(0),
+            hashing: ArcSwapOption::empty(),
+            has_hashing: AtomicBool::new(false),
+            hashing_updates: watch::Sender::new(None),
             says_breaker: AtomicBool::new(false),
             keys: Mutex::default(),
         })
@@ -276,6 +301,27 @@ impl Shared {
     /// [`Link::gateways`]: super::Link::gateways
     pub(super) fn gateways(&self) -> watch::Receiver<u32> {
         self.gateways.subscribe()
+    }
+
+    #[inline]
+    pub(super) fn hashing_block_size(&self, model: &str) -> Option<u32> {
+        if !self.has_hashing.load(Ordering::Acquire) {
+            return None;
+        }
+        let key = if model.is_empty() {
+            UNKNOWN_MODEL_ID
+        } else {
+            model
+        };
+        self.hashing.load().as_deref()?.get(key).copied()
+    }
+
+    pub(super) fn hashing_snapshot(&self) -> Option<Arc<ModelBlockSizes>> {
+        self.hashing.load_full()
+    }
+
+    pub(super) fn hashing_updates(&self) -> watch::Receiver<Option<Arc<ModelBlockSizes>>> {
+        self.hashing_updates.subscribe()
     }
 
     /// Keeps the count of gateways a frame states (`ControllerFrame.gateways`), and says whether
@@ -480,7 +526,7 @@ impl Shared {
         controller: impl Stream<Item = Result<ControllerFrame, Status>> + Send + 'static,
         decisions: impl Stream<Item = Result<DecideAnswer, Status>> + Send + 'static,
     ) -> Option<[JoinHandle<()>; 2]> {
-        let (stopped, line, welcome) = {
+        let (stopped, line, welcome, old_hashing) = {
             let mut state = self.state.lock();
             if state.session != session {
                 return None;
@@ -506,15 +552,21 @@ impl Shared {
                 state.floor = term;
                 open.credit = welcome.decide_window;
             }
+            let hashing = hashing_of(&welcome.hashing);
+            let has = hashing.is_some();
+            self.hashing.store(hashing.clone());
+            self.has_hashing.store(has, Ordering::Release);
+            let old_hashing = self.hashing_updates.send_replace(hashing);
             let welcome = Arc::new(welcome);
             state.unpaged = false;
             state.welcome = Arc::clone(&welcome);
             state.open = Some(open);
             state.ended = None;
             state.asks_again();
-            (state.stopped.clone(), line, welcome)
+            (state.stopped.clone(), line, welcome, old_hashing)
         };
-        // The line's buffer is freed outside the lock.
+        // Buffers are freed outside the lock.
+        drop(old_hashing);
         drop(line);
         Some([
             self.reader(

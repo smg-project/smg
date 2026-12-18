@@ -549,6 +549,7 @@ fn frame<G: Generation>(
     let rows = tried_rows(objects, lists.into_iter().flatten(), request.tried);
     let made = Made {
         budget_micros,
+        asking: Some(link),
         ..Made::new(engine, request, &[])
     };
     let again;

@@ -55,7 +55,7 @@ use kv_index::{
 };
 use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use rustc_hash::{FxHashMap, FxHashSet};
-use smg_worker::identity::basic::Worker;
+use smg_worker::{identity::basic::Worker, UNKNOWN_MODEL_ID};
 
 use self::list_rows::{ListRows, RowsByAddress, RowsById};
 use crate::{
@@ -396,11 +396,17 @@ pub trait CacheIndexes: Send + Sync {
     }
 }
 
+/// Per-model token block sizes told by a controller's `Welcome.hashing`.
+pub(crate) type ModelBlockSizes = FxHashMap<Box<str>, u32>;
+
 /// What the engine keeps for the affinity stages across decisions: the host's
 /// indexes of cache events, and its own record of sent prefixes per model.
 #[derive(Default)]
 pub struct Affinity {
     indexes: OnceLock<Arc<dyn CacheIndexes>>,
+    told_sizes: ArcSwapOption<ModelBlockSizes>,
+    has_told_sizes: AtomicBool,
+    asks_controller: AtomicBool,
     /// Each model's record, by the id a list's first worker lists the model under. A naming or a
     /// write never locks this map: it reaches the record through its table, or a kept write.
     records: Mutex<FxHashMap<Box<str>, Arc<PrefixRecord>>>,
@@ -435,11 +441,49 @@ impl Affinity {
         drop(self.indexes.set(indexes));
     }
 
-    /// The size of one cache block of `model` in tokens, as the host's
-    /// indexes know it, which its prompts are hashed by. `None` where they
-    /// know none, and the spec's size is used.
+    #[cfg(feature = "follower")]
+    pub(crate) fn set_told_block_sizes(&self, sizes: Option<Arc<ModelBlockSizes>>) {
+        let has = sizes.is_some();
+        self.told_sizes.store(sizes);
+        self.has_told_sizes.store(has, Ordering::Release);
+    }
+
+    #[cfg(feature = "follower")]
+    pub(super) fn set_asks_controller(&self) {
+        self.asks_controller.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn told_block_size(&self, model: &str) -> Option<u32> {
+        if !self.has_told_sizes.load(Ordering::Acquire) {
+            return None;
+        }
+        let key = if model.is_empty() {
+            UNKNOWN_MODEL_ID
+        } else {
+            model
+        };
+        self.told_sizes.load().as_deref()?.get(key).copied()
+    }
+
+    /// The size of one cache block of `model` in tokens, as the controller's
+    /// `Welcome.hashing` or the host's indexes know it. `None` where neither
+    /// knows one, and the spec's size is used.
     pub fn block_size(&self, model: &str) -> Option<u32> {
+        if let Some(size) = self.told_block_size(model) {
+            return Some(size);
+        }
         self.indexes.get()?.block_size(model)
+    }
+
+    #[inline]
+    pub(super) fn block_size_under(&self, spec: &AppliedSpec, model: &str) -> Option<u32> {
+        if self.asks_controller.load(Ordering::Acquire) {
+            if let Some(explicit) = spec.view_block_size() {
+                return Some(explicit);
+            }
+        }
+        self.block_size(model)
     }
 
     /// How many leaves were notified ([`Self::forget`], [`Self::keep`]):
@@ -1374,7 +1418,7 @@ impl Table {
         // A table that took a lent map keeps no record. Under a hash index the record is keyed at
         // the view's boundaries and no tree is asked for.
         if let Some(alone) = record.filter(|_| table.placed.is_none()) {
-            let size = affinity.block_size(registered);
+            let size = affinity.block_size_under(spec, registered);
             let size = size.unwrap_or_else(|| spec.block_size()).max(1);
             let behind = named != registered;
             let boundaries: Option<Box<[u32]>> = hash.then(|| spec.boundaries().into());

@@ -1616,11 +1616,16 @@ impl AppContextBuilder {
             let followed_cache = Arc::new(WorkerHttpClientCache::new(
                 config.followed_worker_http_client_settings(),
             ));
-            let objects = Objects::new(Arc::clone(registry))
+            let mut objects = Objects::new(Arc::clone(registry))
                 .with_connector(Arc::clone(&self.engine_connector))
                 .with_model_aliases(config.model_aliases.clone())
                 .with_circuit_breaker(config.registration_settings().circuit_breaker)
                 .with_http_clients(Arc::clone(&followed_cache));
+            if let Some(monitor) = self.kv_event_monitor.clone() {
+                objects = objects.with_block_size_seed(move |model, size| {
+                    monitor.set_block_size(model, size);
+                });
+            }
             let objects = Arc::new(objects);
             // A root file the dial could not use refuses the start here,
             // ahead of the first dial.

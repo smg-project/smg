@@ -264,6 +264,25 @@ async fn push(shared: &Shared, term: u64, pushed: u64, answers: &mut Answers) ->
     }
 }
 
+/// Each model's block size of record in `KvTables`, in model order, for `Welcome.hashing`.
+fn model_hashing(shared: &Shared) -> Vec<proto::ModelHashing> {
+    let Some(tables) = shared.objects.kv_tables() else {
+        return Vec::new();
+    };
+    let mut sizes = tables.block_sizes();
+    sizes.retain(|&(_, size)| size > 0);
+    sizes.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    sizes
+        .into_iter()
+        .map(|(model, block_size)| proto::ModelHashing {
+            model,
+            block_size,
+            kind: proto::HashKind::Token.into(),
+            seed_rule: String::new(),
+        })
+        .collect()
+}
+
 /// The `SpecAck` arm: keeps the answer with the seat ([`SessionPlace::answered`]), its reason cut
 /// to at most [`ANSWER_ERROR_MAX`] bytes on a character boundary; the spec read call lists it. A
 /// refusal is logged only where it changed the row's answer (a gateway chooses how many frames it
@@ -544,7 +563,7 @@ async fn session(
             role: String::new(),
         }),
         needs: None,
-        hashing: Vec::new(),
+        hashing: model_hashing(shared),
         // A decide stream's credit at its open, the streams a gateway holds
         // at most, and the time it has to name the dispatch of a lease.
         decide_window: decide::WINDOW,

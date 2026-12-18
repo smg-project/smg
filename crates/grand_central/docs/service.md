@@ -596,9 +596,10 @@ The `client` feature turns on `follower` and `controller` together.
 
 - It opens no cache-event stream and no load stream to a followed worker: that data goes to the service alone.
 
-- So it hashes a prompt by the spec's `view.block_size`, or by 16 tokens where the spec states none.
-  Set that field to the size of your workers' cache blocks.
-  With another size no block of a prompt matches the service's index of cache events, for any stage.
+- When `view.block_size` is unset, it hashes by the model's size from `Welcome.hashing`, else the followed worker's `kv_block_size`, else 16 tokens.
+  An explicit `view.block_size` still wins.
+
+- Set `view.block_size` only when a worker row omits `kv_block_size` and the controller learns the size after the gateway connects.
 
 - The service's leader writes one warning for each model whose block size of record is not the spec's, with both sizes.
   It writes one more where either size moves, and none under a spec that reads no block of a prompt.
@@ -971,8 +972,8 @@ The call takes no principal.
 
 - Start with `Hello` naming the caller and a protocol range containing 2 or 3.
 
-- `Welcome` returns identity, limits and the spec generation in force, 0 where the controller runs none.
-  It leaves needs and hashing unset.
+- `Welcome` returns identity, limits, the spec generation in force (0 where the controller runs none) and each model's block size of record in `hashing`.
+  It leaves `needs` unset.
 
 - A new session replaces the earlier one for that gateway.
   Hello can restore vetoes.

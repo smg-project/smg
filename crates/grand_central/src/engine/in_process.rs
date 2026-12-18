@@ -1381,6 +1381,7 @@ impl InProcess {
         }
         let _held = self.telling.lock();
         Self::hear_no_report(self.document.load().spec.engine());
+        self.affinity.set_asks_controller();
         self.asks.store(true, Ordering::Release);
     }
 

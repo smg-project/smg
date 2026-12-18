@@ -27,7 +27,7 @@ use super::{
 use crate::{
     engine::{
         framework::admission::put_out::Mark,
-        in_process::{DigestInForce, Waiter},
+        in_process::{overlap::ModelBlockSizes, DigestInForce, Waiter},
         view::{Phase, WorkerId},
     },
     service::{
@@ -260,6 +260,19 @@ impl Link {
     /// grace period after a session's end with no count held and no session since.
     pub(crate) fn gateways(&self) -> watch::Receiver<u32> {
         self.shared.gateways()
+    }
+
+    #[inline]
+    pub(crate) fn hashing_block_size(&self, model: &str) -> Option<u32> {
+        self.shared.hashing_block_size(model)
+    }
+
+    pub(crate) fn hashing_snapshot(&self) -> Option<Arc<ModelBlockSizes>> {
+        self.shared.hashing_snapshot()
+    }
+
+    pub(crate) fn hashing_updates(&self) -> watch::Receiver<Option<Arc<ModelBlockSizes>>> {
+        self.shared.hashing_updates()
     }
 
     /// Answers the push of `generation`: accepted (every later hello states it) or refused. Sent
