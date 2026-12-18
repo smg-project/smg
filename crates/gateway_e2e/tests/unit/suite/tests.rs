@@ -1258,10 +1258,12 @@ expect: [{ answers: { of: probe, status: 200, worker: { b: 1 } } }]
         let client = client.clone();
         async move {
             bed::own_run_folder(&sub).unwrap();
-            let admin_a =
-                serving(|_| serde_json::json!({ "workers": [{ "worker": "a", "requests": 0 }] }));
-            let admin_b =
-                serving(|_| serde_json::json!({ "workers": [{ "worker": "b", "requests": 0 }] }));
+            let admin_a = serving(
+                |_| serde_json::json!({ "workers": [{ "worker": "a", "requests": 0 }], "records": [], "next": 0 }),
+            );
+            let admin_b = serving(
+                |_| serde_json::json!({ "workers": [{ "worker": "b", "requests": 0 }], "records": [], "next": 0 }),
+            );
             let mut bed = bed_of(&[
                 ("a", "http://127.0.0.1:7101"),
                 ("b", "http://127.0.0.1:7102"),
@@ -1361,8 +1363,12 @@ expect: [{ answers: { of: probe, status: 200, worker: { b: 1 } } }]
     // Disconnected probe (no answer) must return Err, not count as expected failure.
     let no_ans_dir = root.path().join("out-no-ans");
     bed::own_run_folder(&no_ans_dir).unwrap();
-    let admin_a = serving(|_| serde_json::json!({ "workers": [{ "worker": "a", "requests": 0 }] }));
-    let admin_b = serving(|_| serde_json::json!({ "workers": [{ "worker": "b", "requests": 0 }] }));
+    let admin_a = serving(
+        |_| serde_json::json!({ "workers": [{ "worker": "a", "requests": 0 }], "records": [], "next": 0 }),
+    );
+    let admin_b = serving(
+        |_| serde_json::json!({ "workers": [{ "worker": "b", "requests": 0 }], "records": [], "next": 0 }),
+    );
     let mut bed = bed_of(&[
         ("a", "http://127.0.0.1:7101"),
         ("b", "http://127.0.0.1:7102"),
@@ -1409,8 +1415,12 @@ expect: [{ answers: { of: probe, status: 200, worker: { b: 1 } } }]
 
     let sub = root.path().join("out-inv");
     bed::own_run_folder(&sub).unwrap();
-    let admin_a = serving(|_| serde_json::json!({ "workers": [{ "worker": "a", "requests": 0 }] }));
-    let admin_b = serving(|_| serde_json::json!({ "workers": [{ "worker": "b", "requests": 0 }] }));
+    let admin_a = serving(
+        |_| serde_json::json!({ "workers": [{ "worker": "a", "requests": 0 }], "records": [], "next": 0 }),
+    );
+    let admin_b = serving(
+        |_| serde_json::json!({ "workers": [{ "worker": "b", "requests": 0 }], "records": [], "next": 0 }),
+    );
     let mut bed = bed_of(&[
         ("a", "http://127.0.0.1:7101"),
         ("b", "http://127.0.0.1:7102"),
