@@ -224,17 +224,52 @@ pub(super) enum IncomingBlocks {
     Kept,
 }
 
+/// Whether [`merge_tool_messages`] would merge turns or change any user turn's blocks or fields.
+pub(super) fn merge_tool_messages_would_change(
+    messages: &[Value],
+    incoming: IncomingBlocks,
+) -> bool {
+    let mut prev_user_mergeable = false;
+    for msg in messages {
+        let role = text(msg, "role");
+        if role == "tool" {
+            return true;
+        }
+        if role == "user" {
+            if prev_user_mergeable {
+                return true;
+            }
+            if incoming == IncomingBlocks::Rebuilt
+                && msg.as_object().is_some_and(|obj| {
+                    obj.keys().any(|k| {
+                        !matches!(k.as_str(), "role" | "content" | "task" | "wo_eos" | "mask")
+                    })
+                })
+            {
+                return true;
+            }
+            prev_user_mergeable = msg.get("task").is_none_or(Value::is_null);
+        } else {
+            prev_user_mergeable = false;
+        }
+    }
+    false
+}
+
 pub(super) fn merge_tool_messages(messages: Vec<Value>, incoming: IncomingBlocks) -> Vec<Value> {
     let mut merged: Vec<Value> = Vec::with_capacity(messages.len());
     for mut msg in messages {
         let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
         let (is_tool, is_user) = (role == "tool", role == "user");
         if is_tool {
-            let tool_block = json!({
-                "type": "tool_result",
-                "tool_use_id": taken_or_empty(&mut msg, "tool_call_id"),
-                "content": taken_or_empty(&mut msg, "content"),
-            });
+            let mut block = serde_json::Map::with_capacity(3);
+            block.insert("type".to_string(), Value::String("tool_result".to_string()));
+            block.insert(
+                "tool_use_id".to_string(),
+                taken_or_empty(&mut msg, "tool_call_id"),
+            );
+            block.insert("content".to_string(), taken_or_empty(&mut msg, "content"));
+            let tool_block = Value::Object(block);
             // Append to a previous user message that already has content_blocks.
             let prev_blocks = merged.last_mut().and_then(|prev| {
                 let prev_role = prev.get("role").and_then(|v| v.as_str()).unwrap_or("");
@@ -247,10 +282,12 @@ pub(super) fn merge_tool_messages(messages: Vec<Value>, incoming: IncomingBlocks
             });
             match prev_blocks {
                 Some(blocks) => blocks.push(tool_block),
-                None => merged.push(json!({
-                    "role": "user",
-                    "content_blocks": [tool_block],
-                })),
+                None => {
+                    let mut user = serde_json::Map::with_capacity(2);
+                    user.insert("role".to_string(), Value::String("user".to_string()));
+                    user.insert("content_blocks".to_string(), Value::Array(vec![tool_block]));
+                    merged.push(Value::Object(user));
+                }
             }
         } else if is_user {
             let own = match incoming {
@@ -261,10 +298,12 @@ pub(super) fn merge_tool_messages(messages: Vec<Value>, incoming: IncomingBlocks
                 IncomingBlocks::Rebuilt => None,
             }
             .unwrap_or_else(|| {
-                vec![json!({
-                    "type": "text",
-                    "text": msg.get("content").cloned().unwrap_or(Value::String(String::new())),
-                })]
+                // Move `content` into the single non-empty text block; `render_user` reads
+                // `content_blocks` when present and never reads `turn.content` again.
+                let mut block = serde_json::Map::with_capacity(2);
+                block.insert("type".to_string(), Value::String("text".to_string()));
+                block.insert("text".to_string(), taken_or_empty(&mut msg, "content"));
+                vec![Value::Object(block)]
             });
             let prev_blocks = merged.last_mut().and_then(|prev| {
                 let prev_role = prev.get("role").and_then(|v| v.as_str()).unwrap_or("");
@@ -289,20 +328,17 @@ pub(super) fn merge_tool_messages(messages: Vec<Value>, incoming: IncomingBlocks
                     msg
                 }
                 IncomingBlocks::Rebuilt => {
-                    let mut rebuilt = json!({
-                        "role": "user",
-                        "content": taken_or_empty(&mut msg, "content"),
-                    });
-                    if let Some(obj) = rebuilt.as_object_mut() {
-                        obj.insert("content_blocks".to_string(), Value::Array(own));
-                        // Preserve extra fields (task, wo_eos, mask, etc.).
-                        for key in ["task", "wo_eos", "mask"] {
-                            if let Some(v) = msg.get_mut(key) {
-                                obj.insert(key.to_string(), v.take());
-                            }
+                    let mut obj = serde_json::Map::with_capacity(6);
+                    obj.insert("role".to_string(), Value::String("user".to_string()));
+                    obj.insert("content".to_string(), Value::String(String::new()));
+                    obj.insert("content_blocks".to_string(), Value::Array(own));
+                    // Preserve extra fields (task, wo_eos, mask, etc.).
+                    for key in ["task", "wo_eos", "mask"] {
+                        if let Some(v) = msg.get_mut(key) {
+                            obj.insert(key.to_string(), v.take());
                         }
                     }
-                    rebuilt
+                    Value::Object(obj)
                 }
             };
             merged.push(new_msg);
@@ -321,9 +357,29 @@ fn taken_or_empty(msg: &mut Value, key: &str) -> Value {
         .unwrap_or_else(|| Value::String(String::new()))
 }
 
+/// Whether [`sort_tool_results_by_call_order`] has any user turn with multiple tool results.
+pub(super) fn tool_results_need_sorting(messages: &[Value]) -> bool {
+    messages.iter().any(|msg| {
+        text(msg, "role") == "user"
+            && msg
+                .get("content_blocks")
+                .and_then(Value::as_array)
+                .is_some_and(|blocks| {
+                    blocks
+                        .iter()
+                        .filter(|b| text(b, "type") == "tool_result")
+                        .count()
+                        > 1
+                })
+    })
+}
+
 /// Sort `tool_result` blocks within user messages by the tool-call order
 /// of the *preceding* assistant turn.
 pub(super) fn sort_tool_results_by_call_order(messages: Vec<Value>) -> Vec<Value> {
+    if !tool_results_need_sorting(&messages) {
+        return messages;
+    }
     let mut out = messages;
     let mut last_tool_call_order: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
@@ -461,13 +517,23 @@ pub(super) fn drop_thinking_would_change(
     last_user_idx: Option<usize>,
     kept_roles: &[&str],
 ) -> bool {
+    drop_thinking_would_change_keeping(messages, last_user_idx, kept_roles, |_| false)
+}
+
+/// Whether [`drop_thinking_messages_keeping`] would remove or edit any entry of `messages`.
+pub(super) fn drop_thinking_would_change_keeping(
+    messages: &[Value],
+    last_user_idx: Option<usize>,
+    kept_roles: &[&str],
+    keep: impl Fn(&Value) -> bool,
+) -> bool {
     messages.iter().enumerate().any(
         |(at, msg)| match dropped(at, msg, last_user_idx, kept_roles) {
             Dropped::Kept => false,
             Dropped::Stripped => msg
                 .as_object()
                 .is_some_and(|obj| obj.contains_key("reasoning_content")),
-            Dropped::Gone => true,
+            Dropped::Gone => !keep(msg),
         },
     )
 }
