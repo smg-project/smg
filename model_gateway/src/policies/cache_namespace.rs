@@ -1,43 +1,32 @@
-//! Cache namespaces: the routing-side mirror of an engine's prefix-cache
-//! partition.
+//! Cache namespaces: the routing-side mirror of an engine's prefix-cache partition.
 //!
-//! Engines partition their prefix caches by client-supplied request fields
-//! (a cache salt, an extra classification key, the LoRA adapter). A router
-//! that keys affinity on the prompt alone asserts prefix hits the engine
-//! cannot serve whenever two requests share a prompt but differ in one of
-//! those fields: it pins the request to a worker for a reuse that never
-//! happens, and the operator sees a healthy router-side match rate over a
-//! dead engine-side cache.
+//! Engines partition their prefix caches by client-supplied request fields (a cache
+//! salt, an extra classification key, the LoRA adapter). A router that keys affinity
+//! on the prompt alone asserts prefix hits the engine cannot serve whenever two
+//! requests share a prompt but differ in one of those fields.
 //!
-//! A [`CacheNamespace`] is a fixed-width hash of the partition fields placed
-//! at the head of every routing key, so requests in different namespaces
-//! diverge at the first position and can never match each other, while
-//! requests in the same namespace keep their full affinity. Only the hash
-//! travels: no client value reaches the trees, the hash index or mesh
-//! gossip. Requests without any partition field get no namespace, and their
-//! routing keys are byte-identical to before.
+//! - A [`CacheNamespace`] is a fixed-width hash of the partition fields placed at the
+//!   head of every routing key: requests in different namespaces diverge at the first
+//!   position and never match; requests in one namespace keep their full affinity.
+//! - Only the hash travels: no client value reaches the trees, the hash index or mesh
+//!   gossip. A request without any partition field gets no namespace, and its routing
+//!   key is the plain one.
+//! - The marker is excluded from the match ratio, so it cannot by itself push two
+//!   unrelated prompts of one namespace over the cache threshold.
+//! - The event-driven index is keyed differently: engines fold the LoRA name and the
+//!   cache salt into their block hashes, and the KV event monitor recomputes stored
+//!   blocks under the same XXH3 seed (`kv_index::salt`). A namespace therefore also
+//!   carries that seed, so a salted or LoRA request matches only its own blocks; a
+//!   plain request keeps the plain hash. The extra key is not part of the engines' seed.
+//! - Unpartitioned keys never start with marker material: vocabulary ids never carry
+//!   the marker bit and prompt text does not begin with a control character.
+//!   [`CacheNamespace::unpartitioned_tokens`] and [`CacheNamespace::unpartitioned_text`]
+//!   strip any that a client does send, so the two key spaces are disjoint and an
+//!   unpartitioned request cannot forge its way into a namespace's subtree.
 //!
-//! The event-driven index is keyed differently: the engines fold the LoRA
-//! name and the cache salt into their block hashes, and the KV event monitor
-//! recomputes stored blocks under the same XXH3 seed (`kv_index::salt`). A
-//! namespace therefore also carries that seed, so a salted or LoRA request
-//! is hashed under it and matches only its own blocks; a plain request keeps
-//! the plain hash. The extra key is not part of the engines' seed.
-//!
-//! The marker is excluded from the match ratio, so it cannot by itself push
-//! two unrelated prompts of one namespace over the cache threshold.
-//!
-//! Unpartitioned keys never start with marker material: real vocabulary ids
-//! never carry the marker bit and prompt text does not begin with a control
-//! character, and [`CacheNamespace::unpartitioned_tokens`] /
-//! [`CacheNamespace::unpartitioned_text`] strip any that a client does send,
-//! so the two key spaces are disjoint by construction and an unpartitioned
-//! request cannot forge its way into a namespace's subtree.
-//!
-//! Occupancy: every live namespace holds its own copy of a shared prefix, so
-//! the approximate trees' `max_tree_size` bounds the sum across namespaces.
-//! Size it for tenants × working set; a per-request salt makes every request
-//! a unique path.
+//! Occupancy: every live namespace holds its own copy of a shared prefix, so the
+//! approximate trees' `max_tree_size` bounds the sum across namespaces. Size it for
+//! tenants x working set; a per-request salt makes every request a unique path.
 
 use std::borrow::Cow;
 
@@ -48,13 +37,11 @@ use xxhash_rust::xxh3::Xxh3;
 /// Domain separator: a change to the encoding changes every namespace.
 const DOMAIN: &[u8] = b"smg/cache-namespace/v1";
 
-/// Distinct token ids in a namespace marker (see
-/// [`CacheNamespace::token_marker`]). The token-tree marker is padded to
-/// the tree's page size ([`CacheNamespace::token_marker_len`]).
+/// Distinct token ids in a namespace marker ([`CacheNamespace::token_marker`]); the
+/// token-tree marker is padded to the page size ([`CacheNamespace::token_marker_len`]).
 pub const TOKEN_MARKER_LEN: usize = 2;
 
-/// Width in chars of the string-tree marker (see
-/// [`CacheNamespace::text_marker`]).
+/// Width in chars of the string-tree marker ([`CacheNamespace::text_marker`]).
 pub const TEXT_MARKER_LEN: usize = 18;
 
 /// Set on every marker token id. Vocabularies are orders of magnitude
@@ -64,8 +51,7 @@ const MARKER_TOKEN_BIT: u32 = 1 << 31;
 /// Pads a token-tree marker out to a whole page.
 const MARKER_PAD_TOKEN: u32 = MARKER_TOKEN_BIT;
 
-/// Delimits the string-tree marker; a control character that prompt text
-/// does not begin with.
+/// Delimits the string-tree marker; prompt text does not begin with this control character.
 const TEXT_MARKER_DELIM: char = '\u{1}';
 
 /// Fixed-width identity of a request's cache partition, and the XXH3 seed
@@ -77,11 +63,10 @@ pub struct CacheNamespace {
 }
 
 impl CacheNamespace {
-    /// Derive the namespace from a request's partition fields; `None` when
-    /// no field is set (an empty string counts as unset, as it does on the
-    /// engine). Each field is encoded with a presence byte and its length,
-    /// so an absent field and adjacent fields with shifted boundaries hash
-    /// differently.
+    /// Derive the namespace from a request's partition fields; `None` when no field
+    /// is set (an empty string counts as unset, as it does on the engine). Each field
+    /// is encoded with a presence byte and its length, so an absent field and
+    /// adjacent fields with shifted boundaries hash differently.
     pub fn derive(partition: &CachePartition<'_>) -> Option<Self> {
         if partition.is_empty() {
             return None;
@@ -109,17 +94,16 @@ impl CacheNamespace {
     }
 
     /// The XXH3 seed the engines' blocks for this partition are hashed under
-    /// (see `kv_index::salt::namespace_seed`); the plain seed when neither a
-    /// LoRA name nor a cache salt is set.
+    /// (`kv_index::salt::namespace_seed`); the plain seed when neither a LoRA name
+    /// nor a cache salt is set.
     pub fn event_seed(self) -> u64 {
         self.event_seed
     }
 
-    /// The partition's whole identity as an XXH3 seed, the extra key
-    /// included. A host names a request's prefix under it, so two requests
-    /// share a named prefix only where their partitions are one, as they
-    /// share an engine's cache. A text request's windows are hashed under
-    /// it too: no engine hashes text, so that seed need match none.
+    /// The partition's whole identity as an XXH3 seed, the extra key included. A host
+    /// names a request's prefix under it, so two requests share a named prefix only
+    /// where their partitions are one, as they share an engine's cache. A text
+    /// request's windows are hashed under it too: no engine hashes text.
     pub fn partition_seed(self) -> u64 {
         self.marker
     }
@@ -138,10 +122,8 @@ impl CacheNamespace {
         format!("{d}{:016x}{d}", self.marker, d = TEXT_MARKER_DELIM)
     }
 
-    /// Length of the token-tree marker for a tree with `page_size`-token
-    /// pages: the marker fills whole pages, so the prompt's own page grid is
-    /// exactly what it is without a namespace and the match count for a given
-    /// prompt is unchanged.
+    /// Length of the token-tree marker for `page_size`-token pages: the marker fills
+    /// whole pages, so the prompt's page grid, and its match count, are unchanged.
     pub fn token_marker_len(page_size: usize) -> usize {
         let page_size = page_size.max(1);
         TOKEN_MARKER_LEN.div_ceil(page_size) * page_size
@@ -176,15 +158,12 @@ impl CacheNamespace {
         &tokens[start..]
     }
 
-    /// The token tree's key for `tokens` under `namespace`, in a tree whose
-    /// pages hold `page_size` tokens, and the length of the marker at its
-    /// head. A partitioned request keys under its namespace marker: another
-    /// namespace diverges at position 0 and can never match, and the marker
-    /// never counts toward the match ratio, so a match count read from the
-    /// tree has the marker length subtracted. The marker fills whole pages,
-    /// so the prompt's page grid is the unpartitioned one. An unpartitioned
-    /// request keys under its tokens stripped of marker material, marker
-    /// length 0.
+    /// The token tree's key for `tokens` under `namespace`, for pages of `page_size`
+    /// tokens, and the length of the marker at its head. A partitioned request keys
+    /// under its namespace marker; the marker never counts toward the match ratio, so
+    /// a match count read from the tree has the marker length subtracted. An
+    /// unpartitioned request keys under its tokens stripped of marker material,
+    /// marker length 0.
     #[inline]
     pub fn keyed_tokens(
         namespace: Option<Self>,
@@ -207,12 +186,11 @@ impl CacheNamespace {
         text.trim_start_matches(TEXT_MARKER_DELIM)
     }
 
-    /// The string tree's key for `text` under `namespace`, and the length
-    /// in chars of the marker at its head: the rule of
-    /// [`Self::keyed_tokens`], in chars. A partitioned request keys under
-    /// its namespace marker, whose [`TEXT_MARKER_LEN`] chars never count
-    /// toward the match ratio. An unpartitioned request keys under its text
-    /// stripped of marker material, marker length 0.
+    /// The string tree's key for `text` under `namespace`, and the length in chars of
+    /// the marker at its head: the rule of [`Self::keyed_tokens`], in chars. The
+    /// [`TEXT_MARKER_LEN`] marker chars never count toward the match ratio. An
+    /// unpartitioned request keys under its text stripped of marker material, marker
+    /// length 0.
     #[inline]
     pub fn keyed_text(namespace: Option<Self>, text: &str) -> (Cow<'_, str>, usize) {
         match namespace {

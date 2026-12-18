@@ -1,16 +1,14 @@
 //! Tracing/logging integration for the HTTP layer.
 //!
 //! [`RequestTraceLayer`] opens one `http_request` span per request with the
-//! `tower_http::trace` handlers below (W3C trace context in, the request ID
-//! and trace ID on the span, HTTP-level metrics), runs the handler under it
-//! and logs the response. The span is entered for the request, the handler
-//! and the response log, and once more if the response stream fails; it is
-//! not entered per body frame, so a long SSE stream costs no span bookkeeping
-//! per chunk. The span stays open until the body ends, so an exported trace
-//! still covers the whole stream: it rides on the edge's one body wrapper
-//! (the metrics layer's `EdgeBody`), handed
-//! over through the response's extensions with the client-close line the
-//! access log owes if the body is dropped first.
+//! `tower_http::trace` handlers below (W3C trace context in, the request ID and trace ID
+//! on the span, HTTP-level metrics), runs the handler under it and logs the response.
+//! The span is entered for the request, the handler and the response log, and once more
+//! if the response stream fails; not per body frame, so a long SSE stream costs no span
+//! bookkeeping per chunk. The span stays open until the body ends, so an exported trace
+//! covers the whole stream: it rides on the edge's one body wrapper (the metrics layer's
+//! `EdgeBody`) through the response's extensions, with the client-close line the access
+//! log owes if the body is dropped first.
 
 use std::{
     borrow::Cow,
@@ -68,36 +66,30 @@ use crate::{
     server::ClientCertIdentity,
 };
 
-/// Response-extension marker for orchestrator probe responses (`/health`,
-/// `/readiness`, `/liveness`): every status they return — 503 "not ready"
-/// included — is an expected operational state, reported to a machine that
-/// polls on a tight interval. The handler that produces the response owns
-/// that knowledge and attaches this marker; [`ResponseLogger`] logs marked
-/// responses at DEBUG instead of flooding ERROR/INFO once per poll.
+/// Response-extension marker for orchestrator probe responses (`/health`, `/readiness`,
+/// `/liveness`): every status they return, 503 "not ready" included, is an expected state
+/// reported to a poller on a tight interval. The handler that produces the response attaches
+/// it; [`ResponseLogger`] logs marked responses at DEBUG instead of ERROR/INFO per poll.
 #[derive(Clone, Copy, Debug)]
 pub struct ProbeResponse;
 
-/// Response-extension marker for a refusal whose refusing router wrote the
-/// log line for it already (one WARN per refusal: a selection's rate-limited
-/// under a sustained condition, with the request id, the model and the
-/// pool's state; a preparation's with the cause of a client's mistake).
-/// [`ResponseLogger`] logs a marked response at DEBUG instead of a
-/// second line at ERROR: a client retrying at once against a model whose
-/// workers are all down turned every refusal into three ERROR lines, and
-/// the log into a storm.
+/// Response-extension marker for a refusal whose refusing router already wrote its log
+/// line (one WARN per refusal: a selection's rate-limited under a sustained condition, with
+/// the request id, the model and the pool's state; a preparation's with the cause of a
+/// client's mistake). [`ResponseLogger`] logs a marked response at DEBUG instead of a
+/// second line at ERROR.
 #[derive(Clone, Copy, Debug)]
 pub struct ReportedRefusal;
 
-/// The optional fields of the access-log record, as `access_log_fields`
-/// selected them: none by default. Every request span declares the fields
-/// (a field never recorded is never written, so a line keeps the fields it
-/// has always had) and the layer records a field only when it is selected,
-/// so an unselected field costs a request nothing.
+/// The optional fields of the access-log record, as `access_log_fields` selected them:
+/// none by default. Every request span declares the fields (a field never recorded is
+/// never written) and the layer records one only when selected, so an unselected field
+/// costs a request nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AccessLogFields(u16);
 
 impl AccessLogFields {
-    /// No optional field: the record as it has always been.
+    /// No optional field.
     pub const NONE: Self = Self(0);
 
     /// The fields `fields` lists.
@@ -125,12 +117,10 @@ impl AccessLogFields {
     }
 }
 
-/// The access-log record of one request, handed down the request's
-/// extensions while a field only an inner layer learns is selected: the
-/// serving path authenticates the caller's key and resolves its tenant in
-/// route layers, after the request's first line, and those layers record
-/// what they learn here. Absent while neither field is selected, so a
-/// resolving layer pays one extension lookup and nothing else.
+/// The access-log record of one request, in its extensions while a field only an inner
+/// layer learns is selected: route layers authenticate the caller's key and resolve its
+/// tenant after the request's first line, and record what they learn here. Absent while
+/// neither field is selected, so a resolving layer pays one extension lookup and nothing else.
 #[derive(Clone, Debug)]
 pub struct AccessLogRecord {
     span: Span,
@@ -172,11 +162,10 @@ fn header_field<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<Cow<'a,
     )))
 }
 
-/// A header's every field line as one text for the record, the lines joined
-/// with `", "` (the combined value RFC 9110 section 5.3 makes of them): a
-/// proxy may add a line of its own rather than append to the client's, and
-/// the record keeps every hop, in order, for the reader to weigh. Decoded
-/// lossily and bounded as [`header_field`] is.
+/// A header's every field line as one text, joined with `", "` (the combined value of
+/// RFC 9110 section 5.3): a proxy may add a line of its own rather than append to the
+/// client's, and the record keeps every hop, in order. Decoded lossily and bounded as
+/// [`header_field`] is.
 fn header_lines_field<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<Cow<'a, str>> {
     let mut lines = headers.get_all(name).iter();
     let mut text = String::from_utf8_lossy(lines.next()?.as_bytes());
@@ -292,9 +281,8 @@ impl http_body::Body for CountedBody {
     }
 }
 
-/// The probe routes on the main listener. Request-start logging for these is
-/// demoted alongside [`ProbeResponse`] — the paths are the request-side view
-/// of the same contract.
+/// The probe routes on the main listener; their request-start log is demoted alongside
+/// [`ProbeResponse`], the response-side view of the same contract.
 fn is_probe_path(path: &str) -> bool {
     matches!(path, "/health" | "/readiness" | "/liveness")
 }
@@ -302,14 +290,12 @@ fn is_probe_path(path: &str) -> bool {
 /// Opens the `http_request` span: method, path, HTTP version, and the
 /// request id, trace id, status and latency recorded as they become known.
 ///
-/// The span carries the request's path, never its query string. The query
-/// is where a client mistakenly puts a credential (`?api_key=...`): the
-/// request is refused, but a logged URI would keep the key in every access
-/// log record of the request. Routing rarely needs the query (`/v1/realtime`'s
-/// `?model=` is the exception, and that handler reads it itself; the list
-/// routes page on it the same way), so the access log gives it up: a
-/// trade-off, not permission to route on query parameters, and not a
-/// field to widen back to the URI.
+/// The span carries the request's path, never its query string. A client may put a
+/// credential there (`?api_key=...`): the request is refused, but a logged URI would keep
+/// the key in every access-log record. Routing rarely needs the query (`/v1/realtime`'s
+/// `?model=` is the exception, read by its handler itself, as the list routes page on it),
+/// so the access log gives it up: a trade-off, not permission to route on query
+/// parameters or to widen the field back to the URI.
 #[derive(Clone, Debug)]
 pub struct RequestSpan;
 
@@ -319,15 +305,14 @@ impl<B> MakeSpan<B> for RequestSpan {
         // server-side spans become children of the caller's distributed trace.
         let parent_cx = extract_trace_context_http(request.headers());
 
-        // Don't try to extract request ID here - it won't be available yet
-        // The RequestIdLayer runs after TraceLayer creates the span
+        // The request ID is not available yet: `RequestIdLayer` runs after the span is made.
         let span = info_span!(
             target: "smg::otel-trace",
             "http_request",
             method = %request.method(),
             path = %request.uri().path(),
             version = ?request.version(),
-            request_id = Empty,  // Will be set later
+            request_id = Empty,
             trace_id = Empty,
             status_code = Empty,
             latency = Empty,
@@ -344,14 +329,12 @@ impl<B> MakeSpan<B> for RequestSpan {
             response_bytes = Empty,
             response_bytes_sent = Empty,
             worker = Empty,
-            // Verified client-certificate identity when inbound mTLS is active
-            // (classic HTTPS or Gateway API listener); recorded only when
-            // present, never emitted otherwise.
+            // Verified client-certificate identity when inbound mTLS is active (classic
+            // HTTPS or Gateway API listener); recorded only when present.
             client_cert_subject = Empty,
             client_cert_spiffe_uri = Empty,
-            // What the Symphony reader leaves of an output it did not read
-            // clean (`regular::symphony::telemetry::Mark`), recorded when
-            // the output ends, never for a clean one.
+            // What the Symphony reader leaves of an output it did not read clean
+            // (`regular::symphony::telemetry::Mark`), recorded when the output ends.
             symphony.table = Empty,
             symphony.outcome = Empty,
             symphony.choice = Empty,
@@ -369,11 +352,10 @@ impl<B> MakeSpan<B> for RequestSpan {
     }
 }
 
-/// Record the span's W3C trace id as a span field, so every log line written
-/// under the request span (`started/finished processing request` included)
-/// carries the id the trace backend indexes. The id is the caller's when the
-/// request came with a `traceparent`, else the one minted for this request.
-/// Nothing is recorded while tracing is off: the span has no trace then.
+/// Record the span's W3C trace id as a span field, so every log line under the request
+/// span carries the id the trace backend indexes: the caller's when the request came
+/// with a `traceparent`, else the one minted for this request. Nothing is recorded while
+/// tracing is off.
 fn record_trace_id(span: &Span) {
     if !is_otel_enabled() {
         return;
@@ -386,12 +368,11 @@ fn record_trace_id(span: &Span) {
     }
 }
 
-/// Echo the request's trace context on the response (`traceparent`, plus
-/// `tracestate` when the caller sent one), so a client holding a reply can
-/// look its trace up without an attribute search. Runs under the request
-/// span (inside [`create_logging_layer`]'s trace layer) as the response map of
-/// `tower::util::MapResponseLayer` (the response's own future carries it,
-/// nothing is cloned or boxed per request); a no-op while tracing is off.
+/// Echo the request's trace context on the response (`traceparent`, plus `tracestate`
+/// when the caller sent one), so a client can look its trace up without an attribute
+/// search. Runs under the request span (inside [`create_logging_layer`]'s trace layer) as
+/// the map of `tower::util::MapResponseLayer` (nothing is cloned or boxed per request);
+/// a no-op while tracing is off.
 pub fn trace_context_on_response(mut response: Response) -> Response {
     let headers = response.headers_mut();
     inject_trace_context_http(headers);
@@ -433,8 +414,7 @@ impl<B> OnRequest<B> for RequestLogger {
     fn on_request(&mut self, request: &Request<B>, span: &Span) {
         let _enter = span.enter();
 
-        // Try to get the request ID from extensions
-        // This will work if RequestIdLayer has already run
+        // Present only if `RequestIdLayer` has already run.
         if let Some(request_id) = request.extensions().get::<RequestId>() {
             span.record("request_id", request_id.0.as_str());
         }
@@ -500,33 +480,28 @@ impl<B> OnResponse<B> for ResponseLogger {
         let status = response.status();
         let status_code = status.as_u16();
 
-        // Record these in the span for structured logging/observability tools
         span.record("status_code", status_code);
-        // Use microseconds as integer to avoid format! string allocation
+        // Integer microseconds avoid a `format!` allocation.
         span.record("latency", latency.as_micros() as u64);
         let policy_refusal = policy_refusal_code(response);
-        // The span's status, so the trace backend can filter by outcome: a
-        // 5xx is the server's failure (as is a body that fails later, see
-        // `StreamFailureLogger`); anything else is left unset, as the HTTP
-        // server conventions have it. A 5xx policy refusal is left unset too,
-        // against those conventions: a decision, not a failure.
+        // The span's status, so the trace backend can filter by outcome: a 5xx is the
+        // server's failure (as is a body that fails later, see `StreamFailureLogger`);
+        // anything else is left unset, per the HTTP server conventions. A 5xx policy
+        // refusal is left unset too, against them: a decision, not a failure.
         if status.is_server_error() && policy_refusal.is_none() {
             span.record("otel.status_code", "ERROR");
         }
 
-        // Log the response completion
         let _enter = span.enter();
         if response.extensions().get::<ProbeResponse>().is_some() {
-            // A probe's 503 means "not ready yet" — an expected state a poller
-            // reads every couple of seconds, not a server malfunction.
+            // A probe's 503 is an expected state, not a server malfunction.
             debug!(
                 target: "smg::response",
                 "finished probe request"
             );
         } else if response.extensions().get::<ReportedRefusal>().is_some() {
-            // The refusing router wrote this refusal's line; a second one per
-            // request here, at ERROR or WARN, is what made a retry loop a log
-            // storm.
+            // The refusing router wrote this refusal's line; a second one here, at ERROR
+            // or WARN, would turn a retry loop into a log storm.
             debug!(
                 target: "smg::response",
                 "request refused; reported by the refusing router"
@@ -558,12 +533,10 @@ impl<B> OnResponse<B> for ResponseLogger {
 
 /// Failure handler that logs only what [`ResponseLogger`] cannot see.
 ///
-/// The default `OnFailure` ERRORs on every 5xx *status*, duplicating the
-/// line `ResponseLogger` already emits with more span context — that pair
-/// is the double ERROR per failed request in the logs. A status is not a
-/// transport failure; the one thing `ResponseLogger` genuinely cannot
-/// observe is a body/stream error after the response head went out, so
-/// only that arm logs here.
+/// The default `OnFailure` ERRORs on every 5xx *status*, duplicating the line
+/// `ResponseLogger` emits with more span context. A status is not a transport failure;
+/// `ResponseLogger` cannot observe a body/stream error after the response head went out,
+/// so only that arm logs here.
 #[derive(Clone, Debug)]
 pub struct StreamFailureLogger;
 
@@ -585,9 +558,7 @@ impl OnFailure<ServerErrorsFailureClass> for StreamFailureLogger {
     }
 }
 
-/// Create the request-span layer for HTTP logging, with the record's
-/// optional `fields`.
-/// Note: Actual request/response logging with request IDs is done in RequestIdService
+/// Create the request-span layer for HTTP logging, with the record's optional `fields`.
 pub fn create_logging_layer(fields: AccessLogFields) -> RequestTraceLayer {
     RequestTraceLayer { fields }
 }
@@ -631,9 +602,8 @@ where
 
     fn call(&mut self, mut request: Request) -> Self::Future {
         let span = RequestSpan.make_span(&request);
-        // The latency's origin: the edge's entry stamp when the metrics layer
-        // runs this request inside its scope (see `request_start`), a read
-        // of this layer's own otherwise.
+        // The latency's origin: the edge's entry stamp when the metrics layer runs this
+        // request inside its scope (see `request_start`), else this layer's own read.
         let start = RequestStarted::current().unwrap_or_else(clock_now);
         let fields = self.fields;
         record_request_fields(&span, &request, fields);
@@ -657,12 +627,10 @@ where
             request_bytes = Some(count);
         }
         let close_log = ClientCloseLog::new(span.clone(), start, request_bytes.clone());
-        // The handler's future is created here and polled under the span, as
-        // the trace layer did, so everything it logs carries the span. The
-        // layer keeps no clone of the stack inside it per request (a clone of
-        // a route is a heap copy of the service in it), and its future is the
-        // route's own under the span with the record's duty beside it, not a
-        // box around both.
+        // The handler's future is created here and polled under the span, so everything it
+        // logs carries the span. The layer keeps no per-request clone of the stack inside
+        // it (a route clone is a heap copy of its service), and its future is the route's
+        // own under the span with the record's duty beside it, not a box around both.
         let inner = {
             let _enter = span.enter();
             self.inner.call(request)
@@ -684,10 +652,10 @@ where
 /// span, with the span's record as its duty.
 pub type RequestTraceFuture<F> = DutyFuture<Instrumented<F>, RecordDuty>;
 
-/// What the request-span layer holds for a request between its first line
-/// and the route's answer: the response line of the access log and the
-/// span's hand-over to the edge's body wrapper. Dropped with the future
-/// before the answer, its close log writes the client-closed line.
+/// What the request-span layer holds for a request between its first line and the
+/// route's answer: the access log's response line and the span's hand-over to the edge's
+/// body wrapper. Dropped with the future before the answer, its close log writes the
+/// client-closed line.
 pub struct RecordDuty {
     span: Span,
     start: Instant,
@@ -730,10 +698,9 @@ impl Duty for RecordDuty {
         // A body without a declared length is a stream: its bytes are
         // known at its end, which then gets a line of its own.
         let end_line = count_bytes && progress.declared().is_none();
-        // The span stays open until the body ends: handed to the edge's one
-        // body wrapper with the close line it owes and the bytes it counts,
-        // which the wrapper reports at the body's end, failure or drop. The
-        // head's stamp rides along for the metrics layer's duration.
+        // The span stays open until the body ends: handed to the edge's one body wrapper
+        // with the close line it owes and the bytes it counts, reported at the body's end,
+        // failure or drop. The head's stamp rides along for the metrics layer's duration.
         BodyDuties::hand(&mut response, |duties| {
             duties.head_at = Some(head_at);
             duties.span = Some(SpanDuty {
@@ -747,15 +714,12 @@ impl Duty for RecordDuty {
     }
 }
 
-/// The one line a request whose client closed the connection first gets, at
-/// INFO: a client that gives up (an SDK's timeout, a user who navigated away,
-/// a proxy cutting an idle stream) is a normal outcome, which the metrics
-/// layer counts as status 499; nothing on the gateway's side failed. Logged
-/// when the request's future is dropped before the handler answered, or when
-/// the response body is dropped before its end (its last frame, or the length
-/// the response declared). The rare request the server dropped itself (a
-/// handler panic, a forced shutdown) gets the same line: from here the two
-/// are one event.
+/// The one INFO line for a request whose client closed the connection first (an SDK's
+/// timeout, a user who navigated away, a proxy cutting an idle stream): a normal outcome,
+/// counted by the metrics layer as status 499; nothing on the gateway's side failed. Logged
+/// when the request's future is dropped before the handler answered, or the response body
+/// is dropped before its end (its last frame, or the declared length). A request the
+/// server dropped itself (a handler panic, a forced shutdown) gets the same line.
 struct ClientCloseLog {
     span: Span,
     start: Instant,
@@ -793,12 +757,10 @@ impl ClientCloseLog {
         self.stage = Stage::Done;
     }
 
-    /// The client closed the connection: one line for the stage the request
-    /// was in, once. `bytes_sent` are the bytes out so far, when the record
-    /// carries them: `response_bytes_sent`, a key of its own, since
-    /// `response_bytes` may already hold the declared length from the finish
-    /// line and the text format appends a second value rather than replacing
-    /// the first.
+    /// The client closed the connection: one line for the stage the request was in, once.
+    /// `bytes_sent` are the bytes out so far, when the record carries them, under
+    /// `response_bytes_sent`: `response_bytes` may already hold the declared length from
+    /// the finish line, and the text format appends a second value rather than replacing it.
     fn client_closed(&mut self, bytes_sent: Option<u64>) {
         match std::mem::replace(&mut self.stage, Stage::Done) {
             Stage::BeforeResponse => {
@@ -838,11 +800,10 @@ impl Drop for ClientCloseLog {
     }
 }
 
-/// The request span, kept open until the response body ends without being
-/// entered per frame, and the access log's client-close line: carried by the
-/// edge's one body wrapper, which reports the body's end, failure or drop with
-/// the bytes that went out, so the record's byte fields are written here, at
-/// the body's end, by that one wrapper.
+/// The request span, kept open until the response body ends without being entered per
+/// frame, and the access log's client-close line: carried by the edge's one body wrapper,
+/// which reports the body's end, failure or drop with the bytes that went out, so the
+/// record's byte fields are written here, at the body's end.
 pub(crate) struct SpanDuty {
     span: Span,
     close_log: ClientCloseLog,
@@ -854,13 +815,11 @@ pub(crate) struct SpanDuty {
 }
 
 impl SpanDuty {
-    /// The body ended (its last frame, or the declared length out) with
-    /// `bytes_sent` bytes out: a streamed body's end gets its line, with the
-    /// bytes, when the record carries them. The line carries the span's
-    /// fields as they stand at the body's end, so what the request learned
-    /// while it streamed (the Symphony reader's `symphony.*` mark, recorded
-    /// when the output ended) is read here, where the finish line went out
-    /// before it existed.
+    /// The body ended (its last frame, or the declared length out) with `bytes_sent`
+    /// bytes out: a streamed body's end gets its line, with the bytes, when the record
+    /// carries them. The line carries the span's fields as they stand at the body's end,
+    /// so what the request learned while it streamed (the Symphony reader's `symphony.*`
+    /// mark) is read here, though the finish line went out before it existed.
     pub(crate) fn ended(&mut self, bytes_sent: u64) {
         self.close_log.done();
         if std::mem::replace(&mut self.end_line, false) {
@@ -873,16 +832,16 @@ impl SpanDuty {
         }
     }
 
-    /// The response head went out but its body was never polled (the answer
-    /// to a HEAD request, a body complete before anyone read it): the span
-    /// closes with it, without an end line or a client-close line.
+    /// The response head went out but its body was never polled (the answer to a HEAD
+    /// request, a body complete before anyone read it): the span closes with it, without
+    /// an end line or a client-close line.
     pub(crate) fn unpolled(&mut self) {
         self.close_log.done();
     }
 
-    /// The body failed after its head: logged under the span, once, with the
-    /// bytes out before the failure under the early-end key (`response_bytes`
-    /// may hold the declared length already).
+    /// The body failed after its head: logged under the span, once, with the bytes out
+    /// before the failure under `response_bytes_sent` (`response_bytes` may hold the
+    /// declared length already).
     pub(crate) fn failed(&mut self, error: &axum::Error, bytes_sent: u64) {
         if self.count_bytes {
             self.span.record("response_bytes_sent", bytes_sent);
