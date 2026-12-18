@@ -18,7 +18,7 @@
 //! over a background before patchify — see [`MoonVitParams`] and the
 //! `transparent_bg` argument to [`preprocess`].
 
-use std::{borrow::Cow, cell::Cell, collections::TryReserveError, iter::repeat_n};
+use std::{borrow::Cow, cell::Cell, collections::TryReserveError, iter::repeat_n, sync::OnceLock};
 
 use image::{DynamicImage, GenericImageView};
 
@@ -26,7 +26,7 @@ use super::glm53_flash::splits_short_rows;
 use crate::{
     buffer_pool,
     encoder_inputs::{f32_to_bf16_bits, f32_to_f16_bits, EncoderDtype, EncoderInput, PixelNorm},
-    pixel_convert::{PatchGrid, WireWriter},
+    pixel_convert::{F32PatchFormula, PatchGrid, WireWriter},
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::{ModelSpecificValue, PreprocessedEncoderInputs},
@@ -569,18 +569,24 @@ fn wire_norm(params: &MoonVitParams) -> PixelNorm {
 /// Where the converter holds a vector formula for a patch layout it writes
 /// the patches, in the same words: by planes at the patch sides of
 /// [`splits_short_rows`], gathered from the pixels at the others
-/// ([`PatchRoad`]); the tables' walk is the road elsewhere.
+/// ([`PatchRoad`], `PatchRoadF32`); the tables' walk is the road elsewhere.
 pub(crate) fn preprocess_wire(
     params: MoonVitParams,
     images: &[&DynamicImage],
     transparent_bg: Option<TransparentBg>,
     dtype: EncoderDtype,
+    f32_road: &MoonVitF32Road,
 ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
     let on_wire: fn([[f32; 256]; 3]) -> WireLevels = match dtype {
         EncoderDtype::BFloat16 => on_wire::<BFLOAT16>,
         EncoderDtype::Float16 => on_wire::<FLOAT16>,
         EncoderDtype::Float32 => {
-            return Some(preprocess_float32_wire(params, images, transparent_bg));
+            return Some(preprocess_float32_wire(
+                params,
+                images,
+                transparent_bg,
+                f32_road,
+            ));
         }
         EncoderDtype::Uint8 => return None,
     };
@@ -656,17 +662,67 @@ fn write_image_wire(
     }
 }
 
+/// Road selected once per processor for a `float32` patch wire.
+#[derive(Debug)]
+enum PatchRoadF32 {
+    Gathered(F32PatchFormula),
+    Tables,
+}
+
+type F32Levels = [[[u8; 4]; 256]; 3];
+type F32RoadKey = ([[u64; 3]; 2], usize);
+
+/// Lazy per-processor cache of `float32` wire road and level table; cloning resets.
+#[derive(Default)]
+pub(crate) struct MoonVitF32Road(OnceLock<(F32RoadKey, PatchRoadF32, F32Levels)>);
+
+impl std::fmt::Debug for MoonVitF32Road {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MoonVitF32Road").finish_non_exhaustive()
+    }
+}
+
+impl Clone for MoonVitF32Road {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl MoonVitF32Road {
+    fn get_or_init(&self, params: &MoonVitParams) -> Option<(&PatchRoadF32, &F32Levels)> {
+        let key = (
+            [params.mean, params.std].map(|a| a.map(f64::to_bits)),
+            params.patch_size,
+        );
+        let (cached, road, levels) = self.0.get_or_init(|| {
+            #[cfg(test)]
+            tests::F32_PROOF_CALLS.with(|c| c.set(c.get() + 1));
+            let levels =
+                normalized_levels(&params.mean, &params.std).map(|c| c.map(f32::to_le_bytes));
+            let road = match F32PatchFormula::reproducing(params.mean, params.std, &levels) {
+                Some(formula) => PatchRoadF32::Gathered(formula),
+                None => PatchRoadF32::Tables,
+            };
+            (key, road, levels)
+        });
+        (*cached == key).then_some((road, levels))
+    }
+}
+
 /// The pipeline of [`preprocess`] written once as a `float32` wire into a
-/// buffer of the pool: a byte maps through its channel's table to the four
-/// bytes of the level the float tensor holds for it, so neither that tensor
-/// nor its copy into bytes is made.
+/// buffer of the pool: a byte becomes the four bytes of the level the float
+/// tensor holds for it, through its channel's table or through the formula
+/// `MoonVitF32Road` proved equal to that table on all 768 bytes, so the
+/// float tensor itself is never made.
 fn preprocess_float32_wire(
     params: MoonVitParams,
     images: &[&DynamicImage],
     transparent_bg: Option<TransparentBg>,
+    f32_road: &MoonVitF32Road,
 ) -> Result<PreprocessedEncoderInputs, TransformError> {
-    let levels =
-        normalized_levels(&params.mean, &params.std).map(|channel| channel.map(f32::to_le_bytes));
+    let (road, levels) = f32_road
+        .get_or_init(&params)
+        .ok_or_else(|| TransformError::ShapeError("MoonViT f32 road params mismatch".into()))?;
     let norm = wire_norm(&params);
     let patch = params.patch_size;
     let written = Cell::new(0);
@@ -679,8 +735,21 @@ fn preprocess_float32_wire(
         |elements| buffer_pool::try_take(elements.saturating_mul(4)).map_err(refused),
         |wire: &mut Vec<u8>, rgb, size, grid: (usize, usize)| {
             let elements = grid.0 * grid.1 * 3 * patch * patch;
-            let (cells, _) = wire[4 * written.get()..][..4 * elements].as_chunks_mut::<4>();
-            write_wire_patches(rgb, size, grid, patch, &levels, cells);
+            let cells = &mut wire[4 * written.get()..][..4 * elements];
+            let layout = PatchGrid {
+                image: size,
+                grid,
+                patch,
+            };
+            match road {
+                PatchRoadF32::Gathered(formula) => {
+                    formula.write_patches(cells, rgb, &layout);
+                }
+                PatchRoadF32::Tables => {
+                    let (cells, _) = cells.as_chunks_mut::<4>();
+                    write_wire_patches(rgb, size, grid, patch, levels, cells);
+                }
+            }
             written.set(written.get() + elements);
         },
         |wire, total_patches| {
@@ -801,6 +870,21 @@ mod tests {
 
     use super::*;
     use crate::test_support::hex;
+
+    fn preprocess_wire(
+        params: MoonVitParams,
+        images: &[&DynamicImage],
+        transparent_bg: Option<TransparentBg>,
+        dtype: EncoderDtype,
+    ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        super::preprocess_wire(
+            params,
+            images,
+            transparent_bg,
+            dtype,
+            &MoonVitF32Road::default(),
+        )
+    }
 
     /// The reference's three steps, each stored as `f32`.
     fn reference_level(level: u8, mean: f64, std: f64) -> f32 {
