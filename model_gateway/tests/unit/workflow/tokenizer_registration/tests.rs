@@ -1380,6 +1380,39 @@ fn dp_ranks_with_distinct_runtime_or_api_key_remain_separate_tokenizer_workers()
     );
 }
 
+/// Two workers of one engine address that go by other names are two
+/// sources: a connection is bound to its worker's names, and an engine whose
+/// certificate names the model by an alias passes the dial of the worker
+/// that lists the alias alone. Workers that go by the same names, in
+/// whatever order, are one source.
+#[test]
+fn workers_of_one_address_under_other_names_remain_separate_tokenizer_workers() {
+    let workers = WorkerRegistry::new();
+    for (rank, card) in [
+        (0, ModelCard::new("m")),
+        (1, ModelCard::new("m")),
+        (2, ModelCard::new("m").with_aliases(["org/m", "m-latest"])),
+        (3, ModelCard::new("m").with_aliases(["m-latest", "org/m"])),
+    ] {
+        let worker = BasicWorkerBuilder::new("grpc://127.0.0.1:31023")
+            .dp_config(rank, 4)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(card)
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build();
+        workers.register(Arc::new(worker)).unwrap();
+    }
+
+    let selected = tokenizer_workers(&workers, "m");
+    let names: Vec<Vec<&str>> = selected
+        .iter()
+        .map(|worker| worker.metadata().spec.model_names().collect())
+        .collect();
+    assert_eq!(names, [vec!["m"], vec!["m", "org/m", "m-latest"]]);
+}
+
 #[tokio::test]
 async fn dp_ranks_with_different_api_keys_fail_over_to_working_rank() {
     let dir = test_support::tokenizer_dir();

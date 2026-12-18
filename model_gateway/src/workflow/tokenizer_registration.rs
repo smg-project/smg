@@ -1,7 +1,11 @@
 //! Startup, worker registration and API requests should use this workflow so validation,
 //! deduplication and caching agree.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeSet, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -518,6 +522,10 @@ struct TokenizerWorkerKey {
     base_url: String,
     runtime: RuntimeType,
     dial_auth: Result<Option<Arc<str>>, ()>,
+    /// The names the worker's connection is bound to. Where the dial reads a model from the
+    /// engine's certificate, the engine passes for a worker that goes by that name, and is
+    /// refused for one that does not.
+    model_names: BTreeSet<String>,
 }
 
 fn tokenizer_worker_key(worker: &dyn Worker) -> TokenizerWorkerKey {
@@ -532,12 +540,19 @@ fn tokenizer_worker_key(worker: &dyn Worker) -> TokenizerWorkerKey {
         base_url: worker.base_url().to_owned(),
         runtime: worker.metadata().spec.runtime_type,
         dial_auth,
+        model_names: worker
+            .metadata()
+            .spec
+            .model_names()
+            .map(str::to_owned)
+            .collect(),
     }
 }
 
 /// Lists the model's ready gRPC workers, then its pending ones, deduplicated by engine `base_url`,
-/// runtime, and effective dial authentication (all identically configured DP ranks of one engine
-/// dial the same address with a rankless `GetTokenizer` request).
+/// runtime, effective dial authentication, and the model names the connection is bound to (all
+/// identically configured DP ranks of one engine dial the same address with a rankless
+/// `GetTokenizer` request).
 /// A newly registered worker can serve its tokenizer before health checks promote it.
 fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn Worker>> {
     let mut ready = Vec::new();
