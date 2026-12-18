@@ -117,3 +117,74 @@ async fn create_external_worker_step_matches_provider_of_classification() {
         assert_eq!(built.default_provider(), expected.as_ref(), "{url}");
     }
 }
+
+#[tokio::test]
+async fn keyless_registration_keeps_configured_cards_instead_of_unroutable_wildcard() {
+    use openai_protocol::worker::{ProviderType, WorkerSpec};
+    use smg_external_router::known;
+    use smg_worker::jobs::{WorkerJobAsker, WorkerRegistrationMode};
+    use wfaas::WorkflowInstanceId;
+
+    use crate::{
+        app_context::testing::app_context_for_tests,
+        config::RouterConfig,
+        routers::{common::snapshot::WorkerRegistry, provider_support},
+        workflow::{create_worker_workflow_data, steps::DiscoverModelsStep},
+    };
+
+    let openai_only: Vec<_> = known::all()
+        .into_iter()
+        .map(|mut spec| {
+            spec.compiled = spec.backend == "openai";
+            spec
+        })
+        .collect();
+
+    let spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+        "url": "https://proxy.internal",
+        "runtime_type": "external",
+        "provider": "anthropic",
+        "models": [{"id": "gpt-4o", "provider": "openai"}],
+    }))
+    .expect("worker spec");
+    assert_eq!(
+        provider_support::missing_router_among(&spec, &openai_only),
+        None
+    );
+
+    let app_ctx = app_context_for_tests(RouterConfig::default(), Arc::new(WorkerRegistry::new()));
+    let mut data = create_worker_workflow_data(
+        spec,
+        WorkerRegistrationMode::Upsert,
+        app_ctx,
+        WorkerJobAsker::Api,
+    );
+    data.worker_kind = Some(WorkerKind::External);
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    DiscoverModelsStep
+        .execute(&mut ctx)
+        .await
+        .expect("discover models");
+    CreateExternalWorkersStep
+        .execute(&mut ctx)
+        .await
+        .expect("create external worker");
+
+    let built = ctx
+        .data
+        .actual_workers
+        .as_ref()
+        .and_then(|workers| workers.first())
+        .expect("worker built");
+    assert!(!built.metadata().is_wildcard());
+    assert!(built.supports_model("gpt-4o"));
+    assert!(!built.supports_model("claude-3-5-sonnet"));
+    assert_eq!(
+        built.provider_for_model("gpt-4o"),
+        Some(&ProviderType::OpenAI)
+    );
+    assert_eq!(
+        provider_support::missing_router_among(&built.metadata().spec, &openai_only),
+        None
+    );
+}

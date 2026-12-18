@@ -177,9 +177,11 @@ fn resolve_discovery_api_key(
     provider: Option<&ProviderType>,
     url: &str,
     config_api_key: Option<&str>,
+    env_lookup: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    if let Some(env_name) = provider.and_then(|p| p.admin_key_env_var()) {
-        if let Some(key) = std::env::var(env_name).ok().filter(|k| !k.is_empty()) {
+    let host_provider = ProviderType::from_url(url).filter(|host| provider == Some(host));
+    if let Some(env_name) = host_provider.as_ref().and_then(|p| p.admin_key_env_var()) {
+        if let Some(key) = env_lookup(env_name).filter(|k| !k.is_empty()) {
             debug!(
                 "Using {} for model discovery on {}",
                 env_name,
@@ -275,10 +277,18 @@ impl StepExecutor<WorkerWorkflowData> for DiscoverModelsStep {
         let config = &context.data.config;
         let provider = provider_support::provider_of(config);
 
-        let discovery_key =
-            resolve_discovery_api_key(provider.as_ref(), &config.url, config.api_key.as_deref());
+        let discovery_key = resolve_discovery_api_key(
+            provider.as_ref(),
+            &config.url,
+            config.api_key.as_deref(),
+            |name| std::env::var(name).ok(),
+        );
 
         if discovery_key.is_none() {
+            if !config.models.all().is_empty() {
+                context.data.model_cards = config.models.all().to_vec();
+                return Ok(StepResult::Success);
+            }
             info!(
                 "No API key provided for {} - using wildcard mode (accepts any model). \
                  User's Authorization header will be forwarded to backend.",

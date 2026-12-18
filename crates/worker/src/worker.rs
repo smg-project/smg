@@ -442,17 +442,12 @@ impl std::fmt::Display for ProviderType {
 }
 
 fn host_matches_domain(host: &str, domain: &str) -> bool {
-    host.eq_ignore_ascii_case(domain)
-        || host
-            .len()
-            .checked_sub(domain.len() + 1)
-            .and_then(|split| host.split_at_checked(split))
-            .is_some_and(|(prefix, rest)| {
-                !prefix.is_empty()
-                    && rest
-                        .strip_prefix('.')
-                        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(domain))
-            })
+    let (h, d) = (host.as_bytes(), domain.as_bytes());
+    h.eq_ignore_ascii_case(d)
+        || h.len() > d.len() + 1
+            && h.get(h.len() - d.len() - 1) == Some(&b'.')
+            && h.get(h.len() - d.len()..)
+                .is_some_and(|s| s.eq_ignore_ascii_case(d))
 }
 
 // ── Serde default helpers ────────────────────────────────────────────

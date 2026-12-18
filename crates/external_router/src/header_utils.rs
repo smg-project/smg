@@ -188,14 +188,18 @@ pub enum ApiProvider {
 }
 
 impl ApiProvider {
-    pub fn from_url(url: &str) -> Self {
-        match ProviderType::from_url(url) {
+    pub fn from_provider(provider: Option<&ProviderType>) -> Self {
+        match provider {
             Some(ProviderType::Anthropic) => ApiProvider::Anthropic,
             Some(ProviderType::XAI) => ApiProvider::Xai,
             Some(ProviderType::OpenAI) => ApiProvider::OpenAi,
             Some(ProviderType::Gemini) => ApiProvider::Gemini,
             Some(ProviderType::Custom(_)) | None => ApiProvider::Generic,
         }
+    }
+
+    pub fn from_url(url: &str) -> Self {
+        Self::from_provider(ProviderType::from_url(url).as_ref())
     }
 
     /// Anthropic prefers `x-api-key` and Gemini prefers `x-goog-api-key` if `to_str` succeeds

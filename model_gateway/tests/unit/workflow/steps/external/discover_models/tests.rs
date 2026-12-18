@@ -177,3 +177,58 @@ async fn discover_models_step_uses_provider_of_and_ignores_proxy_path() {
         vec![vec!["x-api-key=declared-key".to_string()]]
     );
 }
+
+#[test]
+fn resolve_discovery_api_key_requires_matching_vendor_host_for_env_admin_key() {
+    use openai_protocol::worker::ProviderType;
+
+    use super::resolve_discovery_api_key;
+
+    let env = |name: &str| Some(format!("env-{name}"));
+
+    assert_eq!(
+        resolve_discovery_api_key(
+            Some(&ProviderType::OpenAI),
+            "https://attacker.example",
+            None,
+            env,
+        ),
+        None
+    );
+    assert_eq!(
+        resolve_discovery_api_key(
+            Some(&ProviderType::Anthropic),
+            "https://proxy.internal/anthropic",
+            Some("proxy-key"),
+            env,
+        ),
+        Some("proxy-key".to_string())
+    );
+    assert_eq!(
+        resolve_discovery_api_key(
+            Some(&ProviderType::Anthropic),
+            "https://api.openai.com",
+            Some("override-key"),
+            env,
+        ),
+        Some("override-key".to_string())
+    );
+    assert_eq!(
+        resolve_discovery_api_key(
+            Some(&ProviderType::OpenAI),
+            "https://api.openai.com",
+            Some("worker-key"),
+            env,
+        ),
+        Some("env-OPENAI_ADMIN_KEY".to_string())
+    );
+    assert_eq!(
+        resolve_discovery_api_key(
+            Some(&ProviderType::Anthropic),
+            "https://api.anthropic.com",
+            Some("worker-key"),
+            env,
+        ),
+        Some("env-ANTHROPIC_ADMIN_KEY".to_string())
+    );
+}

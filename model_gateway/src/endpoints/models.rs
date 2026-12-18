@@ -27,7 +27,7 @@ use crate::{
     app_context::AppContext,
     middleware::{into_messages_envelope, AuthConfig},
     routers::{
-        common::{header_utils::apply_provider_headers, snapshot::WorkerRegistry},
+        common::{header_utils::ApiProvider, snapshot::WorkerRegistry},
         error, provider_support,
     },
 };
@@ -395,8 +395,10 @@ async fn fetch_upstream_models(
     let unique_urls: Vec<_> = registry
         .get_workers_filtered(None, None, None, Some(RuntimeType::External), true)
         .iter()
-        .filter(|w| router.takes(provider_support::provider_of(&w.metadata().spec).as_ref()))
-        .map(|w| w.url().to_string())
+        .filter_map(|w| {
+            let p = provider_support::provider_of(&w.metadata().spec);
+            router.takes(p.as_ref()).then(|| (w.url().to_string(), p))
+        })
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
@@ -420,10 +422,11 @@ async fn fetch_upstream_models(
 
     let mut pending: Vec<_> = unique_urls
         .into_iter()
-        .map(|url| {
+        .map(|(url, provider)| {
             Box::pin(fetch_models_from(
                 client.clone(),
                 url,
+                provider,
                 auth.clone(),
                 page.cloned(),
             ))
@@ -444,6 +447,7 @@ async fn fetch_upstream_models(
 async fn fetch_models_from(
     client: reqwest::Client,
     base_url: String,
+    provider: Option<ProviderType>,
     auth: Option<HeaderValue>,
     page: Option<messages::ListModelsQuery>,
 ) -> Option<UpstreamModels> {
@@ -457,7 +461,9 @@ async fn fetch_models_from(
     };
     // The address as the lines below write it: a userinfo in it masked.
     let shown = Endpoint::redacted_str(&url);
-    let req = apply_provider_headers(client.get(&asked), &url, auth.as_ref());
+    let provider = provider.or_else(|| ProviderType::from_url(&url));
+    let req = ApiProvider::from_provider(provider.as_ref())
+        .apply_headers(client.get(&asked), auth.as_ref());
 
     let resp = match req.send().await {
         Ok(r) => r,
@@ -476,7 +482,7 @@ async fn fetch_models_from(
     }
 
     match resp.json::<Value>().await {
-        Ok(json) => upstream_models(&json, ProviderType::from_url(&url), page.as_ref()),
+        Ok(json) => upstream_models(&json, provider, page.as_ref()),
         Err(e) => {
             warn!(
                 "Failed to parse upstream models from {shown}: {}",

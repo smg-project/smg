@@ -486,6 +486,20 @@ fn api_provider_from_url_agrees_with_provider_type_on_proxy_paths() {
         assert_eq!(ApiProvider::from_url(url), ApiProvider::Generic, "{url}");
         assert_eq!(ProviderType::from_url(url), None, "{url}");
     }
+
+    assert_eq!(
+        ApiProvider::from_provider(Some(&ProviderType::Anthropic)),
+        ApiProvider::Anthropic
+    );
+    assert_eq!(
+        ApiProvider::from_provider(Some(&ProviderType::Gemini)),
+        ApiProvider::Gemini
+    );
+    assert_eq!(
+        ApiProvider::from_provider(Some(&ProviderType::Custom("together".to_string()))),
+        ApiProvider::Generic
+    );
+    assert_eq!(ApiProvider::from_provider(None), ApiProvider::Generic);
 }
 
 fn tokens_hint_headers(value: &str) -> HeaderMap {
