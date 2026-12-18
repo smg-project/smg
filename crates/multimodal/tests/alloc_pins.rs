@@ -50,7 +50,7 @@ use llm_multimodal::{
         processors::{
             nemotron_omni::NemotronGeometry, DeepseekV41Processor, Gemma4Processor,
             Inkling2ImageProcessor, InklingImageProcessor, MiniMaxM3VisionProcessor,
-            NemotronOmniProcessor, Qwen3VLProcessor, Step3VLProcessor,
+            MuseSparkVisionProcessor, NemotronOmniProcessor, Qwen3VLProcessor, Step3VLProcessor,
         },
         transforms::{resize_bicubic_pil, resize_bilinear_pil, resize_lanczos_pil},
         TransformError, VideoClipOptions, VisionPreProcessor,
@@ -3520,4 +3520,55 @@ fn pixtral_batch_of_large_converting_images_stays_within_two_pass_peak() {
             );
         }
     }
+}
+
+/// Ragged Muse Spark clips must refuse before building shared Lanczos kernels or
+/// resizing frame 0, allocating at most the pooled output buffer on this thread.
+#[test]
+fn muse_spark_ragged_video_refuses_without_building_kernels() {
+    let _window = window();
+    let processor = MuseSparkVisionProcessor::new();
+    let clip = VideoClipOptions::sampled_at(2.0);
+    let rgb_a = vec![11u8; 640 * 360 * 3];
+    let rgb_b = vec![22u8; 320 * 240 * 3];
+    let dyn_a = DynamicImage::ImageRgb8(RgbImage::from_raw(640, 360, rgb_a.clone()).unwrap());
+    let dyn_b = DynamicImage::ImageRgb8(RgbImage::from_raw(320, 240, rgb_b.clone()).unwrap());
+    let rgb_frames = [
+        RgbFrameRef {
+            width: 640,
+            height: 360,
+            data: &rgb_a,
+        },
+        RgbFrameRef {
+            width: 320,
+            height: 240,
+            data: &rgb_b,
+        },
+    ];
+    let dyn_frames = [dyn_a, dyn_b];
+
+    // 640x360 resizes under the default video token cap to 448x252
+    // (576 patches x 1,176 B = 677,376 B -> 1 MiB pool class, plus tiny metadata).
+    // Building ClipBicubic::torch_aa_lanczos and resizing frame 0 adds ~980 KiB and ~20+ calls.
+    let bound_bytes = buffer_pool::allocation_capacity(576 * 1_176) + 1_024;
+
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let (res_rgb, count_rgb) = counted(|| processor.preprocess_video_rgb(&rgb_frames, &clip));
+    assert!(matches!(res_rgb, Err(TransformError::InconsistentShapes)));
+    assert!(
+        count_rgb.bytes <= bound_bytes,
+        "preprocess_video_rgb allocated {} B ({} calls), bound {bound_bytes} B",
+        count_rgb.bytes,
+        count_rgb.calls
+    );
+
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let (res_dyn, count_dyn) = counted(|| processor.preprocess_video(&dyn_frames, &clip));
+    assert!(matches!(res_dyn, Err(TransformError::InconsistentShapes)));
+    assert!(
+        count_dyn.bytes <= bound_bytes,
+        "preprocess_video allocated {} B ({} calls), bound {bound_bytes} B",
+        count_dyn.bytes,
+        count_dyn.calls
+    );
 }

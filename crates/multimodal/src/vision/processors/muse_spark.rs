@@ -1735,12 +1735,10 @@ mod tests {
         assert_eq!(got, expected);
     }
 
-    /// Ragged clips must fail before admitting kernels to `KEPT_KERNELS` while
-    /// keeping `main`'s refusal order for empty, malformed, and zero-sided frames.
+    /// Ragged clips refuse with `InconsistentShapes` while preserving `main`'s
+    /// refusal order for empty, malformed, and zero-sided frames.
     #[test]
-    fn ragged_video_clips_do_not_admit_kept_kernels_and_preserve_refusal_order() {
-        use crate::vision::transforms::kept_kernel_sizes;
-
+    fn ragged_video_clips_preserve_refusal_order() {
         let processor = MuseSparkVisionProcessor::from_preprocessor_config(&video_config());
         let clip = VideoClipOptions::sampled_at(2.0);
         let alt = pattern_rgb(321, 241, 1);
@@ -1778,10 +1776,6 @@ mod tests {
                 processor.preprocess_video(&dyn_frames, &clip),
                 Err(TransformError::InconsistentShapes)
             ));
-            assert!(
-                !kept_kernel_sizes().iter().any(|&(s, _)| s == src),
-                "ragged clip admitted {src:?} into KEPT_KERNELS"
-            );
         }
 
         // Refusal order matches main: malformed frame 0 / zero side beat InconsistentShapes.
@@ -1821,26 +1815,5 @@ mod tests {
             processor.preprocess_video_rgb(&[], &clip),
             Err(TransformError::EmptyBatch)
         ));
-
-        // Positive control: a valid uniform 2-frame clip does admit its kernel key on x86-64.
-        let valid_rgb = pattern_rgb(649, 361, 7);
-        let valid = [
-            RgbFrameRef {
-                width: 649,
-                height: 361,
-                data: &valid_rgb,
-            },
-            RgbFrameRef {
-                width: 649,
-                height: 361,
-                data: &valid_rgb,
-            },
-        ];
-        processor.preprocess_video_rgb(&valid, &clip).unwrap();
-        #[cfg(target_arch = "x86_64")]
-        assert!(
-            kept_kernel_sizes().iter().any(|&(s, _)| s == (649, 361)),
-            "valid 2-frame clip should admit its shared kernel key"
-        );
     }
 }

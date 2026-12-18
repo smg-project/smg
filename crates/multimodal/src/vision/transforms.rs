@@ -6191,22 +6191,6 @@ enum Found {
 /// The process's kept kernels.
 static KEPT_KERNELS: KeptKernels = KeptKernels::new(KEPT_BYTES);
 
-/// Source and target sizes currently kept in [`KEPT_KERNELS`].
-#[cfg(test)]
-pub(crate) fn kept_kernel_sizes() -> Vec<((u32, u32), (u32, u32))> {
-    KEPT_KERNELS
-        .try_state()
-        .map(|state| {
-            state
-                .sets
-                .iter()
-                .flatten()
-                .map(|set| (set.key.source, set.key.target))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 impl KeptKernels {
     const fn new(most_bytes: usize) -> Self {
         Self {
