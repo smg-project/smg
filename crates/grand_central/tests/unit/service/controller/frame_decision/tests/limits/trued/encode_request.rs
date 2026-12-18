@@ -52,7 +52,7 @@ pub(super) fn asked_encode(
         let decided = decide_encode(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
         between();
-        let filed = issue_pair(store, world, &taken, term, &decision, booked);
+        let filed = issue_pair(store, world, objects, &taken, term, &decision, booked);
         (decision, filed)
     })
 }

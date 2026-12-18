@@ -487,6 +487,22 @@ impl RankCredit {
         self.record_with(at_micros, size, |_| {});
     }
 
+    /// Like [`Self::record`], marking the send born ended under the lane's lock when `ended` holds.
+    #[cfg(feature = "controller")]
+    #[inline(always)]
+    pub(crate) fn record_ahead(
+        &self,
+        at_micros: u64,
+        size: SendSize,
+        ended: impl FnOnce() -> bool,
+    ) {
+        self.record_with(at_micros, size, |row| {
+            if ended() && at_micros > row.ended().since.load(Ordering::SeqCst) {
+                row.end(1, i64::from(size.read()));
+            }
+        });
+    }
+
     /// [`Self::record`] by the roads a document with a load limit alone takes. Hands back the
     /// row's mark ([`Self::copied`]), read under the lane's lock, where `marked`, the tally's
     /// mark, is set; zero where not. `ended` says whether the send is born ended, one whose end
