@@ -69,7 +69,9 @@ struct TekkenMediaFile {
 ///
 /// Returns `Ok(None)` when `tekken.json` has no `image` (or deprecated
 /// `multimodal`) block (a text-only Tekken checkpoint). Returns an error when
-/// the JSON is malformed or any field of the `image` block is zero.
+/// the JSON is malformed, any field of the `image` block is zero, or the
+/// merged patch (`image_patch_size * spatial_merge_size`) overflows or exceeds
+/// `max_image_size`.
 pub fn mistral3_config_from_tekken_json(
     json: &str,
 ) -> anyhow::Result<Option<(Value, PreProcessorConfig)>> {
@@ -91,6 +93,15 @@ fn mistral3_config_from_tekken_bytes(
     }
     if image.spatial_merge_size == 0 {
         anyhow::bail!("tekken.json image.spatial_merge_size must be positive");
+    }
+    match image.image_patch_size.checked_mul(image.spatial_merge_size) {
+        Some(merged) if merged <= image.max_image_size => {}
+        _ => anyhow::bail!(
+            "tekken.json image.image_patch_size ({}) * spatial_merge_size ({}) does not fit max_image_size ({})",
+            image.image_patch_size,
+            image.spatial_merge_size,
+            image.max_image_size
+        ),
     }
 
     let mut config = serde_json::json!({
@@ -522,12 +533,16 @@ mod tests {
                 .is_none()
         );
 
-        // Zero values are refused explicitly (for both `image` and deprecated `multimodal`).
+        // Zero values, overflowing merged patches, and merged patches exceeding
+        // `max_image_size` are refused explicitly (for both `image` and `multimodal`).
         for bad in [
             r#"{"image": {"image_patch_size": 0, "max_image_size": 1540, "spatial_merge_size": 2}}"#,
             r#"{"image": {"image_patch_size": 14, "max_image_size": 0, "spatial_merge_size": 2}}"#,
             r#"{"image": {"image_patch_size": 14, "max_image_size": 1540, "spatial_merge_size": 0}}"#,
+            r#"{"image": {"image_patch_size": 14, "max_image_size": 1540, "spatial_merge_size": 111}}"#,
+            r#"{"image": {"image_patch_size": 4294967295, "max_image_size": 4294967295, "spatial_merge_size": 2}}"#,
             r#"{"multimodal": {"image_patch_size": 0, "max_image_size": 1024}}"#,
+            r#"{"multimodal": {"image_patch_size": 14, "max_image_size": 1540, "spatial_merge_size": 111}}"#,
             "{ not valid json",
         ] {
             assert!(

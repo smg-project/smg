@@ -8143,7 +8143,7 @@ pub(crate) struct InterAreaPixelNorm {
 
 impl InterAreaPixelNorm {
     #[inline]
-    fn apply(self, px: f32, channel: usize) -> f32 {
+    pub(crate) fn apply(self, px: f32, channel: usize) -> f32 {
         let scaled = match self.rescale {
             InterAreaRescale::None => px,
             InterAreaRescale::Div255 => px / 255.0_f32,

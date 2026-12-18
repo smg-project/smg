@@ -45,7 +45,7 @@ use crate::{
             backend_client::get_backend_client,
             multimodal::{
                 load_image_preprocessor_config, load_video_preprocessor_config,
-                MultimodalModelConfig,
+                multimodal_config_from_tekken, MultimodalModelConfig,
             },
         },
     },
@@ -1109,64 +1109,25 @@ async fn load_tokenizer(
             .or(config.model_path.as_deref())
             == Some(source)
     });
-    let base_tokenizer = match load_from_source_with_dir(source, chat_template, trust_remote_code)
-        .await
+    let base_tokenizer = match load_from_source_with_tekken_config(
+        source,
+        chat_template,
+        trust_remote_code,
+    )
+    .await
     {
-        Ok(loaded) => {
-            // For tekken-only checkpoints (`tekken.json` without `config.json`),
-            // derive and cache the multimodal config from the tokenizer's own
-            // resolved directory / pinned Hub snapshot so image preprocessing
-            // always uses the exact same revision as the registered tokenizer.
-            if let Some(dir) = loaded.dir.filter(|_| !loaded.has_config_json) {
-                let tekken_path = dir.join("tekken.json");
-                if tekken_path.is_file() {
-                    let preload = on_the_pool(move || {
-                        llm_multimodal::mistral3_config_from_tekken_file(&tekken_path)
-                    })
-                    .await;
-                    match preload {
-                        Ok(Some((config, preprocessor_config))) => {
-                            app_context.multimodal_config_registry.insert(
-                                tokenizer_id.to_string(),
-                                Arc::new(MultimodalModelConfig::new(
-                                    config,
-                                    preprocessor_config,
-                                    None,
-                                )),
-                            );
-                            info!(
-                                tokenizer_id = %tokenizer_id,
-                                tokenizer_name = %model_id,
-                                "Preloaded multimodal config from tekken.json snapshot"
-                            );
-                        }
-                        Ok(None) => {
-                            app_context.multimodal_config_registry.insert(
-                                tokenizer_id.to_string(),
-                                Arc::new(MultimodalModelConfig::new(
-                                    serde_json::json!({}),
-                                    llm_multimodal::PreProcessorConfig::default(),
-                                    None,
-                                )),
-                            );
-                            debug!(
-                                tokenizer_id = %tokenizer_id,
-                                tokenizer_name = %model_id,
-                                "Cached text-only tekken.json snapshot without image block"
-                            );
-                        }
-                        Err(e) => {
-                            warn!(
-                                tokenizer_id = %tokenizer_id,
-                                tokenizer_name = %model_id,
-                                error = %e,
-                                "Failed to derive multimodal config from tekken.json snapshot"
-                            );
-                        }
-                    }
-                }
+        Ok((tokenizer, mm_config)) => {
+            if let Some(cfg) = mm_config {
+                app_context
+                    .multimodal_config_registry
+                    .insert(tokenizer_id.to_string(), Arc::new(cfg));
+                info!(
+                    tokenizer_id = %tokenizer_id,
+                    tokenizer_name = %model_id,
+                    "Preloaded multimodal config from tekken.json snapshot"
+                );
             }
-            loaded.tokenizer
+            tokenizer
         }
         Err(error) if trust_remote_code.is_some() && error.is::<ChatTemplateLoadError>() => {
             return Err(error.to_string())
@@ -1188,6 +1149,38 @@ async fn load_tokenizer(
     };
 
     Ok(with_optional_cache(base_tokenizer, cache_cfg))
+}
+
+/// Load a tokenizer from a local or Hub source and, for tekken-only
+/// checkpoints (`tekken.json` without `config.json`), derive its multimodal
+/// config from the tokenizer's resolved directory / pinned Hub snapshot.
+/// Derivation failures propagate so registration falls back to workers rather
+/// than publishing a tokenizer without its pinned media configuration.
+async fn load_from_source_with_tekken_config(
+    source: &str,
+    chat_template: Option<&str>,
+    trust_remote_code: Option<bool>,
+) -> anyhow::Result<(Arc<dyn Tokenizer>, Option<MultimodalModelConfig>)> {
+    let loaded = load_from_source_with_dir(source, chat_template, trust_remote_code).await?;
+    let mm_config = if let Some(dir) = loaded.dir.filter(|_| !loaded.has_config_json) {
+        let tekken_path = dir.join("tekken.json");
+        if tekken_path.is_file() {
+            Some(
+                on_the_pool(move || multimodal_config_from_tekken(&tekken_path))
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "failed to derive multimodal config from tekken.json snapshot: {e}"
+                        )
+                    })?,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok((loaded.tokenizer, mm_config))
 }
 
 /// [`tokenizer_shares`] rereads files to check for reuse, avoiding a second parse on a hit.
@@ -1356,12 +1349,14 @@ fn load_tokenizer_from_bundle(
 
 /// Preload multimodal config from an extracted tokenizer bundle: `config.json`
 /// with optional preprocessor configs, or — when `config.json` is absent — a
-/// Mistral3/Pixtral config derived from `tekken.json`'s `image` block.
+/// Mistral3/Pixtral config (or no-spec empty config for a text-only checkpoint)
+/// derived from `tekken.json`.
 ///
-/// Returns `Ok(None)` when no multimodal config is present (e.g. a text-only
-/// `tekken.json` with no `image` block). Returns `Err` when `tekken.json`
-/// fails multimodal derivation (such as a malformed `image` block) so
-/// `load_tokenizer_from_bundle` fails and worker failover can try another worker.
+/// Returns `Ok(None)` when the bundle ships neither `config.json` nor
+/// `tekken.json` (or `config.json` is unreadable/unparsable). Returns `Err`
+/// when `tekken.json` fails multimodal derivation (such as a malformed `image`
+/// or `multimodal` block) so `load_tokenizer_from_bundle` fails and worker
+/// failover can try another worker.
 fn try_load_multimodal_config(
     tokenizer_dir: &std::path::Path,
 ) -> Result<Option<MultimodalModelConfig>, String> {
@@ -1369,22 +1364,11 @@ fn try_load_multimodal_config(
     if !config_path.exists() {
         let tekken_path = tokenizer_dir.join("tekken.json");
         if tekken_path.exists() {
-            return match llm_multimodal::mistral3_config_from_tekken_file(&tekken_path) {
-                Ok(Some((config, preprocessor_config))) => Ok(Some(MultimodalModelConfig::new(
-                    config,
-                    preprocessor_config,
-                    None,
-                ))),
-                Ok(None) => {
-                    debug!(
-                        "Bundle tekken.json has no image block; skipping multimodal config preload"
-                    );
-                    Ok(None)
-                }
-                Err(e) => Err(format!(
-                    "failed to derive multimodal config from tekken.json in bundle: {e}"
-                )),
-            };
+            return multimodal_config_from_tekken(&tekken_path)
+                .map(Some)
+                .map_err(|e| {
+                    format!("failed to derive multimodal config from tekken.json in bundle: {e}")
+                });
         }
         debug!("Bundle has no config.json; skipping multimodal config preload");
         return Ok(None);

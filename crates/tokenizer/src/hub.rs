@@ -92,15 +92,19 @@ pub async fn download_tokenizer_from_hf(model_id: impl AsRef<Path>) -> anyhow::R
 /// repository listing so Python modules can be fetched only when needed.
 pub(crate) struct TokenizerSnapshot {
     pub(crate) dir: PathBuf,
+    /// Relative POSIX directory of `dir` inside the snapshot root (`""` for
+    /// the root), matching Hub `rfilename` prefixes.
+    subdir: String,
     repo: ApiRepo,
     files: Vec<Siblings>,
 }
 
 impl TokenizerSnapshot {
     pub(crate) fn ships_config_json(&self) -> bool {
+        let config_rfilename = adjacent_rfilename(&self.subdir, "config.json");
         self.files
             .iter()
-            .any(|file| file.rfilename == "config.json")
+            .any(|file| file.rfilename == config_rfilename)
             || self.dir.join("config.json").exists()
     }
 
@@ -186,11 +190,22 @@ async fn snapshot_from(
         ));
     }
 
+    let subdir = tokenizer_subdir(
+        cached_snapshot.as_deref(),
+        tokenizer_files.iter().map(|sib| sib.rfilename.as_str()),
+        readings,
+    );
+    let config_files: Vec<String> = CONFIG_FILES
+        .into_iter()
+        .map(|file| adjacent_rfilename(&subdir, file))
+        .collect();
+
     hold_to_bounds(
         &api,
         &repo,
         cached_snapshot.as_deref(),
         &tokenizer_files,
+        &config_files,
         &model_name,
     )
     .await?;
@@ -218,21 +233,21 @@ async fn snapshot_from(
         }
     }
 
-    // The config files the loaders read beside the tokenizer (the model type
-    // of the pipeline rule, the EOS ids). A repository shipped as its
-    // tokenizer files alone has neither (the Hub answers 404), and the
+    // The config files the loaders read beside the selected tokenizer directory
+    // (the model type of the pipeline rule, the EOS ids). A repository shipped
+    // as its tokenizer files alone has neither (the Hub answers 404), and the
     // loaders take a missing file as absent. A size request that failed for
     // any other cause has already refused the snapshot in `hold_to_bounds`,
     // so this loop logs only a failure of the fetch itself, and a tokenizer
     // loaded as if the file were absent can be traced to that fetch.
-    // Downloaded separately by name to avoid matching nested files like
-    // 1_Pooling/config.json that would break cache_dir resolution.
-    for config_file in CONFIG_FILES {
+    // Downloaded separately by name to avoid matching unrelated nested files
+    // like 1_Pooling/config.json that would break cache_dir resolution.
+    for config_file in &config_files {
         if let Err(error) = snapshot_file(&repo, cache_dir.as_deref(), config_file).await {
             if !is_absent(&error) {
                 tracing::warn!(
                     model = %model_name,
-                    file = config_file,
+                    file = %config_file,
                     error = %describe(&error),
                     "config file not fetched; the tokenizer loads as if the file were absent"
                 );
@@ -240,49 +255,91 @@ async fn snapshot_from(
         }
     }
 
-    let dir = cache_dir
+    let root = cache_dir
         .ok_or_else(|| anyhow::anyhow!("Invalid HF cache path for model '{model_name}'"))?;
-    let dir = tokenizer_dir(
-        dir,
-        tokenizer_files.iter().map(|sib| sib.rfilename.as_str()),
-        readings,
-    );
+    let dir = if subdir.is_empty() {
+        root
+    } else {
+        root.join(&subdir)
+    };
     Ok(TokenizerSnapshot {
         dir,
+        subdir,
         repo,
         files: info.siblings,
     })
 }
 
-/// The folder the loaders read: the snapshot `root`. A load with
-/// [`Readings::Released`] whose `root` holds neither `tokenizer.json` nor
-/// `tokenizer_config.json` reads the folder of the first listed file that is
-/// not a chat template instead (the folder above it where that one is
-/// `original`), as the release did for a repository that keeps its tokenizer
-/// files in a subfolder.
-fn tokenizer_dir<'a>(
-    root: PathBuf,
+/// Hub `rfilename` for a file adjacent to `subdir` (`""` for the snapshot root).
+fn adjacent_rfilename(subdir: &str, filename: &str) -> String {
+    if subdir.is_empty() {
+        filename.to_string()
+    } else {
+        format!("{subdir}/{filename}")
+    }
+}
+
+/// Relative POSIX subfolder inside the snapshot root selected for this load
+/// (`""` for the root). A load with [`Readings::Released`] whose root holds
+/// neither `tokenizer.json` nor `tokenizer_config.json` reads the folder of
+/// the first listed file that is not a chat template instead (the folder above
+/// it where that one is `original`).
+fn tokenizer_subdir<'a>(
+    cached_root: Option<&Path>,
     listed: impl IntoIterator<Item = &'a str>,
     readings: Readings,
-) -> PathBuf {
-    if readings == Readings::Current
-        || ["tokenizer.json", "tokenizer_config.json"]
+) -> String {
+    if readings == Readings::Current {
+        return String::new();
+    }
+    let mut first_non_template = None;
+    for name in listed {
+        if name == "tokenizer.json" || name == "tokenizer_config.json" {
+            return String::new();
+        }
+        if first_non_template.is_none() && !is_chat_template_file(name) {
+            first_non_template = Some(name);
+        }
+    }
+    if cached_root.is_some_and(|root| {
+        ["tokenizer.json", "tokenizer_config.json"]
             .iter()
             .any(|name| root.join(name).exists())
-    {
-        return root;
+    }) {
+        return String::new();
     }
-    let folder = listed
-        .into_iter()
-        .find(|name| !is_chat_template_file(name))
+    let folder = first_non_template
         .and_then(|name| Path::new(name).parent())
         .map(|folder| match folder.file_name() {
             Some(name) if name == "original" => folder.parent().unwrap_or(folder),
             _ => folder,
         });
     match folder {
-        Some(folder) if !folder.as_os_str().is_empty() => root.join(folder),
-        _ => root,
+        Some(folder) if !folder.as_os_str().is_empty() => folder
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(part) => part.to_str(),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/"),
+        _ => String::new(),
+    }
+}
+
+/// The folder the loaders read: the snapshot `root`, or its selected subfolder
+/// (see [`tokenizer_subdir`]).
+#[cfg(test)]
+fn tokenizer_dir<'a>(
+    root: PathBuf,
+    listed: impl IntoIterator<Item = &'a str>,
+    readings: Readings,
+) -> PathBuf {
+    let subdir = tokenizer_subdir(Some(&root), listed, readings);
+    if subdir.is_empty() {
+        root
+    } else {
+        root.join(subdir)
     }
 }
 
@@ -342,6 +399,7 @@ async fn hold_to_bounds(
     repo: &ApiRepo,
     cached: Option<&Path>,
     files: &[&Siblings],
+    config_files: &[String],
     model_name: &str,
 ) -> anyhow::Result<()> {
     if files.len() > MAX_TOKENIZER_FILES {
@@ -350,7 +408,7 @@ async fn hold_to_bounds(
         ));
     }
     let listed = files.iter().map(|sib| (sib.rfilename.as_str(), true));
-    let beside = CONFIG_FILES.into_iter().map(|file| (file, false));
+    let beside = config_files.iter().map(|file| (file.as_str(), false));
     let mut announced: u64 = 0;
     for (file, selected) in listed.chain(beside) {
         let on_disk = cached
@@ -826,5 +884,161 @@ mod tests {
         let ordering = Ordering::SeqCst;
         assert_eq!(hub.size_requests.load(ordering), 0);
         assert_eq!(hub.file_requests.load(ordering), 0);
+    }
+
+    /// A nested checkpoint (`tokenizer/tekken.json` beside `tokenizer/config.json`)
+    /// under `Readings::Released` checks the listing relative to the selected
+    /// tokenizer directory and fetches `tokenizer/config.json` at the pinned
+    /// commit SHA, so cold and warm caches agree on `ships_config_json` and keep
+    /// `config.json` on disk beside `tekken.json`.
+    #[tokio::test]
+    async fn a_nested_tokenizer_dir_checks_and_fetches_its_adjacent_config_on_cold_and_warm_caches()
+    {
+        use std::{collections::HashMap, io::Write};
+
+        const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+        let start_hub = |served: Vec<(&'static str, &'static [u8])>| {
+            let siblings: Vec<_> = served
+                .iter()
+                .map(|(name, _)| serde_json::json!({ "rfilename": name }))
+                .collect();
+            let listing = serde_json::json!({ "sha": COMMIT, "siblings": siblings }).to_string();
+            let bodies: HashMap<String, (&'static str, &'static [u8])> = served
+                .into_iter()
+                .map(|(name, body)| (format!("/resolve/{COMMIT}/{name}"), (name, body)))
+                .collect();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+            let endpoint = format!("http://{}", listener.local_addr().expect("its address"));
+            let file_requests = Arc::new(AtomicUsize::new(0));
+            let requests = Arc::clone(&file_requests);
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { return };
+                    let head = read_head(&mut stream);
+                    let first_line = head.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                    let lower = head.to_ascii_lowercase();
+                    if path.starts_with("/api/models/") {
+                        let answer = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{listing}",
+                            listing.len()
+                        );
+                        let _ = stream.write_all(answer.as_bytes());
+                        continue;
+                    }
+                    let matched = bodies
+                        .iter()
+                        .find(|(suffix, _)| path.ends_with(suffix.as_str()))
+                        .map(|(_, entry)| *entry);
+                    let Some((name, body)) = matched else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        );
+                        continue;
+                    };
+                    if lower.contains("\r\nrange: bytes=0-0\r\n") {
+                        let etag = name.replace('/', "-");
+                        let answer = format!(
+                            "HTTP/1.1 206 Partial Content\r\netag: \"{etag}\"\r\nx-repo-commit: {COMMIT}\r\n\
+                             content-range: bytes 0-0/{}\r\ncontent-length: 1\r\nconnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(answer.as_bytes());
+                        let _ = stream.write_all(&body[..1]);
+                    } else {
+                        requests.fetch_add(1, Ordering::SeqCst);
+                        let answer = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(answer.as_bytes());
+                        let _ = stream.write_all(body);
+                    }
+                }
+            });
+            (endpoint, file_requests)
+        };
+
+        // 1. Nested tokenizer/tekken.json beside tokenizer/config.json:
+        // cold cache fetches both at the pinned revision and reports ships_config_json == true;
+        // warm cache reuses both without re-fetching and agrees.
+        let (endpoint, file_requests) = start_hub(vec![
+            ("tokenizer/tekken.json", br#"{"vocab":[]}"#),
+            ("tokenizer/config.json", br#"{"model_type":"mistral3"}"#),
+        ]);
+        let cache = tempfile::tempdir().expect("a cache folder");
+        let build_api = |ep: &str| {
+            ApiBuilder::new()
+                .with_endpoint(ep.to_string())
+                .with_cache_dir(cache.path().to_path_buf())
+                .with_token(None)
+                .with_progress(false)
+                .build()
+                .expect("an API client")
+        };
+
+        let cold = snapshot_from(
+            build_api(&endpoint),
+            cache.path(),
+            std::path::Path::new("stub/nested-with-config"),
+            Readings::Released,
+        )
+        .await
+        .expect("cold nested snapshot loads");
+        assert!(cold.dir.ends_with("tokenizer"), "{}", cold.dir.display());
+        assert!(
+            cold.dir.join("tekken.json").is_file(),
+            "tekken.json fetched into nested tokenizer dir"
+        );
+        assert!(
+            cold.dir.join("config.json").is_file(),
+            "adjacent tokenizer/config.json fetched on cold cache at pinned commit"
+        );
+        assert!(
+            cold.ships_config_json(),
+            "cold cache sees tokenizer/config.json"
+        );
+
+        let before_warm = file_requests.load(Ordering::SeqCst);
+        let warm = snapshot_from(
+            build_api(&endpoint),
+            cache.path(),
+            std::path::Path::new("stub/nested-with-config"),
+            Readings::Released,
+        )
+        .await
+        .expect("warm nested snapshot loads");
+        assert_eq!(warm.dir, cold.dir);
+        assert!(
+            warm.ships_config_json(),
+            "warm cache agrees with cold cache on ships_config_json"
+        );
+        assert_eq!(
+            file_requests.load(Ordering::SeqCst),
+            before_warm,
+            "warm cache reuses cached nested tokenizer and adjacent config"
+        );
+
+        // 2. Nested tokenizer/tekken.json without tokenizer/config.json (even when
+        // another unrelated subfolder has config.json): ships_config_json == false.
+        let (endpoint_no_cfg, _) = start_hub(vec![
+            ("tokenizer/tekken.json", br#"{"vocab":[]}"#),
+            ("other/config.json", br#"{"model_type":"other"}"#),
+        ]);
+        let no_cfg = snapshot_from(
+            build_api(&endpoint_no_cfg),
+            cache.path(),
+            std::path::Path::new("stub/nested-no-config"),
+            Readings::Released,
+        )
+        .await
+        .expect("nested tekken-only snapshot loads");
+        assert!(no_cfg.dir.ends_with("tokenizer"));
+        assert!(!no_cfg.dir.join("config.json").exists());
+        assert!(
+            !no_cfg.ships_config_json(),
+            "unrelated subfolder config.json does not count as adjacent"
+        );
     }
 }

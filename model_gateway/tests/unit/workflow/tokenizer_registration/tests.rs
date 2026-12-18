@@ -23,7 +23,9 @@ use crate::{
     config::RouterConfig,
     observability::logging::test_support::{test_subscriber, LinesAtWarnOrAbove, TestSubscriber},
     routers::grpc::{
-        backend_client::BasicWorkerBuilder, multimodal::HubEnv, test_engine::serve_on_loopback,
+        backend_client::BasicWorkerBuilder,
+        multimodal::{HubEnv, RegistryTokenizer},
+        test_engine::serve_on_loopback,
     },
 };
 
@@ -2853,11 +2855,14 @@ fn minimal_tekken_json(image: Option<serde_json::Value>) -> String {
 }
 
 /// A worker bundle with `tekken.json` (containing an `image` block) and no
-/// `config.json` preloads a Mistral3/Pixtral multimodal config, while a
-/// text-only `tekken.json` bundle returns `Ok(None)` and a malformed `image`
-/// block returns `Err` so worker failover can try another worker.
+/// `config.json` preloads a Mistral3/Pixtral multimodal config, a text-only
+/// `tekken.json` bundle preloads an empty config matching no media spec, and a
+/// malformed `image` block returns `Err` so worker failover can try another worker.
 #[test]
 fn try_load_multimodal_config_derives_mistral3_from_tekken_bundle() {
+    use llm_multimodal::{ModelMetadata, ModelRegistry};
+    use llm_tokenizer::mock::MockTokenizer;
+
     let vision_dir = tempfile::tempdir().unwrap();
     std::fs::write(
         vision_dir.path().join("tekken.json"),
@@ -2884,11 +2889,20 @@ fn try_load_multimodal_config_derives_mistral3_from_tekken_bundle() {
         r#"{"config": {"version": "v15"}, "vocab": []}"#,
     )
     .unwrap();
+    let text_cfg = try_load_multimodal_config(text_dir.path())
+        .expect("text-only tekken bundle must succeed")
+        .expect("text-only tekken bundle caches a no-spec config");
+    let mock = MockTokenizer::new();
+    let adapter = RegistryTokenizer(&mock);
     assert!(
-        try_load_multimodal_config(text_dir.path())
-            .expect("text-only tekken bundle must succeed")
+        ModelRegistry::default()
+            .lookup(&ModelMetadata {
+                model_id: "mistralai/Mistral-Text-Only",
+                tokenizer: &adapter,
+                config: &text_cfg.config,
+            })
             .is_none(),
-        "text-only tekken bundle skips multimodal preload"
+        "text-only tekken bundle config must match no multimodal spec"
     );
 
     let bad_dir = tempfile::tempdir().unwrap();
@@ -2905,12 +2919,17 @@ fn try_load_multimodal_config_derives_mistral3_from_tekken_bundle() {
     );
 }
 
-/// Because `TiktokenTokenizer` ignores `tekken.json`'s `image` block, a worker
-/// bundle carrying a valid Tekken vocabulary with a malformed `image` block
-/// must still fail `load_tokenizer_from_bundle` so `fetch_tokenizer_from_worker`
-/// fails over to another worker instead of installing a broken bundle.
-#[test]
-fn a_tekken_bundle_with_malformed_image_block_fails_bundle_load_for_worker_failover() {
+/// Because `TiktokenTokenizer` ignores `tekken.json`'s `image`/`multimodal`
+/// block, a worker bundle carrying a valid Tekken vocabulary with a malformed
+/// block (zero field or merged patch exceeding `max_image_size`) must still
+/// fail `load_tokenizer_from_bundle` so `fetch_tokenizer_from_worker` fails
+/// over to another worker instead of installing an unusable bundle. A text-only
+/// `tekken.json` bundle installs a cached no-spec config so image requests do
+/// not re-resolve an unreachable source.
+#[tokio::test]
+async fn a_tekken_bundle_with_malformed_image_block_fails_bundle_load_for_worker_failover() {
+    use llm_multimodal::{ModelMetadata, ModelRegistry};
+
     let valid_vision = bundle_of([(
         "tekken.json",
         minimal_tekken_json(Some(serde_json::json!({
@@ -2925,12 +2944,34 @@ fn a_tekken_bundle_with_malformed_image_block_fails_bundle_load_for_worker_failo
     assert_eq!(cfg.config["model_type"], "mistral3");
     assert_eq!(cfg.config["vision_config"]["patch_size"], 14);
 
+    // Text-only tekken bundle caches a no-spec config via install_bundle so
+    // get_or_load never re-resolves an unreachable worker-local source.
     let text_only = bundle_of([("tekken.json", minimal_tekken_json(None))]);
-    let (_, loaded_text) =
-        load_tokenizer_from_bundle(&text_only, None, false).expect("text-only tekken bundle loads");
+    let app_context = app_context(WorkerRegistry::new());
+    let installed_tok = install_bundle(
+        &app_context,
+        "tok-text-bundle",
+        "mistralai/Mistral-Text-Only",
+        text_only,
+        None,
+    )
+    .await
+    .expect("text-only tekken bundle installs");
+    let cached_text = app_context
+        .multimodal_config_registry
+        .get_or_load("tok-text-bundle", "/nonexistent/worker-local/path")
+        .await
+        .expect("text-only bundle entry must hit cache without resolving source");
+    let adapter = RegistryTokenizer(installed_tok.as_ref());
     assert!(
-        loaded_text.is_none(),
-        "absent image block yields None without failing bundle load"
+        ModelRegistry::default()
+            .lookup(&ModelMetadata {
+                model_id: "mistralai/Mistral-Text-Only",
+                tokenizer: &adapter,
+                config: &cached_text.config,
+            })
+            .is_none(),
+        "cached text-only tekken bundle config must match no multimodal spec"
     );
 
     let malformed_image = bundle_of([(
@@ -2947,6 +2988,67 @@ fn a_tekken_bundle_with_malformed_image_block_fails_bundle_load_for_worker_failo
     assert!(
         err.contains("image_patch_size"),
         "bundle failure must surface the derivation error: {err}"
+    );
+
+    // Deprecated `multimodal` block whose merged patch (14 * 111 = 1554)
+    // exceeds `max_image_size` (1540) must also fail bundle load.
+    let mut oversized_doc: serde_json::Value =
+        serde_json::from_str(&minimal_tekken_json(None)).unwrap();
+    oversized_doc["multimodal"] = serde_json::json!({
+        "image_patch_size": 14,
+        "max_image_size": 1540,
+        "spatial_merge_size": 111,
+    });
+    let oversized_merge = bundle_of([("tekken.json", oversized_doc.to_string())]);
+    let err = load_tokenizer_from_bundle(&oversized_merge, None, false)
+        .err()
+        .expect("oversized merged patch in multimodal block must fail bundle load");
+    assert!(
+        err.contains("max_image_size"),
+        "bundle failure must report merged-patch bound violation: {err}"
+    );
+}
+
+/// A tekken-only checkpoint whose vocabulary loads cleanly but whose `image`
+/// block fails derivation (e.g. `image_patch_size: 0`) must propagate the
+/// failure into the worker fallback rather than publishing a tokenizer without
+/// its pinned multimodal config.
+#[tokio::test]
+async fn a_tekken_snapshot_with_malformed_image_block_fails_registration_into_worker_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tekken.json"),
+        minimal_tekken_json(Some(serde_json::json!({
+            "image_patch_size": 0,
+            "max_image_size": 1540,
+            "spatial_merge_size": 2,
+        }))),
+    )
+    .unwrap();
+
+    let app_context = app_context(WorkerRegistry::new());
+    let req = request("bad-tekken-image", dir.path());
+    let id = req.id.clone();
+    let mut context = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(req, Arc::clone(&app_context)),
+    );
+    let err = LoadTokenizerStep
+        .execute(&mut context)
+        .await
+        .expect_err("malformed tekken image block must fail tokenizer registration");
+    let message = err.to_string();
+    assert!(
+        message.contains("image_patch_size") && message.contains("No ready or pending gRPC worker"),
+        "error should report derivation failure and attempted worker fallback: {message}"
+    );
+    assert!(
+        !app_context.tokenizer_registry.contains("bad-tekken-image"),
+        "tokenizer must not be published when tekken multimodal derivation fails"
+    );
+    assert!(
+        app_context.multimodal_config_registry.get(&id).is_none(),
+        "no multimodal config entry may be cached on failed registration"
     );
 }
 

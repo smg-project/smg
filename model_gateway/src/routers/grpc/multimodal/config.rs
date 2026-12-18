@@ -606,6 +606,25 @@ impl MultimodalConfigRegistry {
     }
 }
 
+/// Mistral3/Pixtral from `tekken.json`'s `image` (or deprecated `multimodal`)
+/// block, else a config no media spec matches (a text-only checkpoint, refused
+/// like a text-only `config.json` and cached so subsequent image requests do
+/// not re-resolve or re-parse `tekken.json`).
+pub(crate) fn multimodal_config_from_tekken(path: &Path) -> Result<MultimodalModelConfig> {
+    Ok(
+        match llm_multimodal::mistral3_config_from_tekken_file(path)? {
+            Some((config, preprocessor_config)) => {
+                MultimodalModelConfig::new(config, preprocessor_config, None)
+            }
+            None => MultimodalModelConfig::new(
+                serde_json::json!({}),
+                PreProcessorConfig::default(),
+                None,
+            ),
+        },
+    )
+}
+
 /// Load multimodal model configuration from `base_dir`: `config.json` with
 /// optional preprocessor configs, or — when `config.json` is absent and
 /// `tekken.json` is present — a Mistral3/Pixtral configuration derived from
@@ -614,30 +633,12 @@ fn load_multimodal_config_from_dir(base_dir: &Path) -> Result<MultimodalModelCon
     let config_path = base_dir.join("config.json");
     let tekken_path = base_dir.join("tekken.json");
     if !config_path.exists() && tekken_path.exists() {
-        let derived =
-            llm_multimodal::mistral3_config_from_tekken_file(&tekken_path).with_context(|| {
-                DeploymentFault(format!(
-                    "Failed to parse tekken.json at {}",
-                    tekken_path.display()
-                ))
-            })?;
-        let Some((config, preprocessor_config)) = derived else {
-            // A text-only Tekken checkpoint has no image block: cache an empty
-            // config that matches no media spec so subsequent image requests
-            // hit the cache and take the same no-spec path as a text-only
-            // config.json (path-free 400 RequestRefusal on the router,
-            // worker_only under worker/auto mode).
-            return Ok(MultimodalModelConfig::new(
-                serde_json::json!({}),
-                PreProcessorConfig::default(),
-                None,
-            ));
-        };
-        return Ok(MultimodalModelConfig::new(
-            config,
-            preprocessor_config,
-            None,
-        ));
+        return multimodal_config_from_tekken(&tekken_path).with_context(|| {
+            DeploymentFault(format!(
+                "Failed to parse tekken.json at {}",
+                tekken_path.display()
+            ))
+        });
     }
 
     let config: serde_json::Value = std::fs::read_to_string(&config_path)

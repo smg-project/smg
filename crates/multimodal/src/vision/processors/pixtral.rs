@@ -252,12 +252,33 @@ impl PixtralProcessor {
         }
     }
 
-    /// Refuse a patch size of zero: the output size divides by it.
+    /// Refuse a patch size of zero (the output size divides by it) and, for
+    /// `MistralCommon`, any active rescaling or normalization parameters that
+    /// produce non-finite `f32` values across the `[0, 255]` pixel range.
     pub(crate) fn validate(&self) -> Result<(), TransformError> {
         if self.patch_size == 0 {
             return Err(TransformError::ShapeError(
                 "Pixtral patch_size must be positive".to_string(),
             ));
+        }
+        if self.backend == PixtralBackend::MistralCommon {
+            if let InterAreaRescale::Mul(factor) = self.mistral_common_norm.rescale {
+                if !factor.is_finite() || !(255.0_f32 * factor).is_finite() {
+                    return Err(TransformError::ShapeError(format!(
+                        "Pixtral rescale_factor {factor} produces non-finite f32 values across 0..=255"
+                    )));
+                }
+            }
+            for ch in 0..3 {
+                for px in [0.0_f32, 255.0_f32] {
+                    if !self.mistral_common_norm.apply(px, ch).is_finite() {
+                        return Err(TransformError::ShapeError(
+                            "Pixtral rescale_factor, image_mean and image_std must produce finite f32 values across 0..=255"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -2253,5 +2274,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `MistralCommonImageProcessor` validation refuses active rescaling
+    /// factors that are non-finite or overflow `f32` over `[0, 255]` (such as
+    /// `1e39` narrowing to infinity or `2e36` overflowing at pixel 255), while
+    /// accepting finite active overrides and ignoring non-finite factors when
+    /// `do_rescale` is false.
+    #[test]
+    fn mistral_common_validate_rejects_non_finite_active_rescale_factors() {
+        let cfg = |do_rescale: bool, rescale_factor: f64, do_normalize: bool| PreProcessorConfig {
+            image_processor_type: Some(MISTRAL_COMMON_IMAGE_PROCESSOR_TYPE.to_string()),
+            do_rescale: Some(do_rescale),
+            rescale_factor: Some(rescale_factor),
+            do_normalize: Some(do_normalize),
+            image_mean: Some(DEFAULT_IMAGE_MEAN.to_vec()),
+            image_std: Some(DEFAULT_IMAGE_STD.to_vec()),
+            size: Some(HashMap::from([("longest_edge".to_string(), 1540)])),
+            patch_size: Some(PatchSize {
+                height: Some(14),
+                width: Some(14),
+            }),
+            ..Default::default()
+        };
+
+        for (label, factor, do_normalize) in [
+            ("NaN", f64::NAN, false),
+            ("+inf", f64::INFINITY, false),
+            ("-inf", f64::NEG_INFINITY, true),
+            ("1e39 narrows to f32::INFINITY", 1e39, true),
+            ("2e36 overflows 255 * factor in f32", 2e36, false),
+            ("-2e36 overflows 255 * factor in f32", -2e36, false),
+            ("1e36 overflows (255 * factor - mean) / std", 1e36, true),
+        ] {
+            let proc = PixtralProcessor::from_preprocessor_config(&cfg(true, factor, do_normalize));
+            let err = proc
+                .validate()
+                .expect_err("non-finite active rescale must be refused");
+            assert!(
+                matches!(err, TransformError::ShapeError(_)),
+                "{label}: expected ShapeError, got {err:?}"
+            );
+        }
+
+        // Inactive rescale_factor is ignored when do_rescale is false.
+        let inactive = PixtralProcessor::from_preprocessor_config(&cfg(false, 1e39, true));
+        inactive
+            .validate()
+            .expect("inactive rescale_factor with do_rescale=false must pass");
+
+        // Normal finite custom rescale_factor passes.
+        let finite = PixtralProcessor::from_preprocessor_config(&cfg(true, 0.5, true));
+        finite
+            .validate()
+            .expect("finite active rescale_factor must pass");
     }
 }
