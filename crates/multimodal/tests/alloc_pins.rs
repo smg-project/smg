@@ -1219,7 +1219,14 @@ fn gemma4_shared_wide_kernel_drops_before_unrelated_later_images() {
         let raw: Vec<u8> = (0..(w as usize) * 3).map(|i| (i % 251) as u8).collect();
         DynamicImage::ImageRgb8(RgbImage::from_raw(w, 1, raw).expect("rgb"))
     };
-    let (a, b, c, d) = (wide(200_000), wide(199_999), wide(199_998), wide(199_997));
+    // 300_000x1 -> 3360x48 exceeds KEPT_BYTES (4 MiB) even on portable width rows.
+    let (a, b, c, d, e) = (
+        wide(300_000),
+        wide(299_999),
+        wide(299_998),
+        wide(299_997),
+        wide(299_996),
+    );
     let peak_of = |batch: &[&DynamicImage]| -> (Vec<u8>, usize) {
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
         std::thread::scope(|scope| {
@@ -1270,7 +1277,7 @@ fn gemma4_shared_wide_kernel_drops_before_unrelated_later_images() {
             );
         }
     }
-    let (_, one_off_5) = peak_of(&[&a, &b, &c, &d, &wide(199_996)]);
+    let (_, one_off_5) = peak_of(&[&a, &b, &c, &d, &e]);
     let (_, abcaa_peak) = peak_of(&[&a, &b, &c, &a, &a]);
     assert!(
         abcaa_peak <= one_off_5 + 256 * 1024,
