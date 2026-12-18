@@ -256,11 +256,7 @@ fn render_xtml(
 
     let thinking = resolve_thinking(params.template_kwargs, params.thinking);
 
-    let headers = usize::from(tools.is_some()) + usize::from(thinking && default_effort.is_some());
-    let fixed = headers * 16 + 10 * usize::from(params.add_generation_prompt);
-    let min = messages.len().saturating_mul(12).saturating_add(fixed);
-    let cap = min.checked_next_power_of_two().unwrap_or(0) * usize::from(min > 0);
-    let mut out = Vec::with_capacity(cap);
+    let mut out: Vec<PromptSegment> = Vec::new();
 
     if let Some(tools) = tools {
         push_tool_declare(&mut out, tools, false)?;
