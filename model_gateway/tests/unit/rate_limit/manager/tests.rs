@@ -1,5 +1,6 @@
 use super::*;
 use crate::rate_limit::{
+    backend::UsageSettlement,
     config::TenantPolicySpec,
     test_support::{reserve_request, RecordingBackend},
 };

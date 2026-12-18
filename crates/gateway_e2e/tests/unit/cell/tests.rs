@@ -1502,7 +1502,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             worker("provider: openai"),
             "the worker `idle`: `workers[].provider`",
         ),
-        (step("mark: before"), "step 3 of the script: `mark`"),
         (step("pause: idle"), "step 3 of the script: `pause`"),
         (step("resume: idle"), "step 3 of the script: `resume`"),
         (step("kill: idle"), "step 3 of the script: `kill`"),
@@ -1588,23 +1587,8 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "entry 1 of the expected answers: `answers.stream`",
         ),
         (
-            answers("ended_before: backlog"),
-            "entry 1 of the expected answers: `answers.ended_before`",
-        ),
-        (
-            answers("ended_after: { of: backlog, status: 200 }"),
-            "entry 1 of the expected answers: `answers.ended_after`",
-        ),
-        (
             answers("still_open: 3"),
             "entry 1 of the expected answers: `answers.still_open`",
-        ),
-        (
-            edited(
-                "retry-after: { min: 1, max: 15 }",
-                "retry-after: { min: 1, max: 15, less_seconds_since: start }",
-            ),
-            "entry 1 of the expected answers: `answers.headers` with `less_seconds_since`",
         ),
         (
             received("- received: { idle: 20, since: start }"),
@@ -1671,23 +1655,8 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "entry 1 of the expected answers: `answers.stream`",
         ),
         (
-            answers("ended_before: ~"),
-            "entry 1 of the expected answers: `answers.ended_before`",
-        ),
-        (
-            answers("ended_after: ~"),
-            "entry 1 of the expected answers: `answers.ended_after`",
-        ),
-        (
             answers("still_open: ~"),
             "entry 1 of the expected answers: `answers.still_open`",
-        ),
-        (
-            edited(
-                "retry-after: { min: 1, max: 15 }",
-                "retry-after: { min: 1, max: 15, less_seconds_since: ~ }",
-            ),
-            "entry 1 of the expected answers: `answers.headers` with `less_seconds_since`",
         ),
         (
             received("- received: { idle: 20 }\n    under: null"),
@@ -1709,7 +1678,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         check(text, key);
     }
     for word in [
-        "mark",
         "pause",
         "resume",
         "kill",
@@ -1789,6 +1757,393 @@ fn reserved_count_keys_never_name_workers_even_when_null() {
             );
         }
     }
+}
+
+#[test]
+fn answers_accepts_attempts_and_refuses_unbounded_or_shared_request_ids() {
+    let with_attempts = edited(
+        "took_ms: { max: 500 }",
+        "took_ms: { max: 500 }\n      attempts: 1",
+    );
+    let cell = parse(&with_attempts).unwrap();
+    let Expectation::Answers(answers) = &cell.expect[0].expectation else {
+        panic!("the first expectation is of answers");
+    };
+    assert_eq!(answers.attempts, Some(Bound::exactly(1)));
+
+    let zero_attempts = edited(
+        "took_ms: { max: 500 }",
+        "took_ms: { max: 500 }\n      attempts: 0",
+    );
+    assert!(parse(&zero_attempts).is_ok());
+
+    let unbounded = edited(
+        "took_ms: { max: 500 }",
+        "took_ms: { max: 500 }\n      attempts: { min: 0 }",
+    );
+    assert_eq!(
+        refusal(&unbounded),
+        "entry 1 of the expected answers: `attempts` holds of every count"
+    );
+
+    let shared = edited(
+        r#"headers: { x-key: "key-${n}" }"#,
+        r#"headers: { x-key: "key-${n}", x-request-id: fixed }"#,
+    )
+    .replace(
+        "took_ms: { max: 500 }",
+        "took_ms: { max: 500 }\n      attempts: 1",
+    );
+    assert!(
+        refusal(&shared).contains("sends one literal `x-request-id`"),
+        "{}",
+        refusal(&shared)
+    );
+
+    let distinct = edited(
+        r#"headers: { x-key: "key-${n}" }"#,
+        r#"headers: { x-key: "key-${n}", x-request-id: "req-${n}" }"#,
+    )
+    .replace(
+        "took_ms: { max: 500 }",
+        "took_ms: { max: 500 }\n      attempts: 1",
+    );
+    assert!(parse(&distinct).is_ok());
+}
+
+#[test]
+fn answers_attempts_refuses_duplicate_x_request_id_across_sends() {
+    for (name, yaml) in [
+        (
+            "two literal sends",
+            "
+shows: Duplicate x-request-id across sends.
+workers: [{ name: a }]
+script:
+  - send: { as: first, headers: { x-request-id: fixed } }
+  - send: { as: second, headers: { x-request-id: fixed } }
+expect:
+  - answers: { of: first, status: 200, attempts: 1 }
+  - answers: { of: second, status: 200 }
+",
+        ),
+        (
+            "two templated sends",
+            r#"
+shows: Duplicate templated x-request-id across sends.
+workers: [{ name: a }]
+script:
+  - send: { as: first, count: 2, headers: { x-request-id: "req-${n}" } }
+  - send: { as: second, count: 2, headers: { x-request-id: "req-${n}" } }
+expect:
+  - answers: { of: first, status: 200, attempts: 1 }
+  - answers: { of: second, status: 200 }
+"#,
+        ),
+        (
+            "templated collides with literal",
+            r#"
+shows: Templated x-request-id collides with literal in another send.
+workers: [{ name: a }]
+script:
+  - send: { as: first, count: 2, headers: { x-request-id: "req-${n}" } }
+  - send: { as: second, headers: { x-request-id: req-1 } }
+expect:
+  - answers: { of: first, status: 200, attempts: 1 }
+  - answers: { of: second, status: 200 }
+"#,
+        ),
+    ] {
+        let err = parse(yaml).expect_err(name);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("x-request-id"), "{name}: {msg}");
+    }
+}
+
+#[test]
+fn answers_attempts_on_grpc_refuses_shared_or_empty_body_rid() {
+    for (name, yaml) in [
+        (
+            "single send shared literal rid",
+            "
+shows: gRPC shared rid in one send.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send:
+      as: plain
+      count: 2
+      path: /generate
+      body: { model: mock-model, rid: talk-1, text: hello }
+expect:
+  - answers: { of: plain, status: 200, attempts: 1 }
+",
+        ),
+        (
+            "cross-send shared rid",
+            "
+shows: gRPC shared rid across sends.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send:
+      as: first
+      path: /generate
+      body: { model: mock-model, rid: talk-1, text: hello }
+  - send:
+      as: second
+      path: /generate
+      body: { model: mock-model, rid: talk-1, text: hello }
+expect:
+  - answers: { of: first, status: 200, attempts: 1 }
+  - answers: { of: second, status: 200 }
+",
+        ),
+        (
+            "empty body rid on grpc",
+            r#"
+shows: gRPC empty rid.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send:
+      as: plain
+      path: /generate
+      body: { model: mock-model, rid: "", text: hello }
+expect:
+  - answers: { of: plain, status: 200, attempts: 1 }
+"#,
+        ),
+        (
+            "rid collides with x-request-id across sends on grpc",
+            "
+shows: gRPC rid collides with another send x-request-id.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send:
+      as: first
+      path: /generate
+      body: { model: mock-model, rid: talk-1, text: hello }
+  - send:
+      as: second
+      headers: { x-request-id: talk-1 }
+expect:
+  - answers: { of: first, status: 200, attempts: 1 }
+  - answers: { of: second, status: 200 }
+",
+        ),
+    ] {
+        let err = parse(yaml).expect_err(name);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("body.rid"), "{name}: {msg}");
+    }
+
+    // Distinct gRPC body.rid values and HTTP shared body.rid with unique x-request-id stay valid.
+    parse(
+        r#"
+shows: gRPC distinct rids.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send:
+      as: plain
+      count: 2
+      path: /generate
+      body: { model: mock-model, rid: "talk-${n}", text: hello }
+expect:
+  - answers: { of: plain, status: 200, attempts: 1 }
+"#,
+    )
+    .unwrap();
+    parse(
+        "
+shows: HTTP shared rid still has unique x-request-id.
+workers: [{ name: a }]
+script:
+  - send:
+      as: plain
+      count: 2
+      body: { model: mock-model, rid: talk-1, messages: [{ role: user, content: hello }] }
+expect:
+  - answers: { of: plain, status: 200, attempts: 1 }
+",
+    )
+    .unwrap();
+}
+
+#[test]
+fn answers_attempts_on_grpc_refuses_overlapping_derived_wire_ids() {
+    for (name, yaml) in [
+        (
+            "literal job vs literal job-p0",
+            "
+shows: Overlapping gRPC batch derived wire ID.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send: { as: batch, headers: { x-request-id: job } }
+  - send: { as: other, headers: { x-request-id: job-p0 } }
+expect:
+  - answers: { of: batch, status: 200, attempts: 1 }
+  - answers: { of: other, status: 200 }
+",
+        ),
+        (
+            "literal job vs templated job-p${n}",
+            r#"
+shows: Overlapping templated gRPC batch derived wire ID.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send: { as: batch, headers: { x-request-id: job } }
+  - send: { as: other, count: 2, headers: { x-request-id: "job-p${n}" } }
+expect:
+  - answers: { of: other, status: 200, attempts: 1 }
+  - answers: { of: batch, status: 200 }
+"#,
+        ),
+        (
+            "literal job vs literal job-prefill",
+            "
+shows: Overlapping gRPC pair derived wire ID.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send: { as: pair, headers: { x-request-id: job } }
+  - send: { as: other, headers: { x-request-id: job-prefill } }
+expect:
+  - answers: { of: pair, status: 200, attempts: 1 }
+  - answers: { of: other, status: 200 }
+",
+        ),
+    ] {
+        let err = parse(yaml).expect_err(name);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("job"), "{name}: {msg}");
+    }
+
+    // HTTP workers match exact x-request-id headers and never append gRPC suffixes.
+    parse(
+        "
+shows: HTTP job and job-p0 stay distinct.
+workers: [{ name: a }]
+script:
+  - send: { as: batch, headers: { x-request-id: job } }
+  - send: { as: other, headers: { x-request-id: job-p0 } }
+expect:
+  - answers: { of: batch, status: 200, attempts: 1 }
+  - answers: { of: other, status: 200, attempts: 1 }
+",
+    )
+    .unwrap();
+}
+
+#[test]
+fn answers_attempts_refuses_colliding_or_unverified_templates_above_expand_limit() {
+    for (name, yaml) in [
+        (
+            "cross-send collision exclusively at index 4096",
+            r#"
+shows: Two 4097-request sends colliding only at index 4096.
+workers: [{ name: a }]
+script:
+  - send: { as: first, count: 4097, headers: { x-request-id: "${n}-4096" } }
+  - send: { as: second, count: 4097, headers: { x-request-id: "4096-${n}" } }
+expect:
+  - answers: { of: first, status: 200, attempts: 1 }
+  - answers: { of: second, status: 200 }
+"#,
+        ),
+        (
+            "same-send cross-index collision exclusively at index 4096",
+            r#"
+shows: One 4097-request gRPC send colliding across indices at 4096.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send:
+      as: plain
+      count: 4097
+      path: /generate
+      headers: { x-request-id: "${n}-4095" }
+      body: { model: mock-model, rid: "4096-${n}", text: hello }
+expect:
+  - answers: { of: plain, status: 200, attempts: 1 }
+"#,
+        ),
+        (
+            "same-send cross-index collision where both indices exceed 4095",
+            r#"
+shows: One 4098-request gRPC send colliding across indices 4096 and 4097.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send:
+      as: plain
+      count: 4098
+      path: /generate
+      headers: { x-request-id: "${n}-4097" }
+      body: { model: mock-model, rid: "4096-${n}", text: hello }
+expect:
+  - answers: { of: plain, status: 200, attempts: 1 }
+"#,
+        ),
+    ] {
+        let err = parse(yaml).expect_err(name);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("4096"), "{name}: {msg}");
+    }
+
+    // One small templated send against a large send can still be checked exhaustively on HTTP.
+    parse(
+        r#"
+shows: Disjoint small-vs-large templated sends on HTTP stay valid.
+workers: [{ name: a }]
+script:
+  - send: { as: small, count: 4, headers: { x-request-id: "a-${n}" } }
+  - send: { as: large, count: 5000, headers: { x-request-id: "b-${n}" } }
+expect:
+  - answers: { of: small, status: 200, attempts: 1 }
+  - answers: { of: large, status: 200 }
+"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn answers_attempts_checks_custom_request_id_headers() {
+    let err = parse(
+        "
+shows: Open and checked sends sharing a custom request-id header are refused.
+gateway:
+  args: [--request-id-headers, x-correlation-id]
+workers: [{ name: a, wire: grpc }]
+script:
+  - send: { as: hold, open: true, headers: { x-correlation-id: alpha } }
+  - send: { as: probe, headers: { x-correlation-id: alpha } }
+expect:
+  - answers: { of: probe, status: 200, attempts: 1 }
+",
+    )
+    .expect_err("shared custom request-id header must be refused");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("alpha"), "{msg}");
+}
+
+#[test]
+fn answers_attempts_honors_harness_injected_headers_in_request_id_precedence() {
+    let err = parse(
+        "
+shows: Harness-injected content-type takes precedence over later custom request-id headers.
+gateway:
+  args: [--request-id-headers, content-type, x-correlation-id]
+workers: [{ name: a, wire: grpc }]
+script:
+  - send:
+      as: hold
+      open: true
+      headers:
+        x-request-id: application/json
+        x-correlation-id: alpha
+  - send: { as: probe }
+expect:
+  - answers: { of: probe, status: 200, attempts: 1 }
+",
+    )
+    .expect_err("implicit content-type header collision must be refused");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("application/json"), "{msg}");
 }
 
 #[test]
@@ -2357,5 +2712,90 @@ fn a_cells_gateway_args_must_start_with_a_flag() {
             "`gateway.args` starts with `{first}`, not a flag: the gateway would read it as a value of the harness's last flag"
         );
         assert!(refused.contains(&expected), "{args}: {refused}");
+    }
+}
+
+#[test]
+fn marks_end_order_and_less_seconds_since_are_validated_at_load() {
+    let valid = "
+shows: Relative time bounds.
+workers: [{ name: a }]
+script:
+  - mark: start
+  - send: { as: ahead, open: true }
+  - send: { as: mixed, count: 2, at_once: true }
+  - send: { as: behind }
+expect:
+  - answers: { of: mixed, status: { 200: 1, 429: 1 } }
+  - answers:
+      of: mixed
+      only: 429
+      status: 429
+      headers: { retry-after: { min: 30, max: 30, less_seconds_since: start } }
+      ended_before: { of: mixed, status: 200 }
+  - answers: { of: behind, status: 200, ended_after: ahead }
+";
+    parse(valid).unwrap();
+
+    for (text, want) in [
+        (
+            valid.replace("- mark: start", "- mark: BadName"),
+            "the mark name `BadName` is not small letters, digits and dashes",
+        ),
+        (
+            valid.replace("- mark: start", "- mark: start\n  - mark: start"),
+            "two marks are named `start`",
+        ),
+        (
+            valid.replace("less_seconds_since: start", "less_seconds_since: ~"),
+            "`less_seconds_since` of the header `retry-after` is null",
+        ),
+        (
+            valid.replace(
+                "min: 30, max: 30, less_seconds_since: start",
+                "max: 30, less_seconds_since: start",
+            ),
+            "names `less_seconds_since` without `min`",
+        ),
+        (
+            valid.replace("less_seconds_since: start", "less_seconds_since: gone"),
+            "no mark is named `gone`",
+        ),
+        (
+            valid.replace("  - mark: start\n", "").replace(
+                "  - send: { as: behind }\n",
+                "  - mark: start\n  - send: { as: behind }\n",
+            ),
+            "the mark `start` stands after the send `mixed`",
+        ),
+        (
+            valid.replace("ended_after: ahead", "ended_after: ~"),
+            "`answers.ended_after` is null",
+        ),
+        (
+            valid.replace("ended_after: ahead", "ended_after: gone"),
+            "`answers.ended_after` names no send `gone`",
+        ),
+        (
+            valid.replace(
+                "ended_after: ahead",
+                "ended_after: { of: ahead, status: 200 }",
+            ),
+            "reads status 200 of `ahead`, which stays open",
+        ),
+        (
+            valid.replace("ended_after: ahead", "ended_after: behind"),
+            "`answers.ended_after` compares `behind` with itself",
+        ),
+        (
+            valid.replace(
+                "ended_before: { of: mixed, status: 200 }",
+                "ended_before: { of: mixed, status: 429 }",
+            ),
+            "`answers.ended_before` compares `mixed` with itself",
+        ),
+    ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
     }
 }

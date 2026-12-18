@@ -1,6 +1,4 @@
-//! Builder for ChatCompletionResponse
-//!
-//! Provides an ergonomic fluent API for constructing chat completion responses.
+//! Builder for `ChatCompletionResponse`.
 
 use crate::{chat::*, common::Usage};
 
@@ -9,16 +7,13 @@ pub(super) fn now_unix_seconds() -> u64 {
     chrono::Utc::now().timestamp() as u64
 }
 
-/// Builder for ChatCompletionResponse
-///
-/// Provides a fluent interface for constructing chat completion responses with sensible defaults.
+/// Fluent builder for `ChatCompletionResponse`, with defaults for every field but `id` and `model`.
 #[must_use = "Builder does nothing until .build() is called"]
 #[derive(Clone, Debug)]
 pub struct ChatCompletionResponseBuilder {
     id: String,
     object: String,
-    /// `None` until set: the wall clock is read at `build()` then, not for
-    /// a caller that sets the request's own stamp.
+    /// `None` until set: `build()` reads the wall clock only then.
     created: Option<u64>,
     model: String,
     choices: Vec<ChatChoice>,
@@ -28,11 +23,7 @@ pub struct ChatCompletionResponseBuilder {
 }
 
 impl ChatCompletionResponseBuilder {
-    /// Create a new builder with required fields
-    ///
-    /// # Arguments
-    /// - `id`: Completion ID (e.g., "chatcmpl_abc123")
-    /// - `model`: Model name used for generation
+    /// `id` is the completion ID (e.g. "chatcmpl_abc123"); `model` the model that generated it.
     pub fn new(id: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -46,45 +37,40 @@ impl ChatCompletionResponseBuilder {
         }
     }
 
-    /// Copy common fields from a ChatCompletionRequest
-    ///
-    /// This populates the model field from the request.
+    /// Copies the request's `model`.
     pub fn copy_from_request(mut self, request: &ChatCompletionRequest) -> Self {
         self.model.clone_from(&request.model);
         self
     }
 
-    /// Set the object type (default: "chat.completion")
+    /// Default: "chat.completion".
     pub fn object(mut self, object: impl Into<String>) -> Self {
         self.object = object.into();
         self
     }
 
-    /// Set the creation timestamp (default: the time of `build()`)
+    /// Default: the time of `build()`.
     pub fn created(mut self, timestamp: u64) -> Self {
         self.created = Some(timestamp);
         self
     }
 
-    /// Set the choices
     pub fn choices(mut self, choices: Vec<ChatChoice>) -> Self {
         self.choices = choices;
         self
     }
 
-    /// Add a single choice
     pub fn add_choice(mut self, choice: ChatChoice) -> Self {
         self.choices.push(choice);
         self
     }
 
-    /// Set usage information
     pub fn usage(mut self, usage: Usage) -> Self {
         self.usage = Some(usage);
         self
     }
 
-    /// Set usage if provided (handles Option)
+    /// Sets the usage only for `Some`; `None` keeps the current one.
     pub fn maybe_usage(mut self, usage: Option<Usage>) -> Self {
         if let Some(u) = usage {
             self.usage = Some(u);
@@ -92,7 +78,7 @@ impl ChatCompletionResponseBuilder {
         self
     }
 
-    /// Set system fingerprint if provided (handles Option)
+    /// Sets the fingerprint only for `Some`; `None` keeps the current one.
     pub fn maybe_system_fingerprint(mut self, fingerprint: Option<impl Into<String>>) -> Self {
         if let Some(fp) = fingerprint {
             self.system_fingerprint = Some(fp.into());
@@ -100,13 +86,12 @@ impl ChatCompletionResponseBuilder {
         self
     }
 
-    /// Set the service tier (default: `default`)
+    /// Default: `default`.
     pub fn service_tier(mut self, service_tier: impl Into<String>) -> Self {
         self.service_tier = service_tier.into();
         self
     }
 
-    /// Build the ChatCompletionResponse
     pub fn build(self) -> ChatCompletionResponse {
         ChatCompletionResponse {
             id: self.id,
@@ -121,10 +106,6 @@ impl ChatCompletionResponseBuilder {
         }
     }
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -240,11 +221,8 @@ mod tests {
         assert_eq!(response.model, "gpt-3.5-turbo"); // Copied from request
     }
 
-    /// The completion object carries every field the OpenAI API sends on
-    /// every completion, present (and `null` or zero) when there is nothing
-    /// to report: `message.refusal`, `message.content`, `choices[].logprobs`,
-    /// `service_tier` and the two usage detail objects with all their
-    /// counters. Typed clients read them without a presence check.
+    /// Every field the OpenAI API always sends is present, `null` or zero when empty, so typed
+    /// clients need no presence check.
     #[test]
     fn completion_object_carries_the_always_present_fields() {
         let response = ChatCompletionResponse::builder("chatcmpl_1", "m")
@@ -297,8 +275,7 @@ mod tests {
         );
     }
 
-    /// `created` is the time of the build unless the caller set the
-    /// request's own stamp: the clock is read only when nobody did.
+    /// `created` is the build time unless the caller set it.
     #[test]
     fn created_is_the_build_time_unless_set() {
         let before = now_unix_seconds();
