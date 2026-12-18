@@ -360,20 +360,22 @@ async fn a_streamed_ids_request_reports_the_ids_count_on_every_event() {
 #[tokio::test]
 async fn unsupported_prompt_options_are_refused_before_tokenization() {
     let bed = Bed::new(Endpoint::Chat).await;
-    for (request, message) in [
+    for (request, code, message) in [
         (
             json!({"text": "Hello world", "token_ids_logprob_rows": []}),
+            "token_ids_logprob_rows_not_supported",
             "token_ids_logprob_rows is not supported yet.",
         ),
         (
             json!({"text": "Hello world", "return_prompt_token_ids": true, "stream": true}),
+            "return_prompt_token_ids_not_supported_with_stream",
             "return_prompt_token_ids requires stream=false.",
         ),
     ] {
         let (status, body) = bed.generate(request).await;
         let body = json_body(&body);
         assert_eq!(status, http::StatusCode::BAD_REQUEST, "{body}");
-        assert_eq!(body["error"]["code"], "invalid_request", "{body}");
+        assert_eq!(body["error"]["code"], code, "{body}");
         assert_eq!(body["error"]["message"], message, "{body}");
     }
     assert_eq!(bed.tokenizer.encodes(), 0);

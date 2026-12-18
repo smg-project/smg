@@ -51,13 +51,13 @@ impl GeneratePreparationStage {
             .is_some_and(|rows| !rows.is_null())
         {
             return Err(error::bad_request(
-                "invalid_request",
+                "token_ids_logprob_rows_not_supported",
                 "token_ids_logprob_rows is not supported yet.",
             ));
         }
         if request.return_prompt_token_ids && request.stream {
             return Err(error::bad_request(
-                "invalid_request",
+                "return_prompt_token_ids_not_supported_with_stream",
                 "return_prompt_token_ids requires stream=false.",
             ));
         }
