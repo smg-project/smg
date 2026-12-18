@@ -4627,4 +4627,214 @@ mod tests {
         assert_eq!(c32.direct, 1, "no-formula 337x337 f32: {c32:?}");
         assert_eq!(c32.f32_planes, 0, "no-formula 337x337 f32: {c32:?}");
     }
+
+    /// Pins once-per-processor `F16Formula` verdicts, non-reproducing table
+    /// fallback, and striped `float16`/`float32` roads on LLaVA and LLaVA-NeXT.
+    #[test]
+    fn f16_and_f32_striped_planes_pin_verdict_fallback_and_anyres_crops() {
+        let _ = take_wire_road_counts();
+        let next = LlavaNextProcessor::new();
+        let init = take_wire_road_counts();
+        assert_eq!(init.f16_verdicts, 1, "verdict settled once at construction");
+
+        let img_wide = lcg_rgb_image(1080, 720, 41);
+        let img_tall = lcg_rgb_image(336, 1008, 42);
+        let batch = [&img_wide, &img_tall];
+        for dtype in [EncoderDtype::Float16, EncoderDtype::Float32] {
+            let expected = next
+                .preprocess(&batch)
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(dtype)
+                .unwrap();
+            let _ = take_wire_road_counts();
+            let actual = next
+                .preprocess_wire(&batch, dtype)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(dtype)
+                .unwrap();
+            let c = take_wire_road_counts();
+            assert!(actual == expected, "llava_next {dtype} mismatch");
+            assert_eq!(c.f16_verdicts, 0, "no per-crop verdict on {dtype}: {c:?}");
+            if dtype == EncoderDtype::Float16 {
+                if next.base.transforms.f16_formula.formula().is_some() {
+                    assert_eq!(c.f16_planes, 9, "5+4 crops via f16_planes: {c:?}");
+                    assert_eq!(c.next_table, 0, "{c:?}");
+                } else {
+                    assert_eq!(c.next_table, 9, "{c:?}");
+                    assert_eq!(c.f16_planes, 0, "{c:?}");
+                }
+            } else if next.base.transforms.f32_writer.is_some() {
+                assert_eq!(c.f32_planes, 9, "5+4 crops via f32_planes: {c:?}");
+                assert_eq!(c.next_table, 0, "{c:?}");
+            } else {
+                assert_eq!(c.next_table, 9, "{c:?}");
+                assert_eq!(c.f32_planes, 0, "{c:?}");
+            }
+        }
+
+        // Non-reproducing finite config: affine rounding disagrees with table on
+        // float16, so both processors keep the table road byte for byte.
+        let bad_f16_cfg = PreProcessorConfig {
+            do_resize: Some(false),
+            do_center_crop: Some(false),
+            do_rescale: Some(true),
+            rescale_factor: Some(1.0 / 255.0),
+            do_normalize: Some(true),
+            image_mean: Some(vec![0.2, 0.2, 0.2]),
+            image_std: Some(vec![0.003, 0.003, 0.003]),
+            ..Default::default()
+        };
+        let llava_bad = LlavaProcessor::new().with_preprocessor_config(&bad_f16_cfg);
+        assert!(
+            llava_bad.transforms.f16_formula.formula().is_none(),
+            "non-reproducing config must decline F16Formula"
+        );
+        let all_bytes = DynamicImage::ImageRgb8(RgbImage::from_fn(256, 2, |x, y| {
+            let b = ((x + y * 13) & 0xff) as u8;
+            Rgb([b, b.wrapping_add(85), b.wrapping_add(170)])
+        }));
+        let want_llava = llava_bad
+            .preprocess(&[&all_bytes])
+            .unwrap()
+            .encoder_input
+            .into_bytes_as(EncoderDtype::Float16)
+            .unwrap();
+        let _ = take_wire_road_counts();
+        let got_llava = llava_bad
+            .preprocess_wire(&[&all_bytes], EncoderDtype::Float16)
+            .unwrap()
+            .unwrap()
+            .encoder_input
+            .into_bytes_as(EncoderDtype::Float16)
+            .unwrap();
+        let c = take_wire_road_counts();
+        assert!(got_llava == want_llava, "non-reproducing llava f16");
+        assert_eq!(c.f16_planes, 0, "{c:?}");
+        assert_eq!(c.u16_table, 1, "{c:?}");
+
+        let next_bad = LlavaNextProcessor::new().with_preprocessor_config(&PreProcessorConfig {
+            do_rescale: Some(true),
+            rescale_factor: Some(1.0 / 255.0),
+            do_normalize: Some(true),
+            image_mean: Some(vec![0.2, 0.2, 0.2]),
+            image_std: Some(vec![0.003, 0.003, 0.003]),
+            ..Default::default()
+        });
+        assert!(next_bad.base.transforms.f16_formula.formula().is_none());
+        let want_next = next_bad
+            .preprocess(&[&img_wide])
+            .unwrap()
+            .encoder_input
+            .into_bytes_as(EncoderDtype::Float16)
+            .unwrap();
+        let _ = take_wire_road_counts();
+        let got_next = next_bad
+            .preprocess_wire(&[&img_wide], EncoderDtype::Float16)
+            .unwrap()
+            .unwrap()
+            .encoder_input
+            .into_bytes_as(EncoderDtype::Float16)
+            .unwrap();
+        let cn = take_wire_road_counts();
+        assert!(got_next == want_next, "non-reproducing llava_next f16");
+        assert_eq!(cn.f16_planes, 0, "{cn:?}");
+        assert_eq!(cn.next_table, 5, "{cn:?}");
+
+        // Zero-divisor config keeps the base float32 direct/table road.
+        let zero_std_cfg = PreProcessorConfig {
+            do_resize: Some(false),
+            do_center_crop: Some(false),
+            do_normalize: Some(true),
+            image_std: Some(vec![0.0, 1.0, 1.0]),
+            ..Default::default()
+        };
+        let llava_z = LlavaProcessor::new().with_preprocessor_config(&zero_std_cfg);
+        assert!(llava_z.transforms.f32_writer.is_none());
+        let want_z = llava_z
+            .preprocess(&[&all_bytes])
+            .unwrap()
+            .encoder_input
+            .into_bytes_as(EncoderDtype::Float32)
+            .unwrap();
+        let _ = take_wire_road_counts();
+        let got_z = llava_z
+            .preprocess_wire(&[&all_bytes], EncoderDtype::Float32)
+            .unwrap()
+            .unwrap()
+            .encoder_input
+            .into_bytes_as(EncoderDtype::Float32)
+            .unwrap();
+        let cz = take_wire_road_counts();
+        assert!(got_z == want_z, "zero-divisor llava f32");
+        assert_eq!(cz.f32_planes, 0, "{cz:?}");
+        assert_eq!(cz.direct, 1, "{cz:?}");
+    }
+
+    /// Pins `write_rgb_planes_striped` on zero-length, strip-boundary, and
+    /// `0xA5`-poisoned buffers and dirty-pool LLaVA/LLaVA-NeXT wires.
+    #[test]
+    fn striped_planes_boundary_lengths_and_dirty_buffers() {
+        let proc = LlavaProcessor::new();
+        let splitter = RgbSplitter::detect();
+        let mut scratch = [[0u8; PLANES_STRIP_PIXELS]; 3];
+        let mut f16_tables = [[0u16; 256]; 3];
+        WireWriter::fill_u16_table(
+            &mut f16_tables,
+            &proc.transforms.table,
+            EncoderDtype::Float16,
+        );
+        for pixels in [0usize, 1, 15, 16, 17, 296, 297, 511, 512, 513, 1024, 1025] {
+            let raw: Vec<u8> = (0..pixels * 3)
+                .map(|i| ((i * 73 + 19) & 0xff) as u8)
+                .collect();
+            let (rgb, _) = raw.as_chunks::<3>();
+            if let Some(f16) = proc.transforms.f16_formula.formula() {
+                let mut got = vec![0xA5u8; pixels * 3 * 2];
+                let mut want = vec![0x5Au8; pixels * 3 * 2];
+                write_rgb_planes_striped(&mut got, &raw, splitter, &mut scratch, &f16);
+                WireWriter::write_u16_planes(&mut want, rgb, &f16_tables);
+                assert_eq!(got, want, "f16 striped mismatch at {pixels} pixels");
+            }
+            if let Some(f32w) = &proc.transforms.f32_writer {
+                let mut got = vec![0xA5u8; pixels * 3 * 4];
+                let mut want = vec![0x5Au8; pixels * 3 * 4];
+                write_rgb_planes_striped(&mut got, &raw, splitter, &mut scratch, f32w.as_ref());
+                assert!(WireWriter::write_planes_from_table(
+                    &mut want,
+                    rgb,
+                    &proc.transforms.table,
+                    EncoderDtype::Float32
+                ));
+                assert_eq!(got, want, "f32 striped mismatch at {pixels} pixels");
+            }
+        }
+
+        // Dirty-pool check on LLaVA-NeXT mixed-size batch (padding patches zeroed).
+        let next = LlavaNextProcessor::new();
+        let small = lcg_rgb_image(336, 336, 61);
+        let wide = lcg_rgb_image(1080, 720, 62);
+        let batch = [&small, &wide];
+        for dtype in [EncoderDtype::Float16, EncoderDtype::Float32] {
+            let want = next
+                .preprocess(&batch)
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(dtype)
+                .unwrap();
+            let mut dirty = buffer_pool::try_take(want.len()).unwrap();
+            dirty.fill(0xA5);
+            buffer_pool::recycle(dirty);
+            let got = next
+                .preprocess_wire(&batch, dtype)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(dtype)
+                .unwrap();
+            assert!(got == want, "dirty-pool llava_next {dtype} mismatch");
+        }
+    }
 }
