@@ -1532,3 +1532,164 @@ async fn a_call_an_always_filter_names_does_not_run() {
         }
     }
 }
+
+/// Continuing a stored mixed client + MCP turn via `previous_response_id` must
+/// succeed for DeepSeek and OpenAI models in both streaming and non-streaming
+/// modes, rather than rejecting the client's `function_call_output` with 400.
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test: in-process scripted worker is aborted after the request"
+)]
+async fn continuing_a_mixed_client_and_mcp_turn_succeeds_for_contract_models() {
+    let output = [
+        json!({"name":"brave_web_search","arguments":{"query":"first"}}),
+        json!({"name":"user_tool","arguments":{"city":"Paris"}}),
+        json!({"name":"brave_web_search","arguments":{"query":"second"}}),
+    ]
+    .iter()
+    .map(|call| format!("<tool_call>\n{call}\n</tool_call>\n"))
+    .collect::<String>();
+    let output_chunks: Vec<String> = output
+        .split_inclusive("</tool_call>")
+        .map(str::to_string)
+        .collect();
+    let output_tokens = u32::try_from(output_chunks.len() + 1).unwrap();
+
+    for model in ["deepseek-flash", "gpt-4o"] {
+        for stream in [true, false] {
+            let mut mcp = common::mock_mcp_server::MockMCPServer::start()
+                .await
+                .unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(
+                scripted_worker::ScriptedWorker {
+                    output_tokens,
+                    finish_reasons: vec!["stop"],
+                    generation: Default::default(),
+                    requests: Default::default(),
+                }
+                .serve(listener),
+            );
+            let worker = Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::TokenSpeed)
+                    .model(ModelCard::new(model))
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .build(),
+            );
+            let mut config = RouterConfig::builder()
+                .mode(RoutingMode::Regular {
+                    worker_urls: vec![],
+                })
+                .grpc_connection()
+                .random_policy()
+                .host("127.0.0.1")
+                .port(0)
+                .max_payload_size(1024 * 1024)
+                .build_unchecked();
+            config.health_check.disable_health_check = true;
+            config.tool_call_parser = Some("qwen3".into());
+            let tokenizers = Arc::new(TokenizerRegistry::new());
+            let tokenizer: Arc<dyn Tokenizer> = Arc::new(
+                scripted_tokenizer::ScriptedTokenizer::from_chunks(output_chunks.clone())
+                    .with_final_answer(3, "All done."),
+            );
+            tokenizers
+                .load(
+                    "tokenizer-id",
+                    model,
+                    "test",
+                    || async move { Ok(tokenizer) },
+                )
+                .await
+                .unwrap();
+            let context =
+                common::create_test_context_with_tokenizer_registry(config, tokenizers).await;
+            context.worker_registry.register(worker).unwrap();
+            let router = RouterFactory::create_router(&context).await.unwrap();
+            let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+            let tools = json!([
+                {"type":"mcp","server_label":"test-tools","server_url":mcp.url(),"require_approval":"never"},
+                {"type":"function","name":"user_tool","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}
+            ]);
+
+            let turn_1_req: ResponsesRequest = serde_json::from_value(json!({
+                "model": model, "input": "Check weather and search.", "stream": stream,
+                "store": true, "max_output_tokens": 16, "tools": tools,
+            }))
+            .unwrap();
+            let turn_1_resp = router
+                .route_responses(None, &tenant, turn_1_req, model)
+                .await;
+            assert_eq!(
+                turn_1_resp.status(),
+                StatusCode::OK,
+                "{model} stream={stream}"
+            );
+            let turn_1_bytes = to_bytes(turn_1_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let turn_1: Value = if stream {
+                std::str::from_utf8(&turn_1_bytes)
+                    .unwrap()
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .map(|data| serde_json::from_str::<Value>(data).unwrap())
+                    .next_back()
+                    .unwrap()["response"]
+                    .clone()
+            } else {
+                serde_json::from_slice(&turn_1_bytes).unwrap()
+            };
+            let turn_1_id = turn_1["id"].as_str().unwrap().to_string();
+            let client_call_id = turn_1["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["type"] == "function_call")
+                .unwrap()["call_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            let turn_2_req: ResponsesRequest = serde_json::from_value(json!({
+                "model": model,
+                "previous_response_id": turn_1_id,
+                "input": [{"type": "function_call_output", "call_id": client_call_id, "output": "sunny"}],
+                "stream": stream,
+                "store": true,
+                "max_output_tokens": 16,
+                "tools": tools,
+            }))
+            .unwrap();
+            let turn_2_resp = router
+                .route_responses(None, &tenant, turn_2_req, model)
+                .await;
+            let turn_2_status = turn_2_resp.status();
+            let turn_2_bytes = to_bytes(turn_2_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            server.abort();
+            mcp.stop().await;
+
+            assert_eq!(
+                turn_2_status,
+                StatusCode::OK,
+                "{model} stream={stream}: {}",
+                String::from_utf8_lossy(&turn_2_bytes)
+            );
+            let turn_2_text = String::from_utf8_lossy(&turn_2_bytes);
+            assert!(
+                turn_2_text.contains("All done."),
+                "{model} stream={stream}: {turn_2_text}"
+            );
+        }
+    }
+}

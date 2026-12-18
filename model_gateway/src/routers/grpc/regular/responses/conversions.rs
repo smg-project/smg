@@ -176,10 +176,11 @@ pub(super) fn responses_to_chat_in_tool_loop(
         folded.started = true;
         push_instructions(&mut folded.messages, req);
     }
-    for item in items.iter().skip(folded.items) {
-        push_item(&mut folded.messages, item)?;
-        folded.items += 1;
+    if let Err(err) = fold_items(&mut folded.messages, &items[folded.items..]) {
+        folded.started = false;
+        return Err(err);
     }
+    folded.items = items.len();
     if folded.lent || !folded.messages.iter().any(holds_image) {
         folded.lent = true;
         folded.started = false;
@@ -235,9 +236,7 @@ fn responses_to_chat_with_tools(
             // Structured items → convert each to appropriate chat message.
             // Assistant-side items are merged into one assistant turn by
             // `push_chat_message`; see its doc comment.
-            for item in items {
-                push_item(&mut messages, item)?;
-            }
+            fold_items(&mut messages, items)?;
         }
     }
 
@@ -283,6 +282,36 @@ fn chat_request_over(
     Ok(chat_request(req, model, messages, tools, tool_choice))
 }
 
+/// Defer `McpCall` tool results while adjacent tool calls from the same
+/// assistant generation are still being folded, then flush them ahead of any
+/// tool outputs or later turns so one generation stays one assistant message.
+fn fold_items(
+    messages: &mut Vec<ChatMessage>,
+    items: &[ResponseInputOutputItem],
+) -> Result<(), ConversionError> {
+    let mut pending_results = Vec::new();
+    for item in items {
+        push_item(messages, &mut pending_results, item)?;
+    }
+    messages.append(&mut pending_results);
+    Ok(())
+}
+
+fn keeps_pending_results(item: &ResponseInputOutputItem) -> bool {
+    matches!(
+        item,
+        ResponseInputOutputItem::AdditionalTools { .. }
+            | ResponseInputOutputItem::ToolSearchCall { .. }
+            | ResponseInputOutputItem::ToolSearchOutput { .. }
+            | ResponseInputOutputItem::WebSearchCall { .. }
+            | ResponseInputOutputItem::McpListTools { .. }
+            | ResponseInputOutputItem::McpApprovalRequest { .. }
+            | ResponseInputOutputItem::McpCall { .. }
+            | ResponseInputOutputItem::FunctionToolCall { output: None, .. }
+            | ResponseInputOutputItem::CustomToolCall { .. }
+    )
+}
+
 /// Fold one Responses input item into the chat messages: a message for its
 /// role, a tool call of the history (and its result, once it ran), a
 /// reasoning item as the assistant's thought, a tool output as a tool
@@ -290,8 +319,12 @@ fn chat_request_over(
 /// and the item kinds this path does not carry are refused.
 fn push_item(
     messages: &mut Vec<ChatMessage>,
+    pending_results: &mut Vec<ChatMessage>,
     item: &ResponseInputOutputItem,
 ) -> Result<(), ConversionError> {
+    if !keeps_pending_results(item) {
+        messages.append(pending_results);
+    }
     match item {
         ResponseInputOutputItem::AdditionalTools { .. }
         | ResponseInputOutputItem::ToolSearchCall { .. }
@@ -406,7 +439,7 @@ fn push_item(
             if let Some(result) =
                 hosted_call_result(output.as_deref(), error.as_ref(), status.as_deref())
             {
-                messages.push(tool_result(id, result));
+                pending_results.push(tool_result(id, result));
             }
         }
         // The gateway's own record of a hosted tool session (the
