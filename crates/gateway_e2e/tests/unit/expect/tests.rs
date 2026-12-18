@@ -391,6 +391,116 @@ fn an_entry_of_one_status_fails_where_no_answer_carries_it() {
 }
 
 #[test]
+fn attempts_catches_a_lost_and_a_duplicate_request_whose_counts_cancel_out() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let mut receipts = Receipts::default();
+    let lost_id = receipts.issue("burst", 0, None, false, None, None);
+    let dup_id = receipts.issue("burst", 1, None, false, None, None);
+    receipts.ingest([
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: String::new(),
+            x_request_id: Some(dup_id.clone()),
+        },
+        Receipt {
+            worker: "b".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 200,
+            request_id: String::new(),
+            x_request_id: Some(dup_id.clone()),
+        },
+    ]);
+    let mut a1 = answer(200, Some("a"), 2);
+    a1.id = lost_id.clone();
+    let mut a2 = answer(200, Some("b"), 2);
+    a2.id = dup_id.clone();
+    let seen = Seen {
+        answers: BTreeMap::from([("burst".to_string(), vec![a1, a2])]),
+        received: BTreeMap::from([("a".to_string(), 1), ("b".to_string(), 1)]),
+        receipts,
+        ..Seen::default()
+    };
+    // Aggregate worker counts look balanced (1 each), yet attempts: 1 catches both.
+    assert!(findings_of(
+        &seen,
+        "  - answers: { of: burst, status: 200 }\n  - received: { a: 1, b: 1 }"
+    )
+    .is_empty());
+    let caught = findings_of(
+        &seen,
+        "  - answers: { of: burst, status: 200, attempts: 1 }",
+    );
+    assert_eq!(caught.len(), 1, "{caught:?}");
+    assert!(
+        caught[0].contains("2 of 2 answers did not reach a worker 1 time(s)")
+            && caught[0].contains(&lost_id),
+        "{caught:?}"
+    );
+}
+
+#[test]
+fn shared_echoed_id_does_not_merge_receipts_or_pass_attempts() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let mut receipts = Receipts::default();
+    let id_a = receipts.issue("burst", 0, None, false, None, None);
+    let id_b = receipts.issue("burst", 1, None, false, None, None);
+    // Simulates `--request-id-headers x-correlation-id` with `x-correlation-id: shared`:
+    // gateway echoes `shared` on both answers while forwarding each harness `x-request-id`.
+    receipts.rebind("burst", 0, "shared");
+    receipts.rebind("burst", 1, "shared");
+    receipts.ingest([
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: String::new(),
+            x_request_id: Some(id_a),
+        },
+        Receipt {
+            worker: "b".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 200,
+            request_id: String::new(),
+            x_request_id: Some(id_b),
+        },
+    ]);
+
+    let mut a1 = answer(200, Some("a"), 2);
+    a1.id = receipts.sent[0].id.clone();
+    let mut a2 = answer(200, Some("b"), 2);
+    a2.id = receipts.sent[1].id.clone();
+    let seen = Seen {
+        answers: BTreeMap::from([("burst".to_string(), vec![a1, a2])]),
+        received: BTreeMap::from([("a".to_string(), 1), ("b".to_string(), 1)]),
+        receipts,
+        ..Seen::default()
+    };
+
+    for want in [2, 1, 0] {
+        let caught = findings_of(
+            &seen,
+            &format!("  - answers: {{ of: burst, status: 200, attempts: {want} }}"),
+        );
+        assert_eq!(caught.len(), 1, "attempts={want}: {caught:?}");
+        assert!(
+            caught[0].contains("ambiguous") && caught[0].contains("shared"),
+            "attempts={want}: {caught:?}"
+        );
+    }
+    assert_ne!(seen.receipts.sent[0].id, seen.receipts.sent[1].id);
+    assert_eq!(seen.receipts.attempts(&seen.receipts.sent[0].id), 1);
+    assert_eq!(seen.receipts.attempts(&seen.receipts.sent[1].id), 1);
+}
+
+#[test]
 fn a_metric_with_of_reads_the_named_program_or_each_gateway_alone() {
     let seen = Seen {
         gateways: vec!["g1".to_string(), "g2".to_string()],
