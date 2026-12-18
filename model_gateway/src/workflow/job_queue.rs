@@ -1058,27 +1058,8 @@ impl JobHost for AppContext {
                 // The load was counted in flight at submission; its end is
                 // noted for the model (a failure of the model's last load
                 // answers its requests 503 tokenizer_load_failed).
-                let mut result = run_tokenizer_workflow(context, config).await;
-                note_tokenizer_load_outcome(
-                    &context.tokenizer_load_failures,
-                    &context.tokenizer_registry,
-                    &context.worker_registry,
-                    &config.name,
-                    &result,
-                );
-                if config.for_worker
-                    && !context.tokenizer_registry.contains(&config.name)
-                    && context
-                        .tokenizer_load_failures
-                        .get(&config.name)
-                        .is_some_and(|failure| failure.lacked_eligible_worker())
-                    && super::tokenizer_registration::has_eligible_tokenizer_worker(
-                        &context.worker_registry,
-                        &config.name,
-                    )
-                {
-                    context.tokenizer_load_failures.load_started(&config.name);
-                    result = run_tokenizer_workflow(context, config).await;
+                loop {
+                    let result = run_tokenizer_workflow(context, config).await;
                     note_tokenizer_load_outcome(
                         &context.tokenizer_load_failures,
                         &context.tokenizer_registry,
@@ -1086,8 +1067,21 @@ impl JobHost for AppContext {
                         &config.name,
                         &result,
                     );
+                    let retry = config.for_worker
+                        && !context.tokenizer_registry.contains(&config.name)
+                        && context.worker_registry.model_has_workers(&config.name)
+                        && super::tokenizer_registration::has_eligible_tokenizer_worker(
+                            &context.worker_registry,
+                            &config.name,
+                        )
+                        && context.tokenizer_load_failures.restart_if_failed(
+                            &config.name,
+                            super::TokenizerLoadFailure::lacked_eligible_worker,
+                        );
+                    if !retry {
+                        return result;
+                    }
                 }
-                result
             }
             Job::RemoveTokenizer { request } => {
                 // Tokenizer removal is synchronous and fast

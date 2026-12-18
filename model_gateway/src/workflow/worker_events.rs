@@ -7,12 +7,15 @@ use std::sync::Arc;
 use smg_worker::{
     identity::basic::{ConnectionMode, Worker},
     registry::{event::WorkerEvent, worker_model_ids, WorkerId, WorkerOrigin},
-    worker::WorkerStatus,
 };
 use tokio::sync::broadcast::error::RecvError;
 
-use super::steps::local::{
-    submit_tokenizer_job::submit_tokenizer_job, ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
+use super::{
+    steps::local::{
+        submit_tokenizer_job::{submit_tokenizer_job, tokenizer_source},
+        ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
+    },
+    tokenizer_registration::{serves_tokenizer_bundle, status_serves_tokenizer_bundle},
 };
 use crate::{app_context::AppContext, routers::common::snapshot::WorkerRegistry};
 
@@ -80,8 +83,8 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                     worker,
                     old_status,
                     new_status,
-                }) if !matches!(old_status, WorkerStatus::Ready | WorkerStatus::Pending)
-                    && matches!(new_status, WorkerStatus::Ready | WorkerStatus::Pending) =>
+                }) if !status_serves_tokenizer_bundle(old_status)
+                    && status_serves_tokenizer_bundle(new_status) =>
                 {
                     load_tokenizer_of_import(&context, &worker_id, &worker, true).await;
                 }
@@ -106,8 +109,9 @@ fn registered_by_no_workflow(context: &AppContext, worker_id: &WorkerId) -> bool
 }
 
 /// Submits the tokenizer job a local registration's step would, for a worker
-/// no workflow registered here. Any other worker is left to that step, which
-/// runs right after its event.
+/// no workflow registered here, or for any gRPC worker whose promotion can
+/// retry a model that lacked an eligible worker. Other registrations are left
+/// to that step, which runs right after its event.
 async fn load_tokenizer_of_import(
     context: &AppContext,
     worker_id: &WorkerId,
@@ -119,25 +123,40 @@ async fn load_tokenizer_of_import(
     } else {
         worker.connection_mode().uses_grpc_pipeline()
     };
-    if !eligible_mode || !registered_by_no_workflow(context, worker_id) {
+    if !eligible_mode
+        || (!only_missing_worker_failures && !registered_by_no_workflow(context, worker_id))
+    {
         return;
     }
     let Some(job_queue) = context.worker_job_queue.get() else {
         return;
     };
-    let spec = &worker.metadata().spec;
+    let router_tok = context.router_config.tokenizer_path.as_deref();
+    let router_model = context.router_config.model_path.as_deref();
+    let worker_has_source =
+        tokenizer_source(&worker.metadata().spec.labels, router_tok, router_model).is_some();
     for model_id in worker_model_ids(worker) {
         if context.tokenizer_registry.contains(&model_id) {
             continue;
         }
-        if only_missing_worker_failures
-            && !context
-                .tokenizer_load_failures
-                .get(&model_id)
-                .is_some_and(|failure| failure.lacked_eligible_worker())
-        {
+        let awaiting_worker = context
+            .tokenizer_load_failures
+            .get(&model_id)
+            .is_some_and(|failure| failure.lacked_eligible_worker());
+        if only_missing_worker_failures && !awaiting_worker {
             continue;
         }
+        let source_worker = if !worker_has_source && awaiting_worker {
+            let Some(peer) =
+                peer_tokenizer_source_worker(context, worker, &model_id, router_tok, router_model)
+            else {
+                continue;
+            };
+            peer
+        } else {
+            Arc::clone(worker)
+        };
+        let spec = &source_worker.metadata().spec;
         // The card's template is a path on the owner's node: it is the model's own
         // where the file stands here too; where not, this node's template is first.
         let card = spec
@@ -150,4 +169,28 @@ async fn load_tokenizer_of_import(
         };
         submit_tokenizer_job(context, job_queue, &model_id, &spec.labels, chat_template).await;
     }
+}
+
+fn peer_tokenizer_source_worker(
+    context: &AppContext,
+    worker: &Arc<dyn Worker>,
+    model_id: &str,
+    router_tok: Option<&str>,
+    router_model: Option<&str>,
+) -> Option<Arc<dyn Worker>> {
+    if !serves_tokenizer_bundle(worker.as_ref())
+        || !context.worker_registry.model_has_workers(model_id)
+    {
+        return None;
+    }
+    context
+        .worker_registry
+        .get_by_model(model_id)
+        .iter()
+        .find(|peer| {
+            peer.connection_mode().uses_grpc_pipeline()
+                && tokenizer_source(&peer.metadata().spec.labels, router_tok, router_model)
+                    .is_some()
+        })
+        .cloned()
 }

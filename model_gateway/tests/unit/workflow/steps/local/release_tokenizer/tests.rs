@@ -795,7 +795,8 @@ async fn replacing_a_secondary_model_with_an_alias_releases_its_stale_tokenizer(
     );
 
     // Direct local removal path (`ReleaseTokenizerStep::candidates` + `release`):
-    // removing canonical worker [d] while another worker aliases d -> e must release d.
+    // use a fresh context without event reactions so only the step can release d.
+    let step_context = self::app_context();
     let aliased_worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://w-alias-e:30000")
             .model(ModelCard::new("e").with_alias("d"))
@@ -808,25 +809,29 @@ async fn replacing_a_secondary_model_with_an_alias_releases_its_stale_tokenizer(
             .connection_mode(ConnectionMode::Grpc)
             .build(),
     );
-    app_context
+    step_context
         .worker_registry
         .register(Arc::clone(&canonical_worker))
         .expect("register canonical d");
-    worker_tokenizer(&app_context, "d", "/tok/d").await;
+    worker_tokenizer(&step_context, "d", "/tok/d").await;
 
-    let mut ctx = remove_from_registries(&app_context, canonical_worker).await;
-    app_context
+    let mut ctx = remove_from_registries(&step_context, canonical_worker).await;
+    step_context
         .worker_registry
         .register(aliased_worker)
         .expect("register e aliasing d");
-    assert!(app_context.worker_registry.contains_model("d"));
+    assert!(step_context.worker_registry.contains_model("d"));
+    assert!(
+        step_context.tokenizer_registry.contains("d"),
+        "only the release step may drop d"
+    );
 
     ReleaseTokenizerStep
         .execute(&mut ctx)
         .await
         .expect("release step runs");
     assert!(
-        !app_context.tokenizer_registry.contains("d"),
+        !step_context.tokenizer_registry.contains("d"),
         "ReleaseTokenizerStep must release d when only alias d -> e remains"
     );
 }

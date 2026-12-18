@@ -3676,3 +3676,183 @@ fn no_removal_step_retries_without_end() {
         );
     }
 }
+
+#[tokio::test]
+async fn tokenizer_job_reconciles_eligibility_after_repeated_flapping_promotions() {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    use llm_tokenizer::{mock::MockTokenizer, traits::Tokenizer};
+    use openai_protocol::model_card::ModelCard;
+    use smg_worker::{
+        identity::basic::ConnectionMode,
+        registry::{RemoteWorkerState, WorkerRegistry},
+        worker::WorkerStatus,
+    };
+    use wfaas::{
+        FailureAction, StepDefinition, StepExecutor, StepId, StepResult, WorkflowContext,
+        WorkflowDefinition, WorkflowEngine, WorkflowError, WorkflowResult,
+    };
+
+    use crate::{
+        app_context::testing::app_context_for_tests,
+        config::RouterConfig,
+        workflow::{worker_events::spawn_worker_event_reactions, TokenizerWorkflowData},
+    };
+
+    struct FlappingTokenizerStep {
+        attempts: Arc<AtomicUsize>,
+        not_ready: RemoteWorkerState,
+        ready: RemoteWorkerState,
+    }
+
+    #[async_trait]
+    impl StepExecutor<TokenizerWorkflowData> for FlappingTokenizerStep {
+        async fn execute(
+            &self,
+            context: &mut WorkflowContext<TokenizerWorkflowData>,
+        ) -> WorkflowResult<StepResult> {
+            let app = context
+                .data
+                .app_context
+                .as_ref()
+                .expect("app_context")
+                .clone();
+            let attempt = self.attempts.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+            match attempt {
+                1 => {
+                    // Initial run: promote NotReady -> Ready while in_flight > 0 hides the
+                    // failure from the StatusChanged listener, then fail with no worker.
+                    app.worker_registry.on_remote_worker_state(&self.ready);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    assert!(
+                        app.tokenizer_load_failures
+                            .get(&context.data.config.name)
+                            .is_none(),
+                        "in-flight load hides failure during StatusChanged"
+                    );
+                    Err(WorkflowError::StepFailed {
+                        step_id: StepId::new("load_tokenizer"),
+                        message: "No ready or pending gRPC worker available to fetch tokenizer for model 'b'".to_string(),
+                    })
+                }
+                2 => {
+                    // First inline retry: worker flaps Ready -> NotReady -> Ready while the
+                    // retry is in flight, hiding the second StatusChanged event as well.
+                    app.worker_registry.on_remote_worker_state(&self.not_ready);
+                    app.worker_registry.on_remote_worker_state(&self.ready);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    assert!(
+                        app.tokenizer_load_failures
+                            .get(&context.data.config.name)
+                            .is_none(),
+                        "in-flight retry hides failure during second StatusChanged"
+                    );
+                    Err(WorkflowError::StepFailed {
+                        step_id: StepId::new("load_tokenizer"),
+                        message: "No ready or pending gRPC worker available to fetch tokenizer for model 'b'".to_string(),
+                    })
+                }
+                _ => {
+                    // Reconciled retry after attempt 2: worker is Ready; load succeeds.
+                    app.tokenizer_registry
+                        .load(
+                            &context.data.config.id,
+                            &context.data.config.name,
+                            &context.data.config.source,
+                            || async {
+                                Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>)
+                            },
+                        )
+                        .await
+                        .expect("load tokenizer");
+                    Ok(StepResult::Success)
+                }
+            }
+        }
+
+        fn is_retryable(&self, _error: &WorkflowError) -> bool {
+            false
+        }
+    }
+
+    let app = app_context_for_tests(RouterConfig::default(), Arc::new(WorkerRegistry::new()));
+    app.tokenizer_registry
+        .load("tok-a", "a", "mock", || async {
+            Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>)
+        })
+        .await
+        .expect("preload primary a");
+
+    let url = "grpc://127.0.0.1:49152".to_string();
+    let mut spec = WorkerSpec::new(&url);
+    spec.connection_mode = ConnectionMode::Grpc;
+    spec.models = vec![ModelCard::new("a"), ModelCard::new("b")].into();
+    spec.labels
+        .insert("model_path".to_owned(), "/engine-only/model".to_owned());
+    let spec_bytes = serde_json::to_vec(&spec).expect("encode spec");
+
+    let not_ready = RemoteWorkerState {
+        worker_id: "mesh-flap-1".to_owned(),
+        model_id: "a".to_owned(),
+        url: url.clone(),
+        health: false,
+        version: 1,
+        spec: spec_bytes,
+    };
+    let ready = RemoteWorkerState {
+        health: true,
+        ..not_ready.clone()
+    };
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let mut engines = WorkflowEngines::new(&app.router_config);
+    let custom_tokenizer_engine = WorkflowEngine::new();
+    custom_tokenizer_engine
+        .register_workflow(
+            WorkflowDefinition::new("tokenizer_registration", "Tokenizer Registration").add_step(
+                StepDefinition::new(
+                    "load_tokenizer",
+                    "Load Tokenizer",
+                    Arc::new(FlappingTokenizerStep {
+                        attempts: Arc::clone(&attempts),
+                        not_ready: not_ready.clone(),
+                        ready: ready.clone(),
+                    }),
+                )
+                .with_failure_action(FailureAction::FailWorkflow),
+            ),
+        )
+        .expect("register custom tokenizer workflow");
+    engines.tokenizer = Arc::new(custom_tokenizer_engine);
+
+    app.workflow_engines.set(engines).ok();
+    app.worker_job_queue
+        .set(JobQueue::new(
+            JobQueueConfig::default(),
+            Arc::downgrade(&app),
+        ))
+        .ok();
+    spawn_worker_event_reactions(&app);
+    tokio::task::yield_now().await;
+
+    app.worker_registry.on_remote_worker_state(&not_ready);
+    let id = app.worker_registry.get_id_by_url(&url).expect("imported");
+
+    let loaded = tokio::time::timeout(Duration::from_secs(5), async {
+        while !app.tokenizer_registry.contains("b") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(
+        app.worker_registry.get(&id).expect("worker").status(),
+        WorkerStatus::Ready
+    );
+    assert!(
+        loaded.is_ok(),
+        "second Ready transition during inline retry must reconcile and load b (attempts={})",
+        attempts.load(AtomicOrdering::SeqCst)
+    );
+    assert_eq!(attempts.load(AtomicOrdering::SeqCst), 3);
+    assert_eq!(app.tokenizer_load_failures.get("b"), None);
+}
