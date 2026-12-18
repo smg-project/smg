@@ -8154,6 +8154,19 @@ impl InterAreaPixelNorm {
             None => scaled,
         }
     }
+
+    /// Whether active rescaling and normalization stay finite across `[0, 256]`
+    /// (allowing headroom above `255.0_f32` for `f32` area-interpolation tap
+    /// rounding, such as a 7×1 → 2×1 all-white downscale producing `255.00002`).
+    pub(crate) fn is_finite_over_area_range(self) -> bool {
+        if let InterAreaRescale::Mul(factor) = self.rescale {
+            if !factor.is_finite() || !(256.0_f32 * factor).is_finite() {
+                return false;
+            }
+        }
+        (0..3)
+            .all(|ch| self.apply(0.0_f32, ch).is_finite() && self.apply(256.0_f32, ch).is_finite())
+    }
 }
 
 /// Resizes interleaved 8-bit RGB pixels with OpenCV's `cv2.INTER_AREA` on
@@ -8209,6 +8222,30 @@ pub(crate) fn resize_inter_area_f32_rgb_into_chw(
     let (r_plane, rest) = dst_planes.split_at_mut(plane_len);
     let (g_plane, rest) = rest.split_at_mut(plane_len);
     let b_plane = &mut rest[..plane_len];
+    // On non-default rescaling or non-finite-bounded overrides, verify that
+    // transformed samples after area interpolation remain finite. The default
+    // `Div255` + bounded normalization path skips the check and keeps its
+    // bit-exact arithmetic untouched.
+    let check_finite = !matches!(pixel_norm.rescale, InterAreaRescale::Div255)
+        || !pixel_norm.is_finite_over_area_range();
+    let check_written_finite = |r: &[f32], g: &[f32], b: &[f32]| -> Result<()> {
+        if !check_finite {
+            return Ok(());
+        }
+        for y in 0..dh {
+            let row = y * dst_stride..y * dst_stride + dw;
+            if r[row.clone()].iter().any(|v| !v.is_finite())
+                || g[row.clone()].iter().any(|v| !v.is_finite())
+                || b[row].iter().any(|v| !v.is_finite())
+            {
+                return Err(TransformError::ShapeError(
+                    "INTER_AREA rescaling/normalization produced non-finite f32 pixel value"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
+    };
 
     if sw == dw && sh == dh {
         for y in 0..dh {
@@ -8221,7 +8258,7 @@ pub(crate) fn resize_inter_area_f32_rgb_into_chw(
                 b_plane[dst_off + x] = pixel_norm.apply(f32::from(src_row[s + 2]), 2);
             }
         }
-        return Ok(());
+        return check_written_finite(r_plane, g_plane, b_plane);
     }
 
     let inv_scale_x = dw as f64 / sw as f64;
@@ -8258,7 +8295,7 @@ pub(crate) fn resize_inter_area_f32_rgb_into_chw(
                     b_plane[dst_off + dx] = pixel_norm.apply(sb * area_scale, 2);
                 }
             }
-            return Ok(());
+            return check_written_finite(r_plane, g_plane, b_plane);
         }
     }
 
@@ -8339,7 +8376,7 @@ pub(crate) fn resize_inter_area_f32_rgb_into_chw(
         }
     }
 
-    Ok(())
+    check_written_finite(r_plane, g_plane, b_plane)
 }
 
 /// What the tests of the torch-style passes see of them: which body ran, a

@@ -1128,12 +1128,16 @@ async fn load_tokenizer(
                         "Preloaded multimodal config from tekken.json snapshot"
                     );
                 }
-                PreloadedMultimodal::PinnedHubSubdir { revision, subdir } => {
+                PreloadedMultimodal::PinnedHubConfig { revision, subdir } => {
                     app_context
                         .multimodal_config_registry
-                        .register_pinned_hub_subdir(tokenizer_id.to_string(), revision, subdir);
+                        .register_pinned_hub_config(tokenizer_id.to_string(), revision, subdir);
                 }
-                PreloadedMultimodal::None => {}
+                PreloadedMultimodal::ConfigJsonOnly => {
+                    app_context
+                        .multimodal_config_registry
+                        .register_config_json_only(tokenizer_id.to_string());
+                }
             }
             tokenizer
         }
@@ -1161,8 +1165,8 @@ async fn load_tokenizer(
 
 enum PreloadedMultimodal {
     Config(Arc<MultimodalModelConfig>),
-    PinnedHubSubdir { revision: String, subdir: String },
-    None,
+    PinnedHubConfig { revision: String, subdir: String },
+    ConfigJsonOnly,
 }
 
 /// Load a tokenizer from a local or Hub source and prepare its multimodal
@@ -1170,9 +1174,11 @@ enum PreloadedMultimodal {
 /// - for tekken-only checkpoints (`ModelConfigSource::TekkenFile`), derive the
 ///   multimodal config from that exact opened Tekken file (propagating errors
 ///   into worker fallback);
-/// - for nested Hub checkpoints shipping `config.json` inside a subdirectory,
-///   carry the pinned `(revision, subdir)` so lazy `get_or_load` resolves that
-///   subdirectory rather than root filenames.
+/// - for Hub checkpoints shipping `config.json` (at the root or a nested
+///   subdirectory), carry the pinned `(revision, subdir)` so lazy `get_or_load`
+///   resolves that exact revision rather than `refs/main`;
+/// - for non-Tekken tokenizers (`ConfigJson` or `None`), record `ConfigJsonOnly`
+///   so lazy `get_or_load` never derives from an unselected sibling `tekken.json`.
 async fn load_from_source_with_multimodal(
     source: &str,
     chat_template: Option<&str>,
@@ -1192,11 +1198,11 @@ async fn load_from_source_with_multimodal(
                     })?,
             ))
         }
-        factory::ModelConfigSource::PinnedHubSubdir { revision, subdir } => {
-            PreloadedMultimodal::PinnedHubSubdir { revision, subdir }
+        factory::ModelConfigSource::PinnedHubConfig { revision, subdir } => {
+            PreloadedMultimodal::PinnedHubConfig { revision, subdir }
         }
         factory::ModelConfigSource::ConfigJson | factory::ModelConfigSource::None => {
-            PreloadedMultimodal::None
+            PreloadedMultimodal::ConfigJsonOnly
         }
     };
     Ok((loaded.tokenizer, preloaded))
@@ -1231,11 +1237,15 @@ async fn load_from_source_with_config_source(
         .load(read, || async move {
             let loaded = match trust_remote_code {
                 Some(trust) => {
-                    factory::create_registered_tokenizer_with_dir(source, chat_template, trust)
-                        .await?
+                    factory::create_registered_tokenizer_with_config_source(
+                        source,
+                        chat_template,
+                        trust,
+                    )
+                    .await?
                 }
                 None => {
-                    factory::create_tokenizer_async_with_chat_template_and_dir(
+                    factory::create_tokenizer_async_with_chat_template_and_config_source(
                         source,
                         chat_template,
                     )

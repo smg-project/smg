@@ -252,33 +252,32 @@ impl PixtralProcessor {
         }
     }
 
-    /// Refuse a patch size of zero (the output size divides by it) and, for
-    /// `MistralCommon`, any active rescaling or normalization parameters that
-    /// produce non-finite `f32` values across the `[0, 255]` pixel range.
+    /// Refuse a patch size of zero (the output size divides by it), a box whose
+    /// patch-rounded maximum edge overflows `u32`, and — for `MistralCommon` —
+    /// any active rescaling or normalization parameters that can produce
+    /// non-finite `f32` values after area interpolation.
     pub(crate) fn validate(&self) -> Result<(), TransformError> {
         if self.patch_size == 0 {
             return Err(TransformError::ShapeError(
                 "Pixtral patch_size must be positive".to_string(),
             ));
         }
-        if self.backend == PixtralBackend::MistralCommon {
-            if let InterAreaRescale::Mul(factor) = self.mistral_common_norm.rescale {
-                if !factor.is_finite() || !(255.0_f32 * factor).is_finite() {
-                    return Err(TransformError::ShapeError(format!(
-                        "Pixtral rescale_factor {factor} produces non-finite f32 values across 0..=255"
-                    )));
-                }
-            }
-            for ch in 0..3 {
-                for px in [0.0_f32, 255.0_f32] {
-                    if !self.mistral_common_norm.apply(px, ch).is_finite() {
-                        return Err(TransformError::ShapeError(
-                            "Pixtral rescale_factor, image_mean and image_std must produce finite f32 values across 0..=255"
-                                .to_string(),
-                        ));
-                    }
-                }
-            }
+        let (max_height, max_width) = self.max_size;
+        if checked_ceil_multiple(max_height, self.patch_size).is_none()
+            || checked_ceil_multiple(max_width, self.patch_size).is_none()
+        {
+            return Err(TransformError::ShapeError(format!(
+                "Pixtral rounded max_size {max_height}x{max_width} for patch_size {} overflows u32",
+                self.patch_size
+            )));
+        }
+        if self.backend == PixtralBackend::MistralCommon
+            && !self.mistral_common_norm.is_finite_over_area_range()
+        {
+            return Err(TransformError::ShapeError(
+                "Pixtral rescale_factor, image_mean and image_std must produce finite f32 values across 0..=256"
+                    .to_string(),
+            ));
         }
         Ok(())
     }
@@ -287,9 +286,18 @@ impl PixtralProcessor {
     ///
     /// The image is resized to fit within the box of `max_size` while preserving aspect ratio.
     /// The output dimensions are then adjusted to be multiples of `patch_size`.
-    fn get_resize_output_size(&self, height: u32, width: u32) -> (u32, u32) {
+    fn get_resize_output_size(
+        &self,
+        height: u32,
+        width: u32,
+    ) -> Result<(u32, u32), TransformError> {
         let (max_height, max_width) = self.max_size;
         let patch_size = self.patch_size;
+        if patch_size == 0 {
+            return Err(TransformError::ShapeError(
+                "Pixtral patch_size must be positive".to_string(),
+            ));
+        }
 
         // Calculate ratio for scaling down (only if a side is over its bound)
         let ratio = f64::max(
@@ -317,27 +325,29 @@ impl PixtralProcessor {
             (height, width)
         };
 
-        // Calculate number of patches in each dimension
-        // Using: num_tokens = (dim - 1) / patch_size + 1 (i.e., ceiling division)
-        let num_height_tokens = (new_height.max(1) - 1) / patch_size + 1;
-        let num_width_tokens = (new_width.max(1) - 1) / patch_size + 1;
-
-        // Final size is patches * patch_size
-        (
-            num_height_tokens * patch_size,
-            num_width_tokens * patch_size,
-        )
+        // Final size is ceil(dim / patch_size) * patch_size, checked against u32 overflow.
+        let out_height = checked_ceil_multiple(new_height, patch_size).ok_or_else(|| {
+            TransformError::ShapeError(format!(
+                "Pixtral rounded height for {new_height} with patch_size {patch_size} overflows u32"
+            ))
+        })?;
+        let out_width = checked_ceil_multiple(new_width, patch_size).ok_or_else(|| {
+            TransformError::ShapeError(format!(
+                "Pixtral rounded width for {new_width} with patch_size {patch_size} overflows u32"
+            ))
+        })?;
+        Ok((out_height, out_width))
     }
 
     /// The `(height, width)` an image has behind its resize.
-    fn resized_size(&self, image: &DynamicImage) -> (usize, usize) {
-        let (height, width) = self.get_resize_output_size(image.height(), image.width());
-        (height as usize, width as usize)
+    fn resized_size(&self, image: &DynamicImage) -> Result<(usize, usize), TransformError> {
+        let (height, width) = self.get_resize_output_size(image.height(), image.width())?;
+        Ok((height as usize, width as usize))
     }
 
     fn planes_of(&self, image: &DynamicImage) -> Result<(Vec<u8>, (usize, usize)), TransformError> {
         let resized = self.resized(image)?;
-        let (height, width) = self.resized_size(image);
+        let (height, width) = self.resized_size(image)?;
         let mut planes = plain_buffer(3 * height * width);
         split_planes(&resized, &mut planes);
         Ok((planes, (height, width)))
@@ -374,12 +384,16 @@ impl PixtralProcessor {
         if images.is_empty() {
             return Some(Err(TransformError::EmptyBatch));
         }
-        let (max_height, max_width) = self.resized_size(images[0]);
-        if !images[1..]
-            .iter()
-            .all(|image| self.resized_size(image) == (max_height, max_width))
-        {
-            return None;
+        let (max_height, max_width) = match self.resized_size(images[0]) {
+            Ok(size) => size,
+            Err(err) => return Some(Err(err)),
+        };
+        for image in &images[1..] {
+            match self.resized_size(image) {
+                Ok(size) if size == (max_height, max_width) => {}
+                Ok(_) => return None,
+                Err(err) => return Some(Err(err)),
+            }
         }
         // Refuse empty inputs ahead of layout validation, the batch guard, and
         // any storage reservation, delegating to `self.resized` so the error
@@ -646,7 +660,7 @@ impl PixtralProcessor {
         let sizes: Vec<_> = images
             .iter()
             .map(|image| self.resized_size(image))
-            .collect();
+            .collect::<Result<_, _>>()?;
         let max_height = sizes.iter().map(|(h, _)| *h).max().unwrap_or(0);
         let max_width = sizes.iter().map(|(_, w)| *w).max().unwrap_or(0);
         let batch_size = images.len();
@@ -718,7 +732,7 @@ impl PixtralProcessor {
     /// at its target size passes through, as the reference's resize does.
     fn resized<'a>(&self, image: &'a DynamicImage) -> Result<Cow<'a, [u8]>, TransformError> {
         let (width, height, rgb) = rgb_bytes(image);
-        let (target_h, target_w) = self.get_resize_output_size(height as u32, width as u32);
+        let (target_h, target_w) = self.get_resize_output_size(height as u32, width as u32)?;
         if (width, height) == (target_w as usize, target_h as usize) {
             return Ok(rgb);
         }
@@ -727,6 +741,13 @@ impl PixtralProcessor {
                 .into_raw(),
         ))
     }
+}
+
+/// Rounds `dim` (clamped to at least 1) up to a whole multiple of `patch`
+/// (`patch > 0`), returning `None` if the rounded dimension overflows `u32`.
+fn checked_ceil_multiple(dim: u32, patch: u32) -> Option<u32> {
+    let tokens = (dim.max(1) - 1) / patch + 1;
+    tokens.checked_mul(patch)
 }
 
 /// Validates the byte arithmetic and allocation layout of a
@@ -907,7 +928,7 @@ impl VisionPreProcessor for PixtralProcessor {
         let sizes: Vec<_> = images
             .iter()
             .map(|image| self.resized_size(image))
-            .collect();
+            .collect::<Result<_, _>>()?;
         let max_height = sizes.iter().map(|(h, _)| *h).max().unwrap_or(0);
         let max_width = sizes.iter().map(|(_, w)| *w).max().unwrap_or(0);
         let plane = max_height
@@ -1011,13 +1032,17 @@ impl VisionPreProcessor for PixtralProcessor {
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
-        let (target_h, target_w) = self.get_resize_output_size(height, width);
+        let (target_h, target_w) = self.get_resize_output_size(height, width)?;
         let patch_size = self.patch_size;
 
         // Number of tokens = num_patches_h * num_patches_w
-        let num_patches_h = target_h / patch_size;
-        let num_patches_w = target_w / patch_size;
-        Ok((num_patches_h * num_patches_w) as usize)
+        let num_patches_h = (target_h / patch_size) as usize;
+        let num_patches_w = (target_w / patch_size) as usize;
+        num_patches_h.checked_mul(num_patches_w).ok_or_else(|| {
+            TransformError::ShapeError(format!(
+                "Pixtral token count {num_patches_h}x{num_patches_w} overflows usize"
+            ))
+        })
     }
 
     fn model_name(&self) -> &'static str {
@@ -1104,7 +1129,7 @@ mod tests {
 
         // Small image that doesn't need resizing - just pad to patch boundary
         // 100x100 -> patches: ceil(100/16) = 7, output: 7*16 = 112
-        let (h, w) = processor.get_resize_output_size(100, 100);
+        let (h, w) = processor.get_resize_output_size(100, 100).unwrap();
         assert_eq!((h, w), (112, 112));
     }
 
@@ -1117,7 +1142,7 @@ mod tests {
         // scaled: 2048/2 = 1024, 1024/2 = 512
         // patches h: ceil(1024/16) = 64, patches w: ceil(512/16) = 32
         // output: 64*16 = 1024, 32*16 = 512
-        let (h, w) = processor.get_resize_output_size(2048, 1024);
+        let (h, w) = processor.get_resize_output_size(2048, 1024).unwrap();
         assert_eq!((h, w), (1024, 512));
     }
 
@@ -1130,7 +1155,7 @@ mod tests {
         // No resize needed
         // patches h: ceil(1024/16) = 64, patches w: ceil(768/16) = 48
         // output: 64*16 = 1024, 48*16 = 768
-        let (h, w) = processor.get_resize_output_size(1024, 768);
+        let (h, w) = processor.get_resize_output_size(1024, 768).unwrap();
         assert_eq!((h, w), (1024, 768));
     }
 
@@ -2328,5 +2353,95 @@ mod tests {
         finite
             .validate()
             .expect("finite active rescale_factor must pass");
+    }
+
+    /// Resizing an all-white 7×1 image to 2×1 with patch size 1 under OpenCV
+    /// `INTER_AREA` `f32` produces a sample one `f32` step above `255.0_f32`,
+    /// so `rescale_factor = f32::MAX / 255.0` with `do_normalize = false` would
+    /// overflow to `+inf`. Both `validate()` and direct `preprocess()` on the
+    /// override path must reject it with `ShapeError` instead of returning a
+    /// non-finite tensor.
+    #[test]
+    fn mistral_common_rejects_non_finite_sample_after_area_interpolation() {
+        let cfg = PreProcessorConfig {
+            image_processor_type: Some(MISTRAL_COMMON_IMAGE_PROCESSOR_TYPE.to_string()),
+            do_rescale: Some(true),
+            rescale_factor: Some(f64::from(f32::MAX / 255.0_f32)),
+            do_normalize: Some(false),
+            size: Some(HashMap::from([("longest_edge".to_string(), 2)])),
+            patch_size: Some(PatchSize {
+                height: Some(1),
+                width: Some(1),
+            }),
+            ..Default::default()
+        };
+        let proc = PixtralProcessor::from_preprocessor_config(&cfg);
+        assert!(
+            matches!(proc.validate(), Err(TransformError::ShapeError(_))),
+            "validate must refuse f32::MAX / 255.0 due to INTER_AREA rounding headroom"
+        );
+
+        let white_7x1 = DynamicImage::ImageRgb8(RgbImage::from_pixel(7, 1, Rgb([255, 255, 255])));
+        let err = proc
+            .preprocess(&[&white_7x1])
+            .expect_err("7x1 -> 2x1 white downscale with f32::MAX / 255.0 must fail");
+        assert!(
+            matches!(err, TransformError::ShapeError(_)),
+            "expected ShapeError on non-finite post-interpolation sample, got {err:?}"
+        );
+    }
+
+    /// Patch-rounded dimensions must never panic or wrap `u32`: configs whose
+    /// rounded maximum edge exceeds `u32::MAX` are refused by `validate()`, and
+    /// `get_resize_output_size` / `calculate_num_tokens` also refuse overflow
+    /// with checked arithmetic.
+    #[test]
+    fn pixtral_rejects_u32_overflow_in_patch_rounded_output_size() {
+        let cfg = |longest_edge: u32, patch_size: u32| PreProcessorConfig {
+            image_processor_type: Some(MISTRAL_COMMON_IMAGE_PROCESSOR_TYPE.to_string()),
+            size: Some(HashMap::from([("longest_edge".to_string(), longest_edge)])),
+            patch_size: Some(PatchSize {
+                height: Some(patch_size),
+                width: Some(patch_size),
+            }),
+            ..Default::default()
+        };
+
+        // u32::MAX = 4_294_967_295; largest multiple of 28 <= u32::MAX is 4_294_967_292.
+        for edge in [u32::MAX, u32::MAX - 2] {
+            let proc = PixtralProcessor::from_preprocessor_config(&cfg(edge, 14))
+                .with_patch_merge(2)
+                .expect("28 <= max_size");
+            assert!(
+                matches!(proc.validate(), Err(TransformError::ShapeError(_))),
+                "edge={edge}: rounded max edge overflows u32 and must be refused by validate"
+            );
+            assert!(
+                matches!(
+                    proc.get_resize_output_size(edge, 28),
+                    Err(TransformError::ShapeError(_))
+                ),
+                "edge={edge}: get_resize_output_size must return ShapeError without wrapping"
+            );
+            assert!(
+                matches!(
+                    proc.calculate_num_tokens(28, edge),
+                    Err(TransformError::ShapeError(_))
+                ),
+                "edge={edge}: calculate_num_tokens must propagate ShapeError"
+            );
+        }
+
+        // Exact multiple of 28 below u32::MAX (4_294_967_292) fits u32 when rounded.
+        let exact = PixtralProcessor::from_preprocessor_config(&cfg(u32::MAX - 3, 14))
+            .with_patch_merge(2)
+            .expect("28 <= max_size");
+        exact
+            .validate()
+            .expect("exact multiple 4_294_967_292 fits u32");
+        assert_eq!(
+            exact.get_resize_output_size(u32::MAX - 3, 28).unwrap(),
+            (u32::MAX - 3, 28)
+        );
     }
 }

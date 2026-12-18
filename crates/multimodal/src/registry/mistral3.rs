@@ -52,26 +52,55 @@ struct TekkenSpecialToken {
     token_str: String,
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct TekkenConfigSection {
+    #[serde(default)]
+    version: Option<String>,
+}
+
 /// Narrow projection of `tekken.json`: serde skips the 260k-entry `vocab`
-/// array without allocating a JSON DOM for it. Accepts the deprecated
-/// `multimodal` key as an alias for `image`, matching `mistral_common`
-/// (`Tekkenizer.from_file`) for tokenizers up to v11.
+/// array without allocating a JSON DOM for it. Parses `image` and the legacy
+/// `multimodal` block separately to match `mistral_common` 2.0.0rc1
+/// (`Tekkenizer.from_file`) precedence for tokenizers up to v11.
 #[derive(Debug, Deserialize)]
 struct TekkenMediaFile {
-    #[serde(default, alias = "multimodal")]
+    #[serde(default)]
+    config: TekkenConfigSection,
+    #[serde(default)]
     image: Option<TekkenImageConfig>,
     #[serde(default)]
+    multimodal: Option<TekkenImageConfig>,
+    #[serde(default)]
     special_tokens: Option<Vec<TekkenSpecialToken>>,
+}
+
+/// Parse the leading numeric version from a Tekken version tag (e.g. `"v7"`,
+/// `"v7-tekken"`, `"v11"`, `"v15"`).
+fn tekken_version_number(version: &str) -> Option<u32> {
+    let rest = version.strip_prefix('v')?;
+    let digits = rest.split(|ch: char| !ch.is_ascii_digit()).next()?;
+    digits.parse().ok()
+}
+
+/// Whether `version` accepts the deprecated `multimodal` image block
+/// (`mistral_common` 2.0.0rc1 accepts it for tokenizers up to v11; omitted
+/// version stays permissive for minimal fragments).
+fn allows_legacy_multimodal_key(version: Option<&str>) -> bool {
+    match version {
+        None => true,
+        Some(version) => tekken_version_number(version).is_some_and(|number| number <= 11),
+    }
 }
 
 /// Derive a Mistral3/Pixtral `(model_config, preprocessor_config)` pair from
 /// the contents of a Mistral `tekken.json` file when `config.json` is absent.
 ///
-/// Returns `Ok(None)` when `tekken.json` has no `image` (or deprecated
-/// `multimodal`) block (a text-only Tekken checkpoint). Returns an error when
-/// the JSON is malformed, any field of the `image` block is zero, or the
-/// merged patch (`image_patch_size * spatial_merge_size`) overflows or exceeds
-/// `max_image_size`.
+/// Returns `Ok(None)` when `tekken.json` has no `image` (or legacy `multimodal`
+/// for tokenizers up to v11) block (a text-only Tekken checkpoint). Returns an
+/// error when the JSON is malformed, a v12+ file uses the deprecated
+/// `multimodal` key, any field of the image block is zero, the merged patch
+/// (`image_patch_size * spatial_merge_size`) overflows or exceeds
+/// `max_image_size`, or the patch-rounded `max_image_size` overflows `u32`.
 pub fn mistral3_config_from_tekken_json(
     json: &str,
 ) -> anyhow::Result<Option<(Value, PreProcessorConfig)>> {
@@ -82,7 +111,20 @@ fn mistral3_config_from_tekken_bytes(
     bytes: &[u8],
 ) -> anyhow::Result<Option<(Value, PreProcessorConfig)>> {
     let parsed: TekkenMediaFile = serde_json::from_slice(bytes)?;
-    let Some(image) = parsed.image else {
+    let image = if allows_legacy_multimodal_key(parsed.config.version.as_deref()) {
+        // `mistral_common` 2.0.0rc1 takes the legacy `multimodal` block for
+        // versions <= v11 even when `image` is also present (e.g. `"image": null`).
+        parsed.multimodal.or(parsed.image)
+    } else {
+        if parsed.multimodal.is_some() {
+            anyhow::bail!(
+                "tekken.json version {:?} does not accept deprecated 'multimodal' key; use 'image'",
+                parsed.config.version
+            );
+        }
+        parsed.image
+    };
+    let Some(image) = image else {
         return Ok(None);
     };
     if image.image_patch_size == 0 {
@@ -94,14 +136,21 @@ fn mistral3_config_from_tekken_bytes(
     if image.spatial_merge_size == 0 {
         anyhow::bail!("tekken.json image.spatial_merge_size must be positive");
     }
-    match image.image_patch_size.checked_mul(image.spatial_merge_size) {
-        Some(merged) if merged <= image.max_image_size => {}
+    let merged = match image.image_patch_size.checked_mul(image.spatial_merge_size) {
+        Some(merged) if merged <= image.max_image_size => merged,
         _ => anyhow::bail!(
             "tekken.json image.image_patch_size ({}) * spatial_merge_size ({}) does not fit max_image_size ({})",
             image.image_patch_size,
             image.spatial_merge_size,
             image.max_image_size
         ),
+    };
+    let max_tokens = (image.max_image_size - 1) / merged + 1;
+    if max_tokens.checked_mul(merged).is_none() {
+        anyhow::bail!(
+            "tekken.json rounded max_image_size ({}) for merged patch ({merged}) overflows u32",
+            image.max_image_size
+        );
     }
 
     let mut config = serde_json::json!({
@@ -506,15 +555,18 @@ mod tests {
         assert_eq!(no_merge_cfg["spatial_merge_size"], 1);
         assert!(no_merge_cfg.get("image_token_index").is_none());
 
-        // Deprecated `multimodal` key (tokenizers up to v11) derives identically to `image`.
+        // Legacy v11 file with `"image": null` and a valid `"multimodal"` block
+        // selects the legacy block (no duplicate-field error).
         let (legacy_cfg, legacy_pp) = mistral3_config_from_tekken_json(
             r#"{
+                "config": {"version": "v11"},
                 "special_tokens": [{"rank": 10, "token_str": "[IMG]", "is_control": true}],
+                "image": null,
                 "multimodal": {"image_patch_size": 16, "max_image_size": 1024}
             }"#,
         )
-        .expect("valid legacy tekken.json")
-        .expect("multimodal alias yields a config");
+        .expect("valid v11 tekken.json with image: null and multimodal")
+        .expect("legacy multimodal block yields a config");
         assert_eq!(legacy_cfg["model_type"], "mistral3");
         assert_eq!(legacy_cfg["spatial_merge_size"], 1);
         assert_eq!(legacy_cfg["image_token_index"], 10);
@@ -526,23 +578,56 @@ mod tests {
         );
         assert_eq!(legacy_pp.get_patch_size(0), 16);
 
-        // Text-only tekken.json has no image block.
-        assert!(
-            mistral3_config_from_tekken_json(r#"{"config": {"version": "v15"}, "vocab": []}"#)
-                .expect("text-only tekken.json")
-                .is_none()
-        );
+        // Legacy v11 file with both `multimodal` and `image` prefers `multimodal`
+        // (matching `mistral_common` 2.0.0rc1); v11 with only `image` reads `image`.
+        let (legacy_both_cfg, _) = mistral3_config_from_tekken_json(
+            r#"{
+                "config": {"version": "v11"},
+                "image": {"image_patch_size": 14, "max_image_size": 1540, "spatial_merge_size": 2},
+                "multimodal": {"image_patch_size": 16, "max_image_size": 1024, "spatial_merge_size": 1}
+            }"#,
+        )
+        .expect("v11 with both keys")
+        .expect("legacy multimodal takes precedence");
+        assert_eq!(legacy_both_cfg["vision_config"]["patch_size"], 16);
+        assert_eq!(legacy_both_cfg["spatial_merge_size"], 1);
 
-        // Zero values, overflowing merged patches, and merged patches exceeding
-        // `max_image_size` are refused explicitly (for both `image` and `multimodal`).
+        let (legacy_image_only, _) = mistral3_config_from_tekken_json(
+            r#"{
+                "config": {"version": "v7-tekken"},
+                "image": {"image_patch_size": 16, "max_image_size": 1024}
+            }"#,
+        )
+        .expect("v7-tekken with image only")
+        .expect("image block present");
+        assert_eq!(legacy_image_only["vision_config"]["patch_size"], 16);
+
+        // Text-only tekken.json has neither image nor multimodal block.
+        for text_only in [
+            r#"{"config": {"version": "v15"}, "vocab": []}"#,
+            r#"{"config": {"version": "v11"}, "image": null, "multimodal": null, "vocab": []}"#,
+        ] {
+            assert!(
+                mistral3_config_from_tekken_json(text_only)
+                    .expect("text-only tekken.json")
+                    .is_none(),
+                "text-only tekken.json yields None: {text_only}"
+            );
+        }
+
+        // Zero values, overflowing merged patches, merged patches exceeding
+        // `max_image_size`, patch-rounded max_image_size overflowing u32, and
+        // deprecated `multimodal` on v12+ files are refused explicitly.
         for bad in [
             r#"{"image": {"image_patch_size": 0, "max_image_size": 1540, "spatial_merge_size": 2}}"#,
             r#"{"image": {"image_patch_size": 14, "max_image_size": 0, "spatial_merge_size": 2}}"#,
             r#"{"image": {"image_patch_size": 14, "max_image_size": 1540, "spatial_merge_size": 0}}"#,
             r#"{"image": {"image_patch_size": 14, "max_image_size": 1540, "spatial_merge_size": 111}}"#,
             r#"{"image": {"image_patch_size": 4294967295, "max_image_size": 4294967295, "spatial_merge_size": 2}}"#,
-            r#"{"multimodal": {"image_patch_size": 0, "max_image_size": 1024}}"#,
-            r#"{"multimodal": {"image_patch_size": 14, "max_image_size": 1540, "spatial_merge_size": 111}}"#,
+            r#"{"image": {"image_patch_size": 14, "max_image_size": 4294967295, "spatial_merge_size": 2}}"#,
+            r#"{"config": {"version": "v11"}, "multimodal": {"image_patch_size": 0, "max_image_size": 1024}}"#,
+            r#"{"config": {"version": "v11"}, "multimodal": {"image_patch_size": 14, "max_image_size": 1540, "spatial_merge_size": 111}}"#,
+            r#"{"config": {"version": "v15"}, "multimodal": {"image_patch_size": 16, "max_image_size": 1024}}"#,
             "{ not valid json",
         ] {
             assert!(

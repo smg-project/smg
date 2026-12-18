@@ -2990,10 +2990,11 @@ async fn a_tekken_bundle_with_malformed_image_block_fails_bundle_load_for_worker
         "bundle failure must surface the derivation error: {err}"
     );
 
-    // Deprecated `multimodal` block whose merged patch (14 * 111 = 1554)
+    // Legacy v11 `multimodal` block whose merged patch (14 * 111 = 1554)
     // exceeds `max_image_size` (1540) must also fail bundle load.
     let mut oversized_doc: serde_json::Value =
         serde_json::from_str(&minimal_tekken_json(None)).unwrap();
+    oversized_doc["config"]["version"] = serde_json::json!("v11");
     oversized_doc["multimodal"] = serde_json::json!({
         "image_patch_size": 14,
         "max_image_size": 1540,
@@ -3002,7 +3003,7 @@ async fn a_tekken_bundle_with_malformed_image_block_fails_bundle_load_for_worker
     let oversized_merge = bundle_of([("tekken.json", oversized_doc.to_string())]);
     let err = load_tokenizer_from_bundle(&oversized_merge, None, false)
         .err()
-        .expect("oversized merged patch in multimodal block must fail bundle load");
+        .expect("oversized merged patch in legacy multimodal block must fail bundle load");
     assert!(
         err.contains("max_image_size"),
         "bundle failure must report merged-patch bound violation: {err}"
@@ -3300,35 +3301,61 @@ async fn nested_hub_tekken_with_adjacent_config_registers_and_resolves_via_get_o
 }
 
 /// A Hub checkpoint with root `config.json` and nested `tokenizer/tekken.json`
-/// (no `tokenizer/config.json`) retains root `config.json` precedence instead
-/// of deriving multimodal settings from Tekken.
+/// (no `tokenizer/config.json`) retains root `config.json` precedence at the
+/// tokenizer's pinned Hub revision rather than falling back to stale `refs/main`
+/// or deriving from Tekken, and keeps adjacent `tokenizer/generation_config.json`
+/// EOS ids.
 #[tokio::test]
 async fn nested_hub_tekken_with_root_config_falls_back_to_root_config_instead_of_tekken() {
     use std::path::Path;
 
-    const COMMIT: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    const STALE_COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const PINNED_COMMIT: &str = "dddddddddddddddddddddddddddddddddddddddd";
     const REPO: &str = "mistralai/nested-root-cfg";
 
     let tekken = minimal_tekken_json(Some(serde_json::json!({
-        "image_patch_size": 14,
-        "max_image_size": 1540,
+        "image_patch_size": 12,
+        "max_image_size": 1008,
         "spatial_merge_size": 2,
     })));
-    let root_config =
+    let stale_root_config =
         br#"{"model_type":"mistral3","spatial_merge_size":2,"vision_config":{"patch_size":16,"image_size":1024}}"#;
+    let pinned_root_config =
+        br#"{"model_type":"mistral3","spatial_merge_size":2,"vision_config":{"patch_size":14,"image_size":1540}}"#;
+    let pinned_root_pp = br#"{"size":{"longest_edge":1540},"patch_size":14}"#;
+    let adjacent_gen_cfg = br#"{"eos_token_id":[2,13]}"#;
     let endpoint = start_stub_hub_files(
-        COMMIT,
+        PINNED_COMMIT,
         vec![
             ("tokenizer/tekken.json", tekken.into_bytes()),
-            ("config.json", root_config.to_vec()),
+            (
+                "tokenizer/generation_config.json",
+                adjacent_gen_cfg.to_vec(),
+            ),
+            ("config.json", pinned_root_config.to_vec()),
+            ("preprocessor_config.json", pinned_root_pp.to_vec()),
         ],
     );
 
     let home = tempfile::tempdir().unwrap();
     let _env = HubEnv::set(home.path(), &endpoint).await;
 
+    // Seed a stale `refs/main` pointing to STALE_COMMIT with different root
+    // config geometry (patch_size 16 vs pinned revision's 14).
+    let repo_root = home.path().join("hub/models--mistralai--nested-root-cfg");
+    let stale_snap = repo_root.join("snapshots").join(STALE_COMMIT);
+    std::fs::create_dir_all(&stale_snap).unwrap();
+    std::fs::create_dir_all(repo_root.join("refs")).unwrap();
+    std::fs::write(stale_snap.join("config.json"), stale_root_config).unwrap();
+    std::fs::write(repo_root.join("refs/main"), STALE_COMMIT).unwrap();
+
     let app_context = app_context(WorkerRegistry::new());
     let entry = registered(&app_context, request("nested-root-cfg", Path::new(REPO))).await;
+    assert!(
+        entry.tokenizer.eos_token_ids().contains(&13),
+        "adjacent tokenizer/generation_config.json EOS id must be loaded: {:?}",
+        entry.tokenizer.eos_token_ids()
+    );
     assert!(
         app_context
             .multimodal_config_registry
@@ -3341,21 +3368,40 @@ async fn nested_hub_tekken_with_root_config_falls_back_to_root_config_instead_of
         .multimodal_config_registry
         .get_or_load(&entry.id, &entry.source)
         .await
-        .expect("get_or_load must load the root config.json");
+        .expect("get_or_load must load root config.json from the pinned revision");
     assert_eq!(loaded.config["model_type"], "mistral3");
-    assert_eq!(loaded.config["vision_config"]["patch_size"], 16);
-    assert_eq!(loaded.config["vision_config"]["image_size"], 1024);
+    assert_eq!(
+        loaded.config["vision_config"]["patch_size"], 14,
+        "must use pinned revision's root config (14), not stale refs/main (16)"
+    );
+    assert_eq!(loaded.config["vision_config"]["image_size"], 1540);
+    assert_eq!(
+        loaded
+            .preprocessor_config
+            .patch_size
+            .as_ref()
+            .and_then(|p| p.height),
+        Some(14)
+    );
     assert!(
         loaded.preprocessor_config.image_processor_type.is_none(),
         "root config.json keeps HF Pixtral precedence over nested tekken.json"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_root.join("refs/main")).unwrap(),
+        STALE_COMMIT,
+        "pinned root config resolution must not rewrite refs/main"
     );
 }
 
 /// Explicitly registering a Tekken file such as `tekken_240911.json` (or a
 /// non-Tekken `tokenizer.json`) derives multimodal config from that exact
-/// selected file and never fails on an unrelated malformed sibling `tekken.json`.
+/// selected file and never opens an unselected sibling `tekken.json` — neither
+/// during registration nor during lazy `get_or_load`.
 #[tokio::test]
 async fn explicit_tekken_file_derives_from_selected_file_ignoring_malformed_sibling() {
+    use crate::routers::grpc::multimodal::DeploymentFault;
+
     let dir = tempfile::tempdir().unwrap();
     // Unrelated malformed sibling `tekken.json` that must not be read.
     std::fs::write(
@@ -3391,7 +3437,8 @@ async fn explicit_tekken_file_derives_from_selected_file_ignoring_malformed_sibl
     }
 
     // Explicitly selecting a non-Tekken `tokenizer.json` beside the same
-    // malformed `tekken.json` also succeeds without touching `tekken.json`.
+    // malformed `tekken.json` succeeds AND lazy `get_or_load` takes the
+    // missing-config 400 path (LocalSourceWithoutConfig, not DeploymentFault).
     let hf_src = test_support::tokenizer_dir();
     let hf_file = dir.path().join("tokenizer.json");
     std::fs::copy(hf_src.path().join("tokenizer.json"), &hf_file).unwrap();
@@ -3403,4 +3450,49 @@ async fn explicit_tekken_file_derives_from_selected_file_ignoring_malformed_sibl
             .is_none(),
         "explicit tokenizer.json must not derive from sibling tekken.json"
     );
+    let err = app_context
+        .multimodal_config_registry
+        .get_or_load(&hf_entry.id, &hf_entry.source)
+        .await
+        .expect_err(
+            "explicit tokenizer.json without config.json must not load sibling tekken.json",
+        );
+    assert!(
+        llm_multimodal::hub::LocalSourceWithoutConfig::is(&err),
+        "expected LocalSourceWithoutConfig (400), got: {err:#}"
+    );
+    assert!(
+        !DeploymentFault::is(&err),
+        "malformed unselected sibling tekken.json must not cause DeploymentFault (500): {err:#}"
+    );
+
+    // Even a valid sibling `tekken.json` with an `image` block must not be
+    // derived on lazy `get_or_load` for an explicit `tokenizer.json`.
+    let valid_sibling_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        valid_sibling_dir.path().join("tekken.json"),
+        minimal_tekken_json(Some(serde_json::json!({
+            "image_patch_size": 14,
+            "max_image_size": 1540,
+            "spatial_merge_size": 2,
+        }))),
+    )
+    .unwrap();
+    let hf_valid_sibling = valid_sibling_dir.path().join("tokenizer.json");
+    std::fs::copy(hf_src.path().join("tokenizer.json"), &hf_valid_sibling).unwrap();
+    let hf_entry_2 = registered(
+        &app_context,
+        request("explicit-hf-valid-sibling", &hf_valid_sibling),
+    )
+    .await;
+    let err2 = app_context
+        .multimodal_config_registry
+        .get_or_load(&hf_entry_2.id, &hf_entry_2.source)
+        .await
+        .expect_err("explicit tokenizer.json must not derive from a valid sibling tekken.json");
+    assert!(
+        llm_multimodal::hub::LocalSourceWithoutConfig::is(&err2),
+        "expected LocalSourceWithoutConfig (400), got: {err2:#}"
+    );
+    assert!(!DeploymentFault::is(&err2));
 }

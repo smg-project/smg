@@ -22,19 +22,7 @@ const HUB_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Above this announced size the fetch fails, nothing downloaded or cached.
 const MAX_HUB_FILE_BYTES: usize = 64 << 20;
 
-/// Resolve a model source to a local directory containing `config.json` (or
-/// `tekken.json` for Mistral-native checkpoints that ship no `config.json`).
-///
-/// A local directory with `config.json` or `tekken.json` is returned as-is.
-/// A file (a tokenizer file) resolves to its directory when either config file
-/// is beside it. Any other source that names a path fails as a
-/// [`LocalSourceWithoutConfig`]; the Hub is never asked for a path.
-/// Otherwise the source is a HuggingFace model ID: `config.json` and the processor configs the
-/// checkpoint ships are downloaded to the local HF cache. When the Hub answers 404 for
-/// `config.json`, `tekken.json` is fetched instead. A processor config the Hub answers 404
-/// for is one the checkpoint does not ship, and the directory is complete without it. Any other
-/// failure (no answer, a 5xx, a denied token) fails the resolution, so the caller never reads an
-/// incomplete directory as a checkpoint without the file.
+/// Processor configs a checkpoint may ship beside `config.json`; each one is optional.
 const PROCESSOR_CONFIG_FILES: [&str; 4] = [
     "preprocessor_config.json",
     "image_preprocessing.json",
@@ -42,8 +30,33 @@ const PROCESSOR_CONFIG_FILES: [&str; 4] = [
     "processor_config.json",
 ];
 
+/// Resolve a model source to a local directory containing `config.json` (or
+/// `tekken.json` for Mistral-native checkpoints that ship no `config.json`).
+///
+/// A local directory with `config.json` or `tekken.json` is returned as-is.
+/// A file (a tokenizer file) resolves to its directory when `config.json` is
+/// beside it, or when the file itself is `tekken.json`. Any other source that
+/// names a path fails as a [`LocalSourceWithoutConfig`]; the Hub is never asked
+/// for a path. Otherwise the source is a HuggingFace model ID: `config.json`
+/// and the processor configs the checkpoint ships are downloaded to the local
+/// HF cache. When the Hub answers 404 for `config.json`, the resolver pins the
+/// repository's current commit SHA and checks `config.json` at that commit
+/// first, falling back to `tekken.json` only when that pinned `config.json`
+/// lookup also returns 404. A processor config the Hub answers 404 for is one
+/// the checkpoint does not ship, and the directory is complete without it. Any
+/// other failure (no answer, a 5xx, a denied token) fails the resolution, so
+/// the caller never reads an incomplete directory as a checkpoint without the
+/// file.
 pub async fn resolve_model_config_dir(source: &str) -> anyhow::Result<PathBuf> {
     resolve_within(source, HUB_FETCH_TIMEOUT).await
+}
+
+/// Resolve a model source to a local directory containing `config.json`,
+/// without falling back to `tekken.json`. Used when tokenizer registration
+/// selected a non-Tekken tokenizer so an unselected sibling `tekken.json`
+/// cannot affect multimodal resolution.
+pub async fn resolve_model_config_json_dir(source: &str) -> anyhow::Result<PathBuf> {
+    resolve_within_mode(source, HUB_FETCH_TIMEOUT, false).await
 }
 
 /// Resolve a Hub checkpoint's `config.json` and optional processor configs from
@@ -60,8 +73,15 @@ pub async fn resolve_pinned_model_config_dir(
     resolve_pinned_within(source, revision, subdir, HUB_FETCH_TIMEOUT).await
 }
 
-fn has_local_model_config(dir: &Path) -> bool {
-    dir.join("config.json").exists() || dir.join("tekken.json").exists()
+fn has_local_model_config(dir: &Path, allow_tekken_fallback: bool) -> bool {
+    dir.join("config.json").exists() || (allow_tekken_fallback && dir.join("tekken.json").exists())
+}
+
+fn has_local_file_config(file: &Path, dir: &Path, allow_tekken_fallback: bool) -> bool {
+    dir.join("config.json").exists()
+        || (allow_tekken_fallback
+            && file.file_name().and_then(|name| name.to_str()) == Some("tekken.json")
+            && dir.join("tekken.json").exists())
 }
 
 fn rfilename_in(subdir: &str, filename: &str) -> String {
@@ -146,13 +166,21 @@ async fn resolve_pinned_within(
 
 /// [`resolve_model_config_dir`] with each Hub fetch under `bound`.
 async fn resolve_within(source: &str, bound: Duration) -> anyhow::Result<PathBuf> {
+    resolve_within_mode(source, bound, true).await
+}
+
+async fn resolve_within_mode(
+    source: &str,
+    bound: Duration,
+    allow_tekken_fallback: bool,
+) -> anyhow::Result<PathBuf> {
     let path = Path::new(source);
-    if has_local_model_config(path) {
+    if path.is_dir() && has_local_model_config(path, allow_tekken_fallback) {
         return Ok(path.to_path_buf());
     }
     let beside = path
         .parent()
-        .filter(|dir| path.is_file() && has_local_model_config(dir));
+        .filter(|dir| path.is_file() && has_local_file_config(path, dir, allow_tekken_fallback));
     if let Some(dir) = beside {
         return Ok(dir.to_path_buf());
     }
@@ -168,16 +196,16 @@ async fn resolve_within(source: &str, bound: Duration) -> anyhow::Result<PathBuf
 
     let config_path = match tokio::time::timeout(bound, hub.fetch("config.json")).await {
         Ok(Ok(path)) => path,
-        Ok(Err(error)) if is_absent(&error) => {
+        Ok(Err(error)) if is_absent(&error) && allow_tekken_fallback => {
             // Mistral-native checkpoints ship `tekken.json` without `config.json`.
-            // Fall back only when the Hub confirms `config.json` is absent (404),
-            // pinning to the Hub's current commit SHA rather than reading an
-            // unpinned `refs/main` cache entry.
-            return hub.fetch_pinned_tekken(source, bound, error).await;
+            // Pin the Hub's current commit SHA and check `config.json` at that
+            // same commit before falling back to `tekken.json`.
+            return hub.fetch_pinned_fallback(source, bound).await;
         }
-        // The Hub's 401/403 without access (repository missing or gated) is a
-        // checkpoint this caller cannot read: the request's error, not a Hub failure.
-        Ok(Err(error)) if is_refused(&error) => {
+        // The Hub's 404 (when Tekken fallback is disabled) or 401/403 without
+        // access (repository missing or gated) is a checkpoint this caller
+        // cannot read: the request's error, not a Hub failure.
+        Ok(Err(error)) if is_absent(&error) || is_refused(&error) => {
             return Err(unreadable(source, "config.json", error));
         }
         Ok(Err(error)) => return Err(HubFetchError::failed(source, "config.json", &error).into()),
@@ -255,20 +283,21 @@ impl HubRepo {
         fetch_into(&self.api, &self.repo, &self.cache, filename).await
     }
 
-    /// Resolve `tekken.json` at the Hub's current commit SHA (`info.sha`), matching tokenizer
-    /// registration (`crates/tokenizer/src/hub.rs`): never reads an unpinned `refs/main` entry,
-    /// reuses an already-cached `snapshots/<sha>/tekken.json` directly, and otherwise downloads
-    /// from the pinned commit URL into `snapshots/<sha>/tekken.json` without rewriting `refs/main`.
-    async fn fetch_pinned_tekken(
+    /// Pin the Hub's current commit SHA (`info.sha`) and resolve `config.json`
+    /// and `tekken.json` at that single commit without reading or writing
+    /// `refs/main`. If `config.json` exists at `sha` (for example when `main`
+    /// advanced after the unpinned 404), load `config.json` and its processor
+    /// configs from `sha`; fall back to `tekken.json` only when the pinned
+    /// `config.json` lookup itself returns 404.
+    async fn fetch_pinned_fallback(
         &self,
         source: &str,
         bound: Duration,
-        config_error: ApiError,
     ) -> anyhow::Result<PathBuf> {
         let info = match tokio::time::timeout(bound, self.repo.info()).await {
             Ok(Ok(info)) => info,
             Ok(Err(error)) if is_absent(&error) || is_refused(&error) => {
-                return Err(unreadable(source, "config.json", config_error));
+                return Err(unreadable(source, "config.json", error));
             }
             Ok(Err(error)) => {
                 return Err(HubFetchError::failed(source, "tekken.json", &error).into());
@@ -289,17 +318,53 @@ impl HubRepo {
             .join(pinned.folder_name())
             .join("snapshots")
             .join(&sha);
-        if snapshot_dir.join("tekken.json").is_file() {
-            return Ok(snapshot_dir);
-        }
         let pinned_repo = self.api.repo(pinned.clone());
         let pinned_cache = cache.repo(pinned);
-        match tokio::time::timeout(
-            bound,
-            fetch_into(&self.api, &pinned_repo, &pinned_cache, "tekken.json"),
-        )
-        .await
-        {
+
+        let fetch_pinned = |filename: &'static str| {
+            let api = &self.api;
+            let pinned_repo = &pinned_repo;
+            let pinned_cache = &pinned_cache;
+            let snapshot_dir = &snapshot_dir;
+            async move {
+                let direct = snapshot_dir.join(filename);
+                if direct.is_file() {
+                    return Ok(direct);
+                }
+                fetch_into(api, pinned_repo, pinned_cache, filename).await
+            }
+        };
+
+        let config_error = match tokio::time::timeout(bound, fetch_pinned("config.json")).await {
+            Ok(Ok(_)) => {
+                for config_file in PROCESSOR_CONFIG_FILES {
+                    match tokio::time::timeout(bound, fetch_pinned(config_file)).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(error)) if is_absent(&error) => {}
+                        Ok(Err(error)) if is_refused(&error) => {
+                            return Err(unreadable(source, config_file, error));
+                        }
+                        Ok(Err(error)) => {
+                            return Err(HubFetchError::failed(source, config_file, &error).into());
+                        }
+                        Err(_) => {
+                            return Err(HubFetchError::elapsed(source, config_file, bound).into());
+                        }
+                    }
+                }
+                return Ok(snapshot_dir);
+            }
+            Ok(Err(error)) if is_absent(&error) => error,
+            Ok(Err(error)) if is_refused(&error) => {
+                return Err(unreadable(source, "config.json", error));
+            }
+            Ok(Err(error)) => {
+                return Err(HubFetchError::failed(source, "config.json", &error).into());
+            }
+            Err(_) => return Err(HubFetchError::elapsed(source, "config.json", bound).into()),
+        };
+
+        match tokio::time::timeout(bound, fetch_pinned("tekken.json")).await {
             Ok(Ok(path)) => path
                 .parent()
                 .map(Path::to_path_buf)
@@ -977,13 +1042,17 @@ mod tests {
         assert!(super::LocalSourceWithoutConfig::is(&failed));
     }
 
-    /// A local directory or tokenizer file whose checkpoint ships `tekken.json`
-    /// without `config.json` resolves to that directory.
+    /// A local directory or `tekken.json` file whose checkpoint ships
+    /// `tekken.json` without `config.json` resolves to that directory, while an
+    /// explicit non-Tekken file beside `tekken.json` fails as
+    /// `LocalSourceWithoutConfig`.
     #[tokio::test]
     async fn a_local_tekken_source_without_config_json_resolves_to_its_directory() {
         let model = tempfile::tempdir().expect("a model directory");
         let tekken = model.path().join("tekken.json");
+        let tokenizer_json = model.path().join("tokenizer.json");
         std::fs::write(&tekken, "{}").expect("a tekken file");
+        std::fs::write(&tokenizer_json, "{}").expect("a tokenizer file");
 
         let from_dir = resolve_within(&model.path().to_string_lossy(), Duration::from_secs(1))
             .await
@@ -994,6 +1063,11 @@ mod tests {
             .await
             .expect("tekken.json file path resolves to its directory");
         assert_eq!(from_file, model.path());
+
+        let from_other = resolve_within(&tokenizer_json.to_string_lossy(), Duration::from_secs(1))
+            .await
+            .expect_err("non-tekken file must not match sibling tekken.json");
+        assert!(super::LocalSourceWithoutConfig::is(&from_other));
     }
 
     /// A Hub repository whose `config.json` returns 404 and whose `tekken.json`
@@ -1260,5 +1334,105 @@ mod tests {
                 .exists(),
             "pinned subdir fetch must not write refs/main"
         );
+    }
+
+    /// When `main` returns 404 for `config.json` and advances before `info()`
+    /// runs to a commit that ships both `config.json` and `tekken.json`, the
+    /// pinned fallback checks `config.json` at that same commit first and loads
+    /// `config.json` plus its processor configs instead of deriving from Tekken.
+    #[tokio::test]
+    async fn a_pinned_fallback_loads_config_json_when_pinned_commit_ships_it_after_main_404() {
+        const COMMIT_B: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+        let config_body = br#"{"model_type":"mistral3","spatial_merge_size":2}"#;
+        let pp_body = br#"{"size":{"longest_edge":1024},"patch_size":16}"#;
+        let tekken_body =
+            br#"{"image":{"image_patch_size":14,"max_image_size":1540,"spatial_merge_size":2}}"#;
+        let info_body = format!(
+            r#"{{"sha":"{COMMIT_B}","siblings":[{{"rfilename":"config.json"}},{{"rfilename":"tekken.json"}}]}}"#
+        );
+        let pinned_cfg = format!("/resolve/{COMMIT_B}/config.json ");
+        let pinned_pp = format!("/resolve/{COMMIT_B}/preprocessor_config.json ");
+        let pinned_tekken = format!("/resolve/{COMMIT_B}/tekken.json ");
+        let fetched_tekken = Arc::new(AtomicBool::new(false));
+        let fetched_tekken_bg = Arc::clone(&fetched_tekken);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let head = request_head(&mut stream);
+                if head.contains("/api/models/") {
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        info_body.len(),
+                        info_body
+                    );
+                    let _ = stream.write_all(answer.as_bytes());
+                } else if head.contains("/resolve/main/config.json ") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    );
+                } else if head.contains(&pinned_cfg) && head.contains("bytes=0-0\r\n") {
+                    let answer = format!(
+                        "HTTP/1.1 206 Partial Content\r\nx-repo-commit: {COMMIT_B}\r\netag: \"cfg-b\"\r\n\
+                         content-range: bytes 0-0/{}\r\ncontent-length: 1\r\nconnection: close\r\n\r\n{{",
+                        config_body.len()
+                    );
+                    let _ = stream.write_all(answer.as_bytes());
+                } else if head.contains(&pinned_cfg) {
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        config_body.len()
+                    );
+                    let _ = stream.write_all(answer.as_bytes());
+                    let _ = stream.write_all(config_body);
+                } else if head.contains(&pinned_pp) && head.contains("bytes=0-0\r\n") {
+                    let answer = format!(
+                        "HTTP/1.1 206 Partial Content\r\nx-repo-commit: {COMMIT_B}\r\netag: \"pp-b\"\r\n\
+                         content-range: bytes 0-0/{}\r\ncontent-length: 1\r\nconnection: close\r\n\r\n{{",
+                        pp_body.len()
+                    );
+                    let _ = stream.write_all(answer.as_bytes());
+                } else if head.contains(&pinned_pp) {
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        pp_body.len()
+                    );
+                    let _ = stream.write_all(answer.as_bytes());
+                    let _ = stream.write_all(pp_body);
+                } else if head.contains(&pinned_tekken) {
+                    fetched_tekken_bg.store(true, Ordering::SeqCst);
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        tekken_body.len()
+                    );
+                    let _ = stream.write_all(answer.as_bytes());
+                    let _ = stream.write_all(tekken_body);
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let home = tempfile::tempdir().expect("a cache directory");
+        let _env = HubEnv::set(home.path(), &endpoint);
+
+        let dir = resolve_within("mistralai/main-raced", Duration::from_secs(5))
+            .await
+            .expect("pinned commit B config.json resolves");
+        assert!(dir.ends_with(COMMIT_B), "{}", dir.display());
+        assert_eq!(std::fs::read(dir.join("config.json")).unwrap(), config_body);
+        assert_eq!(
+            std::fs::read(dir.join("preprocessor_config.json")).unwrap(),
+            pp_body
+        );
+        assert!(
+            !fetched_tekken.load(Ordering::SeqCst),
+            "tekken.json must not be fetched when pinned commit ships config.json"
+        );
+        assert!(!dir.join("tekken.json").exists());
     }
 }

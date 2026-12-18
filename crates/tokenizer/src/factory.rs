@@ -447,12 +447,14 @@ pub fn is_likely_openai_model(name: &str) -> bool {
 /// Where a loaded checkpoint's multimodal configuration comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelConfigSource {
-    /// A `config.json` lives inside a nested Hub subdirectory (not the repo
-    /// root) at the pinned commit `revision`. Lazy multimodal loading must
-    /// resolve `config.json` and processor configs from `subdir` at `revision`.
-    PinnedHubSubdir { revision: String, subdir: String },
-    /// A `config.json` applies locally or at the Hub repository root; standard
-    /// resolution loads it with precedence over `tekken.json`.
+    /// A Hub checkpoint ships `config.json` at `subdir` (`""` for the
+    /// repository root, or a nested subdirectory such as `"tokenizer"`) at the
+    /// pinned commit `revision`. Lazy multimodal loading must resolve
+    /// `config.json` and processor configs from `subdir` at `revision`.
+    PinnedHubConfig { revision: String, subdir: String },
+    /// A local `config.json` applies (or a Hub `config.json` without a hex
+    /// commit SHA); standard resolution loads it with precedence over
+    /// `tekken.json`.
     ConfigJson,
     /// No `config.json` applies (neither adjacent nor at the Hub root), and the
     /// tokenizer was opened from this exact Tekken file: derive multimodal
@@ -504,14 +506,17 @@ pub async fn create_tokenizer_async_with_chat_template(
     model_name_or_path: &str,
     chat_template_path: Option<&str>,
 ) -> Result<Arc<dyn traits::Tokenizer>> {
-    create_tokenizer_async_with_chat_template_and_dir(model_name_or_path, chat_template_path)
-        .await
-        .map(|loaded| loaded.tokenizer)
+    create_tokenizer_async_with_chat_template_and_config_source(
+        model_name_or_path,
+        chat_template_path,
+    )
+    .await
+    .map(|loaded| loaded.tokenizer)
 }
 
 /// [`create_tokenizer_async_with_chat_template`], also returning where the
 /// loaded checkpoint's multimodal configuration comes from.
-pub async fn create_tokenizer_async_with_chat_template_and_dir(
+pub async fn create_tokenizer_async_with_chat_template_and_config_source(
     model_name_or_path: &str,
     chat_template_path: Option<&str>,
 ) -> Result<LoadedTokenizer> {
@@ -531,14 +536,18 @@ pub async fn create_registered_tokenizer(
     chat_template_path: Option<&str>,
     trust_remote_code: bool,
 ) -> Result<Arc<dyn traits::Tokenizer>> {
-    create_registered_tokenizer_with_dir(model_name_or_path, chat_template_path, trust_remote_code)
-        .await
-        .map(|loaded| loaded.tokenizer)
+    create_registered_tokenizer_with_config_source(
+        model_name_or_path,
+        chat_template_path,
+        trust_remote_code,
+    )
+    .await
+    .map(|loaded| loaded.tokenizer)
 }
 
 /// [`create_registered_tokenizer`], also returning where the loaded
 /// checkpoint's multimodal configuration comes from.
-pub async fn create_registered_tokenizer_with_dir(
+pub async fn create_registered_tokenizer_with_config_source(
     model_name_or_path: &str,
     chat_template_path: Option<&str>,
     trust_remote_code: bool,
@@ -637,8 +646,13 @@ async fn load_tokenizer(
                 )
                 .await;
             }
+            let valid_sha = !snapshot.revision.is_empty()
+                && snapshot
+                    .revision
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit());
             let config_source = match snapshot.config_subdir {
-                Some(subdir) if !subdir.is_empty() => ModelConfigSource::PinnedHubSubdir {
+                Some(subdir) if valid_sha => ModelConfigSource::PinnedHubConfig {
                     revision: snapshot.revision,
                     subdir,
                 },

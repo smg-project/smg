@@ -191,22 +191,26 @@ async fn snapshot_from(
         tokenizer_files.iter().map(|sib| sib.rfilename.as_str()),
         readings,
     );
-    let has_config_in = |folder: &str, disk_root: Option<&Path>| {
-        let rfilename = adjacent_rfilename(folder, "config.json");
+    let has_file_in = |folder: &str, filename: &str, disk_root: Option<&Path>| {
+        let rfilename = adjacent_rfilename(folder, filename);
         info.siblings.iter().any(|file| file.rfilename == rfilename)
             || disk_root.is_some_and(|root| cached_file(root, &rfilename).is_some())
     };
-    // Prefer a `config.json` adjacent to a nested tokenizer directory; fall
-    // back to the repository root when no adjacent config is shipped so a root
-    // model configuration is never hidden by a nested tokenizer folder.
-    let fetch_subdir = if !subdir.is_empty() && has_config_in(&subdir, cached_snapshot.as_deref()) {
-        subdir.as_str()
-    } else {
-        ""
-    };
+    // Resolve each config file independently: prefer the copy adjacent to a
+    // nested tokenizer directory, falling back to the repository root when no
+    // adjacent copy exists. That preserves `tokenizer/generation_config.json`
+    // (EOS ids read beside the vocabulary) even when `config.json` sits at the root.
     let config_files: Vec<String> = CONFIG_FILES
         .into_iter()
-        .map(|file| adjacent_rfilename(fetch_subdir, file))
+        .map(|file| {
+            let folder =
+                if !subdir.is_empty() && has_file_in(&subdir, file, cached_snapshot.as_deref()) {
+                    subdir.as_str()
+                } else {
+                    ""
+                };
+            adjacent_rfilename(folder, file)
+        })
         .collect();
 
     hold_to_bounds(
@@ -267,9 +271,9 @@ async fn snapshot_from(
 
     let root = cache_dir
         .ok_or_else(|| anyhow::anyhow!("Invalid HF cache path for model '{model_name}'"))?;
-    let config_subdir = if !subdir.is_empty() && has_config_in(&subdir, Some(&root)) {
+    let config_subdir = if !subdir.is_empty() && has_file_in(&subdir, "config.json", Some(&root)) {
         Some(subdir.clone())
-    } else if has_config_in("", Some(&root)) {
+    } else if has_file_in("", "config.json", Some(&root)) {
         Some(String::new())
     } else {
         None
@@ -1041,11 +1045,17 @@ mod tests {
             "warm cache reuses cached nested tokenizer and adjacent config"
         );
 
-        // 2. Nested tokenizer/tekken.json with root config.json (no adjacent
-        // tokenizer/config.json): falls back to root config.json on cold and
-        // warm caches instead of hiding it behind the nested tokenizer folder.
+        // 2. Nested tokenizer/tekken.json with root config.json AND adjacent
+        // tokenizer/generation_config.json (no tokenizer/config.json): falls
+        // back to root config.json while still fetching adjacent
+        // tokenizer/generation_config.json beside the vocabulary on cold cache
+        // and reusing both on warm cache.
         let (endpoint_root_cfg, root_requests) = start_hub(vec![
             ("tokenizer/tekken.json", br#"{"vocab":[]}"#),
+            (
+                "tokenizer/generation_config.json",
+                br#"{"eos_token_id":[2,36]}"#,
+            ),
             ("config.json", br#"{"model_type":"mistral3"}"#),
         ]);
         let root_cold = snapshot_from(
@@ -1068,6 +1078,11 @@ mod tests {
             "root config.json fetched at pinned commit as fallback"
         );
         assert_eq!(
+            std::fs::read_to_string(root_cold.dir.join("generation_config.json")).unwrap(),
+            r#"{"eos_token_id":[2,36]}"#,
+            "adjacent tokenizer/generation_config.json preserved beside the vocabulary"
+        );
+        assert_eq!(
             root_cold.config_subdir.as_deref(),
             Some(""),
             "cold cache falls back to root config.json"
@@ -1085,10 +1100,50 @@ mod tests {
         assert_eq!(
             root_requests.load(Ordering::SeqCst),
             before_root_warm,
-            "warm cache reuses nested tokenizer and root config"
+            "warm cache reuses nested tokenizer, adjacent generation_config and root config"
         );
 
-        // 3. Nested tokenizer/tekken.json with neither adjacent nor root
+        // 3. Size check in `hold_to_bounds` covers adjacent
+        // `tokenizer/generation_config.json` independently of root `config.json`.
+        let failing_gen = stub_hub_failing(
+            &[
+                "tokenizer/tekken.json".to_string(),
+                "tokenizer/generation_config.json".to_string(),
+                "config.json".to_string(),
+            ],
+            1,
+            Some("tokenizer/generation_config.json"),
+        );
+        let gen_cache = tempfile::tempdir().expect("a cache folder");
+        let gen_api = ApiBuilder::new()
+            .with_endpoint(failing_gen.endpoint.clone())
+            .with_cache_dir(gen_cache.path().to_path_buf())
+            .with_token(None)
+            .with_progress(false)
+            .build()
+            .expect("an API client");
+        let gen_err = snapshot_from(
+            gen_api,
+            gen_cache.path(),
+            std::path::Path::new("stub/nested-gen-size-fail"),
+            Readings::Released,
+        )
+        .await
+        .err()
+        .expect("503 on tokenizer/generation_config.json size check must refuse snapshot");
+        assert!(
+            gen_err
+                .to_string()
+                .contains("'tokenizer/generation_config.json'"),
+            "{gen_err}"
+        );
+        assert_eq!(
+            failing_gen.file_requests.load(Ordering::SeqCst),
+            0,
+            "no file fetched after failed size check"
+        );
+
+        // 4. Nested tokenizer/tekken.json with neither adjacent nor root
         // config.json (even when another unrelated subfolder has config.json):
         // config_subdir == None.
         let (endpoint_no_cfg, _) = start_hub(vec![
