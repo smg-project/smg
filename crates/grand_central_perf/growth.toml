@@ -13,7 +13,6 @@ full_pass = [
   "all-full",
   "all-overloaded",
   "has-capacity-all",
-  "pick-best-sample",
   "pick-best-with-temperature",
   "pick-count-first",
   "filter-healthy",
@@ -42,16 +41,6 @@ full_pass = [
   "list-new",
   "served",
 ]
-
-[[allow]]
-cell = "canary-half"
-issue = "#11831"
-note = "canary writes every worker record before drawing"
-
-[[allow]]
-cell = "shadow-twin"
-issue = "#11831"
-note = "shadow writes every worker record before drawing"
 
 [[allow]]
 cell = "pair"

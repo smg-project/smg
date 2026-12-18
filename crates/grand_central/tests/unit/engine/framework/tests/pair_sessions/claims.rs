@@ -54,6 +54,47 @@ fn a_claim_on_a_prefill_that_is_passed_over_moves_to_the_one_that_pairs() {
 }
 
 #[test]
+fn a_full_table_counts_a_declined_decode_fallback_once() {
+    let mut sides = two_sides(&[0, 5], &[0, 0]);
+    for side in &mut sides {
+        (side[0].pair_class, side[1].pair_class) = (7, 8);
+    }
+    let profiles = vec![least_requests_profile(), declining_decode_profile()];
+    let engine = pair_session_engine(profiles, Assignment::Delegate);
+    let keyed = pair_request(Some(7));
+    let pools = PairPools {
+        prefills: &sides[0],
+        decodes: &sides[1],
+        ..PairPools::default()
+    };
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let mut scratch = Scratch::new();
+    // Prefill takes the last slot; decode then meets a full table on both prefill targets.
+    engine.sessions.one_room_left();
+    let first = engine.decide_pair(&keyed, &pool, pools, &cx, &cx, &mut scratch);
+    let first = first.pick().expect("a pair");
+    assert_eq!(
+        first.targets.first().map(|target| target.id),
+        Some(sides[0][1].id)
+    );
+    assert_eq!(engine.sessions.turned_away(), 1);
+
+    // When every prefill target's decode declines, the shed pair still counts each side once.
+    for side in &mut sides {
+        side[1].pair_class = 7;
+    }
+    let shed_pools = PairPools {
+        prefills: &sides[0],
+        decodes: &sides[1],
+        ..PairPools::default()
+    };
+    let fresh = pair_request(Some(8));
+    let declined = engine.decide_pair(&fresh, &pool, shed_pools, &cx, &cx, &mut scratch);
+    assert!(declined.pick().is_none(), "{declined:?}");
+    assert_eq!(engine.sessions.turned_away(), 3);
+}
+
+#[test]
 fn a_pair_that_sheds_withdraws_the_claim_its_prefill_side_made() {
     let mut sides = two_sides(&[0, 5], &[0, 0]);
     for row in sides.iter_mut().flatten() {
