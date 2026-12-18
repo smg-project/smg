@@ -1023,36 +1023,13 @@ async fn controller_join_leave_and_replace_publish_manifest_and_grpc_waits_for_r
 
 #[tokio::test]
 async fn cancelled_stop_during_reap_keeps_collected_receipts() {
-    use std::{
-        future::{poll_fn, Future},
-        process,
-        task::Poll,
-    };
-
-    use tokio::{sync::oneshot, time::timeout};
+    use tokio::{sync::Notify, time::timeout};
 
     use crate::receipts::Receipt;
 
     let root = tempfile::tempdir().unwrap();
-    let held = root.path().join("worker-a.held");
-    let made = process::Command::new("mkfifo").arg(&held).status().unwrap();
-    assert!(made.success());
-
-    let (started_tx, started_rx) = oneshot::channel();
-    let (eof_tx, mut eof_rx) = oneshot::channel();
-    let fifo = held.clone();
-    let reader = thread::spawn(move || {
-        // Opening the FIFO blocks until the stand-in opens its write end; EOF fires once killed.
-        let mut pipe = fs::File::open(fifo).unwrap();
-        let _ = started_tx.send(());
-        let _ = pipe.read_to_end(&mut Vec::new());
-        let _ = eof_tx.send(());
-    });
-
     let listener = "http:7001";
-    let ops_answered = Arc::new(AtomicBool::new(false));
     let admin_dead = Arc::new(AtomicBool::new(false));
-    let server_ops = Arc::clone(&ops_answered);
     let server_dead = Arc::clone(&admin_dead);
     let (admin_addr, _) = mock_server(move |first, _| {
         if server_dead.load(Ordering::SeqCst) {
@@ -1061,14 +1038,9 @@ async fn cancelled_stop_during_reap_keeps_collected_receipts() {
         if first.starts_with("GET /admin/received/") {
             return ok(&receipts_page(2));
         }
-        server_ops.store(true, Ordering::SeqCst);
         ok(&json!({ "workers": [{ "worker": listener, "requests": 2 }] }).to_string())
     });
-    let mock = stand_in(
-        root.path(),
-        "mock",
-        &format!("exec sleep 60 > '{}'", held.display()),
-    );
+    let mock = stand_in(root.path(), "mock", "exec sleep 60");
 
     let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
     with_admin(&mut bed, "a", &admin_addr, listener);
@@ -1088,35 +1060,18 @@ async fn cancelled_stop_during_reap_keeps_collected_receipts() {
     )
     .await
     .unwrap();
-    timeout(Duration::from_secs(5), started_rx)
-        .await
-        .unwrap()
-        .unwrap();
 
-    // Drive `kill_worker` one poll at a time and drop it as soon as `start_kill`
-    // kills the stand-in while `program.wait().await` is still pending.
-    let cancelled = {
-        let mut stop = Box::pin(bed.kill_worker("a"));
-        loop {
-            match poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx))).await {
-                Poll::Ready(res) => {
-                    res.unwrap();
-                    break false;
-                }
-                Poll::Pending => {
-                    if ops_answered.load(Ordering::SeqCst)
-                        && timeout(Duration::from_millis(50), &mut eof_rx)
-                            .await
-                            .is_ok()
-                    {
-                        break true;
-                    }
-                    sleep(Duration::from_millis(1)).await;
-                }
-            }
+    // Pause `kill_worker` deterministically on entry to the reap await and drop it there.
+    let reap_entered = Arc::new(Notify::new());
+    bed.before_reap = Some(Arc::clone(&reap_entered));
+    timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            res = bed.kill_worker("a") => panic!("kill_worker finished before reap pause: {res:?}"),
+            () = reap_entered.notified() => {}
         }
-    };
-    assert!(cancelled, "expected kill_worker to pause in reap await");
+    })
+    .await
+    .unwrap();
     assert_eq!(bed.programs.len(), 1, "cancelled stop left program to reap");
 
     // Simulate the killed worker's dead admin port when run teardown collects receipts.
@@ -1137,7 +1092,6 @@ async fn cancelled_stop_during_reap_keeps_collected_receipts() {
     assert!(!bed.workers[0].alive);
 
     bed.stop().await;
-    reader.join().unwrap();
 }
 
 #[tokio::test]

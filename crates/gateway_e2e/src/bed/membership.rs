@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use reqwest::Client;
 use serde_json::{json, Value};
 use tokio::time::{sleep, timeout_at};
@@ -149,28 +149,13 @@ impl Bed {
             prior_receipts.len()
         );
         let program = worker.place.program();
-        let at = self
-            .programs
-            .iter()
-            .position(|entry| entry.name == program)
-            .ok_or_else(|| anyhow!("the bed has no running program `{program}`"))?;
-        let running = self.programs[at].try_wait()?.is_none();
-        if running {
-            self.programs[at]
-                .child
-                .start_kill()
-                .with_context(|| format!("stopping `{program}`"))?;
-        }
+        let (at, running) = self.signal_program(&program)?;
         // Commit before awaiting reap so cancelling beside an open request keeps the snapshot.
         let entry = self.worker_mut(name)?;
         entry.prior_received = total;
         entry.prior_receipts = prior_receipts;
         entry.alive = false;
-        if running {
-            self.programs[at].wait().await?;
-        }
-        self.programs.remove(at);
-        Ok(())
+        self.reap_program(at, running).await
     }
 
     async fn spawn_worker_process(&mut self, name: &str) -> Result<()> {
