@@ -46,7 +46,6 @@ impl Paid {
         self.counts != Counts::Nothing
     }
 
-    /// Whether its request's turn came starved ([`Ticket::starved`]).
     pub(super) fn starved(&self) -> bool {
         self.starved
     }
@@ -117,8 +116,7 @@ impl ChargedHere {
         self.expire(rooms, now);
     }
 
-    /// Drops the entries whose ticket the sweep would have ended, and counts each end as the
-    /// sweep does.
+    /// Drops the entries whose ticket the sweep would have ended, counting each end as it does.
     pub(super) fn expire(&mut self, rooms: &impl Rooms, now: Instant) {
         self.0.retain(|_, paid| {
             let live = now.saturating_duration_since(paid.since()) < DISPATCH_TTL;
@@ -136,7 +134,7 @@ impl ChargedHere {
 
     /// Counts as a turn the end of each entry whose admission `rooms` no longer holds at its
     /// band, as `Tickets::applied` does a ticket's on file. The entry keeps its charge and its
-    /// starved turn. An entry the sweep would have ended goes first, ended as the sweep does.
+    /// starved turn. An entry the sweep would have ended goes first ([`Self::expire`]).
     pub(super) fn applied(&mut self, rooms: &impl Rooms, now: Instant) {
         self.expire(rooms, now);
         for paid in self.0.values_mut() {
@@ -196,15 +194,15 @@ impl ChargedHere {
             .then_some((paid.under, paid.filed_under))
     }
 
-    /// The count of held blocks the dropped ticket `id` kept, as `Tickets::held_blocks` reads
-    /// a ticket on file.
+    /// The held blocks the dropped ticket `id` kept, as `Tickets::held_blocks` reads them.
     pub(super) fn held_blocks(&self, id: u64, gateway: GatewayId, model: &str) -> Option<u16> {
         let paid = self.0.get(&id)?;
         (paid.gateway == gateway && *paid.model == *model).then_some(paid.held_blocks)
     }
 
-    /// The charge of the request `asked` states, as [`Self::under`]. Its gateway's ask answers
-    /// the entry: an entry of another request ends as given up, as a ticket on file does.
+    /// Removes and returns the charge of the request `asked` states, as [`Self::under`] reads it.
+    /// An entry of another gateway stays; one of `asked.gateway` that `asked` does not match
+    /// ends as given up, as a ticket on file does.
     pub(super) fn take(
         &mut self,
         id: u64,
