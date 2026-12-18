@@ -704,6 +704,26 @@ impl Cell {
                         );
                     }
                 }
+                Step::Replace(worker) => {
+                    membership.replace(worker, &known).with_context(at)?;
+                    if let Some(held) = held_at {
+                        bail!(
+                            "{}: `replace` reads the worker's count and ends it, and the held \
+                             requests of step {held} may arrive at any time",
+                            at()
+                        );
+                    }
+                }
+                Step::Kill(kill) => {
+                    membership.kill(kill, &known).with_context(at)?;
+                    if let Some(held) = held_at {
+                        bail!(
+                            "{}: `kill` reads the worker's count and ends it, and the held \
+                             requests of step {held} may arrive at any time",
+                            at()
+                        );
+                    }
+                }
                 unbuilt => {
                     let word = format!("`{}`", unbuilt.word());
                     return Err(not_supported_yet(&word)).with_context(at);

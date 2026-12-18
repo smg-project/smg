@@ -111,6 +111,21 @@ fn a_worker_is_booked_once_it_counts_a_request_of_the_gateway() {
 }
 
 #[test]
+fn a_replaced_worker_is_booked_only_after_serving_under_its_new_registration() {
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    bed.workers[0].set_prior_before_registration(3);
+    let seen = Seen {
+        own: [("a".to_string(), 2)].into(),
+        own_before_replace: [("a".to_string(), 1)].into(),
+        ..Seen::default()
+    };
+    // 3 before replace + 1 direct send after replace = 4 total, 0 gateway requests since replace.
+    assert!(!placed_since_registration(&seen, &bed.workers[0], 3));
+    assert!(!placed_since_registration(&seen, &bed.workers[0], 4));
+    assert!(placed_since_registration(&seen, &bed.workers[0], 5));
+}
+
+#[test]
 fn only_an_admission_a_binding_names_must_show_its_holds() {
     let mut spec = gated(2, "count-only");
     spec["admissions"]["spare"] = json!({ "scheduler": { "mode": "enforce" } });

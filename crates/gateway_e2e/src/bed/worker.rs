@@ -26,14 +26,25 @@ pub struct Worker {
     pub(super) place: WorkerPlace,
     /// Whether the worker is currently listed on the gateways.
     pub(super) listed: bool,
-    /// Generation requests counted before earlier restarts of this worker.
+    pub(super) alive: bool,
+    /// Generation requests counted before earlier stops of this worker.
     pub(super) prior_received: u64,
+    pub(super) reg_prior_received: u64,
 }
 
 impl Worker {
     /// Whether the worker is currently listed on the gateways.
     pub(crate) fn is_listed(&self) -> bool {
         self.listed
+    }
+
+    pub(crate) fn prior_before_registration(&self) -> u64 {
+        self.reg_prior_received
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_prior_before_registration(&mut self, count: u64) {
+        self.reg_prior_received = count;
     }
 }
 
@@ -58,7 +69,9 @@ impl Bed {
                 listener: format!("{scheme}:{worker_port}"),
                 place: place.clone(),
                 listed: true,
+                alive: true,
                 prior_received: 0,
+                reg_prior_received: 0,
             });
         }
         self.workers.extend(started.iter().cloned());
@@ -117,8 +130,11 @@ impl Bed {
     }
 
     /// How many generation requests a worker says it received, whoever sent
-    /// them, across any restarts in this bed.
+    /// them, across any restarts or kills in this bed.
     pub async fn received(&self, client: &Client, worker: &Worker) -> Result<u64> {
+        if !worker.alive {
+            return Ok(worker.prior_received);
+        }
         let url = format!("{}/admin/ops/all", worker.admin);
         let ops = http::get_json(client, &url).await?;
         let count = rows(&ops)

@@ -15,6 +15,7 @@ use serde_json::json;
 
 use super::*;
 use crate::bed::{
+    controller::Controller,
     gateway::Gateway,
     tests::{bed_of, gateway_of, serving, with_admin, writing},
     topology::WorkerPlace,
@@ -512,4 +513,262 @@ async fn until_listed_reports_last_row_and_error_on_timeout() {
     assert_eq!(last_row(r#"{"workers":[]}"#, url), "absent");
     assert_eq!(last_row("{}", url), "unexpected `{}`");
     assert_eq!(last_row("not json", url), "unexpected `not json`");
+}
+
+#[tokio::test]
+async fn kill_preserves_received_count_and_restart_revives_stopped_worker() {
+    let root = tempfile::tempdir().unwrap();
+    let starts = root.path().join("starts");
+    let count = Arc::new(AtomicUsize::new(4));
+    let worker_addr = serving(|_| json!({}));
+    let worker_port = port_of(&worker_addr);
+    let listener = format!("http:{worker_port}");
+    let admin_count = Arc::clone(&count);
+    let admin_addr = serving(
+        move |_| json!({ "workers": [{ "worker": listener, "requests": admin_count.load(Ordering::SeqCst) }] }),
+    );
+    let admin_port = port_of(&admin_addr);
+    let worker_url = format!("http://{HOST}:{worker_port}");
+    let listed_url = worker_url.clone();
+    let gateway_addr = serving(
+        move |_| json!({ "workers": [{ "id": "wid-a", "url": listed_url, "is_healthy": true }] }),
+    );
+    let mock = stand_in(
+        root.path(),
+        "mock",
+        &format!("echo \"$*\" >> '{}'\nexec sleep 60", starts.display()),
+    );
+
+    let mut bed = bed_of(&[("a", &worker_url)]);
+    *gateway_of(&mut bed) = gateway_addr;
+    bed.dir = root.path().to_path_buf();
+    bed.paths.mock_worker = mock.clone();
+    with_admin(&mut bed, "a", &admin_addr, &format!("http:{worker_port}"));
+    bed.workers[0].place.ports = (worker_port, admin_port);
+    bed.spawn(
+        "worker-a".to_string(),
+        tokio::process::Command::new(&mock),
+        root.path(),
+    )
+    .await
+    .unwrap();
+
+    bed.kill_worker("a").await.unwrap();
+    assert!(bed.workers[0].is_listed());
+    assert!(!bed.workers[0].alive);
+    assert!(bed.programs.is_empty());
+    bed.all_alive().unwrap();
+
+    // Dead worker returns its saved count without touching the admin API.
+    count.store(99, Ordering::SeqCst);
+    let client = http::client().unwrap();
+    assert_eq!(bed.received(&client, &bed.workers[0]).await.unwrap(), 4);
+
+    count.store(2, Ordering::SeqCst);
+    bed.restart_worker("a").await.unwrap();
+    assert!(bed.workers[0].alive);
+    assert_eq!(bed.programs.len(), 1);
+    assert_eq!(bed.received(&client, &bed.workers[0]).await.unwrap(), 6);
+    bed.stop().await;
+}
+
+#[tokio::test]
+async fn replace_deregisters_restarts_and_requires_new_worker_id() {
+    let root = tempfile::tempdir().unwrap();
+    let count = Arc::new(AtomicUsize::new(3));
+    let worker_addr = serving(|_| json!({}));
+    let worker_port = port_of(&worker_addr);
+    let listener = format!("http:{worker_port}");
+    let admin_count = Arc::clone(&count);
+    let admin_addr = serving(
+        move |_| json!({ "workers": [{ "worker": listener, "requests": admin_count.load(Ordering::SeqCst) }] }),
+    );
+    let admin_port = port_of(&admin_addr);
+    let worker_url = format!("http://{HOST}:{worker_port}");
+
+    let phase = Arc::new(AtomicUsize::new(0));
+    let gw_phase = Arc::clone(&phase);
+    let gw_url = worker_url.clone();
+    let (gateway_addr, requests) = mock_server(move |first, body| {
+        if first.starts_with("DELETE /workers/wid-1 ") {
+            gw_phase.store(1, Ordering::SeqCst);
+            return "HTTP/1.1 202 Accepted\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
+                .to_string();
+        }
+        if first.starts_with("POST /workers ") {
+            let parsed: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(parsed["url"], gw_url);
+            gw_phase.store(2, Ordering::SeqCst);
+            return "HTTP/1.1 202 Accepted\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
+                .to_string();
+        }
+        if first.starts_with("GET /workers ") {
+            return match gw_phase.load(Ordering::SeqCst) {
+                0 => ok(&json!({
+                    "workers": [{ "id": "wid-1", "url": gw_url, "is_healthy": true }]
+                })
+                .to_string()),
+                1 => ok(&json!({ "workers": [] }).to_string()),
+                // First post-replace poll still shows the old id; replace must keep waiting.
+                2 => {
+                    gw_phase.store(3, Ordering::SeqCst);
+                    ok(&json!({
+                        "workers": [{ "id": "wid-1", "url": gw_url, "is_healthy": true }]
+                    })
+                    .to_string())
+                }
+                _ => ok(&json!({
+                    "workers": [{ "id": "wid-2", "url": gw_url, "is_healthy": true }]
+                })
+                .to_string()),
+            };
+        }
+        "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+    });
+
+    let mock = stand_in(root.path(), "mock", "exec sleep 60");
+    let mut bed = bed_of(&[("a", &worker_url)]);
+    *gateway_of(&mut bed) = gateway_addr;
+    bed.dir = root.path().to_path_buf();
+    bed.paths.mock_worker = mock.clone();
+    with_admin(&mut bed, "a", &admin_addr, &format!("http:{worker_port}"));
+    bed.workers[0].place.ports = (worker_port, admin_port);
+    bed.spawn(
+        "worker-a".to_string(),
+        tokio::process::Command::new(&mock),
+        root.path(),
+    )
+    .await
+    .unwrap();
+
+    bed.replace_worker("a").await.unwrap();
+    assert_eq!(phase.load(Ordering::SeqCst), 3);
+    assert!(bed.workers[0].is_listed());
+    assert!(bed.workers[0].alive);
+    assert_eq!(bed.workers[0].prior_before_registration(), 3);
+    bed.stop().await;
+
+    let verbs: Vec<String> = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|line| {
+            line.split_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    assert_eq!(
+        verbs,
+        [
+            "GET /workers",
+            "DELETE /workers/wid-1",
+            "GET /workers",
+            "POST /workers",
+            "GET /workers",
+            "GET /workers",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn controller_join_leave_and_replace_publish_manifest_and_grpc_waits_for_readiness() {
+    let root = tempfile::tempdir().unwrap();
+    let worker_port = 41001;
+    let listener = format!("grpc:{worker_port}");
+    let admin_addr =
+        serving(move |_| json!({ "workers": [{ "worker": listener, "requests": 0 }] }));
+    let admin_port = port_of(&admin_addr);
+    let url_a = "grpc://127.0.0.1:41000".to_string();
+    let url_b = format!("grpc://{HOST}:{worker_port}");
+
+    let manifest_path = root.path().join("workers.json");
+    let readiness_calls = Arc::new(AtomicUsize::new(0));
+    let id_gen = Arc::new(AtomicUsize::new(1));
+    let last_b_present = Arc::new(AtomicBool::new(false));
+    let gw_manifest = manifest_path.clone();
+    let gw_readiness = Arc::clone(&readiness_calls);
+    let gw_id_gen = Arc::clone(&id_gen);
+    let gw_b_present = Arc::clone(&last_b_present);
+    let gw_url_b = url_b.clone();
+    let (gateway_addr, requests) = mock_server(move |first, _| {
+        if first.starts_with("GET /readiness ") {
+            let n = gw_readiness.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                return "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string();
+            }
+            return ok("{}");
+        }
+        if first.starts_with("GET /workers ") {
+            let text = fs::read_to_string(&gw_manifest)
+                .unwrap_or_else(|_| r#"{"workers":[]}"#.to_string());
+            let manifest: Value = serde_json::from_str(&text).unwrap();
+            let listed = manifest["workers"].as_array().cloned().unwrap_or_default();
+            let has_b = listed.iter().any(|row| row["url"] == gw_url_b);
+            if has_b && !gw_b_present.swap(true, Ordering::SeqCst) {
+                gw_id_gen.fetch_add(1, Ordering::SeqCst);
+            } else if !has_b {
+                gw_b_present.store(false, Ordering::SeqCst);
+            }
+            let b_id = format!("ctl-b-{}", gw_id_gen.load(Ordering::SeqCst));
+            let rows: Vec<Value> = listed
+                .into_iter()
+                .map(|row| {
+                    let u = row["url"].as_str().unwrap().to_string();
+                    let id = if u == gw_url_b {
+                        b_id.clone()
+                    } else {
+                        "ctl-a-1".to_string()
+                    };
+                    json!({ "id": id, "url": u, "is_healthy": true })
+                })
+                .collect();
+            return ok(&json!({ "workers": rows }).to_string());
+        }
+        "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+    });
+
+    let mut bed = bed_of(&[("a", &url_a)]);
+    *gateway_of(&mut bed) = gateway_addr;
+    bed.controller = Some(Controller {
+        name: "lead".to_string(),
+        address: "127.0.0.1:41999".to_string(),
+        metrics: "http://127.0.0.1:41998/metrics".to_string(),
+    });
+    bed.dir = root.path().to_path_buf();
+    bed.paths.mock_worker = stand_in(root.path(), "mock", "exec sleep 60");
+    bed.later = vec![WorkerPlace {
+        spec: serde_yaml::from_str("{ name: b, wire: grpc, joins: later }").unwrap(),
+        ports: (worker_port, admin_port),
+    }];
+
+    bed.join_worker("b").await.unwrap();
+    let after_join: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    assert_eq!(
+        after_join["workers"],
+        json!([{ "url": url_a }, { "url": url_b }])
+    );
+    assert!(readiness_calls.load(Ordering::SeqCst) >= 2);
+
+    bed.replace_worker("b").await.unwrap();
+    let after_replace: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    assert_eq!(
+        after_replace["workers"],
+        json!([{ "url": url_a }, { "url": url_b }])
+    );
+
+    bed.leave_worker("b").await.unwrap();
+    let after_leave: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    assert_eq!(after_leave["workers"], json!([{ "url": url_a }]));
+    bed.stop().await;
+
+    // Under a controller, the harness never POSTs or DELETEs on the gateway.
+    let seen = requests.lock().unwrap();
+    assert!(seen
+        .iter()
+        .all(|line| !line.starts_with("POST ") && !line.starts_with("DELETE ")));
 }

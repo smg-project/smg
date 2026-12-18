@@ -1167,14 +1167,14 @@ expect:
         );
         assert!(refused.contains(&said), "{later}: {refused}");
     }
-    let restarted = refusal(&text("  - restart: only"));
-    assert!(
-        restarted.contains(
-            "step 3 of the script: `restart` reads the worker's count and ends it, and the held \
+    for word in ["restart", "replace", "kill"] {
+        let refused = refusal(&text(&format!("  - {word}: only")));
+        let said = format!(
+            "step 3 of the script: `{word}` reads the worker's count and ends it, and the held \
              requests of step 1 may arrive at any time"
-        ),
-        "{restarted}"
-    );
+        );
+        assert!(refused.contains(&said), "{word}: {refused}");
+    }
     let counted = text("").replace("expect:\n", "expect:\n  - received: { only: 1 }\n");
     let refused = refusal(&counted);
     assert!(
@@ -1505,10 +1505,9 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         (step("mark: before"), "step 3 of the script: `mark`"),
         (step("pause: idle"), "step 3 of the script: `pause`"),
         (step("resume: idle"), "step 3 of the script: `resume`"),
-        (step("kill: idle"), "step 3 of the script: `kill`"),
         (
             step("kill: { process: idle, at: before-renewal }"),
-            "step 3 of the script: `kill`",
+            "step 3 of the script: `kill` at a lease point",
         ),
         (
             step("health: { worker: idle, serving: false }"),
@@ -1712,7 +1711,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         "mark",
         "pause",
         "resume",
-        "kill",
         "health",
         "reports",
         "load",
@@ -1794,7 +1792,7 @@ fn reserved_count_keys_never_name_workers_even_when_null() {
 #[test]
 fn membership_steps_and_joins_check_worker_lifecycle_and_mode() {
     let valid = "
-shows: A cell with join, restart and leave.
+shows: A cell with join, kill, restart, replace and leave.
 workers:
   - name: a
     joins: at-start
@@ -1804,7 +1802,10 @@ script:
   - send: { as: first }
   - join: b
   - send: { as: second, to: b, body: { prompt: \"${b}\" } }
+  - kill: b
   - restart: b
+  - replace: b
+  - kill: a
   - leave: a
   - send: { as: third }
 expect:
@@ -1814,6 +1815,45 @@ expect:
   - received: { a: 1, b: 1 }
 ";
     parse(valid).unwrap();
+
+    // Membership steps are accepted over gRPC and under a remote controller.
+    let valid_controller = "
+shows: Membership under controller.
+controller: { replicas: [lead] }
+workers:
+  - name: a
+  - name: b
+    joins: later
+script:
+  - join: b
+  - replace: a
+  - kill: b
+  - leave: b
+  - send: { as: s }
+expect:
+  - answers: { of: s, status: 200 }
+";
+    parse(valid_controller).unwrap();
+
+    let valid_grpc = "
+shows: Membership over gRPC.
+workers:
+  - name: a
+    wire: grpc
+  - name: b
+    wire: grpc
+    joins: later
+script:
+  - join: b
+  - replace: a
+  - kill: a
+  - restart: a
+  - leave: b
+  - send: { as: s }
+expect:
+  - answers: { of: s, status: 200 }
+";
+    parse(valid_grpc).unwrap();
 
     let cases = [
         (
@@ -1877,28 +1917,48 @@ expect:
             "step 2 of the script: the worker `b` has left",
         ),
         (
-            "shows: Later under controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }, { name: b, joins: later }]\nscript: [{ join: b }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "`workers[].joins: later` under `controller` is not supported yet",
+            "shows: Kill twice.\nworkers: [{ name: a }]\nscript: [{ kill: a }, { kill: a }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 2 of the script: the worker `a` is already stopped",
         ),
         (
-            "shows: Leave under controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }, { name: b }]\nscript: [{ leave: b }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "step 1 of the script: `leave` under `controller` is not supported yet",
+            "shows: Kill before join.\nworkers: [{ name: a }, { name: b, joins: later }]\nscript: [{ kill: b }, { join: b }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 1 of the script: the worker `b` has not joined yet",
         ),
         (
-            "shows: Restart under controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }]\nscript: [{ restart: a }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "step 1 of the script: `restart` under `controller` is not supported yet",
+            "shows: Kill gateway.\nworkers: [{ name: a }]\nscript: [{ kill: gateway }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 1 of the script: `kill` of a gateway is not supported yet",
         ),
         (
-            "shows: Later over gRPC.\nworkers: [{ name: a, wire: grpc }, { name: b, wire: grpc, joins: later }]\nscript: [{ join: b }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "`workers[].joins: later` over gRPC is not supported yet",
+            "shows: Kill controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }]\nscript: [{ kill: lead }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 1 of the script: `kill` of a controller replica is not supported yet",
         ),
         (
-            "shows: Leave over gRPC.\nworkers: [{ name: a, wire: grpc }, { name: b, wire: grpc }]\nscript: [{ leave: b }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "step 1 of the script: `leave` over gRPC is not supported yet",
+            "shows: Restart controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }]\nscript: [{ restart: lead }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 1 of the script: `restart` of a controller replica is not supported yet",
         ),
         (
-            "shows: Restart over gRPC.\nworkers: [{ name: a, wire: grpc }]\nscript: [{ restart: a }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "step 1 of the script: `restart` over gRPC is not supported yet",
+            "shows: Replace controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }]\nscript: [{ replace: lead }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 1 of the script: `replace` of a controller replica is not supported yet",
+        ),
+        (
+            "shows: Replace gateway.\nworkers: [{ name: a }]\nscript: [{ replace: gateway }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 1 of the script: `replace` of a gateway is not supported yet",
+        ),
+        (
+            "shows: Replace before join.\nworkers: [{ name: a }, { name: b, joins: later }]\nscript: [{ replace: b }, { join: b }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 1 of the script: the worker `b` has not joined yet",
+        ),
+        (
+            "shows: Replace after leave.\nworkers: [{ name: a }, { name: b }]\nscript: [{ leave: b }, { replace: b }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 2 of the script: the worker `b` has already left",
+        ),
+        (
+            "shows: State load after kill.\nworkers: [{ name: a }]\nscript: [{ kill: a }, { state_load: { worker: a, load: { num_waiting_reqs: 1 } } }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 2 of the script: the worker `a` is not running",
+        ),
+        (
+            "shows: Direct send after kill.\nworkers: [{ name: a }]\nscript: [{ kill: a }, { send: { as: s, to: a } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 2 of the script: the worker `a` is not running",
         ),
         (
             "shows: Null join.\nworkers: [{ name: a }]\nscript: [{ join: null }]\nexpect: [{ received: { a: 0 } }]",
@@ -1910,6 +1970,14 @@ expect:
         ),
         (
             "shows: Null restart.\nworkers: [{ name: a }]\nscript: [{ restart: null }]\nexpect: [{ received: { a: 0 } }]",
+            "a step is one of",
+        ),
+        (
+            "shows: Null replace.\nworkers: [{ name: a }]\nscript: [{ replace: null }]\nexpect: [{ received: { a: 0 } }]",
+            "a step is one of",
+        ),
+        (
+            "shows: Null kill.\nworkers: [{ name: a }]\nscript: [{ kill: null }]\nexpect: [{ received: { a: 0 } }]",
             "a step is one of",
         ),
     ];

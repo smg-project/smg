@@ -40,7 +40,9 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
                     ports: (0, 0),
                 },
                 listed: true,
+                alive: true,
                 prior_received: 0,
+                reg_prior_received: 0,
             })
             .collect(),
         later: Vec::new(),

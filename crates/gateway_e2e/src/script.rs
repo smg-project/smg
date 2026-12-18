@@ -16,7 +16,7 @@ use tokio::{select, task::JoinSet, time::sleep};
 
 use crate::{
     bed::Bed,
-    cell::{Cell, Step, REQUEST_NUMBER},
+    cell::{Cell, Kill, Step, REQUEST_NUMBER},
     http,
     metrics::{self, Sample},
 };
@@ -122,6 +122,9 @@ pub struct Seen {
     /// How many of the script's own requests each worker counted, by the
     /// worker's name: `received` leaves these out.
     pub own: BTreeMap<String, u64>,
+    /// Script-own requests a worker counted before its last `replace`.
+    #[serde(skip)]
+    pub own_before_replace: BTreeMap<String, u64>,
     /// The first gateway's metrics page once the script has ended.
     #[serde(skip)]
     pub metrics: Vec<Sample>,
@@ -193,6 +196,16 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
                 .await
                 .with_context(at)?,
             Step::Restart(worker) => membership::restart(worker, bed, &mut open)
+                .await
+                .with_context(at)?,
+            Step::Replace(worker) => {
+                membership::replace(worker, bed, &mut open)
+                    .await
+                    .with_context(at)?;
+                let prior_own = own.get(worker.as_str()).copied().unwrap_or(0);
+                seen.own_before_replace.insert(worker.clone(), prior_own);
+            }
+            Step::Kill(Kill::Process(worker)) => membership::kill(worker, bed, &mut open)
                 .await
                 .with_context(at)?,
             unbuilt => bail!("{}: `{}` is not supported yet", at(), unbuilt.word()),

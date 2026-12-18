@@ -11,7 +11,7 @@ use serde_json::Value;
 use tokio::{select, time::sleep};
 
 use crate::{
-    bed::Bed,
+    bed::{Bed, Worker},
     cell::{Cell, Loaded, Step},
     http,
     metrics::{self, Sample},
@@ -327,7 +327,7 @@ async fn at_rest(seen: &Seen, bed: &Bed, client: &Client) -> Result<AtRest> {
             .received(client, worker)
             .await
             .with_context(|| format!("worker `{}`'s count", worker.name))?;
-        if placed(seen, &worker.name, count) {
+        if placed_since_registration(seen, worker, count) {
             booked.push(Series {
                 gauge: BOOKED,
                 label: "worker",
@@ -377,6 +377,28 @@ impl Series {
 /// requests at rest: its count passes the script's own requests it counted.
 fn placed(seen: &Seen, worker: &str, counted: u64) -> bool {
     counted > seen.own.get(worker).copied().unwrap_or(0)
+}
+
+/// Whether the gateway placed a request on `worker`'s current registration:
+/// removal on `replace` retires the earlier registration's active-request series.
+fn placed_since_registration(seen: &Seen, worker: &Worker, counted: u64) -> bool {
+    let prior = worker.prior_before_registration();
+    let own_before = seen
+        .own_before_replace
+        .get(&worker.name)
+        .copied()
+        .unwrap_or(0);
+    if prior == 0 && own_before == 0 {
+        return placed(seen, &worker.name, counted);
+    }
+    let since = counted.saturating_sub(prior);
+    let own_since = seen
+        .own
+        .get(&worker.name)
+        .copied()
+        .unwrap_or(0)
+        .saturating_sub(own_before);
+    since > own_since
 }
 
 /// The holds the page must show: one for each bound enforcing admission.
