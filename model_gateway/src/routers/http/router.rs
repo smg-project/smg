@@ -756,9 +756,10 @@ impl Router {
     }
 
     /// The line and marker of a refusal this router answers on its own (a
-    /// `no_available_workers` 503, a `model_not_found` 404, the
-    /// `no_policy_plan_for_model` 501 of a request no plan binds): one WARN per
-    /// refusal, rate-limited, with the regular pool's state, through
+    /// `no_available_workers` 503, a `worker_overload_protection_shed` 503, a
+    /// `model_not_found` 404, the `no_policy_plan_for_model` 501 of a request
+    /// no plan binds): one WARN per refusal, rate-limited, with the regular
+    /// pool's state (or O(1) counts for sheds), through
     /// [`placement::report_refusal`]; the access log then keeps quiet about
     /// it. Every other response passes through unchanged.
     fn report_refusal(

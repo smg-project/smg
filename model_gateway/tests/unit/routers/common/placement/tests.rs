@@ -3062,16 +3062,18 @@ fn an_overload_shed_is_marked_and_throttled_under_its_own_allowance() {
     let _subscriber = test_subscriber(EventLines(tracing::Level::WARN, Arc::clone(&lines)));
     let registry = WorkerRegistry::new();
     for model in ["shed-1", "shed-2"] {
-        let worker = BasicWorkerBuilder::new(format!("http://{model}:8080"))
-            .model(ModelCard::new(model))
-            .worker_type(WorkerType::Regular)
-            .health_config(HealthCheckConfig {
-                disable_health_check: true,
-                ..Default::default()
-            })
-            .build();
-        worker.set_overloaded(true);
-        registry.register(Arc::new(worker)).unwrap();
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(format!("http://{model}:8080"))
+                .model(ModelCard::new(model))
+                .worker_type(WorkerType::Regular)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        registry.register(Arc::clone(&worker)).unwrap();
+        registry.set_worker_overloaded(&worker, true);
     }
     let site = RefusalSite {
         function: "Router::route_typed_request",
@@ -3100,10 +3102,17 @@ fn an_overload_shed_is_marked_and_throttled_under_its_own_allowance() {
         "request_id=\"req-shed\"",
         "model_id=\"shed-1\"",
         "reason=\"All workers for model 'shed-1' are overloaded\"",
+        "workers=1",
+        "overloaded=1",
+        "pool=regular 1",
         "suppressed=0",
     ] {
         assert!(line.contains(expected), "{expected} missing from {line:?}");
     }
+    assert!(
+        !line.contains("available="),
+        "overload shed must not scan pool availability: {line:?}"
+    );
     refuse("shed-1");
     assert_eq!(count(), 1, "the model's second shed is counted");
     refuse("shed-2");

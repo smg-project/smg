@@ -259,20 +259,20 @@ impl<'a> WorkerSelector<'a> {
         let shedding = self.registry.overload_shed_enabled();
         if let Some(shed) = overload::shed_if_all_overloaded(&candidates, req.model_id, shedding) {
             let pools: &[(&'static str, RoutingPool)] =
-                if req.runtime_type == Some(RuntimeType::External) {
+                if req.router.is_some() || req.runtime_type == Some(RuntimeType::External) {
                     &[("external", RoutingPool::External)]
                 } else {
                     &[("regular", RoutingPool::HttpRegular)]
                 };
-            return Some(Err(placement::report_refusal(
+            return Some(Err(placement::report_candidate_overload_shed(
                 self.registry,
                 placement::RefusalSite {
                     function: "WorkerSelector::select_worker",
                     mode: "Regular",
                     pools,
                 },
-                None,
                 req.model_id,
+                candidates.len(),
                 shed,
             )));
         }
@@ -619,6 +619,75 @@ mod tests {
             error::extract_error_code_from_response(&refused),
             "worker_overload_protection_shed"
         );
+    }
+
+    #[tokio::test]
+    async fn wildcard_overload_shed_reports_filtered_candidate_count() {
+        use crate::{
+            middleware::ReportedRefusal, observability::logging::test_support::every_line,
+        };
+
+        let registry = WorkerRegistry::new();
+        registry.set_overload_shed(true);
+        for port in [18185, 18186] {
+            let w = worker(&format!("http://127.0.0.1:{port}"), false);
+            registry.register_or_replace(Arc::clone(&w));
+            registry.set_worker_overloaded(&w, true);
+        }
+        let lines = every_line();
+
+        let refused = WorkerSelector::new(&registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "m-wildcard-shed",
+                ..Default::default()
+            })
+            .await
+            .expect_err("all overloaded wildcard workers must shed");
+
+        assert!(refused.extensions().get::<ReportedRefusal>().is_some());
+        lines.assert(|captured| {
+            let joined = captured.join("\n");
+            for expected in ["workers=2", "overloaded=2", "pool=regular 2"] {
+                if !joined.contains(expected) {
+                    return Err(format!("{expected} missing from {joined:?}"));
+                }
+            }
+            Ok(())
+        });
+    }
+
+    #[tokio::test]
+    async fn external_router_overload_shed_reports_external_pool() {
+        use crate::{
+            middleware::ReportedRefusal, observability::logging::test_support::every_line,
+        };
+
+        let registry = WorkerRegistry::new();
+        registry.set_overload_shed(true);
+        let w = provider_worker("http://127.0.0.1:18187", "openai", "gpt-4o-shed");
+        registry.register_or_replace(Arc::clone(&w));
+        registry.set_worker_overloaded(&w, true);
+        let lines = every_line();
+
+        let refused = WorkerSelector::new(&registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "gpt-4o-shed",
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await
+            .expect_err("overloaded external worker must shed");
+
+        assert!(refused.extensions().get::<ReportedRefusal>().is_some());
+        lines.assert(|captured| {
+            let joined = captured.join("\n");
+            for expected in ["workers=1", "overloaded=1", "pool=external 1"] {
+                if !joined.contains(expected) {
+                    return Err(format!("{expected} missing from {joined:?}"));
+                }
+            }
+            Ok(())
+        });
     }
 
     /// One of the five production joins, on a worker registered with a

@@ -163,6 +163,8 @@ async fn a_policy_refusal_with_a_server_error_status_is_logged_as_a_refusal() {
         response.extensions_mut().insert(ReportedRefusal);
         response
     };
+    let unreported_shed =
+        || async { service_unavailable(WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE, "overloaded") };
     let worker_shed = || async {
         let mut response =
             service_unavailable(WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE, "overloaded");
@@ -181,6 +183,7 @@ async fn a_policy_refusal_with_a_server_error_status_is_logged_as_a_refusal() {
         )
         .route("/worker_hold_full", get(worker_hold_full))
         .route("/reported_shed", get(reported_shed))
+        .route("/unreported_shed", get(unreported_shed))
         .route("/worker_shed", get(worker_shed))
         .route(
             "/relayed_preempted",
@@ -222,6 +225,12 @@ async fn a_policy_refusal_with_a_server_error_status_is_logged_as_a_refusal() {
         ("/rate_limited", client_error, false, None),
         ("/reported", reported, true, None),
         ("/reported_shed", reported, false, None),
+        (
+            "/unreported_shed",
+            refused,
+            false,
+            Some(WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE),
+        ),
         ("/worker_shed", failed, true, None),
     ] {
         let lines = ResponseLines::default();

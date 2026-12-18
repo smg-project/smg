@@ -735,9 +735,10 @@ impl PDRouter {
     }
 
     /// The line and marker of a refusal this router answers on its own (the
-    /// `no_available_workers` 503 of a role that is down, the
-    /// `no_policy_plan_for_model` 501 of a request no plan binds): one WARN
-    /// per refusal, rate-limited, with both roles' state, through
+    /// `no_available_workers` 503 of a role that is down, a
+    /// `worker_overload_protection_shed` 503, the `no_policy_plan_for_model`
+    /// 501 of a request no plan binds): one WARN per refusal, rate-limited,
+    /// with both roles' state (or O(1) counts for sheds), through
     /// [`placement::report_refusal`]; the access log then keeps quiet about
     /// it. Every other response passes through unchanged. `function` is the
     /// site that answers the refusal, as the line names it.
@@ -4037,8 +4038,14 @@ impl RouterTrait for PDRouter {
             // an all-vetoed fleet fails the probe, exactly as an all-circuit-
             // broken one already did.
             Err(failure) => match Self::pair_failure(*failure) {
-                PdSelectionFailure::Shed(refusal)
-                | PdSelectionFailure::NoPlanBound(refusal)
+                PdSelectionFailure::Shed(refusal) => {
+                    return self.report_refusal(
+                        "PDRouter::health_generate",
+                        UNKNOWN_MODEL_ID,
+                        refusal,
+                    );
+                }
+                PdSelectionFailure::NoPlanBound(refusal)
                 | PdSelectionFailure::DecisionFailed(refusal)
                 | PdSelectionFailure::Refused(refusal) => {
                     return refusal;
@@ -13825,6 +13832,47 @@ mod tests {
             placement::DECISION_FAILED_CODE
         );
         assert!(refused.headers().get(RETRY_AFTER).is_none());
+    }
+
+    #[tokio::test]
+    async fn the_deep_probe_marks_an_overload_shed_as_reported() {
+        let router = create_test_pd_router();
+        router.worker_registry.set_overload_shed(true);
+        let prefill: Arc<dyn Worker> = Arc::from(create_test_worker(
+            "http://127.0.0.1:18190".to_string(),
+            WorkerType::Prefill,
+            true,
+        ));
+        let decode: Arc<dyn Worker> = Arc::from(create_test_worker(
+            "http://127.0.0.1:18191".to_string(),
+            WorkerType::Decode,
+            true,
+        ));
+        router
+            .worker_registry
+            .register(Arc::clone(&prefill))
+            .unwrap();
+        router
+            .worker_registry
+            .register(Arc::clone(&decode))
+            .unwrap();
+        router.worker_registry.set_worker_overloaded(&prefill, true);
+        router.worker_registry.set_worker_overloaded(&decode, true);
+
+        let request = Request::builder().body(Body::empty()).unwrap();
+        let refused = tokio::time::timeout(ROUND_TRIP_GUARD, router.health_generate(request))
+            .await
+            .expect("the probe answers");
+
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error::extract_error_code_from_response(&refused),
+            overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
+        );
+        assert!(
+            refused.extensions().get::<ReportedRefusal>().is_some(),
+            "health_generate overload shed must be marked reported"
+        );
     }
 
     /// A refusal this router answers on its own (no prefill/decode pair to
