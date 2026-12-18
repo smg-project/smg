@@ -1196,6 +1196,9 @@ async fn read_body_bytes(mut body: Body) -> Result<Bytes, JsonRejection> {
         }
     })
     .await;
+    // Dropped where axum's `collect` dropped it: the gateway counts upload
+    // wait until the body is dropped, and the copy below is its own work.
+    drop(body);
 
     if let Err(err) = read {
         return Box::pin(body_error_rejection(err)).await;
@@ -3896,10 +3899,12 @@ mod tests {
     /// A body that crosses `DefaultBodyLimit` produces the exact 413 response
     /// produced by axum's `Bytes::from_request` on single- and multi-frame
     /// inputs, both with a single limit layer and with a stacked inner limit
-    /// (`with_limited_body`, matching the gateway's `RequestBodyLimit`).
+    /// (`with_limited_body`, matching the gateway's `RequestBodyLimit`), under
+    /// both content-type branches of `ValidatedJson`, each of which applies
+    /// the limit itself.
     #[tokio::test]
     async fn read_body_bytes_over_limit_matches_bytes_from_request_413() {
-        let make_over_limit = |multi: bool, stacked: bool| {
+        let make_over_limit = |content_type: &'static str, multi: bool, stacked: bool| {
             let body = if multi {
                 Body::new(ScriptedBody(
                     [
@@ -3913,7 +3918,7 @@ mod tests {
             };
             let mut req = Request::builder()
                 .method("POST")
-                .header(CONTENT_TYPE, "application/json")
+                .header(CONTENT_TYPE, content_type)
                 .body(body)
                 .unwrap_or_default();
             axum::extract::DefaultBodyLimit::max(8).apply(&mut req);
@@ -3924,26 +3929,30 @@ mod tests {
             }
         };
 
-        for multi in [false, true] {
-            for stacked in [false, true] {
-                let Err(stock_err) =
-                    Bytes::from_request(make_over_limit(multi, stacked), &()).await
-                else {
-                    panic!("axum Bytes rejects over-limit body");
-                };
-                let expected = rejection_status_and_body(json_rejection(stock_err.into())).await;
+        for content_type in ["application/json", "application/vnd.api+json"] {
+            for multi in [false, true] {
+                for stacked in [false, true] {
+                    let Err(stock_err) =
+                        Bytes::from_request(make_over_limit(content_type, multi, stacked), &())
+                            .await
+                    else {
+                        panic!("axum Bytes rejects over-limit body");
+                    };
+                    let expected =
+                        rejection_status_and_body(json_rejection(stock_err.into())).await;
 
-                let Err(refused) = ValidatedJson::<TestRequest>::from_request(
-                    make_over_limit(multi, stacked),
-                    &(),
-                )
-                .await
-                else {
-                    panic!("ValidatedJson rejects over-limit body");
-                };
-                let actual = rejection_status_and_body(refused).await;
-                assert_eq!(actual.0, StatusCode::PAYLOAD_TOO_LARGE);
-                assert_eq!(actual, expected);
+                    let Err(refused) = ValidatedJson::<TestRequest>::from_request(
+                        make_over_limit(content_type, multi, stacked),
+                        &(),
+                    )
+                    .await
+                    else {
+                        panic!("ValidatedJson rejects over-limit body under {content_type}");
+                    };
+                    let actual = rejection_status_and_body(refused).await;
+                    assert_eq!(actual.0, StatusCode::PAYLOAD_TOO_LARGE, "{content_type}");
+                    assert_eq!(actual, expected, "{content_type}");
+                }
             }
         }
     }
