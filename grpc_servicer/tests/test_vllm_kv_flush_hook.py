@@ -1,4 +1,4 @@
-"""Engine-free tests for the vLLM EngineCore KV-cache flush publishing hook."""
+"""Tests for the vLLM EngineCore KV-cache flush publishing hook."""
 
 from __future__ import annotations
 
@@ -106,6 +106,7 @@ class _FakeScheduler:
         self.kv_event_publisher = _FakePublisher()
         self.connector = connector
         self._publish_on_reset = publish_on_reset
+        self.reset_calls: list[tuple[bool, bool]] = []
 
     def step_store(self, block_hash: int) -> None:
         self.kv_cache_manager.block_pool.store(block_hash)
@@ -120,6 +121,7 @@ class _FakeScheduler:
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False
     ) -> bool:
+        self.reset_calls.append((reset_running_requests, reset_connector))
         reset_successful = self.kv_cache_manager.reset_prefix_cache()
         if reset_connector and self.connector is not None:
             reset_successful = self.connector.reset_cache() and reset_successful
@@ -131,11 +133,14 @@ class _FakeScheduler:
 
 
 class _FakeConnector:
-    def __init__(self) -> None:
+    def __init__(self, *, reset_event: _KVCacheEvent | None = None) -> None:
         self.events: list[_KVCacheEvent] = []
+        self._reset_event: _KVCacheEvent = (
+            _AllBlocksCleared() if reset_event is None else reset_event
+        )
 
     def reset_cache(self) -> bool:
-        self.events.append(_AllBlocksCleared())
+        self.events.append(self._reset_event)
         return True
 
     def take_events(self) -> list[_KVCacheEvent]:
@@ -234,7 +239,8 @@ def test_reset_prefix_cache_publishes_all_blocks_cleared_in_sequence(
     scheduler.step_store(100)
     assert [seq for seq, _ in publisher.published] == [0]
 
-    assert engine.reset_prefix_cache() is True
+    assert engine.reset_prefix_cache(False, False) is True
+    assert scheduler.reset_calls == [(False, False)]
     # The clear must be published right away, without waiting for another step.
     assert len(publisher.published) == 2
     assert publisher.published[1][0] == 1
@@ -324,9 +330,7 @@ def test_register_is_idempotent_on_engine_core(monkeypatch: pytest.MonkeyPatch) 
     assert len(scheduler.kv_event_publisher.published) == 1
 
 
-def test_deferred_import_wraps_engine_core_without_eager_import(tmp_path: Path) -> None:
-    """plugin.register() before vllm.v1.engine.core is imported does not import
-    EngineCore eagerly, and still wraps it once vllm.v1.engine.core loads."""
+def _write_fake_vllm_tree(tmp_path: Path, *, core_prefix: str = "") -> None:
     for rel in (
         "vllm",
         "vllm/utils",
@@ -347,12 +351,19 @@ def test_deferred_import_wraps_engine_core_without_eager_import(tmp_path: Path) 
         "        self.events = events\n"
     )
     (tmp_path / "vllm/v1/engine/core.py").write_text(
+        f"{core_prefix}"
         "class EngineCore:\n"
         "    def __init__(self, scheduler):\n"
         "        self.scheduler = scheduler\n"
         "    def reset_prefix_cache(self, reset_running_requests=False, reset_connector=False):\n"
         "        return self.scheduler.reset_prefix_cache(reset_running_requests, reset_connector)\n"
     )
+
+
+def test_deferred_import_wraps_engine_core_without_eager_import(tmp_path: Path) -> None:
+    """plugin.register() before vllm.v1.engine.core is imported does not import
+    EngineCore eagerly, and still wraps it once vllm.v1.engine.core loads."""
+    _write_fake_vllm_tree(tmp_path)
     script = (
         "import sys\n"
         f"sys.path.insert(0, {str(tmp_path)!r})\n"
@@ -373,7 +384,7 @@ def test_deferred_import_wraps_engine_core_without_eager_import(tmp_path: Path) 
         "        self.kv_event_publisher = Pub()\n"
         "        self.connector = None\n"
         "    def reset_prefix_cache(self, *_): return self.kv_cache_manager.reset_prefix_cache()\n"
-        "assert EngineCore(Sched()).reset_prefix_cache() is True\n"
+        "assert EngineCore(Sched()).reset_prefix_cache(False, False) is True\n"
         "assert published == [['CLEAR']], published\n"
         "print('OK')\n"
     )
@@ -383,6 +394,164 @@ def test_deferred_import_wraps_engine_core_without_eager_import(tmp_path: Path) 
     )
     assert out.returncode == 0, out.stderr[-1200:]
     assert out.stdout.strip() == "OK"
+
+
+def test_mid_import_registration_binds_after_engine_core_finishes_loading(tmp_path: Path) -> None:
+    """First plugin.register() during an in-progress EngineCore import still binds once
+    the module finishes initializing."""
+    _write_fake_vllm_tree(
+        tmp_path,
+        core_prefix="from smg_grpc_servicer.vllm import plugin\nplugin.register()\n",
+    )
+    script = (
+        "import sys, types\n"
+        f"sys.path.insert(0, {str(tmp_path)!r})\n"
+        "from vllm.v1.engine.core import EngineCore\n"
+        "assert type(sys.modules['vllm.v1.engine.core']) is types.ModuleType\n"
+        "published = []\n"
+        "class Mgr:\n"
+        "    def __init__(self): self.q = []\n"
+        "    def reset_prefix_cache(self): self.q.append('CLEAR'); return True\n"
+        "    def take_events(self): ev, self.q = self.q, []; return ev\n"
+        "class Pub:\n"
+        "    def publish(self, batch): published.append(batch.events)\n"
+        "class Sched:\n"
+        "    def __init__(self):\n"
+        "        self.kv_cache_manager = Mgr()\n"
+        "        self.kv_event_publisher = Pub()\n"
+        "        self.connector = None\n"
+        "    def reset_prefix_cache(self, *_): return self.kv_cache_manager.reset_prefix_cache()\n"
+        "assert EngineCore(Sched()).reset_prefix_cache(False, False) is True\n"
+        "assert published == [['CLEAR']], published\n"
+        "print('OK')\n"
+    )
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+    out = subprocess.run(
+        [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=60
+    )
+    assert out.returncode == 0, out.stderr[-1200:]
+    assert out.stdout.strip() == "OK"
+
+
+def test_connector_failure_preserves_reset_result_and_queued_clear(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A raising connector.take_events() must neither fail reset_prefix_cache nor drop
+    the queued AllBlocksCleared event before the next scheduler step."""
+    _, engine_core_cls = _install_fake_vllm(monkeypatch)
+    assert engine_core_cls is not None
+    plugin.register()
+
+    class _FlakyConnector(_FakeConnector):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_next = True
+
+        def take_events(self) -> list[_KVCacheEvent]:
+            if self.fail_next:
+                self.fail_next = False
+                raise RuntimeError("connector failed")
+            return super().take_events()
+
+    connector = _FlakyConnector()
+    scheduler = _FakeScheduler(connector=connector)
+    scheduler.kv_cache_manager.block_pool.store(100)
+    engine = engine_core_cls(scheduler)
+
+    with caplog.at_level(logging.WARNING, logger="smg_grpc_servicer"):
+        assert engine.reset_prefix_cache(False, False) is True
+
+    assert any(r.levelno == logging.WARNING for r in caplog.records)
+    assert scheduler.kv_event_publisher.published == []
+    assert scheduler.kv_cache_manager.block_pool.kv_event_queue == [
+        _BlockStored(block_hashes=[100]),
+        _AllBlocksCleared(),
+    ]
+
+    scheduler.step_store(200)
+    assert [(seq, batch.events) for seq, batch in scheduler.kv_event_publisher.published] == [
+        (
+            0,
+            [
+                _BlockStored(block_hashes=[100]),
+                _AllBlocksCleared(),
+                _BlockStored(block_hashes=[200]),
+            ],
+        )
+    ]
+
+
+def test_publisher_failure_restores_unsent_events_in_order_and_preserves_reset_result(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A raising publisher restores drained events in original order and keeps True."""
+    _, engine_core_cls = _install_fake_vllm(monkeypatch)
+    assert engine_core_cls is not None
+    plugin.register()
+
+    connector_event = _BlockStored(block_hashes=[999])
+    connector = _FakeConnector(reset_event=connector_event)
+    scheduler = _FakeScheduler(connector=connector)
+    scheduler.kv_cache_manager.block_pool.store(100)
+    original_publish = scheduler.kv_event_publisher.publish
+    failed_once = False
+
+    def flaky_publish(events: _KVEventBatch) -> None:
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            raise RuntimeError("publisher closed")
+        original_publish(events)
+
+    scheduler.kv_event_publisher.publish = flaky_publish  # type: ignore[method-assign]
+    engine = engine_core_cls(scheduler)
+
+    with caplog.at_level(logging.WARNING, logger="smg_grpc_servicer"):
+        assert engine.reset_prefix_cache(False, True) is True
+
+    assert any(r.levelno == logging.WARNING for r in caplog.records)
+    assert scheduler.kv_event_publisher.published == []
+    assert scheduler.kv_cache_manager.block_pool.kv_event_queue == [
+        _BlockStored(block_hashes=[100]),
+        _AllBlocksCleared(),
+        connector_event,
+    ]
+
+    scheduler.step_store(200)
+    assert [(seq, batch.events) for seq, batch in scheduler.kv_event_publisher.published] == [
+        (
+            0,
+            [
+                _BlockStored(block_hashes=[100]),
+                _AllBlocksCleared(),
+                connector_event,
+                _BlockStored(block_hashes=[200]),
+            ],
+        )
+    ]
+
+
+def test_hook_binds_the_installed_vllm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Engine-gated check: the hook binds real vLLM's EngineCore and KV event internals."""
+    core = pytest.importorskip("vllm.v1.engine.core")
+    kv_events = pytest.importorskip("vllm.distributed.kv_events")
+    kv_mgr = pytest.importorskip("vllm.v1.core.kv_cache_manager")
+
+    original = getattr(
+        core.EngineCore.reset_prefix_cache,
+        "__wrapped__",
+        core.EngineCore.reset_prefix_cache,
+    )
+    monkeypatch.setattr(core.EngineCore, "reset_prefix_cache", original)
+    assert plugin.install_kv_flush_hook() is True
+    for cls in (core.EngineCore, core.EngineCoreProc, core.DPEngineCoreProc):
+        assert getattr(cls.reset_prefix_cache, "_smg_kv_flush_hook", False), cls
+    batch = kv_events.KVEventBatch(ts=0.0, events=[kv_events.AllBlocksCleared()])
+    assert len(batch.events) == 1
+    assert plugin._accepts_call(kv_mgr.KVCacheManager.take_events, None)
+    assert plugin._accepts_call(kv_events.ZmqEventPublisher.publish, None, batch)
 
 
 @pytest.mark.parametrize(

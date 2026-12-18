@@ -21,8 +21,9 @@ and the stock ``python -m vllm.entrypoints.grpc_server`` launcher's, which
 defines none of its own (its process's ``__main__`` is the launcher module).
 Their parsed values are carried into the environment as well, for a launcher
 that builds the servicer without its namespace. Parsers of other commands
-are untouched. A ``VLLM_PLUGINS`` setting that leaves this plugin out only
-removes the flags; the environment variables work regardless.
+are untouched. A ``VLLM_PLUGINS`` setting that leaves this plugin out removes
+the flags (the environment variables work regardless) and skips the
+``EngineCore.reset_prefix_cache`` KV-flush hook.
 
 The parse step is also where a launch that builds an engine for gRPC gets
 its CUDA-graph capture cap derived from the admission step when the operator
@@ -253,6 +254,22 @@ def _resolve_kv_event_batch() -> Any | None:
     return batch_cls
 
 
+def _restore_kv_events(kv_cache_manager: Any, events: list[Any], *, prepend: bool = True) -> bool:
+    if not events:
+        return True
+    block_pool = getattr(kv_cache_manager, "block_pool", None)
+    if block_pool is None or not getattr(block_pool, "enable_kv_cache_events", True):
+        return False
+    queue = getattr(block_pool, "kv_event_queue", None)
+    if not isinstance(queue, list):
+        return False
+    if prepend:
+        queue[:0] = events
+    else:
+        queue.extend(events)
+    return True
+
+
 def _publish_pending_kv_events(engine_core: Any, batch_cls: Any) -> None:
     # Validate every internal before draining so an incompatible vLLM leaves the
     # queued events untouched for the next scheduler step.
@@ -278,17 +295,44 @@ def _publish_pending_kv_events(engine_core: Any, batch_cls: Any) -> None:
             _log_flush_fallback_once("scheduler.connector.take_events() is unavailable")
             return
 
-    raw_events: Any = take_events()
-    events = list(raw_events) if raw_events else []
-    if take_connector_events is not None:
-        connector_events: Any = take_connector_events()
-        if connector_events:
-            events.extend(connector_events)
-    if events:
+    connector_events: list[Any] = []
+    manager_events: list[Any] = []
+    manager_drained = False
+    try:
+        # Drain the connector before the block pool so a connector error leaves
+        # the manager queue untouched even without block_pool.kv_event_queue.
+        if take_connector_events is not None:
+            raw_connector_events: Any = take_connector_events()
+            if raw_connector_events:
+                connector_events = list(raw_connector_events)
+        raw_events: Any = take_events()
+        manager_drained = True
+        if raw_events:
+            manager_events = list(raw_events)
+        events = [*manager_events, *connector_events]
+        if not events:
+            return
         publish(batch_cls(ts=time.time(), events=events))
+    except Exception:
+        unsent = [*manager_events, *connector_events]
+        restored = _restore_kv_events(kv_cache_manager, unsent, prepend=manager_drained)
+        attach_vllm_logging()
+        if not unsent:
+            detail = "before draining"
+        elif restored:
+            detail = f"restored {len(unsent)} pending event(s)"
+        else:
+            detail = f"could not restore {len(unsent)} pending event(s)"
+        logger.warning(
+            "vLLM KV flush event publishing failed (%s); keeping reset_prefix_cache result",
+            detail,
+            exc_info=True,
+        )
 
 
 def _wrap_engine_core_module(module: types.ModuleType) -> bool:
+    if type(module) is _PendingEngineCoreModule:
+        object.__setattr__(module, "__class__", types.ModuleType)
     engine_core = getattr(module, "EngineCore", None)
     if not isinstance(engine_core, type):
         _log_flush_fallback_once(f"{_ENGINE_CORE_MODULE}.EngineCore is missing")
@@ -352,17 +396,31 @@ class _EngineCoreFinder(importlib.abc.MetaPathFinder):
         return None
 
 
+class _PendingEngineCoreModule(types.ModuleType):
+    """One-shot wrapper for ``vllm.v1.engine.core`` when registered mid-import."""
+
+    def __getattribute__(self, name: str) -> Any:
+        if name not in ("__dict__", "__class__", "__spec__"):
+            spec = object.__getattribute__(self, "__dict__").get("__spec__")
+            if not getattr(spec, "_initializing", False):
+                _wrap_engine_core_module(self)
+        return types.ModuleType.__getattribute__(self, name)
+
+
 def install_kv_flush_hook() -> bool:
     """Wrap ``EngineCore.reset_prefix_cache`` to publish pending KV events on
-    ``True``: wraps now if ``vllm.v1.engine.core`` is loaded, and installs a
-    meta-path hook for deferred imports so forked children inherit it without
-    eagerly importing engine core on CLI invocations."""
+    ``True``: wraps now if ``vllm.v1.engine.core`` is loaded, arranges a
+    one-shot post-import wrap if it is mid-import, and installs a meta-path
+    hook for deferred imports so forked children inherit it without eagerly
+    importing engine core on CLI invocations."""
     if not any(isinstance(finder, _EngineCoreFinder) for finder in sys.meta_path):
         sys.meta_path.insert(0, _EngineCoreFinder())
     module = sys.modules.get(_ENGINE_CORE_MODULE)
     if module is None:
         return False
     if getattr(getattr(module, "__spec__", None), "_initializing", False):
+        if type(module) is types.ModuleType:
+            module.__class__ = _PendingEngineCoreModule
         return False
     return _wrap_engine_core_module(module)
 
