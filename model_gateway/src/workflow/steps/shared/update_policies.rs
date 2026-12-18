@@ -102,19 +102,20 @@ async fn reconcile_kv_stream(
     monitor.reconcile_worker(worker, kind).await;
 }
 
-/// Reconcile `workers`' KV/load streams with the active policy, retiring
-/// obsolete event streams before opening new ones so a policy shift between
-/// sides of a model does not transiently exhaust its KV-index cap.
+/// Reconcile registered workers' KV/load streams with the active policy,
+/// retiring obsolete event streams before opening new ones so a policy shift
+/// between sides of a model does not transiently exhaust its KV-index cap.
 pub(crate) async fn reconcile_kv_streams(
     policies: &PolicyRegistry,
+    workers: &WorkerRegistry,
     monitor: &KvEventMonitor,
     worker_monitor: Option<&WorkerMonitor>,
-    workers: Vec<Arc<dyn Worker>>,
 ) {
     loop {
         let generation = policies.spec_generation();
+        let snapshot = workers.get_all();
         let mut opens_events = Vec::new();
-        for worker in &workers {
+        for worker in &snapshot {
             if policies.spec_generation() != generation {
                 break;
             }
@@ -171,13 +172,7 @@ pub(crate) fn spawn_spec_stream_reconciler(
                 break;
             };
             let worker_monitor = worker_monitor.as_ref().and_then(Weak::upgrade);
-            reconcile_kv_streams(
-                &policies,
-                &monitor,
-                worker_monitor.as_deref(),
-                workers.get_all(),
-            )
-            .await;
+            reconcile_kv_streams(&policies, &workers, &monitor, worker_monitor.as_deref()).await;
         }
     });
 }

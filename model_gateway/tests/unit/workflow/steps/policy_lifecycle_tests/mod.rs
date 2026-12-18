@@ -1601,8 +1601,10 @@ async fn recovery_retires_a_mesh_worker_removed_during_retire_unheld() {
     use crate::{config::PolicyConfig, workflow::worker_events::spawn_worker_event_reactions};
 
     const MODEL: &str = "qwen3";
-    const RETIRING_COUNT: usize = 8;
-    const VICTIM_COUNT: usize = 32;
+    // `retire_unheld` walks sorted URLs, so `VICTIM_URL` is checked and spared
+    // deterministically before `BLOCKER_URL` pauses on `SINK_REMOVAL_PERMITS`.
+    const VICTIM_URL: &str = "grpc://127.0.0.1:4000";
+    const BLOCKER_URL: &str = "grpc://127.0.0.1:4001";
     let config = RouterConfig::builder()
         .policy(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096))
         .disable_tokenizer_autoload(true)
@@ -1642,23 +1644,7 @@ async fn recovery_retires_a_mesh_worker_removed_during_retire_unheld() {
             });
     };
 
-    let retiring: Vec<(String, String)> = (0..RETIRING_COUNT)
-        .map(|i| {
-            (
-                format!("peer-retire-{i}"),
-                format!("grpc://127.0.0.1:{}", 4000 + i),
-            )
-        })
-        .collect();
-    let victims: Vec<(String, String)> = (0..VICTIM_COUNT)
-        .map(|i| {
-            (
-                format!("peer-victim-{i}"),
-                format!("grpc://127.0.0.1:{}", 4100 + i),
-            )
-        })
-        .collect();
-    for (id, url) in retiring.iter().chain(victims.iter()) {
+    for (id, url) in [("peer-victim", VICTIM_URL), ("peer-blocker", BLOCKER_URL)] {
         import(id, url);
         let worker = app_context
             .worker_registry
@@ -1668,60 +1654,63 @@ async fn recovery_retires_a_mesh_worker_removed_during_retire_unheld() {
             .on_worker_added(&worker, SubscriptionKind::Events)
             .await;
     }
-    // Remove the retiring set before starting `spawn_worker_event_reactions` so
-    // the initial `event = None` recovery enters `retire_unheld` with an empty
-    // broadcast buffer (subsequent victim removals will not overflow it).
-    for (id, _) in &retiring {
-        app_context
-            .worker_registry
-            .remove_remote(&WorkerId::from_string(id.clone()))
-            .expect("retiring worker removed");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !monitor.get_indexer(MODEL).is_some_and(|idx| {
+        idx.worker_id(VICTIM_URL).is_some() && idx.worker_id(BLOCKER_URL).is_some()
+    }) && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    let indexer = monitor.get_indexer(MODEL).expect("model indexer exists");
+    assert!(indexer.worker_id(VICTIM_URL).is_some());
+    assert!(indexer.worker_id(BLOCKER_URL).is_some());
+
+    // Pause `retire_unheld` on `BLOCKER_URL` after it has spared `VICTIM_URL`.
+    let permits = SINK_REMOVAL_PERMITS
+        .acquire_many(MAX_CONCURRENT_SINK_REMOVALS as u32)
+        .await
+        .expect("sink-removal semaphore open");
+    app_context
+        .worker_registry
+        .remove_remote(&WorkerId::from_string("peer-blocker".to_string()))
+        .expect("blocker worker removed");
 
     spawn_worker_event_reactions(&app_context);
 
-    // Wait until `retire_unheld` is partway through the retiring set (having
-    // already checked and spared roughly half of the victims), then remove all
-    // victims while `retire_unheld` is still running.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let mut started = 0usize;
-        for (_, url) in &retiring {
-            if monitor.slot_ids(url).await.0.is_none() {
-                started += 1;
-            }
-        }
-        if started >= RETIRING_COUNT / 2 || tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        tokio::task::yield_now().await;
+    while monitor.slot_ids(BLOCKER_URL).await.1.is_none() && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    for (id, _) in &victims {
-        app_context
-            .worker_registry
-            .remove_remote(&WorkerId::from_string(id.clone()))
-            .expect("victim worker removed");
-    }
+    assert!(
+        monitor.slot_ids(BLOCKER_URL).await.1.is_some(),
+        "retire_unheld must reach and pause on blocker after sparing victim"
+    );
+    assert!(
+        monitor.slot_ids(VICTIM_URL).await.0.is_some(),
+        "victim stream must still be active after retire_unheld spared it"
+    );
+
+    // Remove the spared victim while `retire_unheld` is paused on the blocker,
+    // then release the barrier.
+    app_context
+        .worker_registry
+        .remove_remote(&WorkerId::from_string("peer-victim".to_string()))
+        .expect("victim worker removed");
+    drop(permits);
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        let mut remaining = 0usize;
-        for (_, url) in &victims {
-            if monitor.slot_ids(url).await != (None, None) {
-                remaining += 1;
-            }
-        }
-        if remaining == 0 || tokio::time::Instant::now() >= deadline {
-            break;
-        }
+    while (monitor.slot_ids(BLOCKER_URL).await != (None, None)
+        || monitor.slot_ids(VICTIM_URL).await != (None, None))
+        && tokio::time::Instant::now() < deadline
+    {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    for (_, url) in &victims {
-        assert_eq!(
-            monitor.slot_ids(url).await,
-            (None, None),
-            "victim mesh worker {url} removed during retire_unheld must have its stream retired"
-        );
-    }
+    assert_eq!(monitor.slot_ids(BLOCKER_URL).await, (None, None));
+    assert_eq!(
+        monitor.slot_ids(VICTIM_URL).await,
+        (None, None),
+        "victim mesh worker removed while retire_unheld was paused must have its stream retired"
+    );
     monitor.stop().await;
 }

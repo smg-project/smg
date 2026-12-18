@@ -626,7 +626,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
         if self.worker_registry.get().and_then(Weak::upgrade).is_none() {
             return;
         }
-        let urls: Vec<String> = self.worker_handles.lock().await.keys().cloned().collect();
+        let mut urls: Vec<String> = self.worker_handles.lock().await.keys().cloned().collect();
+        urls.sort();
         for url in urls {
             self.on_worker_removed(&url).await;
         }
@@ -669,6 +670,12 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     Some(Removal::Wait(reserved.id, reserved.done.clone())),
                     false,
                 ),
+                None => {
+                    if let Some(state) = worker.runtime_state() {
+                        state.note_engine_stall(false);
+                    }
+                    return;
+                }
                 _ => return,
             }
         };
@@ -680,6 +687,14 @@ impl<H: KvEventHost> KvEventCollector<H> {
             }
         }
         self.complete_removal(url, removal).await;
+        // Clear engine_stalled only when load streaming stays deliberately off
+        // (same-worker kind switches go through `ensure_stream` and preserve it).
+        let handles = self.worker_handles.lock().await;
+        if !handles.contains_key(url) && self.still_held(worker) {
+            if let Some(state) = worker.runtime_state() {
+                state.note_engine_stall(false);
+            }
+        }
     }
 
     fn take_or_wait_removal(
@@ -2513,6 +2528,75 @@ mod tests {
             None,
             "an idle worker whose feed was deliberately stopped must not stay permanently Wedged"
         );
+        collector.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconcile_worker_kind_switch_preserves_engine_stalled_until_recovery() {
+        use crate::{
+            health::liveness,
+            runtime::StallReason,
+            test_support::{Script, ScriptedEngine},
+        };
+
+        let engine = ScriptedEngine::new(Script::Open);
+        let url = "grpc://127.0.0.1:33";
+        let worker = engine.worker(url);
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(Arc::clone(&worker)).expect("register");
+        let host = Arc::new(RecordingHost::default());
+        let collector = Arc::new(KvEventCollector::new(Arc::clone(&host)));
+        collector.set_worker_registry(&registry);
+
+        collector
+            .reconcile_worker(&worker, Some(SubscriptionKind::Loads))
+            .await;
+        wait_until("the loads stream connects", || !engine.calls().is_empty()).await;
+
+        let runtime = worker.runtime_state().expect("worker runtime");
+        liveness::on_load_report(
+            &worker,
+            Some(&runtime),
+            1,
+            Some(Duration::from_secs(120)),
+            true,
+            None,
+        );
+        assert!(runtime.engine_stalled());
+        assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+        assert_eq!(runtime.tracked_load(), 0);
+
+        collector
+            .reconcile_worker(&worker, Some(SubscriptionKind::Events))
+            .await;
+        assert!(
+            runtime.engine_stalled(),
+            "switching subscription kinds must preserve engine_stalled until a new load report arrives"
+        );
+        liveness::sweep_with(
+            &worker,
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            Duration::from_secs(15),
+        );
+        assert_eq!(
+            worker.stall_reason(),
+            Some(StallReason::Wedged),
+            "switching subscription kinds must not re-admit a still-wedged worker"
+        );
+
+        collector.reconcile_worker(&worker, None).await;
+        assert!(
+            !runtime.engine_stalled(),
+            "deliberately stopping the stream clears engine_stalled"
+        );
+        liveness::sweep_with(
+            &worker,
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            Duration::from_secs(15),
+        );
+        assert_eq!(worker.stall_reason(), None);
         collector.stop().await;
     }
 

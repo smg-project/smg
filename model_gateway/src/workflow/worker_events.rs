@@ -114,11 +114,9 @@ async fn reconcile_worker_stream_event(
     match event {
         None => {
             mesh_ids.clear();
-            let mut mesh_workers = Vec::new();
-            for (id, worker) in context.worker_registry.get_all_with_ids() {
+            for (id, _) in context.worker_registry.get_all_with_ids() {
                 if context.worker_registry.origin_of(&id) == Some(WorkerOrigin::Mesh) {
                     mesh_ids.insert(id);
-                    mesh_workers.push(worker);
                 }
             }
             // After the snapshot: a mesh worker removed before it is unheld here, and one
@@ -126,9 +124,9 @@ async fn reconcile_worker_stream_event(
             monitor.retire_unheld().await;
             reconcile_kv_streams(
                 &context.policy_registry,
+                &context.worker_registry,
                 monitor,
                 context.worker_monitor.as_deref(),
-                mesh_workers,
             )
             .await;
         }
