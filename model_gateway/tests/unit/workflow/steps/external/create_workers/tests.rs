@@ -144,7 +144,9 @@ async fn start_recording_proxy() -> (
 #[cfg(feature = "provider-anthropic")]
 #[tokio::test]
 async fn keyless_external_workflow_preserves_declared_cards_and_inherited_provider() {
-    use smg_external_router::{ids, spec_for_provider};
+    use smg_external_router::{ids, known, spec_for_provider};
+
+    use crate::routers::common::worker_selection::{SelectWorkerRequest, WorkerSelector};
 
     let (proxy_url, seen, server) = start_recording_proxy().await;
     let registry = Arc::new(WorkerRegistry::new());
@@ -198,6 +200,17 @@ async fn keyless_external_workflow_preserves_declared_cards_and_inherited_provid
         Some(ids::ANTHROPIC)
     );
 
+    let selector = WorkerSelector::new(&registry);
+    let picked_card = selector
+        .select_worker(&SelectWorkerRequest {
+            model_id: "proxied-ant",
+            router: Some(known::ANTHROPIC),
+            ..Default::default()
+        })
+        .await
+        .expect("generic proxy with anthropic card stays selectable alongside provider workers");
+    assert_eq!(picked_card.url(), proxy_url);
+
     // 3. Keyless wildcard keeps its worker-level provider and remains wildcard.
     let wildcard_url = format!("{proxy_url}-wildcard");
     let wildcard_spec: WorkerSpec = serde_json::from_value(serde_json::json!({
@@ -206,13 +219,24 @@ async fn keyless_external_workflow_preserves_declared_cards_and_inherited_provid
         "provider": "anthropic",
     }))
     .unwrap();
-    let wildcard_worker = register_via_workflow(wildcard_spec, registry).await;
+    let wildcard_worker = register_via_workflow(wildcard_spec, Arc::clone(&registry)).await;
     assert!(wildcard_worker.metadata().is_wildcard());
     assert!(wildcard_worker.models().is_empty());
     assert_eq!(
         wildcard_worker.default_provider(),
         Some(&ProviderType::Anthropic)
     );
+
+    wildcard_worker.increment_load();
+    let picked_over_wildcard = selector
+        .select_worker(&SelectWorkerRequest {
+            model_id: "proxied-ant",
+            router: Some(known::ANTHROPIC),
+            ..Default::default()
+        })
+        .await
+        .expect("card proxy remains eligible beside an Anthropic wildcard");
+    assert_eq!(picked_over_wildcard.url(), proxy_url);
 
     server.abort();
     assert!(seen.lock().unwrap().is_empty());
@@ -282,6 +306,16 @@ async fn keyless_spec_provider_workers_isolate_overlap_and_openai_miss_refresh()
         .await
         .unwrap();
     assert_eq!(picked_openai.url(), openai_worker.url());
+
+    let picked_override = selector
+        .select_worker(&SelectWorkerRequest {
+            model_id: "override-gpt",
+            router: Some(known::OPENAI),
+            ..Default::default()
+        })
+        .await
+        .expect("per-card OpenAI override on an Anthropic worker must stay selectable");
+    assert_eq!(picked_override.url(), ant_url);
 
     let mut openai_headers = HeaderMap::new();
     openai_headers.insert(
