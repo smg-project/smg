@@ -907,6 +907,7 @@ impl Engine {
         // pair entry takes the scratch whole while they hold its sides'
         // places.
         let mut side = scratch.encode.take().unwrap_or_default();
+        side.run.reset_exclusions();
         // Its word of the pair is this decision's too: one an earlier
         // decision left goes here.
         side.pair_under = None;

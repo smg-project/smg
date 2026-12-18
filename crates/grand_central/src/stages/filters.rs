@@ -7,6 +7,7 @@ use crate::{
     document::spec::Needs,
     engine::{
         framework::Filter,
+        id_set::{needs_index, Exclusions, IdSets, NOT_TRIED_INDEX_MIN_KEPT},
         view::{Candidate, Constraints, LoadReportCutoff, LoadRow, Phase, RequestFacts},
     },
     load::signals::{SignalColumn, SignalSums, SignalTerm},
@@ -724,6 +725,10 @@ impl Filter for NotTried {
         if Self::names_none(facts, cx) {
             return;
         }
+        if needs_index(facts.tried, cx.excluded) && kept.len() > NOT_TRIED_INDEX_MIN_KEPT {
+            Exclusions::default().retain_not_tried(facts.tried, cx.excluded, candidates, kept);
+            return;
+        }
         kept.retain(|&i| self.keep(facts, &candidates[i as usize], cx));
     }
 
@@ -831,9 +836,37 @@ impl RowTests {
     /// Whether the set holds the test of the workers a retry tried. A
     /// profile that does not list that filter keeps those workers, so a
     /// pass that leaves them itself does not stand for its decision.
-    #[cfg(feature = "in-process")]
     pub(crate) const fn tests_tried(self) -> bool {
         self.0 & Self::NOT_TRIED != 0
+    }
+
+    /// The set without the tried/excluded test, for passes that check an
+    /// indexed exclusion set alongside the row-word bitmask.
+    pub(crate) const fn without_tried(self) -> Self {
+        Self(self.0 & !Self::NOT_TRIED)
+    }
+
+    /// Drops the linear tried check when indexed [`IdSets`] are supplied.
+    #[inline(always)]
+    pub(crate) const fn for_tried(self, tried: Option<IdSets<'_>>) -> Self {
+        if tried.is_some() {
+            self.without_tried()
+        } else {
+            self
+        }
+    }
+
+    /// Like [`Self::keeps`], consulting `tried` in O(1) when present. Callers
+    /// pair this with [`Self::for_tried`] outside their loop.
+    #[inline(always)]
+    pub(crate) fn keeps_with(
+        self,
+        facts: &RequestFacts<'_>,
+        c: &Candidate,
+        cx: &Constraints<'_>,
+        tried: Option<IdSets<'_>>,
+    ) -> bool {
+        self.keeps(facts, c, cx) && tried.is_none_or(|ids| !ids.contains(c.id))
     }
 
     /// The test of a row's health bits the set leaves out, by its filter's

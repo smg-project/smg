@@ -246,6 +246,8 @@ impl Engine {
         if self.side_apart(at, side) {
             return None;
         }
+        scratch.single.reset_exclusions();
+        scratch.decode.reset_exclusions();
         let profile = self.profiles.get(usize::from(index))?;
         let entry = self.bindings.get(at as usize)?;
         let lives = live_sides(&entry.binding);
@@ -592,6 +594,7 @@ impl Engine {
         if self.side_apart(at, side) {
             return None;
         }
+        scratch.decode.reset_exclusions();
         // A decode its binding's sessions rule or its picker's assignment
         // placed, as at the pair's decision: its shadow is put to the same.
         let entry = self.bindings.get(at as usize)?;

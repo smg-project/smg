@@ -475,7 +475,7 @@ fn overload_pass(
     if set.plain() {
         let led = set
             .fold
-            .and_then(|tests| leads(tests, whole, set.candidates, cx));
+            .and_then(|tests| leads(tests, whole, set.candidates, cx, buf));
         if let Some(tests) = led {
             // The fold's pass asks for every buffer's room, as the whole
             // pass does: no pass of another kind behind it grows a list.

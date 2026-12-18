@@ -297,6 +297,8 @@ impl Engine {
         // The word of the list a shed is made over is this decision's: one
         // an earlier decision left goes here ([`Scratch::shed_over`]).
         scratch.shed_over = None;
+        scratch.single.reset_exclusions();
+        scratch.decode.reset_exclusions();
         let bare = Trace {
             seed: facts.seed,
             generation: pool.generation,
@@ -1402,6 +1404,7 @@ impl Engine {
         decode_cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
+        scratch.decode.reset_exclusions();
         let bare = Trace {
             seed: facts.seed,
             generation: pool.generation,

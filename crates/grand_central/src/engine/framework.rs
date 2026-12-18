@@ -48,6 +48,7 @@ use crate::{
             PARTNERED, PARTNERS, SHADOW_FRAMES, TARGET_WORKER, TRACE_TOP, VISION, WRITTEN_ROWS,
         },
         explain::shadow::SHADOW_FLOOR,
+        id_set::{needs_index, Exclusions, IdSets, NOT_TRIED_INDEX_MIN_KEPT},
         sticky_sessions::{self, Claim, SessionRule, SessionTable, SessionVerdict},
         view::{
             mean_in_flight, AffinityRows, Candidate, Constraints, LoadReportCutoff, Phase,
@@ -61,7 +62,7 @@ use crate::{
         round_robin::RoundRobin,
     },
     stages::{
-        filters::RowTests,
+        filters::{NotTried, RowTests},
         lifecycle::Lifecycle,
         pickers::{push_turn, target_of, Best},
         scorers::{FewestSessions, LeastRequests},
@@ -1902,6 +1903,9 @@ struct Buffers {
     /// between those two asks.
     #[cfg(feature = "in-process")]
     left: Option<DrawLeft>,
+    /// Reusable per-decision `NotTried` exclusion tables, reset at each
+    /// top-level `Engine` decision entry while keeping capacity.
+    exclusions: Exclusions,
 }
 
 /// A draw that made no decision for a host that asks to be asked again
@@ -2372,6 +2376,11 @@ impl Buffers {
         }
     }
 
+    #[inline(always)]
+    fn reset_exclusions(&mut self) {
+        self.exclusions.reset();
+    }
+
     /// [`keep_folded`], lent the rows kept, which it writes anew: what it
     /// answers comes back.
     #[inline(always)]
@@ -2382,7 +2391,7 @@ impl Buffers {
         candidates: &[Candidate],
         cx: &Constraints<'_>,
     ) -> bool {
-        keep_folded(tests, facts, candidates, cx, &mut self.kept)
+        keep_folded(tests, facts, candidates, cx, self)
     }
 
     /// [`keep_held`], lent the rows kept, which it writes anew: what it
@@ -2395,7 +2404,7 @@ impl Buffers {
         candidates: &[Candidate],
         cx: &Constraints<'_>,
     ) -> bool {
-        keep_held(tests, facts, candidates, cx, &mut self.kept)
+        keep_held(tests, facts, candidates, cx, self)
     }
 
     /// [`keep_side_folded`], lent the rows kept, which it writes anew: what
@@ -2409,7 +2418,7 @@ impl Buffers {
         classes: &[u32],
         cx: &Constraints<'_>,
     ) -> bool {
-        keep_side_folded(tests, facts, candidates, classes, cx, &mut self.kept)
+        keep_side_folded(tests, facts, candidates, classes, cx, self)
     }
 
     /// [`keep_side_held`], lent the rows kept, which it writes anew: what it
@@ -2423,7 +2432,7 @@ impl Buffers {
         classes: &[u32],
         cx: &Constraints<'_>,
     ) -> bool {
-        keep_side_held(tests, facts, candidates, classes, cx, &mut self.kept)
+        keep_side_held(tests, facts, candidates, classes, cx, self)
     }
 
     /// [`Self::reserve`], and no row kept: for a pass that writes the rows
@@ -2554,14 +2563,37 @@ impl Buffers {
         candidates: &[Candidate],
         cx: &Constraints<'_>,
     ) where
-        H: Deref,
-        H::Target: Filter,
+        H: Deref<Target = dyn Filter>,
     {
         self.before_soft.clear();
         self.before_soft.extend_from_slice(&self.kept);
-        soft.retain(facts, candidates, cx, &mut self.kept);
+        if needs_index(facts.tried, cx.excluded) && self.kept.len() > NOT_TRIED_INDEX_MIN_KEPT {
+            self.retain_soft_indexed(soft, facts, candidates, cx);
+        } else {
+            soft.retain(facts, candidates, cx, &mut self.kept);
+        }
         if self.kept.is_empty() {
             self.kept.extend_from_slice(&self.before_soft);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn retain_soft_indexed<H>(
+        &mut self,
+        soft: &H,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        cx: &Constraints<'_>,
+    ) where
+        H: Deref<Target = dyn Filter>,
+    {
+        let filter: &dyn Filter = &**soft;
+        if (filter as &dyn Any).is::<NotTried>() {
+            self.exclusions
+                .retain_not_tried(facts.tried, cx.excluded, candidates, &mut self.kept);
+        } else {
+            filter.retain(facts, candidates, cx, &mut self.kept);
         }
     }
 
@@ -4888,6 +4920,13 @@ fn side_fold<'a>(facts: &RequestFacts<'_>, set: Set<'a>, cx: &Constraints<'_>) -
     SideFold::Whole(tests.asked(facts, cx), classes)
 }
 
+/// Whether a folded pass should index `facts.tried` or `cx.excluded` in
+/// [`IdSets`] instead of scanning that slice per candidate.
+#[inline(always)]
+fn uses_tried_index(tests: RowTests, facts: &RequestFacts<'_>, cx: &Constraints<'_>) -> bool {
+    tests.tests_tried() && needs_index(facts.tried, cx.excluded)
+}
+
 /// The filter half of a pass over one side of a pair by the profile's one
 /// test of a row: the rows of `classes` that every filter keeps are left
 /// in `kept`, in the list's order. Says whether it kept one, and leaves
@@ -4926,20 +4965,21 @@ fn keep_side_folded(
     candidates: &[Candidate],
     classes: &[u32],
     cx: &Constraints<'_>,
-    kept: &mut Vec<u32>,
+    buf: &mut Buffers,
 ) -> bool {
     debug_assert!(
         !places::stated(cx),
         "a side held to places has a pass of its own"
     );
-    kept.clear();
+    buf.kept.clear();
     match only(classes) {
-        Some(one) if !tests.masked(cx) => {
-            side_pass(tests, facts, candidates, cx, kept, false, |c| {
+        Some(one) if !tests.masked(cx) && !uses_tried_index(tests, facts, cx) => {
+            let kept = &mut buf.kept;
+            side_pass(tests, facts, candidates, cx, kept, false, None, |c| {
                 c.pair_class == one
             })
         }
-        _ => keep_side_unusual(tests, facts, candidates, classes, cx, kept),
+        _ => keep_side_unusual(tests, facts, candidates, classes, cx, buf),
     }
 }
 
@@ -4961,17 +5001,20 @@ fn keep_side_unusual(
     candidates: &[Candidate],
     classes: &[u32],
     cx: &Constraints<'_>,
-    kept: &mut Vec<u32>,
+    buf: &mut Buffers,
 ) -> bool {
     let masked = tests.masked(cx);
     if masked && cx.stalled.len() >= candidates.len() {
         return false;
     }
+    let (kept, exclusions) = (&mut buf.kept, &mut buf.exclusions);
+    let tried =
+        uses_tried_index(tests, facts, cx).then(|| exclusions.prepare(facts.tried, cx.excluded));
     match only(classes) {
-        Some(one) => side_pass(tests, facts, candidates, cx, kept, masked, |c| {
+        Some(one) => side_pass(tests, facts, candidates, cx, kept, masked, tried, |c| {
             c.pair_class == one
         }),
-        None => side_pass(tests, facts, candidates, cx, kept, masked, |c| {
+        None => side_pass(tests, facts, candidates, cx, kept, masked, tried, |c| {
             classed(classes, c.pair_class)
         }),
     }
@@ -5006,15 +5049,18 @@ fn keep_side_held(
     candidates: &[Candidate],
     classes: &[u32],
     cx: &Constraints<'_>,
-    kept: &mut Vec<u32>,
+    buf: &mut Buffers,
 ) -> bool {
-    kept.clear();
+    buf.kept.clear();
     match only(classes) {
-        Some(one) if !tests.masked(cx) => {
+        Some(one) if !tests.masked(cx) && !uses_tried_index(tests, facts, cx) => {
             let rows = places::held(candidates, cx);
-            side_pass_over::<true>(tests, facts, rows, cx, kept, false, |c| c.pair_class == one)
+            let kept = &mut buf.kept;
+            side_pass_over::<true>(tests, facts, rows, cx, kept, false, None, |c| {
+                c.pair_class == one
+            })
         }
-        _ => keep_side_held_unusual(tests, facts, candidates, classes, cx, kept),
+        _ => keep_side_held_unusual(tests, facts, candidates, classes, cx, buf),
     }
 }
 
@@ -5031,18 +5077,21 @@ fn keep_side_held_unusual(
     candidates: &[Candidate],
     classes: &[u32],
     cx: &Constraints<'_>,
-    kept: &mut Vec<u32>,
+    buf: &mut Buffers,
 ) -> bool {
     let masked = tests.masked(cx);
     if masked && cx.stalled.len() >= candidates.len() {
         return false;
     }
+    let (kept, exclusions) = (&mut buf.kept, &mut buf.exclusions);
+    let tried =
+        uses_tried_index(tests, facts, cx).then(|| exclusions.prepare(facts.tried, cx.excluded));
     let rows = places::held(candidates, cx);
     match only(classes) {
-        Some(one) => side_pass_over::<true>(tests, facts, rows, cx, kept, masked, |c| {
+        Some(one) => side_pass_over::<true>(tests, facts, rows, cx, kept, masked, tried, |c| {
             c.pair_class == one
         }),
-        None => side_pass_over::<true>(tests, facts, rows, cx, kept, masked, |c| {
+        None => side_pass_over::<true>(tests, facts, rows, cx, kept, masked, tried, |c| {
             classed(classes, c.pair_class)
         }),
     }
@@ -5054,6 +5103,10 @@ fn keep_side_held_unusual(
 /// whether a row is kept; its caller emptied `kept`. Every row of the
 /// list is passed, each with its place in it ([`side_pass_over`]).
 #[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards optional exclusion table alongside the side pass state"
+)]
 fn side_pass(
     tests: RowTests,
     facts: &RequestFacts<'_>,
@@ -5061,10 +5114,11 @@ fn side_pass(
     cx: &Constraints<'_>,
     kept: &mut Vec<u32>,
     masked: bool,
+    tried: Option<IdSets<'_>>,
     of_class: impl Fn(&Candidate) -> bool,
 ) -> bool {
     let rows = (0u32..).zip(candidates);
-    side_pass_over::<false>(tests, facts, rows, cx, kept, masked, of_class)
+    side_pass_over::<false>(tests, facts, rows, cx, kept, masked, tried, of_class)
 }
 
 /// [`side_pass`] over `rows`, each with its place in the side's list:
@@ -5090,6 +5144,10 @@ fn side_pass(
 /// holds no call and keeps its registers. A debug build refuses rows that
 /// could outnumber the room.
 #[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "optional exclusion table folds away on the common unindexed path"
+)]
 fn side_pass_over<'r, const HELD: bool>(
     tests: RowTests,
     facts: &RequestFacts<'_>,
@@ -5097,8 +5155,10 @@ fn side_pass_over<'r, const HELD: bool>(
     cx: &Constraints<'_>,
     kept: &mut Vec<u32>,
     masked: bool,
+    tried: Option<IdSets<'_>>,
     of_class: impl Fn(&Candidate) -> bool,
 ) -> bool {
+    let row_tests = tests.for_tried(tried);
     let mut refused = 0;
     loop {
         let Some((i, c)) = rows.next() else {
@@ -5107,7 +5167,7 @@ fn side_pass_over<'r, const HELD: bool>(
         if !of_class(c) {
             continue;
         }
-        if !tests.keeps(facts, c, cx) {
+        if !row_tests.keeps_with(facts, c, cx, tried) {
             refused += 1;
             if refused == FOLD_LEAD {
                 return false;
@@ -5121,7 +5181,8 @@ fn side_pass_over<'r, const HELD: bool>(
     // would cost them more than it spares ([`ROOM_PAYS`]).
     if !HELD || places::count(cx) <= ROOM_PAYS {
         for (i, c) in rows {
-            if of_class(c) && tests.keeps(facts, c, cx) && !(masked && cx.masks(i)) {
+            if of_class(c) && row_tests.keeps_with(facts, c, cx, tried) && !(masked && cx.masks(i))
+            {
                 kept.push(i);
             }
         }
@@ -5141,7 +5202,7 @@ fn side_pass_over<'r, const HELD: bool>(
     );
     let mut len = 0;
     for (i, c) in rows {
-        if of_class(c) && tests.keeps(facts, c, cx) && !(masked && cx.masks(i)) {
+        if of_class(c) && row_tests.keeps_with(facts, c, cx, tried) && !(masked && cx.masks(i)) {
             let Some(slot) = room.get_mut(len) else {
                 break;
             };
@@ -5427,7 +5488,7 @@ fn whole_pass(
     set.fold = rows;
     let candidates = set.candidates;
     let led = match rows {
-        Some(tests) if set.plain() => leads(tests, facts, candidates, cx),
+        Some(tests) if set.plain() => leads(tests, facts, candidates, cx, buf),
         _ => None,
     };
     if let Some(tests) = led {
@@ -5496,15 +5557,46 @@ fn leads(
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     cx: &Constraints<'_>,
+    buf: &mut Buffers,
 ) -> Option<RowTests> {
     if places::stated(cx) {
         return None;
     }
     let tests = tests.asked(facts, cx);
+    if !tests.tests_tried() {
+        return candidates
+            .iter()
+            .take(FOLD_LEAD)
+            .any(|c| tests.without_tried().keeps(facts, c, cx))
+            .then_some(tests);
+    }
+    if needs_index(facts.tried, cx.excluded) {
+        return leads_indexed(tests, facts, candidates, cx, &mut buf.exclusions);
+    }
     candidates
         .iter()
         .take(FOLD_LEAD)
         .any(|c| tests.keeps(facts, c, cx))
+        .then_some(tests)
+}
+
+#[cold]
+#[inline(never)]
+fn leads_indexed(
+    tests: RowTests,
+    facts: &RequestFacts<'_>,
+    candidates: &[Candidate],
+    cx: &Constraints<'_>,
+    exclusions: &mut Exclusions,
+) -> Option<RowTests> {
+    let row_tests = tests.without_tried();
+    let lead = candidates.iter().take(FOLD_LEAD);
+    if !lead.clone().any(|c| row_tests.keeps(facts, c, cx)) {
+        return None;
+    }
+    let ids = exclusions.prepare(facts.tried, cx.excluded);
+    lead.filter(|c| row_tests.keeps(facts, c, cx))
+        .any(|c| !ids.contains(c.id))
         .then_some(tests)
 }
 
@@ -5548,14 +5640,19 @@ fn keep_folded(
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     cx: &Constraints<'_>,
-    kept: &mut Vec<u32>,
+    buf: &mut Buffers,
 ) -> bool {
     debug_assert!(
         !places::stated(cx),
         "a request held to places is the staged pass's"
     );
-    kept.clear();
-    if tests.masked(cx) {
+    buf.kept.clear();
+    let masked = tests.masked(cx);
+    if uses_tried_index(tests, facts, cx) {
+        return keep_folded_indexed(tests, facts, candidates, cx, buf, masked);
+    }
+    let kept = &mut buf.kept;
+    if masked {
         if cx.stalled.len() < candidates.len() {
             for (i, c) in (0u32..).zip(candidates) {
                 if tests.keeps(facts, c, cx) && !cx.masks(i) {
@@ -5571,6 +5668,37 @@ fn keep_folded(
         }
     }
     !kept.is_empty()
+}
+
+/// [`keep_folded`] with indexed exclusions prepared once on `buf`.
+#[inline(never)]
+fn keep_folded_indexed(
+    tests: RowTests,
+    facts: &RequestFacts<'_>,
+    candidates: &[Candidate],
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+    masked: bool,
+) -> bool {
+    if masked && cx.stalled.len() >= candidates.len() {
+        return false;
+    }
+    let row_tests = tests.without_tried();
+    let ids = buf.exclusions.prepare(facts.tried, cx.excluded);
+    if let IdSets::One(set) = ids {
+        for (i, c) in (0u32..).zip(candidates) {
+            if row_tests.keeps(facts, c, cx) && !set.contains(c.id) && !(masked && cx.masks(i)) {
+                buf.kept.push(i);
+            }
+        }
+    } else {
+        for (i, c) in (0u32..).zip(candidates) {
+            if row_tests.keeps(facts, c, cx) && !ids.contains(c.id) && !(masked && cx.masks(i)) {
+                buf.kept.push(i);
+            }
+        }
+    }
+    !buf.kept.is_empty()
 }
 
 /// [`keep_folded`] for a request its host holds to places: the one pass
@@ -5600,33 +5728,38 @@ fn keep_held(
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     cx: &Constraints<'_>,
-    kept: &mut Vec<u32>,
+    buf: &mut Buffers,
 ) -> bool {
-    kept.clear();
-    if tests.masked(cx) {
-        return keep_held_masked(tests, facts, candidates, cx, kept);
+    buf.kept.clear();
+    let masked = tests.masked(cx);
+    let indexed = uses_tried_index(tests, facts, cx);
+    if masked || indexed {
+        return keep_held_unusual(tests, facts, candidates, cx, buf, masked, indexed);
     }
     let rows = places::held(candidates, cx);
-    side_pass_over::<true>(tests, facts, rows, cx, kept, false, |_| true)
+    side_pass_over::<true>(tests, facts, rows, cx, &mut buf.kept, false, None, |_| true)
 }
 
-/// [`keep_held`] under a standing veto of the request's host: the mask is
-/// asked at each row the tests keep. Its caller emptied `kept`.
-///
-/// Out of line: a request under no veto holds nothing of the mask.
+/// [`keep_held`] under a standing host veto or indexed exclusions.
 #[inline(never)]
-fn keep_held_masked(
+fn keep_held_unusual(
     tests: RowTests,
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     cx: &Constraints<'_>,
-    kept: &mut Vec<u32>,
+    buf: &mut Buffers,
+    masked: bool,
+    indexed: bool,
 ) -> bool {
-    if cx.stalled.len() >= candidates.len() {
+    if masked && cx.stalled.len() >= candidates.len() {
         return false;
     }
+    let Buffers {
+        kept, exclusions, ..
+    } = buf;
+    let tried = indexed.then(|| exclusions.prepare(facts.tried, cx.excluded));
     let rows = places::held(candidates, cx);
-    side_pass_over::<true>(tests, facts, rows, cx, kept, true, |_| true)
+    side_pass_over::<true>(tests, facts, rows, cx, kept, masked, tried, |_| true)
 }
 
 /// The opening of a single request's set where its host holds the request
@@ -13908,6 +14041,7 @@ impl Engine {
         {
             scratch.kept_last = false;
         }
+        scratch.single.reset_exclusions();
         // The draw's two words go apart, a register each: the three
         // fields of a `Drawn` are handed as one packed word.
         run_drawn_written::<AGAIN>(
@@ -14168,6 +14302,7 @@ impl Engine {
         {
             scratch.kept_last = KEEPS;
         }
+        scratch.single.reset_exclusions();
         let bare = Trace {
             seed: facts.seed,
             generation: pool.generation,
@@ -14518,6 +14653,9 @@ impl Engine {
         scratch: &mut Scratch,
     ) -> Option<Decision> {
         let (model, phase) = (facts.model, facts.phase);
+        if !OPEN {
+            scratch.single.reset_exclusions();
+        }
         // Reuse the binding the live decision kept. Otherwise look up the
         // binding and its shadow rules together, by table or by a walk.
         let binding_and_rules = |at: usize| self.bindings.get(at).zip(self.shadow_rules.get(at));
@@ -15214,7 +15352,7 @@ impl Engine {
         let candidates = set.candidates;
         let fold = self.row_tests[usize::from(index)];
         let folded = if WHOLE {
-            fold.and_then(|tests| leads(tests, facts, candidates, cx))
+            fold.and_then(|tests| leads(tests, facts, candidates, cx, buf))
                 .is_some_and(|tests| {
                     // The fold's pass asks for the buffers' room first, as
                     // the whole pass's does.

@@ -394,6 +394,112 @@ fn a_decision_after_a_soft_filter_fallback_allocates_nothing() {
 }
 
 #[test]
+fn a_decision_with_large_exclusions_allocates_nothing_after_the_first() {
+    let engine = engine_of("least_load");
+    let view = fleet(512);
+    let mut excluded: Vec<WorkerId> = view.iter().take(128).map(|c| c.id).collect();
+    let mut tried: Vec<WorkerId> = view.iter().skip(128).take(64).map(|c| c.id).collect();
+    let mut scratch = Scratch::new();
+
+    // Warm the scratch buffers and both exclusion tables on the folded path
+    // (row 0 unexcluded) so `buf.reserve(512)` sizes every scratch vector once.
+    {
+        let mut req = facts(1);
+        req.tried = &tried;
+        let mut cx = Constraints::default();
+        cx.excluded = &excluded[4..];
+        engine
+            .decide(&req, &pool(512), &view, &cx, &mut scratch)
+            .pick()
+            .expect("untried survivors remain");
+    }
+    // Also warm `before_soft` via lead fallback (first 4 rows excluded).
+    {
+        let mut req = facts(1);
+        req.tried = &tried;
+        let mut cx = Constraints::default();
+        cx.excluded = &excluded;
+        engine
+            .decide(&req, &pool(512), &view, &cx, &mut scratch)
+            .pick()
+            .expect("untried survivors remain");
+    }
+
+    // Mutate both slices in place so subsequent decisions refill both tables
+    // without allocating across folded, fallback, smaller, and peak sizes.
+    for (slot, row) in excluded.iter_mut().zip(view.iter().skip(64)) {
+        *slot = row.id;
+    }
+    for (slot, row) in tried.iter_mut().zip(view.iter().skip(256)) {
+        *slot = row.id;
+    }
+    for (seed, ex_len, tr_len) in [(2, 128, 64), (3, 16, 8), (4, 128, 64)] {
+        let mut req = facts(seed);
+        req.tried = &tried[..tr_len];
+        let mut cx = Constraints::default();
+        cx.excluded = &excluded[..ex_len];
+        let (decision, allocations) =
+            allocations_during(|| engine.decide(&req, &pool(512), &view, &cx, &mut scratch));
+        assert!(decision.pick().is_some());
+        assert_eq!(
+            allocations, 0,
+            "decision seed={seed} ex={ex_len} tr={tr_len} allocated"
+        );
+    }
+}
+
+#[test]
+fn a_veto_lift_and_shed_with_large_exclusions_allocate_nothing_after_the_first() {
+    let spec: PolicySpec = serde_yaml::from_str(
+        r#"apiVersion: smg.policy/v1
+generation: 1
+profiles:
+  main:
+    filter: [healthy, not-overloaded, has-capacity, not-tried]
+    score: [least-load]
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: main
+    overload: { shed_when_all_vetoed: true }
+"#,
+    )
+    .expect("spec parses");
+    let applied = AppliedSpec::validate(&spec).expect("spec validates");
+    let mut view = fleet(64);
+    for row in &mut view {
+        row.health.overloaded = true;
+        row.health.stalled = true;
+        row.has_capacity = false;
+    }
+    let places: Vec<u32> = (0..32).collect();
+    let tried: Vec<WorkerId> = view.iter().take(16).map(|c| c.id).collect();
+    let excluded: Vec<WorkerId> = view.iter().skip(16).take(16).map(|c| c.id).collect();
+    let mut scratch = Scratch::new();
+    let mut cx = Constraints::default();
+    cx.places = Some(&places);
+    cx.excluded = &excluded;
+
+    let mut first = facts(1);
+    first.tried = &tried;
+    assert!(applied
+        .engine()
+        .decide(&first, &pool(64), &view, &cx, &mut scratch)
+        .pick()
+        .is_none());
+
+    let mut next = facts(2);
+    next.tried = &tried;
+    let (decision, allocations) = allocations_during(|| {
+        applied
+            .engine()
+            .decide(&next, &pool(64), &view, &cx, &mut scratch)
+    });
+    assert!(decision.pick().is_none());
+    assert_eq!(allocations, 0, "shed judgment with exclusions allocated");
+}
+
+#[test]
 fn a_decision_over_a_doubted_pool_allocates_nothing_after_the_first() {
     // When all ready rows stall, the pass that lifts the liveness veto reads them
     // from scratch with the doubt cleared. The first such pass sizes that buffer.
