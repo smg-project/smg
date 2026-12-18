@@ -23,12 +23,11 @@ use crate::engine::view::Phase;
 
 /// Which bindings can share a request at a given phase ([`Self::share_at`]).
 ///
-/// They must agree on what the host reads by model alone, such as a pair's plan
-/// ([`Self::share`]), key sources ([`Self::share_a_request`]) or ring positions
-/// ([`Self::second_ring`]). With one holder table per list, the validator rejects the spec
-/// if [`Self::second_holders`] finds a conflict. For hosts that read holders by profile,
-/// `rows_apart` numbers the row sets of `single` profiles instead.
-/// [`Takers`] caches the first taker for each binding and phase.
+/// They must agree on what the host reads by model alone: a pair's plan ([`Self::share`]), key
+/// sources ([`Self::share_a_request`]), ring positions ([`Self::second_ring`]). With one holder
+/// table per list, the validator rejects the spec if [`Self::second_holders`] finds a conflict;
+/// for hosts that read holders by profile, `rows_apart` numbers the row sets of `single`
+/// profiles instead.
 pub(crate) struct BesideAPair<'a> {
     bindings: &'a [Binding],
     /// What each binding asks of a request, place for place.
@@ -38,8 +37,7 @@ pub(crate) struct BesideAPair<'a> {
 }
 
 impl<'a> BesideAPair<'a> {
-    /// The question over `bindings`, where `asked` is what each asks of a
-    /// request, place for place.
+    /// The question over `bindings`; `asked[i]` is what binding `i` asks of a request.
     pub(crate) fn of(bindings: &'a [Binding], asked: &'a [RequestMatch]) -> Self {
         Self {
             bindings,
@@ -80,28 +78,24 @@ impl<'a> BesideAPair<'a> {
                 .any(|phase| self.share_at(first, second, phase))
     }
 
-    /// Whether two bindings of a plan of several sides that one request
-    /// can be taken by ([`Self::share`]) name a decode profile each. Under
-    /// a document where none do, the first binding a model's requests can
-    /// take names the decode profile of each of them, and the engine
-    /// answers for a model by it ([`Engine::decode_profile_of`]). The
-    /// engine is told behind its build ([`Engine::decode_by_request`]).
+    /// Whether two bindings of a plan of several sides that one request can be taken by
+    /// ([`Self::share`]) name a decode profile each. Under a document where none do, the first
+    /// binding a model's requests can take names each one's decode profile, and the engine answers
+    /// for a model by it ([`Engine::decode_profile_of`]); the engine is told after its build
+    /// ([`Engine::decode_by_request`]).
     #[cfg(feature = "in-process")]
     pub(crate) fn decodes_apart(&self) -> bool {
         let own = |binding: &Binding, _| binding.decode_profile.unwrap_or(binding.profile);
         self.pairs_apart(own, |one, other| one != other)
     }
 
-    /// [`Self::decodes_apart`] of the decode profile a pair a canary took
-    /// runs: whether two such bindings name one each, where one of the two
-    /// names a canary. Two that name no canary hold no canary's pair: the
-    /// decode profiles of their own are the other word's. `canarys` says
-    /// of the binding at a place what a built binding does not hold:
-    /// whether it names a canary, and the decode profile a canary's pair
-    /// runs under it, which is its own where it names no canary. Under a
-    /// document where none do, the first binding a model's requests can
-    /// take names that profile for each of them
-    /// ([`Engine::canary_decode`]). The engine is told behind its build
+    /// [`Self::decodes_apart`] for the decode profile a canary's pair runs: whether two bindings
+    /// name one each, where at least one names a canary. Two that name no canary hold no canary's
+    /// pair; their own decode profiles are the other word's. `canarys(at)` gives what a built
+    /// binding does not hold: whether the binding at `at` names a canary, and the decode profile a
+    /// canary's pair runs under it (its own where it names none). Under a document where none are
+    /// apart, the first binding a model's requests can take names that profile for each
+    /// ([`Engine::canary_decode`]); the engine is told after its build
     /// ([`Engine::canary_decode_by_request`]).
     #[cfg(feature = "in-process")]
     pub(crate) fn canary_decodes_apart<K: PartialEq>(
@@ -217,8 +211,7 @@ impl<'a> BesideAPair<'a> {
     /// phase with it ([`Self::share_at`]) names another such profile, and
     /// the two are not named alike ([`HoldersNamed`]).
     fn later_at(&self, named: &[Option<HoldersNamed>], second: usize, phase: Phase) -> Option<u16> {
-        // The profile the binding at `at` resolves `phase` to, by its
-        // place, with its words: where it reads holders.
+        // `at`'s profile for `phase` with its words, where it reads holders.
         let reads = |at: usize| {
             let index = profile_index(&self.bindings[at], phase)?;
             let by = named.get(usize::from(index))?.as_ref()?;
@@ -233,18 +226,16 @@ impl<'a> BesideAPair<'a> {
         (0..second).any(shared).then_some(other)
     }
 
-    /// The set of rows each profile reads, by the profile's place, for an
-    /// engine whose host keeps a table of holders by the profile
-    /// ([`Engine::rows_apart`]): zero for a profile that reads the table a
-    /// list keeps by its model, and a set's number, from one, for each
-    /// later profile of two that read rows of their own
-    /// ([`Self::later_at`]); later profiles named alike share a set.
+    /// The set of rows each profile reads, by the profile's place, for an engine whose host
+    /// keeps a table of holders by profile ([`Engine::rows_apart`]): zero for a profile that
+    /// reads the table a list keeps by its model, else a set's number from one for each later
+    /// profile of two that read rows of their own ([`Self::later_at`]); later profiles named
+    /// alike share a set.
     ///
-    /// A profile left at zero reads the list's own table rightly. Each
-    /// binding ahead of its own that shares a request with it names that
-    /// profile, one named alike, or one that reads no holder. And the
-    /// first of a model's bindings whose profile reads holders names the
-    /// list's table ([`Engine::asked_holders`]).
+    /// A profile left at zero reads the list's own table rightly: each binding ahead of its own
+    /// that shares a request with it names that profile, one named alike, or one that reads no
+    /// holder, and the first of a model's bindings whose profile reads holders names the list's
+    /// table ([`Engine::asked_holders`]).
     pub(crate) fn rows_apart(&self, named: &[Option<HoldersNamed>]) -> Vec<u16> {
         let mut sets = vec![0; named.len()];
         // The first profile of each set, by the set's place.
@@ -328,8 +319,7 @@ impl<'a> BesideAPair<'a> {
         // Within one binding, beside its canary's: its second word.
         let own = (0..count).filter_map(|at| words(at, false).second);
         let mut later = own.map(|(place, _)| place).min();
-        // Over two bindings that share a request, their canaries' among
-        // what each reaches.
+        // Over two bindings that share a request, with their canaries among what each reaches.
         let all: Vec<TwoWords> = (0..count).map(|at| words(at, true)).collect();
         let beside = |first: usize, second: usize| all[first].later_beside(&all[second]);
         for first in 0..count {
@@ -400,14 +390,12 @@ struct Takers<'a> {
     bindings: &'a [Binding],
     /// The places of the bindings that ask nothing, in the document's order.
     unasking: Vec<usize>,
-    /// [`Self::taker`]'s answer for each binding at each phase, by the
-    /// phase's slot, once it is asked.
+    /// [`Self::taker`]'s answer for each binding and phase slot, once asked.
     kept: Vec<[Cell<Option<usize>>; PHASES.len()]>,
 }
 
 impl<'a> Takers<'a> {
-    /// The takers over `bindings`, where `asked` is what each asks of a
-    /// request, place for place.
+    /// The takers over `bindings`; `asked[i]` is what binding `i` asks of a request.
     fn over(bindings: &'a [Binding], asked: &[RequestMatch]) -> Self {
         let asks = |at: &usize| asked.get(*at).is_some_and(|asks| !asks.asks_nothing());
         Self {
@@ -450,8 +438,7 @@ pub(crate) struct HoldersNamed {
 }
 
 impl HoldersNamed {
-    /// The words of `profile`, under the accounting time `within`, and
-    /// under the key's mark where `keyed`.
+    /// The words of `profile` under accounting time `within`, with the key's mark where `keyed`.
     pub(crate) fn of(profile: &Profile, within: u32, keyed: bool) -> Self {
         let mut by = profile.named_by(RowTests::of(&profile.filters));
         by.accounting = within;
@@ -546,8 +533,7 @@ pub(crate) struct OfOneModel<'a> {
 }
 
 impl<'a> OfOneModel<'a> {
-    /// The question over `bindings`, where `asked` is what each asks of a
-    /// request, place for place.
+    /// The question over `bindings`; `asked[i]` is what binding `i` asks of a request.
     pub(crate) fn of(bindings: &'a [Binding], asked: &[RequestMatch]) -> Self {
         Self {
             bindings,
