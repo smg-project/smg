@@ -779,18 +779,15 @@ smg_policy_admission_rate_limit_requests_total{admission=\"gate\",rate_limit=\"0
     .await
     .unwrap();
     assert!(killed_by.is_none(), "{killed_by:?}");
+    assert_eq!(findings.len(), 2, "{findings:?}");
     assert!(
         findings[0].contains("an expectation caught mutant `m`") && findings[0].contains("503"),
         "{findings:?}"
     );
     assert!(
-        findings.iter().any(|f| f.contains("rate limit:")
-            && f.contains("passed 5")
-            && f.contains("above the limit's")),
-        "{findings:?}"
-    );
-    assert!(
-        !findings.iter().any(|f| f.contains("no sample")),
+        findings[1].contains("rate limit:")
+            && findings[1].contains("passed 5")
+            && findings[1].contains("above the limit's"),
         "{findings:?}"
     );
 
@@ -931,7 +928,8 @@ smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 1\n"
         .unwrap_err();
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("the cell did not run to its end under mutant `m`"),
+        msg.contains("the cell did not run to its end under mutant `m`")
+            && msg.contains("within 50 ms"),
         "{msg}"
     );
     let seen_text = fs::read_to_string(dir.join(suite::SEEN_FILE))
@@ -946,12 +944,15 @@ smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 1\n"
         .unwrap_err();
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("the cell did not run to its end under mutant `m`"),
-        "{msg}"
+        msg.contains("the cell did not run to its end under mutant `m`")
+            && msg.contains("within 50 ms"),
+        "missing script timeout cause: {msg}"
     );
     assert!(
-        msg.contains(suite::SEEN_FILE),
-        "missing write_seen error: {msg}"
+        msg.contains(suite::SEEN_FILE)
+            && msg.contains("creating ")
+            && msg.contains(&missing_dir.display().to_string()),
+        "missing write_seen error detail: {msg}"
     );
 }
 

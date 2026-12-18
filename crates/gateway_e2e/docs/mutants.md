@@ -10,7 +10,7 @@ A cell must be able to fail.
 | `gateway-e2e mutants --jobs 2 --out e2e-mutants` | Runs up to two mutants at once and keeps the run folder at `e2e-mutants`. |
 | `gateway-e2e mutants --cells crates/gateway_e2e/cells/canaries` | Runs the mutants of another cells folder. |
 
-The exit code is 0 when every mutant was killed, 1 when a cell still passed, timed out, failed to start, or hit an error or invariant fault, 2 when the run could not be made, 3 when bed cleanup failed after the run (including when a mutant also failed), and 130 or 143 when stopped by SIGINT or SIGTERM.
+The exit code is 0 when every mutant was killed, 1 when a cell still passed, timed out, failed to start, or hit an error or invariant fault, 2 when the run could not be made or its report could not be written, 3 when bed cleanup failed after the run (including when a mutant also failed), and 130 or 143 when stopped by SIGINT or SIGTERM.
 
 ## Writing a mutant
 
@@ -58,7 +58,7 @@ Use a separate `--out` folder for `mutants` and `run` (for example `--out "$out/
 Every selected cell that carries neither `mutants` nor `not_under` specs is listed before the mutant outcomes, and the summary line prints how many cells still carry neither:
 
 ```text
-10 mutants: 10 killed, 0 failed; 440 of 470 cells without a mutant or not_under spec
+10 mutants: 10 killed, 0 failed; 446 of 476 cells without a mutant or not_under spec
 ```
 
 As follow-up pull requests add mutants or `not_under` specs group by group, that count goes down.
