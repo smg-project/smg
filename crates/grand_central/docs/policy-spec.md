@@ -122,7 +122,7 @@ So a folded send can count for longer than it would alone.
 The far bound is 49,152 folded sends, counted for each rank of a worker by itself: a worker of one rank has one count.
 A rank that holds them folds no more: where it would fold, it lets go the oldest sends outside its folds, down to 8,192 of them.
 
-A profile that sets `sent_ttl_ms` or `sent_report_delay_ms` is refused unless one of its stages reads the tally.
+A profile that sets `sent_ttl_ms` or `sent_report_delay_ms` is refused unless one of its stages or a bound admission load limit reads the tally.
 Of the built-in stages, these read it:
 
 - `least-load`

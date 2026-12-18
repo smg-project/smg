@@ -360,7 +360,7 @@ where
 fn reading_a_chat_request_through_the_entry_check() {
     entry_check_allocations::<ChatCompletionRequest>(
         "chat",
-        6,
+        5,
         r#"{"model":"m","messages":[{"role":"system","content":"You are a helpful assistant."},{"role":"user","content":"Hello!"}]}"#,
     )
     .expect("the body is accepted");
@@ -372,7 +372,7 @@ fn reading_a_chat_request_through_the_entry_check() {
 fn reading_a_chat_request_with_a_tool_through_the_entry_check() {
     entry_check_allocations::<ChatCompletionRequest>(
         "chat-tools",
-        37,
+        36,
         r#"{"model":"m","messages":[{"role":"user","content":"What is the weather like in Boston today?"}],"tools":[{"type":"function","function":{"name":"get_current_weather","description":"Get the current weather in a given location","parameters":{"type":"object","properties":{"location":{"type":"string","description":"The city and state, e.g. San Francisco, CA"},"unit":{"type":"string","enum":["celsius","fahrenheit"]}},"required":["location"]}}}],"tool_choice":"auto"}"#,
     )
     .expect("the body is accepted");
@@ -383,7 +383,7 @@ fn reading_a_chat_request_with_a_tool_through_the_entry_check() {
 fn reading_a_completion_request_through_the_entry_check() {
     entry_check_allocations::<openai_protocol::completion::CompletionRequest>(
         "completion",
-        4,
+        3,
         r#"{"model":"m","prompt":"Say this is a test","max_tokens":7,"temperature":0}"#,
     )
     .expect("the body is accepted");
@@ -394,7 +394,7 @@ fn reading_a_completion_request_through_the_entry_check() {
 fn reading_a_generate_request_through_the_entry_check() {
     entry_check_allocations::<openai_protocol::generate::GenerateRequest>(
         "generate",
-        5,
+        4,
         r#"{"model":"m","text":"The capital of France is","sampling_params":{"max_new_tokens":16,"temperature":0}}"#,
     )
     .expect("the body is accepted");
@@ -405,7 +405,7 @@ fn reading_a_generate_request_through_the_entry_check() {
 fn reading_a_responses_request_through_the_entry_check() {
     entry_check_allocations::<openai_protocol::responses::ResponsesRequest>(
         "responses",
-        4,
+        3,
         r#"{"model":"m","input":"Tell me a three sentence bedtime story about a unicorn."}"#,
     )
     .expect("the body is accepted");
@@ -416,7 +416,7 @@ fn reading_a_responses_request_through_the_entry_check() {
 fn reading_a_messages_request_through_the_entry_check() {
     entry_check_allocations::<openai_protocol::messages::CreateMessageRequest>(
         "messages",
-        7,
+        6,
         r#"{"model":"m","max_tokens":1024,"messages":[{"role":"user","content":"Hello, world"}]}"#,
     )
     .expect("the body is accepted");
@@ -427,7 +427,7 @@ fn reading_a_messages_request_through_the_entry_check() {
 fn reading_an_embeddings_request_through_the_entry_check() {
     entry_check_allocations::<openai_protocol::embedding::EmbeddingRequest>(
         "embeddings",
-        5,
+        4,
         r#"{"model":"m","input":"The food was delicious and the waiter was friendly.","encoding_format":"float"}"#,
     )
     .expect("the body is accepted");
@@ -438,7 +438,7 @@ fn reading_an_embeddings_request_through_the_entry_check() {
 fn reading_a_rerank_request_through_the_entry_check() {
     entry_check_allocations::<openai_protocol::rerank::RerankRequest>(
         "rerank",
-        7,
+        6,
         r#"{"model":"m","query":"What is the capital of France?","documents":["Paris is the capital of France.","Berlin is the capital of Germany."]}"#,
     )
     .expect("the body is accepted");
@@ -449,7 +449,7 @@ fn reading_a_rerank_request_through_the_entry_check() {
 fn reading_a_tokenize_request_through_the_entry_check() {
     entry_check_allocations::<openai_protocol::tokenize::TokenizeRequest>(
         "tokenize",
-        4,
+        3,
         r#"{"model":"m","prompt":"Hello, world"}"#,
     )
     .expect("the body is accepted");
@@ -460,7 +460,7 @@ fn reading_a_tokenize_request_through_the_entry_check() {
 fn reading_a_classify_request_through_the_entry_check() {
     entry_check_allocations::<openai_protocol::classify::ClassifyRequest>(
         "classify",
-        4,
+        3,
         r#"{"model":"m","input":"I loved this film."}"#,
     )
     .expect("the body is accepted");
@@ -471,7 +471,7 @@ fn reading_a_classify_request_through_the_entry_check() {
 fn reading_an_interactions_request_through_the_entry_check() {
     entry_check_allocations::<openai_protocol::interactions::InteractionsRequest>(
         "interactions",
-        4,
+        3,
         r#"{"model":"m","input":"Tell me a short joke."}"#,
     )
     .expect("the body is accepted");
@@ -482,7 +482,7 @@ fn reading_an_interactions_request_through_the_entry_check() {
 fn reading_a_decisions_request_through_the_entry_check() {
     entry_check_allocations::<DecisionsRequest>(
         "decisions",
-        7,
+        6,
         r#"{"model":"m","input":"The food was delicious and the waiter was friendly.","questions":[{"type":"predicate","instructions":"Is this review positive?"}]}"#,
     )
     .expect("the body is accepted");
@@ -493,7 +493,7 @@ fn reading_a_decisions_request_through_the_entry_check() {
 fn reading_a_system_one_request_through_the_entry_check() {
     entry_check_allocations::<openai_protocol::systemone::SystemOneRequest>(
         "systemone",
-        9,
+        8,
         r#"{"model":"m","state":"The connection failed again after the update.","questions":{"urgent":{"type":"noul","instructions":"Is it urgent?"}}}"#,
     )
     .expect("the body is accepted");
@@ -504,7 +504,7 @@ fn reading_a_system_one_request_through_the_entry_check() {
 fn reading_a_realtime_session_request_through_the_entry_check() {
     entry_check_allocations::<openai_protocol::realtime_session::RealtimeSessionCreateRequest>(
         "realtime-session",
-        4,
+        3,
         r#"{"type":"realtime","model":"m"}"#,
     )
     .expect("the body is accepted");
@@ -517,7 +517,7 @@ fn reading_a_realtime_session_request_through_the_entry_check() {
 fn reading_an_empty_conversations_body_through_the_entry_check() {
     entry_check_allocations::<openai_protocol::validated::ValueBody>(
         "conversations-empty",
-        2,
+        1,
         "{}",
     )
     .expect("the body is accepted");

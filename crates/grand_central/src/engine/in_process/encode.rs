@@ -751,6 +751,8 @@ impl EncodeLists<'_> {
                     first: pair.classes.first(),
                     // A demand left each side the workers that meet it.
                     part,
+                    prefill_places: prefill_records.places_by_id(),
+                    decode_places: decode_records.places_by_id(),
                 };
                 let encode = EncodePool {
                     encoders: rows,
