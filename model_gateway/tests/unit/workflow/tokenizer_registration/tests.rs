@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use openai_protocol::{model_card::ModelCard, worker::WorkerType};
 use smg_worker::test_support::no_health_check;
+use tokio::sync::oneshot;
 use wfaas::WorkflowInstanceId;
 
 use super::*;
@@ -25,7 +26,7 @@ fn tokenizer_sources_prefer_ready_and_skip_unhealthy_workers() {
             .build();
         registry.register(Arc::new(worker)).unwrap();
     }
-    let workers = tokenizer_workers(&registry, "m");
+    let workers = tokenizer_workers(&registry, "m", false);
     let statuses: Vec<_> = workers.iter().map(|worker| worker.status()).collect();
     assert_eq!(statuses, [Ready, Pending]);
 }
@@ -139,6 +140,7 @@ fn test_tokenizer_config_request_serialization() {
         cache_config: None,
         fail_on_duplicate: false,
         for_worker: false,
+        inferred_from_model_id: false,
     };
 
     let json = serde_json::to_string(&config).unwrap();
@@ -174,6 +176,7 @@ fn test_tokenizer_config_request_fail_on_duplicate_true() {
         cache_config: None,
         fail_on_duplicate: true,
         for_worker: false,
+        inferred_from_model_id: false,
     };
 
     let json = serde_json::to_string(&config).unwrap();
@@ -197,6 +200,7 @@ fn test_tokenizer_config_request_with_cache() {
         }),
         fail_on_duplicate: false,
         for_worker: false,
+        inferred_from_model_id: false,
     };
 
     let json = serde_json::to_string(&config).unwrap();
@@ -406,6 +410,7 @@ async fn load(app_context: &Arc<AppContext>, id: &str, name: &str, source: &str,
         cache_config: None,
         fail_on_duplicate: false,
         for_worker,
+        inferred_from_model_id: false,
     };
     let mut context = WorkflowContext::new(
         WorkflowInstanceId::new(),
@@ -482,7 +487,7 @@ async fn a_failed_fetch_names_its_first_failure_alone() {
             ))
             .expect("register worker");
     }
-    let error = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
+    let error = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None, false, None)
         .await
         .err()
         .expect("no worker serves a tokenizer");
@@ -505,7 +510,1187 @@ fn request(name: &str, source: &std::path::Path) -> TokenizerConfigRequest {
         cache_config: None,
         fail_on_duplicate: false,
         for_worker: false,
+        inferred_from_model_id: false,
     }
+}
+
+/// An inferred worker model ID that looks like an OpenAI model (`org/gpt-4o`) must not silently
+/// succeed via the built-in tiktoken name heuristic when no worker bundle or checkpoint exists.
+#[tokio::test]
+async fn inferred_openai_named_model_without_worker_bundle_does_not_load_builtin_tiktoken() {
+    let home = tempfile::tempdir().unwrap();
+    let refused = smg_worker::test_support::RefusedAddress::reserve();
+    let endpoint = format!("http://{}", refused.addr());
+    let _env = HubEnv::set(home.path(), &endpoint).await;
+
+    let app_context = app_context(WorkerRegistry::new());
+    let mut req = request("org/gpt-4o", std::path::Path::new("org/gpt-4o"));
+    req.for_worker = true;
+    req.inferred_from_model_id = true;
+    let mut context = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(req, Arc::clone(&app_context)),
+    );
+    let result = LoadTokenizerStep.execute(&mut context).await;
+    assert!(
+        result.is_err(),
+        "inferred OpenAI-style model id must fail when neither worker bundle nor Hub checkpoint is available"
+    );
+    assert!(!app_context.tokenizer_registry.contains("org/gpt-4o"));
+}
+
+/// An inferred worker model ID that looks like an OpenAI model (`org/gpt-4o`) skips the built-in
+/// tiktoken name heuristic and falls back to the gRPC worker's `GetTokenizer` bundle.
+#[tokio::test]
+async fn inferred_openai_named_model_fetches_worker_bundle_instead_of_builtin_tiktoken() {
+    use std::pin::Pin;
+
+    use futures::Stream;
+    use openai_protocol::worker::RuntimeType;
+    use smg_grpc_client::{
+        common_proto as common,
+        tokenspeed_proto::{
+            self as ts,
+            token_speed_scheduler_server::{TokenSpeedScheduler, TokenSpeedSchedulerServer},
+        },
+    };
+    use tokio::{net::TcpListener, sync::oneshot};
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::{transport::Server, Request, Response, Status};
+
+    type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+    struct MockTokenizerEngine {
+        bundle: StreamBundle,
+    }
+
+    #[tonic::async_trait]
+    impl TokenSpeedScheduler for MockTokenizerEngine {
+        type GenerateStream = BoxStream<ts::GenerateResponse>;
+        type SubscribeKvEventsStream = BoxStream<common::KvEventBatch>;
+        type GetTokenizerStream = BoxStream<common::GetTokenizerChunk>;
+
+        async fn generate(
+            &self,
+            _: Request<ts::GenerateRequest>,
+        ) -> Result<Response<Self::GenerateStream>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn health_check(
+            &self,
+            _: Request<ts::HealthCheckRequest>,
+        ) -> Result<Response<ts::HealthCheckResponse>, Status> {
+            Ok(Response::new(ts::HealthCheckResponse {
+                healthy: true,
+                message: "ok".to_string(),
+            }))
+        }
+
+        async fn abort(
+            &self,
+            _: Request<ts::AbortRequest>,
+        ) -> Result<Response<ts::AbortResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn get_model_info(
+            &self,
+            _: Request<ts::GetModelInfoRequest>,
+        ) -> Result<Response<ts::GetModelInfoResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn get_server_info(
+            &self,
+            _: Request<ts::GetServerInfoRequest>,
+        ) -> Result<Response<ts::GetServerInfoResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn flush_cache(
+            &self,
+            _: Request<common::FlushCacheRequest>,
+        ) -> Result<Response<common::FlushCacheResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn get_loads(
+            &self,
+            _: Request<ts::GetLoadsRequest>,
+        ) -> Result<Response<ts::GetLoadsResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn subscribe_kv_events(
+            &self,
+            _: Request<common::SubscribeKvEventsRequest>,
+        ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn start_profile(
+            &self,
+            _: Request<common::StartProfileRequest>,
+        ) -> Result<Response<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn stop_profile(
+            &self,
+            _: Request<common::StopProfileRequest>,
+        ) -> Result<Response<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn get_tokenizer(
+            &self,
+            _: Request<common::GetTokenizerRequest>,
+        ) -> Result<Response<Self::GetTokenizerStream>, Status> {
+            let chunk = common::GetTokenizerChunk {
+                data: self.bundle.compressed_data.clone(),
+                sha256: self.bundle.sha256.clone(),
+            };
+            Ok(Response::new(Box::pin(futures::stream::iter([Ok(chunk)]))))
+        }
+    }
+
+    const MODEL: &str = "org/gpt-4o";
+    let home = tempfile::tempdir().unwrap();
+    let refused = smg_worker::test_support::RefusedAddress::reserve();
+    let endpoint = format!("http://{}", refused.addr());
+    let _env = HubEnv::set(home.path(), &endpoint).await;
+
+    let dir = test_support::tokenizer_dir();
+    let bundle = bundle_of([
+        (
+            "tokenizer.json",
+            std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap(),
+        ),
+        (
+            "tokenizer_config.json",
+            serde_json::json!({"chat_template": "from-worker-bundle"}).to_string(),
+        ),
+    ]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let engine = MockTokenizerEngine { bundle };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test stops and awaits the mock gRPC server"
+    )]
+    let handle = tokio::spawn(async move {
+        let _ = Server::builder()
+            .add_service(TokenSpeedSchedulerServer::new(engine))
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                let _ = stopped.await;
+            })
+            .await;
+    });
+
+    let workers = WorkerRegistry::new();
+    let worker = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new(MODEL))
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    workers.register(Arc::new(worker)).unwrap();
+
+    let app_context = app_context(workers);
+    let mut req = request(MODEL, std::path::Path::new(MODEL));
+    req.for_worker = true;
+    req.inferred_from_model_id = true;
+    let mut context = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(req, Arc::clone(&app_context)),
+    );
+    let result = LoadTokenizerStep.execute(&mut context).await;
+
+    let _ = stop.send(());
+    let _ = handle.await;
+
+    assert_eq!(result.expect("load step succeeds"), StepResult::Success);
+    let tok = app_context
+        .tokenizer_registry
+        .get(MODEL)
+        .expect("tokenizer");
+    let messages = [serde_json::json!({"role": "user", "content": "hello"})];
+    let rendered = tok
+        .apply_chat_template(&messages, Default::default())
+        .expect("worker bundle supplies its chat template instead of built-in tiktoken");
+    assert_eq!(rendered, "from-worker-bundle");
+}
+
+/// An inferred model ID must fetch the gRPC worker's `GetTokenizer` bundle before touching
+/// Hugging Face Hub, so a served name that collides with a Hub repo or a stalled Hub endpoint
+/// never overrides or blocks the worker's own tokenizer.
+#[tokio::test]
+async fn inferred_model_id_fetches_worker_bundle_before_stalled_hub() {
+    use std::{
+        pin::Pin,
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
+
+    use futures::Stream;
+    use openai_protocol::worker::RuntimeType;
+    use smg_grpc_client::{
+        common_proto as common,
+        tokenspeed_proto::{
+            self as ts,
+            token_speed_scheduler_server::{TokenSpeedScheduler, TokenSpeedSchedulerServer},
+        },
+    };
+    use tokio::{net::TcpListener, sync::oneshot};
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::{transport::Server, Request, Response, Status};
+
+    type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+    struct BundleOnlyEngine {
+        bundle: StreamBundle,
+    }
+
+    #[tonic::async_trait]
+    impl TokenSpeedScheduler for BundleOnlyEngine {
+        type GenerateStream = BoxStream<ts::GenerateResponse>;
+        type SubscribeKvEventsStream = BoxStream<common::KvEventBatch>;
+        type GetTokenizerStream = BoxStream<common::GetTokenizerChunk>;
+
+        async fn generate(
+            &self,
+            _: Request<ts::GenerateRequest>,
+        ) -> Result<Response<Self::GenerateStream>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn health_check(
+            &self,
+            _: Request<ts::HealthCheckRequest>,
+        ) -> Result<Response<ts::HealthCheckResponse>, Status> {
+            Ok(Response::new(ts::HealthCheckResponse {
+                healthy: true,
+                message: "ok".to_string(),
+            }))
+        }
+
+        async fn abort(
+            &self,
+            _: Request<ts::AbortRequest>,
+        ) -> Result<Response<ts::AbortResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn get_model_info(
+            &self,
+            _: Request<ts::GetModelInfoRequest>,
+        ) -> Result<Response<ts::GetModelInfoResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn get_server_info(
+            &self,
+            _: Request<ts::GetServerInfoRequest>,
+        ) -> Result<Response<ts::GetServerInfoResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn flush_cache(
+            &self,
+            _: Request<common::FlushCacheRequest>,
+        ) -> Result<Response<common::FlushCacheResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn get_loads(
+            &self,
+            _: Request<ts::GetLoadsRequest>,
+        ) -> Result<Response<ts::GetLoadsResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn subscribe_kv_events(
+            &self,
+            _: Request<common::SubscribeKvEventsRequest>,
+        ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn start_profile(
+            &self,
+            _: Request<common::StartProfileRequest>,
+        ) -> Result<Response<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn stop_profile(
+            &self,
+            _: Request<common::StopProfileRequest>,
+        ) -> Result<Response<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn get_tokenizer(
+            &self,
+            _: Request<common::GetTokenizerRequest>,
+        ) -> Result<Response<Self::GetTokenizerStream>, Status> {
+            let chunk = common::GetTokenizerChunk {
+                data: self.bundle.compressed_data.clone(),
+                sha256: self.bundle.sha256.clone(),
+            };
+            Ok(Response::new(Box::pin(futures::stream::iter([Ok(chunk)]))))
+        }
+    }
+
+    const MODEL: &str = "meta-llama/Llama-3.1-8B-Instruct";
+    let home = tempfile::tempdir().unwrap();
+    let hub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_addr = hub_listener.local_addr().unwrap();
+    let hub_hit = Arc::new(AtomicBool::new(false));
+    let hub_hit_task = Arc::clone(&hub_hit);
+    let (stop_hub, mut stopped_hub) = oneshot::channel::<()>();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test stops and awaits the stalled Hub listener"
+    )]
+    let hub_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            tokio::select! {
+                _ = &mut stopped_hub => break,
+                accepted = hub_listener.accept() => {
+                    if let Ok((stream, _)) = accepted {
+                        hub_hit_task.store(true, Ordering::SeqCst);
+                        held.push(stream);
+                    }
+                }
+            }
+        }
+    });
+    let hub_endpoint = format!("http://{hub_addr}");
+    let _env = HubEnv::set(home.path(), &hub_endpoint).await;
+
+    let dir = test_support::tokenizer_dir();
+    let bundle = bundle_of([
+        (
+            "tokenizer.json",
+            std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap(),
+        ),
+        (
+            "tokenizer_config.json",
+            serde_json::json!({"chat_template": "from-finetune-worker"}).to_string(),
+        ),
+    ]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let engine = BundleOnlyEngine { bundle };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test stops and awaits the mock gRPC server"
+    )]
+    let handle = tokio::spawn(async move {
+        let _ = Server::builder()
+            .add_service(TokenSpeedSchedulerServer::new(engine))
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                let _ = stopped.await;
+            })
+            .await;
+    });
+
+    let workers = WorkerRegistry::new();
+    let worker = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new(MODEL))
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    workers.register(Arc::new(worker)).unwrap();
+
+    let app_context = app_context(workers);
+    let mut req = request(MODEL, std::path::Path::new(MODEL));
+    req.for_worker = true;
+    req.inferred_from_model_id = true;
+    let mut context = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(req, Arc::clone(&app_context)),
+    );
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(2),
+        LoadTokenizerStep.execute(&mut context),
+    )
+    .await;
+
+    let _ = stop.send(());
+    let _ = stop_hub.send(());
+    let _ = handle.await;
+    let _ = hub_task.await;
+
+    let result = outcome.expect("inferred load stalled on Hub instead of fetching worker bundle");
+    assert_eq!(result.expect("load step succeeds"), StepResult::Success);
+    assert!(
+        !hub_hit.load(Ordering::SeqCst),
+        "inferred worker load must not contact Hub when the worker supplies GetTokenizer"
+    );
+    let tok = app_context
+        .tokenizer_registry
+        .get(MODEL)
+        .expect("tokenizer");
+    let messages = [serde_json::json!({"role": "user", "content": "hello"})];
+    let rendered = tok
+        .apply_chat_template(&messages, Default::default())
+        .expect("worker bundle supplies its chat template");
+    assert_eq!(rendered, "from-finetune-worker");
+}
+
+/// When no gRPC worker supplies a bundle (such as a ZMQ worker), an inferred source still falls
+/// back to `create_checkpoint_tokenizer` and loads a local checkpoint.
+#[tokio::test]
+async fn inferred_model_id_without_grpc_worker_falls_back_to_local_checkpoint() {
+    let dir = test_support::tokenizer_dir();
+    let workers = WorkerRegistry::new();
+    let zmq_worker = BasicWorkerBuilder::new("tcp://127.0.0.1:30001")
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Zmq)
+        .model(ModelCard::new("zmq-model"))
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    workers.register(Arc::new(zmq_worker)).unwrap();
+
+    let app_context = app_context(workers);
+    let mut req = request("zmq-model", dir.path());
+    req.for_worker = true;
+    req.inferred_from_model_id = true;
+    let mut context = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(req, Arc::clone(&app_context)),
+    );
+    let result = LoadTokenizerStep.execute(&mut context).await;
+    assert_eq!(
+        result.expect("local checkpoint fallback succeeds"),
+        StepResult::Success
+    );
+    assert!(app_context.tokenizer_registry.contains("zmq-model"));
+}
+
+#[tokio::test]
+async fn inferred_stalled_workers_time_out_and_fall_back_to_checkpoint() {
+    use std::pin::Pin;
+
+    use futures::Stream;
+    use openai_protocol::worker::RuntimeType;
+    use smg_grpc_client::{
+        common_proto as common,
+        tokenspeed_proto::{
+            self as ts,
+            token_speed_scheduler_server::{TokenSpeedScheduler, TokenSpeedSchedulerServer},
+        },
+    };
+    use tokio::{net::TcpListener, sync::oneshot};
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::{transport::Server, Request, Response, Status};
+
+    type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+    struct StalledTokenizerEngine;
+
+    #[tonic::async_trait]
+    impl TokenSpeedScheduler for StalledTokenizerEngine {
+        type GenerateStream = BoxStream<ts::GenerateResponse>;
+        type SubscribeKvEventsStream = BoxStream<common::KvEventBatch>;
+        type GetTokenizerStream = BoxStream<common::GetTokenizerChunk>;
+
+        async fn generate(
+            &self,
+            _: Request<ts::GenerateRequest>,
+        ) -> Result<Response<Self::GenerateStream>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn health_check(
+            &self,
+            _: Request<ts::HealthCheckRequest>,
+        ) -> Result<Response<ts::HealthCheckResponse>, Status> {
+            Ok(Response::new(ts::HealthCheckResponse {
+                healthy: true,
+                message: "ok".to_string(),
+            }))
+        }
+
+        async fn abort(
+            &self,
+            _: Request<ts::AbortRequest>,
+        ) -> Result<Response<ts::AbortResponse>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn get_model_info(
+            &self,
+            _: Request<ts::GetModelInfoRequest>,
+        ) -> Result<Response<ts::GetModelInfoResponse>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn get_server_info(
+            &self,
+            _: Request<ts::GetServerInfoRequest>,
+        ) -> Result<Response<ts::GetServerInfoResponse>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn flush_cache(
+            &self,
+            _: Request<common::FlushCacheRequest>,
+        ) -> Result<Response<common::FlushCacheResponse>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn get_loads(
+            &self,
+            _: Request<ts::GetLoadsRequest>,
+        ) -> Result<Response<ts::GetLoadsResponse>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn subscribe_kv_events(
+            &self,
+            _: Request<common::SubscribeKvEventsRequest>,
+        ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn start_profile(
+            &self,
+            _: Request<common::StartProfileRequest>,
+        ) -> Result<Response<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn stop_profile(
+            &self,
+            _: Request<common::StopProfileRequest>,
+        ) -> Result<Response<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn get_tokenizer(
+            &self,
+            _: Request<common::GetTokenizerRequest>,
+        ) -> Result<Response<Self::GetTokenizerStream>, Status> {
+            std::future::pending().await
+        }
+    }
+
+    let dir = test_support::tokenizer_dir();
+    let model = dir.path().to_str().unwrap().to_owned();
+    let workers = WorkerRegistry::new();
+    let mut servers = Vec::new();
+    for _ in 0..3 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test stops and awaits the mock gRPC server"
+        )]
+        let handle = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(TokenSpeedSchedulerServer::new(StalledTokenizerEngine))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                    let _ = stopped.await;
+                })
+                .await;
+        });
+        let worker = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(&model))
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build();
+        workers.register(Arc::new(worker)).unwrap();
+        servers.push((stop, handle));
+    }
+
+    assert!(
+        INFERRED_WORKER_FETCH_TIMEOUT < Duration::from_secs(300),
+        "inferred worker fetch timeout must leave budget inside the 300s step deadline"
+    );
+    let app_context = app_context(workers);
+    let mut req = request(&model, dir.path());
+    req.for_worker = true;
+    req.inferred_from_model_id = true;
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(2),
+        load_tokenizer_with_worker_fetch_timeout(&app_context, &req, Duration::from_millis(150)),
+    )
+    .await;
+
+    for (stop, handle) in servers {
+        let _ = stop.send(());
+        let _ = handle.await;
+    }
+
+    let tok = outcome
+        .expect("inferred worker fetch must time out and fall back to checkpoint")
+        .expect("checkpoint fallback succeeds");
+    assert!(tok.vocab_size() > 0);
+}
+
+#[tokio::test]
+async fn inferred_fetch_skips_worker_whose_primary_model_differs() {
+    use std::pin::Pin;
+
+    use futures::Stream;
+    use openai_protocol::worker::RuntimeType;
+    use smg_grpc_client::{
+        common_proto as common,
+        tokenspeed_proto::{
+            self as ts,
+            token_speed_scheduler_server::{TokenSpeedScheduler, TokenSpeedSchedulerServer},
+        },
+    };
+    use tokio::{net::TcpListener, sync::oneshot};
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::{transport::Server, Request, Response, Status};
+
+    type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+    struct StaticBundleEngine {
+        bundle: StreamBundle,
+    }
+
+    #[tonic::async_trait]
+    impl TokenSpeedScheduler for StaticBundleEngine {
+        type GenerateStream = BoxStream<ts::GenerateResponse>;
+        type SubscribeKvEventsStream = BoxStream<common::KvEventBatch>;
+        type GetTokenizerStream = BoxStream<common::GetTokenizerChunk>;
+
+        async fn generate(
+            &self,
+            _: Request<ts::GenerateRequest>,
+        ) -> Result<Response<Self::GenerateStream>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn health_check(
+            &self,
+            _: Request<ts::HealthCheckRequest>,
+        ) -> Result<Response<ts::HealthCheckResponse>, Status> {
+            Ok(Response::new(ts::HealthCheckResponse {
+                healthy: true,
+                message: "ok".to_string(),
+            }))
+        }
+
+        async fn abort(
+            &self,
+            _: Request<ts::AbortRequest>,
+        ) -> Result<Response<ts::AbortResponse>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn get_model_info(
+            &self,
+            _: Request<ts::GetModelInfoRequest>,
+        ) -> Result<Response<ts::GetModelInfoResponse>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn get_server_info(
+            &self,
+            _: Request<ts::GetServerInfoRequest>,
+        ) -> Result<Response<ts::GetServerInfoResponse>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn flush_cache(
+            &self,
+            _: Request<common::FlushCacheRequest>,
+        ) -> Result<Response<common::FlushCacheResponse>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn get_loads(
+            &self,
+            _: Request<ts::GetLoadsRequest>,
+        ) -> Result<Response<ts::GetLoadsResponse>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn subscribe_kv_events(
+            &self,
+            _: Request<common::SubscribeKvEventsRequest>,
+        ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn start_profile(
+            &self,
+            _: Request<common::StartProfileRequest>,
+        ) -> Result<Response<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn stop_profile(
+            &self,
+            _: Request<common::StopProfileRequest>,
+        ) -> Result<Response<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn get_tokenizer(
+            &self,
+            _: Request<common::GetTokenizerRequest>,
+        ) -> Result<Response<Self::GetTokenizerStream>, Status> {
+            let chunk = common::GetTokenizerChunk {
+                data: self.bundle.compressed_data.clone(),
+                sha256: self.bundle.sha256.clone(),
+            };
+            Ok(Response::new(Box::pin(futures::stream::iter([Ok(chunk)]))))
+        }
+    }
+
+    let base_dir = test_support::tokenizer_dir();
+    let tok_json = std::fs::read_to_string(base_dir.path().join("tokenizer.json")).unwrap();
+    let bundle_a = bundle_of([
+        ("tokenizer.json", tok_json.clone()),
+        (
+            "tokenizer_config.json",
+            serde_json::json!({"chat_template": "from-model-a-worker"}).to_string(),
+        ),
+    ]);
+    let bundle_b = bundle_of([
+        ("tokenizer.json", tok_json),
+        (
+            "tokenizer_config.json",
+            serde_json::json!({"chat_template": "from-model-b-pending"}).to_string(),
+        ),
+    ]);
+
+    let checkpoint_b = test_support::tokenizer_dir();
+    std::fs::write(
+        checkpoint_b.path().join("tokenizer_config.json"),
+        serde_json::json!({"chat_template": "from-model-b-checkpoint"}).to_string(),
+    )
+    .unwrap();
+    let model_b = checkpoint_b.path().to_str().unwrap().to_owned();
+
+    let spawn_server = |bundle: StreamBundle| async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test stops and awaits the mock gRPC server"
+        )]
+        let handle = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(TokenSpeedSchedulerServer::new(StaticBundleEngine {
+                    bundle,
+                }))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                    let _ = stopped.await;
+                })
+                .await;
+        });
+        (addr, stop, handle)
+    };
+
+    let (addr_a, stop_a, handle_a) = spawn_server(bundle_a).await;
+    let (addr_b, stop_b, handle_b) = spawn_server(bundle_b).await;
+
+    let messages = [serde_json::json!({"role": "user", "content": "hi"})];
+
+    // Case 1: Ready [A, B] worker + Pending B-only worker -> must pick Pending B-only worker.
+    let workers = WorkerRegistry::new();
+    let multi = BasicWorkerBuilder::new(format!("grpc://{addr_a}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .models(vec![ModelCard::new("model-a"), ModelCard::new(&model_b)])
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    let pending_b = BasicWorkerBuilder::new(format!("grpc://{addr_b}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new(&model_b))
+        .health_config(no_health_check())
+        .status(WorkerStatus::Pending)
+        .build();
+    workers.register(Arc::new(multi)).unwrap();
+    workers.register(Arc::new(pending_b)).unwrap();
+
+    let ctx = app_context(workers);
+    let mut req = request(&model_b, checkpoint_b.path());
+    req.for_worker = true;
+    req.inferred_from_model_id = true;
+    let entry = registered(&ctx, req).await;
+    assert_eq!(
+        entry
+            .tokenizer
+            .apply_chat_template(&messages, Default::default())
+            .unwrap(),
+        "from-model-b-pending"
+    );
+
+    // Case 2: Only a Ready [A, B] worker -> must skip A's bundle and load B's checkpoint.
+    let workers_only_multi = WorkerRegistry::new();
+    let multi2 = BasicWorkerBuilder::new(format!("grpc://{addr_a}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .models(vec![ModelCard::new("model-a"), ModelCard::new(&model_b)])
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    workers_only_multi.register(Arc::new(multi2)).unwrap();
+
+    let ctx2 = app_context(workers_only_multi);
+    let mut req2 = request(&model_b, checkpoint_b.path());
+    req2.for_worker = true;
+    req2.inferred_from_model_id = true;
+    let entry2 = registered(&ctx2, req2).await;
+    assert_eq!(
+        entry2
+            .tokenizer
+            .apply_chat_template(&messages, Default::default())
+            .unwrap(),
+        "from-model-b-checkpoint"
+    );
+
+    let _ = stop_a.send(());
+    let _ = stop_b.send(());
+    let _ = handle_a.await;
+    let _ = handle_b.await;
+}
+
+enum MockGetTokenizer {
+    Bundle(StreamBundle),
+    Stall(Arc<AtomicUsize>),
+}
+
+async fn spawn_mock_tokenizer_server(
+    behavior: MockGetTokenizer,
+) -> (
+    std::net::SocketAddr,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    use std::pin::Pin;
+
+    use futures::Stream;
+    use smg_grpc_client::{
+        common_proto as common,
+        tokenspeed_proto::{
+            self as ts,
+            token_speed_scheduler_server::{TokenSpeedScheduler, TokenSpeedSchedulerServer},
+        },
+    };
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::{transport::Server, Request, Response, Status};
+
+    type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+    struct Engine(MockGetTokenizer);
+
+    #[tonic::async_trait]
+    impl TokenSpeedScheduler for Engine {
+        type GenerateStream = BoxStream<ts::GenerateResponse>;
+        type SubscribeKvEventsStream = BoxStream<common::KvEventBatch>;
+        type GetTokenizerStream = BoxStream<common::GetTokenizerChunk>;
+
+        async fn generate(
+            &self,
+            _: Request<ts::GenerateRequest>,
+        ) -> Result<Response<Self::GenerateStream>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn health_check(
+            &self,
+            _: Request<ts::HealthCheckRequest>,
+        ) -> Result<Response<ts::HealthCheckResponse>, Status> {
+            Ok(Response::new(ts::HealthCheckResponse {
+                healthy: true,
+                message: "ok".to_string(),
+            }))
+        }
+
+        async fn abort(
+            &self,
+            _: Request<ts::AbortRequest>,
+        ) -> Result<Response<ts::AbortResponse>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn get_model_info(
+            &self,
+            _: Request<ts::GetModelInfoRequest>,
+        ) -> Result<Response<ts::GetModelInfoResponse>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn get_server_info(
+            &self,
+            _: Request<ts::GetServerInfoRequest>,
+        ) -> Result<Response<ts::GetServerInfoResponse>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn flush_cache(
+            &self,
+            _: Request<common::FlushCacheRequest>,
+        ) -> Result<Response<common::FlushCacheResponse>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn get_loads(
+            &self,
+            _: Request<ts::GetLoadsRequest>,
+        ) -> Result<Response<ts::GetLoadsResponse>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn subscribe_kv_events(
+            &self,
+            _: Request<common::SubscribeKvEventsRequest>,
+        ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn start_profile(
+            &self,
+            _: Request<common::StartProfileRequest>,
+        ) -> Result<Response<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn stop_profile(
+            &self,
+            _: Request<common::StopProfileRequest>,
+        ) -> Result<Response<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+
+        async fn get_tokenizer(
+            &self,
+            _: Request<common::GetTokenizerRequest>,
+        ) -> Result<Response<Self::GetTokenizerStream>, Status> {
+            match &self.0 {
+                MockGetTokenizer::Bundle(bundle) => {
+                    let chunk = common::GetTokenizerChunk {
+                        data: bundle.compressed_data.clone(),
+                        sha256: bundle.sha256.clone(),
+                    };
+                    Ok(Response::new(Box::pin(futures::stream::iter([Ok(chunk)]))))
+                }
+                MockGetTokenizer::Stall(hits) => {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    std::future::pending().await
+                }
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test stops and awaits the mock gRPC server"
+    )]
+    let handle = tokio::spawn(async move {
+        let _ = Server::builder()
+            .add_service(TokenSpeedSchedulerServer::new(Engine(behavior)))
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                let _ = stopped.await;
+            })
+            .await;
+    });
+    (addr, stop, handle)
+}
+
+#[tokio::test]
+async fn inferred_stalled_worker_fails_over_to_healthy_replica() {
+    use openai_protocol::worker::RuntimeType;
+
+    let base_dir = test_support::tokenizer_dir();
+    let tok_json = std::fs::read_to_string(base_dir.path().join("tokenizer.json")).unwrap();
+    let healthy_bundle = bundle_of([
+        ("tokenizer.json", tok_json),
+        (
+            "tokenizer_config.json",
+            serde_json::json!({"chat_template": "from-healthy-second-worker"}).to_string(),
+        ),
+    ]);
+
+    let checkpoint = test_support::tokenizer_dir();
+    std::fs::write(
+        checkpoint.path().join("tokenizer_config.json"),
+        serde_json::json!({"chat_template": "from-checkpoint-fallback"}).to_string(),
+    )
+    .unwrap();
+    let model = checkpoint.path().to_str().unwrap().to_owned();
+
+    let stalled_hits = Arc::new(AtomicUsize::new(0));
+    let (stalled_addr, stop_stalled, handle_stalled) =
+        spawn_mock_tokenizer_server(MockGetTokenizer::Stall(Arc::clone(&stalled_hits))).await;
+    let (healthy_addr, stop_healthy, handle_healthy) =
+        spawn_mock_tokenizer_server(MockGetTokenizer::Bundle(healthy_bundle)).await;
+
+    let workers = WorkerRegistry::new();
+    for addr in [stalled_addr, healthy_addr] {
+        let worker = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(&model))
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build();
+        workers.register(Arc::new(worker)).unwrap();
+    }
+
+    let ctx = app_context(workers);
+    let mut req = request(&model, checkpoint.path());
+    req.for_worker = true;
+    req.inferred_from_model_id = true;
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(3),
+        load_tokenizer_with_worker_fetch_timeout(&ctx, &req, Duration::from_millis(600)),
+    )
+    .await;
+
+    let _ = stop_stalled.send(());
+    let _ = stop_healthy.send(());
+    let _ = handle_stalled.await;
+    let _ = handle_healthy.await;
+
+    assert_eq!(
+        stalled_hits.load(Ordering::SeqCst),
+        1,
+        "stalled primary worker should be attempted first"
+    );
+    let tok = outcome
+        .expect("worker fetch must finish inside the shared timeout")
+        .expect("healthy second replica supplies tokenizer");
+    let messages = [serde_json::json!({"role": "user", "content": "hi"})];
+    assert_eq!(
+        tok.apply_chat_template(&messages, Default::default())
+            .unwrap(),
+        "from-healthy-second-worker"
+    );
+}
+
+#[tokio::test]
+async fn worker_explicit_fallback_skips_worker_whose_primary_model_differs() {
+    use openai_protocol::worker::RuntimeType;
+
+    let base_dir = test_support::tokenizer_dir();
+    let tok_json = std::fs::read_to_string(base_dir.path().join("tokenizer.json")).unwrap();
+    let bundle_a = bundle_of([
+        ("tokenizer.json", tok_json.clone()),
+        (
+            "tokenizer_config.json",
+            serde_json::json!({"chat_template": "from-model-a-worker"}).to_string(),
+        ),
+    ]);
+    let bundle_b = bundle_of([
+        ("tokenizer.json", tok_json),
+        (
+            "tokenizer_config.json",
+            serde_json::json!({"chat_template": "from-model-b-pending"}).to_string(),
+        ),
+    ]);
+
+    let (addr_a, stop_a, handle_a) =
+        spawn_mock_tokenizer_server(MockGetTokenizer::Bundle(bundle_a)).await;
+    let (addr_b, stop_b, handle_b) =
+        spawn_mock_tokenizer_server(MockGetTokenizer::Bundle(bundle_b)).await;
+
+    let missing_explicit = base_dir.path().join("does-not-exist");
+    let messages = [serde_json::json!({"role": "user", "content": "hi"})];
+
+    // Case 1: Ready [A, B] + Pending B-only -> explicit worker fallback must pick Pending B-only.
+    let workers = WorkerRegistry::new();
+    let multi = BasicWorkerBuilder::new(format!("grpc://{addr_a}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .models(vec![ModelCard::new("model-a"), ModelCard::new("model-b")])
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    let pending_b = BasicWorkerBuilder::new(format!("grpc://{addr_b}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new("model-b"))
+        .health_config(no_health_check())
+        .status(WorkerStatus::Pending)
+        .build();
+    workers.register(Arc::new(multi)).unwrap();
+    workers.register(Arc::new(pending_b)).unwrap();
+
+    let ctx = app_context(workers);
+    let mut req = request("model-b", &missing_explicit);
+    req.for_worker = true;
+    req.inferred_from_model_id = false;
+    let entry = registered(&ctx, req).await;
+    assert_eq!(
+        entry
+            .tokenizer
+            .apply_chat_template(&messages, Default::default())
+            .unwrap(),
+        "from-model-b-pending"
+    );
+
+    // Case 2: Only a Ready [A, B] worker -> explicit worker fallback must fail instead of
+    // installing A's tokenizer under B.
+    let workers_only_multi = WorkerRegistry::new();
+    let multi2 = BasicWorkerBuilder::new(format!("grpc://{addr_a}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .models(vec![ModelCard::new("model-a"), ModelCard::new("model-b")])
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    workers_only_multi.register(Arc::new(multi2)).unwrap();
+
+    let ctx2 = app_context(workers_only_multi);
+    let mut req2 = request("model-b", &missing_explicit);
+    req2.for_worker = true;
+    req2.inferred_from_model_id = false;
+    let mut wf_ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(req2, Arc::clone(&ctx2)),
+    );
+    let result = LoadTokenizerStep.execute(&mut wf_ctx).await;
+    assert!(
+        result.is_err(),
+        "worker-owned explicit fallback must not install model A's bundle for model B"
+    );
+    assert!(!ctx2.tokenizer_registry.contains("model-b"));
+
+    let _ = stop_a.send(());
+    let _ = stop_b.send(());
+    let _ = handle_a.await;
+    let _ = handle_b.await;
 }
 
 /// The registration step run for `request`; the entry it left.
@@ -583,7 +1768,7 @@ async fn a_load_from_files_parses_off_the_runtime_thread() {
     factory::create_tokenizer_with_chat_template(source, None).unwrap();
     assert!(lines.swap(0, Ordering::SeqCst) > 0);
 
-    load_from_source(source, None, None).await.unwrap();
+    load_from_source(source, None, None, true).await.unwrap();
     assert_eq!(lines.load(Ordering::SeqCst), 0);
 }
 
@@ -621,7 +1806,7 @@ async fn a_deepseek_v41_checkpoint_with_a_chat_template_loads_with_its_encoder()
         "{%- for m in messages -%}[{{ m.role }}]{{ m.content }}{%- endfor -%}",
     )
     .unwrap();
-    let tokenizer = load_from_source(dir.path().to_str().unwrap(), None, None)
+    let tokenizer = load_from_source(dir.path().to_str().unwrap(), None, None, true)
         .await
         .unwrap();
     let rendered = tokenizer
@@ -651,7 +1836,7 @@ async fn a_load_that_panics_on_the_pool_unwinds_its_step() {
 /// did before: the hub is not asked for it.
 #[tokio::test]
 async fn a_path_that_is_not_there_fails_as_it_did_on_the_runtime() {
-    let error = load_from_source("/no/such/tokenizer", None, None)
+    let error = load_from_source("/no/such/tokenizer", None, None, true)
         .await
         .err()
         .expect("nothing stands at the path");
@@ -996,8 +2181,10 @@ async fn a_released_load_and_an_untrusted_load_of_one_directory_hold_two_tokeniz
     let dir = test_support::tokenizer_dir();
     let source = dir.path().to_str().unwrap();
 
-    let released = load_from_source(source, None, None).await.unwrap();
-    let untrusted = load_from_source(source, None, Some(false)).await.unwrap();
+    let released = load_from_source(source, None, None, true).await.unwrap();
+    let untrusted = load_from_source(source, None, Some(false), true)
+        .await
+        .unwrap();
 
     assert!(!Arc::ptr_eq(&released, &untrusted));
 }

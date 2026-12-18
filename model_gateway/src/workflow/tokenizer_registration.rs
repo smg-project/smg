@@ -64,6 +64,11 @@ pub struct TokenizerConfigRequest {
     /// Startup and operator requests leave it false.
     #[serde(skip)]
     pub for_worker: bool,
+    /// True when `source` came from a worker's model ID rather than an explicit path or flag.
+    /// Inferred IDs try gRPC `GetTokenizer` first, then fall back to a local path or Hub
+    /// checkpoint without built-in name shortcuts.
+    #[serde(skip)]
+    pub inferred_from_model_id: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,8 +81,9 @@ pub struct TokenizerRemovalRequest {
 /// `tokenizer_load_failed` without `Retry-After`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenizerLoadFailure {
-    /// Neither the worker labels (`tokenizer_path`, `model_path`, `model_id`) nor the router
-    /// flags (`--tokenizer-path`, `--model-path`) supply a nonempty source.
+    /// Neither the model card (`tokenizer_path`), the worker labels (`tokenizer_path`,
+    /// `model_path`, `model_id`), the router flags (`--tokenizer-path`, `--model-path`), nor a
+    /// known `model_id` supply a nonempty source.
     NoSource,
     /// The registration workflow failed; its error, for the log.
     Failed(String),
@@ -91,7 +97,7 @@ impl TokenizerLoadFailure {
     pub fn reason(&self) -> &'static str {
         match self {
             Self::NoSource => {
-                "no tokenizer source in the worker's labels (tokenizer_path, model_path, model_id) or the router configuration"
+                "no tokenizer source in the model card (tokenizer_path), the worker's labels (tokenizer_path, model_path, model_id), the worker's model id, or the router configuration"
             }
             Self::Failed(_) => "the load failed; see the gateway log",
             Self::Removed => "the tokenizer was removed; register one again",
@@ -238,10 +244,15 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         let app_context = require_app_context(context.data.app_context.as_ref())?.clone();
 
         info!(
-            "Loading tokenizer '{}' (id: {}) from source: {}{}",
+            "Loading tokenizer '{}' (id: {}) from source: {}{}{}",
             config.name,
             config.id,
             config.source,
+            if config.inferred_from_model_id {
+                " (inferred from model id)"
+            } else {
+                ""
+            },
             if config.cache_config.is_some() {
                 " with caching"
             } else {
@@ -252,33 +263,20 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         let id = config.id.clone();
         let name = config.name.clone();
         let source = config.source.clone();
-        let chat_template = config.chat_template_path.clone();
-        let cache_config = config.cache_config.clone();
         let for_worker = config.for_worker;
+        let load_config = config.clone();
 
         let result = app_context
             .tokenizer_registry
             .load(&id, &name, &source, || {
-                let source = source.clone();
-                let chat_template = chat_template.clone();
-                let cache_cfg = cache_config.clone();
+                let load_config = load_config.clone();
                 let app_context = app_context.clone();
-                let name = name.clone();
-                let id = id.clone();
                 async move {
-                    let tokenizer = load_tokenizer(
-                        &app_context,
-                        &id,
-                        &name,
-                        &source,
-                        chat_template.as_deref(),
-                        cache_cfg,
-                    )
-                    .await?;
+                    let tokenizer = load_tokenizer(&app_context, &load_config).await?;
                     // Record ownership under the per-name lock before publication so readers
                     // can identify worker-loaded entries as soon as they appear.
-                    if for_worker {
-                        app_context.worker_loaded_tokenizers.insert(id);
+                    if load_config.for_worker {
+                        app_context.worker_loaded_tokenizers.insert(load_config.id);
                     }
                     Ok(tokenizer)
                 }
@@ -315,56 +313,124 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
     }
 }
 
-/// Try a local path or Hugging Face first, then a gRPC worker bundle on failure.
-/// With remote code enabled, a `ChatTemplateLoadError` skips the fallback even for
-/// an untrusted registration source.
+/// Cap the worker-first bundle pass for inferred model IDs so stalled workers
+/// leave room for the checkpoint fallback inside the 300s step deadline; the
+/// budget is split across candidates with a per-worker floor so one stalled
+/// worker cannot starve healthy replicas.
+const INFERRED_WORKER_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Floor for each candidate's slice of `INFERRED_WORKER_FETCH_TIMEOUT` (`budget / 6` = 10s),
+/// keeping large fleets from giving healthy replicas sub-second timeouts.
+const INFERRED_WORKER_MIN_SLOT_DIVISOR: u32 = 6;
+
+/// For explicit sources, try a local path or Hugging Face first, then a gRPC worker bundle on
+/// failure (requiring matching primary models on worker-owned loads; with remote code enabled,
+/// a `ChatTemplateLoadError` skips the fallback even for an untrusted registration source).
+/// For sources inferred from a worker's model ID, try primary-model gRPC workers' `GetTokenizer`
+/// bundles first within [`INFERRED_WORKER_FETCH_TIMEOUT`] (splitting the budget across
+/// candidates so one stalled worker does not block healthy replicas or exhaust the step
+/// deadline), then fall back to a local path or Hub checkpoint without built-in name shortcuts
+/// (logging a warning).
 async fn load_tokenizer(
     app_context: &AppContext,
-    tokenizer_id: &str,
-    model_id: &str,
-    source: &str,
-    chat_template: Option<&str>,
-    cache_cfg: Option<TokenizerCacheConfig>,
+    config: &TokenizerConfigRequest,
 ) -> Result<Arc<dyn Tokenizer>, String> {
-    let config = &app_context.router_config;
+    load_tokenizer_with_worker_fetch_timeout(app_context, config, INFERRED_WORKER_FETCH_TIMEOUT)
+        .await
+}
+
+async fn load_tokenizer_with_worker_fetch_timeout(
+    app_context: &AppContext,
+    config: &TokenizerConfigRequest,
+    inferred_worker_fetch_timeout: Duration,
+) -> Result<Arc<dyn Tokenizer>, String> {
+    let tokenizer_id = config.id.as_str();
+    let model_id = config.name.as_str();
+    let source = config.source.as_str();
+    let chat_template = config.chat_template_path.as_deref();
+    let router_config = &app_context.router_config;
     // Only the source selected at startup may execute checkpoint code.
-    let trust_remote_code = config.trust_remote_code.then(|| {
-        config
+    let trust_remote_code = router_config.trust_remote_code.then(|| {
+        router_config
             .tokenizer_path
             .as_deref()
-            .or(config.model_path.as_deref())
+            .or(router_config.model_path.as_deref())
             == Some(source)
     });
-    let base_tokenizer = match load_from_source(source, chat_template, trust_remote_code).await {
-        Ok(tok) => tok,
-        Err(error) if trust_remote_code.is_some() && error.is::<ChatTemplateLoadError>() => {
-            return Err(error.to_string())
+    let primary_model_only = config.for_worker || config.inferred_from_model_id;
+    let base_tokenizer = if config.inferred_from_model_id {
+        match fetch_tokenizer_from_worker(
+            app_context,
+            tokenizer_id,
+            model_id,
+            chat_template,
+            primary_model_only,
+            Some(inferred_worker_fetch_timeout),
+        )
+        .await
+        {
+            Ok(tok) => tok,
+            Err(worker_err) => {
+                warn!(
+                    model = %model_id,
+                    source = %source,
+                    error = %worker_err,
+                    "Worker tokenizer fetch failed for inferred source; falling back to local/Hub checkpoint load"
+                );
+                load_from_source(source, chat_template, trust_remote_code, false)
+                    .await
+                    .map_err(|local_err| {
+                        format!(
+                            "Failed to fetch tokenizer remotely from worker ({worker_err}) and load locally ({local_err})"
+                        )
+                    })?
+            }
         }
-        Err(local_err) => {
-            debug!(
+    } else {
+        match load_from_source(source, chat_template, trust_remote_code, true).await {
+            Ok(tok) => tok,
+            Err(error) if trust_remote_code.is_some() && error.is::<ChatTemplateLoadError>() => {
+                return Err(error.to_string())
+            }
+            Err(local_err) => {
+                debug!(
                     "Local tokenizer load failed for source '{}', attempting to fetch from worker. Error: {:?}",
                     source, local_err
                 );
 
-            fetch_tokenizer_from_worker(app_context, tokenizer_id, model_id, chat_template)
-                    .await
-                    .map_err(|worker_err| {
-                        format!(
-                            "Failed to load tokenizer locally ({local_err}) and remotely from worker ({worker_err})"
-                        )
-                    })?
+                fetch_tokenizer_from_worker(
+                    app_context,
+                    tokenizer_id,
+                    model_id,
+                    chat_template,
+                    primary_model_only,
+                    None,
+                )
+                .await
+                .map_err(|worker_err| {
+                    format!(
+                        "Failed to load tokenizer locally ({local_err}) and remotely from worker ({worker_err})"
+                    )
+                })?
+            }
         }
     };
 
-    Ok(with_optional_cache(base_tokenizer, cache_cfg))
+    Ok(with_optional_cache(
+        base_tokenizer,
+        config.cache_config.clone(),
+    ))
 }
 
 /// [`tokenizer_shares`] rereads files to check for reuse, avoiding a second parse on a hit.
-/// With remote code disabled (`None`), the factory skips Python renderer discovery.
+/// With remote code disabled (`None`), the factory skips Python renderer discovery. When
+/// `allow_name_heuristics` is false, the factory skips built-in OpenAI and `mock`/`test`
+/// shortcuts and loads only a real local path or Hub checkpoint.
 async fn load_from_source(
     source: &str,
     chat_template: Option<&str>,
     trust_remote_code: Option<bool>,
+    allow_name_heuristics: bool,
 ) -> anyhow::Result<Arc<dyn Tokenizer>> {
     let read = {
         let (source, chat_template) = (source.to_owned(), chat_template.map(str::to_owned));
@@ -372,6 +438,14 @@ async fn load_from_source(
     };
     tokenizer_shares::shares(trust_remote_code)
         .load(read, || async move {
+            if !allow_name_heuristics {
+                return factory::create_checkpoint_tokenizer(
+                    source,
+                    chat_template,
+                    trust_remote_code,
+                )
+                .await;
+            }
             match trust_remote_code {
                 Some(trust) => {
                     factory::create_registered_tokenizer(source, chat_template, trust).await
@@ -515,11 +589,20 @@ fn try_load_multimodal_config(tokenizer_dir: &std::path::Path) -> Option<Multimo
 
 /// Lists the model's ready gRPC workers, then its pending ones. A newly
 /// registered worker can serve its tokenizer before health checks promote it.
-fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn Worker>> {
+/// When `primary_model_only` is set, skips multi-model workers whose primary
+/// model differs, since `GetTokenizerRequest` carries no model selector.
+fn tokenizer_workers(
+    registry: &WorkerRegistry,
+    model_id: &str,
+    primary_model_only: bool,
+) -> Vec<Arc<dyn Worker>> {
     let mut ready = Vec::new();
     let mut pending = Vec::new();
     for worker in registry.get_by_model(model_id).iter() {
         if *worker.connection_mode() != ConnectionMode::Grpc {
+            continue;
+        }
+        if primary_model_only && worker.model_id() != model_id {
             continue;
         }
         match worker.status() {
@@ -537,8 +620,10 @@ async fn fetch_tokenizer_from_worker(
     tokenizer_id: &str,
     model_id: &str,
     chat_template_path: Option<&str>,
+    primary_model_only: bool,
+    total_timeout: Option<Duration>,
 ) -> Result<Arc<dyn Tokenizer>, String> {
-    let workers = tokenizer_workers(&app_context.worker_registry, model_id);
+    let workers = tokenizer_workers(&app_context.worker_registry, model_id, primary_model_only);
 
     if workers.is_empty() {
         return Err(format!(
@@ -558,42 +643,93 @@ async fn fetch_tokenizer_from_worker(
         }
     };
     let worker_count = workers.len();
+    let budget = total_timeout.map(|total| {
+        (
+            total,
+            tokio::time::Instant::now() + total,
+            total / INFERRED_WORKER_MIN_SLOT_DIVISOR,
+        )
+    });
 
-    for worker in workers {
+    for (idx, worker) in workers.into_iter().enumerate() {
         let runtime = worker.metadata().spec.runtime_type;
+        let attempt_timeout = match budget {
+            Some((total, deadline, min_slot)) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    keep_first(format!(
+                        "timed out after {total:?} waiting for worker tokenizer bundle"
+                    ));
+                    break;
+                }
+                let remaining_workers = u32::try_from(worker_count - idx).unwrap_or(u32::MAX);
+                Some(
+                    (remaining / remaining_workers)
+                        .max(min_slot)
+                        .max(Duration::from_nanos(1))
+                        .min(remaining),
+                )
+            }
+            None => None,
+        };
+
         info!(
             "Fetching tokenizer from worker: {} (runtime: {})",
             worker.redacted_url(),
             runtime
         );
 
-        let bundle = match fetch_bundle(worker.as_ref()).await {
-            Ok(bundle) => bundle,
-            Err(failure) => {
-                keep_first(failure);
-                continue;
-            }
+        let attempt = async {
+            let bundle = fetch_bundle(worker.as_ref())
+                .await
+                .map_err(|failure| (false, failure))?;
+            install_bundle(
+                app_context,
+                tokenizer_id,
+                model_id,
+                bundle,
+                chat_template_path,
+            )
+            .await
+            .map_err(|e| {
+                (
+                    true,
+                    format!("worker {} (runtime: {runtime}) {e}", worker.redacted_url()),
+                )
+            })
         };
 
-        match install_bundle(
-            app_context,
-            tokenizer_id,
-            model_id,
-            bundle,
-            chat_template_path,
-        )
-        .await
-        {
+        let result = match attempt_timeout {
+            Some(timeout) => match tokio::time::timeout(timeout, attempt).await {
+                Ok(result) => result,
+                Err(_) => {
+                    warn!(
+                        "Worker {} (runtime: {}) tokenizer fetch timed out after {timeout:?}",
+                        worker.redacted_url(),
+                        runtime,
+                    );
+                    Err((
+                        false,
+                        format!(
+                            "worker {} (runtime: {runtime}) timed out after {timeout:?} waiting for tokenizer bundle",
+                            worker.redacted_url(),
+                        ),
+                    ))
+                }
+            },
+            None => attempt.await,
+        };
+
+        match result {
             Ok(tokenizer) => return Ok(tokenizer),
-            Err(e) => {
-                let failure = format!("worker {} (runtime: {runtime}) {e}", worker.redacted_url());
-                if !load_warned {
+            Err((is_install_err, failure)) => {
+                if is_install_err && !load_warned {
                     load_warned = true;
                     warn!("Tokenizer fetch for model '{model_id}': {failure}");
                 }
                 keep_first(failure);
             }
-        };
+        }
     }
 
     let first_failure = first_failure.unwrap_or_default();

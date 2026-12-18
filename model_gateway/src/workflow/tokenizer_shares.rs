@@ -35,6 +35,10 @@ impl FilesRead {
     /// Before opening files, skip sharing if their combined size exceeds [`HASHED_BYTES`],
     /// excluding files individually over that limit.
     pub(super) fn of(source: &str, chat_template: Option<&str>) -> Option<Self> {
+        // Testing shortcut names can resolve to MockTokenizer without reading disk.
+        if matches!(source, "mock" | "test") {
+            return None;
+        }
         let given = Path::new(source);
         // Resolve the directory once. The loader looks beside a file symlink, not its target.
         let dir = if fs::metadata(given).ok()?.is_dir() {

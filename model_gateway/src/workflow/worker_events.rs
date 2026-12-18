@@ -9,6 +9,7 @@ use smg_worker::{
     registry::{event::WorkerEvent, WorkerId, WorkerOrigin},
 };
 use tokio::sync::broadcast::error::RecvError;
+use tracing::warn;
 
 use super::steps::local::{
     submit_tokenizer_job::submit_tokenizer_job, ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
@@ -109,6 +110,30 @@ async fn load_tokenizer_of_import(
         return;
     };
     let spec = &worker.metadata().spec;
+    // A peer card's filesystem path is on the owner's node: skip it only when
+    // confirmed absent here so it does not mask this gateway's flags, while
+    // preserving the explicit source on filesystem errors.
+    let card_tokenizer_path = match spec
+        .models
+        .find(model_id)
+        .and_then(|card| card.tokenizer_path.as_deref())
+        .filter(|path| !path.is_empty())
+    {
+        Some(path) if names_a_filesystem_path(path) => match tokio::fs::try_exists(path).await {
+            Ok(true) => Some(path),
+            Ok(false) => None,
+            Err(err) => {
+                warn!(
+                    model = %model_id,
+                    path = %path,
+                    error = %err,
+                    "Failed to check imported model card tokenizer_path; preserving explicit source"
+                );
+                Some(path)
+            }
+        },
+        path => path,
+    };
     // The card's template is a path on the owner's node: it is the model's own
     // where the file stands here too; where not, this node's template is first.
     let card = spec
@@ -119,5 +144,21 @@ async fn load_tokenizer_of_import(
         Some(path) if tokio::fs::try_exists(&path).await.unwrap_or(false) => Some(path),
         card => context.router_config.chat_template.clone().or(card),
     };
-    submit_tokenizer_job(context, job_queue, model_id, &spec.labels, chat_template).await;
+    submit_tokenizer_job(
+        context,
+        job_queue,
+        model_id,
+        card_tokenizer_path,
+        &spec.labels,
+        chat_template,
+    )
+    .await;
+}
+
+/// Whether `path` can only name a local path (never a Hugging Face `owner/name`
+/// repo id), matching `llm_tokenizer::factory::names_a_path`.
+fn names_a_filesystem_path(path: &str) -> bool {
+    std::path::Path::new(path).is_absolute()
+        || path.starts_with(['.', '~'])
+        || path.matches('/').count() > 1
 }
