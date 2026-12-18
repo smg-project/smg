@@ -2136,7 +2136,9 @@ impl ZmqEngineClient {
             return Err(only_on("FlushCache", "a vLLM ZMQ backend"));
         };
         let args = vec![OpaqueValue::from(false), OpaqueValue::from(false)];
-        let deadline = Instant::now() + timeout;
+        // Unbounded callers (e.g. FlushCache) pass Duration::MAX; omit the outer
+        // timer on overflow instead of panicking, matching tokio::time::timeout.
+        let deadline = Instant::now().checked_add(timeout);
         let mut pending: futures::stream::FuturesUnordered<_> = client
             .engines()
             .iter()
@@ -2153,12 +2155,15 @@ impl ZmqEngineClient {
                     timeout,
                 );
                 async move {
-                    let outcome = match tokio::time::timeout_at(deadline, call).await {
-                        Ok(outcome) => outcome,
-                        Err(_elapsed) => Err(engine_zmq_client::Error::UtilityTimeout {
-                            method: "reset_prefix_cache".to_string(),
-                            timeout,
-                        }),
+                    let outcome = match deadline {
+                        Some(deadline) => match tokio::time::timeout_at(deadline, call).await {
+                            Ok(outcome) => outcome,
+                            Err(_elapsed) => Err(engine_zmq_client::Error::UtilityTimeout {
+                                method: "reset_prefix_cache".to_string(),
+                                timeout,
+                            }),
+                        },
+                        None => call.await,
                     };
                     (rank, outcome)
                 }
@@ -5336,12 +5341,16 @@ mod tests {
 
         let budget = Duration::from_millis(1000);
         let queue_delay = Duration::from_millis(300);
-        let started = Instant::now();
-        let (result, ()) = tokio::join!(
-            tokio::time::timeout(
-                Duration::from_millis(1200),
-                client.reset_prefix_cache_with_hook(budget, |_| {})
-            ),
+        let ((result, reset_elapsed), ()) = tokio::join!(
+            async {
+                let started = Instant::now();
+                let res = tokio::time::timeout(
+                    Duration::from_millis(1200),
+                    client.reset_prefix_cache_with_hook(budget, |_| {}),
+                )
+                .await;
+                (res, started.elapsed())
+            },
             async {
                 tokio::select! {
                     biased;
@@ -5366,16 +5375,28 @@ mod tests {
                 };
             }
         );
-        let elapsed = started.elapsed();
         let status = result
             .expect("reset should finish within the shared deadline")
             .expect_err("rank 0 failure should surface");
         assert_eq!(status.code(), Code::Internal);
         assert!(status.message().contains("rank 0 boom"), "{status:?}");
         assert!(
-            elapsed < Duration::from_millis(1200),
-            "reset exceeded shared deadline: {elapsed:?}"
+            reset_elapsed >= budget && reset_elapsed < Duration::from_millis(1200),
+            "reset should drain until the shared deadline ({budget:?}..1200ms): {reset_elapsed:?}"
         );
+    }
+
+    /// `FlushCache` passes `Duration::MAX` when no deadline applies; an
+    /// unrepresentable deadline omits the outer timer instead of panicking.
+    #[tokio::test]
+    async fn reset_prefix_cache_accepts_unbounded_duration_max_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connected_ranks(dir.path(), 2).await;
+        let (result, _) = tokio::join!(
+            client.reset_prefix_cache(Duration::MAX),
+            answer_reset(&mut engines, &[Ok(true), Ok(true)])
+        );
+        assert!(result.unwrap());
     }
 
     /// TokenSpeed has no prefix-cache reset on the ZMQ wire.
