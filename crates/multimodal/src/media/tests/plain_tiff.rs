@@ -383,21 +383,30 @@ fn every_single_byte_header_and_ifd_mutation_matches_general_decoder() {
     }
 }
 
-/// Reusing an `0xA5`-poisoned pooled buffer overwrites every byte on both single- and multi-strip TIFFs.
+/// Reusing an `0xA5`-poisoned pooled buffer overwrites every byte on single- and multi-strip TIFFs.
 #[test]
 fn plain_tiff_overwrites_every_byte_of_poisoned_pooled_buffer() {
     static MINE: BufferPool = BufferPool::new();
     buffer_pool::with_pool(&MINE, || {
+        // 320x320 RGB8 = 307,200 B (the pool's 512 KiB class, >= buffer_pool::SMALLEST).
         for (name, file) in [
-            ("single_strip", encode_tiff_rgb8(64, 48)),
-            ("multi_strip_be", build_tiff(true, 64, 48, 7, None, &[], 0)),
+            ("single_strip", encode_tiff_rgb8(320, 320)),
+            (
+                "multi_strip_be",
+                build_tiff(true, 320, 320, 37, None, &[], 0),
+            ),
         ] {
             let expected = general_tiff(&file).expect(name);
-            let total = 64 * 48 * 3;
+            let total = 320 * 320 * 3;
             let mut poison = buffer_pool::take(total);
             poison.fill(0xA5);
             let ptr = poison.as_ptr();
             buffer_pool::recycle(poison);
+            assert_eq!(
+                MINE.held(),
+                512 << 10,
+                "{name}: poisoned buffer must sit in pool"
+            );
 
             let got = decode_image_bytes(&file, None, TransparencyPolicy::KeepAlpha).expect(name);
             assert_eq!(
