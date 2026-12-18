@@ -288,8 +288,9 @@ impl ChainBlockMap {
 
     /// Insert consecutive blocks starting at `first` for the keys given: the lane map writes of one
     /// store. Home slots and mixing are batched as in [`Self::remove_all`]. A key already present
-    /// moves to its new place and `on_moved` sees its old and new places; a block stored again at
-    /// the same place passes through unchanged and `on_moved` does not see it.
+    /// moves to its new place and `on_moved` sees its old and new places; a key stored again at
+    /// the same `BlockRef` gets no call. A changed `BlockRef` need not be a move (a split forwards
+    /// places), so the caller filters with `forwards_to`.
     pub(crate) fn insert_run(
         &mut self,
         keys: impl ExactSizeIterator<Item = SequenceHash> + Clone,

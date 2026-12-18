@@ -117,8 +117,8 @@ impl WordArena {
     /// the step that took the block off that run. That step stands ahead of the block's push: in
     /// its own thread, or through the count's decrement (acquire and release) where two runs shared
     /// an array. The list hands the block from its push to this pop in order.
-    /// The fence covers only the taker's stores: a holder that did not take the block writes it
-    /// by release, by a read-modify-write behind a store of the taker's, or behind a step's start.
+    /// The fence covers only the taker's stores; any other holder must write the block by release,
+    /// by a read-modify-write behind a store of the taker's, or behind a step's start.
     fn freed(list: &SegQueue<u32>) -> Option<u32> {
         let block = list.pop()?;
         fence(Ordering::Release);

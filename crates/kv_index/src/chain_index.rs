@@ -32,8 +32,8 @@
 //!   open-addressing table (linear probing, tombstones, rebuilt at 3/4 load).
 //!
 //! Engine hashes: the index trusts the engine's parent pointers and block identities. Maps are
-//! per worker, so one engine reusing a hash cannot corrupt another worker's view. It carries one
-//! engine hash per distinct block (the first holder's) in an array parallel to the content
+//! per worker, so one engine reusing a hash cannot corrupt another worker's view. The index carries
+//! one engine hash per distinct block (the first holder's) in an array parallel to the content
 //! hashes. The engine hash is a chain hash (of the parent's hash and the block's content), so a
 //! store walk matches a run by one engine hash at the end of its window (`match_run`); the
 //! content hash at the landing is still checked, and a store that fails it
@@ -1696,6 +1696,7 @@ impl ChainIndex {
     /// other content, which the relay's hash check exists to catch; `landing_mismatches` counts
     /// it), and the content hash right after the match (an engine that hashes the same content
     /// differently matches by content where it cannot by engine hash, and is counted).
+    ///
     /// `count` says whether a landing mismatch is counted: the lock-free look at a run finds it
     /// first and then takes the lock, where the locked look finds it again.
     fn match_run(

@@ -128,8 +128,8 @@ impl ChainIndex {
         holders: &mut H,
     ) -> usize {
         let (mut run_id, mut expected) = entry;
-        // Only the words that can carry a holder, not all sixteen: reading and sweeping the rest
-        // for every run visited would cost most of a lookup in a small fleet.
+        // Only the words that can carry a holder, not the whole ceiling: reading and sweeping the
+        // rest for every run visited would cost most of a lookup in a small fleet.
         let words = self.coverage_words();
         let mut alive = [0u64; MAX_WORDS];
         // The partial-holder entries of the run in hand live in a per-thread buffer: a walk writes
