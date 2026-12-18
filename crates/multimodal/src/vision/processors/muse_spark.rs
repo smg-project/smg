@@ -522,7 +522,7 @@ impl MuseSparkVisionProcessor {
             if (width as u32, height as u32) != original {
                 return Err(TransformError::InconsistentShapes);
             }
-            if let Some(kernels) = shared.as_ref() {
+            let last_of_group = if let Some(kernels) = shared.as_ref() {
                 let frame_bytes = frame_byte_len(plan)?;
                 if slot_count == slot_bufs.len() {
                     let mut buf = Vec::new();
@@ -530,38 +530,34 @@ impl MuseSparkVisionProcessor {
                     buf.resize(frame_bytes, 0);
                     slot_bufs.push(buf);
                 }
-                let resized = kernels.resize_into(
+                if !kernels.resize_into(
                     width as u32,
                     height as u32,
                     &data,
                     &mut slot_bufs[slot_count],
-                );
-                if !resized {
+                ) {
                     let fallback = resized_frame(data, width, height, plan, do_resize)?;
                     slot_bufs[slot_count].copy_from_slice(&fallback.data);
                 }
                 slot_count += 1;
-                if slot_count == temporal || index + 1 == count {
-                    let refs: Vec<&[u8]> =
-                        slot_bufs[..slot_count].iter().map(Vec::as_slice).collect();
-                    let slice = &mut out[written * rows_per_group * features..]
-                        [..rows_per_group * features];
-                    patchify_group(&refs, plan, settings, slice);
-                    written += 1;
-                    slot_count = 0;
-                }
+                slot_count == temporal || index + 1 == count
             } else {
                 let frame = resized_frame(data, width, height, plan, do_resize)?;
                 group.push(frame.data);
-                let last_of_group = group.len() == temporal || index + 1 == count;
-                if last_of_group {
-                    let refs: Vec<&[u8]> = group.iter().map(|data| data.as_ref()).collect();
-                    let slice = &mut out[written * rows_per_group * features..]
-                        [..rows_per_group * features];
-                    patchify_group(&refs, plan, settings, slice);
-                    written += 1;
-                    group.clear();
-                }
+                group.len() == temporal || index + 1 == count
+            };
+            if last_of_group {
+                let refs: Vec<&[u8]> = if shared.is_some() {
+                    slot_bufs[..slot_count].iter().map(Vec::as_slice).collect()
+                } else {
+                    group.iter().map(AsRef::as_ref).collect()
+                };
+                let slice =
+                    &mut out[written * rows_per_group * features..][..rows_per_group * features];
+                patchify_group(&refs, plan, settings, slice);
+                written += 1;
+                slot_count = 0;
+                group.clear();
             }
         }
         let plan = plan.ok_or(TransformError::EmptyBatch)?;
@@ -691,24 +687,25 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
             let (width, height, data) = pil_rgb_bytes(image);
             let item_rows = plan.grid_h * plan.grid_w;
             let dst = &mut out[written * features..][..item_rows * features];
-            if let Some(kernels) = shared
+            let reused = match shared
                 .as_ref()
                 .filter(|k| k.takes(width as u32, height as u32))
             {
-                let frame_bytes = frame_byte_len(*plan)?;
-                if reuse_buf.len() != frame_bytes {
-                    reuse_buf.clear();
-                    reuse_buf
-                        .try_reserve_exact(frame_bytes)
-                        .map_err(refused_frame)?;
-                    reuse_buf.resize(frame_bytes, 0);
+                Some(kernels) => {
+                    let frame_bytes = frame_byte_len(*plan)?;
+                    if reuse_buf.len() != frame_bytes {
+                        reuse_buf.clear();
+                        reuse_buf
+                            .try_reserve_exact(frame_bytes)
+                            .map_err(refused_frame)?;
+                        reuse_buf.resize(frame_bytes, 0);
+                    }
+                    kernels.resize_into(width as u32, height as u32, &data, &mut reuse_buf)
                 }
-                if kernels.resize_into(width as u32, height as u32, &data, &mut reuse_buf) {
-                    patchify_group(&[&reuse_buf], *plan, settings, dst);
-                } else {
-                    let frame = resized_frame(data, width, height, *plan, do_resize)?;
-                    patchify_group(&[&frame.data], *plan, settings, dst);
-                }
+                None => false,
+            };
+            if reused {
+                patchify_group(&[&reuse_buf], *plan, settings, dst);
             } else {
                 let frame = resized_frame(data, width, height, *plan, do_resize)?;
                 patchify_group(&[&frame.data], *plan, settings, dst);
