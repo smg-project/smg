@@ -362,6 +362,36 @@ fn answers_in_turn_repeat_one_round_of_workers() {
     assert!(served(&[]).is_empty());
 }
 
+/// `in_turn: false` requires every answer to name a worker and the sequence
+/// to break the turn order.
+#[test]
+fn answers_out_of_turn_must_name_workers_and_break_the_round() {
+    let served = |workers: &[Option<&str>]| {
+        let burst = workers
+            .iter()
+            .map(|worker| answer(200, *worker, 2))
+            .collect();
+        findings_of(
+            &seen_of(burst),
+            "  - answers: { of: burst, status: 200, in_turn: false }",
+        )
+    };
+    let (a, b, c) = (Some("a"), Some("b"), Some("c"));
+    let in_order = vec![
+        "`burst`: the workers served in turn, where the cell expects the turns broken".to_string(),
+    ];
+    assert!(served(&[a, a, b, c]).is_empty());
+    assert!(served(&[a, b, c, a, c, b]).is_empty());
+    assert_eq!(served(&[b, c, a, b, c, a, b]), in_order);
+    assert_eq!(served(&[a, a, a]), in_order);
+    assert_eq!(served(&[a, b]), in_order);
+    assert_eq!(served(&[]), in_order);
+    assert_eq!(
+        served(&[a, None, a]),
+        vec!["`burst`: answer 2 names no worker, so the turn order cannot be read"]
+    );
+}
+
 #[test]
 fn an_entry_of_one_status_holds_its_rules_of_those_answers_alone() {
     // The code, the header and the time hold of the two refusals, not of
@@ -388,6 +418,116 @@ fn an_entry_of_one_status_fails_where_no_answer_carries_it() {
         none,
         ["`burst`: no answer carries status 503, which the entry reads alone"]
     );
+}
+
+#[test]
+fn attempts_catches_a_lost_and_a_duplicate_request_whose_counts_cancel_out() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let mut receipts = Receipts::default();
+    let lost_id = receipts.issue("burst", 0, None, false, None, None);
+    let dup_id = receipts.issue("burst", 1, None, false, None, None);
+    receipts.ingest([
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: String::new(),
+            x_request_id: Some(dup_id.clone()),
+        },
+        Receipt {
+            worker: "b".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 200,
+            request_id: String::new(),
+            x_request_id: Some(dup_id.clone()),
+        },
+    ]);
+    let mut a1 = answer(200, Some("a"), 2);
+    a1.id = lost_id.clone();
+    let mut a2 = answer(200, Some("b"), 2);
+    a2.id = dup_id.clone();
+    let seen = Seen {
+        answers: BTreeMap::from([("burst".to_string(), vec![a1, a2])]),
+        received: BTreeMap::from([("a".to_string(), 1), ("b".to_string(), 1)]),
+        receipts,
+        ..Seen::default()
+    };
+    // Aggregate worker counts look balanced (1 each), yet attempts: 1 catches both.
+    assert!(findings_of(
+        &seen,
+        "  - answers: { of: burst, status: 200 }\n  - received: { a: 1, b: 1 }"
+    )
+    .is_empty());
+    let caught = findings_of(
+        &seen,
+        "  - answers: { of: burst, status: 200, attempts: 1 }",
+    );
+    assert_eq!(caught.len(), 1, "{caught:?}");
+    assert!(
+        caught[0].contains("2 of 2 answers did not reach a worker 1 time(s)")
+            && caught[0].contains(&lost_id),
+        "{caught:?}"
+    );
+}
+
+#[test]
+fn shared_echoed_id_does_not_merge_receipts_or_pass_attempts() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let mut receipts = Receipts::default();
+    let id_a = receipts.issue("burst", 0, None, false, None, None);
+    let id_b = receipts.issue("burst", 1, None, false, None, None);
+    // Simulates `--request-id-headers x-correlation-id` with `x-correlation-id: shared`:
+    // gateway echoes `shared` on both answers while forwarding each harness `x-request-id`.
+    receipts.rebind("burst", 0, "shared");
+    receipts.rebind("burst", 1, "shared");
+    receipts.ingest([
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: String::new(),
+            x_request_id: Some(id_a),
+        },
+        Receipt {
+            worker: "b".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 200,
+            request_id: String::new(),
+            x_request_id: Some(id_b),
+        },
+    ]);
+
+    let mut a1 = answer(200, Some("a"), 2);
+    a1.id = receipts.sent[0].id.clone();
+    let mut a2 = answer(200, Some("b"), 2);
+    a2.id = receipts.sent[1].id.clone();
+    let seen = Seen {
+        answers: BTreeMap::from([("burst".to_string(), vec![a1, a2])]),
+        received: BTreeMap::from([("a".to_string(), 1), ("b".to_string(), 1)]),
+        receipts,
+        ..Seen::default()
+    };
+
+    for want in [2, 1, 0] {
+        let caught = findings_of(
+            &seen,
+            &format!("  - answers: {{ of: burst, status: 200, attempts: {want} }}"),
+        );
+        assert_eq!(caught.len(), 1, "attempts={want}: {caught:?}");
+        assert!(
+            caught[0].contains("ambiguous") && caught[0].contains("shared"),
+            "attempts={want}: {caught:?}"
+        );
+    }
+    assert_ne!(seen.receipts.sent[0].id, seen.receipts.sent[1].id);
+    assert_eq!(seen.receipts.attempts(&seen.receipts.sent[0].id), 1);
+    assert_eq!(seen.receipts.attempts(&seen.receipts.sent[1].id), 1);
 }
 
 #[test]

@@ -190,6 +190,29 @@ async fn a_dispatched_request_that_stated_no_size_is_priced_until_its_workers_ne
     assert_eq!(members.len(), 3, "each member took one request: {named:?}");
 }
 
+/// Closed-loop clients end their requests on one step and ask again within a fraction of a
+/// millisecond, ahead of either dispatch's word. Each report still reads one request running, so
+/// the leases on file add nothing: the second request reads the first in the count from its issue.
+#[tokio::test]
+async fn two_requests_asked_ahead_of_either_dispatch_go_to_two_workers_behind_a_report_of_one() {
+    let mut bed = bed(Some(preset("least_load", 1)), true, (2, 8), []);
+    // The first member waits on nothing, each other on a quarter of a mean prompt.
+    let at = bed.script.taken;
+    let loads = ["w0", "w1", "w2"].iter().enumerate();
+    let loads = loads.map(|(turn, name)| {
+        let mut report = one_rank_load(if turn == 0 { 0 } else { 256 }, 0.1, 1_000.0);
+        report.loads[0].num_running_reqs = 1;
+        report.sampled_at = Some(at - Duration::from_millis(1));
+        (format!("http://{name}:8000"), report)
+    });
+    bed.loads
+        .send_replace(LoadSnapshot::from_loads_for_test(loads.collect()));
+    let first = picked(&bed.ask(frame(1, 1)).await);
+    assert_eq!(first, bed.workers[0], "the member with no work");
+    let second = picked(&bed.ask(frame(2, 2)).await);
+    assert_ne!(second, first, "the second reads the first, sent or not");
+}
+
 #[tokio::test]
 async fn an_answer_that_names_no_worker_or_does_not_leave_files_no_lease() {
     let mut bed = leading([]);
