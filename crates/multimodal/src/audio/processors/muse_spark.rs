@@ -23,15 +23,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::{
-    audio::{
-        decode::audio_max_decoded_bytes,
-        reserve_refused,
-        transforms::{
-            bandlimited_resample_exact_into, ensure_resampled_within, exact_resample_kernel_bounds,
-            peak_abs_if_finite,
-        },
-        AudioPreProcessor, DecodedAudio,
-    },
+    audio::{transforms::bandlimited_resample_exact, AudioPreProcessor, DecodedAudio},
     encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs},
     error::TransformError,
     types::AudioClip,
@@ -219,18 +211,12 @@ impl MuseSparkAudioProcessor {
         &self,
         clips: &[D],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        self.preprocess_clips_within(clips, audio_max_decoded_bytes())
-    }
-
-    fn preprocess_clips_within<D: Borrow<DecodedAudio>>(
-        &self,
-        clips: &[D],
-        max_decoded_bytes: usize,
-    ) -> Result<PreprocessedEncoderInputs, TransformError> {
         TransformError::if_empty(clips)?;
         let samples_per_token = self.params.samples_per_token;
-        // Validate every clip and compute exact padded total before reserving output storage.
-        let mut total_padded = 0_usize;
+        let mut samples: Vec<f32> = Vec::new();
+        let mut token_counts = Vec::with_capacity(clips.len());
+        let mut item_sizes = Vec::with_capacity(clips.len());
+        let mut row_counts = Vec::with_capacity(clips.len());
         for (clip_index, clip) in clips.iter().enumerate() {
             let clip = clip.borrow();
             if clip.sample_rate == 0 {
@@ -243,66 +229,27 @@ impl MuseSparkAudioProcessor {
                     "audio clip at batch index {clip_index} contains no samples"
                 )));
             }
-            if peak_abs_if_finite(&clip.samples).is_none() {
+            if clip.samples.iter().any(|sample| !sample.is_finite()) {
                 return Err(TransformError::ShapeError(format!(
                     "audio clip at batch index {clip_index} contains a non-finite sample"
                 )));
             }
-            let resampled = if clip.sample_rate == self.params.sample_rate {
-                clip.samples.len()
+            let start = samples.len();
+            if clip.sample_rate == self.params.sample_rate {
+                samples.extend_from_slice(&clip.samples);
             } else {
-                let len = ensure_resampled_within(
-                    clip.samples.len(),
+                samples.extend(bandlimited_resample_exact(
+                    &clip.samples,
                     clip.sample_rate,
                     self.params.sample_rate,
-                    max_decoded_bytes,
-                )?;
-                exact_resample_kernel_bounds(clip.sample_rate, self.params.sample_rate)?;
-                len
-            };
+                )?);
+            }
+            let resampled = samples.len() - start;
             if resampled == 0 {
                 return Err(TransformError::ShapeError(format!(
                     "audio clip at batch index {clip_index} is empty after resampling"
                 )));
             }
-            let padded = self
-                .token_count(resampled)
-                .checked_mul(samples_per_token)
-                .ok_or_else(|| {
-                    TransformError::ShapeError(format!(
-                        "audio clip at batch index {clip_index} padded length overflows"
-                    ))
-                })?;
-            u32::try_from(padded).map_err(|_| {
-                TransformError::ShapeError(format!(
-                    "audio clip at batch index {clip_index} has too many samples ({padded})"
-                ))
-            })?;
-            total_padded = total_padded.checked_add(padded).ok_or_else(|| {
-                TransformError::ShapeError("total padded audio length overflows".to_string())
-            })?;
-        }
-        let mut samples: Vec<f32> = Vec::new();
-        samples
-            .try_reserve_exact(total_padded)
-            .map_err(|error| reserve_refused("failed to allocate padded audio batch", error))?;
-        let mut token_counts = Vec::with_capacity(clips.len());
-        let mut item_sizes = Vec::with_capacity(clips.len());
-        let mut row_counts = Vec::with_capacity(clips.len());
-        for (clip_index, clip) in clips.iter().enumerate() {
-            let clip = clip.borrow();
-            let start = samples.len();
-            if clip.sample_rate == self.params.sample_rate {
-                samples.extend_from_slice(&clip.samples);
-            } else {
-                bandlimited_resample_exact_into(
-                    &clip.samples,
-                    clip.sample_rate,
-                    self.params.sample_rate,
-                    &mut samples,
-                )?;
-            }
-            let resampled = samples.len() - start;
             let tokens = self.token_count(resampled);
             let padded = tokens * samples_per_token;
             samples.resize(start + padded, self.params.padding_value);
@@ -514,116 +461,5 @@ mod tests {
             MuseSparkAudioParams::from_configs(&empty_sizes, &PreProcessorConfig::default())
                 .is_err()
         );
-    }
-
-    /// Pins per-clip refusal order across every pair of invalid clips in both orders
-    /// so clip 0's first refusal always wins before any batch work runs.
-    #[test]
-    fn invalid_batches_return_first_clips_refusal_in_order() {
-        let processor = MuseSparkAudioProcessor::default();
-        let zero_rate = DecodedAudio {
-            samples: vec![0.1_f32; 8],
-            sample_rate: 0,
-        };
-        let empty = DecodedAudio {
-            samples: Vec::new(),
-            sample_rate: 16_000,
-        };
-        let nan_clip = DecodedAudio {
-            samples: vec![0.0_f32, f32::NAN, 0.25],
-            sample_rate: 16_000,
-        };
-        let over_cap = DecodedAudio {
-            samples: vec![0.0_f32; 16_000],
-            sample_rate: 1,
-        };
-        let impractical_161 = DecodedAudio {
-            samples: vec![0.0_f32; 402_500],
-            sample_rate: 161,
-        };
-        let impractical_23999 = DecodedAudio {
-            samples: vec![0.0_f32; 16_000],
-            sample_rate: 23_999,
-        };
-        let cases: &[(&str, &DecodedAudio)] = &[
-            ("zero_rate", &zero_rate),
-            ("empty", &empty),
-            ("nan", &nan_clip),
-            ("over_cap", &over_cap),
-            ("impractical_161", &impractical_161),
-            ("impractical_23999", &impractical_23999),
-        ];
-        const CAP_256_MIB: usize = 256 * 1024 * 1024;
-        let single_errs: Vec<String> = cases
-            .iter()
-            .map(|(_, clip)| {
-                processor
-                    .preprocess_clips_within(&[(*clip).clone()], CAP_256_MIB)
-                    .unwrap_err()
-                    .to_string()
-            })
-            .collect();
-        assert!(matches!(
-            processor
-                .preprocess_clips_within(std::slice::from_ref(&over_cap), CAP_256_MIB)
-                .unwrap_err(),
-            TransformError::DecodedTooLarge { .. }
-        ));
-        assert!(
-            single_errs[4].contains("practical size"),
-            "{}",
-            single_errs[4]
-        );
-        assert!(
-            single_errs[5].contains("practical size"),
-            "{}",
-            single_errs[5]
-        );
-
-        // Every ordered pair (clip 0 invalid, clip 1 invalid) must return clip 0's error.
-        for (i, (na, ca)) in cases.iter().enumerate() {
-            for (j, (nb, cb)) in cases.iter().enumerate() {
-                if i == j {
-                    continue;
-                }
-                let err = processor
-                    .preprocess_clips_within(&[(*ca).clone(), (*cb).clone()], CAP_256_MIB)
-                    .unwrap_err();
-                assert_eq!(
-                    err.to_string(),
-                    single_errs[i],
-                    "pair ({na}, {nb}) returned wrong clip's refusal"
-                );
-            }
-        }
-    }
-
-    /// Pins exact output buffer capacity for single and multi-clip resampled batches.
-    #[test]
-    fn preprocess_decoded_reserves_exact_output_capacity() {
-        use crate::encoder_inputs::EncoderInput;
-
-        let processor = MuseSparkAudioProcessor::default();
-        for clips in [
-            vec![decoded(1_000, 48_000)],
-            vec![decoded(1_500, 44_100)],
-            vec![
-                decoded(800, 16_000),
-                decoded(900, 24_000),
-                decoded(700, 8_000),
-            ],
-        ] {
-            let out = processor.preprocess_decoded(&clips).unwrap();
-            let raw = match out.encoder_input {
-                EncoderInput::F32(array) => {
-                    let (raw, offset) = array.into_raw_vec_and_offset();
-                    assert_eq!(offset, Some(0));
-                    Some(raw)
-                }
-                _ => None,
-            };
-            let raw = raw.unwrap();
-            assert_eq!(raw.capacity(), raw.len());
-        }
     }
 }

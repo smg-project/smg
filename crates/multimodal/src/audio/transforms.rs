@@ -309,22 +309,6 @@ pub(super) fn resampled_len(
         .map_err(|_| TransformError::ShapeError("resampled audio length exceeds usize".to_string()))
 }
 
-/// [`ensure_resampled_within_cap`] against an explicit byte cap.
-pub(super) fn ensure_resampled_within(
-    samples: usize,
-    src_sample_rate: usize,
-    dst_sample_rate: usize,
-    max_bytes: usize,
-) -> Result<usize, TransformError> {
-    let resampled = resampled_len(samples, src_sample_rate, dst_sample_rate)?;
-    super::decode::ensure_audio_byte_limit(
-        "resampled",
-        resampled.saturating_mul(size_of::<f32>()),
-        max_bytes,
-    )?;
-    Ok(resampled)
-}
-
 /// The length of a resample, refused where its output would hold more bytes
 /// than the decoded clip may (`SMG_AUDIO_MAX_DECODED_BYTES`), ahead of its
 /// kernel and its allocation: the resampled clip is held to the cap of the
@@ -334,12 +318,13 @@ pub(super) fn ensure_resampled_within_cap(
     src_sample_rate: usize,
     dst_sample_rate: usize,
 ) -> Result<usize, TransformError> {
-    ensure_resampled_within(
-        samples,
-        src_sample_rate,
-        dst_sample_rate,
+    let resampled = resampled_len(samples, src_sample_rate, dst_sample_rate)?;
+    super::decode::ensure_audio_byte_limit(
+        "resampled",
+        resampled.saturating_mul(size_of::<f32>()),
         super::decode::audio_max_decoded_bytes(),
-    )
+    )?;
+    Ok(resampled)
 }
 
 /// Match torchaudio's default `functional.resample`: band-limited sinc
@@ -802,35 +787,28 @@ const EXACT_ROLLOFF: f64 = 0.99;
 /// Quantized strip target size in `i64` samples (256 KiB), keeping each strip L2-resident.
 const EXACT_RESAMPLE_STRIP_SAMPLES: usize = 32_768;
 
-/// Validates the exact resampler's kernel bounds without allocating, returning
-/// `(orig_freq, new_freq, base_freq, width, kernel_len)`.
-pub(super) fn exact_resample_kernel_bounds(
-    src_sample_rate: usize,
-    dst_sample_rate: usize,
-) -> Result<(usize, usize, f64, usize, usize), TransformError> {
-    if src_sample_rate == 0 || dst_sample_rate == 0 {
-        return Err(TransformError::ShapeError(
-            "audio resampling rates must be positive".to_string(),
-        ));
-    }
-    let gcd = greatest_common_divisor(src_sample_rate, dst_sample_rate);
-    let orig_freq = src_sample_rate / gcd;
-    let new_freq = dst_sample_rate / gcd;
-    let base_freq = orig_freq.min(new_freq) as f64 * EXACT_ROLLOFF;
-    let width = (EXACT_FILTER_WIDTH * orig_freq as f64 / base_freq).ceil() as usize;
-    // The shared bounds refuse an impractical rate before anything is built;
-    // the kernel bound (`MAX_RESAMPLE_KERNEL_LEN`) also keeps `i128` sums under 2^114.
-    let (kernel_len, _) =
-        resample_kernel_size(src_sample_rate, dst_sample_rate, orig_freq, new_freq, width)?;
-    Ok((orig_freq, new_freq, base_freq, width, kernel_len))
-}
-
-/// Test wrapper over [`bandlimited_resample_exact_into`] returning an owned `Vec`.
-#[cfg(test)]
+/// [`bandlimited_resample`]'s Hann-windowed sinc filter (width 6, rolloff 0.99)
+/// evaluated on fixed-point `i64` grids in exact `i128` arithmetic, rounding
+/// each output to `f32` once. Streaming in L2 strips computes the exact same
+/// rational per output as whole-clip quantization regardless of strip layout.
 pub(super) fn bandlimited_resample_exact(
     samples: &[f32],
     src_sample_rate: usize,
     dst_sample_rate: usize,
+) -> Result<Vec<f32>, TransformError> {
+    bandlimited_resample_exact_with_strip(
+        samples,
+        src_sample_rate,
+        dst_sample_rate,
+        EXACT_RESAMPLE_STRIP_SAMPLES,
+    )
+}
+
+fn bandlimited_resample_exact_with_strip(
+    samples: &[f32],
+    src_sample_rate: usize,
+    dst_sample_rate: usize,
+    strip_target_samples: usize,
 ) -> Result<Vec<f32>, TransformError> {
     if src_sample_rate == 0 || dst_sample_rate == 0 {
         return Err(TransformError::ShapeError(
@@ -841,57 +819,16 @@ pub(super) fn bandlimited_resample_exact(
         return Ok(samples.to_vec());
     }
     let target_len = ensure_resampled_within_cap(samples.len(), src_sample_rate, dst_sample_rate)?;
-    exact_resample_kernel_bounds(src_sample_rate, dst_sample_rate)?;
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(target_len)
-        .map_err(|error| reserve_refused("failed to allocate resampled audio", error))?;
-    bandlimited_resample_exact_into(samples, src_sample_rate, dst_sample_rate, &mut output)?;
-    Ok(output)
-}
 
-/// [`bandlimited_resample`]'s Hann-windowed sinc filter (width 6, rolloff 0.99)
-/// evaluated on fixed-point `i64` grids in exact `i128` arithmetic and appended
-/// directly into `output`, rounding each output to `f32` once. Because the
-/// convolution computes one exact rational per output, every target and strip
-/// layout yields bit-identical `f32` samples regardless of summation order.
-pub(super) fn bandlimited_resample_exact_into(
-    samples: &[f32],
-    src_sample_rate: usize,
-    dst_sample_rate: usize,
-    output: &mut Vec<f32>,
-) -> Result<usize, TransformError> {
-    bandlimited_resample_exact_into_with_strip(
-        samples,
-        src_sample_rate,
-        dst_sample_rate,
-        EXACT_RESAMPLE_STRIP_SAMPLES,
-        output,
-    )
-}
-
-fn bandlimited_resample_exact_into_with_strip(
-    samples: &[f32],
-    src_sample_rate: usize,
-    dst_sample_rate: usize,
-    strip_target_samples: usize,
-    output: &mut Vec<f32>,
-) -> Result<usize, TransformError> {
-    if src_sample_rate == 0 || dst_sample_rate == 0 {
-        return Err(TransformError::ShapeError(
-            "audio resampling rates must be positive".to_string(),
-        ));
-    }
-    if samples.is_empty() || src_sample_rate == dst_sample_rate {
-        output
-            .try_reserve(samples.len())
-            .map_err(|error| reserve_refused("failed to allocate resampled audio", error))?;
-        output.extend_from_slice(samples);
-        return Ok(samples.len());
-    }
-    let target_len = ensure_resampled_within_cap(samples.len(), src_sample_rate, dst_sample_rate)?;
-    let (orig_freq, new_freq, base_freq, width, kernel_len) =
-        exact_resample_kernel_bounds(src_sample_rate, dst_sample_rate)?;
+    let gcd = greatest_common_divisor(src_sample_rate, dst_sample_rate);
+    let orig_freq = src_sample_rate / gcd;
+    let new_freq = dst_sample_rate / gcd;
+    let base_freq = orig_freq.min(new_freq) as f64 * EXACT_ROLLOFF;
+    let width = (EXACT_FILTER_WIDTH * orig_freq as f64 / base_freq).ceil() as usize;
+    // The shared bounds refuse an impractical rate before anything is built;
+    // the kernel bound (`MAX_RESAMPLE_KERNEL_LEN`) also keeps `i128` sums under 2^114.
+    let (kernel_len, _) =
+        resample_kernel_size(src_sample_rate, dst_sample_rate, orig_freq, new_freq, width)?;
 
     let kernel = EXACT_KERNELS.get_or_build((orig_freq, new_freq), || {
         let orig_freq_f64 = orig_freq as f64;
@@ -943,12 +880,11 @@ fn bandlimited_resample_exact_into_with_strip(
         .map_err(|error| reserve_refused("failed to allocate resample input", error))?;
     quantized.resize(strip_samples, 0);
 
-    let out_start = output.len();
+    let mut output = Vec::new();
     output
-        .try_reserve(target_len)
+        .try_reserve_exact(target_len)
         .map_err(|error| reserve_refused("failed to allocate resampled audio", error))?;
-    output.resize(out_start + target_len, 0.0);
-    let dst = &mut output[out_start..out_start + target_len];
+    output.resize(target_len, 0.0);
 
     let mut block0 = 0_usize;
     while block0 < total_blocks {
@@ -979,19 +915,19 @@ fn bandlimited_resample_exact_into_with_strip(
             new_freq,
             count,
             output_scale,
-            &mut dst[out_off..out_end],
+            &mut output[out_off..out_end],
         );
         block0 += count;
     }
 
-    Ok(target_len)
+    Ok(output)
 }
 
 #[cfg_attr(
     target_arch = "x86_64",
     multiversion::multiversion(targets("x86_64+avx2"))
 )]
-pub(super) fn peak_abs_if_finite(samples: &[f32]) -> Option<f32> {
+fn peak_abs_if_finite(samples: &[f32]) -> Option<f32> {
     let mut peak = 0.0_f32;
     let mut all_finite = true;
     for &sample in samples {
@@ -1828,23 +1764,19 @@ mod tests {
             let input: Vec<f32> = (0..n)
                 .map(|i| (((i * 73 + 19) % 1024) as f32 - 512.0) / 512.0)
                 .collect();
-            let mut whole = Vec::new();
-            super::bandlimited_resample_exact_into_with_strip(
+            let whole = super::bandlimited_resample_exact_with_strip(
                 &input,
                 src_rate,
                 dst_rate,
                 n + 10_000,
-                &mut whole,
             )
             .unwrap();
             for strip_target in [1_usize, 4, 16, 150] {
-                let mut striped = Vec::new();
-                super::bandlimited_resample_exact_into_with_strip(
+                let striped = super::bandlimited_resample_exact_with_strip(
                     &input,
                     src_rate,
                     dst_rate,
                     strip_target,
-                    &mut striped,
                 )
                 .unwrap();
                 let a: Vec<u32> = whole.iter().map(|v| v.to_bits()).collect();
@@ -1872,18 +1804,6 @@ mod tests {
                 out.capacity(),
                 out.len(),
                 "src={src_rate} dst={dst_rate} len={len}"
-            );
-        }
-    }
-
-    /// Pins zero-rate refusal in `exact_resample_kernel_bounds` without panic.
-    #[test]
-    fn exact_resample_kernel_bounds_rejects_zero_rates() {
-        for (src, dst) in [(0, 24_000), (24_000, 0), (0, 0)] {
-            let err = super::exact_resample_kernel_bounds(src, dst).unwrap_err();
-            assert!(
-                matches!(err, TransformError::ShapeError(ref msg) if msg.contains("positive")),
-                "({src}, {dst}): unexpected error {err}"
             );
         }
     }
