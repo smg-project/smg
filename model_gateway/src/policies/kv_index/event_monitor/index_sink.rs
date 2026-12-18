@@ -315,6 +315,7 @@ impl KvEventSink for IndexSink {
         }
         row.index.remove_worker(row.worker_id, blocks);
         Metrics::set_kv_index_blocks(&row.worker_url, 0);
+        Metrics::set_kv_event_degraded_ranks(&row.worker_url, 0);
     }
 
     fn block_size(&self, model: &str) -> Option<u32> {

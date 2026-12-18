@@ -194,3 +194,95 @@ async fn transient_internal_and_unavailable_refusals_keep_retrying_events_withou
         task.await.expect("task ends cleanly");
     }
 }
+
+/// Without a load sink, relay-failure reopen honors the backoff instead of waking on traffic contacts.
+#[tokio::test(start_paused = true)]
+async fn relay_failure_without_load_sink_honors_backoff_despite_contact_wakes() {
+    let (worker, _engine) = connected(Script::Refuse(Status::failed_precondition(
+        "SubscribeKvEvents: relay down",
+    )));
+    let sink = Arc::new(Said::default());
+    let (_leave, mut leaving) = oneshot::channel();
+    let mut backoff = Backoff::new();
+    // 100 ms -> 200 ms -> 400 ms, well past the 100 ms contact-wake floor.
+    backoff.grow();
+    backoff.grow();
+
+    let reopen = {
+        let loop_fut = Rounds::subscription_loop(
+            Arc::clone(&worker),
+            worker.url().to_string(),
+            Some((sink, 7)),
+            "m".to_string(),
+            &mut leaving,
+            None,
+            &mut backoff,
+        );
+        tokio::pin!(loop_fut);
+
+        // Advance past RECONNECT_FLOOR (100 ms) while pulsing contact wakes, staying below 400 ms.
+        let early = tokio::select! {
+            reopen = &mut loop_fut => Some(reopen),
+            () = async {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                liveness::on_contact(&worker);
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                liveness::on_contact(&worker);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            } => None,
+        };
+        assert_eq!(
+            early, None,
+            "contact wakes must not cut the no-load-sink relay backoff short"
+        );
+
+        tokio::time::timeout(Duration::from_millis(200), loop_fut)
+            .await
+            .expect("full 400 ms backoff elapses")
+    };
+    assert!(reopen, "no-load-sink relay failure asks to reopen events");
+    assert_eq!(backoff.delay_ms(), 800, "backoff grows after full wait");
+}
+
+/// A subsequent `FAILED_PRECONDITION` refusal after reopen logs its reason at debug level.
+#[traced_test]
+#[tokio::test(start_paused = true)]
+async fn repeated_relay_failure_logs_new_reason_at_debug_level() {
+    let (worker, _engine) = connected(Script::Sequence(vec![
+        Script::Refuse(Status::failed_precondition("relay endpoint A unreachable")),
+        Script::Refuse(Status::failed_precondition("relay endpoint B unreachable")),
+    ]));
+    let (_leave, mut leaving) = oneshot::channel();
+    let mut backoff = Backoff::new();
+
+    assert!(
+        Rounds::subscription_loop(
+            Arc::clone(&worker),
+            worker.url().to_string(),
+            Some((Arc::new(Said::default()), 7)),
+            "m".to_string(),
+            &mut leaving,
+            None,
+            &mut backoff,
+        )
+        .await
+    );
+    assert!(
+        Rounds::subscription_loop(
+            Arc::clone(&worker),
+            worker.url().to_string(),
+            Some((Arc::new(Said::default()), 8)),
+            "m".to_string(),
+            &mut leaving,
+            None,
+            &mut backoff,
+        )
+        .await
+    );
+
+    assert!(logs_contain("relay endpoint A unreachable"));
+    assert!(
+        logs_contain("relay endpoint B unreachable"),
+        "changed relay-failure reason after reopen must still reach logs"
+    );
+}

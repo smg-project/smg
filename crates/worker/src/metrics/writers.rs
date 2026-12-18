@@ -1155,10 +1155,10 @@ impl Metrics {
         .increment(1);
     }
 
-    /// Whether a worker's backend serves no KV events: its subscription ended
-    /// on `UNIMPLEMENTED`, and until the worker leaves cache-aware routing is
-    /// blind to its cache. A gauge per worker, so a dashboard or an alert sees
-    /// a blind cache-aware router where the log had one WARN line.
+    /// Whether a worker's backend serves no KV events (`UNIMPLEMENTED` or a
+    /// latched `FAILED_PRECONDITION` relay failure) until events connect again
+    /// or the worker leaves. A gauge per worker, so a dashboard or an alert
+    /// sees a blind cache-aware router where the log had one WARN line.
     pub fn set_kv_events_unavailable(worker_url: &str, unavailable: bool) {
         gauge!("smg_kv_events_unavailable", "worker" => intern_string(worker_url))
             .set(if unavailable { 1.0 } else { 0.0 });

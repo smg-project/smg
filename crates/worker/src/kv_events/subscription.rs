@@ -12,7 +12,7 @@ use tokio::{
     sync::{oneshot, Semaphore},
     task::coop::cooperative,
 };
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use super::{
     port::{BatchFacts, BatchOutcome, KvEventSink, ResyncReason, SnapshotChunk},
@@ -462,20 +462,23 @@ impl Rounds {
                 Round::Backoff
             );
         }
-        if !retry_loads && !sleep_or_shutdown(backoff.delay(), wake.as_ref(), shutdown_rx).await {
+        if !retry_loads && !sleep_or_shutdown(backoff.delay(), None, shutdown_rx).await {
             backoff.grow();
             return true;
         }
         false
     }
 
-    pub(super) fn set_unavailable(worker: &Arc<dyn Worker>, worker_url: &str, unavailable: bool) {
+    /// Sync the unavailable gauge and runtime flag for a worker's events stream.
+    fn set_unavailable(worker: &Arc<dyn Worker>, worker_url: &str, unavailable: bool) {
         Metrics::set_kv_events_unavailable(worker_url, unavailable);
         if let Some(state) = worker.runtime_state() {
             state.set_kv_events_unavailable(unavailable);
         }
     }
 
+    /// Map terminal subscribe or mid-stream statuses (`UNIMPLEMENTED`, and
+    /// `FAILED_PRECONDITION` on events) to their exit [`Round`]; `None` retries.
     fn classify_terminal_error<S: KvEventSink>(
         sub: &WorkerSubscription<'_, S>,
         e: &tonic::Status,
@@ -483,6 +486,7 @@ impl Rounds {
         match e.code() {
             tonic::Code::Unimplemented => {
                 match sub.role {
+                    // One operator-facing warning carrying model and servicer reason.
                     Role::Index { .. } => warn!(
                         worker_url = %Endpoint::redacted_str(sub.worker_url),
                         model_id = sub.model_id,
@@ -509,7 +513,14 @@ impl Rounds {
                     .runtime_state()
                     .and_then(|state| state.kv_event_totals())
                     .is_some_and(|totals| totals.unavailable);
-                if !already_unavailable {
+                if already_unavailable {
+                    debug!(
+                        worker_url = %Endpoint::redacted_str(sub.worker_url),
+                        model_id = sub.model_id,
+                        reason = e.message(),
+                        "KV event relay still failed after reopen"
+                    );
+                } else {
                     warn!(
                         worker_url = %Endpoint::redacted_str(sub.worker_url),
                         model_id = sub.model_id,
@@ -526,6 +537,9 @@ impl Rounds {
         }
     }
 
+    /// Run rounds until shutdown, terminal refusal (`Unsupported` or `RelayFailed`),
+    /// or—when `retry_backoff` is `false`—a single backoff wait, returning `Backoff`
+    /// so a failed-relay loads fallback hands back to reopen events.
     async fn rounds_to_end<S: KvEventSink<Batch = KvEventBatch>>(
         sub: &WorkerSubscription<'_, S>,
         shutdown_rx: &mut oneshot::Receiver<()>,

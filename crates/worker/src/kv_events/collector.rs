@@ -48,17 +48,20 @@ pub trait KvEventHost: Send + Sync + 'static {
     /// What an add hands the task it starts.
     type Ticket: Send + 'static;
 
-    /// An events subscription of `model` is added for `worker`.
+    /// An events subscription of `model` is added for `worker`, or reopened
+    /// after a relay failure once the task has called `removed` on the old
+    /// feed.
     ///
     /// Called under the slot lock, which orders it against
     /// [`model_left`](Self::model_left): it must not wait, and it must not
     /// call the collector.
     fn enroll(&self, worker: &Arc<dyn Worker>, model: &str) -> Self::Ticket;
 
-    /// The task opens the worker's place in the sink, ahead of its first
-    /// round. `None` ends the task: the host has said why and counted it.
-    /// The slot stays taken, so the worker is not offered again before its
-    /// removal or its next registration.
+    /// The task opens the worker's place in the sink ahead of its first round,
+    /// and again after its own `removed` when reopening events after a relay
+    /// failure. Through the default [`Self::open_stream`], `None` ends the
+    /// task: the host has said why and counted it, and the slot stays taken
+    /// until removal or re-registration.
     fn open(
         &self,
         ticket: Self::Ticket,
@@ -66,7 +69,9 @@ pub trait KvEventHost: Send + Sync + 'static {
         model: &str,
     ) -> Option<KvEventFeed<Self::Sink>>;
 
-    /// Same as [`Self::open`], distinguishing [`KvEventOpen::LoadsOnly`] from [`KvEventOpen::Skip`].
+    /// Same as [`Self::open`], distinguishing [`KvEventOpen::LoadsOnly`] from
+    /// [`KvEventOpen::Skip`]. The default maps `None` to `Skip`; a host
+    /// overrides it to return `LoadsOnly` for a current worker it cannot index.
     fn open_stream(
         &self,
         ticket: Self::Ticket,
@@ -96,8 +101,8 @@ pub struct KvEventCollector<H: KvEventHost> {
     /// Per-worker subscription slots: worker_url → the live subscription, or
     /// the reservation a removal leaves until the old task has cleaned up.
     /// One mutex over the map, so a slot is read and replaced on one turn;
-    /// Arc so a task can lift its own reservation at the end of its exit
-    /// path.
+    /// tasks hold a `Weak` reference so dropping the collector drops the map
+    /// and closes their shutdown channels even if `Drop::try_lock` contends.
     worker_handles: Arc<Mutex<HashMap<String, Slot>>>,
     /// Where the load records on the event streams go (`KvEventBatch.load`):
     /// the load monitor, which treats them as polls. Weak: the two are
@@ -387,7 +392,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
         let load_sink = self.load_sink.get().cloned();
         let loop_model_id = model_id.clone();
-        let slots = Arc::clone(&self.worker_handles);
+        let slots = Arc::downgrade(&self.worker_handles);
 
         #[expect(
             clippy::disallowed_methods,
@@ -415,10 +420,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     let feed = match next_ticket.take() {
                         Some(ticket) => match opener.open_stream(ticket, &worker, &loop_model_id) {
                             KvEventOpen::Feed(feed) => Some(feed),
-                            KvEventOpen::LoadsOnly => {
-                                Rounds::set_unavailable(&worker, &worker_url, false);
-                                None
-                            }
+                            KvEventOpen::LoadsOnly => None,
                             KvEventOpen::Skip => return,
                         },
                         None => None,
@@ -436,12 +438,26 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     {
                         return;
                     }
-                    let handles = task_slots.lock().await;
-                    if !matches!(handles.get(&worker_url), Some(Slot::Active(sub)) if sub.id == id)
-                    {
+                    let Some(slots) = task_slots.upgrade() else {
+                        return;
+                    };
+                    next_ticket = {
+                        let handles = slots.lock().await;
+                        if !matches!(
+                            handles.get(&worker_url),
+                            Some(Slot::Active(sub)) if sub.id == id
+                        ) {
+                            return;
+                        }
+                        Some(opener.enroll(&worker, &loop_model_id))
+                    };
+                    drop(slots);
+                    if !matches!(
+                        shutdown_rx.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    ) {
                         return;
                     }
-                    next_ticket = Some(opener.enroll(&worker, &loop_model_id));
                 }
             })
             .catch_unwind()
@@ -462,7 +478,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 );
                 Metrics::record_kv_event_subscription_failure(writer.url(), "panic");
             }
-            Self::lift_turn(&slots, &host, &writer, id).await;
+            if let Some(slots) = slots.upgrade() {
+                Self::lift_turn(&slots, &host, &writer, id).await;
+            }
             // The task's last write is made: the worker may go.
             drop(writer);
             // Closes `done` last: an add waiting on it finds the slot free.
@@ -2635,6 +2653,259 @@ mod tests {
                 .and_then(|state| state.kv_event_totals())
                 .is_some_and(|totals| totals.unavailable),
             "UNIMPLEMENTED leaves unavailable raised"
+        );
+        collector.on_worker_removed(worker.url()).await;
+    }
+
+    /// Dropping the collector while a task holds the slot lock to re-enroll still shuts
+    /// down the task instead of letting it retain the map and reopen streams forever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_collector_during_re_enroll_stops_the_task_without_reopening() {
+        use std::{
+            sync::{
+                atomic::{AtomicUsize, Ordering},
+                mpsc as std_mpsc,
+            },
+            time::Instant,
+        };
+
+        use tonic::Status;
+
+        use crate::{
+            common_proto::EngineLoad,
+            test_support::{Script, ScriptedEngine},
+        };
+
+        struct IgnoredLoads;
+
+        impl PushedLoadSink for IgnoredLoads {
+            fn push_load(
+                self: Arc<Self>,
+                _worker: &Arc<dyn Worker>,
+                _dp_rank: i32,
+                _record: &EngineLoad,
+                _received_at: Instant,
+            ) {
+            }
+        }
+
+        struct BlockingReEnrollHost {
+            enroll_calls: AtomicUsize,
+            open_calls: Arc<AtomicUsize>,
+            re_enroll_entered: parking_lot::Mutex<Option<oneshot::Sender<()>>>,
+            re_enroll_release: parking_lot::Mutex<Option<std_mpsc::Receiver<()>>>,
+            _host_dropped: watch::Sender<()>,
+        }
+
+        impl KvEventHost for BlockingReEnrollHost {
+            type Sink = NullSink;
+            type Ticket = ();
+
+            fn enroll(&self, _worker: &Arc<dyn Worker>, _model: &str) {
+                if self.enroll_calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                    if let Some(entered) = self.re_enroll_entered.lock().take() {
+                        let _ = entered.send(());
+                    }
+                    if let Some(release) = self.re_enroll_release.lock().take() {
+                        let _ = release.recv();
+                    }
+                }
+            }
+
+            fn open(
+                &self,
+                (): (),
+                _worker: &Arc<dyn Worker>,
+                _model: &str,
+            ) -> Option<KvEventFeed<NullSink>> {
+                self.open_calls.fetch_add(1, Ordering::SeqCst);
+                Some((Arc::new(NullSink), ()))
+            }
+        }
+
+        let engine = Arc::new(ScriptedEngine::new(Script::Sequence(vec![
+            Script::Refuse(Status::failed_precondition("relay down")),
+            Script::Stream(vec![Err(Status::unavailable("servicer restarting"))]),
+            Script::StreamOpen(Vec::new()),
+        ])));
+        let worker = engine.worker("grpc://127.0.0.1:30");
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std_mpsc::channel();
+        let (dropped_tx, mut dropped_rx) = watch::channel(());
+        let open_calls = Arc::new(AtomicUsize::new(0));
+        let host = Arc::new(BlockingReEnrollHost {
+            enroll_calls: AtomicUsize::new(0),
+            open_calls: Arc::clone(&open_calls),
+            re_enroll_entered: parking_lot::Mutex::new(Some(entered_tx)),
+            re_enroll_release: parking_lot::Mutex::new(Some(release_rx)),
+            _host_dropped: dropped_tx,
+        });
+        let collector = KvEventCollector::new(host);
+        let load_sink = Arc::new(IgnoredLoads);
+        collector.set_load_sink(&load_sink);
+        collector
+            .on_worker_added(&worker, SubscriptionKind::Events)
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("task enters re-enroll under slot lock")
+            .expect("re-enroll signal sent");
+
+        // Drop runs while the task holds the slot lock inside `enroll`, so `try_lock` fails.
+        drop(collector);
+        let _ = release_tx.send(());
+
+        tokio::time::timeout(Duration::from_secs(2), dropped_rx.changed())
+            .await
+            .expect("task exits after collector drops during re-enroll")
+            .expect_err("host drops once task exits");
+
+        assert_eq!(
+            open_calls.load(Ordering::SeqCst),
+            1,
+            "task must not open a second feed after collector drop"
+        );
+        assert_eq!(
+            engine.calls().len(),
+            2,
+            "task must not reopen a third stream after collector drop"
+        );
+        drop(load_sink);
+    }
+
+    /// Without a load sink, a failed relay still backs off and reopens fresh feeds until recovery.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_relay_without_load_sink_reopens_events_until_recovery() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::sync::mpsc;
+        use tonic::Status;
+
+        use crate::{
+            common_proto::{kv_cache_event, KvBlock, KvBlocksStored, KvCacheEvent},
+            test_support::{Script, ScriptedEngine},
+        };
+
+        struct RecordingSink {
+            admitted: mpsc::UnboundedSender<(usize, u64)>,
+            removed: mpsc::UnboundedSender<usize>,
+        }
+
+        impl KvEventSink for RecordingSink {
+            type Batch = KvEventBatch;
+            type Id = usize;
+
+            fn admit(
+                &self,
+                id: usize,
+                _rank: u16,
+                facts: BatchFacts,
+                _batch: &KvEventBatch,
+            ) -> BatchOutcome {
+                let _ = self.admitted.send((id, facts.sequence));
+                BatchOutcome::Applied
+            }
+
+            fn reconnected(&self, _id: usize) {}
+            fn resync(&self, _id: usize, _rank: Option<u16>, _reason: ResyncReason) {}
+            fn cursor(&self, _id: usize, _rank: u16) -> Option<KvCursor> {
+                None
+            }
+            fn removed(&self, id: usize) {
+                let _ = self.removed.send(id);
+            }
+            fn block_size(&self, _model: &str) -> Option<u32> {
+                None
+            }
+            fn set_block_size(&self, _model: &str, _size: u32) {}
+        }
+
+        struct ReopeningHost {
+            next_id: AtomicUsize,
+            sink: Arc<RecordingSink>,
+        }
+
+        impl KvEventHost for ReopeningHost {
+            type Sink = RecordingSink;
+            type Ticket = ();
+
+            fn enroll(&self, _worker: &Arc<dyn Worker>, _model: &str) {}
+
+            fn open(
+                &self,
+                (): (),
+                _worker: &Arc<dyn Worker>,
+                _model: &str,
+            ) -> Option<KvEventFeed<RecordingSink>> {
+                let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+                Some((Arc::clone(&self.sink), id))
+            }
+        }
+
+        let event_batch = KvEventBatch {
+            sequence_number: 1,
+            events: vec![KvCacheEvent {
+                event_id: 1,
+                data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+                    blocks: vec![KvBlock {
+                        block_hash: 1,
+                        token_ids: vec![0, 1, 2, 3],
+                        block_size: 4,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })),
+            }],
+            ..Default::default()
+        };
+        let engine = Arc::new(ScriptedEngine::new(Script::Sequence(vec![
+            Script::Refuse(Status::failed_precondition("relay down 1")),
+            Script::Refuse(Status::failed_precondition("relay down 2")),
+            Script::StreamOpen(vec![Ok(event_batch)]),
+        ])));
+        let worker = engine.worker("grpc://127.0.0.1:31");
+
+        let (admit_tx, mut admit_rx) = mpsc::unbounded_channel();
+        let (removed_tx, mut removed_rx) = mpsc::unbounded_channel();
+        let host = Arc::new(ReopeningHost {
+            next_id: AtomicUsize::new(0),
+            sink: Arc::new(RecordingSink {
+                admitted: admit_tx,
+                removed: removed_tx,
+            }),
+        });
+        let collector = KvEventCollector::new(host);
+        collector
+            .on_worker_added(&worker, SubscriptionKind::Events)
+            .await;
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), removed_rx.recv())
+                .await
+                .expect("first failed feed removed")
+                .expect("removed channel open"),
+            1
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), removed_rx.recv())
+                .await
+                .expect("second failed feed removed")
+                .expect("removed channel open"),
+            2
+        );
+        let (feed_id, seq) = tokio::time::timeout(Duration::from_secs(5), admit_rx.recv())
+            .await
+            .expect("third reopened feed admits batch")
+            .expect("admit channel open");
+        assert_eq!((feed_id, seq), (3, 1));
+        assert!(
+            worker
+                .runtime_state()
+                .and_then(|state| state.kv_event_totals())
+                .is_some_and(|totals| !totals.unavailable),
+            "unavailable clears once events reconnect"
         );
         collector.on_worker_removed(worker.url()).await;
     }
