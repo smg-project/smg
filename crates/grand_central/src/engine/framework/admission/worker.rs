@@ -17,7 +17,7 @@ use tracing::warn;
 use super::{
     fits, has_room, member_among, over_bit, reaches, uncounted_bit, under, Admitted, BandEntries,
     Held, Key, LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update,
-    NOT_READY, SLACK, UNCOUNTED, UNDER_SLACK,
+    NOT_READY, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED,
 };
 use crate::{
     engine::{
@@ -112,7 +112,10 @@ impl WorkerVerdict for Verdicts<'_> {
         if member.memberships(key) == 0 {
             return None;
         }
-        let word = member.load.over.load(SeqCst) & !NOT_READY;
+        let mut word = member.load.over.load(SeqCst) & !NOT_READY;
+        if word & UNREPORTED != 0 {
+            word &= !self.limits.report_rules;
+        }
         Some(!has_room(word, self.level))
     }
 }
@@ -791,7 +794,7 @@ impl Since {
             let next = (is & !moved) | (was & moved);
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
-                    let mut cleared = was & !next & !UNCOUNTED != 0;
+                    let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     if was != next {
                         self.load_limits.moved(self.pool, was, next);
                         if cleared {

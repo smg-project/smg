@@ -703,6 +703,7 @@ impl From<proto::SchedulerLoad> for openai_protocol::worker::SchedulerLoadSnapsh
             kept_used_tokens_age_ms: None,
             kept_total_tokens_age_ms: None,
             sampled_at: None,
+            verdict_excluded: false,
         }
     }
 }
@@ -727,6 +728,7 @@ impl From<proto::GetLoadsResponse> for openai_protocol::worker::WorkerLoadRespon
             aggregate,
             sampled_at: None,
             dp_rank_count_unverified: !resp.dp_rank_count_verified,
+            source: openai_protocol::worker::LoadReportSource::Poll,
         }
     }
 }

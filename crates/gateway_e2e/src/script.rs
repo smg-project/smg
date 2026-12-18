@@ -2,7 +2,11 @@
 //! the run saw: every answer, each worker's own count of the requests the
 //! gateway sent it, and the gateway's metrics page once the script has ended.
 
-use std::{collections::BTreeMap, future::Future, time::Duration};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    time::{Duration, Instant},
+};
 
 use anyhow::{bail, Context, Result};
 use reqwest::Client;
@@ -17,14 +21,17 @@ use crate::{
     metrics::{self, Sample},
 };
 
+mod membership;
 mod open;
-mod send;
+pub(crate) mod send;
 mod spec_change;
 mod state_load;
 mod until;
 
+pub(crate) use self::send::{MODEL, ROUTED_WORKER};
+
 /// The route of a send that names none.
-const CHAT: &str = "/v1/chat/completions";
+pub(crate) const CHAT: &str = "/v1/chat/completions";
 /// The pause between two looks at a condition the script waits for.
 const POLL: Duration = Duration::from_millis(50);
 
@@ -42,6 +49,12 @@ pub struct Answer {
     pub worker: Option<String>,
     /// From the request's start to the end of the answer's body.
     pub took_ms: u64,
+    /// Monotonic offset from the script's start when the request left.
+    #[serde(skip)]
+    pub sent_at: Duration,
+    /// Monotonic offset from the script's start when the answer ended.
+    #[serde(skip)]
+    pub ended_at: Duration,
 }
 
 impl Answer {
@@ -60,8 +73,7 @@ impl Answer {
 
     /// The code in the body: `error.code` of an error's envelope.
     pub fn code(&self) -> Option<String> {
-        let body: Value = serde_json::from_str(&self.body).ok()?;
-        body["error"]["code"].as_str().map(str::to_string)
+        error_code(&self.body)
     }
 
     /// The answer in a few words, for a finding.
@@ -74,6 +86,27 @@ impl Answer {
             format!("status {} ({body})", self.status)
         }
     }
+}
+
+/// The code in an error response body: `error.code` of the envelope.
+pub(crate) fn error_code(body: &str) -> Option<String> {
+    let body: Value = serde_json::from_str(body).ok()?;
+    body["error"]["code"].as_str().map(str::to_string)
+}
+
+/// Gateway metrics snapshots captured around an accepted `spec` step.
+#[derive(Debug, Clone)]
+pub struct SpecEdit {
+    /// Index of the accepted `Step::Spec` in `cell.script`.
+    pub step_index: usize,
+    /// Gateway metrics scraped just before replacing the spec file.
+    pub before_page: Vec<Sample>,
+    /// Monotonic offset from the script's start after `before_page` was scraped.
+    pub before_at: Duration,
+    /// Gateway metrics scraped once the new spec took effect.
+    pub after_page: Vec<Sample>,
+    /// Monotonic offset from the script's start before `after_page` was scraped.
+    pub after_at: Duration,
 }
 
 /// What a cell's run saw.
@@ -98,6 +131,12 @@ pub struct Seen {
     /// The gateways' names, in the cell's order.
     #[serde(skip)]
     pub gateways: Vec<String>,
+    /// Elapsed monotonic time from the script's start through the metrics scrapes.
+    #[serde(skip)]
+    pub duration: Duration,
+    /// Snapshots captured around each accepted `spec` step, in script order.
+    #[serde(skip)]
+    pub spec_edits: Vec<SpecEdit>,
 }
 
 impl Seen {
@@ -115,6 +154,7 @@ impl Seen {
 pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
     // The requests that stay open, and how many requests the script sent
     // each worker itself, each of them counted by that worker.
+    let started = Instant::now();
     let mut open = JoinSet::new();
     let mut own: BTreeMap<&str, u64> = BTreeMap::new();
     let mut seen = Seen::default();
@@ -125,20 +165,36 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
         let at = || format!("step {} of the script", index + 1);
         match step {
             Step::Send(send) => {
-                send::run(send, bed, client, &mut open, &mut own, &mut held, &mut seen)
-                    .await
-                    .with_context(at)?;
+                send::run(
+                    send, bed, client, started, &mut open, &mut own, &mut held, &mut seen,
+                )
+                .await
+                .with_context(at)?;
             }
             Step::Wait(wait) => sleep(Duration::from_millis(wait.ms)).await,
             Step::StateLoad(state) => state_load::run(state, bed, client).await.with_context(at)?,
-            Step::Spec(spec) => spec_change::run(spec, bed, client, &mut open)
-                .await
-                .with_context(at)?,
+            Step::Spec(spec) => {
+                if let Some(edit) = spec_change::run(spec, index, started, bed, client, &mut open)
+                    .await
+                    .with_context(at)?
+                {
+                    seen.spec_edits.push(edit);
+                }
+            }
             Step::Until(until) => {
                 until::run(until, &mut held, bed, client, &mut open)
                     .await
                     .with_context(at)?;
             }
+            Step::Join(worker) => membership::join(worker, bed, &mut open)
+                .await
+                .with_context(at)?,
+            Step::Leave(worker) => membership::leave(worker, bed, &mut open)
+                .await
+                .with_context(at)?,
+            Step::Restart(worker) => membership::restart(worker, bed, &mut open)
+                .await
+                .with_context(at)?,
             unbuilt => bail!("{}: `{}` is not supported yet", at(), unbuilt.word()),
         }
         bed.all_alive().with_context(at)?;
@@ -167,6 +223,7 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
         let page = page_beside(&mut open, client, bed, Some(&controller)).await?;
         seen.metrics_of.insert(controller, page);
     }
+    seen.duration = started.elapsed();
     open::end_open(&mut open).await?;
     Ok(seen)
 }

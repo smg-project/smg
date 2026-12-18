@@ -85,9 +85,8 @@ pub enum MediaContentPart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_long_side_pixel: Option<u32>,
     },
-    /// An image carried as base64 text with its media type (a base64 source
-    /// of the Messages API): the decoder reads the text in place, as it reads
-    /// a data URL's payload; nothing re-encodes it into one.
+    /// An image carried as base64 text with its media type (a Messages API base64 source):
+    /// the decoder reads the text in place, as a data URL's payload, without re-encoding.
     ImageBase64 {
         media_type: String,
         data: Arc<String>,
@@ -187,28 +186,24 @@ pub enum VideoSource {
     File { path: PathBuf },
 }
 
-/// How an image that carries an alpha channel becomes RGB when a frame is
-/// decoded. The serving engines' own image loaders differ: one composites
-/// such an image over opaque white before its processor runs, another drops
-/// the channel and keeps the stored colour, and a processor whose reference
-/// is handed the image as stored handles alpha itself. The gateway resolves
-/// the policy from the destination engine; a frame without one keeps the
-/// image as decoded.
+/// How an image with an alpha channel becomes RGB when a frame is decoded. The serving
+/// engines' image loaders differ: one composites over opaque white before its processor runs,
+/// another drops the channel and keeps the stored colour, and a processor whose reference is
+/// handed the image as stored handles alpha itself. The gateway resolves the policy from the
+/// destination engine; a frame without one keeps the image as decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransparencyPolicy {
-    /// The image as decoded, alpha channel included; the processor composites
-    /// or drops it itself.
+    /// The image as decoded, alpha included; the processor composites or drops it itself.
     #[default]
     KeepAlpha,
     /// Composite over opaque white with the integer paste-through-mask blend
-    /// `(src * a + 255 * (255 - a) + 127) / 255`; a PNG with a `tRNS` colour
-    /// key is composited too, as that loader does: at 16 bits a sample the
-    /// key's low bytes are matched against the narrowed or clipped samples.
+    /// `(src * a + 255 * (255 - a) + 127) / 255`. A PNG with a `tRNS` colour key is composited
+    /// too, as that loader does: at 16 bits a sample, the key's low bytes are matched against
+    /// the narrowed or clipped samples.
     CompositeOverWhite,
-    /// Drop the alpha channel and keep every pixel's stored colour (Pillow's
-    /// `convert("RGB")`): a fully transparent pixel reads as its stored
-    /// colour, usually black.
+    /// Drop the alpha channel and keep each pixel's stored colour (Pillow's `convert("RGB")`);
+    /// a fully transparent pixel reads as its stored colour, usually black.
     DropAlpha,
 }
 
@@ -241,9 +236,8 @@ pub struct ImageFrame {
     /// The policy the decode applies to an alpha channel: `KeepAlpha` unless
     /// the frame was built [`with_transparency`](Self::with_transparency).
     transparency: TransparencyPolicy,
-    /// Whether the frame was built from pixels ([`new`](Self::new)) rather
-    /// than from bytes it decodes: a later policy applies to those pixels,
-    /// as there is nothing to decode again.
+    /// Whether the frame was built from pixels ([`new`](Self::new)), not bytes: a later policy
+    /// applies to those pixels, as there is nothing to decode again.
     from_pixels: bool,
     /// Decode directly to the M3 source-policy dimensions in `size`.
     minimax_resize: bool,
@@ -606,18 +600,19 @@ impl ImageFrame {
         self.transparency
     }
 
-    /// The frame decoded under `policy`. The media connector builds frames
-    /// this way with a `hash` computed for the same policy
-    /// ([`hash_image_with_transparency`](crate::hasher::hash_image_with_transparency)),
-    /// so the caches that key on the hash never serve one policy's pixels for
-    /// another's; a caller building frames itself does the same.
+    /// The frame decoded under `policy`. The media connector builds frames this way with a
+    /// `hash` computed for the same policy
+    /// ([`hash_image_with_transparency`](crate::hasher::hash_image_with_transparency)), so the
+    /// caches that key on the hash never serve one policy's pixels for another's; a caller
+    /// building frames itself does the same.
     ///
-    /// The pixels always agree with [`transparency`](Self::transparency): a
-    /// frame already decoded from its bytes drops that decode and decodes
-    /// them again under `policy` when next asked (the policy applies before
-    /// the long-side cap, as in any decode); a frame built from pixels has
-    /// `policy` applied to the pixels it holds (an alpha channel is
-    /// composited over white or dropped; `KeepAlpha` leaves them as given).
+    /// The pixels always agree with [`transparency`](Self::transparency):
+    /// - a frame already decoded from its bytes drops that decode and decodes again under
+    ///   `policy` when next asked (the policy applies before the long-side cap, as in any
+    ///   decode);
+    /// - a frame built from pixels has `policy` applied to the pixels it holds (an alpha
+    ///   channel is composited over white or dropped; `KeepAlpha` leaves them as given).
+    ///
     /// The same policy again changes nothing.
     pub fn with_transparency(mut self, policy: TransparencyPolicy) -> Self {
         if policy == self.transparency {
@@ -635,11 +630,10 @@ impl ImageFrame {
         }
         self
     }
-    /// Decode the pixels of every frame that is still encoded: in parallel on
-    /// the preprocessing pool, and one photo after another on the calling
-    /// thread where the pool's queue is long enough that the caller is done
-    /// sooner (and under `Parallelism::Inline`), so a call does not queue
-    /// its photos behind many other calls' while its own thread waits.
+    /// Decode the pixels of every frame still encoded: in parallel on the preprocessing pool,
+    /// and one photo after another on the calling thread where the pool's queue is long enough
+    /// that the caller is done sooner (and under `Parallelism::Inline`), so a call does not
+    /// queue its photos behind other calls' while its own thread waits.
     /// [`image`](Self::image) is a lookup for each of them afterwards.
     pub fn decode_all(frames: &[Arc<Self>]) -> Result<(), MediaConnectorError> {
         let pending = Self::undecoded(frames);
@@ -802,21 +796,17 @@ pub struct PromptReplacement {
     pub modality: Modality,
     pub placeholder_token: String,
     pub tokens: Vec<TokenId>,
-    /// Feature-token ranges relative to the start of `tokens`.
-    ///
-    /// Most model specs leave this unset and let the gateway discover feature
-    /// ranges by scanning for the configured placeholder token id. Specs whose
-    /// transport fill token is also a structural token can set explicit ranges
-    /// so the structural header is not mistaken for an encoder position.
+    /// Feature-token ranges relative to the start of `tokens`. Most specs leave this unset and
+    /// let the gateway scan for the placeholder token id; a spec whose fill token is also a
+    /// structural token sets explicit ranges so the header is not mistaken for an encoder
+    /// position.
     pub feature_ranges: Option<Vec<PlaceholderRange>>,
-    /// Number of structural tokens the chat template emits *immediately before*
-    /// this placeholder (e.g. Qwen's leading `<|vision_start|>`) that belong to
-    /// the placeholder's range. `expand_tokens` folds them into the reported
-    /// [`PlaceholderRange`] without re-emitting them, so backends that scan the
-    /// range for structural markers see the leading marker. vLLM's video mrope
-    /// walks each frame from `<|vision_start|>` starting at the range offset, so
-    /// the offset must sit on (or before) the first marker. 0 for the common
-    /// case where the range is exactly the replacement.
+    /// Count of structural tokens the chat template emits *immediately before* this
+    /// placeholder (e.g. Qwen's leading `<|vision_start|>`) that belong to its range.
+    /// `expand_tokens` folds them into the reported [`PlaceholderRange`] without re-emitting
+    /// them. vLLM's video mrope walks each frame from `<|vision_start|>` at the range offset,
+    /// so the offset must sit on or before the first marker. 0 where the range is exactly the
+    /// replacement.
     pub structural_prefix: usize,
 }
 
@@ -1017,13 +1007,11 @@ mod tests {
 
         const CHILD: &str = "SMG_CAPPED_DECODE_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            // Isolate the process-wide pool and bound a deadlock regression.
-            // The bound reads the child's own clock: a blocked child accrues
-            // no CPU time, while a child starved of the core by the other
-            // test threads accrues it slowly as it progresses, and a wall
-            // clock cannot tell the two apart. No CPU across a whole quiet
-            // window is the deadlock; the wall ceiling is the last resort,
-            // and the wall bound alone where there is no process table.
+            // Isolate the process-wide pool and bound a deadlock regression. The bound reads
+            // the child's own clock: a blocked child accrues no CPU time, while one starved of
+            // the core by other test threads accrues it slowly, and a wall clock cannot tell
+            // the two apart. No CPU across a whole quiet window is the deadlock; the wall
+            // ceiling is the last resort, and the only bound where there is no process table.
             let directory = tempfile::tempdir().expect("completion directory");
             let completed = directory.path().join("completed");
             let name = format!(
@@ -1315,12 +1303,11 @@ mod tests {
         (entered, failed, good.decoded.get().is_some())
     }
 
-    /// Run `call` while `holds` tasks that wait for a word are counted busy
-    /// on a pool of `threads`: `call` starts once every hold a thread can
-    /// take has begun, and the holds are released before this returns, so a
-    /// failed assertion behind it leaves none. A hold that does not begin,
-    /// or that gives up before `call` has returned, fails the case: `call`
-    /// then did not run on the pool it was promised.
+    /// Run `call` while `holds` tasks that wait for a word are counted busy on a pool of
+    /// `threads`: `call` starts once every hold a thread can take has begun, and the holds are
+    /// released before this returns, so a failed assertion behind it leaves none. A hold that
+    /// does not begin, or gives up before `call` returns, fails the case: `call` then did not
+    /// run on the promised pool.
     fn while_the_pool_holds<R>(threads: usize, holds: usize, call: impl FnOnce() -> R) -> R {
         use std::sync::{
             atomic::{AtomicBool, Ordering},
@@ -1528,9 +1515,8 @@ mod buffer_pool_tests {
         )
     }
 
-    /// A frame resized at its decode holds the resized image, so the
-    /// decoder's buffer is back in the pool once the pixels are asked for,
-    /// under either resize.
+    /// A frame resized at its decode holds the resized image, so the decoder's buffer is back
+    /// in the pool once the pixels are asked for, under either resize.
     #[test]
     fn a_frame_resized_at_its_decode_returns_the_decoders_buffer() {
         static MINE: BufferPool = BufferPool::new();

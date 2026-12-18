@@ -5,7 +5,7 @@ use axum::{http::HeaderMap, response::Response};
 use openai_protocol::{
     chat::ChatCompletionRequest,
     classify::ClassifyRequest,
-    common::Tool as ChatTool,
+    common::{Tool as ChatTool, ToolChoice as ChatToolChoice},
     completion::CompletionRequest,
     decisions::DecisionsRequest,
     embedding::EmbeddingRequest,
@@ -14,6 +14,7 @@ use openai_protocol::{
         CountMessageTokensRequest, CountMessageTokensResponse, CreateMessageRequest, Message,
         MessageDelta, MessageDeltaUsage, MessageStreamEvent, StopReason, ToolChoice, Usage,
     },
+    profile::ProviderProfile,
     responses::ResponsesRequest,
     transcription::{AudioFile, TranscriptionRequest},
     UNKNOWN_MODEL_ID,
@@ -807,7 +808,13 @@ impl GrpcRouter {
                     .as_ref(),
             ));
         };
-        let tools = message_utils::template_tools(chat_tools, tool_choice);
+        let narrowed = message_utils::template_tools(chat_tools, tool_choice);
+        let chat_tool_choice = tool_choice.map(ChatToolChoice::from);
+        let tools = message_utils::listed_tools(
+            &narrowed,
+            chat_tool_choice.as_ref(),
+            ProviderProfile::for_model(model_id),
+        );
         // A token count is not a request the media series count; the
         // `max_tokens: 0` answer is one, and the caller says which.
         let media = message_utils::resolve_messages_media(

@@ -1,6 +1,11 @@
 # The live profile reads no load. Its shadow, refuse, sheds a request when
 # every worker is overloaded.
 apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 profiles:
   live:
     pick: round-robin
@@ -10,4 +15,5 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: live
+    admission: worker_load
     shadow: refuse

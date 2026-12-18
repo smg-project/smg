@@ -22,10 +22,17 @@ pub mod apply;
 mod collector;
 pub mod port;
 #[cfg(feature = "runtime")]
+pub mod stats;
+#[cfg(feature = "runtime")]
 mod subscription;
 
 #[cfg(feature = "runtime")]
 pub use collector::{KvEventCollector, KvEventHost};
+#[cfg(feature = "runtime")]
+pub use stats::{
+    kv_stream_error_slot, KvBatchDisposition, KvEventTotals, KvGapOutcome, KV_RESYNC_REASONS,
+    KV_STREAM_ERRORS,
+};
 /// A batch's header as the collector says it to a sink, for a host's cases
 /// of its sink.
 #[cfg(all(feature = "runtime", any(test, feature = "test-util")))]

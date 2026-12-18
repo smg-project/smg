@@ -127,8 +127,11 @@ const fn uncounted_bit(rule: usize) -> u64 {
 const NOT_READY: u64 = uncounted_bit(put_out::RULES);
 const UNCOUNTED: u64 =
     NOT_READY | (((1 << put_out::RULES) - 1) << (put_out::RULES * BandEntries::LEVELS));
+/// The engine holds no load record of the worker: the overload veto leaves
+/// out the load limits that read one ([`LoadLimits::report_rules`]).
+const UNREPORTED: u64 = uncounted_bit(put_out::RULES + 1);
 
-const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) < 64);
+const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) + 1 < 64);
 
 const fn has_room(word: u64, level: usize) -> bool {
     word & (UNCOUNTED | OVER << level) == 0
@@ -626,6 +629,8 @@ pub(crate) struct LoadLimits {
     queue_pools: u8,
     /// Crossing and uncounted bits of the limits that count sends.
     queue_rules: u64,
+    /// Crossing and uncounted bits of the limits that read a load report.
+    report_rules: u64,
     /// Per-rule worker counts for logs and metrics only.
     counted: Box<[AtomicU32]>,
     /// Shared across admissions. A turn ending or room returning while a ticket waits
@@ -679,9 +684,13 @@ impl LoadLimits {
         let waiting = if hold.follows() { BEFORE_COUNT } else { 0 };
         let mut pools: [PoolRoom; POOLS] = Default::default();
         let (mut filtered_pools, mut local_pools, mut queue_pools, mut queue_rules) = (0, 0, 0, 0);
+        let mut report_rules = 0;
         for (at, rule) in rules.iter().enumerate() {
             let pool = 1 << rule.pool;
             filtered_pools |= pool;
+            if rule.reads_report() {
+                report_rules |= uncounted_bit(at) | (every * over_bit(at, 0));
+            }
             if !rule.reads_sends() {
                 continue;
             }
@@ -706,6 +715,7 @@ impl LoadLimits {
             local_pools,
             queue_pools,
             queue_rules,
+            report_rules,
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
             owes: Arc::clone(owes),
             members: Default::default(),
@@ -1689,6 +1699,9 @@ impl Held {
                     if !load_limits.counts_nothing(rule) || load_limits.needs_reports_to_hold() {
                         is |= uncounted_bit(at) | (was & (entries.every_level() * over_bit(at, 0)));
                     }
+                    if rule.reads_report() && report.is_none() {
+                        is |= UNREPORTED;
+                    }
                     continue;
                 };
                 if ready && rule.unbound(cap) && member.warned & (1 << at) == 0 {
@@ -1807,7 +1820,7 @@ impl Held {
             let load = Arc::new(WorkerLoad {
                 on: Tally::default(),
                 sent: Tally::default(),
-                over: AtomicU64::new(UNCOUNTED),
+                over: AtomicU64::new(UNCOUNTED | UNREPORTED),
                 stated: load_limits.unstated(),
                 near: Tally::default(),
                 restating: AtomicU32::new(0),
@@ -2385,6 +2398,18 @@ impl Admitted {
         self.valid_through.store(0, Release);
     }
 
+    /// Whether `admission` holds requests of some band in a queue.
+    pub(crate) fn schedules(&self, admission: usize) -> bool {
+        self.admissions
+            .get(admission)
+            .is_some_and(|of| of.bands.0 <= of.bands.1)
+    }
+
+    /// Whether some admission holds requests in a queue.
+    pub(crate) fn queues_requests(&self) -> bool {
+        (0..self.admissions.len()).any(|admission| self.schedules(admission))
+    }
+
     pub(crate) fn load_limits(&self, admission: usize, model: &str) -> Option<Arc<LoadLimits>> {
         let of = self.admissions.get(admission)?;
         let mut kept = self.kept.lock();
@@ -2472,7 +2497,13 @@ impl Admitted {
         }
         // From the new generation on, placements whose lists include these IDs owe sends.
         self.list(keys.iter().map(|(_, (id, _))| *id));
-        known.lists[pool].push((Arc::downgrade(workers), keys));
+        // An empty list is lent with a cell of its request's own, so each
+        // request asks it anew: one entry of it stands, however many ask.
+        let listed = Arc::downgrade(workers);
+        let standing = &mut known.lists[pool];
+        if !keys.is_empty() || !standing.iter().any(|(list, _)| list.ptr_eq(&listed)) {
+            standing.push((listed, keys));
+        }
         self.restated(&mut kept, Update::Join(loads), clock, now)
     }
 

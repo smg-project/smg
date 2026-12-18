@@ -7,7 +7,7 @@ use crate::{
     health::{circuit_breaker::CircuitBreakerConfig, overload::OverloadThresholds},
     identity::basic::BasicWorker,
     jobs::WorkerJobAsker,
-    settings::RetryConfig,
+    settings::{RegistrationSettings, RetryConfig},
     test_support::{labels_of, BasicWorkerBuilder, ScriptedConnector, WorkerRegistry},
     worker::{OverloadUpdate, ProviderType, ResilienceUpdate, WorkerModels},
     workflow::{
@@ -80,7 +80,7 @@ async fn a_host_with_no_gateway_type_creates_a_worker() {
 
 #[tokio::test]
 async fn the_creation_reads_its_bounds_from_the_settings() {
-    let settings = crate::settings::RegistrationSettings {
+    let settings = RegistrationSettings {
         model_path: Some("/models/local".to_string()),
         model_aliases: labels_of(&[("m", "/models/local")]),
         retry: RetryConfig {
@@ -93,10 +93,10 @@ async fn the_creation_reads_its_bounds_from_the_settings() {
             ..CircuitBreakerConfig::default()
         },
         circuit_breaker_enabled: false,
-        overload_defaults: OverloadThresholds {
+        overload_defaults: Some(OverloadThresholds {
             waiting_requests: Some(7),
             token_usage: Some(0.5),
-        },
+        }),
         health: HealthCheckConfig {
             timeout_secs: 13,
             ..HealthCheckConfig::default()
@@ -132,12 +132,86 @@ async fn the_creation_reads_its_bounds_from_the_settings() {
     assert_eq!(metadata.health_config, settings.health);
     assert_eq!(metadata.zmq_startup_timeout, Duration::from_secs(29));
     assert_eq!(metadata.zmq_request_timeout, Some(Duration::from_secs(37)));
-    assert_eq!(metadata.overload, settings.overload_defaults);
+    assert_eq!(Some(metadata.overload), settings.overload_defaults);
     assert_eq!(worker.resilience().retry, settings.retry);
     assert!(!worker.resilience().retry_enabled);
     assert!(!worker.resilience().circuit_breaker_enabled);
     let worker = worker.as_any().downcast_ref::<BasicWorker>().unwrap();
     assert_eq!(worker.circuit_breaker_config(), settings.circuit_breaker);
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_registration_warns_once_per_dropped_overload_block_across_ranks() {
+    for (name, defaults, waiting_requests, token_usage) in [
+        ("queue", None, Some(4), None),
+        ("usage", None, None, Some(0.5)),
+        ("both", None, Some(4), Some(0.5)),
+        ("empty", None, None, None),
+        (
+            "classic",
+            Some(OverloadThresholds::default()),
+            Some(4),
+            Some(0.5),
+        ),
+    ] {
+        let settings = RegistrationSettings {
+            overload_defaults: defaults,
+            ..registration_settings()
+        };
+        let host = ProbingHost::with_settings(settings, ScriptedConnector::default());
+        let mut spec = WorkerSpec::new(format!("http://user:secret@{name}:8000"));
+        let overrides = OverloadUpdate {
+            waiting_requests,
+            token_usage,
+        };
+        spec.overload = overrides;
+        let mut data = local_data(spec, ConnectionMode::Http, host);
+        data.discovered_labels = labels_of(&[("served_model_name", "m"), ("dp_size", "2")]);
+        data.dp_info = dp_info_from_labels(&data.discovered_labels).expect("two ranks");
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        let step = CreateLocalWorkerStep
+            .execute(&mut ctx)
+            .await
+            .expect("create");
+        assert_eq!(step, StepResult::Success);
+        let workers = ctx.data.actual_workers.as_ref().expect("built workers");
+        assert_eq!(workers.len(), 2);
+        let expected = if defaults.is_some() {
+            overrides
+        } else {
+            OverloadUpdate::default()
+        };
+        for worker in workers {
+            let metadata = worker.metadata();
+            assert_eq!(metadata.spec.overload, expected, "{name}");
+            assert_eq!(
+                metadata.overload,
+                OverloadThresholds::resolve(&expected, defaults.unwrap_or_default()),
+                "{name}"
+            );
+        }
+    }
+    logs_assert(|lines: &[&str]| {
+        let warnings: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("ignoring worker overload"))
+            .collect();
+        let names = ["queue", "usage", "both"];
+        let correct = names.iter().zip(&warnings).all(|(name, line)| {
+            line.contains("WARN")
+                && line.contains(&format!("http://***@{name}:8000"))
+                && line.contains("load_limits")
+                && !line.contains("secret")
+        });
+        if warnings.len() == names.len() && correct {
+            Ok(())
+        } else {
+            Err(format!(
+                "expected one masked warning per dropped block, got {warnings:?}"
+            ))
+        }
+    });
 }
 
 #[tokio::test]

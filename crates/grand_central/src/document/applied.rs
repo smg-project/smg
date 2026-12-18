@@ -344,6 +344,26 @@ impl AppliedSpec {
         &self.engine
     }
 
+    /// Binding or profile paths and roles that ask for overload handling
+    /// without a load limit in the document this generation was built from.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn overload_without_load_limits(
+        &self,
+        document: &PolicySpec,
+    ) -> Vec<(String, &'static str)> {
+        document.overload_without_load_limits(&self.engine, |at| {
+            let first = self
+                .named
+                .partition_point(|entry| (entry.binding as usize) < at);
+            self.named[first..]
+                .iter()
+                .take_while(move |entry| entry.binding as usize == at)
+                .filter(|entry| entry.spec.is_some())
+                .map(|entry| entry.name.as_ref())
+        })
+    }
+
     /// Use the host engine's longer-lived session table for reads and pins.
     /// Named profiles must share it because they use the same keys.
     #[cfg(feature = "in-process")]

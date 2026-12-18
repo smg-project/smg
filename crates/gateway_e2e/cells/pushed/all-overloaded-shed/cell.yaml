@@ -13,8 +13,6 @@ script:
       report_read: { worker: a, waiting: 8 }
   - until:
       report_read: { worker: b, waiting: 8 }
-  - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 2 }
   - send: { as: over, count: 3 }
 
 expect:

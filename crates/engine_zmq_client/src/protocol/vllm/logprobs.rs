@@ -20,14 +20,14 @@ use crate::{
 
 /// One token candidate and its logprob metadata for a single sequence position.
 ///
-/// The first entry in a [`PositionLogprobs`] is always the sampled/selected
-/// token; remaining entries follow the engine's returned top-k candidate order.
+/// The first entry in a [`PositionLogprobs`] is always the sampled/selected token; the rest
+/// follow the engine's returned top-k candidate order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TokenLogprob {
     pub token_id: u32,
     pub logprob: f32,
-    /// The sampled/selected token uses its actual vocab rank; remaining entries
-    /// use 1-based top-k ranks matching the engine's candidate order.
+    /// The sampled/selected token carries its actual vocab rank; the rest carry 1-based top-k
+    /// ranks in the engine's candidate order.
     pub rank: u32,
 }
 
@@ -99,20 +99,17 @@ pub(crate) struct WireLogprobs {
     pub(crate) logprob_token_ids: WireNdArray,
     /// Wire array with shape `[num_positions, max_num_logprobs + 1]`.
     pub(crate) logprobs: WireNdArray,
-    /// Wire array with shape `[num_positions]`. Python names it
-    /// `sampled_token_ranks` (sample logprobs) / `selected_token_ranks` (prompt
-    /// logprobs); one neutral field here since both share the wire shape.
+    /// Wire array with shape `[num_positions]`. Python names it `sampled_token_ranks` (sample
+    /// logprobs) / `selected_token_ranks` (prompt logprobs); both share the wire shape.
     pub(crate) token_ranks: WireNdArray,
-    /// Preserved only for wire compatibility with batch-level Python tensors.
-    /// Scheduler-sliced per-request outputs emit `None`; any other value is
-    /// rejected by the semantic decoder.
+    /// Preserved only for wire compatibility with batch-level Python tensors. Scheduler-sliced
+    /// per-request outputs emit `None`; the semantic decoder rejects any other value.
     #[serde(default)]
     pub(crate) cu_num_generated_tokens: Option<Vec<usize>>,
 }
 
-/// The names a logprobs payload's decode errors carry: the payload's own and
-/// its three arrays', spelled once per payload, so a decode that succeeds
-/// formats nothing.
+/// The names a payload's decode errors carry: its own and its three arrays', spelled once per
+/// payload so a decode that succeeds formats nothing.
 #[derive(Debug)]
 pub(crate) struct LogprobsFields {
     pub(crate) payload: &'static str,
@@ -139,9 +136,8 @@ impl LogprobsFields {
 }
 
 impl WireLogprobs {
-    /// Convert semantic per-position logprobs into the Python wire tuple shape.
-    /// Exists mainly so tests can inject semantic logprobs without hand-building
-    /// ndarray raw-view tuples.
+    /// Convert semantic per-position logprobs into the Python wire tuple shape. Exists mainly so
+    /// tests can inject them without hand-building ndarray raw-view tuples.
     pub(crate) fn from_direct(value: &Logprobs) -> std::result::Result<Self, String> {
         let rows = value.positions.len();
         let cols = value

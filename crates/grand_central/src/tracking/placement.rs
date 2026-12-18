@@ -61,7 +61,7 @@
 //! taken later. With no lease it takes a worker's id from the worker when
 //! asked: a request that is never asked again pays nothing for it.
 
-use std::{fmt, num::NonZeroU16, sync::Arc, time::Instant};
+use std::{cell::Cell, fmt, num::NonZeroU16, sync::Arc, time::Instant};
 #[cfg(feature = "follower")]
 use std::{future::Future, time::Duration};
 
@@ -134,8 +134,8 @@ pub struct Encoders(Option<Box<Named>>);
 /// What a placement keeps behind its one pointer, in one room: what an
 /// encode request's placement names of its encoders, and the send a
 /// placement owes under no lease ([`Owed`]). A placement that owes
-/// its send allocates this room and no other, as a lease's guard is one
-/// room. What a placement its controller did not place owes
+/// its send reuses this room from its thread's slot when one is free, and
+/// allocates no other. What a placement its controller did not place owes
 /// ([`HostPlaced`], under the feature `follower`) rides the pointer too, in
 /// a room of its own.
 #[derive(Debug)]
@@ -145,6 +145,64 @@ struct Named {
     send: Option<Owed>,
     #[cfg(feature = "follower")]
     host_placed: Option<Box<HostPlaced>>,
+}
+
+thread_local! {
+    static ROOM: Cell<Option<Box<Named>>> = const { Cell::new(None) };
+}
+
+#[inline]
+fn take_room() -> Box<Named> {
+    if let Ok(Some(named)) = ROOM.try_with(Cell::take) {
+        debug_assert!(named.vacant());
+        return named;
+    }
+    take_room_slow()
+}
+
+#[cold]
+#[inline(never)]
+fn take_room_slow() -> Box<Named> {
+    Encoders::room(Box::default(), false, None)
+}
+
+impl Named {
+    #[inline]
+    fn prepare_for_reuse(&mut self) -> bool {
+        let Self {
+            workers,
+            one,
+            send,
+            #[cfg(feature = "follower")]
+            host_placed,
+        } = self;
+        #[cfg(feature = "follower")]
+        if host_placed.is_some() {
+            return false;
+        }
+        if !workers.is_empty() {
+            return false;
+        }
+        *one = false;
+        *send = None;
+        true
+    }
+
+    #[inline]
+    fn vacant(&self) -> bool {
+        let Self {
+            workers,
+            one,
+            send,
+            #[cfg(feature = "follower")]
+            host_placed,
+        } = self;
+        #[cfg(feature = "follower")]
+        if host_placed.is_some() {
+            return false;
+        }
+        workers.is_empty() && !*one && send.is_none()
+    }
 }
 
 /// What the call that placed a request states of a send its placement owes
@@ -182,7 +240,7 @@ enum Owes {
 /// worker holds. It rides the pointer of the placement's encoders
 /// ([`Encoders`]): a placement that owes no send keeps none of it and
 /// tests that pointer alone.
-struct SendOwed {
+pub(super) struct SendOwed {
     door: &'static InProcess,
     /// The worker of the target taken, by the id its decision knew it by,
     /// and the rank taken of it.
@@ -226,6 +284,37 @@ impl fmt::Debug for SendOwed {
 }
 
 impl SendOwed {
+    #[inline]
+    pub(super) fn door(&self) -> &'static InProcess {
+        self.door
+    }
+
+    #[inline]
+    pub(super) fn target(&self) -> (WorkerId, u16) {
+        (self.worker, self.dp_rank)
+    }
+
+    #[inline]
+    fn rank_send(&self, at_micros: u64) -> RankSend {
+        RankSend {
+            rank: (self.worker, self.dp_rank),
+            at_micros,
+            size: self.size,
+            share: self.share,
+        }
+    }
+
+    #[inline]
+    pub(super) fn sent_at(&self, now: Instant) -> RankSend {
+        let since = micros(now.saturating_duration_since(self.decided));
+        self.rank_send(self.issued_micros + u64::from(since))
+    }
+
+    #[inline]
+    pub(super) fn end_record(&self) -> RankSend {
+        self.rank_send(self.issued_micros)
+    }
+
     /// The request went out at `now`: every count of sends in force takes
     /// the send ([`InProcess::sent`]), once. A second word says nothing, as
     /// a lease's second dispatch says nothing. The door hands the send
@@ -237,16 +326,11 @@ impl SendOwed {
             return;
         }
         self.owes = Owes::End;
-        let since = micros(now.saturating_duration_since(self.decided));
+        let sent = self.sent_at(now);
         let door = self.door;
-        door.sent(|ends| {
+        let _ = door.sent(|ends| {
             self.ends = ends;
-            RankSend {
-                rank: (self.worker, self.dp_rank),
-                at_micros: self.issued_micros + u64::from(since),
-                size: self.size,
-                share: self.share,
-            }
+            sent
         });
     }
 
@@ -285,15 +369,7 @@ impl SendOwed {
     #[inline(never)]
     fn end_said(&mut self) {
         let ends = std::mem::take(&mut self.ends);
-        self.door.sent_ended(
-            RankSend {
-                rank: (self.worker, self.dp_rank),
-                at_micros: self.issued_micros,
-                size: self.size,
-                share: self.share,
-            },
-            ends,
-        );
+        self.door.sent_ended(self.end_record(), ends);
     }
 }
 
@@ -421,7 +497,8 @@ impl Encoders {
         stated: Unleased,
         decided: Instant,
     ) -> Self {
-        let send = Owed::Counts(SendOwed {
+        let mut named = take_room();
+        named.send = Some(Owed::Counts(SendOwed {
             door,
             worker: rank.0,
             dp_rank: rank.1,
@@ -431,8 +508,8 @@ impl Encoders {
             owes: Owes::Send,
             share: Share::default(),
             ends: 0,
-        });
-        Self(Some(Self::room(Box::default(), false, Some(send))))
+        }));
+        Self(Some(named))
     }
 
     /// These encoders, with the send owed behind the pointer stating
@@ -447,6 +524,39 @@ impl Encoders {
         self
     }
 
+    #[inline]
+    pub(super) fn from_send(send: SendOwed) -> Self {
+        Self(Some(Self::room(
+            Box::default(),
+            false,
+            Some(Owed::Counts(send)),
+        )))
+    }
+
+    #[inline]
+    pub(super) fn take_unsent_send(&mut self) -> Option<SendOwed> {
+        let named = self.0.as_deref()?;
+        #[cfg(feature = "follower")]
+        if named.host_placed.is_some() {
+            return None;
+        }
+        if !named.workers.is_empty()
+            || !matches!(
+                named.send,
+                Some(Owed::Counts(ref s)) if s.owes == Owes::Send && !s.door.reads_in_flight()
+            )
+        {
+            return None;
+        }
+        let mut named = self.0.take()?;
+        let send = match named.send.take() {
+            Some(Owed::Counts(send)) => send,
+            _ => return None,
+        };
+        release(named);
+        Some(send)
+    }
+
     /// No encoder, and one send owed to the session table under no lease,
     /// behind the pointer: the one room of a placement that followed its
     /// key's settled pin with no request made ([`PinOwed`]). `door` is the
@@ -454,12 +564,13 @@ impl Encoders {
     /// it. The call that places a request makes it.
     #[inline]
     pub(crate) fn following(door: &'static InProcess, stated: Followed) -> Self {
-        let pin = Owed::Table(PinOwed {
+        let mut named = take_room();
+        named.send = Some(Owed::Table(PinOwed {
             door,
             stated,
             owes: Owes::Send,
-        });
-        Self(Some(Self::room(Box::default(), false, Some(pin))))
+        }));
+        Self(Some(named))
     }
 
     /// Whether a send owed or a tell rides the pointer: one test for a
@@ -645,12 +756,16 @@ impl Drop for Encoders {
 /// that the end of a placement that names none holds one test and no call.
 /// A send owed to the counts ends here where no word ended it: a placement
 /// let go behind its send is its request's end ([`SendOwed::let_go`]).
+/// An empty room with no encoders (or follower state) is cleared and returned
+/// to the calling thread's slot, dropping any room already held there.
 #[inline(never)]
 fn release(mut named: Box<Named>) {
     if let Some(Owed::Counts(send)) = named.send.as_mut() {
         send.let_go();
     }
-    drop(named);
+    if named.prepare_for_reuse() {
+        let _ = ROOM.try_with(|slot| slot.replace(Some(named)));
+    }
 }
 
 /// The lease a placement holds: its guard, behind one pointer.

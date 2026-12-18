@@ -1,7 +1,12 @@
 # Passthrough behind the overload filter: the first worker of the
-# gateway's list that the filter keeps. The shadow ignores overload, so
+# gateway's list under the load limit of 8 waiting requests. The shadow ignores overload, so
 # it names the list's first worker on every request.
 apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 profiles:
   first:
     filter: [healthy, not-overloaded]
@@ -12,4 +17,5 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: first
+    admission: worker_load
     shadow: listed

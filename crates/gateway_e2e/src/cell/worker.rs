@@ -60,11 +60,14 @@ impl Worker {
             !COUNT_WORDS.contains(&name),
             "the worker name `{name}` is a word of the format"
         );
+        ensure!(
+            self.joins != Some(None),
+            "the worker `{name}`: `joins` is null: write `at-start` or `later`, or leave the key out"
+        );
         let unsupported = first_written([
             (self.role.is_some(), "`workers[].role`"),
             (self.ranks.is_some(), "`workers[].ranks`"),
             (self.provider.is_some(), "`workers[].provider`"),
-            (self.joins.is_some(), "`workers[].joins`"),
         ]);
         if let Some(word) = unsupported {
             return Err(not_supported_yet(word)).with_context(|| format!("the worker `{name}`"));
@@ -94,6 +97,11 @@ impl Worker {
     /// Whether the worker speaks gRPC to the gateway.
     pub(crate) fn speaks_grpc(&self) -> bool {
         self.wire == Some(Some(Wire::Grpc))
+    }
+
+    /// Whether the worker starts at a `join` step rather than with the bed.
+    pub(crate) fn starts_later(&self) -> bool {
+        self.joins.flatten() == Some(Joins::Later)
     }
 }
 

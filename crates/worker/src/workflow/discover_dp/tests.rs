@@ -586,10 +586,10 @@ async fn an_engine_with_no_load_route_registers_plain_and_is_held_back_at_the_th
     let gauges = axum::routing::get(|| async { GAUGES });
     let base = serve_router(axum::Router::new().route("/metrics", gauges)).await;
     let settings = RegistrationSettings {
-        overload_defaults: OverloadThresholds {
+        overload_defaults: Some(OverloadThresholds {
             waiting_requests: Some(9),
             token_usage: None,
-        },
+        }),
         ..registration_settings()
     };
     let host = ProbingHost::with_settings(settings, ScriptedConnector::default());

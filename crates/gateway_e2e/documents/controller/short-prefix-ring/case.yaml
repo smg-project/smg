@@ -1,0 +1,7 @@
+kind: refused
+command: smg-grand-central --spec-file
+spec: spec.yaml
+exit: 1
+contains:
+  - "profiles.ring.score[0].consistent-hash.prefix_tokens"
+  - "is not at least one block of view.block_size"

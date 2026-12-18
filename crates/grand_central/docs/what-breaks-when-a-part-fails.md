@@ -22,10 +22,10 @@ A gateway can also run Grand Central by itself, with no controller: [With no con
 | A gateway's stream of decisions ends | On such a stream the gateway asks, and the controller answers. The gateway decides each unanswered request by itself; a held request asks again. | Nothing: a worker that the controller chose in an answer the gateway never read is freed after 5 seconds. |
 | A gateway stops | After 5 seconds the controller frees workers chosen for unsent requests; a crashed gateway's requests in flight stay counted 10 to 20 seconds, or until it restarts under its name. | Shut gateways down gracefully, so that requests in flight finish first. |
 | A gateway's host goes silent: it loses power or its network, and closes nothing | Within 10 seconds the controller's ping goes unanswered, and it ends the gateway's session. From there the gateway counts as [stopped](#a-gateway-stops). | Nothing. |
-| A worker fails | After five failures in a row, the controller's *circuit breaker* for that worker opens. The spec's `healthy` filter, a *stage* of a decision that removes workers, then keeps it out. | Fix the worker; the controller tries it again after 30 seconds. |
+| A worker fails | After ten failures in a row, the controller's *circuit breaker* for that worker opens. The spec's `healthy` filter, a *stage* of a decision that removes workers, then keeps it out. | Fix the worker; the controller tries it again after 60 seconds. |
 | Every worker is filtered out | The decision tries again: first it also lets in overloaded workers, then also workers that seem unreachable or stuck. | To keep overloaded workers out, set `overload.shed_when_all_vetoed` on the *binding*, the spec's rule for those requests: a request with no other worker is then refused. |
 | The load reports stop | With `view.max_report_age_ms` set, each stage that reads a worker's load treats an older report as none ([Old reports](route-by-load.md#old-reports)); without it, a report counts at any age. | Set `view.max_report_age_ms`. |
-| The load reports stop, under an admission | An *admission* in `enforce` mode, a part of the spec that makes low-priority requests wait, keeps them waiting once no worker has the fresh report its load limit reads. | Alarm when `smg_policy_admission_load_limit_workers` reads 0 while `smg_policy_admission_load_limit_use_ratio` reads 1. Under a controller, alarm on the controller's series, not a gateway's; with no controller, on the gateway's own. |
+| The load reports stop, under an admission | A limit that needs an expired report vetoes that worker. Only limits that also count sends can hold requests for queue capacity. | Watch `smg_policy_admission_load_limit_workers` alongside `smg_policy_admission_load_limit_use_ratio` on the controller, or on the gateway when it runs alone. |
 | A plugin fails | Only a program that embeds Grand Central loads a plugin: no gateway or controller does yet. The plugin's stage keeps its workers or refuses the request, by its `failure` setting. | Choose `open` or `closed` for each plugin. |
 | A new spec is refused | The old spec keeps running; a gateway that is starting does not start. | Read the refusal's field path, and fix it. |
 
@@ -276,17 +276,17 @@ The controller keeps a *circuit breaker* for each worker, a switch that repeated
 
 | Event | What happens |
 |---|---|
-| Five failures in a row, each within 60 seconds of the one before | The breaker opens for 30 seconds. |
-| After the 30 seconds | The breaker is on trial: every request passes. |
-| Two successes in a row while it is on trial | The breaker closes. |
+| Ten failures in a row, each within 120 seconds of the one before | The breaker opens for 60 seconds. |
+| After the 60 seconds | The breaker is on trial: every request passes. |
+| Three successes in a row while it is on trial | The breaker closes. |
 | One failure while it is on trial | It opens again. |
 
 - A failure is a status that the worker's retry settings list: 408, 500, 502, 503 or 504 by default.
 - A 429, a failed connect and a cancel record nothing.
 - The breaker counts the failed ends of the requests that the controller placed, and of those that a gateway decided by itself.
-- Of a gateway's own decisions it counts four failures in a row at most for one worker, on one connection of that gateway.
+- Of a gateway's own decisions it counts nine failures in a row at most for one worker, on one connection of that gateway.
 - That is one fewer than opens the breaker.
-- So at least one of the five must come from elsewhere: a request the controller placed, another gateway, or an earlier connection of that gateway.
+- So at least one of the ten must come from elsewhere: a request the controller placed, another gateway, or an earlier connection of that gateway.
 - A gateway's own failures are counted for each connection: one that connects again counts from nothing, and so can open a breaker by itself.
 - An open breaker keeps a worker out only under a filter that reads it, such as `healthy`.
 - Each gateway keeps a separate breaker of its own for each worker, set by its `--cb-failure-threshold` and `--cb-timeout-duration-secs` flags.
@@ -320,16 +320,18 @@ A refusal says which stage or check removed the last worker.
 - They are `least-load`, `resident-work`, `least-cost`, `has-room` where the spec gives it a rule, and the load gates of `prefix-affinity` and `warmup-slice`.
 - An admission watches *load limits*: each compares the load of every worker of one *pool* with that worker's *ceiling*.
 - A pool is the workers that serve one model, or one side of them: the prefill, the decode or the encode workers.
-- A worker at its ceiling is *overloaded*: under `enforce`, the admission makes its low-priority requests wait while every worker of the pool is.
-- A load limit that reads a `load.` name leaves out each worker with no fresh report.
+- A worker at its ceiling is *overloaded*.
+  A limit that needs a `load.` metric also vetoes a worker whose record exceeds the specified age.
+- A failed HTTP poll leaves the record and its sample time intact.
+  A withdrawn record adds no measured capacity, and no limit that reads a record vetoes the worker until it reports again.
 - A load limit that reads `sent.` terms alone counts every worker, with or without a report.
-- Where no worker is left, the admission's low-priority requests wait, up to their longest wait.
-- `smg_policy_admission_load_limit_workers` then reads 0 for that load limit.
+- Under `enforce`, only limits that count sends can make low-priority requests wait for capacity, up to the queue timeout.
+- A pool can still serve requests when `smg_policy_admission_load_limit_workers` reads 0 and `smg_policy_admission_load_limit_use_ratio` reads 1.
 - A gateway under a controller hears no load report at all: such a load limit of its own engine makes no request wait there, and shows no gauge.
-- The age limit does not reach the overload check: its verdicts can still rest on older reports.
+- The age bound applies to load limits.
+  A standalone controller's worker thresholds can still use older reports.
 
 Without `view.max_report_age_ms`, a report counts at any age.
-The validator, which checks a spec before a program runs it, refuses a spec whose load limit reads a load report while the spec sets no `view.max_report_age_ms`.
 
 ## A plugin fails
 

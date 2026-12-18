@@ -2,19 +2,31 @@
 # which pins a key to the worker it first placed it on. Under the default
 # recovery, `original`, a worker the key moves to joins as its second pin,
 # and the first leads again once routable. The filter leaves out a worker
-# over the overload thresholds.
+# at the load limit of 8 waiting requests. The setup binding's rotation
+# refuses nothing and makes the limit's gauges show the engine's reads.
 apiVersion: smg.policy/v1
 view:
-  headers: [x-session-id]
+  headers: [x-session-id, x-setup]
 profiles:
   by-rule:
     filter: [not-overloaded]
     pick: manual
+  setup:
+    pick: round-robin
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 sessions:
   sticky:
     sticky_header: x-session-id
     assignment: min_group
 bindings:
+  - match: { model: "*", header: { name: x-setup, values: ["on"] } }
+    profile: setup
+    admission: worker_load
   - match: { model: "*" }
     profile: by-rule
+    admission: worker_load
     sessions: sticky

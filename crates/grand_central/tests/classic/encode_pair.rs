@@ -785,7 +785,7 @@ fn decided(row: &Row, classes: &EncodeClasses, offers: &[EncodeOffer], lent: boo
 const HEADER: &str = "x-smg-routing-key";
 
 /// Use the recorded assignment and three policies with the sticky override enabled.
-/// Keep other settings at their defaults. These requests ignore the recorder's main policy.
+/// No load limits; other settings keep their defaults. These requests ignore the recorder's main policy.
 fn sticky_spec(row: &Row, assignment: Assignment) -> Result<PolicySpec, String> {
     let side = |policy: &str| match policy {
         FEWEST => Ok(PolicySettings::PowerOfTwo {
@@ -808,7 +808,7 @@ fn sticky_spec(row: &Row, assignment: Assignment) -> Result<PolicySpec, String> 
             max_idle_secs: 14_400,
             assignment_mode: assignment,
         },
-        ..RoutingSettings::default()
+        ..super::sticky_override::replay_settings()
     };
     settings.policy_document().map_err(|err| err.to_string())
 }
