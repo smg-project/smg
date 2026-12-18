@@ -64,7 +64,7 @@ use super::{
     conversions,
 };
 use crate::{
-    middleware::RequestStarted,
+    middleware::{ReportedRefusal, RequestStarted},
     observability::metrics::Metrics,
     routers::{
         common::{
@@ -967,6 +967,17 @@ async fn execute_tool_loop_streaming_internal(
             reservation.close_unsettled().await;
             if startup_pending {
                 return Ok(());
+            }
+            if response.extensions().get::<ReportedRefusal>().is_some() {
+                debug!(
+                    "Streaming tool loop error: Pipeline execution failed with status {}",
+                    response.status()
+                );
+            } else {
+                warn!(
+                    "Streaming tool loop error: Pipeline execution failed with status {}",
+                    response.status()
+                );
             }
             break Turns::Failed(background::error_object(response).await);
         }
