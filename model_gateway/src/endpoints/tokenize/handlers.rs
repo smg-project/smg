@@ -224,10 +224,9 @@ pub async fn add_tokenizer(context: &Arc<AppContext>, request: AddTokenizerReque
         );
     }
 
-    if let Some(entry) = context
+    if let Some((entry, TokenizerProvenance::Explicit)) = context
         .tokenizer_registry
-        .get_by_name(&request.name)
-        .filter(|e| e.provenance == TokenizerProvenance::Explicit)
+        .get_by_name_with_provenance(&request.name)
     {
         return refusal(
             StatusCode::CONFLICT,

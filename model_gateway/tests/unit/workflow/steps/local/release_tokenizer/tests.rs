@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use llm_multimodal::PreProcessorConfig;
 use llm_tokenizer::{
-    mock::MockTokenizer, traits::Tokenizer, LoadOutcome, TokenizerProvenance, TokenizerRegistry,
+    mock::MockTokenizer, traits::Tokenizer, LoadOutcome, ProvenanceLoadOutcome,
+    TokenizerProvenance, TokenizerRegistry,
 };
 use openai_protocol::model_card::ModelCard;
 use smg_worker::{
@@ -349,6 +350,7 @@ async fn a_put_back_waits_out_a_competing_load_that_succeeds() {
     let put_back = tokio::spawn(ReleaseTokenizerStep::put_back(
         Arc::clone(&app_context),
         removed,
+        TokenizerProvenance::Explicit,
     ));
     settle().await;
     assert!(
@@ -392,6 +394,7 @@ async fn a_put_back_waits_out_a_competing_load_that_fails() {
     let put_back = tokio::spawn(ReleaseTokenizerStep::put_back(
         Arc::clone(&app_context),
         removed,
+        TokenizerProvenance::Explicit,
     ));
     settle().await;
     assert!(!put_back.is_finished());
@@ -433,7 +436,12 @@ async fn a_fresh_load_under_the_put_back_drops_the_removed_entry_config() {
     worker_tokenizer(&app_context, "m", "/tok/m").await;
     let fresh = app_context.tokenizer_registry.get_by_name("m").unwrap().id;
     assert_ne!(fresh, old);
-    ReleaseTokenizerStep::put_back(Arc::clone(&app_context), removed).await;
+    ReleaseTokenizerStep::put_back(
+        Arc::clone(&app_context),
+        removed,
+        TokenizerProvenance::Explicit,
+    )
+    .await;
 
     let entry = app_context.tokenizer_registry.get_by_name("m").unwrap();
     assert_eq!(entry.id, fresh, "the fresh entry stays");
@@ -473,6 +481,7 @@ async fn the_replacement_leaving_under_the_put_back_empties_the_registry() {
     let put_back = tokio::spawn(ReleaseTokenizerStep::put_back(
         Arc::clone(&app_context),
         removed,
+        TokenizerProvenance::Explicit,
     ));
     settle().await;
     assert!(!put_back.is_finished());
@@ -524,6 +533,7 @@ async fn the_replacement_leaving_under_a_fresh_load_empties_the_registry() {
     let put_back = tokio::spawn(ReleaseTokenizerStep::put_back(
         Arc::clone(&app_context),
         removed,
+        TokenizerProvenance::Explicit,
     ));
     settle().await;
     remove(&app_context, second).await;
@@ -654,16 +664,19 @@ async fn put_back_preserves_inferred_provenance_for_later_explicit_supersede() {
         )
         .await
         .unwrap();
-    assert!(matches!(outcome, LoadOutcome::Loaded { .. }));
+    assert!(matches!(outcome, ProvenanceLoadOutcome::Loaded { .. }));
     app_context
         .worker_loaded_tokenizers
         .insert(inferred_id.clone());
 
     remove_from_registries(&app_context, Arc::clone(&first)).await;
-    let removed = app_context.tokenizer_registry.remove("m").unwrap();
+    let (removed, provenance) = app_context
+        .tokenizer_registry
+        .remove_if_id_with_provenance("m", &inferred_id)
+        .unwrap();
     worker(&app_context, "http://w2:8000", "m", "/tok/explicit");
 
-    ReleaseTokenizerStep::put_back(Arc::clone(&app_context), removed).await;
+    ReleaseTokenizerStep::put_back(Arc::clone(&app_context), removed, provenance).await;
     assert_eq!(
         app_context.tokenizer_registry.provenance_of("m"),
         Some(TokenizerProvenance::WorkerInferred)

@@ -9,7 +9,7 @@ use llm_tokenizer::{
     cache::{CacheConfig, CachedTokenizer},
     chat_template::ChatTemplateLoadError,
     factory,
-    registry::{LoadOutcome, TokenizerProvenance, TokenizerRegistry},
+    registry::{ProvenanceLoadOutcome, TokenizerProvenance, TokenizerRegistry},
     traits::Tokenizer,
 };
 use serde::{Deserialize, Serialize};
@@ -61,11 +61,11 @@ pub struct TokenizerConfigRequest {
     #[serde(default)]
     pub fail_on_duplicate: bool,
     /// Worker registration sets this so a new entry is released with the model's last worker.
-    /// Startup and operator requests leave it false.
+    /// Startup and operator requests leave it false, so their failed local loads fail the job
+    /// instead of falling back to a gRPC worker's bundle.
     #[serde(skip)]
     pub for_worker: bool,
-    /// Worker registration sets this when `source` came from the inferred `model_id` fallback
-    /// rather than an explicit path or router flag.
+    /// Set by worker registration when `source` came from the inferred `model_id` fallback.
     #[serde(skip)]
     pub inferred_from_model_id: bool,
 }
@@ -259,8 +259,7 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         let chat_template = config.chat_template_path.clone();
         let cache_config = config.cache_config.clone();
         let for_worker = config.for_worker;
-        let inferred_from_model_id = config.inferred_from_model_id;
-        let provenance = if for_worker && inferred_from_model_id {
+        let provenance = if for_worker && config.inferred_from_model_id {
             TokenizerProvenance::WorkerInferred
         } else {
             TokenizerProvenance::Explicit
@@ -272,9 +271,9 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                 let source = source.clone();
                 let chat_template = chat_template.clone();
                 let cache_cfg = cache_config.clone();
-                let app_context = app_context.clone();
-                let name = name.clone();
+                let app_context = Arc::clone(&app_context);
                 let id = id.clone();
+                let name = name.clone();
                 async move {
                     let tokenizer = load_tokenizer(
                         &app_context,
@@ -283,8 +282,7 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                         &source,
                         chat_template.as_deref(),
                         cache_cfg,
-                        for_worker,
-                        inferred_from_model_id,
+                        for_worker.then_some(provenance),
                     )
                     .await?;
                     // Record ownership under the per-name lock before publication so readers
@@ -331,11 +329,9 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
     }
 }
 
-/// Try a local path or Hugging Face first, then a gRPC worker bundle on failure for worker
-/// loads. Startup and operator loads (`!for_worker`) never fall back to worker bundles.
+/// Try a local path or Hugging Face first, then a gRPC worker bundle on failure (worker loads only).
 /// With remote code enabled, a `ChatTemplateLoadError` skips the fallback even for
 /// an untrusted registration source.
-#[expect(clippy::too_many_arguments)]
 async fn load_tokenizer(
     app_context: &AppContext,
     tokenizer_id: &str,
@@ -343,15 +339,9 @@ async fn load_tokenizer(
     source: &str,
     chat_template: Option<&str>,
     cache_cfg: Option<TokenizerCacheConfig>,
-    for_worker: bool,
-    inferred_from_model_id: bool,
+    worker_provenance: Option<TokenizerProvenance>,
 ) -> Result<Arc<dyn Tokenizer>, String> {
     let config = &app_context.router_config;
-    let router_source = config
-        .tokenizer_path
-        .as_deref()
-        .filter(|path| !path.is_empty())
-        .or_else(|| config.model_path.as_deref().filter(|path| !path.is_empty()));
     // Only the source selected at startup may execute checkpoint code.
     let trust_remote_code = config.trust_remote_code.then(|| {
         config
@@ -366,23 +356,22 @@ async fn load_tokenizer(
             return Err(error.to_string())
         }
         Err(local_err) => {
-            if !for_worker {
+            let Some(provenance) = worker_provenance else {
                 return Err(format!("Failed to load tokenizer locally: {local_err}"));
-            }
+            };
             debug!(
                 "Local tokenizer load failed for source '{}', attempting to fetch from worker. Error: {:?}",
                 source, local_err
             );
 
-            let from_router_flag = router_source == Some(source);
-            let matching_source = (!inferred_from_model_id && !from_router_flag).then_some(source);
-            fetch_tokenizer_from_worker(
-                app_context,
-                tokenizer_id,
-                model_id,
-                chat_template,
-                matching_source,
-            )
+            let router = config
+                .tokenizer_path
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .or_else(|| config.model_path.as_deref().filter(|p| !p.is_empty()));
+            let matching = (provenance == TokenizerProvenance::Explicit && router != Some(source))
+                .then_some(source);
+            fetch_tokenizer_from_worker(app_context, tokenizer_id, model_id, chat_template, matching)
             .await
             .map_err(|worker_err| {
                 format!(
@@ -425,7 +414,7 @@ async fn load_from_source(
 fn note_load_outcome(
     app_context: &AppContext,
     config: &TokenizerConfigRequest,
-    outcome: &LoadOutcome,
+    outcome: &ProvenanceLoadOutcome,
 ) -> WorkflowResult<Option<usize>> {
     let name = &config.name;
 
@@ -435,21 +424,18 @@ fn note_load_outcome(
         .map(|e| e.tokenizer.vocab_size());
 
     match outcome {
-        LoadOutcome::Loaded { id } => {
+        ProvenanceLoadOutcome::Loaded { id } => {
             info!(
                 "Successfully loaded tokenizer '{}' (id: {}) with vocab_size: {:?}",
                 name, id, vocab_size
             );
             hint_response_template(app_context, name, id);
         }
-        LoadOutcome::Replaced { id, replaced_id } => {
-            info!(
-                "Replaced inferred tokenizer '{}' (old id: {}, new id: {}) with vocab_size: {:?}",
-                name, replaced_id, id, vocab_size
-            );
+        ProvenanceLoadOutcome::Replaced { id, replaced_id } => {
+            info!("Replaced inferred tokenizer '{name}' (old id: {replaced_id}, new id: {id}, vocab_size: {vocab_size:?})");
             hint_response_template(app_context, name, id);
         }
-        LoadOutcome::AlreadyExists { id } => {
+        ProvenanceLoadOutcome::AlreadyExists { id } => {
             if config.fail_on_duplicate {
                 return Err(WorkflowError::StepFailed {
                     step_id: StepId::new("load_tokenizer"),
@@ -577,12 +563,8 @@ fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn W
 
 fn worker_matches_explicit_source(worker: &dyn Worker, source: &str) -> bool {
     let labels = &worker.metadata().spec.labels;
-    labels
-        .get("tokenizer_path")
-        .filter(|path| !path.is_empty())
-        .or_else(|| labels.get("model_path").filter(|path| !path.is_empty()))
-        .map(String::as_str)
-        == Some(source)
+    let label = |k| labels.get(k).map(String::as_str).filter(|p| !p.is_empty());
+    label("tokenizer_path").or_else(|| label("model_path")) == Some(source)
 }
 
 async fn fetch_tokenizer_from_worker(

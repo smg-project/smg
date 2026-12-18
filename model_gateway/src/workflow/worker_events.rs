@@ -49,7 +49,7 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                 _ if !manages_tokenizers => {}
                 None => {
                     for (worker_id, worker) in context.worker_registry.get_all_with_ids() {
-                        load_tokenizer_of_import(&context, &worker_id, &worker).await;
+                        load_tokenizer_of_import(&context, &worker_id, &worker, false).await;
                     }
                     // A removal that had no reader left its model's tokenizer.
                     for entry in context.tokenizer_registry.list() {
@@ -57,14 +57,14 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                     }
                 }
                 Some(WorkerEvent::Registered { worker_id, worker }) => {
-                    load_tokenizer_of_import(&context, &worker_id, &worker).await;
+                    load_tokenizer_of_import(&context, &worker_id, &worker, true).await;
                 }
                 Some(WorkerEvent::Replaced {
                     worker_id,
                     old,
                     new,
                 }) => {
-                    load_tokenizer_of_import(&context, &worker_id, &new).await;
+                    load_tokenizer_of_import(&context, &worker_id, &new, false).await;
                     ReleaseTokenizerStep::release_if_unserved(&context, old.model_id());
                 }
                 // A peer's tombstone runs no removal workflow, and the origin
@@ -99,6 +99,7 @@ async fn load_tokenizer_of_import(
     context: &AppContext,
     worker_id: &WorkerId,
     worker: &Arc<dyn Worker>,
+    allow_supersede: bool,
 ) {
     let model_id = worker.model_id();
     if !worker.connection_mode().uses_grpc_pipeline()
@@ -107,18 +108,18 @@ async fn load_tokenizer_of_import(
         return;
     }
     let spec = &worker.metadata().spec;
+    let is_explicit = || {
+        let cfg = &context.router_config;
+        tokenizer_source(
+            &spec.labels,
+            cfg.tokenizer_path.as_deref(),
+            cfg.model_path.as_deref(),
+        )
+        .is_some_and(|r| !r.inferred_from_model_id)
+    };
     match context.tokenizer_registry.provenance_of(model_id) {
         Some(TokenizerProvenance::Explicit) => return,
-        Some(TokenizerProvenance::WorkerInferred)
-            if !tokenizer_source(
-                &spec.labels,
-                context.router_config.tokenizer_path.as_deref(),
-                context.router_config.model_path.as_deref(),
-            )
-            .is_some_and(|resolved| !resolved.inferred_from_model_id) =>
-        {
-            return;
-        }
+        Some(TokenizerProvenance::WorkerInferred) if !allow_supersede || !is_explicit() => return,
         Some(TokenizerProvenance::WorkerInferred) | None => {}
     }
     let Some(job_queue) = context.worker_job_queue.get() else {

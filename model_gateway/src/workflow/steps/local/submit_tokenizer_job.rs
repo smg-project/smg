@@ -2,7 +2,9 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use llm_tokenizer::TokenizerRegistry;
-use smg_worker::{identity::basic::ConnectionMode, workflow::WorkerKind};
+use smg_worker::{
+    identity::basic::ConnectionMode, jobs::WorkerRegistrationMode, workflow::WorkerKind,
+};
 use tracing::{debug, info, warn};
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
@@ -62,7 +64,14 @@ impl StepExecutor<WorkerWorkflowData> for SubmitTokenizerJobStep {
             .and_then(|m| m.chat_template.clone())
             .or_else(|| app_context.router_config.chat_template.clone());
 
+        let replace = matches!(
+            context.data.registration_mode,
+            WorkerRegistrationMode::ReplaceById { .. }
+        );
         for worker in workers {
+            if replace && app_context.tokenizer_registry.contains(worker.model_id()) {
+                continue;
+            }
             submit_tokenizer_job(
                 app_context,
                 job_queue,
@@ -165,19 +174,17 @@ pub(crate) fn tokenizer_source<'a>(
 ) -> Option<ResolvedTokenizerSource<'a>> {
     let usable = |path: &&str| !path.is_empty();
     let label = |key: &str| labels.get(key).map(String::as_str).filter(usable);
-    if let Some(source) = label("tokenizer_path")
+    let explicit = label("tokenizer_path")
         .or_else(|| label("model_path"))
         .or_else(|| router_tokenizer_path.filter(usable))
-        .or_else(|| router_model_path.filter(usable))
-    {
-        return Some(ResolvedTokenizerSource {
-            source,
-            inferred_from_model_id: false,
-        });
-    }
-    label("model_id").map(|source| ResolvedTokenizerSource {
+        .or_else(|| router_model_path.filter(usable));
+    let (source, inferred_from_model_id) = match explicit {
+        Some(source) => (source, false),
+        None => (label("model_id")?, true),
+    };
+    Some(ResolvedTokenizerSource {
         source,
-        inferred_from_model_id: true,
+        inferred_from_model_id,
     })
 }
 

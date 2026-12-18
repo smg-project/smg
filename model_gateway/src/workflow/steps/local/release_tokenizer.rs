@@ -1,7 +1,7 @@
 use std::{collections::HashSet, sync::Arc};
 
 use async_trait::async_trait;
-use llm_tokenizer::{registry::TokenizerEntry, LoadOutcome};
+use llm_tokenizer::{registry::TokenizerEntry, LoadOutcome, TokenizerProvenance};
 use smg_worker::identity::basic::Worker;
 use tracing::{debug, info, warn};
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
@@ -90,9 +90,9 @@ impl ReleaseTokenizerStep {
     /// and run [`Self::put_back`] separately. A load can hold the per-name lock past the
     /// step's deadline, so waiting here risks losing the removed entry.
     fn release(app_context: &Arc<AppContext>, model_id: &str, entry_id: &str) -> bool {
-        let Some(entry) = app_context
+        let Some((entry, provenance)) = app_context
             .tokenizer_registry
-            .remove_if_id(model_id, entry_id)
+            .remove_if_id_with_provenance(model_id, entry_id)
         else {
             return false;
         };
@@ -101,7 +101,7 @@ impl ReleaseTokenizerStep {
                 clippy::disallowed_methods,
                 reason = "a put-back of a tokenizer a racing registration still needs; nothing waits for it at shutdown, and one cut short is redone by the next start's registration"
             )]
-            tokio::spawn(Self::put_back(Arc::clone(app_context), entry));
+            tokio::spawn(Self::put_back(Arc::clone(app_context), entry, provenance));
             return false;
         }
         app_context.multimodal_config_registry.remove(&entry.id);
@@ -117,28 +117,30 @@ impl ReleaseTokenizerStep {
 
     /// Try to restore the original ID. A fresh load may have claimed the name after removal,
     /// in which case its entry wins and the old ID's config and ownership record can go.
-    async fn put_back(app_context: Arc<AppContext>, entry: TokenizerEntry) {
-        let entry_id = entry.id.clone();
-        let entry_name = entry.name.clone();
+    async fn put_back(
+        app_context: Arc<AppContext>,
+        entry: TokenizerEntry,
+        provenance: TokenizerProvenance,
+    ) {
         match app_context
             .tokenizer_registry
-            .restore_if_absent(entry)
+            .restore_if_absent(&entry, provenance)
             .await
         {
-            Ok(LoadOutcome::Loaded { .. } | LoadOutcome::Replaced { .. }) => {
-                Self::release_if_unserved(&app_context, &entry_name);
+            Ok(LoadOutcome::Loaded { .. }) => {
+                Self::release_if_unserved(&app_context, &entry.name);
             }
-            Ok(LoadOutcome::AlreadyExists { id }) if id == entry_id => {
-                Self::release_if_unserved(&app_context, &entry_name);
+            Ok(LoadOutcome::AlreadyExists { id }) if id == entry.id => {
+                Self::release_if_unserved(&app_context, &entry.name);
             }
             Ok(LoadOutcome::AlreadyExists { .. }) => {
-                app_context.multimodal_config_registry.remove(&entry_id);
-                app_context.worker_loaded_tokenizers.remove(&entry_id);
-                Self::release_if_unserved(&app_context, &entry_name);
+                app_context.multimodal_config_registry.remove(&entry.id);
+                app_context.worker_loaded_tokenizers.remove(&entry.id);
+                Self::release_if_unserved(&app_context, &entry.name);
             }
             Err(error) => {
                 warn!(
-                    model = %entry_name,
+                    model = %entry.name,
                     "A model registered again under the release of its tokenizer could not take it back: {error}"
                 );
             }
