@@ -67,8 +67,8 @@ fn heard_under(edit: impl FnOnce(&mut PolicySpec)) -> (&'static InProcess, Arc<N
     })
 }
 
-/// Names the request's own id as the one source of a routing value of `spec`: a request under it
-/// states a key, so the call makes it, and its placement names the id.
+/// Names the request's own id as the one source of a routing value of `document`: a request under
+/// it states a key, so the call makes it, and its placement names the id.
 fn keyed_by_id(document: &mut PolicySpec) {
     document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
@@ -651,8 +651,8 @@ fn a_request_the_call_made_is_issued_no_lease_where_sends_alone_are_counted() {
     }
 }
 
-/// A request the call made keeps its lease under every spec that does not owe its sends alone: a
-/// lease-taking stage, a kept sample, a sessions rule's binding or a shadow profile.
+/// A request the call made keeps its lease under every spec that does not owe its sends alone (a
+/// lease-taking stage, a kept sample, a sessions rule's binding), and beside a shadow profile.
 #[test]
 fn a_request_the_call_made_keeps_its_lease_under_every_other_document() {
     // A sessions rule's session table takes a lease's words. A request decided beside a shadow
@@ -736,7 +736,7 @@ fn a_calls_later_asks_owe_one_send_and_hold_no_lease() {
     }
 }
 
-/// A send said five seconds behind its decision, past a lease's deadline, counts under a lease and
+/// A send said past a lease's deadline (five seconds behind its decision) counts under a lease and
 /// under none: a late dispatch finds its lease, a late send owed under none counts alike.
 #[test]
 fn a_send_said_past_a_leases_deadline_is_counted_under_a_lease_and_under_none() {
@@ -943,7 +943,7 @@ fn a_send_under_the_uncached_credit_holds_no_lease_and_counts_what_is_left() {
 }
 
 /// A spec of two counts of sends, one crediting a send's remainder, counts a send no lease states
-/// in both, as it counts a dispatch: the crediting count takes what is left to prefill.
+/// in both, as it counts a dispatch: the crediting count takes what is left, the other the whole.
 #[test]
 fn a_send_under_no_lease_counts_whole_in_the_count_beside_one_that_credits() {
     // The second profile, `late`, has the preset's stages without the credit, under a time limit of
@@ -1212,8 +1212,8 @@ fn a_place_beside_another_profiles_count_of_sends_owes_its_send() {
 }
 
 /// Under a hash index the placing call's send to a holder of the prompt's head counts what is left
-/// past the head, inside the placement map its host lends. Under the uncached credit that pick
-/// states the head ([`OverlapSource::Map`]); with the word unset it counts whole.
+/// past the head, inside the placement map its host lends. Under the uncached credit the second
+/// send's pick states the head ([`OverlapSource::Map`]); with the word unset the send counts whole.
 ///
 /// Must agree with the classic policy, which books a holder of its placement map the prompt less
 /// the boundary the holder holds (`select_worker_hash` and `select_expected_wait_on_holders`,

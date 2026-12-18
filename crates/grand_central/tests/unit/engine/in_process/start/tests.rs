@@ -113,12 +113,15 @@ async fn a_started_engine_reads_the_load_channel_it_was_handed() {
         cache_indexes: Some(indexes(&Arc::new(ChainIndex::new()))),
     };
     let (engine, task) = InProcess::start(preset("least_load"), data);
+    // With the runtime turned and no task spawned, the engine has read nothing.
     settle().await;
     let list = list(&registry);
     let members = PublishedList::new(Arc::clone(&list));
     let unread = spread(engine, &members);
     assert!(unread.iter().all(|&picks| picks > 0), "{unread:?}");
 
+    // Behind the task's first step a request that gives no snapshot goes to the worker the channel
+    // reports the shortest queue for, and to the next one once the task keeps the next publication.
     let task = spawned(task).await;
     for seed in 0..32 {
         let place = picked(engine, &asks(seed, &members, None));
@@ -130,6 +133,7 @@ async fn a_started_engine_reads_the_load_channel_it_was_handed() {
         let place = picked(engine, &asks(seed, &members, None));
         assert_eq!(place, place_of(&list, 0), "seed {seed}: the next one");
     }
+    // The cache-event indexes handed beside the channel, as a gateway hands both, stand with it.
     assert_eq!(engine.affinity().block_size(MODEL), Some(INDEX_BLOCK));
     task.abort();
 }
@@ -147,6 +151,7 @@ async fn a_started_engine_follows_the_registry_it_was_handed() {
         cache_indexes: None,
     };
     let (_engine, task) = InProcess::start(spec, data);
+    // With the runtime turned and no task spawned, nothing is told.
     settle().await;
     assert_eq!(told(&heard), [], "nothing is told with no task spawned");
 
@@ -173,10 +178,13 @@ async fn a_started_engine_fills_the_cells_of_the_lists_it_was_handed() {
     };
     let (engine, task) = InProcess::start(preset("least_load"), data);
     engine.set_lists(Arc::clone(&program) as Arc<dyn ModelLists>);
+    // With the runtime turned and no task spawned, the program is asked for no model and no value
+    // is made.
     settle().await;
     assert!(program.asked().is_empty(), "nothing is asked with no task");
     assert_eq!(engine.values_made(), 0);
 
+    // At its first step the task fills the cell of the list that stands, ahead of a request.
     let task = spawned(task).await;
     assert_eq!(program.asked(), [MODEL]);
     assert_eq!(engine.values_made(), 1, "the first step filled the cell");
@@ -184,6 +192,7 @@ async fn a_started_engine_fills_the_cells_of_the_lists_it_was_handed() {
     assert_eq!(answered(engine, &program, &standing), [true; 2]);
     assert_eq!(engine.values_made(), 1, "the requests read the cell");
 
+    // Behind a registration the task fills the cell of the model's newer list, ahead of a request.
     program.register(2);
     settle().await;
     assert_eq!(program.asked(), [MODEL]);

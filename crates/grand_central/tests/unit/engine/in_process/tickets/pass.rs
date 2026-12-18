@@ -164,8 +164,8 @@ fn a_starved_earliest_ticket_ends_the_pass_ahead_of_the_order() {
     assert!(HEARD.take().is_empty());
 }
 
-/// Behind the pass the file tries the earliest ticket once, by arrival ([`File::turns_ahead`]);
-/// a lost booking ends the turn, the next takes it. Blind looks: the pass gives no turn, no look.
+/// Behind the band's pass the file tries the earliest ticket once, by arrival, where it fits
+/// ([`File::turns_ahead`]): a lost booking ends the turn, and the next takes it.
 #[test]
 fn behind_the_pass_a_turn_tries_the_earliest_ticket_by_arrival() {
     let spec = every_turn();
@@ -174,6 +174,7 @@ fn behind_the_pass_a_turn_tries_the_earliest_ticket_by_arrival() {
 
     spec.pool().looks.set(0);
     spec.pool().free.set(1);
+    // With the looks blind, the entry's order gives no turn, and no look is counted at either.
     spec.pool().blind.set(true);
     spec.pool().loses.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);

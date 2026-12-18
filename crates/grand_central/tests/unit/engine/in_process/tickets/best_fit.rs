@@ -217,7 +217,7 @@ fn a_turn_reads_the_first_32_tickets_of_the_band_and_no_more() {
 }
 
 /// A fill ends at its queue's last ticket: a lower queue's ticket behind it is not read in, though
-/// it would fill the room left, so the queue's own 32 tickets take the turns.
+/// it would fill the room left, so the turns go to the queue's own tickets.
 #[test]
 fn a_later_fill_ends_at_the_queues_last_ticket() {
     let spec = packing();
@@ -437,6 +437,8 @@ fn behind_a_turn_by_arrival_the_next_queue_goes_by_its_own_order() {
     let (first, second, filling) = (lower(8), lower(8), lower(40));
 
     spec.pool().free.set(104);
+    // The upper queue's one ticket loses the booking of its pass, and takes its turn by arrival
+    // behind that pass.
     spec.pool().loses.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, upper), Some(Wait::Now), "by arrival");

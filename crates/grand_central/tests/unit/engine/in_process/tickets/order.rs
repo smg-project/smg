@@ -204,7 +204,7 @@ fn a_part_over_the_measures_room_gets_no_look() {
 }
 
 /// A measure at its ceiling holds no part of the band: behind its first look the pass ends and
-/// reads no ticket more. A part over the load limit's whole ceiling gets no look either.
+/// reads no more, not even a part over the whole ceiling, which the measure leaves to the look.
 #[test]
 fn a_pass_ends_at_a_full_measure() {
     let spec = sized();
