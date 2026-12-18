@@ -274,8 +274,8 @@ def joined(*parts: list[str] | str) -> str:
 
 
 # Each row: the files before, the files after, and the blocks reported as (path, line, length,
-# was). A block is compared with the longest old block of its kind that it continues. Removed
-# blocks are shared out one to one; no row's verdict may depend on the order of its files.
+# was). A block is compared with the longest old block of its kind that it continues. A removed
+# block is continued once at most: by a move first, else in its order within its hunk.
 CONTINUED = {
     "left alone": ({"src/a.rs": joined(DOC, FN)}, {"src/a.rs": joined(DOC, FN, "fn b() {}\n")}, []),
     "made longer inside": (
@@ -400,6 +400,47 @@ CONTINUED = {
     "a shorter and a longer block reworded in one hunk": (
         {"src/a.rs": joined(SIX, "fn a() {}\n", SEVEN, FN)},
         {"src/a.rs": joined(NEW_SIX, "fn c() {}\n", block("// n", 7), FN)},
+        [],
+    ),
+    "a module unwrapped, its blocks traded lengths": (
+        {
+            "src/a.rs": joined(
+                "mod m {\n",
+                block("    // a", 8),
+                "    fn a() {}\n",
+                block("    // b", 6),
+                "    fn b() {}\n}\n",
+            )
+        },
+        {"src/a.rs": joined(block("// a", 6), "fn a() {}\n", block("// b", 8), "fn b() {}\n")},
+        [("src/a.rs", 8, 8, 6)],
+    ),
+    "moved over a block as long, a new one written in its place": (
+        {
+            "src/a.rs": joined(SIX, "fn a() {}\n", SEVEN, "fn b() {}\n"),
+            "src/b.rs": joined(block("// c", 7), "fn c() {}\n"),
+        },
+        {
+            "src/a.rs": joined(NEW_SIX, "fn a() {}\n", block("// n", 7), "fn b() {}\n"),
+            "src/b.rs": joined(SEVEN, "fn c() {}\n"),
+        },
+        [("src/a.rs", 8, 7, 0)],
+    ),
+    "one block rewritten as two longer ones": (
+        {"src/a.rs": joined(SIX, "fn b() {}\n")},
+        {"src/a.rs": joined(block("// x", 7), "fn x() {}\n", block("// y", 8), "fn b() {}\n")},
+        [("src/a.rs", 1, 7, 6), ("src/a.rs", 9, 8, 0)],
+    ),
+    "copied to two files, the first over a longer block": (
+        {
+            "src/a.rs": joined("fn keep() {}\n", SIX, "fn a() {}\n"),
+            "src/b.rs": joined(block("// o", 8), "fn b() {}\n"),
+        },
+        {
+            "src/a.rs": "fn keep() {}\nfn a() {}\n",
+            "src/b.rs": joined(SIX, "fn b() {}\n"),
+            "src/c.rs": joined(SIX, "fn c() {}\n"),
+        },
         [],
     ),
     "moved from one of two copies, the other rewritten in place": (
