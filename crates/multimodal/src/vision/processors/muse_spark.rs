@@ -462,6 +462,7 @@ impl MuseSparkVisionProcessor {
         &self,
         frames: I,
         count: usize,
+        uniform_sizes: bool,
     ) -> Result<PreprocessedEncoderInputs, TransformError>
     where
         I: Iterator<Item = (usize, usize, std::borrow::Cow<'a, [u8]>)>,
@@ -496,6 +497,9 @@ impl MuseSparkVisionProcessor {
                             .saturating_mul(features),
                     )
                     .map_err(refused)?;
+                    if !uniform_sizes {
+                        return Err(TransformError::InconsistentShapes);
+                    }
                     if do_resize && (width, height) != (first.width, first.height) {
                         shared = ClipBicubic::torch_aa_lanczos(
                             count,
@@ -731,7 +735,17 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
         frames: &[DynamicImage],
         _clip: &VideoClipOptions,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        self.preprocess_frames(frames.iter().map(pil_rgb_bytes), frames.len())
+        let uniform_sizes = frames.first().is_none_or(|first| {
+            let size = (first.width(), first.height());
+            frames
+                .iter()
+                .all(|frame| (frame.width(), frame.height()) == size)
+        });
+        self.preprocess_frames(
+            frames.iter().map(pil_rgb_bytes),
+            frames.len(),
+            uniform_sizes,
+        )
     }
 
     fn preprocess_video_rgb(
@@ -749,6 +763,12 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
                 )));
             }
         }
+        let uniform_sizes = frames.first().is_none_or(|first| {
+            let size = (first.width, first.height);
+            frames
+                .iter()
+                .all(|frame| (frame.width, frame.height) == size)
+        });
         self.preprocess_frames(
             frames.iter().map(|frame| {
                 (
@@ -758,6 +778,7 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
                 )
             }),
             frames.len(),
+            uniform_sizes,
         )
     }
 
