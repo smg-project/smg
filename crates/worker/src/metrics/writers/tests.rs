@@ -218,6 +218,102 @@ fn record_engine_load_sums_running_and_waiting_per_rank_for_annotated_rollups() 
 }
 
 #[test]
+fn record_engine_load_skips_verdict_excluded_ranks() {
+    let single = WorkerLoadResponse {
+        timestamp: "t".to_string(),
+        dp_rank_count: 2,
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 9,
+                max_total_num_tokens: 4096,
+                verdict_excluded: true,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_running_reqs: 2,
+                max_total_num_tokens: 8192,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let excluded_rank = SchedulerLoadSnapshot {
+        dp_rank: 2,
+        num_running_reqs: 7,
+        max_total_num_tokens: 4096,
+        verdict_excluded: true,
+        ..Default::default()
+    };
+    let rendered = render_with_recorder(|| {
+        let worker = held("http://w:1").0;
+        Metrics::record_engine_load(worker.as_ref(), "m", "null", &single);
+        Metrics::record_engine_rank_load(worker.as_ref(), "m", "null", &excluded_rank);
+    });
+    assert!(
+        !rendered.contains("dp_rank=\"0\""),
+        "verdict_excluded rank must not be exported:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("dp_rank=\"2\""),
+        "verdict_excluded rank load must not be exported:\n{rendered}"
+    );
+    assert!(
+        rendered.lines().any(|line| {
+            line == "smg_engine_running_requests{worker=\"http://w:1\",model=\"m\",dp_rank=\"1\",role=\"null\"} 2"
+        }),
+        "current rank missing:\n{rendered}"
+    );
+
+    let rollup = WorkerLoadResponse {
+        timestamp: "t".to_string(),
+        dp_rank_count: 3,
+        loads: vec![
+            SchedulerLoadSnapshot {
+                worker: Some("http://a:1".to_string()),
+                dp_rank: 0,
+                num_running_reqs: 3,
+                max_total_num_tokens: 1000,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                worker: Some("http://b:1".to_string()),
+                dp_rank: 0,
+                num_running_reqs: 9,
+                max_total_num_tokens: 3000,
+                verdict_excluded: true,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                worker: Some("http://c:1".to_string()),
+                dp_rank: 1,
+                num_running_reqs: 5,
+                verdict_excluded: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let rendered = render_with_recorder(|| {
+        Metrics::record_engine_load(held("http://gw:1").0.as_ref(), "m", "null", &rollup);
+    });
+    assert!(
+        !rendered.contains("dp_rank=\"1\""),
+        "verdict_excluded rollup rank must not be exported:\n{rendered}"
+    );
+    for expected in [
+        "smg_engine_running_requests{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 3",
+        "smg_engine_kv_capacity_tokens{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 1000",
+    ] {
+        assert!(
+            rendered.lines().any(|line| line == expected),
+            "missing {expected} in:\n{rendered}"
+        );
+    }
+}
+
+#[test]
 fn record_engine_load_aggregates_throughput_capacity_ratios_and_pd_queues_for_annotated_rollups() {
     let row = |worker: &str,
                dp_rank: i32,
