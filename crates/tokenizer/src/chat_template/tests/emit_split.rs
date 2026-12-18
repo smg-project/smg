@@ -8,7 +8,7 @@ use minijinja::{
 use serde_json::json;
 
 use crate::chat_template::{
-    emit_split::{register_filters, rewrite_from_ast, with_emit_split_disabled},
+    emit_split::{register_filters, split_emit_concats_from_nodes, with_emit_split_disabled},
     *,
 };
 
@@ -18,7 +18,8 @@ fn split_emit_concats_counted(source: &str) -> (String, usize) {
     let Ok(ast) = parse(source, "chat", SyntaxConfig {}, WhitespaceConfig::default()) else {
         return (source.to_owned(), 0);
     };
-    let (rewritten, count) = rewrite_from_ast(source, &ast);
+    let nodes = Nodes::of(&ast);
+    let (rewritten, count) = split_emit_concats_from_nodes(source, &nodes);
     (rewritten.unwrap_or_else(|| source.to_owned()), count)
 }
 
@@ -228,6 +229,22 @@ fn ten_thousand_generated_emit_templates_match_interpreter() {
         "(s if flag else 'alt')",
         "(n if flag else s)",
         "m['k']",
+        "m.k",
+        "s[1:3]",
+        "dict(k=n)",
+        "[s, n]",
+        "{'k': n}",
+        "-n",
+        "(not flag)",
+        "(n is not none)",
+        "s is not string",
+        "n is not none | string",
+        "(s not in seq)",
+        "(n == 7)",
+        "(0 < n < 10)",
+        "(n + 1)",
+        "(flag and b)",
+        "(s ~ 'z')",
     ];
     let ctx = json!({
         "ctrl_v": "a[/INST:x]b",
@@ -379,6 +396,32 @@ fn lowered_templates_preserve_marking_bindings_flags_and_spoof_ids() {
         let mut st_on = ChatTemplateState::new(Some(tmpl.to_owned())).unwrap();
         let mut st_off =
             with_emit_split_disabled(|| ChatTemplateState::new(Some(tmpl.to_owned())).unwrap());
+        let src_on_before = st_on
+            .env
+            .as_ref()
+            .unwrap()
+            .get_template("chat")
+            .unwrap()
+            .source()
+            .to_owned();
+        let src_off_before = st_off
+            .env
+            .as_ref()
+            .unwrap()
+            .get_template("chat")
+            .unwrap()
+            .source()
+            .to_owned();
+        assert_eq!(
+            src_on_before.contains("__smg_cat"),
+            expect_lowered,
+            "{label}: production env must be lowered before marking"
+        );
+        assert!(
+            !src_off_before.contains("__smg_cat"),
+            "{label}: disabled env must not be lowered"
+        );
+        assert_ne!(src_on_before, src_off_before, "{label}: compiled source");
         assert_eq!(st_on.content_format(), st_off.content_format(), "{label}");
         assert_eq!(st_on.thinking_toggle(), st_off.thinking_toggle(), "{label}");
         assert_eq!(
@@ -431,6 +474,32 @@ fn lowered_templates_preserve_marking_bindings_flags_and_spoof_ids() {
         assert_eq!(st_on.marked(), st_off.marked(), "{label}: marked parity");
         assert_eq!(st_on.marked(), expect_marked, "{label}: marked()");
         assert_eq!(m_on, m_off, "{label}: marked spellings");
+        if expect_marked {
+            let src_on_after = st_on
+                .env
+                .as_ref()
+                .unwrap()
+                .get_template("chat")
+                .unwrap()
+                .source()
+                .to_owned();
+            let src_off_after = st_off
+                .env
+                .as_ref()
+                .unwrap()
+                .get_template("chat")
+                .unwrap()
+                .source()
+                .to_owned();
+            assert!(
+                src_on_after.contains("__smg_cat"),
+                "{label}: production env must remain lowered after marking"
+            );
+            assert!(
+                !src_off_after.contains("__smg_cat"),
+                "{label}: disabled env must remain unlowered after marking"
+            );
+        }
         assert_eq!(
             tok_on.chat_template_content_format(),
             tok_off.chat_template_content_format(),
@@ -652,4 +721,137 @@ fn public_render_errors_format_plain_display_and_line_number() {
     assert_eq!(format!("{e_on:#}"), format!("{e_off:#}"));
     assert!(format!("{e_on}").contains("chat:2"), "{e_on}");
     assert!(!format!("{e_on:#}").contains("__smg_"), "{e_on:#}");
+}
+
+/// Pins all 14 MiniJinja `Expr` variants (including negated `is not`, `not in`, comparisons,
+/// unary `-`/`not`, slices, dicts, and nested `~`) across 9 value kinds in 2- and 3-operand chains.
+#[test]
+fn all_expr_variants_and_negated_tests_lower_with_exact_bounds() {
+    let value_sets = [
+        json!({"n": 7, "b": true, "s": "abcd", "seq": [1, 2], "obj": {"a": "v"}}),
+        json!({"x": null, "n": 0, "b": false, "s": "xy", "seq": ["hi"], "obj": {"a": 3}}),
+        json!({"x": true, "n": 9, "b": true, "s": "hi", "seq": [9], "obj": {"a": true}}),
+        json!({"x": false, "n": 3, "b": false, "s": "", "seq": [], "obj": {"a": null}}),
+        json!({"x": 0, "n": 0, "b": true, "s": "0123", "seq": [0], "obj": {"a": 0}}),
+        json!({"x": 7, "n": 7, "b": false, "s": "hello", "seq": [7], "obj": {"a": 7}}),
+        json!({"x": "hi", "n": 6, "b": true, "s": "hi", "seq": ["hi"], "obj": {"a": "hi"}}),
+        json!({"x": [1, 2], "n": 4, "b": false, "s": "z", "seq": [1, 2], "obj": {"a": [1]}}),
+        json!({"x": {"a": 1}, "n": 5, "b": true, "s": "k", "seq": [], "obj": {"a": {"k": 1}}}),
+    ];
+
+    // Five concrete negated-test regressions: every one must lower cleanly and match verbatim.
+    let concrete = [
+        "{{ 'a' ~ (x is not none) }}",
+        "{{ 'a' ~ x is not defined }}",
+        "{{ (x is not none) ~ 'a' }}",
+        "{{ 'a' ~ x is not none | string }}",
+        "{{ 'a' ~ (n is not divisibleby(3)) }}",
+    ];
+    for tmpl in concrete {
+        for ctx in &value_sets {
+            let (base, head, splits) = render_pair(tmpl, ctx.clone());
+            assert_eq!(splits, 1, "expected lowering on {tmpl}");
+            assert_eq!(head, base, "mismatch on {tmpl} with {ctx}");
+        }
+    }
+
+    // Grammar-derived operands spanning all 14 `Expr` variants (bare and parenthesized).
+    let operands = [
+        "x",
+        "'k'",
+        "x is none",
+        "x is not none",
+        "(x is not none)",
+        "x is defined",
+        "x is not defined",
+        "(n is not divisibleby(3))",
+        "(x in seq)",
+        "(x not in seq)",
+        "(n == 7)",
+        "(n < 7)",
+        "(0 < n < 10)",
+        "-n",
+        "(-n)",
+        "(not b)",
+        "(s if b else 'alt')",
+        "s | upper",
+        "s | replace('a', 'A')",
+        "obj.a",
+        "obj['a']",
+        "s[1:2]",
+        "dict(k=n)",
+        "[n, b]",
+        "{'k': n}",
+        "(n + 1)",
+        "(b and true)",
+        "(s ~ 'z')",
+    ];
+
+    let mut checked = 0usize;
+    for &op in &operands {
+        let chains = [
+            format!("{{{{ {op} ~ 'R' }}}}"),
+            format!("{{{{ 'L' ~ {op} }}}}"),
+            format!("{{{{ 'L' ~ {op} ~ 'R' }}}}"),
+            format!("{{{{ {op} ~ 'M' ~ {op} }}}}"),
+        ];
+        for tmpl in &chains {
+            for ctx in &value_sets {
+                let (base, head, splits) = render_pair(tmpl, ctx.clone());
+                assert_eq!(splits, 1, "expected lowering on {tmpl}");
+                assert_eq!(head, base, "mismatch on {tmpl} with {ctx}");
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, operands.len() * 4 * value_sets.len());
+}
+
+/// Pins that dynamic filter/test lookups (`map`, `select*`, `reject*`, `is filter`) decline
+/// lowering and match unlowered execution verbatim on hostile runtime filter and test names.
+#[test]
+fn dynamic_filter_and_test_lookups_decline_lowering_and_match_unlowered() {
+    let ctx = json!({"x": "b", "f": "__smg_cat", "t": "filter"});
+    let cases = [
+        ("{{ 'a' ~ x }}{{ [1] | map(f) | list }}", true),
+        (r"{{ 'a' ~ x }}{{ [1] | map('\x5f_smg_cat') | list }}", true),
+        ("{{ 'a' ~ x }}{{ f is filter }}", false),
+        ("{{ 'a' ~ x }}{{ f is not filter }}", false),
+        ("{{ 'a' ~ x }}{{ [f] | select('filter') | list }}", false),
+        ("{{ 'a' ~ x }}{{ [f] | reject('filter') | list }}", false),
+        (
+            "{{ 'a' ~ x }}{{ [{'k': f}] | selectattr('k', 'filter') | list }}",
+            false,
+        ),
+        (
+            "{{ 'a' ~ x }}{{ [{'k': f}] | rejectattr('k', 'filter') | list }}",
+            false,
+        ),
+        ("{{ 'a' ~ x }}{{ [f] | select(t) | list }}", false),
+        ("{% filter map(f) %}{{ 'a' ~ x }}{% endfilter %}", true),
+    ];
+    let val = json_to_value(&ctx);
+    for (tmpl, expect_unknown_filter) in cases {
+        let env_on = build_environment(tmpl.to_owned()).unwrap();
+        let env_off = with_emit_split_disabled(|| build_environment(tmpl.to_owned()).unwrap());
+        assert!(
+            !env_on
+                .get_template("chat")
+                .unwrap()
+                .source()
+                .contains("__smg_cat"),
+            "dynamic lookup template must stay unlowered: {tmpl}"
+        );
+        let run = |env: &Environment<'_>| {
+            env.get_template("chat")
+                .unwrap()
+                .render(val.clone())
+                .map_err(|e| (e.kind(), e.to_string()))
+        };
+        let on = run(&env_on);
+        assert_eq!(on, run(&env_off), "dynamic lookup mismatch on {tmpl}");
+        if expect_unknown_filter {
+            assert_eq!(on.unwrap_err().0, ErrorKind::UnknownFilter, "{tmpl}");
+        }
+    }
 }
