@@ -66,8 +66,10 @@ pub trait PushedLoadSink: Send + Sync {
         received_at: Instant,
     );
 
-    /// Clear prior width attestations when `worker`'s load stream connects.
-    fn stream_connected(&self, _worker: &Arc<dyn Worker>) {}
+    /// Clear prior width attestations when `worker`'s load stream connects
+    /// ([`WorkerMonitor::reset_pushed_verification`]). A sink that forwards
+    /// records to a monitor forwards this too; one that drops them does nothing.
+    fn stream_connected(&self, worker: &Arc<dyn Worker>);
 }
 
 impl<G: Generation> PushedLoadSink for WorkerMonitor<G> {

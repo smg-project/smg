@@ -956,8 +956,8 @@ struct RankSample {
     /// Latest positive `dp_rank_count` advertised by this rank's push on an
     /// unpinned worker (`0` for pinned, legacy, or confirmed poll-laid rows).
     pushed_width: usize,
-    /// Positive `dp_rank_count` attested by this rank's current push or
-    /// verified poll (`0` when unstated, placeholder, or unverified).
+    /// Positive `dp_rank_count` attested on this stream (`0` when unstated,
+    /// placeholder, reset, or downgraded by an unverified poll).
     verified_width: usize,
 }
 
@@ -1772,7 +1772,12 @@ impl<G: Generation> WorkerMonitor<G> {
                     } else {
                         sample.pushed_width
                     };
-                    *sample = RankSample::polled(at, version, pushed_width, polled_verified_width);
+                    let verified_width = if sample.verified_width > 0 {
+                        polled_verified_width
+                    } else {
+                        0
+                    };
+                    *sample = RankSample::polled(at, version, pushed_width, verified_width);
                     return true;
                 }
                 if !newer && !leaving {
@@ -10115,6 +10120,86 @@ mod native_loads_tests {
         assert_eq!(shape(out), (2, 2, true));
         assert!(out.dp_rank_count_unverified);
         assert_eq!(out.verified_dp_rank_count(), None);
+    }
+
+    #[tokio::test]
+    async fn pre_reconnect_poll_cannot_certify_partial_remapped_rank_set() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let t0 = Instant::now();
+        let vllm = |b: BasicWorkerBuilder| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+        };
+        let pushed_record = |width| crate::common_proto::EngineLoad {
+            running_requests: 1,
+            dp_rank_count: Some(width),
+            ..Default::default()
+        };
+
+        // Pre-reconnect verified [2,3] poll arrives after reconnect to [1,2] and
+        // a post-reconnect push from rank 2 alone.
+        let w1 = reg_worker(&reg, "grpc://pre-reconnect-after-push.invalid:50051", vllm);
+        for rank in [2, 3] {
+            mon.apply_pushed_load(&w1, rank, &pushed_record(2), t0);
+        }
+        mon.flush_pushed();
+        assert_eq!(
+            mon.load_state
+                .snapshot()
+                .get(w1.url())
+                .unwrap()
+                .verified_dp_rank_count(),
+            Some(2)
+        );
+
+        let asked = t0 + Duration::from_secs(1);
+        mon.reset_pushed_verification(&w1);
+        mon.apply_pushed_load(&w1, 2, &pushed_record(2), t0 + Duration::from_secs(2));
+        let mut eng = [(Arc::clone(&w1), Some(dp_poll(2, &[2, 3], 1000)))];
+        mon.reconcile_engine(&mut eng, asked);
+        let merged = eng[0].1.as_ref().unwrap();
+        assert!(
+            merged.dp_rank_count_unverified,
+            "pre-reconnect [2,3] poll must not certify rank 2 from [1,2] with departed rank 3"
+        );
+        assert_eq!(merged.verified_dp_rank_count(), None);
+
+        mon.apply_pushed_load(&w1, 2, &pushed_record(2), t0 + Duration::from_secs(3));
+        mon.flush_pushed();
+        let later = mon.load_state.snapshot().get(w1.url()).unwrap().clone();
+        assert!(later.dp_rank_count_unverified);
+        assert_eq!(later.verified_dp_rank_count(), None);
+
+        // Once rank 3 retires and both ranks of [1,2] push on the new stream,
+        // pushed verification recovers.
+        for rank in [1, 2] {
+            mon.apply_pushed_load(&w1, rank, &pushed_record(2), t0 + Duration::from_secs(4));
+        }
+        let mut post = [(Arc::clone(&w1), Some(dp_poll(2, &[1, 2], 1000)))];
+        mon.reconcile_engine(&mut post, t0 + Duration::from_secs(5));
+        for rank in [1, 2] {
+            mon.apply_pushed_load(&w1, rank, &pushed_record(2), t0 + Duration::from_secs(6));
+        }
+        mon.flush_pushed();
+        let recovered = mon.load_state.snapshot().get(w1.url()).unwrap().clone();
+        assert!(!recovered.dp_rank_count_unverified);
+        assert_eq!(recovered.verified_dp_rank_count(), Some(2));
+
+        // Same hazard when the pre-reconnect [2,3] poll lands after reconnect
+        // before rank 2 pushes from [1,2].
+        let w2 = reg_worker(&reg, "grpc://pre-reconnect-before-push.invalid:50051", vllm);
+        for rank in [2, 3] {
+            mon.apply_pushed_load(&w2, rank, &pushed_record(2), t0);
+        }
+        mon.flush_pushed();
+        mon.reset_pushed_verification(&w2);
+        let mut pre = [(Arc::clone(&w2), Some(dp_poll(2, &[2, 3], 1000)))];
+        mon.reconcile_engine(&mut pre, asked);
+        mon.apply_pushed_load(&w2, 2, &pushed_record(2), t0 + Duration::from_secs(2));
+        mon.flush_pushed();
+        let after = mon.load_state.snapshot().get(w2.url()).unwrap().clone();
+        assert!(after.dp_rank_count_unverified);
+        assert_eq!(after.verified_dp_rank_count(), None);
     }
 }
 
