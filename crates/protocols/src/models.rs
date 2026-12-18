@@ -40,6 +40,15 @@ impl ListModelsResponse {
         }
     }
 
+    /// Build a response from an already-deduplicated slice of [`ModelCard`]s
+    /// without cloning cards or allocating a deduplication set.
+    pub fn from_unique_model_cards(cards: &[ModelCard]) -> Self {
+        Self {
+            object: "list".to_owned(),
+            data: cards.iter().map(ModelCard::to_model_object).collect(),
+        }
+    }
+
     /// Parse an upstream `/v1/models` JSON response into [`ModelCard`]s.
     ///
     /// Handles both OpenAI and Anthropic response schemas — both use

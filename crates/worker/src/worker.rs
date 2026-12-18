@@ -1075,6 +1075,14 @@ impl WorkerSpec {
             Endpoint::redacted_url_unranked(&self.url)
         }
     }
+
+    /// The provider this spec reaches: its explicit `provider`, else the one
+    /// its URL identifies.
+    pub fn reached_provider(&self) -> Option<ProviderType> {
+        self.provider
+            .clone()
+            .or_else(|| ProviderType::from_url(&self.url))
+    }
 }
 
 /// Multimodal tensor transport mode for large payloads.

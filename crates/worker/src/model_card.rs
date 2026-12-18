@@ -297,16 +297,26 @@ impl ModelCard {
         }
     }
 
-    /// Convert this model card into an OpenAI-compatible [`ModelObject`],
-    /// consuming `self` to avoid cloning the model ID.
-    pub fn into_model_object(self) -> ModelObject {
-        let owned_by = self.owned_by().to_owned();
+    fn build_model_object(id: String, owned_by: String) -> ModelObject {
         ModelObject {
-            id: self.id,
+            id,
             object: "model".to_owned(),
             created: 0,
             owned_by,
         }
+    }
+
+    /// Build an OpenAI-compatible [`ModelObject`] from this card without
+    /// cloning the full card.
+    pub fn to_model_object(&self) -> ModelObject {
+        Self::build_model_object(self.id.clone(), self.owned_by().to_owned())
+    }
+
+    /// Convert this model card into an OpenAI-compatible [`ModelObject`],
+    /// consuming `self` to avoid cloning the model ID.
+    pub fn into_model_object(self) -> ModelObject {
+        let owned_by = self.owned_by().to_owned();
+        Self::build_model_object(self.id, owned_by)
     }
 
     /// Check if this is a classification model
