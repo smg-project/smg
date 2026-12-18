@@ -1771,7 +1771,7 @@ fn the_order_answered_is_the_order_rendered() {
                     // with a tool names the same places.
                     let (with_tool, _) = apply_kimi_k25_tools(
                         &state,
-                        std::borrow::Cow::Borrowed(&messages),
+                        Cow::Borrowed(&messages),
                         ChatTemplateParams {
                             tools: Some(&tools),
                             ..ChatTemplateParams::default()

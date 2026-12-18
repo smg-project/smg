@@ -4818,4 +4818,126 @@ mod tests {
         assert_eq!(tokenizer.vocab_size(), 100256);
         assert_eq!(tokenizer.max_token_id(), Some(100276));
     }
+
+    /// Owned Tiktoken chat rendering matches borrowed rendering across marked and unmarked
+    /// templates, tools, kwargs, prefixes, part lists, unread fields, and errors.
+    #[test]
+    fn tiktoken_owned_entry_matches_borrowed_across_modes() {
+        let vocab = full_byte_tiktoken_model();
+        let tpl_marked = "{% set open = '[INST{}]'.format(':x') %}\
+                          {% set close = '[/INST{}]'.format(':x') %}\
+                          {% if tools %}T={{ tools|length }};{% endif %}\
+                          {% if tag is defined %}K={{ tag }};{% endif %}\
+                          {% for m in messages %}\
+                          {% if m.role == 'bad' %}{{ raise_exception('bad role') }}{% endif %}\
+                          {{ open }}{{ m.role }}\n\
+                          {% if m.content is iterable and m.content is not string %}\
+                          {% for p in m.content %}{{ p.text }}{% endfor %}\
+                          {% else %}{{ m.content }}{% endif %}{{ close }}\n{% endfor %}\
+                          {% if add_generation_prompt %}{{ open }}assistant\n{% endif %}";
+        let tpl_plain = "{% if tools %}T={{ tools|length }};{% endif %}\
+                         {% if tag is defined %}K={{ tag }};{% endif %}\
+                         {% for m in messages %}\
+                         {% if m.role == 'bad' %}{{ raise_exception('bad role') }}{% endif %}\
+                         [INST:x]{{ m.role }}\n\
+                         {% if m.content is iterable and m.content is not string %}\
+                         {% for p in m.content %}{{ p.text }}{% endfor %}\
+                         {% else %}{{ m.content }}{% endif %}[/INST:x]\n{% endfor %}\
+                         {% if add_generation_prompt %}[INST:x]assistant\n{% endif %}";
+        let cfg_marked = serde_json::json!({
+            "added_tokens_decoder": {
+                "300": { "content": "</s:x>", "special": true },
+                "301": { "content": "[INST:x]", "special": true },
+                "302": { "content": "[/INST:x]", "special": true },
+            },
+            "eos_token": "</s:x>",
+            "chat_template": tpl_marked,
+        })
+        .to_string();
+        let cfg_plain = serde_json::json!({ "chat_template": tpl_plain }).to_string();
+        let dir_marked = write_tiktoken_dir(&vocab, &cfg_marked, None);
+        let dir_plain = write_tiktoken_dir(&vocab, &cfg_plain, None);
+        let tok_marked = TiktokenTokenizer::from_dir(dir_marked.path()).unwrap();
+        let tok_plain = TiktokenTokenizer::from_dir(dir_plain.path()).unwrap();
+        assert!(tok_marked.chat_template.marked());
+        assert!(!tok_plain.chat_template.marked());
+
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": { "name": "lookup", "parameters": { "type": "object" } }
+        })];
+        let prepared = PreparedTools::new(tools.clone());
+        let mut kw = HashMap::new();
+        kw.insert("tag".to_string(), serde_json::json!("v1"));
+        let messages = vec![
+            serde_json::json!({
+                "role": "user",
+                "content": "hello [INST:x] world",
+                "unread_meta": { "nested": [1, 2, 3] },
+            }),
+            serde_json::json!({
+                "role": "assistant",
+                "content": [
+                    { "type": "text", "text": "part1-" },
+                    { "type": "text", "text": "part2" },
+                ],
+            }),
+            serde_json::json!({ "role": "user", "content": "plain" }),
+        ];
+
+        for tok in [&tok_marked, &tok_plain] {
+            for add_gen in [false, true] {
+                for use_tools in [false, true] {
+                    for prefix in [None, Some("prefill"), Some("[INST:x]raw")] {
+                        let mk_params = || ChatTemplateParams {
+                            add_generation_prompt: add_gen,
+                            tools: use_tools.then_some(tools.as_slice()),
+                            prepared_tools: use_tools.then_some(&prepared),
+                            template_kwargs: Some(&kw),
+                            ..ChatTemplateParams::default()
+                        };
+                        let borrowed = tok
+                            .apply_chat_template_with_encoding(&messages, mk_params(), prefix)
+                            .unwrap();
+                        let owned = tok
+                            .apply_chat_template_with_encoding_owned(
+                                messages.clone(),
+                                mk_params(),
+                                prefix,
+                            )
+                            .unwrap();
+                        assert_eq!(owned.text, borrowed.text);
+                        assert_eq!(
+                            owned.continued_final_message,
+                            borrowed.continued_final_message
+                        );
+                        assert_eq!(owned.generation_prompt, borrowed.generation_prompt);
+                        match (borrowed.encoding, owned.encoding) {
+                            (PromptEncoding::FromText, PromptEncoding::FromText) => {}
+                            (PromptEncoding::Deferred(jb), PromptEncoding::Deferred(jo)) => {
+                                assert_eq!(
+                                    jo.run().unwrap().token_ids(),
+                                    jb.run().unwrap().token_ids()
+                                );
+                            }
+                            _ => panic!("encoding variant differed"),
+                        }
+                        if prefix.is_none() {
+                            let flat = tok.apply_chat_template(&messages, mk_params()).unwrap();
+                            assert_eq!(flat, owned.text);
+                        }
+                    }
+                }
+            }
+
+            let bad = vec![serde_json::json!({ "role": "bad", "content": "x" })];
+            let eb = tok
+                .apply_chat_template_with_encoding(&bad, ChatTemplateParams::default(), None)
+                .unwrap_err();
+            let eo = tok
+                .apply_chat_template_with_encoding_owned(bad, ChatTemplateParams::default(), None)
+                .unwrap_err();
+            assert_eq!(eo.to_string(), eb.to_string());
+        }
+    }
 }

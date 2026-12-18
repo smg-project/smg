@@ -863,7 +863,7 @@ fn renders_of(tokenizer: &dyn Tokenizer) -> (usize, usize) {
 /// The render of an OpenAI-format template wraps every string content as a
 /// one-item part list first. On a borrowed slice that is a copy of every
 /// message; on a vector the caller hands over it happens in place, the
-/// prompt the same. Today: 172 calls against 97 for the seven messages of
+/// prompt the same. Today: 169 calls against 94 for the seven messages of
 /// a two-turn tool conversation, after a warm-up render; a copy added to
 /// either path moves its count.
 #[test]
@@ -877,7 +877,7 @@ fn an_owned_render_of_an_openai_format_template_wraps_in_place_and_copies_no_mes
     let (borrowed_calls, owned_calls) = renders_of(&tokenizer);
     assert_eq!(
         (borrowed_calls, owned_calls),
-        (172, 97),
+        (169, 94),
         "allocation calls of the borrowed and the owned render of seven messages"
     );
 }
@@ -886,7 +886,7 @@ fn an_owned_render_of_an_openai_format_template_wraps_in_place_and_copies_no_mes
 /// A borrowed slice is converted whole into maps of the template engine,
 /// every field of every message; a vector the caller hands over goes to the
 /// template as it stands, each message an object that owns its JSON and
-/// converts a field when the template reads it. Today: 63 calls against 50 for
+/// converts a field when the template reads it. Today: 63 calls against 47 for
 /// the seven messages of a two-turn tool conversation, after a warm-up
 /// render.
 #[test]
@@ -900,14 +900,14 @@ fn an_owned_render_of_a_string_format_template_converts_only_the_fields_read() {
     let (borrowed_calls, owned_calls) = renders_of(&tokenizer);
     assert_eq!(
         (borrowed_calls, owned_calls),
-        (63, 50),
+        (63, 47),
         "allocation calls of the borrowed and the owned render of seven messages"
     );
 }
 
 /// The gateway renders through the cached wrapper, whose owned entry must
 /// reach the renderer's for the in-place wrap to hold on the serving path.
-/// Today: 172 calls against 97 through the wrapper, as through the renderer.
+/// Today: 169 calls against 94 through the wrapper, as through the renderer.
 #[test]
 fn the_cached_wrappers_owned_render_wraps_in_place_as_the_renderers_does() {
     let (_dir, tokenizer) = parts_template_tokenizer();
@@ -923,7 +923,7 @@ fn the_cached_wrappers_owned_render_wraps_in_place_as_the_renderers_does() {
     let (borrowed_calls, owned_calls) = renders_of(&cached);
     assert_eq!(
         (borrowed_calls, owned_calls),
-        (172, 97),
+        (169, 94),
         "allocation calls of the borrowed and the owned render through the cached wrapper"
     );
 }
@@ -1128,6 +1128,92 @@ fn a_tool_schema_reference_allocates_the_same_for_a_definition_of_any_size() {
     assert!(
         large < small + 64,
         "64 more references made {small} allocator calls beside a definition of one field, {large} beside one of 256"
+    );
+}
+
+/// Owned Tiktoken chat rendering avoids cloning messages during OpenAI part wrapping and
+/// saves one allocation per two-field message through inline `OwnedMessageInline` slots.
+#[test]
+fn tiktoken_owned_openai_render_skips_message_clone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n").expect("write vocab");
+    let tpl_openai = "{% for m in messages %}<|im_start|>{{ m.role }}\n\
+                      {% for p in m.content %}{{ p.text }}{% endfor %}<|im_end|>\n{% endfor %}";
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        serde_json::json!({
+            "added_tokens_decoder": {
+                "100": { "content": "<|im_start|>", "special": true },
+                "101": { "content": "<|im_end|>", "special": true },
+            },
+            "chat_template": tpl_openai,
+        })
+        .to_string(),
+    )
+    .expect("write config");
+    let tok_openai = TiktokenTokenizer::from_dir(dir.path()).expect("load openai tiktoken");
+
+    let dir_str = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir_str.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n").expect("write vocab");
+    let tpl_str = "{% for m in messages %}{{ m.role }}:{{ m.content }}\n{% endfor %}";
+    std::fs::write(
+        dir_str.path().join("tokenizer_config.json"),
+        serde_json::json!({ "chat_template": tpl_str }).to_string(),
+    )
+    .expect("write config");
+    let tok_str = TiktokenTokenizer::from_dir(dir_str.path()).expect("load str tiktoken");
+
+    let turns20: Vec<serde_json::Value> = (0..20)
+        .map(|i| {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            serde_json::json!({ "role": role, "content": "m".repeat(120) })
+        })
+        .collect();
+
+    // Warm RenderedLength hint once.
+    let _ = tok_openai
+        .apply_chat_template_with_encoding(&turns20, ChatTemplateParams::default(), None)
+        .expect("warm openai");
+    let (b_out, b_calls) = allocations_during(|| {
+        tok_openai
+            .apply_chat_template_with_encoding(&turns20, ChatTemplateParams::default(), None)
+            .expect("borrowed openai")
+    });
+    let owned_input = turns20.clone();
+    let (o_out, o_calls) = allocations_during(|| {
+        tok_openai
+            .apply_chat_template_with_encoding_owned(
+                owned_input,
+                ChatTemplateParams::default(),
+                None,
+            )
+            .expect("owned openai")
+    });
+    assert_eq!(o_out.text, b_out.text);
+    assert!(
+        o_calls + 100 <= b_calls,
+        "owned Tiktoken OpenAI render ({o_calls}) must save >= 100 allocs vs borrowed ({b_calls})"
+    );
+
+    // String-format 20-turn render: owned saves >= 20 allocs (inline 2-field slots + Vec reuse).
+    let _ = tok_str
+        .apply_chat_template_with_encoding(&turns20, ChatTemplateParams::default(), None)
+        .expect("warm str");
+    let (sb_out, sb_calls) = allocations_during(|| {
+        tok_str
+            .apply_chat_template_with_encoding(&turns20, ChatTemplateParams::default(), None)
+            .expect("borrowed str")
+    });
+    let owned_str = turns20;
+    let (so_out, so_calls) = allocations_during(|| {
+        tok_str
+            .apply_chat_template_with_encoding_owned(owned_str, ChatTemplateParams::default(), None)
+            .expect("owned str")
+    });
+    assert_eq!(so_out.text, sb_out.text);
+    assert!(
+        so_calls + 20 <= sb_calls,
+        "owned 20-turn inline render ({so_calls}) must save >= 20 allocs vs borrowed ({sb_calls})"
     );
 }
 

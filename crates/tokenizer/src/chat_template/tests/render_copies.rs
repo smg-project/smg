@@ -472,3 +472,43 @@ fn errors_keep_exact_variant_and_message_across_entries() {
     assert_eq!(ub.to_string(), uo.to_string());
     assert_eq!(ub.is::<TemplateFailure>(), uo.is::<TemplateFailure>());
 }
+
+/// Inline two-field owned messages preserve key order, unread fields, and debug parity
+/// across 0-, 1-, 2-, and 3-field messages against the borrowed path.
+#[test]
+fn owned_message_inline_preserves_order_unread_fields_and_parity() {
+    use serde_json::json;
+
+    let tpl = "{% for m in messages %}\
+               R={{ m.get('role', '-') }}|M={{ m.get('missing', 'none') }}|\
+               K={% for k, v in m|items %}{{ k }}={{ v }},{% endfor %}|D={{ m }}\n\
+               {% endfor %}";
+    let state = ChatTemplateState::new(Some(tpl.to_owned())).unwrap();
+    let messages = vec![
+        json!({}),
+        json!({ "role": "system" }),
+        json!({ "role": "user", "content": "hi" }),
+        json!({ "role": "user", "unused": [1, 2, 3] }),
+        json!({ "role": "assistant", "content": "ok", "extra": { "a": 1 } }),
+    ];
+    let borrowed = state
+        .apply(&messages, ChatTemplateParams::default())
+        .unwrap();
+    let owned = apply_owned(&state, &messages, ChatTemplateParams::default()).unwrap();
+    assert_eq!(owned, borrowed);
+
+    let role_only = ChatTemplateState::new(Some(
+        "{% for m in messages %}{{ m.role }}:{% endfor %}".to_owned(),
+    ))
+    .unwrap();
+    let with_unread = vec![
+        json!({ "role": "user", "never_read": { "nested": [1, 2, 3] } }),
+        json!({ "role": "assistant", "content": "x", "never_read": "big" }),
+    ];
+    assert_eq!(
+        apply_owned(&role_only, &with_unread, ChatTemplateParams::default()).unwrap(),
+        role_only
+            .apply(&with_unread, ChatTemplateParams::default())
+            .unwrap()
+    );
+}
