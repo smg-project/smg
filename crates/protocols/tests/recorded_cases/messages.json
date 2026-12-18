@@ -6,6 +6,7 @@
     "https://docs.anthropic.com/en/api/messages",
     "https://docs.anthropic.com/en/api/messages-count-tokens"
   ],
+  "note": "Request refusal cases drive ValidatedJson directly and assert its extractor rejection envelope (status, error.type, error.code, error.param). In the gateway, MessagesErrorEnvelopeLayer rewrites /v1/messages and /v1/messages/count_tokens error bodies into Anthropic's {\"type\":\"error\",\"error\":{\"type\",\"message\"},\"request_id\"} shape (omitting code and param from JSON), while the outer HTTP metrics layer exposes the extractor's rejection code in the x-smg-error-code header.",
   "departures": [
     {
       "id": "top_p_zero_refused",
@@ -14,7 +15,7 @@
       "documented": "In API version 2023-06-01, top_p is a number from 0 to 1 (API version 2026-10-21 removes top_p; see https://docs.anthropic.com/en/api/versioning).",
       "kind": "by_design",
       "source": "https://docs.anthropic.com/en/api/messages",
-      "reason": "Tighter than the 2023-06-01 reference by design (see crates/protocols/src/messages_validation.rs): enforces (0.0, 1.0] on f32 wire precision like Chat and Responses because engines reject top_p 0.0 and wire protocols cannot distinguish 0.0 from an omitted field.",
+      "reason": "Tighter than the 2023-06-01 reference by design (see crates/protocols/src/messages_validation.rs): refuses top_p at 0 with the lower bound judged at f32 wire precision like Chat and Responses (because engines reject top_p 0.0 and wire protocols cannot distinguish 0.0 from an omitted field), while judging the upper bound v <= 1.0 in f64 as given.",
       "case_ids": [
         "request_top_p_zero_refused"
       ]
@@ -38,7 +39,7 @@
       "documented": "The messages prose documents user and assistant turns with system prompts in the top-level system field (API version 2023-06-01 allowed only user and assistant roles; API version 2026-10-21 added SystemMessageParam restricted to text content).",
       "kind": "by_design",
       "source": "https://docs.anthropic.com/en/api/messages",
-      "reason": "Accepted by design (see crates/protocols/src/messages.rs and crates/protocols/src/messages_validation.rs) for compatibility with clients that send a system role message inside messages.",
+      "reason": "Looser than the 2023-06-01 reference by design (see crates/protocols/src/messages.rs and crates/protocols/src/messages_validation.rs, where validate_message_contents skips Role::System) for compatibility with clients that send a system role message inside messages.",
       "case_ids": [
         "request_system_role_in_messages_kept"
       ]
@@ -52,7 +53,8 @@
       "source": "https://docs.anthropic.com/en/api/messages",
       "reason": "Accepted by design so callers can pass provider- and backend-specific extension fields through the gateway.",
       "case_ids": [
-        "request_unknown_top_level_field_forwarded"
+        "request_unknown_top_level_field_forwarded",
+        "count_tokens_max_tokens_forwarded"
       ]
     },
     {
@@ -515,7 +517,32 @@
           "/messages/0/content": "Hi"
         }
       },
-      "note": "POST /v1/messages/count_tokens requires model and messages and takes no max_tokens."
+      "note": "POST /v1/messages/count_tokens requires model and messages; max_tokens is not required (a supplied max_tokens is forwarded in other; see count_tokens_max_tokens_forwarded)."
+    },
+    {
+      "id": "count_tokens_max_tokens_forwarded",
+      "page": "https://docs.anthropic.com/en/api/messages-count-tokens",
+      "read_on": "2026-12-18",
+      "field": "max_tokens",
+      "endpoint": "count_tokens",
+      "departure": "unknown_fields_forwarded",
+      "body": {
+        "model": "m",
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "max_tokens": 16
+      },
+      "expect": {
+        "outcome": "accept",
+        "passthrough_keys": [
+          "max_tokens"
+        ]
+      },
+      "note": "CountMessageTokensRequest defines no max_tokens field and collects unknown keys in its flattened other map; its schema validator refuses only thread."
     }
   ],
   "response_cases": [
@@ -552,6 +579,8 @@
         "/role": "assistant",
         "/content/0/type": "text",
         "/stop_reason": "end_turn",
+        "/usage/input_tokens": 5,
+        "/usage/output_tokens": 2,
         "/usage/cache_creation_input_tokens": 0,
         "/usage/cache_read_input_tokens": 0,
         "/usage/cache_creation/ephemeral_5m_input_tokens": 0,
@@ -564,7 +593,7 @@
         "/usage/server_tool_use",
         "/usage/output_tokens_details"
       ],
-      "note": "Pins how Message and messages::Usage::from_counts serialize a unary text response (always-written null stop_sequence, stop_details, and container; zero cache counters; standard service_tier; not_available inference_geo; server_tool_use and output_tokens_details omitted when unused)."
+      "note": "Pins how Message and messages::Usage::from_counts serialize a unary text response (always-written null stop_sequence, stop_details, and container; exact input_tokens and output_tokens counts; zero cache counters; standard service_tier; not_available inference_geo; server_tool_use and output_tokens_details omitted when unused)."
     }
   ],
   "stream_cases": []

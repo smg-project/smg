@@ -32,6 +32,8 @@ struct FamilySuite {
     spec: String,
     read_on: String,
     reference_pages: Vec<String>,
+    #[serde(default)]
+    note: Option<String>,
     departures: Vec<Departure>,
     request_cases: Vec<RequestCase>,
     response_cases: Vec<ShapeCase>,
@@ -143,6 +145,13 @@ fn verify_suite_metadata(suite: &FamilySuite) {
             suite.family
         );
     }
+    if let Some(note) = &suite.note {
+        assert!(
+            !note.trim().is_empty(),
+            "suite {} has a blank note",
+            suite.family
+        );
+    }
 
     let mut case_departures: HashMap<&str, Option<&str>> = HashMap::new();
 
@@ -172,6 +181,19 @@ fn verify_suite_metadata(suite: &FamilySuite) {
                 !endpoint.trim().is_empty(),
                 "case {} has an empty endpoint",
                 case.id
+            );
+        }
+        if suite.family == "messages" {
+            let cites_count_tokens = case.page.ends_with("/messages-count-tokens");
+            assert!(
+                matches!(
+                    (case.endpoint.as_deref(), cites_count_tokens),
+                    (None, false) | (Some("count_tokens"), true)
+                ),
+                "case {}: endpoint {:?} does not match page {}",
+                case.id,
+                case.endpoint,
+                case.page
             );
         }
         if let Some(content_type) = &case.content_type {
@@ -772,13 +794,19 @@ fn recorded_cases_hold_every_published_family() -> Result<(), String> {
             }
             "messages" => {
                 for case in &suite.request_cases {
-                    match case.endpoint.as_deref() {
-                        None => drive_request_case::<CreateMessageRequest>(&runtime, case)?,
-                        Some("count_tokens") => {
+                    let cites_count_tokens = case.page.ends_with("/messages-count-tokens");
+                    match (case.endpoint.as_deref(), cites_count_tokens) {
+                        (None, false) => {
+                            drive_request_case::<CreateMessageRequest>(&runtime, case)?;
+                        }
+                        (Some("count_tokens"), true) => {
                             drive_request_case::<CountMessageTokensRequest>(&runtime, case)?;
                         }
-                        Some(other) => {
-                            return Err(format!("case {}: unknown endpoint {other}", case.id));
+                        (endpoint, _) => {
+                            return Err(format!(
+                                "case {}: endpoint {endpoint:?} does not match page {}",
+                                case.id, case.page
+                            ));
                         }
                     }
                 }
