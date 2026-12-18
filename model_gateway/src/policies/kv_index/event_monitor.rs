@@ -268,6 +268,12 @@ impl KvEventMonitor {
         self.collector.reconcile_worker(worker, kind).await;
     }
 
+    /// Retire every active subscription whose worker object the registry no
+    /// longer holds under its URL.
+    pub async fn retire_unheld(&self) {
+        self.collector.retire_unheld().await;
+    }
+
     /// Stop all subscriptions and clean up.
     pub async fn stop(&self) {
         self.collector.stop().await;
@@ -290,7 +296,7 @@ impl KvEventMonitor {
 
     /// Whether the task under a URL's slot has ended.
     #[cfg(test)]
-    async fn task_ended(&self, worker_url: &str) -> bool {
+    pub(crate) async fn task_ended(&self, worker_url: &str) -> bool {
         self.collector.task_ended(worker_url).await
     }
 

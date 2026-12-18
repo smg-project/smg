@@ -17,7 +17,9 @@ pub(crate) use register::REGISTER_WORKERS_STEP;
 pub use register::{registered_entries, registered_in, RegisterWorkersStep};
 use smg_worker::identity::basic::Worker;
 pub use update_policies::UpdatePoliciesStep;
-pub(crate) use update_policies::{spawn_spec_stream_reconciler, start_kv_stream};
+pub(crate) use update_policies::{
+    reconcile_kv_streams, spawn_spec_stream_reconciler, start_kv_stream,
+};
 
 /// Type alias for a collection of workers in workflow context.
 /// Both local (single/DP-aware) and external (multi-model) workflows

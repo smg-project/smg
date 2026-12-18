@@ -708,3 +708,149 @@ async fn a_policy_reload_reconciles_load_and_event_streams_idempotently() {
     assert!(monitor.get_indexer(MODEL).is_none());
     monitor.stop().await;
 }
+
+/// Moving cache-aware routing from one PD side to the other when the model's
+/// KV index is at its 1,024-worker ceiling must retire obsolete event streams
+/// before opening new ones, so the new side takes the freed index slot instead
+/// of hitting `WorkerIdExhausted`.
+#[tokio::test]
+async fn a_policy_reload_swapping_events_between_sides_retires_before_opening() {
+    use smg_grand_central::document::PolicySpec;
+    use smg_worker::kv_events::SubscriptionKind;
+
+    use crate::workflow::steps::shared::UpdatePoliciesStep;
+
+    let build_spec = |prefill: &str, decode: &str, generation: u64| {
+        let mut doc = PolicySpec::pair_presets(prefill, decode).expect("pair spec");
+        let mut single = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+        let single_cache = single.profiles.remove("cache_aware").expect("profile");
+        doc.profiles.insert("cache_aware".into(), single_cache);
+        doc.bindings.push(single.bindings.remove(0));
+        doc.generation = generation;
+        doc
+    };
+
+    let initial_json = serde_json::to_string(&build_spec("cache_aware", "round_robin", 1))
+        .expect("serializable spec");
+    let file = spec_file("routing.json", &initial_json);
+    let settings = RouterConfig {
+        disable_load_monitoring: true,
+        ..RouterConfig::default()
+    };
+    let start = AppContext::from_config(config_with(&file.path, settings), 60, None, None);
+    let app = Box::pin(start).await.expect("the gateway starts");
+    let monitor = app
+        .kv_event_monitor
+        .as_ref()
+        .expect("gateway keeps a KV event monitor");
+    let engine = app
+        .policy_registry
+        .engine()
+        .expect("gateway runs Grand Central");
+
+    let make = |url: &str, worker_type: WorkerType| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new(MODEL))
+                .worker_type(worker_type)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+    const PREFILL_URL: &str = "grpc://127.0.0.1:21";
+    const DECODE_URL: &str = "grpc://127.0.0.1:22";
+    let keeper = make("grpc://127.0.0.1:20", WorkerType::Regular);
+    let prefill = make(PREFILL_URL, WorkerType::Prefill);
+    let decode = make(DECODE_URL, WorkerType::Decode);
+    for w in [&keeper, &prefill, &decode] {
+        app.worker_registry
+            .register(Arc::clone(w))
+            .expect("worker registers");
+    }
+
+    // Choose which side starts with Events so the opening side always precedes
+    // the retiring side in `workers.get_all()` iteration order.
+    let order = app.worker_registry.get_all();
+    let prefill_pos = order
+        .iter()
+        .position(|w| w.url() == PREFILL_URL)
+        .expect("prefill present");
+    let decode_pos = order
+        .iter()
+        .position(|w| w.url() == DECODE_URL)
+        .expect("decode present");
+    let (start_pair, swap_pair, retiring_url, opening_url) = if prefill_pos < decode_pos {
+        (
+            ("round_robin", "cache_aware"),
+            ("cache_aware", "round_robin"),
+            DECODE_URL,
+            PREFILL_URL,
+        )
+    } else {
+        (
+            ("cache_aware", "round_robin"),
+            ("round_robin", "cache_aware"),
+            PREFILL_URL,
+            DECODE_URL,
+        )
+    };
+
+    let doc = build_spec(start_pair.0, start_pair.1, engine.spec().generation() + 1);
+    let spec = AppliedSpec::validate(&doc).expect("valid start spec");
+    app.policy_registry
+        .put_pushed(engine, &app.worker_registry, doc, spec)
+        .expect("start spec applies");
+    UpdatePoliciesStep::register(&app, &[keeper, prefill, decode], None).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !monitor
+        .get_indexer(MODEL)
+        .is_some_and(|idx| idx.worker_id(retiring_url).is_some())
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let indexer = monitor.get_indexer(MODEL).expect("model indexer exists");
+    assert!(indexer.worker_id(retiring_url).is_some());
+    assert!(indexer.worker_id(opening_url).is_none());
+
+    // Fill the remaining slots up to CHAIN_INDEX_MAX_WORKERS (1,024).
+    let mut filled = 0usize;
+    while indexer.intern_worker(&format!("filler-{filled}")).is_ok() {
+        filled += 1;
+    }
+    assert!(indexer.intern_worker("overflow").is_err());
+
+    let swapped = build_spec(swap_pair.0, swap_pair.1, engine.spec().generation() + 1);
+    let spec = AppliedSpec::validate(&swapped).expect("valid swap spec");
+    app.policy_registry
+        .put_pushed(engine, &app.worker_registry, swapped, spec)
+        .expect("swap spec applies");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while (monitor.subscription_kind(retiring_url).await != Some(SubscriptionKind::Loads)
+        || monitor.subscription_kind(opening_url).await != Some(SubscriptionKind::Events)
+        || (indexer.worker_id(opening_url).is_none() && !monitor.task_ended(opening_url).await))
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        monitor.subscription_kind(retiring_url).await,
+        Some(SubscriptionKind::Loads)
+    );
+    assert_eq!(
+        monitor.subscription_kind(opening_url).await,
+        Some(SubscriptionKind::Events)
+    );
+    assert!(
+        !monitor.task_ended(opening_url).await,
+        "opening side must not fail enrollment with WorkerIdExhausted"
+    );
+    assert!(
+        indexer.worker_id(opening_url).is_some(),
+        "opening side must intern into the slot freed by the retiring side"
+    );
+    monitor.stop().await;
+}

@@ -15,7 +15,7 @@ use super::steps::{
         submit_tokenizer_job::submit_tokenizer_job, ReleaseTokenizerStep,
         RemoveFromPolicyRegistryStep,
     },
-    shared::{spawn_spec_stream_reconciler, start_kv_stream},
+    shared::{reconcile_kv_streams, spawn_spec_stream_reconciler, start_kv_stream},
 };
 use crate::app_context::AppContext;
 
@@ -47,7 +47,7 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
     )]
     tokio::spawn(async move {
         let mut event = None;
-        let mut stream_urls = HashSet::new();
+        let mut mesh_ids = HashSet::new();
         loop {
             let Some(context) = app_context.upgrade() else {
                 break;
@@ -62,7 +62,7 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                 );
             }
             if manages_streams {
-                reconcile_worker_stream_event(&context, event.as_ref(), &mut stream_urls).await;
+                reconcile_worker_stream_event(&context, event.as_ref(), &mut mesh_ids).await;
             }
             match event {
                 _ if !manages_tokenizers => {}
@@ -103,66 +103,60 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
     });
 }
 
-async fn start_stream_of_mesh_worker(context: &AppContext, worker: &Arc<dyn Worker>) {
-    let needs_kv_events = context
-        .policy_registry
-        .worker_needs_kv_events(worker.as_ref());
-    start_kv_stream(context, worker, needs_kv_events).await;
-}
-
 async fn reconcile_worker_stream_event(
     context: &AppContext,
     event: Option<&WorkerEvent>,
-    stream_urls: &mut HashSet<String>,
+    mesh_ids: &mut HashSet<WorkerId>,
 ) {
+    let Some(monitor) = &context.kv_event_monitor else {
+        return;
+    };
     match event {
         None => {
-            let mut present = HashSet::new();
-            for (worker_id, worker) in context.worker_registry.get_all_with_ids() {
-                present.insert(worker.url().to_owned());
-                if context.worker_registry.origin_of(&worker_id) == Some(WorkerOrigin::Mesh) {
-                    start_stream_of_mesh_worker(context, &worker).await;
+            monitor.retire_unheld().await;
+            mesh_ids.clear();
+            let mut mesh_workers = Vec::new();
+            for (id, worker) in context.worker_registry.get_all_with_ids() {
+                if context.worker_registry.origin_of(&id) == Some(WorkerOrigin::Mesh) {
+                    mesh_ids.insert(id);
+                    mesh_workers.push(worker);
                 }
             }
-            if let Some(monitor) = &context.kv_event_monitor {
-                for url in stream_urls.difference(&present) {
-                    monitor.on_worker_removed(url).await;
-                }
-            }
-            *stream_urls = present;
+            reconcile_kv_streams(
+                &context.policy_registry,
+                monitor,
+                context.worker_monitor.as_deref(),
+                mesh_workers,
+            )
+            .await;
         }
-        Some(WorkerEvent::Registered { worker_id, worker }) => {
-            if context.worker_registry.origin_of(worker_id) == Some(WorkerOrigin::Mesh) {
-                start_stream_of_mesh_worker(context, worker).await;
-                stream_urls.insert(worker.url().to_owned());
+        Some(
+            WorkerEvent::Registered { worker_id, worker }
+            | WorkerEvent::Replaced {
+                worker_id,
+                new: worker,
+                ..
+            },
+        ) => match context.worker_registry.origin_of(worker_id) {
+            Some(WorkerOrigin::Mesh) => {
+                mesh_ids.insert(worker_id.clone());
+                let needs = context
+                    .policy_registry
+                    .worker_needs_kv_events(worker.as_ref());
+                start_kv_stream(context, worker, needs).await;
             }
-        }
-        Some(WorkerEvent::Replaced {
-            worker_id,
-            old,
-            new,
-        }) => {
-            if old.url() != new.url() {
-                if let Some(monitor) = &context.kv_event_monitor {
-                    monitor.on_worker_removed(old.url()).await;
-                }
-                if context.worker_registry.get_by_url(old.url()).is_none() {
-                    stream_urls.remove(old.url());
-                }
+            Some(WorkerOrigin::Local) => {
+                mesh_ids.remove(worker_id);
             }
-            if context.worker_registry.origin_of(worker_id) == Some(WorkerOrigin::Mesh) {
-                start_stream_of_mesh_worker(context, new).await;
-                stream_urls.insert(new.url().to_owned());
-            }
-        }
-        // Origin is already gone on removal; `on_worker_removed` spares any worker
-        // currently registered under the URL.
-        Some(WorkerEvent::Removed { worker, .. }) => {
-            if let Some(monitor) = &context.kv_event_monitor {
+            None => {
+                mesh_ids.remove(worker_id);
                 monitor.on_worker_removed(worker.url()).await;
             }
-            if context.worker_registry.get_by_url(worker.url()).is_none() {
-                stream_urls.remove(worker.url());
+        },
+        // Local removals retire their own streams in `RemoveFromPolicyRegistryStep::forget`.
+        Some(WorkerEvent::Removed { worker_id, worker }) => {
+            if mesh_ids.remove(worker_id) {
+                monitor.on_worker_removed(worker.url()).await;
             }
         }
         Some(WorkerEvent::StatusChanged { .. }) => {}

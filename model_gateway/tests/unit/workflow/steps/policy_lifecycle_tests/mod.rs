@@ -974,15 +974,17 @@ async fn a_mesh_imported_grpc_worker_opens_a_load_stream_and_restarts_on_replace
         .worker_registry
         .on_remote_worker_state(&import(2, 60));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while monitor.slot_ids(URL).await.0 == Some(first_id) && tokio::time::Instant::now() < deadline
-    {
+    let mut second_id = None;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(id) = monitor.slot_ids(URL).await.0 {
+            if id != first_id {
+                second_id = Some(id);
+                break;
+            }
+        }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let second_id = monitor
-        .slot_ids(URL)
-        .await
-        .0
-        .expect("restarted load stream");
+    let second_id = second_id.expect("restarted load stream");
     assert_ne!(second_id, first_id, "mesh replacement restarts the stream");
     assert_eq!(
         monitor.subscription_kind(URL).await,
@@ -1119,11 +1121,13 @@ async fn a_mesh_worker_at_startup_and_across_broadcast_lag_reconciles_its_stream
     monitor.stop().await;
 }
 
-/// A gateway following a controller opens no KV-event or load streams to
-/// followed workers; the controller owns those streams.
+/// A gateway following a controller opens no KV-event or load streams even for
+/// mesh-imported workers; the controller owns those streams.
 #[tokio::test]
 async fn a_controller_followed_worker_opens_no_kv_or_load_stream() {
     use std::time::Duration;
+
+    use smg_worker::registry::RemoteWorkerState;
 
     use crate::{config::PolicyConfig, workflow::worker_events::spawn_worker_event_reactions};
 
@@ -1143,6 +1147,173 @@ async fn a_controller_followed_worker_opens_no_kv_or_load_stream() {
     assert!(app.follows_controller());
     spawn_worker_event_reactions(&app);
 
+    let worker = BasicWorkerBuilder::new(URL)
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new(MODEL))
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .build();
+    app.worker_registry
+        .on_remote_worker_state(&RemoteWorkerState {
+            worker_id: "peer-under-controller".to_string(),
+            model_id: MODEL.to_string(),
+            url: URL.to_string(),
+            health: true,
+            version: 1,
+            spec: serde_json::to_vec(&worker.metadata().spec).expect("serializable spec"),
+        });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let monitor = app
+        .kv_event_monitor
+        .as_ref()
+        .expect("monitor exists on context");
+    assert_eq!(monitor.slot_ids(URL).await, (None, None));
+    assert!(monitor.get_indexer(MODEL).is_none());
+    monitor.stop().await;
+}
+
+/// Broadcast lag recovery checks actual collector slots against the registry,
+/// so a stream opened outside the event listener (for example by the spec
+/// reconciler) whose registration and removal were both dropped in a lag is
+/// still retired.
+#[tokio::test]
+async fn lag_recovery_retires_a_stream_opened_outside_worker_events() {
+    use std::time::Duration;
+
+    use openai_protocol::worker::WorkerStatus;
+    use smg_worker::{
+        kv_events::SubscriptionKind,
+        registry::{RemoteWorkerState, WorkerId},
+    };
+
+    use crate::{config::PolicyConfig, workflow::worker_events::spawn_worker_event_reactions};
+
+    const MODEL: &str = "qwen3";
+    const ORPHAN_URL: &str = "grpc://127.0.0.1:7";
+    let config = RouterConfig::builder()
+        .policy(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096))
+        .disable_tokenizer_autoload(true)
+        .build_unchecked();
+    let mut context = AppContext::clone(&app_context_for_tests(
+        config,
+        Arc::new(WorkerRegistry::new()),
+    ));
+    let monitor = Arc::new(KvEventMonitor::new());
+    context
+        .policy_registry
+        .set_kv_event_monitor(Some(Arc::clone(&monitor)));
+    context.kv_event_monitor = Some(Arc::clone(&monitor));
+    monitor.set_worker_registry(&context.worker_registry);
+    let app_context = Arc::new(context);
+    spawn_worker_event_reactions(&app_context);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let spec_worker = BasicWorkerBuilder::new(ORPHAN_URL)
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new(MODEL))
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .build();
+    app_context
+        .worker_registry
+        .on_remote_worker_state(&RemoteWorkerState {
+            worker_id: "peer-orphan".to_string(),
+            model_id: MODEL.to_string(),
+            url: ORPHAN_URL.to_string(),
+            health: true,
+            version: 1,
+            spec: serde_json::to_vec(&spec_worker.metadata().spec).expect("serializable spec"),
+        });
+    let imported = app_context
+        .worker_registry
+        .get_by_url(ORPHAN_URL)
+        .expect("imported worker");
+    // Simulate the spec reconciler opening the stream before worker_events
+    // processes Registered, then losing both Registered and Removed to lag.
+    monitor
+        .reconcile_worker(&imported, Some(SubscriptionKind::Events))
+        .await;
+    assert!(monitor.slot_ids(ORPHAN_URL).await.0.is_some());
+
+    app_context
+        .worker_registry
+        .remove_remote(&WorkerId::from_string("peer-orphan".to_string()))
+        .expect("orphan removed");
+    let filler: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://127.0.0.1:8")
+            .model(ModelCard::new(MODEL))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let filler_id = app_context
+        .worker_registry
+        .register(filler)
+        .expect("filler registered");
+    for step in 0..1100 {
+        let status = if step % 2 == 0 {
+            WorkerStatus::Ready
+        } else {
+            WorkerStatus::NotReady
+        };
+        app_context
+            .worker_registry
+            .transition_status(&filler_id, status);
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while monitor.slot_ids(ORPHAN_URL).await != (None, None)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        monitor.slot_ids(ORPHAN_URL).await,
+        (None, None),
+        "lag recovery must retire streams opened outside worker_events"
+    );
+    monitor.stop().await;
+}
+
+/// Local worker removals belong to `RemoveFromPolicyRegistryStep::forget`, so
+/// `spawn_worker_event_reactions` must not race it for local worker slots.
+#[tokio::test]
+async fn a_local_worker_removal_leaves_its_stream_to_the_removal_workflow() {
+    use std::time::Duration;
+
+    use smg_worker::kv_events::SubscriptionKind;
+
+    use crate::{config::PolicyConfig, workflow::worker_events::spawn_worker_event_reactions};
+
+    const MODEL: &str = "qwen3";
+    const URL: &str = "grpc://127.0.0.1:9";
+    let config = RouterConfig::builder()
+        .policy(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096))
+        .disable_tokenizer_autoload(true)
+        .build_unchecked();
+    let mut context = AppContext::clone(&app_context_for_tests(
+        config,
+        Arc::new(WorkerRegistry::new()),
+    ));
+    let monitor = Arc::new(KvEventMonitor::new());
+    context
+        .policy_registry
+        .set_kv_event_monitor(Some(Arc::clone(&monitor)));
+    context.kv_event_monitor = Some(Arc::clone(&monitor));
+    monitor.set_worker_registry(&context.worker_registry);
+    let app_context = Arc::new(context);
+    spawn_worker_event_reactions(&app_context);
+
     let worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new(URL)
             .worker_type(WorkerType::Regular)
@@ -1155,15 +1326,261 @@ async fn a_controller_followed_worker_opens_no_kv_or_load_stream() {
             })
             .build(),
     );
-    app.worker_registry
-        .register(worker)
-        .expect("followed worker registers");
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let id = app_context
+        .worker_registry
+        .register(Arc::clone(&worker))
+        .expect("local worker registers");
+    monitor
+        .on_worker_added(&worker, SubscriptionKind::Events)
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    app_context
+        .worker_registry
+        .remove(&id)
+        .expect("local worker removed");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        monitor.slot_ids(URL).await.0.is_some(),
+        "event task must not claim a local worker's stream removal from the workflow"
+    );
+
+    monitor.on_worker_removed(URL).await;
+    assert_eq!(monitor.slot_ids(URL).await, (None, None));
+    monitor.stop().await;
+}
+
+/// Under Grand Central label mode (no supplied spec), a local worker's `policy`
+/// label and later `on_model_unserved` must reconcile existing mesh imports.
+#[tokio::test]
+async fn a_label_policy_change_reconciles_existing_mesh_worker_streams() {
+    use std::time::Duration;
+
+    use smg_worker::{kv_events::SubscriptionKind, registry::RemoteWorkerState};
+
+    use crate::{
+        config::PolicyConfig,
+        workflow::{
+            steps::shared::UpdatePoliciesStep, worker_events::spawn_worker_event_reactions,
+        },
+    };
+
+    const MODEL: &str = "qwen3";
+    const MESH_URL: &str = "grpc://127.0.0.1:10";
+    const LOCAL_URL: &str = "grpc://127.0.0.1:11";
+    let config = RouterConfig {
+        grand_central: true,
+        policy: PolicyConfig::RoundRobin,
+        disable_tokenizer_autoload: true,
+        ..RouterConfig::default()
+    };
+    let app = Arc::new(
+        Box::pin(AppContext::from_config(config, 60, None, None))
+            .await
+            .expect("gateway starts"),
+    );
     let monitor = app
         .kv_event_monitor
         .as_ref()
         .expect("monitor exists on context");
-    assert_eq!(monitor.slot_ids(URL).await, (None, None));
-    assert!(monitor.get_indexer(MODEL).is_none());
+    spawn_worker_event_reactions(&app);
+
+    let mesh_spec = BasicWorkerBuilder::new(MESH_URL)
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new(MODEL))
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .build();
+    app.worker_registry
+        .on_remote_worker_state(&RemoteWorkerState {
+            worker_id: "peer-label".to_string(),
+            model_id: MODEL.to_string(),
+            url: MESH_URL.to_string(),
+            health: true,
+            version: 1,
+            spec: serde_json::to_vec(&mesh_spec.metadata().spec).expect("serializable spec"),
+        });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while monitor.subscription_kind(MESH_URL).await != Some(SubscriptionKind::Loads)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        monitor.subscription_kind(MESH_URL).await,
+        Some(SubscriptionKind::Loads)
+    );
+
+    let local: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(LOCAL_URL)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(MODEL))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let local_id = app
+        .worker_registry
+        .register(Arc::clone(&local))
+        .expect("local registers");
+    UpdatePoliciesStep::register(&app, std::slice::from_ref(&local), Some("cache_aware")).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while monitor.subscription_kind(MESH_URL).await != Some(SubscriptionKind::Events)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        monitor.subscription_kind(MESH_URL).await,
+        Some(SubscriptionKind::Events),
+        "label-driven cache_aware spec must upgrade existing mesh worker to Events"
+    );
+
+    app.worker_registry.remove(&local_id);
+    monitor.on_worker_removed(LOCAL_URL).await;
+    app.policy_registry.on_model_unserved(MODEL);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while monitor.subscription_kind(MESH_URL).await != Some(SubscriptionKind::Loads)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        monitor.subscription_kind(MESH_URL).await,
+        Some(SubscriptionKind::Loads),
+        "on_model_unserved must downgrade mesh worker back to Loads"
+    );
+    monitor.stop().await;
+}
+
+/// Under classic policies, creating or removing a per-model policy must
+/// reconcile existing mesh imports' streams.
+#[tokio::test]
+async fn a_classic_model_policy_change_reconciles_existing_mesh_worker_streams() {
+    use std::time::Duration;
+
+    use smg_worker::{kv_events::SubscriptionKind, registry::RemoteWorkerState};
+
+    use crate::{
+        routers::common::snapshot::WorkerMonitor,
+        workflow::{
+            steps::shared::UpdatePoliciesStep, worker_events::spawn_worker_event_reactions,
+        },
+    };
+
+    const MODEL: &str = "qwen3";
+    const MESH_URL: &str = "grpc://127.0.0.1:12";
+    const LOCAL_URL: &str = "grpc://127.0.0.1:13";
+    let config = RouterConfig::builder()
+        .round_robin_policy()
+        .disable_tokenizer_autoload(true)
+        .build_unchecked();
+    let mut context = AppContext::clone(&app_context_for_tests(
+        config,
+        Arc::new(WorkerRegistry::new()),
+    ));
+    let worker_monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&context.worker_registry),
+        Arc::clone(&context.policy_registry),
+        10,
+        false,
+        false,
+    ));
+    let monitor = Arc::new(KvEventMonitor::new());
+    monitor.set_load_sink(&worker_monitor);
+    monitor.set_worker_registry(&context.worker_registry);
+    context
+        .policy_registry
+        .set_kv_event_monitor(Some(Arc::clone(&monitor)));
+    context.worker_monitor = Some(worker_monitor);
+    context.kv_event_monitor = Some(Arc::clone(&monitor));
+    let app = Arc::new(context);
+    spawn_worker_event_reactions(&app);
+
+    let mesh_spec = BasicWorkerBuilder::new(MESH_URL)
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new(MODEL))
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .build();
+    app.worker_registry
+        .on_remote_worker_state(&RemoteWorkerState {
+            worker_id: "peer-classic".to_string(),
+            model_id: MODEL.to_string(),
+            url: MESH_URL.to_string(),
+            health: true,
+            version: 1,
+            spec: serde_json::to_vec(&mesh_spec.metadata().spec).expect("serializable spec"),
+        });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while monitor.subscription_kind(MESH_URL).await != Some(SubscriptionKind::Loads)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        monitor.subscription_kind(MESH_URL).await,
+        Some(SubscriptionKind::Loads)
+    );
+
+    let local: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(LOCAL_URL)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(MODEL))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let local_id = app
+        .worker_registry
+        .register(Arc::clone(&local))
+        .expect("local registers");
+    UpdatePoliciesStep::register(&app, std::slice::from_ref(&local), Some("cache_aware")).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while monitor.subscription_kind(MESH_URL).await != Some(SubscriptionKind::Events)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        monitor.subscription_kind(MESH_URL).await,
+        Some(SubscriptionKind::Events),
+        "classic per-model cache_aware policy must upgrade existing mesh worker to Events"
+    );
+
+    app.worker_registry.remove(&local_id);
+    monitor.on_worker_removed(LOCAL_URL).await;
+    app.policy_registry.on_model_unserved(MODEL);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while monitor.subscription_kind(MESH_URL).await != Some(SubscriptionKind::Loads)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        monitor.subscription_kind(MESH_URL).await,
+        Some(SubscriptionKind::Loads),
+        "classic on_model_unserved must downgrade mesh worker back to Loads"
+    );
     monitor.stop().await;
 }

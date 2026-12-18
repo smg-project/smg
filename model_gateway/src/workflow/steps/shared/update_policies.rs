@@ -19,7 +19,7 @@ use crate::{
     workflow::data::{require_app_context, WorkerRegistrationData},
 };
 
-pub(crate) fn desired_kv_stream_kind(
+fn desired_kv_stream_kind(
     worker: &Arc<dyn Worker>,
     worker_monitor: Option<&WorkerMonitor>,
     needs_kv_events: bool,
@@ -91,7 +91,7 @@ pub(crate) async fn start_kv_stream(
 }
 
 /// Reconcile `worker`'s KV/load stream with the policy currently in force.
-pub(crate) async fn reconcile_kv_stream(
+async fn reconcile_kv_stream(
     policies: &PolicyRegistry,
     monitor: &KvEventMonitor,
     worker_monitor: Option<&WorkerMonitor>,
@@ -102,9 +102,33 @@ pub(crate) async fn reconcile_kv_stream(
     monitor.reconcile_worker(worker, kind).await;
 }
 
+/// Reconcile `workers`' KV/load streams with the active policy, retiring
+/// obsolete event streams before opening new ones so a policy shift between
+/// sides of a model does not transiently exhaust its KV-index cap.
+pub(crate) async fn reconcile_kv_streams(
+    policies: &PolicyRegistry,
+    monitor: &KvEventMonitor,
+    worker_monitor: Option<&WorkerMonitor>,
+    workers: Vec<Arc<dyn Worker>>,
+) {
+    let mut opens_events = Vec::new();
+    for worker in workers {
+        let needs_kv_events = policies.worker_needs_kv_events(worker.as_ref());
+        let kind = desired_kv_stream_kind(&worker, worker_monitor, needs_kv_events);
+        if kind == Some(SubscriptionKind::Events) {
+            opens_events.push(worker);
+        } else {
+            monitor.reconcile_worker(&worker, kind).await;
+        }
+    }
+    for worker in opens_events {
+        reconcile_kv_stream(policies, monitor, worker_monitor, &worker).await;
+    }
+}
+
 /// Spawns one task per policy registry that reconciles existing workers' KV/load
-/// streams whenever `PolicyRegistry::put_pushed` applies a new spec on a
-/// standalone gateway. Exits automatically when the registry drops.
+/// streams whenever the active policy changes on a standalone gateway. Exits
+/// automatically when the registry drops.
 pub(crate) fn spawn_spec_stream_reconciler(
     policies: &Arc<PolicyRegistry>,
     workers: &Arc<WorkerRegistry>,
@@ -132,9 +156,13 @@ pub(crate) fn spawn_spec_stream_reconciler(
                 break;
             };
             let worker_monitor = worker_monitor.as_ref().and_then(Weak::upgrade);
-            for worker in workers.get_all() {
-                reconcile_kv_stream(&policies, &monitor, worker_monitor.as_deref(), &worker).await;
-            }
+            reconcile_kv_streams(
+                &policies,
+                &monitor,
+                worker_monitor.as_deref(),
+                workers.get_all(),
+            )
+            .await;
         }
     });
 }

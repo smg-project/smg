@@ -109,6 +109,12 @@ impl<G: Generation> WorkerLookup for WorkerRegistry<G> {
     }
 }
 
+/// What a removal turn hands to its caller outside the slot lock.
+enum Removal {
+    Stop(WorkerSubscription),
+    Wait(u64, watch::Receiver<()>),
+}
+
 /// A worker URL's slot in the subscription map.
 enum Slot {
     Active(WorkerSubscription),
@@ -558,6 +564,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         Metrics::set_kv_events_unavailable(worker_url, false);
         if let Some(state) = runtime.and_then(Weak::upgrade) {
             state.clear_kv_event_subscription();
+            state.forget_load_records();
         }
         // Under the slot lock, which `on_worker_added` holds from its
         // `enroll` to its insert: an add of the model racing with this is
@@ -597,7 +604,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
     /// registry; its own removal ends it. The stream of any other object,
     /// the removed one's or an older one's, ends here.
     pub async fn on_worker_removed(&self, worker_url: &str) {
-        let subscription = {
+        let removal = {
             let mut handles = self.worker_handles.lock().await;
             if let Some(Slot::Active(sub)) = handles.get(worker_url) {
                 if self
@@ -608,13 +615,21 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     return;
                 }
             }
-            Self::begin_removal(&mut handles, &self.host, worker_url)
+            Self::take_or_wait_removal(&mut handles, &self.host, worker_url)
         };
+        self.complete_removal(worker_url, removal).await;
+    }
 
-        let Some(sub) = subscription else {
+    /// Retire every active subscription whose worker object the registry no
+    /// longer holds under its URL, and wait for any in-flight removals to finish.
+    pub async fn retire_unheld(&self) {
+        if self.worker_registry.get().and_then(Weak::upgrade).is_none() {
             return;
-        };
-        self.finish_removal(worker_url, sub).await;
+        }
+        let urls: Vec<String> = self.worker_handles.lock().await.keys().cloned().collect();
+        for url in urls {
+            self.on_worker_removed(&url).await;
+        }
     }
 
     /// A worker that streams nothing, in place of one that did: the stream
@@ -633,28 +648,65 @@ impl<H: KvEventHost> KvEventCollector<H> {
 
     async fn end_stream_for(&self, worker: &Arc<dyn Worker>, end_own_stream: bool) {
         let url = worker.url();
-        let (stale, replaced) = {
+        let (removal, replaced) = {
             let mut handles = self.worker_handles.lock().await;
             if !self.still_held(worker) {
                 debug!(worker_url = %Endpoint::redacted_str(url), "no KV event stream to end for a worker the registry no longer holds");
                 return;
             }
-            let Some(Slot::Active(sub)) = handles.get(url) else {
-                return;
-            };
-            let replaced = !sub.streams_for(worker);
-            if !replaced && !end_own_stream {
-                return;
+            match handles.get(url) {
+                Some(Slot::Active(sub)) => {
+                    let replaced = !sub.streams_for(worker);
+                    if !replaced && !end_own_stream {
+                        return;
+                    }
+                    (
+                        Self::begin_removal(&mut handles, &self.host, url).map(Removal::Stop),
+                        replaced,
+                    )
+                }
+                Some(Slot::Removing(reserved)) if end_own_stream => (
+                    Some(Removal::Wait(reserved.id, reserved.done.clone())),
+                    false,
+                ),
+                _ => return,
             }
-            (Self::begin_removal(&mut handles, &self.host, url), replaced)
         };
-        if let Some(sub) = stale {
+        if matches!(removal, Some(Removal::Stop(_))) {
             if replaced {
                 info!(worker_url = %Endpoint::redacted_str(url), "Ending the KV event subscription of a replaced worker: its successor streams nothing");
             } else {
                 info!(worker_url = %Endpoint::redacted_str(url), "Ending KV event subscription: worker no longer needs a stream");
             }
-            self.finish_removal(url, sub).await;
+        }
+        self.complete_removal(url, removal).await;
+    }
+
+    fn take_or_wait_removal(
+        handles: &mut HashMap<String, Slot>,
+        host: &H,
+        worker_url: &str,
+    ) -> Option<Removal> {
+        if let Some(sub) = Self::begin_removal(handles, host, worker_url) {
+            return Some(Removal::Stop(sub));
+        }
+        match handles.get(worker_url) {
+            Some(Slot::Removing(reserved)) => {
+                Some(Removal::Wait(reserved.id, reserved.done.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    async fn complete_removal(&self, worker_url: &str, removal: Option<Removal>) {
+        match removal {
+            Some(Removal::Stop(sub)) => self.finish_removal(worker_url, sub).await,
+            Some(Removal::Wait(id, mut done)) => {
+                let _ = done.changed().await;
+                let mut handles = self.worker_handles.lock().await;
+                Self::lift_reservation(&mut handles, &self.host, worker_url, id);
+            }
+            None => {}
         }
     }
 
@@ -2331,6 +2383,165 @@ mod tests {
         collector.reconcile_worker(&worker, None).await;
         assert_eq!(collector.slot_ids(url).await, (None, None));
         assert_eq!(collector.subscription_kind(url).await, None);
+        collector.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconcile_worker_none_clears_pushed_load_mark_after_delivered_record() {
+        use crate::{
+            common_proto::EngineLoad,
+            health::liveness,
+            test_support::{LoadReaders, Script, ScriptedEngine, WorkerMonitor},
+        };
+
+        let batch = KvEventBatch {
+            sequence_number: 1,
+            dp_rank: Some(0),
+            load: Some(EngineLoad {
+                running_requests: 3,
+                load_only: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let engine = ScriptedEngine::new(Script::Stream(vec![Ok(batch)]));
+        let url = "grpc://127.0.0.1:27";
+        let worker = engine.worker(url);
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(Arc::clone(&worker)).expect("register");
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            false,
+        ));
+        let host = Arc::new(RecordingHost::default());
+        let collector = Arc::new(KvEventCollector::new(Arc::clone(&host)));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&monitor);
+
+        collector
+            .reconcile_worker(&worker, Some(SubscriptionKind::Loads))
+            .await;
+        let runtime = worker.runtime_state().expect("worker runtime");
+        wait_until("the stream delivers a pushed load record", || {
+            runtime.pushes_load_records()
+        })
+        .await;
+
+        collector.reconcile_worker(&worker, None).await;
+        assert!(
+            !runtime.pushes_load_records(),
+            "stopping a stream clears the pushed-load liveness mark"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        liveness::sweep_with(
+            &worker,
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            Duration::from_millis(1),
+        );
+        assert_eq!(
+            worker.stall_reason(),
+            None,
+            "an intentionally stopped stream must not trip records_stopped liveness veto"
+        );
+        collector.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_concurrent_removal_waits_for_the_first_removal_to_finish() {
+        let host = Arc::new(RecordingHost::default());
+        let collector = Arc::new(KvEventCollector::new(Arc::clone(&host)));
+        let worker = unconnected_grpc_worker_at("grpc://127.0.0.1:28");
+        let url = worker.url().to_string();
+        collector
+            .on_worker_added(&worker, SubscriptionKind::Events)
+            .await;
+        wait_until("the task opens its place", || host.calls().len() == 2).await;
+
+        let permits = SINK_REMOVAL_PERMITS
+            .acquire_many(MAX_CONCURRENT_SINK_REMOVALS as u32)
+            .await
+            .expect("the removal semaphore is open");
+        let first_collector = Arc::clone(&collector);
+        let first_url = url.clone();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test joins this task before returning"
+        )]
+        let first = tokio::spawn(async move {
+            first_collector.on_worker_removed(&first_url).await;
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while collector.slot_ids(&url).await.1.is_none() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(collector.slot_ids(&url).await.1.is_some());
+
+        let second = tokio::time::timeout(
+            Duration::from_millis(100),
+            collector.on_worker_removed(&url),
+        )
+        .await;
+        assert!(
+            second.is_err(),
+            "a second removal must wait until the in-flight removal finishes cleanup"
+        );
+
+        drop(permits);
+        first.await.expect("first removal finishes");
+        collector.on_worker_removed(&url).await;
+        assert_eq!(collector.slot_ids(&url).await, (None, None));
+        assert_eq!(host.calls()[2], "model_left unknown");
+        collector.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retire_unheld_stops_removed_and_replaced_streams_and_spares_current() {
+        let host = Arc::new(RecordingHost::default());
+        let collector = Arc::new(KvEventCollector::new(Arc::clone(&host)));
+        let registry = Arc::new(WorkerRegistry::new());
+        collector.set_worker_registry(&registry);
+
+        let kept = unconnected_grpc_worker_at("grpc://127.0.0.1:29");
+        let removed = unconnected_grpc_worker_at("grpc://127.0.0.1:30");
+        let replaced_old = unconnected_grpc_worker_at("grpc://127.0.0.1:31");
+        let replaced_new = unconnected_grpc_worker_at("grpc://127.0.0.1:31");
+
+        registry.register(Arc::clone(&kept)).expect("register kept");
+        let removed_id = registry
+            .register(Arc::clone(&removed))
+            .expect("register removed");
+        let replaced_id = registry
+            .register(Arc::clone(&replaced_old))
+            .expect("register replaced");
+
+        for w in [&kept, &removed, &replaced_old] {
+            collector.on_worker_added(w, SubscriptionKind::Loads).await;
+        }
+        let kept_slot = collector.slot_ids(kept.url()).await;
+
+        registry.remove(&removed_id).expect("remove");
+        assert!(registry.replace(&replaced_id, replaced_new));
+
+        collector.retire_unheld().await;
+        assert_eq!(
+            collector.slot_ids(kept.url()).await,
+            kept_slot,
+            "current worker's stream stays"
+        );
+        assert_eq!(
+            collector.slot_ids(removed.url()).await,
+            (None, None),
+            "removed worker's stream is retired"
+        );
+        assert_eq!(
+            collector.slot_ids(replaced_old.url()).await,
+            (None, None),
+            "replaced worker's old stream is retired"
+        );
         collector.stop().await;
     }
 }
