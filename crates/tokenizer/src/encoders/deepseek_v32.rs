@@ -221,14 +221,6 @@ fn render_message(
         "system" => render_system_message(prompt, &turn, render_tools),
         "developer" => render_developer(prompt, &turn, opens_thinking)?,
         "user" => render_user(prompt, turn.content, opens_thinking),
-        "tool" => {
-            let position = tool_result_position(index, messages)?;
-            // The last result of a block opens the thinking from the last user
-            // turn on in thinking mode (not the user message's rule above).
-            let block_opens_thinking =
-                at_or_after_last_user(index, last_user_idx) && thinking_mode.is_thinking();
-            render_tool(prompt, position, turn.content, block_opens_thinking);
-        }
         "assistant" => {
             // The turn's thinking goes out in thinking mode after the last
             // user message.
@@ -662,6 +654,9 @@ pub(crate) fn render_messages(
             if run_len > first.count {
                 return Err(DsEncodingError::NoToolCalls);
             }
+            // The last result of a block opens the thinking from the last user
+            // turn on in thinking mode (not the user/developer rule in
+            // `render_message`).
             let opens_thinking =
                 at_or_after_last_user(idx, last_user_idx) && thinking_mode.is_thinking();
             match ordered_tool_run(idx, run_end, full_messages) {
