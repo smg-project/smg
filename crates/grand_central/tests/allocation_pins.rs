@@ -18,10 +18,11 @@ use common::counting_alloc::{calls, Counting};
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec, PRESETS},
     engine::{
-        AffinityFacts, AffinityHolder, AffinityRows, Candidate, Constraints, Engine, Identity,
-        LoadRow, PairPools, PoolFacts, RequestFacts, Scratch, SignalSource, Target, WorkerId,
+        AffinityFacts, AffinityHolder, AffinityRows, Candidate, Constraints, Engine, Filter,
+        Identity, LoadRow, PairPools, PoolFacts, RequestFacts, Scratch, SignalSource, Target,
+        WorkerId,
     },
-    stages::Lifecycle,
+    stages::{Lifecycle, NotTried},
     store::{
         identity, GatewayId, Hand, LeaseRecord, LeaseState, MembershipChange, MemoryStore,
         PickRecord, Position, Registrant, WorkerFacts, WorkerRow, WorkerStatus,
@@ -497,6 +498,58 @@ bindings:
     });
     assert!(decision.pick().is_none());
     assert_eq!(allocations, 0, "shed judgment with exclusions allocated");
+}
+
+#[test]
+fn not_tried_retain_direct_allocates_nothing() {
+    let view = fleet(64);
+    let tried: Vec<WorkerId> = view.iter().take(8).map(|c| c.id).collect();
+    let excluded: Vec<WorkerId> = view.iter().skip(8).take(8).map(|c| c.id).collect();
+    let mut req = facts(1);
+    req.tried = &tried;
+    let mut cx = Constraints::default();
+    cx.excluded = &excluded;
+    let mut kept: Vec<u32> = (0..64).collect();
+    let expected: Vec<u32> = (0..64)
+        .filter(|&i| NotTried.keep(&req, &view[i as usize], &cx))
+        .collect();
+
+    let ((), allocations) = allocations_during(|| NotTried.retain(&req, &view, &cx, &mut kept));
+    assert_eq!(kept, expected);
+    assert_eq!(allocations, 0, "direct NotTried::retain allocated");
+}
+
+#[test]
+fn a_draw_fallback_with_large_exclusions_allocates_nothing_after_draw_warmup() {
+    let engine = engine_of("passthrough");
+    let view = fleet(64);
+    let ids: Vec<WorkerId> = view.iter().map(|c| c.id).collect();
+    let mut scratch = Scratch::new();
+
+    // First decision succeeds on the draw path (rows 0..4 are unexcluded and untried).
+    {
+        let mut req = facts(1);
+        req.tried = &ids[48..56];
+        let mut cx = Constraints::default();
+        cx.excluded = &ids[56..64];
+        let first = engine.decide(&req, &pool(64), &view, &cx, &mut scratch);
+        let pick = first.pick().expect("draw picks leading ready rows");
+        assert_eq!(pick.targets.first().expect("a target").position, 0);
+    }
+
+    // Second decision excludes rows 0..8, hitting DRAW_BOUND and widening to the whole pass.
+    let mut req = facts(2);
+    req.tried = &ids[8..16];
+    let mut cx = Constraints::default();
+    cx.excluded = &ids[0..8];
+    let (decision, allocations) =
+        allocations_during(|| engine.decide(&req, &pool(64), &view, &cx, &mut scratch));
+    let pick = decision.pick().expect("widened pass picks row 16");
+    assert_eq!(pick.targets.first().expect("a target").position, 16);
+    assert_eq!(
+        allocations, 0,
+        "draw fallback to whole pass allocated exclusion storage"
+    );
 }
 
 #[test]

@@ -7,7 +7,7 @@ use crate::{
     document::spec::Needs,
     engine::{
         framework::Filter,
-        id_set::{needs_index, Exclusions, IdSets, NOT_TRIED_INDEX_MIN_KEPT},
+        id_set::IdSets,
         masks::AscendingMask,
         view::{Candidate, Constraints, LoadReportCutoff, LoadRow, Phase, RequestFacts},
     },
@@ -738,10 +738,6 @@ impl Filter for NotTried {
         kept: &mut Vec<u32>,
     ) {
         if Self::names_none(facts, cx) {
-            return;
-        }
-        if needs_index(facts.tried, cx.excluded) && kept.len() > NOT_TRIED_INDEX_MIN_KEPT {
-            Exclusions::default().retain_not_tried(facts.tried, cx.excluded, candidates, kept);
             return;
         }
         kept.retain(|&i| self.keep(facts, &candidates[i as usize], cx));

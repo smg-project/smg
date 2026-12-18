@@ -122,6 +122,7 @@ pub(super) fn run_owned(
     let weighted = profile.scorers.first()?;
     let stage = &weighted.scorer;
     buf.reserve_empty(candidates.len());
+    buf.reserve_exclusions(facts.tried, cx.excluded);
     let owned = match rows {
         Some(tests) if tests.masked(cx) => {
             let mut keep = |c: &Candidate| tests.keeps(facts, c, cx) && !cx.masks(c.position);

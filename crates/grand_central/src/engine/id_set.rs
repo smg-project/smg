@@ -46,10 +46,21 @@ impl IdSet {
         (x as usize) & mask
     }
 
+    fn needed(len: usize) -> usize {
+        len.saturating_mul(2).max(16).next_power_of_two()
+    }
+
+    fn reserve(&mut self, len: usize) {
+        let needed = Self::needed(len);
+        if len > TRIED_LINEAR_LIMIT && self.slots.capacity() < needed {
+            self.slots.reserve(needed.saturating_sub(self.slots.len()));
+        }
+    }
+
     pub(crate) fn fill(&mut self, ids: &[WorkerId]) {
         #[cfg(test)]
         FILLS.with(|c| c.set(c.get() + 1));
-        let needed = ids.len().saturating_mul(2).max(16).next_power_of_two();
+        let needed = Self::needed(ids.len());
         self.slots.clear();
         self.slots.resize(needed, 0);
         self.mask = needed - 1;
@@ -158,6 +169,13 @@ impl Exclusions {
     pub(crate) fn reset(&mut self) {
         self.tried.len = 0;
         self.excluded.len = 0;
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn reserve(&mut self, tried: usize, excluded: usize) {
+        self.tried.set.reserve(tried);
+        self.excluded.set.reserve(excluded);
     }
 
     #[inline]

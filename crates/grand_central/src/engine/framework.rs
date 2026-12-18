@@ -2395,6 +2395,13 @@ impl Buffers {
         self.exclusions.reset();
     }
 
+    #[inline(always)]
+    fn reserve_exclusions(&mut self, tried: &[WorkerId], excluded: &[WorkerId]) {
+        if needs_index(tried, excluded) {
+            self.exclusions.reserve(tried.len(), excluded.len());
+        }
+    }
+
     /// [`keep_folded`], lent the rows kept, which it writes anew: what it
     /// answers comes back.
     #[inline(always)]
@@ -5670,50 +5677,38 @@ fn keep_folded(
     if uses_tried_index(tests, facts, cx) {
         return keep_folded_indexed(tests, facts, candidates, cx, buf, masked);
     }
-    let kept = &mut buf.kept;
-    if masked {
-        if cx.stalled.len() < candidates.len() {
-            let mut stalled = AscendingMask::new(cx.stalled);
-            for (i, c) in (0u32..).zip(candidates) {
-                if !stalled.contains(i) && tests.keeps(facts, c, cx) {
-                    kept.push(i);
-                }
-            }
-        }
-    } else {
-        for (i, c) in (0u32..).zip(candidates) {
-            if tests.keeps(facts, c, cx) {
-                kept.push(i);
-            }
-        }
-    }
-    !kept.is_empty()
+    push_folded(tests, facts, candidates, cx, &mut buf.kept, masked, |_| {
+        true
+    })
 }
 
 #[inline(always)]
-fn push_folded_indexed(
-    row_tests: RowTests,
+fn push_folded(
+    tests: RowTests,
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     cx: &Constraints<'_>,
     kept: &mut Vec<u32>,
     masked: bool,
     not_excluded: impl Fn(WorkerId) -> bool,
-) {
+) -> bool {
     if masked {
-        let mut stalled = AscendingMask::new(cx.stalled);
-        for (i, c) in (0u32..).zip(candidates) {
-            if !stalled.contains(i) && row_tests.keeps(facts, c, cx) && not_excluded(c.id) {
-                kept.push(i);
+        if cx.stalled.len() < candidates.len() {
+            let mut stalled = AscendingMask::new(cx.stalled);
+            for (i, c) in (0u32..).zip(candidates) {
+                if !stalled.contains(i) && tests.keeps(facts, c, cx) && not_excluded(c.id) {
+                    kept.push(i);
+                }
             }
         }
     } else {
         for (i, c) in (0u32..).zip(candidates) {
-            if row_tests.keeps(facts, c, cx) && not_excluded(c.id) {
+            if tests.keeps(facts, c, cx) && not_excluded(c.id) {
                 kept.push(i);
             }
         }
     }
+    !kept.is_empty()
 }
 
 /// [`keep_folded`] with indexed exclusions prepared once on `buf`.
@@ -5733,20 +5728,16 @@ fn keep_folded_indexed(
     let Buffers {
         kept, exclusions, ..
     } = buf;
-    let ids = exclusions.prepare(facts.tried, cx.excluded);
-    match ids {
-        IdSets::One(set) => {
-            push_folded_indexed(row_tests, facts, candidates, cx, kept, masked, |id| {
-                !set.contains(id)
-            });
-        }
+    match exclusions.prepare(facts.tried, cx.excluded) {
+        IdSets::One(set) => push_folded(row_tests, facts, candidates, cx, kept, masked, |id| {
+            !set.contains(id)
+        }),
         ids @ IdSets::Pair { .. } => {
-            push_folded_indexed(row_tests, facts, candidates, cx, kept, masked, |id| {
+            push_folded(row_tests, facts, candidates, cx, kept, masked, |id| {
                 !ids.contains(id)
-            });
+            })
         }
     }
-    !kept.is_empty()
 }
 
 /// [`keep_folded`] for a request its host holds to places: the one pass
@@ -6222,6 +6213,7 @@ fn run_drawn(
         return run_drawn_four_alike(index, profile, facts, pool, candidates, buf);
     }
     buf.reserve_empty(candidates.len());
+    buf.reserve_exclusions(facts.tried, cx.excluded);
     let mut draw = Draw::new(facts.seed);
     let mut draw_by = |ask: &mut dyn FnMut(&Candidate) -> bool| {
         buf.draw_first(&*profile.picker, facts, pool, candidates, ask, &mut draw)
@@ -6940,6 +6932,7 @@ fn run_drawn_written<const AGAIN: bool>(
             }
         }
         buf.reserve_empty(fixed.len());
+        buf.reserve_exclusions(facts.tried, cx.excluded);
     }
     let mut draw = Draw::new(facts.seed);
     let masked = tests.is_some_and(|tests| tests.masked(cx));
@@ -7302,6 +7295,7 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
         return None;
     }
     buf.reserve_empty(fixed.len());
+    buf.reserve_exclusions(facts.tried, cx.excluded);
     let masked = tests.masked(cx);
     let (mut retried, mut gate_refused) = (false, false);
     let mut ask = |fixed: &Candidate| {

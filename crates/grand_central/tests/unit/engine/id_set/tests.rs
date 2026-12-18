@@ -10,9 +10,11 @@ use super::*;
 use crate::{
     document::{AppliedSpec, PolicySpec},
     engine::{
-        framework::{Filter, PairPools, Scratch},
-        view::{Candidate, Constraints, Health, PoolFacts, RequestFacts},
-        PartnerClasses,
+        framework::{
+            EncodeItems, EncodePlaced, EncodePool, EncoderFacts, Filter, PairPools, Scratch,
+        },
+        view::{Candidate, Constraints, Health, Identity, Phase, PoolFacts, RequestFacts, Role},
+        PairSide, PartnerClasses,
     },
     stages::{filters::NotTried, StageRegistry},
     Draw,
@@ -934,4 +936,423 @@ bindings:
     assert_eq!(pick.trace.survivors.get(), Some(11));
     let picked_id = pick.targets.first().expect("outer target").id;
     assert!(!tried.contains(&picked_id));
+}
+
+#[test]
+fn in_place_refill_resets_shadow_pair_decode_and_encode_entries() {
+    let candidates = pool(12);
+    let pool_facts = PoolFacts {
+        pool_size: candidates.len() as u32,
+        ..PoolFacts::default()
+    };
+    let first_half: Vec<WorkerId> = candidates[..6].iter().map(|c| c.id).collect();
+    let second_half: Vec<WorkerId> = candidates[6..12].iter().map(|c| c.id).collect();
+
+    // Single shadow (`shadow_as`): mutating `tried` in place must rebuild and avoid new IDs.
+    let single_shadow_spec: PolicySpec = serde_yaml::from_str(
+        r#"apiVersion: smg.policy/v1
+generation: 1
+profiles:
+  main:
+    filter: [healthy, not-tried]
+    score: [least-load]
+    pick: best
+  shadow_main:
+    filter: [healthy, not-tried]
+    score: [least-load]
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: main
+    shadow: shadow_main
+"#,
+    )
+    .expect("single shadow spec parses");
+    let single_shadow = AppliedSpec::validate(&single_shadow_spec).expect("validates");
+    let mut scratch = Scratch::new();
+    let mut tried_buf = first_half.clone();
+    let ptr = tried_buf.as_ptr();
+    let first = single_shadow
+        .engine()
+        .shadow(
+            &RequestFacts {
+                tried: &tried_buf,
+                ..RequestFacts::default()
+            },
+            &pool_facts,
+            &candidates,
+            &Constraints::default(),
+            &mut scratch,
+        )
+        .expect("single shadow returns decision");
+    assert!(!tried_buf.contains(&first.pick().expect("pick").targets.first().expect("t").id));
+    tried_buf.copy_from_slice(&second_half);
+    assert_eq!(tried_buf.as_ptr(), ptr);
+    let before = id_set_fill_count();
+    let second = single_shadow
+        .engine()
+        .shadow(
+            &RequestFacts {
+                tried: &tried_buf,
+                ..RequestFacts::default()
+            },
+            &pool_facts,
+            &candidates,
+            &Constraints::default(),
+            &mut scratch,
+        )
+        .expect("single shadow returns second decision");
+    assert_eq!(id_set_fill_count() - before, 1, "shadow must rebuild IdSet");
+    assert!(!tried_buf.contains(&second.pick().expect("pick").targets.first().expect("t").id));
+
+    // Pair (`decide_pair_into`, `decode_again`, `shadow_side_as`, `shadow_decode_later_as`).
+    let pair_spec: PolicySpec = serde_yaml::from_str(
+        r#"apiVersion: smg.policy/v1
+generation: 1
+profiles:
+  side:
+    filter: [healthy, not-tried]
+    score: [least-load]
+    pick: best
+  shadow_side:
+    filter: [healthy, not-tried]
+    score: [least-load]
+    pick: best
+bindings:
+  - match: { model: "*" }
+    plan: pd-pair
+    profile: { prefill: side, decode: side }
+    shadow: { prefill: shadow_side, decode: shadow_side }
+"#,
+    )
+    .expect("pair spec parses");
+    let pair_engine = AppliedSpec::validate(&pair_spec).expect("pair validates");
+    let prefills: Vec<Candidate> = candidates
+        .iter()
+        .map(|c| Candidate {
+            pair_class: 1,
+            ..*c
+        })
+        .collect();
+    let decodes: Vec<Candidate> = candidates
+        .iter()
+        .map(|c| Candidate {
+            pair_class: 1,
+            ..*c
+        })
+        .collect();
+    let pools = PairPools::of(&prefills, &decodes);
+
+    let mut ex_buf = first_half.clone();
+    let ex_ptr = ex_buf.as_ptr();
+    let mut pair_scratch = Scratch::new();
+    let base_facts = RequestFacts::default();
+    let first_cx = Constraints {
+        excluded: &ex_buf,
+        ..Constraints::default()
+    };
+    let live_first = pair_engine.engine().decide_pair(
+        &base_facts,
+        &pool_facts,
+        pools,
+        &first_cx,
+        &first_cx,
+        &mut pair_scratch,
+    );
+    let live_first_target = *live_first
+        .pick()
+        .expect("pair picks")
+        .targets
+        .first()
+        .expect("target");
+    assert!(!ex_buf.contains(&live_first_target.id));
+    assert!(!ex_buf.contains(&live_first_target.pair.expect("decode").decode_id));
+
+    ex_buf.copy_from_slice(&second_half);
+    assert_eq!(ex_buf.as_ptr(), ex_ptr);
+    let second_cx = Constraints {
+        excluded: &ex_buf,
+        ..Constraints::default()
+    };
+    let before = id_set_fill_count();
+    let live_second = pair_engine.engine().decide_pair(
+        &base_facts,
+        &pool_facts,
+        pools,
+        &second_cx,
+        &second_cx,
+        &mut pair_scratch,
+    );
+    assert_eq!(
+        id_set_fill_count() - before,
+        2,
+        "decide_pair must rebuild both prefill and decode IdSets"
+    );
+    let live_second_pick = live_second.pick().expect("second pair picks");
+    let live_second_target = *live_second_pick.targets.first().expect("target");
+    assert!(!ex_buf.contains(&live_second_target.id));
+    assert!(!ex_buf.contains(&live_second_target.pair.expect("decode").decode_id));
+
+    // `shadow_side` on both sides with in-place refilled slice.
+    for side in [PairSide::Prefill, PairSide::Decode] {
+        ex_buf.copy_from_slice(&first_half);
+        assert_eq!(ex_buf.as_ptr(), ex_ptr);
+        let cx_a = Constraints {
+            excluded: &ex_buf,
+            ..Constraints::default()
+        };
+        let a = pair_engine
+            .engine()
+            .shadow_side(
+                0,
+                side,
+                &base_facts,
+                &pool_facts,
+                pools,
+                &cx_a,
+                &cx_a,
+                live_second_pick,
+                &mut pair_scratch,
+                &|_| None,
+            )
+            .expect("shadow_side returns first decision");
+        assert!(!ex_buf.contains(&a.pick().expect("pick").targets.first().expect("t").id));
+
+        ex_buf.copy_from_slice(&second_half);
+        assert_eq!(ex_buf.as_ptr(), ex_ptr);
+        let cx_b = Constraints {
+            excluded: &ex_buf,
+            ..Constraints::default()
+        };
+        let before = id_set_fill_count();
+        let b = pair_engine
+            .engine()
+            .shadow_side(
+                0,
+                side,
+                &base_facts,
+                &pool_facts,
+                pools,
+                &cx_b,
+                &cx_b,
+                live_second_pick,
+                &mut pair_scratch,
+                &|_| None,
+            )
+            .expect("shadow_side returns second decision");
+        assert_eq!(
+            id_set_fill_count() - before,
+            1,
+            "shadow_side({side:?}) must rebuild IdSet"
+        );
+        assert!(!ex_buf.contains(&b.pick().expect("pick").targets.first().expect("t").id));
+    }
+
+    // `decide_decode` (`decode_again`) and `shadow_decode_later`.
+    let decode_facts = RequestFacts {
+        phase: Phase::Decode,
+        ..RequestFacts::default()
+    };
+    let held_prefill = (prefills[0].id, prefills[0].pair_class);
+    ex_buf.copy_from_slice(&first_half);
+    assert_eq!(ex_buf.as_ptr(), ex_ptr);
+    let _ = pair_engine.engine().decide_decode(
+        &decode_facts,
+        &pool_facts,
+        pools,
+        held_prefill,
+        None,
+        &Constraints {
+            excluded: &ex_buf,
+            ..Constraints::default()
+        },
+        &mut pair_scratch,
+    );
+    ex_buf.copy_from_slice(&second_half);
+    assert_eq!(ex_buf.as_ptr(), ex_ptr);
+    let before = id_set_fill_count();
+    let decode_second = pair_engine.engine().decide_decode(
+        &decode_facts,
+        &pool_facts,
+        pools,
+        held_prefill,
+        None,
+        &Constraints {
+            excluded: &ex_buf,
+            ..Constraints::default()
+        },
+        &mut pair_scratch,
+    );
+    assert_eq!(
+        id_set_fill_count() - before,
+        1,
+        "decide_decode must rebuild IdSet"
+    );
+    assert!(!ex_buf.contains(
+        &decode_second
+            .pick()
+            .expect("decode picks")
+            .targets
+            .first()
+            .expect("t")
+            .id
+    ));
+
+    ex_buf.copy_from_slice(&first_half);
+    assert_eq!(ex_buf.as_ptr(), ex_ptr);
+    let _ = pair_engine.engine().shadow_decode_later(
+        0,
+        &decode_facts,
+        &pool_facts,
+        pools,
+        held_prefill,
+        None,
+        &Constraints {
+            excluded: &ex_buf,
+            ..Constraints::default()
+        },
+        &mut pair_scratch,
+        &|_| None,
+    );
+    ex_buf.copy_from_slice(&second_half);
+    assert_eq!(ex_buf.as_ptr(), ex_ptr);
+    let before = id_set_fill_count();
+    let shadow_later = pair_engine
+        .engine()
+        .shadow_decode_later(
+            0,
+            &decode_facts,
+            &pool_facts,
+            pools,
+            held_prefill,
+            None,
+            &Constraints {
+                excluded: &ex_buf,
+                ..Constraints::default()
+            },
+            &mut pair_scratch,
+            &|_| None,
+        )
+        .expect("shadow_decode_later returns decision");
+    assert_eq!(
+        id_set_fill_count() - before,
+        1,
+        "shadow_decode_later must rebuild IdSet"
+    );
+    assert!(!ex_buf.contains(
+        &shadow_later
+            .pick()
+            .expect("pick")
+            .targets
+            .first()
+            .expect("t")
+            .id
+    ));
+
+    // `decide_encode_pair` (`decide_encode_pair_into` encode side).
+    let epd_engine = PolicySpec::epd_presets("least_load", "least_load", "least_load")
+        .expect("epd spec")
+        .validate()
+        .expect("epd validates");
+    let encoders: Vec<Candidate> = candidates
+        .iter()
+        .map(|c| Candidate {
+            role: Role::Encode,
+            has_capacity: true,
+            ec_compatible: true,
+            vision: true,
+            ..*c
+        })
+        .collect();
+    let epd_prefills: Vec<Candidate> = prefills
+        .iter()
+        .map(|c| Candidate {
+            role: Role::Prefill,
+            has_capacity: true,
+            ec_compatible: true,
+            vision: true,
+            ..*c
+        })
+        .collect();
+    let epd_decodes: Vec<Candidate> = decodes
+        .iter()
+        .map(|c| Candidate {
+            role: Role::Decode,
+            has_capacity: true,
+            ec_compatible: true,
+            vision: true,
+            ..*c
+        })
+        .collect();
+    let epd_pools = PairPools::of(&epd_prefills, &epd_decodes);
+    let encoder_facts: Vec<EncoderFacts> = (0..encoders.len())
+        .map(|_| EncoderFacts {
+            class: 1,
+            ..EncoderFacts::default()
+        })
+        .collect();
+    let prefill_classes = vec![1u32; epd_prefills.len()];
+    let encode_pool = EncodePool {
+        encoders: &encoders,
+        facts: &encoder_facts,
+        prefill_classes: &prefill_classes,
+        ..EncodePool::default()
+    };
+    let keys = [Identity::hashed(1)];
+    let items = EncodeItems {
+        keys: &keys,
+        one: Some(keys[0]),
+        references: Default::default(),
+        decode_images: false,
+        ring: None,
+    };
+    let mut epd_facts = RequestFacts::default();
+    epd_facts.media.images = 1;
+    let mut epd_scratch = Scratch::new();
+    let mut placed = EncodePlaced::new();
+    let empty_cx = Constraints::default();
+
+    ex_buf.copy_from_slice(&first_half);
+    assert_eq!(ex_buf.as_ptr(), ex_ptr);
+    let _ = epd_engine.decide_encode_pair(
+        &epd_facts,
+        &pool_facts,
+        epd_pools,
+        encode_pool,
+        items,
+        &empty_cx,
+        &empty_cx,
+        &Constraints {
+            excluded: &ex_buf,
+            ..Constraints::default()
+        },
+        &mut epd_scratch,
+        &mut placed,
+    );
+    assert!(!ex_buf.contains(&placed.encoders().first().expect("encoder").id));
+
+    ex_buf.copy_from_slice(&second_half);
+    assert_eq!(ex_buf.as_ptr(), ex_ptr);
+    let before = id_set_fill_count();
+    let _ = epd_engine.decide_encode_pair(
+        &epd_facts,
+        &pool_facts,
+        epd_pools,
+        encode_pool,
+        items,
+        &empty_cx,
+        &empty_cx,
+        &Constraints {
+            excluded: &ex_buf,
+            ..Constraints::default()
+        },
+        &mut epd_scratch,
+        &mut placed,
+    );
+    assert_eq!(
+        id_set_fill_count() - before,
+        1,
+        "decide_encode_pair must rebuild encode IdSet"
+    );
+    assert!(!ex_buf.contains(&placed.encoders().first().expect("encoder").id));
 }
