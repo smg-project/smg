@@ -27,6 +27,7 @@ use smg_worker::{
     connection::engine::{AdminAnswer, EngineConnection, HealthAnswer, LoadRecordStream},
     identity::basic::{ConnectionMode, Worker, WorkerType},
     registry::WorkerId,
+    runtime::StallReason,
     test_support::{no_health_check, NoEngine},
 };
 use tokio::sync::{watch, Notify};
@@ -369,6 +370,44 @@ async fn a_handshake_that_passes_puts_the_worker_back_whatever_its_engine_answer
     );
     assert_eq!(engine.dials(), dials + 1);
     assert_eq!(worker.peer_refusal(), None);
+}
+
+/// A dial that this side refuses fails as a lost connection does, for
+/// whoever dialled: the worker's event stream and its load poll among them.
+/// So a refusal of a few seconds leaves the worker vetoed as unreachable.
+/// The step that puts the worker back ends that veto, or the worker would
+/// be ready and never chosen: this engine sends nothing unasked and refuses
+/// the gateway's health call, so nothing else is heard from it. The same
+/// holds where another's handshake passed first and the wait dialled none.
+#[tokio::test(start_paused = true)]
+async fn a_worker_put_back_is_no_longer_vetoed_as_unreachable() {
+    for passed_at_anothers_dial in [false, true] {
+        let engine = Engine::refused();
+        let (registry, _id, worker) = registry_over(&engine);
+        let waits = Arc::new(Waits::new());
+        demote_refused(&registry, &waits);
+        assert!(!is_put_back(&worker, 2 * every(&worker)).await);
+        assert!(worker.set_stall(Some(StallReason::Unreachable)));
+        assert!(!worker.is_available());
+
+        let dials = engine.dials();
+        engine.admit();
+        if passed_at_anothers_dial {
+            engine.stand(None);
+        }
+        waits.rules_changed();
+        assert!(is_put_back(&worker, every(&worker) / 2).await);
+        assert_eq!(
+            engine.dials() - dials,
+            usize::from(!passed_at_anothers_dial)
+        );
+        assert_eq!(
+            worker.stall_reason(),
+            None,
+            "the veto the refused dials left outlived the refusal"
+        );
+        assert!(worker.is_available());
+    }
 }
 
 /// The mesh raises the revision of a worker in place while the wait runs,

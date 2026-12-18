@@ -46,6 +46,7 @@ use parking_lot::Mutex;
 use smg_grpc_client::{require_tls, set_tls_dial, unset_tls_dial, TLS_ALPN};
 use smg_peer_tls::{Names, PeerTrust, Watch, POST_QUANTUM};
 use smg_worker::{
+    health::liveness,
     identity::{
         basic::Worker,
         url_door::{set_door_settings, unset_door_settings},
@@ -629,6 +630,14 @@ enum Dialled {
 /// taken out for its health in between, and would put it back. So the step
 /// is never dropped for a revision raised ahead of the lock
 /// ([`under_its_lock`]).
+///
+/// A worker put back counts as heard from ([`liveness::on_contact`]). Each
+/// dial this side refused failed as a lost connection does, for the
+/// worker's event stream and its load poll too, and a few seconds of those
+/// leave the worker vetoed as unreachable. A stream that connects again
+/// ends no such veto before it delivers. An engine that sends nothing
+/// unasked, and whose method list refuses the gateway's other calls, would
+/// stay vetoed: ready, and never chosen.
 fn put_back(registry: &WorkerRegistry, counted: &Counted, worker: &Arc<dyn Worker>) -> Dialled {
     let dialled = under_its_lock(registry, &counted.id, worker, |standing| {
         if !Arc::ptr_eq(standing, worker) {
@@ -650,10 +659,14 @@ fn put_back(registry: &WorkerRegistry, counted: &Counted, worker: &Arc<dyn Worke
         }
     });
     // No worker stands under the id, or another does.
-    dialled.unwrap_or_else(|| {
+    let dialled = dialled.unwrap_or_else(|| {
         counted.ends();
         Dialled::Moved
-    })
+    });
+    if dialled == Dialled::PutBack {
+        liveness::on_contact(worker);
+    }
+    dialled
 }
 
 #[cfg(test)]
