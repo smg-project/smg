@@ -33,7 +33,6 @@ use super::{
 use crate::{
     engine::{
         decision::{Decision, LiftedVeto, Pick, Survivors, Targets, Trace, PARTNERS},
-        id_set::TriedScope,
         sticky_sessions::SessionVerdict,
         view::{Candidate, Constraints, Health, PoolFacts, RequestFacts, Role, WorkerId},
     },
@@ -473,7 +472,6 @@ fn overload_pass(
     buf: &mut Buffers,
     set: Set<'_>,
 ) -> Option<&'static str> {
-    let _tried = TriedScope::enter(whole.tried, cx.excluded);
     if set.plain() {
         let led = set
             .fold

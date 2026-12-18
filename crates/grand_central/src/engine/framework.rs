@@ -48,7 +48,7 @@ use crate::{
             PARTNERED, PARTNERS, SHADOW_FRAMES, TARGET_WORKER, TRACE_TOP, VISION, WRITTEN_ROWS,
         },
         explain::shadow::SHADOW_FLOOR,
-        id_set::{with_id_set, IdSet, TriedScope, TRIED_LINEAR_LIMIT},
+        id_set::{needs_index, with_id_sets, IdSets, TriedScope},
         sticky_sessions::{self, Claim, SessionRule, SessionTable, SessionVerdict},
         view::{
             mean_in_flight, AffinityRows, Candidate, Constraints, LoadReportCutoff, Phase,
@@ -4896,14 +4896,14 @@ fn side_fold<'a>(facts: &RequestFacts<'_>, set: Set<'a>, cx: &Constraints<'_>) -
     SideFold::Whole(tests.asked(facts, cx), classes)
 }
 
-/// Whether a folded pass should index `facts.tried` and `cx.excluded` in an
-/// [`IdSet`] instead of scanning both slices per candidate.
+/// Whether a folded pass should index `facts.tried` or `cx.excluded` in
+/// [`IdSets`] instead of scanning that slice per candidate.
 #[inline(always)]
 fn uses_tried_index(tests: RowTests, facts: &RequestFacts<'_>, cx: &Constraints<'_>) -> bool {
-    tests.tests_tried() && facts.tried.len() + cx.excluded.len() > TRIED_LINEAR_LIMIT
+    tests.tests_tried() && needs_index(facts.tried, cx.excluded)
 }
 
-/// Lends the per-thread [`IdSet`] to `run` when `indexed` is set, or `None`
+/// Lends the per-thread [`IdSets`] to `run` when `indexed` is set, or `None`
 /// otherwise. A `None` (either unindexed or a thread-local already borrowed
 /// for other slices) tells the pass to keep the full [`RowTests`], including
 /// the linear `NotTried::keep`.
@@ -4911,10 +4911,10 @@ fn with_tried<R>(
     indexed: bool,
     facts: &RequestFacts<'_>,
     cx: &Constraints<'_>,
-    run: impl FnOnce(Option<&IdSet>) -> R,
+    run: impl FnOnce(Option<IdSets<'_>>) -> R,
 ) -> R {
     if indexed {
-        with_id_set(facts.tried, cx.excluded, run)
+        with_id_sets(facts.tried, cx.excluded, run)
     } else {
         run(None)
     }
@@ -4948,7 +4948,7 @@ fn with_tried<R>(
 /// no side its host holds to places comes here ([`side_fold`]): it has a
 /// pass of its own, over the rows at them ([`keep_side_held`]). The usual
 /// side — a list of one class under no standing veto of its host and within
-/// [`TRIED_LINEAR_LIMIT`] tried/excluded ids — is the one loop here: each
+/// [`TRIED_LINEAR_LIMIT`](super::id_set::TRIED_LINEAR_LIMIT) tried/excluded ids — is the one loop here: each
 /// row's class is compared with the list's, as the staged pass compares it
 /// ([`only`]). Every other side is passed out of line
 /// ([`keep_side_unusual`]).
@@ -4978,7 +4978,7 @@ fn keep_side_folded(
 
 /// [`keep_side_folded`] over a side that is not the usual one: under a
 /// standing veto of its host, narrowed by a list that is not of one class,
-/// or carrying more than [`TRIED_LINEAR_LIMIT`] tried/excluded ids. Such a
+/// or carrying more than [`TRIED_LINEAR_LIMIT`](super::id_set::TRIED_LINEAR_LIMIT) tried/excluded ids. Such a
 /// class list is searched for each row's class, as the staged pass searches
 /// it ([`classed`]). The host's mask is asked as the whole pass's fold asks
 /// it ([`keep_folded`]): about a row the tests keep, by the row's place in
@@ -5034,7 +5034,7 @@ fn keep_side_unusual(
 ///
 /// The usual side is the one loop here, as over a whole side
 /// ([`keep_side_folded`]): a list of one class under no standing veto of
-/// its host and within [`TRIED_LINEAR_LIMIT`] tried/excluded ids, each
+/// its host and within [`TRIED_LINEAR_LIMIT`](super::id_set::TRIED_LINEAR_LIMIT) tried/excluded ids, each
 /// row's class compared with the list's and the mask not asked. Every other
 /// side is passed out of line ([`keep_side_held_unusual`]).
 #[inline(always)]
@@ -5060,7 +5060,7 @@ fn keep_side_held(
 
 /// [`keep_side_held`] over a side that is not the usual one: under a
 /// standing veto of its host, narrowed by a list that is not of one class,
-/// or carrying more than [`TRIED_LINEAR_LIMIT`] tried/excluded ids, as
+/// or carrying more than [`TRIED_LINEAR_LIMIT`](super::id_set::TRIED_LINEAR_LIMIT) tried/excluded ids, as
 /// [`keep_side_unusual`] is for a whole side. Its caller emptied `kept`.
 ///
 /// Out of line: the usual side's loop holds nothing of these.
@@ -5107,7 +5107,7 @@ fn side_pass(
     cx: &Constraints<'_>,
     kept: &mut Vec<u32>,
     masked: bool,
-    tried: Option<&IdSet>,
+    tried: Option<IdSets<'_>>,
     of_class: impl Fn(&Candidate) -> bool,
 ) -> bool {
     let rows = (0u32..).zip(candidates);
@@ -5148,7 +5148,7 @@ fn side_pass_over<'r, const HELD: bool>(
     cx: &Constraints<'_>,
     kept: &mut Vec<u32>,
     masked: bool,
-    tried: Option<&IdSet>,
+    tried: Option<IdSets<'_>>,
     of_class: impl Fn(&Candidate) -> bool,
 ) -> bool {
     let row_tests = tests.for_tried(tried);
@@ -5596,8 +5596,8 @@ fn leads(
 /// pool's places, in order): the pass then asks no row and keeps none. A
 /// host that holds every worker back would else pay the pass whole, with
 /// one search of the mask for each row the fold's own tests keep, and the
-/// stages behind it. When `facts.tried` and `cx.excluded` together exceed
-/// [`TRIED_LINEAR_LIMIT`], the pass delegates to [`keep_folded_indexed`].
+/// stages behind it. When `facts.tried` or `cx.excluded` exceeds
+/// [`TRIED_LINEAR_LIMIT`](super::id_set::TRIED_LINEAR_LIMIT), the pass delegates to [`keep_folded_indexed`].
 ///
 /// Out of line: the loop holds its own registers. By count, inlined into
 /// the decision it read 72 instructions more over a pool of 8 rows.
@@ -5636,9 +5636,9 @@ fn keep_folded(
     !kept.is_empty()
 }
 
-/// [`keep_folded`] over a request with more than [`TRIED_LINEAR_LIMIT`]
-/// tried/excluded ids: builds or reuses the per-thread [`IdSet`] once and
-/// checks each row in O(1). If `with_id_set` yields `None` (thread-local
+/// [`keep_folded`] over a request whose `tried` or `excluded` slice exceeds
+/// [`TRIED_LINEAR_LIMIT`](super::id_set::TRIED_LINEAR_LIMIT): builds or reuses per-thread [`IdSets`] once and
+/// checks each row in O(1). If `with_id_sets` yields `None` (thread-local
 /// already borrowed for other slices), falls back to the full [`RowTests`],
 /// including linear `NotTried::keep`. Its caller emptied `kept`.
 #[inline(never)]
@@ -5653,11 +5653,22 @@ fn keep_folded_indexed(
     if masked && cx.stalled.len() >= candidates.len() {
         return false;
     }
-    with_id_set(facts.tried, cx.excluded, |tried| {
-        let row_tests = tests.for_tried(tried);
-        for (i, c) in (0u32..).zip(candidates) {
-            if row_tests.keeps_with(facts, c, cx, tried) && !(masked && cx.masks(i)) {
-                kept.push(i);
+    with_id_sets(facts.tried, cx.excluded, |ids| match ids {
+        Some(IdSets::One(set)) => {
+            let row_tests = tests.without_tried();
+            for (i, c) in (0u32..).zip(candidates) {
+                if row_tests.keeps(facts, c, cx) && !set.contains(c.id) && !(masked && cx.masks(i))
+                {
+                    kept.push(i);
+                }
+            }
+        }
+        other => {
+            let row_tests = tests.for_tried(other);
+            for (i, c) in (0u32..).zip(candidates) {
+                if row_tests.keeps_with(facts, c, cx, other) && !(masked && cx.masks(i)) {
+                    kept.push(i);
+                }
             }
         }
     });
@@ -5704,7 +5715,7 @@ fn keep_held(
 }
 
 /// [`keep_held`] over a request that is not the usual one: under a standing
-/// veto of its host (`masked`), or carrying more than [`TRIED_LINEAR_LIMIT`]
+/// veto of its host (`masked`), or carrying more than [`TRIED_LINEAR_LIMIT`](super::id_set::TRIED_LINEAR_LIMIT)
 /// tried/excluded ids (`indexed`). Its caller emptied `kept`.
 ///
 /// Out of line: a request under neither holds nothing of it.

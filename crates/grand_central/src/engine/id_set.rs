@@ -1,4 +1,4 @@
-//! Reusable open-addressed set for constant-time `WorkerId` exclusion checks.
+//! Reusable open-addressed sets for constant-time `WorkerId` exclusion checks.
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -16,18 +16,21 @@ pub(crate) fn id_set_fill_count() -> usize {
     FILLS.with(Cell::get)
 }
 
-/// Exclusion count above which full passes index `tried` and `excluded` once
-/// instead of scanning both slices per candidate.
+/// Slice length above which full passes index `tried` or `excluded` once
+/// instead of scanning that slice per candidate.
 pub(crate) const TRIED_LINEAR_LIMIT: usize = 4;
 
-type SliceKey = (*const WorkerId, usize, *const WorkerId, usize);
-
-const EMPTY_KEY: SliceKey = (std::ptr::null(), 0, std::ptr::null(), 0);
-const MAX_SCOPE_DEPTH: usize = 4;
+type SliceKey = (*const WorkerId, usize);
 
 #[inline(always)]
-fn slice_key(first: &[WorkerId], second: &[WorkerId]) -> SliceKey {
-    (first.as_ptr(), first.len(), second.as_ptr(), second.len())
+fn slice_key(ids: &[WorkerId]) -> SliceKey {
+    (ids.as_ptr(), ids.len())
+}
+
+/// Whether either slice exceeds [`TRIED_LINEAR_LIMIT`] and should be indexed.
+#[inline(always)]
+pub(crate) fn needs_index(tried: &[WorkerId], excluded: &[WorkerId]) -> bool {
+    tried.len() > TRIED_LINEAR_LIMIT || excluded.len() > TRIED_LINEAR_LIMIT
 }
 
 /// Reusable flat open-addressed table for `WorkerId` membership checks.
@@ -49,8 +52,7 @@ impl IdSet {
 
     #[inline]
     fn slot_of(id: u64, mask: usize) -> usize {
-        // SplitMix64 finalizer mixes all 64 bits so IDs differing only in
-        // upper bits spread across slots instead of colliding in bucket 0.
+        // SplitMix64 finalizer mixes all 64 bits so upper-bit IDs spread evenly.
         let mut x = id ^ (id >> 30);
         x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
         x ^= x >> 27;
@@ -59,18 +61,15 @@ impl IdSet {
         (x as usize) & mask
     }
 
-    pub(crate) fn fill(&mut self, first: &[WorkerId], second: &[WorkerId]) {
+    pub(crate) fn fill(&mut self, ids: &[WorkerId]) {
         #[cfg(test)]
         FILLS.with(|c| c.set(c.get() + 1));
-        let needed = (first.len() + second.len())
-            .saturating_mul(2)
-            .max(16)
-            .next_power_of_two();
+        let needed = ids.len().saturating_mul(2).max(16).next_power_of_two();
         self.slots.clear();
         self.slots.resize(needed, 0);
         self.mask = needed - 1;
         self.has_zero = false;
-        for &WorkerId(raw) in first.iter().chain(second) {
+        for &WorkerId(raw) in ids {
             if raw == 0 {
                 self.has_zero = true;
                 continue;
@@ -106,76 +105,142 @@ impl IdSet {
     }
 }
 
-struct ThreadIds {
-    set: IdSet,
-    stack: [SliceKey; MAX_SCOPE_DEPTH],
-    depth: usize,
-    filled_for: Option<SliceKey>,
+/// Borrowed per-slice exclusion tables lent for one lookup pass.
+#[derive(Clone, Copy)]
+pub(crate) enum IdSets<'a> {
+    /// One indexed slice while the other slice is empty.
+    One(&'a IdSet),
+    /// General case: either slice may be indexed or linearly scanned.
+    Pair {
+        tried: Option<&'a IdSet>,
+        excluded: Option<&'a IdSet>,
+    },
 }
 
-impl ThreadIds {
-    const fn new() -> Self {
-        Self {
-            set: IdSet::new(),
-            stack: [EMPTY_KEY; MAX_SCOPE_DEPTH],
-            depth: 0,
-            filled_for: None,
+impl<'a> IdSets<'a> {
+    fn from_parts(
+        tried_slice: &[WorkerId],
+        excluded_slice: &[WorkerId],
+        tried: Option<&'a IdSet>,
+        excluded: Option<&'a IdSet>,
+    ) -> Self {
+        match (tried, excluded) {
+            (None, Some(set)) if tried_slice.is_empty() => Self::One(set),
+            (Some(set), None) if excluded_slice.is_empty() => Self::One(set),
+            _ => Self::Pair { tried, excluded },
         }
     }
 
     #[inline(always)]
-    fn bound(&self) -> Option<SliceKey> {
-        self.depth
-            .checked_sub(1)
-            .and_then(|top| self.stack.get(top).copied())
+    pub(crate) fn contains(self, id: WorkerId, tried: &[WorkerId], excluded: &[WorkerId]) -> bool {
+        match self {
+            Self::One(set) => set.contains(id),
+            Self::Pair {
+                tried: tried_set,
+                excluded: excluded_set,
+            } => {
+                tried_set.map_or_else(|| tried.contains(&id), |s| s.contains(id))
+                    || excluded_set.map_or_else(|| excluded.contains(&id), |s| s.contains(id))
+            }
+        }
     }
 }
 
-thread_local! {
-    static IDS: RefCell<ThreadIds> = const { RefCell::new(ThreadIds::new()) };
+struct Slot {
+    set: IdSet,
+    bound: Option<SliceKey>,
+    filled: bool,
 }
 
-/// Shares one populated [`IdSet`] across folded and staged passes of a
-/// decision while `first` and `second` stay borrowed.
+impl Slot {
+    const fn new() -> Self {
+        Self {
+            set: IdSet::new(),
+            bound: None,
+            filled: false,
+        }
+    }
+
+    fn bind(&mut self, ids: &[WorkerId]) {
+        self.bound = (ids.len() > TRIED_LINEAR_LIMIT).then(|| slice_key(ids));
+        self.filled = false;
+    }
+
+    fn clear(&mut self) {
+        self.bound = None;
+        self.filled = false;
+    }
+
+    fn prepare(&mut self, ids: &[WorkerId]) -> bool {
+        if ids.len() <= TRIED_LINEAR_LIMIT {
+            return false;
+        }
+        let matches = self.bound == Some(slice_key(ids));
+        if !(matches && self.filled) {
+            self.set.fill(ids);
+            self.filled = matches;
+        }
+        true
+    }
+
+    fn cached(&self, ids: &[WorkerId]) -> Option<Option<&IdSet>> {
+        if ids.len() <= TRIED_LINEAR_LIMIT {
+            return Some(None);
+        }
+        (self.bound == Some(slice_key(ids)) && self.filled).then_some(Some(&self.set))
+    }
+}
+
+struct ThreadIds {
+    tried: Slot,
+    excluded: Slot,
+    scoped: bool,
+}
+
+thread_local! {
+    static IDS: RefCell<ThreadIds> = const {
+        RefCell::new(ThreadIds {
+            tried: Slot::new(),
+            excluded: Slot::new(),
+            scoped: false,
+        })
+    };
+}
+
+/// Shares per-slice [`IdSet`] tables across passes while `tried` and `excluded`
+/// stay borrowed. Only the outermost scope binds and clears the slots, so nested
+/// scopes are no-ops and out-of-order drops cannot leave stale keys behind.
 pub(crate) struct TriedScope<'a> {
     active: bool,
     _borrow: PhantomData<(&'a [WorkerId], &'a [WorkerId], *const ())>,
 }
 
 impl<'a> TriedScope<'a> {
-    /// Enters a sharing scope when `first` and `second` exceed
-    /// [`TRIED_LINEAR_LIMIT`]; touches no thread-local state otherwise.
+    /// Enters a sharing scope when either slice exceeds [`TRIED_LINEAR_LIMIT`].
     #[inline(always)]
-    pub(crate) fn enter(first: &'a [WorkerId], second: &'a [WorkerId]) -> Self {
-        if first.len() + second.len() <= TRIED_LINEAR_LIMIT {
+    pub(crate) fn enter(tried: &'a [WorkerId], excluded: &'a [WorkerId]) -> Self {
+        if !needs_index(tried, excluded) {
             return Self {
                 active: false,
                 _borrow: PhantomData,
             };
         }
-        Self::enter_indexed(first, second)
+        Self::enter_indexed(tried, excluded)
     }
 
     #[cold]
     #[inline(never)]
-    pub(crate) fn enter_indexed(first: &'a [WorkerId], second: &'a [WorkerId]) -> Self {
-        let key = slice_key(first, second);
+    pub(crate) fn enter_indexed(tried: &'a [WorkerId], excluded: &'a [WorkerId]) -> Self {
         let active = IDS.with(|cell| {
             let Ok(mut state) = cell.try_borrow_mut() else {
                 return false;
             };
-            if state.bound() == Some(key) {
+            if state.scoped {
                 return false;
             }
-            let depth = state.depth;
-            let Some(slot) = state.stack.get_mut(depth) else {
-                return false;
-            };
-            *slot = key;
-            if depth == 0 {
-                state.filled_for = None;
-            }
-            state.depth = depth + 1;
+            state.scoped = true;
+            state.tried.bind(tried);
+            state.excluded.bind(excluded);
             true
         });
         Self {
@@ -189,18 +254,11 @@ impl<'a> TriedScope<'a> {
     fn leave() {
         let _ = IDS.try_with(|cell| {
             let borrow = cell.try_borrow_mut();
-            debug_assert!(
-                borrow.is_ok(),
-                "TriedScope dropped while thread-local IdSet is borrowed"
-            );
+            debug_assert!(borrow.is_ok(), "TriedScope dropped while IdSet is borrowed");
             if let Ok(mut state) = borrow {
-                if let Some(next_depth) = state.depth.checked_sub(1) {
-                    state.depth = next_depth;
-                    let popped = state.stack.get(next_depth).copied();
-                    if (popped.is_some() && state.filled_for == popped) || next_depth == 0 {
-                        state.filled_for = None;
-                    }
-                }
+                state.scoped = false;
+                state.tried.clear();
+                state.excluded.clear();
             }
         });
     }
@@ -215,30 +273,29 @@ impl Drop for TriedScope<'_> {
     }
 }
 
-/// Fills or reuses a per-thread [`IdSet`] from `first` and `second` without
-/// per-decision allocation once grown, and lends it to `run`. Passes `None`
-/// when the thread-local table is already borrowed for other slices.
-pub(crate) fn with_id_set<R>(
-    first: &[WorkerId],
-    second: &[WorkerId],
-    run: impl FnOnce(Option<&IdSet>) -> R,
+/// Fills or reuses per-thread [`IdSet`] tables for `tried` and `excluded`,
+/// passing `None` if already borrowed for other slices.
+pub(crate) fn with_id_sets<R>(
+    tried: &[WorkerId],
+    excluded: &[WorkerId],
+    run: impl FnOnce(Option<IdSets<'_>>) -> R,
 ) -> R {
-    let key = slice_key(first, second);
     IDS.with(|cell| {
         if let Ok(mut state) = cell.try_borrow_mut() {
-            let bound = state.bound() == Some(key);
-            if !(bound && state.filled_for == Some(key)) {
-                state.set.fill(first, second);
-                state.filled_for = bound.then_some(key);
-            }
+            let has_tried = state.tried.prepare(tried);
+            let has_excluded = state.excluded.prepare(excluded);
             drop(state);
             let state = cell.borrow();
-            run(Some(&state.set))
+            run(Some(IdSets::from_parts(
+                tried,
+                excluded,
+                has_tried.then_some(&state.tried.set),
+                has_excluded.then_some(&state.excluded.set),
+            )))
         } else if let Ok(state) = cell.try_borrow() {
-            if state.bound() == Some(key) && state.filled_for == Some(key) {
-                run(Some(&state.set))
-            } else {
-                run(None)
+            match (state.tried.cached(tried), state.excluded.cached(excluded)) {
+                (Some(t), Some(e)) => run(Some(IdSets::from_parts(tried, excluded, t, e))),
+                _ => run(None),
             }
         } else {
             run(None)

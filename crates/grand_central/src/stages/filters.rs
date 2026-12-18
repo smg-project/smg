@@ -7,7 +7,7 @@ use crate::{
     document::spec::Needs,
     engine::{
         framework::Filter,
-        id_set::{with_id_set, IdSet, TRIED_LINEAR_LIMIT},
+        id_set::{needs_index, with_id_sets, IdSets},
         view::{Candidate, Constraints, LoadReportCutoff, LoadRow, Phase, RequestFacts, WorkerId},
     },
     load::signals::{SignalColumn, SignalSums, SignalTerm},
@@ -725,7 +725,7 @@ impl Filter for NotTried {
         if Self::names_none(facts, cx) {
             return;
         }
-        if facts.tried.len() + cx.excluded.len() > TRIED_LINEAR_LIMIT && kept.len() > 8 {
+        if needs_index(facts.tried, cx.excluded) && kept.len() > 8 {
             retain_not_tried(facts.tried, cx.excluded, candidates, kept);
             return;
         }
@@ -744,8 +744,9 @@ fn retain_not_tried(
     candidates: &[Candidate],
     kept: &mut Vec<u32>,
 ) {
-    with_id_set(tried, excluded, |ids| match ids {
-        Some(ids) => kept.retain(|&i| !ids.contains(candidates[i as usize].id)),
+    with_id_sets(tried, excluded, |ids| match ids {
+        Some(IdSets::One(set)) => kept.retain(|&i| !set.contains(candidates[i as usize].id)),
+        Some(ids) => kept.retain(|&i| !ids.contains(candidates[i as usize].id, tried, excluded)),
         None => kept.retain(|&i| {
             let id = candidates[i as usize].id;
             !tried.contains(&id) && !excluded.contains(&id)
@@ -862,10 +863,10 @@ impl RowTests {
         Self(self.0 & !Self::NOT_TRIED)
     }
 
-    /// Drops the linear tried check when an indexed [`IdSet`] is available;
+    /// Drops the linear tried check when indexed [`IdSets`] are available;
     /// leaves `self` unchanged when `tried` is `None`.
     #[inline(always)]
-    pub(crate) const fn for_tried(self, tried: Option<&IdSet>) -> Self {
+    pub(crate) const fn for_tried(self, tried: Option<IdSets<'_>>) -> Self {
         if tried.is_some() {
             self.without_tried()
         } else {
@@ -882,9 +883,10 @@ impl RowTests {
         facts: &RequestFacts<'_>,
         c: &Candidate,
         cx: &Constraints<'_>,
-        tried: Option<&IdSet>,
+        tried: Option<IdSets<'_>>,
     ) -> bool {
-        self.keeps(facts, c, cx) && tried.is_none_or(|ids| !ids.contains(c.id))
+        self.keeps(facts, c, cx)
+            && tried.is_none_or(|ids| !ids.contains(c.id, facts.tried, cx.excluded))
     }
 
     /// The test of a row's health bits the set leaves out, by its filter's
