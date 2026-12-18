@@ -9,10 +9,10 @@ use std::{
 
 use llm_multimodal::{
     error::TransformError,
-    types::RgbFrameRef,
+    types::{RgbFrameRef, VideoSamplingInfo},
     vision::{
         processor::{VideoClipOptions, VisionPreProcessor},
-        processors::NemotronOmniProcessor,
+        processors::nemotron_omni::{NemotronGeometry, NemotronOmniProcessor, VideoFrameSize},
     },
 };
 
@@ -175,6 +175,92 @@ fn hostile_and_mismatched_video_clips_refuse_without_buffer_or_weight_allocation
             bytes < 512,
             "{name}: refused clip allocated {bytes} B before returning error"
         );
+    }
+
+    // Wrapping declared sizes (`usize` wrap and `u32` wrap) across packed and
+    // reference layouts (Square, Patches keep_aspect=false/true), RGB & sampled.
+    let b509 = vec![0u8; 509];
+    let b175k = vec![0u8; 175_436];
+    let wrap_cases: [(&str, u32, u32, &[u8]); 3] = [
+        ("usize_wrap_509", 3_070_130_189, 2_002_818_875, &b509),
+        ("u32_wrap_0", 65_536, 65_536, &[]),
+        ("u32_wrap_175436", 37_838, 37_838, &b175k),
+    ];
+    let sampling_2 = VideoSamplingInfo {
+        frame_indices: vec![0, 1],
+        source_fps: 1.0,
+    };
+    let make_ref = |vfs: VideoFrameSize| {
+        NemotronOmniProcessor::reference(NemotronGeometry {
+            patch_size: 16,
+            downsample_ratio: 0.5,
+            image_size: 512,
+            use_thumbnail: true,
+            norm_mean: [0.48145466, 0.4578275, 0.40821073],
+            norm_std: [0.26862954, 0.26130258, 0.27577711],
+            dynamic: Some((1024, 13312)),
+            video_frame_size: vfs,
+            video_temporal_patch_size: 2,
+            max_num_tiles: 12,
+        })
+    };
+    let ref_procs = [
+        make_ref(VideoFrameSize::Square),
+        make_ref(VideoFrameSize::Patches {
+            patches: 1024,
+            keep_aspect: false,
+        }),
+        make_ref(VideoFrameSize::Patches {
+            patches: 1024,
+            keep_aspect: true,
+        }),
+    ];
+    for (name, w, h, data) in wrap_cases {
+        let frames = [
+            RgbFrameRef {
+                width: w,
+                height: h,
+                data,
+            },
+            RgbFrameRef {
+                width: w,
+                height: h,
+                data,
+            },
+        ];
+        for (entry, res, bytes) in [
+            {
+                let (r, b, _) = counted(|| proc.preprocess_video_rgb(&frames, &clip));
+                ("packed/rgb", r, b)
+            },
+            {
+                let (r, b, _) = counted(|| {
+                    proc.preprocess_video_rgb_sampled(&frames, &clip, Some(&sampling_2))
+                });
+                ("packed/sampled", r, b)
+            },
+        ] {
+            assert!(
+                matches!(res, Err(TransformError::ShapeError(_))),
+                "{name} {entry}: expected ShapeError, got {res:?}"
+            );
+            assert!(
+                bytes < 512,
+                "{name} {entry}: allocated {bytes} B before refusal"
+            );
+        }
+        for (i, rp) in ref_procs.iter().enumerate() {
+            let (res, bytes, _) =
+                counted(|| rp.preprocess_video_rgb_sampled(&frames, &clip, Some(&sampling_2)));
+            assert!(
+                matches!(res, Err(TransformError::ShapeError(_))),
+                "{name} ref[{i}]: expected ShapeError, got {res:?}"
+            );
+            assert!(
+                bytes < 512,
+                "{name} ref[{i}]: allocated {bytes} B before refusal"
+            );
+        }
     }
 }
 

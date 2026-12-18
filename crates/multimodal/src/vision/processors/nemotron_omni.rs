@@ -802,9 +802,14 @@ fn write_resized_f32_strip_scalar(
 /// Portable fallback for `avx2::write_resized_f32_strip_floats`: appends one
 /// `PATCH_SIZE`-row resized strip as normalized `f32` patch planes to `out`.
 fn write_resized_f32_strip_floats_scalar(strip: &[f32], cols: usize, out: &mut Vec<f32>) -> bool {
-    let out_w = cols * PATCH_SIZE;
+    let Some(out_w) = cols.checked_mul(PATCH_SIZE) else {
+        return false;
+    };
+    let Some(needed) = PATCH_SIZE.checked_mul(out_w) else {
+        return false;
+    };
     let (pixels, _) = strip.as_chunks::<3>();
-    if pixels.len() < PATCH_SIZE * out_w {
+    if pixels.len() < needed {
         return false;
     }
     let mean = CLIP_MEAN.map(|m| m as f32);
@@ -1221,9 +1226,14 @@ mod avx2 {
     /// straight into `out` and stages only green and blue in L1.
     #[target_feature(enable = "avx2")]
     fn write_resized_f32_strip_floats_avx2(strip: &[f32], cols: usize, out: &mut Vec<f32>) -> bool {
-        let out_w = cols * PATCH_SIZE;
+        let Some(out_w) = cols.checked_mul(PATCH_SIZE) else {
+            return false;
+        };
+        let Some(needed) = PATCH_SIZE.checked_mul(out_w) else {
+            return false;
+        };
         let (pixels, _) = strip.as_chunks::<3>();
-        let Some(pixels) = pixels.get(..PATCH_SIZE * out_w) else {
+        let Some(pixels) = pixels.get(..needed) else {
             return false;
         };
         let mut p_g = [[0.0_f32; PATCH_SIZE]; PATCH_SIZE];
@@ -1701,7 +1711,8 @@ impl NemotronOmniProcessor {
         if frames
             .len()
             .checked_mul(frame_len)
-            .is_none_or(|len| len.saturating_mul(size_of::<f32>()) > max_bytes)
+            .and_then(|len| len.checked_mul(size_of::<f32>()))
+            .is_none_or(|bytes| bytes > max_bytes)
         {
             return Err(TransformError::ShapeError(format!(
                 "a Nemotron-H Omni clip of {} frames of {frame_len} floats is past \
@@ -2053,7 +2064,42 @@ impl NemotronOmniProcessor {
             )));
         }
         let (out_h, out_w) = self.plan_video_size(first.width, first.height);
-        let mut pixels = clip_storage(frames.len(), 3 * out_w * out_h, max_bytes)?;
+        let frame_len = out_w
+            .checked_mul(out_h)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| {
+                TransformError::ShapeError(format!(
+                    "Nemotron-H Omni clip geometry {out_w}x{out_h} overflows"
+                ))
+            })?;
+        if frames
+            .len()
+            .checked_mul(frame_len)
+            .and_then(|len| len.checked_mul(size_of::<f32>()))
+            .is_none_or(|bytes| bytes > max_bytes)
+        {
+            return Err(TransformError::ShapeError(format!(
+                "a Nemotron-H Omni clip of {} frames of {frame_len} floats is past \
+                 {max_bytes} bytes (SMG_VIDEO_MAX_DECODED_BYTES)",
+                frames.len()
+            )));
+        }
+        for frame in frames {
+            if (frame.width, frame.height) != (first.width, first.height) {
+                return Err(TransformError::ShapeError(format!(
+                    "Nemotron video frames must share one size, got {}x{} and {}x{}",
+                    first.width, first.height, frame.width, frame.height
+                )));
+            }
+            let (fw, fh) = (frame.width as usize, frame.height as usize);
+            if fw.checked_mul(fh).and_then(|n| n.checked_mul(3)) != Some(frame.data.len()) {
+                return Err(TransformError::ShapeError(format!(
+                    "a {fw}x{fh} RGB frame needs {fw}*{fh}*3 bytes, got {}",
+                    frame.data.len()
+                )));
+            }
+        }
+        let mut pixels = clip_storage(frames.len(), frame_len, max_bytes)?;
         // The frames share one size, so one set of weights resizes them all.
         let (w, h) = (first.width, first.height);
         let weights = if (w as usize, h as usize) == (out_w, out_h) {
@@ -4703,6 +4749,50 @@ mod tests {
                     want.extend_from_slice(&one);
                 }
                 assert_eq!(got, want, "{w}x{h} dtype={dtype}");
+            }
+        }
+    }
+
+    /// Declared sizes whose `w * h * 3` product wraps `usize` or `u32` to the
+    /// slice length are refused with `ShapeError` in both debug and release.
+    #[test]
+    fn wrapping_declared_frame_sizes_are_refused_in_both_layouts() {
+        let packed = NemotronOmniProcessor::new();
+        let ref_proc = NemotronOmniProcessor::reference(packed.geometry.clone());
+        let clip = VideoClipOptions::sampled_at(1.0);
+        let sampling_2 = VideoSamplingInfo {
+            frame_indices: vec![0, 1],
+            source_fps: 1.0,
+        };
+        let b509 = vec![0u8; 509];
+        let b175k = vec![0u8; 175_436];
+        let cases: [(&str, u32, u32, &[u8]); 3] = [
+            ("usize_wrap_509", 3_070_130_189, 2_002_818_875, &b509),
+            ("u32_wrap_0", 65_536, 65_536, &[]),
+            ("u32_wrap_175436", 37_838, 37_838, &b175k),
+        ];
+        for (name, w, h, data) in cases {
+            let frames = [
+                RgbFrameRef {
+                    width: w,
+                    height: h,
+                    data,
+                },
+                RgbFrameRef {
+                    width: w,
+                    height: h,
+                    data,
+                },
+            ];
+            for res in [
+                packed.preprocess_video_rgb(&frames, &clip),
+                packed.preprocess_video_rgb_sampled(&frames, &clip, Some(&sampling_2)),
+                ref_proc.preprocess_video_rgb_sampled(&frames, &clip, Some(&sampling_2)),
+            ] {
+                assert!(
+                    matches!(res, Err(TransformError::ShapeError(_))),
+                    "{name}: expected ShapeError, got {res:?}"
+                );
             }
         }
     }
