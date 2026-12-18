@@ -5762,20 +5762,12 @@ mod tests {
     #[test]
     #[should_panic(expected = "f32 run length mismatch")]
     fn f32_patch_formula_write_run_refuses_mismatched_lengths() {
-        assert!(
-            std::arch::is_x86_feature_detected!("avx2"),
-            "f32 run length mismatch"
-        );
-        let (mean, std) = ([0.5_f64; 3], [0.5_f64; 3]);
-        let levels: [[[u8; 4]; 256]; 3] = std::array::from_fn(|ch| {
-            let inv = 1.0 / std[ch];
-            std::array::from_fn(|lv| {
-                let rescaled = (lv as f64 / 255.0) as f32;
-                let centred = (f64::from(rescaled) - mean[ch]) as f32;
-                ((f64::from(centred) * inv) as f32).to_le_bytes()
-            })
-        });
-        let formula = F32PatchFormula::reproducing(mean, std, &levels).unwrap();
+        // Built directly: the length check precedes any kernel, so no AVX2 is needed.
+        let formula = F32PatchFormula {
+            slope: [1.0; 3],
+            intercept: [0.0; 3],
+            pad: [[0; 4]; 3],
+        };
         let src = [0u8; 17];
         let mut dst = vec![0u8; (src.len() + 4) * 4];
         formula.write_run(&mut dst, &src, 0);
