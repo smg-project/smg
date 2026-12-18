@@ -497,15 +497,75 @@ fn holds_tool_results_alone(message: &Value) -> bool {
 /// puts those on one. The messages are read as the client sent them, before
 /// the marks come off: a content of marks alone is text to the API, so that
 /// message stays.
+///
+/// One stays while an assistant's tool results are still awaited
+/// (`awaited_tool_results`), and renders its empty system turn as the
+/// checkpoint's script does. DeepSeek's API refuses that shape (400, "An
+/// assistant message with 'tool_calls' must be followed by tool messages
+/// responding to each 'tool_call_id'", measured 2026-12-16 on
+/// deepseek-flash), so there is no API prompt to match. Dropped, the
+/// message would let the results on either side of it merge into one user
+/// turn, which the encoder sorts into call order. The gateway plans their
+/// images from `tool_results_in_call_order`, which ends a run of results at
+/// a system message, so an image would bind to another result.
 fn drop_empty_system_messages(messages: &mut Vec<Value>) {
-    messages.retain(|message| !is_empty_system(message));
+    if !messages.iter().any(is_empty_system) {
+        return;
+    }
+    let mut awaited = awaited_tool_results(messages).into_iter();
+    messages.retain(|message| {
+        let among_awaited_results = awaited.next().unwrap_or(false);
+        among_awaited_results || !is_empty_system(message)
+    });
+}
+
+/// Whether each message stands where an assistant's tool results are still
+/// awaited: after an assistant message with tool calls and before the last
+/// of its results. Its results are the ones the encoder sorts by its calls
+/// (`sort_tool_results_by_call_order`): every tool message up to the next
+/// assistant message with a list of calls, whatever id it answers and
+/// whatever messages stand between. Empty when no message stands there, as
+/// in every request DeepSeek's API accepts, whose results follow their
+/// calls directly: such a request allocates nothing here.
+fn awaited_tool_results(messages: &[Value]) -> Vec<bool> {
+    let mut awaited = Vec::new();
+    // The first place still waiting for a result: after the last assistant
+    // message with tool calls, then after its latest result.
+    let mut waiting_from = None;
+    for (index, message) in messages.iter().enumerate() {
+        match text(message, "role") {
+            "assistant" => {
+                if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+                    waiting_from = (!calls.is_empty()).then_some(index + 1);
+                }
+            }
+            "tool" => {
+                if let Some(from) = waiting_from {
+                    if from < index {
+                        awaited.resize(messages.len(), false);
+                        awaited[from..index].fill(true);
+                    }
+                    waiting_from = Some(index + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    awaited
 }
 
 /// Whether `message` is a system message with nothing to render: its
-/// content is `""`, no part or one empty text part, and it has no tools,
-/// response format or task of its own. Whitespace is text, and so are two
-/// empty parts, which join to a blank line. A task's token follows its
-/// message, so a message that names one stays.
+/// content is `""`, no part or one empty text part, and it has no content
+/// blocks, tools, response format or task of its own. Whitespace is text,
+/// and so are two empty parts, which join to a blank line. A task's token
+/// follows its message, so a message that names one stays.
+///
+/// Content blocks (a `content_blocks` list with a block in it) are the
+/// checkpoint encoder's own field, which DeepSeek's request conversion does
+/// not read. A message that has them stays and renders as that encoder
+/// renders it: the image pass fills a content that is no string from the
+/// blocks, as that encoder does for every role, and refuses an image block
+/// without a source (`process_image_messages`).
 fn is_empty_system(message: &Value) -> bool {
     text(message, "role") == "system"
         && match message.get("content") {
@@ -517,6 +577,10 @@ fn is_empty_system(message: &Value) -> bool {
             },
             _ => false,
         }
+        && !message
+            .get("content_blocks")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| !blocks.is_empty())
         && !has_tools(message)
         && !message.get("response_format").is_some_and(truthy)
         && !names_task(message)
@@ -2038,6 +2102,138 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A system message whose content is empty but whose content blocks are
+    /// not stays, and renders as the encoder rendered it before the drop:
+    /// the image pass fills its content from the blocks, as the checkpoint's
+    /// encoder does for every role, with a text block's text or an image
+    /// block's placeholder. An image block without a source is still
+    /// refused.
+    #[test]
+    fn a_system_message_with_content_blocks_stays_and_renders_them() {
+        let with_blocks =
+            |blocks: Value| json!({ "role": "system", "content": [], "content_blocks": blocks });
+        let text_block = with_blocks(json!([{ "type": "text", "text": "Be brief." }]));
+        let image_block = with_blocks(json!([
+            { "type": "image_url", "image_url": { "url": "http://x/1" } },
+        ]));
+        for (messages, expected) in [
+            (
+                vec![text_block.clone(), user("q")],
+                "<｜System｜>Be brief.<｜User｜>q",
+            ),
+            (
+                vec![user("q"), text_block, user("r")],
+                "<｜User｜>q<｜System｜>Be brief.<｜User｜>r",
+            ),
+            (
+                vec![image_block.clone(), user("q")],
+                "<｜System｜><｜deepseek_image｜><｜User｜>q",
+            ),
+            (
+                vec![user("q"), image_block, user("r")],
+                "<｜User｜>q<｜System｜><｜deepseek_image｜><｜User｜>r",
+            ),
+        ] {
+            let out = encode_messages(&messages, ThinkingMode::Chat, &params(None)).unwrap();
+            assert_eq!(
+                out,
+                format!("<｜begin▁of▁sentence｜>{expected}<｜Assistant｜></think>"),
+                "{messages:?}"
+            );
+        }
+        let no_source = with_blocks(json!([{ "type": "image" }]));
+        let err = encode_messages(&[no_source, user("q")], ThinkingMode::Chat, &params(None))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DsEncodingError::InvalidMessage { ref msg, .. }
+                    if msg == "Image block does not contain a valid source"
+            ),
+            "{err}"
+        );
+    }
+
+    /// An empty system message stays while an assistant's tool results are
+    /// still awaited: after its tool calls and before the last tool
+    /// message, whatever id that answers and whatever stands between.
+    /// DeepSeek's API refuses such a request, so there is no API prompt to
+    /// match, and the prompt is the one the encoder wrote before the drop,
+    /// byte for byte. Dropped, `[calls a and b, tool b, system "", tool a]`
+    /// would merge the two results and sort them into call order, where the
+    /// gateway's media plan reads the system message as the end of a run and
+    /// keeps the image of b first. After the last result the message is
+    /// dropped.
+    #[test]
+    fn an_empty_system_message_stays_while_tool_results_are_awaited() {
+        let shot = |name: &str| {
+            let url = format!("https://example.com/{name}.png");
+            json!([
+                { "type": "image_url", "image_url": { "url": url } },
+                { "type": "text", "text": format!("about-{name}") },
+            ])
+        };
+        let call = |id: &str| {
+            json!({
+                "id": id,
+                "type": "function",
+                "function": { "name": "shot", "arguments": "{}" },
+            })
+        };
+        let calls = json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [call("a"), call("b")],
+        });
+        let result = |id: &str, name: &str| {
+            json!({
+                "role": "tool",
+                "tool_call_id": id,
+                "content": shot(name),
+            })
+        };
+        let ask = user("take the screenshots");
+        let opening = "<｜begin▁of▁sentence｜><｜User｜>take the screenshots<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"shot\">\n\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"shot\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>";
+        for (messages, rest) in [
+            (
+                vec![ask.clone(), calls.clone(), result("b", "B"), system(""), result("a", "A")],
+                "<｜User｜><tool_result><｜deepseek_image｜>\n\nabout-B</tool_result><｜System｜><｜User｜><tool_result><｜deepseek_image｜>\n\nabout-A</tool_result><｜Assistant｜></think>",
+            ),
+            (
+                vec![ask.clone(), calls.clone(), system(""), result("b", "B"), result("a", "A")],
+                "<｜System｜><｜User｜><tool_result><｜deepseek_image｜>\n\nabout-A</tool_result>\n\n<tool_result><｜deepseek_image｜>\n\nabout-B</tool_result><｜Assistant｜></think>",
+            ),
+            (
+                vec![
+                    ask.clone(),
+                    calls.clone(),
+                    result("b", "B"),
+                    user("look again"),
+                    system(""),
+                    result("a", "A"),
+                ],
+                "<｜User｜><tool_result><｜deepseek_image｜>\n\nabout-B</tool_result>\n\nlook again<｜System｜><｜User｜><tool_result><｜deepseek_image｜>\n\nabout-A</tool_result><｜Assistant｜></think>",
+            ),
+            (
+                vec![ask.clone(), calls.clone(), result("b", "B"), system(""), result("x", "X")],
+                "<｜User｜><tool_result><｜deepseek_image｜>\n\nabout-B</tool_result><｜System｜><｜User｜><tool_result><｜deepseek_image｜>\n\nabout-X</tool_result><｜Assistant｜></think>",
+            ),
+        ] {
+            let out = encode_messages(&messages, ThinkingMode::Chat, &params(None)).unwrap();
+            assert_eq!(out, format!("{opening}{rest}"), "{messages:?}");
+        }
+        let answered = [ask, calls, result("b", "B"), result("a", "A")];
+        let mut then_empty = answered.to_vec();
+        then_empty.extend([system(""), user("next")]);
+        let mut then_user = answered.to_vec();
+        then_user.push(user("next"));
+        assert_eq!(
+            encode_messages(&then_empty, ThinkingMode::Chat, &params(None)).unwrap(),
+            encode_messages(&then_user, ThinkingMode::Chat, &params(None)).unwrap(),
+            "an empty system message after the last result is dropped"
+        );
     }
 
     fn developer(text: &str) -> Value {

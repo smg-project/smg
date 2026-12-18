@@ -879,6 +879,29 @@ fn a_plan_follows_the_tool_results_the_deepseek_v41_renderer_writes_in_call_orde
             ],
             vec!["B", "C"],
         ),
+        (
+            "an empty system message among the awaited results",
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                result("b", image("B")),
+                serde_json::json!({"role": "system", "content": ""}),
+                result("a", image("A")),
+            ],
+            vec!["B", "A"],
+        ),
+        (
+            "an empty system message after a user message among the awaited results",
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                result("b", image("B")),
+                serde_json::json!({"role": "user", "content": image("C")}),
+                serde_json::json!({"role": "system", "content": ""}),
+                result("a", image("A")),
+            ],
+            vec!["B", "C", "A"],
+        ),
     ];
     for (row, messages, images) in rows {
         for model in ["deepseek-ai/DeepSeek-V4.1-Flash-1214", "agent-7"] {
