@@ -1,6 +1,7 @@
 //! A test binary's downloads from the model hub: one at a time per process, a
 //! rate-limited answer waited out, a GET that broke below HTTP sent again, a cached file
-//! written whole or not at all. The tokenizer crate's tests carry the same file.
+//! written whole or not at all. The tokenizer crate's tests and the gateway's
+//! `routers::grpc::tokenizer_cache` carry the same file.
 
 use std::{
     fs,

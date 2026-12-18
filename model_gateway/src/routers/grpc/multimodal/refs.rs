@@ -377,8 +377,8 @@ fn encoder_takes_ref_handoff(worker: &dyn Worker) -> bool {
 /// `detail` applies only to image and video inputs): a regular worker, a compatible prefill/decode
 /// pair in the gRPC [`PdPairIndex`](crate::routers::common::pair_index::PdPairIndex), or an encode
 /// worker with a forwardable handoff feeding a compatible PD pair.
-/// Used when neither the router (`!router_serves`) nor every fleet worker can apply `detail`: then
-/// `detail` is kept (`detail_steered`) so selection steers to such a candidate.
+/// Used when neither the router (`!router_serves`) nor every fleet worker can apply `detail`: if
+/// such a candidate exists, `detail` is kept (`detail_steered`) so selection steers to it.
 fn fleet_has_any_detail_worker(
     components: &MultimodalComponents,
     registry: &WorkerRegistry,
@@ -639,15 +639,15 @@ pub(crate) fn resolve_mm_processing_for(
             let mut hints = plan_carries_hints(plan)?;
             hints.detail &= detail_relevant;
             let hinted = hints.any();
-            // Per-item hints and non-`auto` `detail` ride the references only to a fleet whose
+            // Per-item hints and non-`auto` `detail` ride the references to a fleet whose
             // media-processing workers all advertise the capability (`mm_item_hints` /
             // `mm_item_detail`, or `PreparedInput` for unhinted `detail`). Otherwise they stay on
             // the router (`hint_fallback` for sizing hints, `detail_fallback` for `detail`
             // alone), so older or engine-processor workers never silently drop `detail` or serve
             // media unsized. If the router cannot serve the plan either, sizing hints are refused;
-            // a detail-only request keeps `detail` when a capable worker/pair exists to steer to
-            // (`detail_steered`), else forwards without it (`detail_dropped`). Requests pinned to
-            // SGLang also stay on the router when it can serve them.
+            // a detail-only request keeps `detail` when a mixed fleet has a capable worker/pair to
+            // steer to (`detail_steered`), else forwards without it (`detail_dropped`). Requests
+            // pinned to SGLang also stay on the router when it can serve them.
             let pin = media_refs_pipeline_pin(plan, placeholders);
             if hinted
                 && (pins_sglang

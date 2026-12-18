@@ -227,8 +227,9 @@ static ASKED_VARIANTS: LazyLock<RwLock<AskedVariants>> =
 /// Keyed by the shared table's address, which is the process's own, and the ask.
 type AskedVariants = FxHashMap<(usize, Ask), AskedVariant>;
 
-/// Variants kept before the map starts over; the tables of the models a gateway runs stay under
-/// it, and tables built per worker cannot grow the map without bound.
+/// Variants kept before the map starts over: tables come to a few hundred, each with up to three
+/// asks, one more for a parse route and four for a forced call; the tables of the models a
+/// gateway runs stay under it, and tables built per worker cannot grow the map without bound.
 const ASKED_VARIANTS_KEPT: usize = 1024;
 
 /// One kept variant and the shared table it was made of, held so the address the entry is keyed
@@ -703,9 +704,9 @@ impl Reader {
     /// without it: an output cut behind a name holds no call there. The engine stays as built
     /// under a choice that drops a call (`none`, a named function, an allowed list, and a
     /// `required` list, which drops a call to a function the request does not declare) and where
-    /// only the first call is taken ([`Self::first_call_only`]): a call that ends before its
-    /// arguments is no call there and its bytes stay content, which a call dropped at its name
-    /// would take with it.
+    /// only the first call is taken ([`Self::first_call_only`], called before this): a call that
+    /// ends before its arguments is no call there and its bytes stay content, which a call
+    /// dropped at its name would take with it.
     pub(crate) fn starts_calls_at_name(mut self) -> Self {
         if self.forbidden.forbids == Forbids::Nothing && !self.first_call_only {
             self.engine = self.engine.starts_calls_at_name();

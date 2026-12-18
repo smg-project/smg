@@ -160,9 +160,9 @@ impl TonicStatusExt for tonic::Status {
                 WorkerMediaFault::Transient => StatusCode::BAD_GATEWAY,
             };
         }
-        // Before the code match: tonic can map HTTP/2 faults to apparent rate limits or worker
-        // errors and socket failures to UNKNOWN (see `is_transport_failure`); the breaker must
-        // sample a 502 so the retry layer can try another worker.
+        // Before the code match, so the breaker samples a 502 and the retry layer can try another
+        // worker: tonic can map HTTP/2 faults to apparent rate limits or worker errors and socket
+        // failures to UNKNOWN (see `is_transport_failure`).
         if is_transport_failure(self) {
             return StatusCode::BAD_GATEWAY;
         }

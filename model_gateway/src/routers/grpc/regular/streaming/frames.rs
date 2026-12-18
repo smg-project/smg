@@ -18,7 +18,8 @@ use crate::routers::grpc::{proto_wrapper::ProtoOutputLogProbs, spec::ChatRespons
 
 /// The frame buffer as serde's sink: every write is one `extend_from_slice`. The `bytes` writer
 /// adapter slices each write to the buffer's remaining room, which costs length bookkeeping on
-/// every JSON token and turns one-byte constant tokens into libc calls.
+/// every JSON token and turns one-byte constant tokens into libc calls: about 7 % of a
+/// 128-delta stream request's user instructions.
 pub(super) struct FrameSink<'a>(pub(super) &'a mut BytesMut);
 
 impl io::Write for FrameSink<'_> {
@@ -55,8 +56,8 @@ pub(super) const CHUNK_FLUSH_BYTES: usize = 16 * 1024;
 pub(super) const FRAME_ROOM: usize = 2 * CHUNK_FLUSH_BYTES;
 
 /// Unsent bytes at which a burst's frame takes [`CHAT_BURST_ROOM`], on the chat and Messages
-/// streams (`StreamingProcessor::take_burst_room`): an eighth of a frame, so a paced engine's
-/// one-event frames stay under it and keep their room.
+/// streams (`StreamingProcessor::take_burst_room`): an eighth of a frame, half the stream's
+/// first room, so a paced engine's one-event frames stay under it and keep their room.
 pub(super) const CHAT_BURST_MARK: usize = CHUNK_FLUSH_BYTES / 8;
 
 /// The room the chat and Messages loops' frame buffer takes once a burst's unsent bytes reach
@@ -168,8 +169,10 @@ impl ChatChunkFrame {
     /// the index, the text and each entry's token and logprob. Entries are written straight from
     /// the view: each token is decoded once (through `decode`, the conversion's own), its byte
     /// list is written in decimal from that text, and the candidates are cut to `requested`
-    /// before any is decoded. Same bytes as [`Self::write_chunk`] for the converted view (pinned
-    /// by test).
+    /// before any is decoded. Walking the converted struct instead costs its construction, an
+    /// escape scan, three writes per key and serde's dispatch per byte of the lists: about a
+    /// quarter of a logprobs stream request's user instructions. Same bytes as
+    /// [`Self::write_chunk`] for the converted view (pinned by test).
     #[expect(
         clippy::too_many_arguments,
         reason = "the delta writer's inputs plus the logprobs view, its cut and its decode, not state"
@@ -472,8 +475,9 @@ impl CompletionChunkFrame {
 
     /// Append the choice's JSON object to `buffer`: the bytes serde writes for the struct, keys
     /// and brackets as literals, values through the calls serde makes for them (text escaped,
-    /// index in decimal, logprobs and finish reason where present, `null` where absent). Pinned
-    /// against the serialized struct by `tests::chunk_frames_write_the_bytes_of_the_whole_structs`.
+    /// index in decimal, logprobs and finish reason where present, `null` where absent). Walking
+    /// the struct costs an escape scan and three writes per key on every chunk. Pinned against
+    /// the serialized struct by `tests::chunk_frames_write_the_bytes_of_the_whole_structs`.
     fn write_choice(
         buffer: &mut BytesMut,
         choice: &CompletionStreamChoice,
