@@ -34,9 +34,8 @@ pub struct Target {
     pub pair: Option<Pair>,
 }
 
-/// The decode side, indexed in the host's decode slice. The host arranges
-/// the rendezvous at dispatch. As for [`Target`], start from the default
-/// or [`Pair::of`] and end external patterns with `..`.
+/// The decode side, indexed in the host's decode slice. The host arranges the rendezvous
+/// at dispatch. Build it as for [`Target`], from the default or [`Pair::of`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Pair {
@@ -219,11 +218,10 @@ impl Targets {
         self.placing
     }
 
-    /// Only `InProcess` marks a booking on admission load limits, after issue.
-    /// The flag lives on the pick alone. The limits use the lease to end the booking.
-    /// An untold pick takes the flag too. Its dispatch bypasses the send count,
-    /// so admission counts it via `Admitted::dispatched_untold`. Returns false
-    /// if already booked.
+    /// Only `InProcess` marks a booking on admission load limits, after issue. The flag lives
+    /// on the pick alone; the limits use the lease to end the booking. An untold pick takes
+    /// it too: its dispatch bypasses the send count, so admission counts it via
+    /// `Admitted::dispatched_untold`. Returns false if already booked.
     #[cfg(feature = "in-process")]
     pub(crate) fn book(&mut self) -> bool {
         let booked = match self.placing {
@@ -278,13 +276,12 @@ impl Targets {
         }
     }
 
-    /// Pair the fresh decode list with `prefill` in order. The sides decide
-    /// independently, so a sessions rule may place just one. Each pair takes
-    /// the list's placement and the binding's `canary` choice for that decision.
-    /// Only the first takes `decode` ([`Pair::decode_verdict`]).
-    /// The list takes the prefill's `placed` and drops decode overlap so
-    /// `InProcess` can record prefill overlap. As with [`Self::clear`], accessors
-    /// must ignore untouched entries beyond the count.
+    /// Pair the fresh decode list with `prefill` in order. The sides decide independently, so
+    /// a sessions rule may place just one: each pair takes the list's placement and the
+    /// binding's `canary` choice, and only the first takes `decode` ([`Pair::decode_verdict`]).
+    /// The list takes the prefill's `placed` and drops decode overlap so `InProcess` can
+    /// record prefill overlap. As with [`Self::clear`], accessors must ignore untouched
+    /// entries beyond the count.
     pub(crate) fn pair_under(
         &mut self,
         prefill: &Target,
@@ -461,7 +458,6 @@ pub enum LiftedVeto {
     Liveness,
 }
 
-/// Shared wire mapping for all trace writers.
 #[cfg(feature = "controller")]
 impl From<LiftedVeto> for proto::LiftedVeto {
     fn from(mark: LiftedVeto) -> Self {
@@ -590,8 +586,7 @@ pub enum OverlapSource {
 /// The host records the share in its cache series except for a placement map.
 /// To fit `of` in 16 bits, both counts shift right together, preserving the
 /// share to within one part in 32,768. See [`Pick::overlap`] for coverage.
-/// Outside the crate, set fields on [`Self::NONE`] or `Overlap::default()`
-/// and end patterns with `..` to allow new fields.
+/// Build it as for [`Target`], from [`Self::NONE`] or `Overlap::default()`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Overlap {
@@ -682,7 +677,6 @@ impl Overlap {
         Self::halved(head, of, OverlapSource::Map, false)
     }
 
-    /// Use the same shift for both counts in every unit (see [`Overlap`]).
     fn halved(held: u32, of: u32, source: OverlapSource, margin_held: bool) -> Self {
         let shift = (u32::BITS - of.leading_zeros()).saturating_sub(u16::BITS);
         Self {
@@ -797,7 +791,7 @@ impl DecodePlacing {
     }
 
     /// The controller restores the first decision's canary choice from its
-    /// lease file for a held decode. A false argument leaves the byte unchanged.
+    /// lease file for a held decode.
     #[cfg(feature = "controller")]
     #[must_use]
     pub(crate) const fn decided_under(self, canary: bool) -> Self {
@@ -813,8 +807,7 @@ impl DecodePlacing {
 /// For every keyed request, even without a rule, also copy the session from
 /// [`crate::engine::RequestFacts::session`]. Only the verdict determines
 /// whether commit moves a pin.
-/// Outside the crate, set fields on `Pick::default()` and end patterns with
-/// `..` to allow new fields.
+/// Build it as for [`Target`], from `Pick::default()`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct Pick {
@@ -865,16 +858,15 @@ impl Pick {
         }
     }
 
-    /// Whether [`RulePlaced::Untold`] applies to the single or prefill.
-    /// `lease_events::stages_hear` uses this for lease events, prompt tracking
-    /// and controller lease filing. See [`Self::decode_untold`] for the other side.
+    /// Whether [`RulePlaced::Untold`] applies to the single or prefill, as read by
+    /// `lease_events::stages_hear`. See [`Self::decode_untold`] for the other side.
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) const fn untold(&self) -> bool {
         self.targets.placing as u8 & Placing::UNTOLD != 0
     }
 
-    /// Read the shared decode placement from the first pair. If the first target
-    /// has no pair, use [`Self::untold`].
+    /// Whether the decode placement shared by all pairs, read from the first, is untold;
+    /// [`Self::untold`] without a pair.
     #[cfg(any(test, feature = "in-process"))]
     #[inline]
     pub(crate) fn decode_untold(&self) -> bool {
@@ -1109,10 +1101,9 @@ pub const ADMISSION_CLOSED: &str = "admission-closed";
 /// Report a `FlowLimit` here as a rate limit with [`Shed::retry_after_secs`].
 pub const ADMISSION_LIMIT: &str = "admission-limit";
 
-/// `Saturated` when a `can_preempt` arrival evicts a `preemptible` request without
-/// requeue. Before the first byte, `Preemptible::preempted` normally returns a ticket.
-/// Evictions after that byte or of controller placements end in refusal.
-/// Report preemption with the retry hint.
+/// `Saturated` when a `can_preempt` arrival evicts a `preemptible` request without requeue.
+/// Before the first byte `Preemptible::preempted` normally returns a ticket; evictions after
+/// it or of controller placements end in refusal. Report with the retry hint.
 pub const ADMISSION_PREEMPTED: &str = "admission-preempted";
 
 /// `PolicyDeclined` in process or via a controller if `override: allowed` but the binding
