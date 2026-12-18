@@ -3,8 +3,8 @@
 //!
 //! - Admission gate: a drain closes it; a readiness hold (the lifecycle owner's planned
 //!   warm-up before SERVING) closes it to every request but the warm-up's own.
-//! - A cancellation names its cause ([`CancelReason`]): an abort ends a stream as a
-//!   completion, a shutdown under an open request ends it as a failure.
+//! - A cancellation names its cause ([`CancelReason`]), so a stream can end an abort as a
+//!   completion and a shutdown under an open request as a failure.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -85,8 +85,8 @@ pub(crate) struct RequestRegistry {
 }
 
 /// Keeps a request's registry entry for the stream's lifetime. Dropping it removes the
-/// entry unless an abort already did and the id was re-registered since (the generation
-/// tells these apart).
+/// entry unless an abort already did (if the id was re-registered since, the generation
+/// tells the new entry apart).
 pub(crate) struct Registration {
     registry: Arc<RequestRegistry>,
     request_id: Arc<str>,
