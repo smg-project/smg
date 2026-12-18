@@ -6,7 +6,7 @@ SGLang installed (see grpc_servicer/tests/test_sglang_get_loads.py).
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any
 
 from smg_grpc_proto import sglang_scheduler_pb2
@@ -173,3 +173,31 @@ def load_record(
         if chosen is None:
             return None
     return engine_load_from(convert_loads_to_protobuf(chosen), queued_token_work=True)
+
+
+def load_record_lookup(
+    snapshots: Iterable[LoadSnapshot],
+    *,
+    dp_rank_count: int | None = None,
+) -> Callable[[int | None], common_pb2.EngineLoad | None]:
+    """Index one snapshot read by ``dp_rank`` for O(1) per-rank lookup."""
+    by_rank: dict[int, LoadSnapshot] = {}
+    lowest_rank: int | None = None
+    for snapshot in snapshots:
+        rank = snapshot.dp_rank
+        if rank not in by_rank:
+            by_rank[rank] = snapshot
+            if lowest_rank is None or rank < lowest_rank:
+                lowest_rank = rank
+
+    def lookup(dp_rank: int | None) -> common_pb2.EngineLoad | None:
+        key = lowest_rank if dp_rank is None else dp_rank
+        chosen = by_rank.get(key) if key is not None else None
+        if chosen is None:
+            return None
+        record = engine_load_from(convert_loads_to_protobuf(chosen), queued_token_work=True)
+        if dp_rank_count is not None and "dp_rank_count" in record.DESCRIPTOR.fields_by_name:
+            record.dp_rank_count = dp_rank_count
+        return record
+
+    return lookup

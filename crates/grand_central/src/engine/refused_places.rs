@@ -6,7 +6,7 @@ const BLOCK: usize = 1 << BLOCK_BITS;
 /// Lock-free atomic bitmap of refused positions in one ordered worker list,
 /// with a 512-place Fenwick index for bounded-time open-rank lookup.
 #[derive(Debug)]
-pub(crate) struct RefusedSet {
+pub struct RefusedSet {
     words: Box<[AtomicU64]>,
     places: u32,
     count: AtomicU32,
@@ -40,6 +40,7 @@ impl RefusedSet {
             return false;
         }
         let (word, bit) = (&self.words[place / 64], 1 << (place % 64));
+        // AcqRel orders this flip against prior transitions on the word and caller state.
         let previous = if refused {
             word.fetch_or(bit, Ordering::AcqRel)
         } else {
@@ -53,6 +54,7 @@ impl RefusedSet {
             let counts = &self.words[(self.places as usize).div_ceil(64)..];
             let mut block = place / BLOCK;
             // Fenwick counts for complete 512-place blocks follow the bit words.
+            // Release publishes the bit flip before readers observe the updated counts.
             while let Some(count) = counts.get(block) {
                 count.fetch_add(delta, Ordering::Release);
                 block |= block + 1;
@@ -127,3 +129,7 @@ fn nth_set_bit(mut word: u64, mut rank: u32) -> usize {
     }
     at
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/engine/refused_places/tests.rs"]
+mod tests;

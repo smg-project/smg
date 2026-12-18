@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::unplaced::GivenUp;
 use super::InProcess;
 use crate::engine::{
-    framework::{render_hosts, render_spec},
+    framework::{render_hosts, render_session_table_full, render_spec},
     Engine,
 };
 #[cfg(feature = "follower")]
@@ -188,6 +188,7 @@ impl InProcess {
     pub fn render_series(&self, out: &mut String) {
         self.render_admissions(out);
         self.render_hosts(out);
+        self.render_sessions(out);
         let generation = self.in_force().spec.generation();
         let applies = &self.spec_applies;
         let applied = applies.applied.load(Ordering::Relaxed);
@@ -230,6 +231,11 @@ impl InProcess {
         let admitted = document.spec.engine().admitted();
         let waited = admitted.map_or(0, |admitted| admitted.waited_micros());
         render_hosts(self.hosts_stated(), waited, out);
+    }
+
+    /// Keyed decisions a full session table turned away; starts at zero and survives spec changes.
+    pub(crate) fn render_sessions(&self, out: &mut String) {
+        render_session_table_full(self.sessions.turned_away(), out);
     }
 }
 

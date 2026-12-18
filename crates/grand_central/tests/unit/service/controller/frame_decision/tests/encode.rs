@@ -438,7 +438,8 @@ fn a_served_encode_requests_side_shadows_are_counted_behind_its_filing_and_a_she
         store.deciding(|world| {
             let decided = decide_encode(&store, world, &objects, &taken, &mut frames, &loads, &own);
             let (decision, booked) = decided.expect("the engine decides");
-            let filed = term.map(|term| issue_pair(&store, world, &taken, term, &decision, booked));
+            let filed = term
+                .map(|term| issue_pair(&store, world, &objects, &taken, term, &decision, booked));
             (decision, filed)
         })
     };
@@ -480,7 +481,7 @@ fn a_decode_call_behind_an_encode_request_counts_its_decode_shadow() {
     let filed = store.deciding(|world| {
         let decided = decide_encode(&store, world, &objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
-        issue_pair(&store, world, &taken, 1, &decision, booked)
+        issue_pair(&store, world, &objects, &taken, 1, &decision, booked)
     });
     let (prefill, _) = filed.expect("the store's own term").expect("a pick");
     let first = [[1, 0, 0, 0], [1, 0, 0, 0], [0; 4]];
@@ -536,7 +537,7 @@ fn a_served_encode_request_beside_a_match_asks_the_shadows_of_its_frames_binding
                 let decided =
                     decide_encode(&store, world, &objects, &taken, &mut frames, &loads, &own);
                 let (decision, booked) = decided.expect("the engine decides");
-                issue_pair(&store, world, &taken, 1, &decision, booked)
+                issue_pair(&store, world, &objects, &taken, 1, &decision, booked)
             });
             let (prefill, _) = filed.expect("the store's own term").expect("a pick");
             let sent = Dispatch {
