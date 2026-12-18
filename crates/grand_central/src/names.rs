@@ -7,6 +7,9 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
+#[cfg(feature = "in-process")]
+use crate::{document::spec::PRESETS, engine::decision::CONTROLLER};
+
 /// `name` as a string that lives as long as the process. A trace, a shed
 /// and a metric's label carry `&'static str` names, and a name read from a
 /// document is not one: it is kept here, one allocation a distinct name
@@ -24,6 +27,127 @@ pub(crate) fn intern(name: &str) -> &'static str {
     let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
     guard.insert(leaked);
     leaked
+}
+
+/// Maximum distinct custom profile labels retained for the life of the process.
+#[cfg(feature = "in-process")]
+pub(crate) const MAX_INTERNED_PROFILES: usize = 1024;
+
+#[cfg(feature = "in-process")]
+const MAX_PROFILE_LABEL_BYTES: usize = 256;
+
+/// Fallback label when custom profile names exceed [`MAX_INTERNED_PROFILES`] or the
+/// 256-byte limit. Overflow shares this label with any profile literally named `other`.
+#[cfg(feature = "in-process")]
+pub(crate) const PROFILE_OTHER: &str = "other";
+
+#[cfg(feature = "in-process")]
+static PROFILE_NAMES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+
+#[cfg(feature = "in-process")]
+fn known_profile_label(name: &str) -> Option<&'static str> {
+    match name {
+        "" => Some(""),
+        CONTROLLER => Some(CONTROLLER),
+        "encode" => Some("encode"),
+        "prefill" => Some("prefill"),
+        "decode" => Some("decode"),
+        PROFILE_OTHER => Some(PROFILE_OTHER),
+        _ => PRESETS.into_iter().find(|preset| *preset == name),
+    }
+}
+
+/// Summary of custom profile labels that collapsed to [`PROFILE_OTHER`] during one
+/// top-level spec load, logged once after the load instead of per lookup under lock.
+#[cfg(feature = "in-process")]
+#[derive(Default)]
+pub(crate) struct ProfileCollapses {
+    seen: HashSet<usize>,
+    example_prefix: String,
+    example_bytes: usize,
+    interned: usize,
+    cap: usize,
+}
+
+#[cfg(feature = "in-process")]
+impl ProfileCollapses {
+    fn record(&mut self, at: usize, name: &str, interned: usize, cap: usize) {
+        if self.seen.insert(at) && self.seen.len() == 1 {
+            self.example_prefix
+                .push_str(&name[..name.floor_char_boundary(64)]);
+            self.example_bytes = name.len();
+        }
+        self.interned = interned;
+        self.cap = cap;
+    }
+
+    pub(crate) fn warn(self, generation: u64) {
+        if self.seen.is_empty() {
+            return;
+        }
+        tracing::warn!(
+            generation,
+            collapsed = self.seen.len(),
+            example_prefix = %self.example_prefix,
+            example_bytes = self.example_bytes,
+            interned = self.interned,
+            cap = self.cap,
+            max_bytes = MAX_PROFILE_LABEL_BYTES,
+            fallback = PROFILE_OTHER,
+            "profile labels collapsed to fallback"
+        );
+    }
+}
+
+#[cfg(feature = "in-process")]
+fn lookup_profile(name: &str) -> (&'static str, Option<(usize, usize)>) {
+    #[cfg(test)]
+    if let Some(found) = tests::intern_test_profile(name) {
+        return found;
+    }
+    let names = PROFILE_NAMES.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = names.lock().unwrap_or_else(PoisonError::into_inner);
+    intern_profile_among(&mut guard, name, MAX_INTERNED_PROFILES)
+}
+
+/// `name` as a `&'static str` profile label: built-in presets and side names return static
+/// literals without taking a slot, custom names up to 256 bytes are interned up to
+/// [`MAX_INTERNED_PROFILES`] per process, and overflow or oversized names collapse to
+/// [`PROFILE_OTHER`] (sharing that label with a profile literally named `other`).
+#[cfg(feature = "in-process")]
+pub(crate) fn intern_profile(
+    name: &str,
+    at: usize,
+    collapses: &mut ProfileCollapses,
+) -> &'static str {
+    if let Some(known) = known_profile_label(name) {
+        return known;
+    }
+    let (label, collapsed) = lookup_profile(name);
+    if let Some((interned, cap)) = collapsed {
+        collapses.record(at, name, interned, cap);
+    }
+    label
+}
+
+#[cfg(feature = "in-process")]
+fn intern_profile_among(
+    names: &mut HashSet<&'static str>,
+    name: &str,
+    cap: usize,
+) -> (&'static str, Option<(usize, usize)>) {
+    if let Some(known) = known_profile_label(name) {
+        return (known, None);
+    }
+    if let Some(&known) = names.get(name) {
+        return (known, None);
+    }
+    if name.len() > MAX_PROFILE_LABEL_BYTES || names.len() >= cap {
+        return (PROFILE_OTHER, Some((names.len(), cap)));
+    }
+    let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    names.insert(leaked);
+    (leaked, None)
 }
 
 /// The number of `name` among the names numbered in this process, from

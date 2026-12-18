@@ -1764,6 +1764,68 @@ mod worker_loads {
     }
 
     #[test]
+    fn excluded_ranks_export_nothing_and_do_not_add_to_a_rollup() {
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let gateway = "http://gateway:1";
+        registry
+            .register(worker(gateway, WorkerType::Regular, &["m"]))
+            .expect("gateway registration");
+        let (publish, loads) = watch::channel(Arc::new(LoadSnapshot::default()));
+        let metrics = Metrics::new();
+        metrics.worker_loads(Arc::clone(&registry), loads);
+
+        let row = |name: &str,
+                   dp_rank: i32,
+                   running: i32,
+                   waiting: i32,
+                   token_usage: f64,
+                   cache_hit_rate: f64,
+                   max_total_num_tokens: i32,
+                   excluded: bool| SchedulerLoadSnapshot {
+            worker: Some(format!("http://{name}:1")),
+            dp_rank,
+            num_running_reqs: running,
+            num_waiting_reqs: waiting,
+            token_usage,
+            cache_hit_rate,
+            max_total_num_tokens,
+            verdict_excluded: excluded,
+            ..Default::default()
+        };
+        let partial = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                row("a", 0, 5, 2, 0.25, 0.5, 1000, false),
+                row("b", 0, 7, 3, 0.9, 1.0, 0, true),
+                row("c", 1, 9, 4, 0.8, 0.75, 2000, true),
+            ],
+            ..Default::default()
+        };
+        publish.send_replace(snapshot(&registry, vec![(gateway.to_owned(), partial)]));
+        let mut expected = Vec::from(rank_series(gateway, "m", 0, 5, 2, 0.25, 0.5));
+        expected.push(format!(
+            r#"smg_engine_kv_capacity_tokens{{worker="{gateway}",model="m",dp_rank="0",role="null"}} 1000"#
+        ));
+        expected.push(r#"smg_workers_overloaded{model="m"} 0"#.to_owned());
+        expected.sort_unstable();
+        assert_eq!(samples(&scrape(&metrics)), expected);
+
+        let all_excluded = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![row("a", 0, 5, 2, 0.25, 0.5, 1000, true)],
+            ..Default::default()
+        };
+        publish.send_replace(snapshot(
+            &registry,
+            vec![(gateway.to_owned(), all_excluded)],
+        ));
+        assert_eq!(
+            samples(&scrape(&metrics)),
+            [r#"smg_workers_overloaded{model="m"} 0"#]
+        );
+    }
+
+    #[test]
     fn the_three_gauges_share_the_gateway_model_limit() {
         use std::{env, process::Command};
 

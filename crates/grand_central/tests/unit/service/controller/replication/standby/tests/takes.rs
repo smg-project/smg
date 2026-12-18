@@ -376,7 +376,7 @@ fn takes_after_equal_stamps(
     a.step_down(Some(a_floor), t0).expect("a's term floor");
     // Both candidates see the same timestamp ahead of their clocks.
     write(&lease, "", 1, u64::MAX / 2);
-    next.tick_with_readiness(t0, false, |_| true)
+    next.tick_with_readiness(t0, false, |_, _| true)
         .expect("a look");
     a.tick(t0).expect("a takes the lease");
     let (term, first) = take_of(&lease);
