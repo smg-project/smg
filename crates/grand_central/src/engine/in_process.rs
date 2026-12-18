@@ -2485,9 +2485,7 @@ impl Loaded<'_, '_> {
         let live = super::records::Live::of_front(engine, &self.clock, now, loads, None)
             .turning(&members.rotation.0);
         facts.now_micros = live.now_micros();
-        let drawn = rows >= 2
-            && !records.has_ranks()
-            && records.stands(workers, smg_worker::runtime::published_word());
+        let drawn = rows >= 2 && !records.has_ranks() && records.stands();
         if drawn {
             let target =
                 super::records::pick_drawn(engine, records, profile, workers, &live, facts);
@@ -3059,9 +3057,7 @@ fn resting(members: &PoolMembers, places: usize) -> Option<&PoolRecords> {
     if records.fixed().len() != workers.len() {
         return None;
     }
-    records
-        .stands(workers, smg_worker::runtime::published_word())
-        .then_some(records)
+    records.stands().then_some(records)
 }
 
 /// Comparing positions for a cached key costs about four row folds. Fold small sets even for

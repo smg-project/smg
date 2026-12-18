@@ -572,7 +572,7 @@ fn the_list_says_which_retries_take_the_form_for_one() {
         if moved {
             assert!(workers[0].set_overloaded(true));
         }
-        let said = pool.turns_a_retry(rotation.engine(), &workers, cx);
+        let said = pool.turns_a_retry(rotation.engine(), cx);
         assert_eq!(said, turns, "{size} workers, a worker moved: {moved}");
     }
     let others = [
@@ -584,7 +584,7 @@ fn the_list_says_which_retries_take_the_form_for_one() {
         for size in [under, DRAW_FROM, 4 * DRAW_FROM] {
             let workers = fleet(size);
             let pool = PoolRecords::new(&workers, other, &clock);
-            let said = pool.turns_a_retry(other.engine(), &workers, &free);
+            let said = pool.turns_a_retry(other.engine(), &free);
             assert!(!said, "{size} workers");
         }
     }
