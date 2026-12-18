@@ -93,6 +93,7 @@ impl From<&sglang_proto::SchedulerLoad> for common::EngineLoad {
         Self {
             values: load.values.clone(),
             prefill_throughput: load.prefill_throughput,
+            active_token_usage: load.active_token_usage,
             cache_hit_rate: Some(load.cache_hit_rate),
             num_used_tokens: Some(load.num_used_tokens),
             max_total_num_tokens: Some(load.max_total_num_tokens),
@@ -416,6 +417,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sglang_idle_override_survives_both_wires() {
+        for active in [None, Some(0.0)] {
+            let mut wire = sglang_proto::SchedulerLoad {
+                token_usage: 0.95,
+                ..Default::default()
+            }
+            .encode_to_vec();
+            if let Some(value) = active {
+                // Field 19, fixed64. Old producers omit this field.
+                wire.extend_from_slice(&[0x99, 0x01]);
+                wire.extend_from_slice(&f64::to_le_bytes(value));
+            }
+            let load = sglang_proto::SchedulerLoad::decode(wire.as_slice()).unwrap();
+            let polled = SchedulerLoadSnapshot::from(load.clone());
+            let mut record = common::EngineLoad::from(&load);
+            core_only(&mut record);
+            let pushed = SchedulerLoadSnapshot::from(&record);
+            assert_eq!(
+                [polled.active_token_usage, pushed.active_token_usage],
+                [active; 2]
+            );
+            for row in [polled, pushed] {
+                assert_eq!(row.token_usage, 0.95);
+                assert_eq!(
+                    row.active_token_usage.unwrap_or(row.token_usage),
+                    active.unwrap_or(0.95)
+                );
+            }
+        }
+    }
+
     /// A SGLang rank with every section set, as the Python servicer reports
     /// one. `utilization`, `num_total_reqs` and the queued token-work are
     /// what the record derives (KV usage, the sum, the servicer's own), so
@@ -430,6 +463,7 @@ mod tests {
             num_used_tokens: 12_000,
             max_total_num_tokens: 64_000,
             token_usage: 0.1875,
+            active_token_usage: None,
             gen_throughput: 1_500.5,
             cache_hit_rate: 0.42,
             utilization: 0.1875,

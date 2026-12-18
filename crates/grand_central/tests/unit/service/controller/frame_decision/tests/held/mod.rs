@@ -254,7 +254,7 @@ fn filed(
     store.deciding(|world| {
         let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
-        issue(store, world, &taken, term, &decision, booked)
+        issue(store, world, objects, &taken, term, &decision, booked)
     })
 }
 
@@ -370,7 +370,7 @@ fn a_seed_that_reads_as_a_leases_number_keeps_its_own_booking() {
     lifecycle::released(store, &hand, &a_released(lease.id.0)).expect("the frame reads");
     assert_eq!(booked_on(store), (vec![1.0], 1), "the lease's own part");
 
-    let seeded = store.deciding(|world| issue(store, world, &taken, 1, &kept, booked));
+    let seeded = store.deciding(|world| issue(store, world, objects, &taken, 1, &kept, booked));
     let seeded = seeded.expect("the store files the lease").expect("a pick");
     assert_eq!(booked_on(store), (vec![1.0], 1), "moved under its lease");
     lifecycle::released(store, &hand, &a_released(seeded.id.0)).expect("the frame reads");

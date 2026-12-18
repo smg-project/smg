@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     document::spec::tests::{doc, spec_with_binding, spec_with_rule},
-    engine::view::Phase,
+    engine::{sticky_sessions::SessionSides, view::Phase},
 };
 
 /// An `epd` request's prefill and decode are recorded as a pair. The sessions rule skips encode.

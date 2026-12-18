@@ -551,7 +551,14 @@ async fn a_spec_that_leads_to_what_an_earlier_run_saw_is_copied_whole() {
     symlink(dir.join(SEEN_FILE), &source).unwrap();
     let only = cell::load(&cells, &cells.join("plans/only")).unwrap();
     let client = http::client().unwrap();
-    let failed = findings(&only, &stand_ins(out), &dir, &client).await;
+    let failed = findings(
+        &only,
+        &stand_ins(out),
+        &dir,
+        &client,
+        Arc::new(Mutex::new(Vec::new())),
+    )
+    .await;
     let failed = format!("{:#}", failed.unwrap_err());
     assert!(!failed.contains("the spec"), "{failed}");
     assert_eq!(fs::read_to_string(dir.join(SPEC_FILE)).unwrap(), spec);
@@ -633,6 +640,484 @@ fn a_passing_run_leaves_a_replacement_run_folder_alone() {
     assert_eq!(fs::read_to_string(seen).unwrap(), "seen");
     let error = format!("{:#}", closed.unwrap_err());
     assert!(error.contains("the run folder was replaced"), "{error}");
+}
+
+#[tokio::test]
+async fn when_a_script_fails_open_requests_are_drained_and_seen_is_still_written() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::mpsc,
+    };
+
+    use serde_json::{json, Value};
+
+    use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("cell");
+    bed::own_run_folder(&dir).unwrap();
+
+    // First request (closed) gets 200; second request (open) blocks until client disconnects.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway_url = format!("http://{}", listener.local_addr().unwrap());
+    let (closed_tx, closed_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        // Request 1: closed send `first`.
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0_u8; 4096];
+        let _ = stream.read(&mut buf);
+        let body = r#"{"ok":true}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(reply.as_bytes());
+        drop(stream);
+
+        // Request 2: open send `held`; wait until the harness aborts and closes the socket.
+        let (mut open_stream, _) = listener.accept().unwrap();
+        let _ = open_stream.read(&mut buf);
+        loop {
+            match open_stream.read(&mut buf) {
+                Ok(0) | Err(_) => {
+                    let _ = closed_tx.send(());
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+    });
+
+    let metrics_url = writing(|_| {
+        let body = "smg_policy_admission_requests_total{admission=\"gate\",band=\"0\",result=\"held\"} 0\n";
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let admin = serving(|_| {
+        json!({
+            "workers": [{ "worker": "http:7001", "requests": 1 }],
+            "records": [{
+                "seq": 1,
+                "arrived_unix_ns": 100,
+                "worker": "http:7001",
+                "role": null,
+                "request_id": "",
+                "x_request_id": "e2e-1-first"
+            }],
+            "next": 1
+        })
+    });
+
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    *gateway_of(&mut bed) = gateway_url;
+    *metrics_of(&mut bed) = format!("{metrics_url}/metrics");
+    with_admin(&mut bed, "a", &admin, "http:7001");
+
+    let loaded = Loaded {
+        name: "fail/seen".to_string(),
+        dir: dir.clone(),
+        cell: cell::parse(
+            "
+shows: A script that fails mid-run with an open request.
+workers: [{ name: a }]
+script:
+  - send: { as: first }
+  - send: { as: held, open: true, held: true }
+  - until:
+      metric: { name: smg_policy_admission_held, is: 99 }
+      within_ms: 100
+expect:
+  - answers: { of: first, status: 200 }
+",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: Default::default(),
+    };
+
+    let client = http::client().unwrap();
+    let failed = run_on_bed(&loaded, &mut bed, &dir, &client)
+        .await
+        .unwrap_err();
+    assert!(format!("{failed:#}").contains("step 3"), "{failed:#}");
+
+    // The open request was drained and closed before `run_on_bed` returned.
+    closed_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("open request connection closed when script failed");
+
+    // `seen.json` was still written with step 1's answer and per-id receipts.
+    let seen_text = fs::read_to_string(dir.join(SEEN_FILE)).expect("seen.json written on failure");
+    let seen: Value = serde_json::from_str(&seen_text).unwrap();
+    assert_eq!(seen["answers"]["first"][0]["status"], 200);
+    assert_eq!(seen["answers"]["first"][0]["id"], "e2e-1-first");
+    assert_eq!(seen["receipts"]["sent"].as_array().unwrap().len(), 2);
+    assert_eq!(seen["receipts"]["by_id"]["e2e-1-first"][0]["worker"], "a");
+}
+
+#[tokio::test]
+async fn controller_cell_fails_when_gateway_places_a_request_without_its_controller() {
+    use serde_json::{json, Value};
+
+    use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("cell");
+    bed::own_run_folder(&dir).unwrap();
+
+    let gateway = serving(|_| json!({ "ok": true }));
+    let metrics_url = writing(|_| {
+        let body = "\
+smg_worker_requests_active{worker=\"http://127.0.0.1:7001\"} 0\n\
+smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 1\n\
+smg_worker_selection_total{policy=\"default\"} 1\n\
+smg_policy_placed_without_controller_total{reason=\"late\"} 1\n";
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let admin = serving(|_| {
+        json!({
+            "workers": [{ "worker": "http:7001", "requests": 1 }],
+            "records": [{
+                "seq": 1,
+                "arrived_unix_ns": 100,
+                "worker": "http:7001",
+                "role": null,
+                "request_id": "",
+                "x_request_id": "e2e-1-burst"
+            }],
+            "next": 1
+        })
+    });
+
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    *gateway_of(&mut bed) = gateway;
+    *metrics_of(&mut bed) = format!("{metrics_url}/metrics");
+    with_admin(&mut bed, "a", &admin, "http:7001");
+
+    let loaded = Loaded {
+        name: "controller/local-fallback".to_string(),
+        dir: dir.clone(),
+        cell: cell::parse(
+            "
+shows: A controller cell whose gateway fell back locally.
+controller: { replicas: [lead] }
+workers: [{ name: a }]
+script:
+  - send: { as: burst }
+expect:
+  - answers: { of: burst, status: 200 }
+",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: Default::default(),
+    };
+
+    let client = http::client().unwrap();
+    let findings = run_on_bed(&loaded, &mut bed, &dir, &client).await.unwrap();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].contains("smg_policy_placed_without_controller_total")
+            && findings[0].contains("late=1"),
+        "{findings:?}"
+    );
+    let seen: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join(SEEN_FILE)).unwrap()).unwrap();
+    assert_eq!(seen["trace"]["without_controller"]["late"], 1);
+}
+
+#[tokio::test]
+async fn seen_is_written_before_invariants_and_explain_checks_can_time_out() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
+    };
+
+    use serde_json::{json, Value};
+
+    use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("cell");
+    bed::own_run_folder(&dir).unwrap();
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let metrics_url = writing(move |_| {
+        let read = reads.fetch_add(1, Ordering::SeqCst);
+        if read == 0 {
+            let body = "\
+smg_worker_requests_active{worker=\"http://127.0.0.1:7001\"} 0\n\
+smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 1\n";
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        } else {
+            let _ = entered_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+            String::new()
+        }
+    });
+    let gateway = serving(|_| json!({ "ok": true }));
+    let admin = serving(|_| {
+        json!({
+            "workers": [{ "worker": "http:7001", "requests": 1 }],
+            "records": [{
+                "seq": 1, "arrived_unix_ns": 100, "worker": "http:7001",
+                "role": null, "request_id": "", "x_request_id": "e2e-1-burst"
+            }],
+            "next": 1
+        })
+    });
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    *gateway_of(&mut bed) = gateway;
+    *metrics_of(&mut bed) = format!("{metrics_url}/metrics");
+    with_admin(&mut bed, "a", &admin, "http:7001");
+
+    let loaded = Loaded {
+        name: "timeout/seen".to_string(),
+        dir: dir.clone(),
+        cell: cell::parse(
+            "
+shows: Seen snapshot is published before checks can time out.
+workers: [{ name: a }]
+script: [{ send: { as: burst } }]
+expect: [{ answers: { of: burst, status: 200 } }]
+",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: Default::default(),
+    };
+
+    use tokio::sync::oneshot;
+    let client = http::client().unwrap();
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = entered_rx.recv_timeout(Duration::from_secs(5));
+        let _ = cancel_tx.send(());
+    });
+    tokio::select! {
+        _ = run_on_bed(&loaded, &mut bed, &dir, &client) => panic!("expected check stall"),
+        _ = cancel_rx => {}
+    }
+    let _ = release_tx.send(());
+
+    let seen_text = fs::read_to_string(dir.join(SEEN_FILE))
+        .expect("seen.json written before invariant and explain checks");
+    let seen: Value = serde_json::from_str(&seen_text).unwrap();
+    assert_eq!(seen["answers"]["burst"][0]["status"], 200);
+    assert_eq!(seen["receipts"]["by_id"]["e2e-1-burst"][0]["worker"], "a");
+}
+
+#[tokio::test]
+async fn script_failure_attaches_seen_write_error_to_original_step_error() {
+    use serde_json::json;
+
+    use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+
+    let root = tempfile::tempdir().unwrap();
+    let missing_dir = root.path().join("missing-dir");
+
+    let admin = serving(
+        |_| json!({ "workers": [{ "worker": "http:7001", "requests": 0 }], "records": [], "next": 0 }),
+    );
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    *gateway_of(&mut bed) = serving(|_| json!({ "ok": true }));
+    *metrics_of(&mut bed) = format!(
+        "{}/metrics",
+        writing(|_| "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into())
+    );
+    with_admin(&mut bed, "a", &admin, "http:7001");
+
+    let loaded = Loaded {
+        name: "fail/write-seen".to_string(),
+        dir: missing_dir.clone(),
+        cell: cell::parse(
+            "
+shows: Script fails and seen.json cannot be written.
+workers: [{ name: a }]
+script:
+  - until: { metric: { name: smg_policy_admission_held, is: 99 }, within_ms: 50 }
+expect:
+  - received: { a: 0 }
+",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: Default::default(),
+    };
+
+    let client = http::client().unwrap();
+    let err = run_on_bed(&loaded, &mut bed, &missing_dir, &client)
+        .await
+        .unwrap_err();
+    let text = format!("{err:#}");
+    assert!(text.contains("step 1"), "{text}");
+    assert!(text.contains(SEEN_FILE), "missing write_seen error: {text}");
+}
+
+#[tokio::test]
+async fn run_until_stops_before_spawning_cells_when_stop_is_ready() {
+    let root = tempfile::tempdir().unwrap();
+    let cells = cells_under(root.path());
+    let only = cell::load(&cells, &cells.join("plans/only")).unwrap();
+    let out = root.path().join("out");
+    let stopped = run_until(vec![only], &[], stand_ins(out.clone()), ready("SIGINT"))
+        .await
+        .unwrap();
+    assert_eq!(
+        stopped,
+        Run::Stopped {
+            signal: "SIGINT",
+            cleanup_errors: vec![],
+        }
+    );
+    let made: Vec<_> = fs::read_dir(out.join("plans/only"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(made, [bed::RUN_MARKER]);
+}
+
+#[tokio::test]
+async fn join_until_surfaces_a_task_panic_during_stop() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tokio::sync::{mpsc, oneshot};
+
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("boom during teardown");
+        }
+    }
+
+    struct FlagOnDrop(Arc<AtomicBool>);
+    impl Drop for FlagOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let (started_tx, mut started_rx) = mpsc::channel(2);
+    let other_dropped = Arc::new(AtomicBool::new(false));
+    let mut running = JoinSet::new();
+
+    let tx0 = started_tx.clone();
+    running.spawn(async move {
+        let _guard = PanicOnDrop;
+        tx0.send(()).await.unwrap();
+        pending::<(usize, Outcome)>().await
+    });
+
+    let flag = Arc::clone(&other_dropped);
+    running.spawn(async move {
+        let _guard = FlagOnDrop(flag);
+        started_tx.send(()).await.unwrap();
+        pending::<(usize, Outcome)>().await
+    });
+
+    started_rx.recv().await.unwrap();
+    started_rx.recv().await.unwrap();
+
+    let (stop_tx, stop_rx) = oneshot::channel();
+    stop_tx.send("SIGINT").unwrap();
+    let stop = pin!(async move { stop_rx.await.unwrap() });
+    let result = join_until(running, stop, Arc::new(Mutex::new(Vec::new()))).await;
+    assert!(
+        other_dropped.load(Ordering::SeqCst),
+        "remaining task did not finish dropping before join_until returned"
+    );
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(
+        error.contains("a cell's task ended on its own"),
+        "expected task panic to surface, got: {error}"
+    );
+}
+
+#[tokio::test]
+async fn join_until_preserves_signal_alongside_cleanup_errors() {
+    use tokio::sync::{mpsc, oneshot};
+
+    struct RecordCleanupError(Arc<Mutex<Vec<String>>>);
+    impl Drop for RecordCleanupError {
+        fn drop(&mut self) {
+            self.0
+                .lock()
+                .unwrap()
+                .push("worker-a (pid 42) did not exit within 5 s".to_string());
+        }
+    }
+
+    let (started_tx, mut started_rx) = mpsc::channel(1);
+    let cleanup_errors = Arc::new(Mutex::new(Vec::new()));
+    let mut running = JoinSet::new();
+    let sink = Arc::clone(&cleanup_errors);
+    running.spawn(async move {
+        let _guard = RecordCleanupError(sink);
+        started_tx.send(()).await.unwrap();
+        pending::<(usize, Outcome)>().await
+    });
+    started_rx.recv().await.unwrap();
+
+    let (stop_tx, stop_rx) = oneshot::channel();
+    stop_tx.send("SIGINT").unwrap();
+    let stop = pin!(async move { stop_rx.await.unwrap() });
+    let result = join_until(running, stop, cleanup_errors).await.unwrap();
+    assert_eq!(
+        result,
+        Run::Stopped {
+            signal: "SIGINT",
+            cleanup_errors: vec!["worker-a (pid 42) did not exit within 5 s".to_string()],
+        }
+    );
+}
+
+#[tokio::test]
+async fn join_until_preserves_outcomes_when_cleanup_fails() {
+    let cleanup_errors = Arc::new(Mutex::new(Vec::new()));
+    let mut running = JoinSet::new();
+    let sink = Arc::clone(&cleanup_errors);
+    let expected = Outcome {
+        name: "plans/one".to_string(),
+        findings: vec![],
+        took: Duration::ZERO,
+        dir: PathBuf::from("/tmp/plans/one"),
+    };
+    let outcome = expected.clone();
+    running.spawn(async move {
+        sink.lock()
+            .unwrap()
+            .push("removing worker-a.pid: permission denied".to_string());
+        (0, outcome)
+    });
+
+    let stop = pin!(pending::<&str>());
+    let result = join_until(running, stop, cleanup_errors).await.unwrap();
+    assert_eq!(
+        result,
+        Run::Completed {
+            outcomes: vec![expected],
+            cleanup_errors: vec!["removing worker-a.pid: permission denied".to_string()],
+        }
+    );
 }
 
 #[tokio::test]

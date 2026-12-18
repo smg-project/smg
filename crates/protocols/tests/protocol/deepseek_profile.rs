@@ -271,8 +271,10 @@ fn deepseek_reads_a_forced_choice_without_tools_as_auto_as_its_api_does() {
 /// `tool_choice: "required"` (measured 2026-12-16). Beside a forced
 /// `tool_choice` it is shadowed, and it does not take the dropped choice's
 /// place. One normalization yields the request without either field, which
-/// validates, and a second leaves it unchanged. Before, `normalize` moved it
-/// into `tool_choice` after the profile's rewrites, and validation refused it.
+/// validates. A second reads that request back from its JSON, as a worker that
+/// runs SMG does with the body the HTTP router forwards, and changes nothing.
+/// Without this rule, each of these requests reaches validation with a forced
+/// choice over no tools, and validation refuses it.
 #[test]
 fn deepseek_drops_a_forced_function_call_without_tools_in_one_normalization() {
     let named = json!({"type": "function", "function": {"name": "get_time"}});
@@ -290,7 +292,7 @@ fn deepseek_drops_a_forced_function_call_without_tools_in_one_normalization() {
             let fields = plain.as_object_mut().unwrap();
             fields.remove("tool_choice");
             fields.remove("function_call");
-            let mut req = request(body.clone());
+            let req = request(body.clone());
             assert_eq!(error_codes(&req), Vec::<String>::new(), "{body}");
             let once = serde_json::to_value(&req).unwrap();
             assert_eq!(
@@ -298,11 +300,12 @@ fn deepseek_drops_a_forced_function_call_without_tools_in_one_normalization() {
                 serde_json::to_value(request(plain)).unwrap(),
                 "{body} normalizes to the request without either field"
             );
-            req.normalize();
+            let mut again: ChatCompletionRequest = serde_json::from_value(once.clone()).unwrap();
+            again.normalize();
             assert_eq!(
-                serde_json::to_value(&req).unwrap(),
+                serde_json::to_value(&again).unwrap(),
                 once,
-                "{body}: a second normalization changes nothing"
+                "{body}: normalizing the forwarded body again changes nothing"
             );
         }
     }
