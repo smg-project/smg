@@ -341,6 +341,7 @@ impl Engine {
                         pool,
                         prefills,
                         run_cx,
+                        None,
                         scratch,
                     )
                 };
@@ -453,6 +454,7 @@ impl Engine {
                             partners,
                             decode_cx,
                             false,
+                            None,
                             scratch,
                         )
                     } else {
@@ -634,6 +636,7 @@ impl Engine {
                 partners,
                 decode_cx,
                 false,
+                None,
                 scratch,
             ));
         }

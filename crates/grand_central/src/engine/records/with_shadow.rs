@@ -6,10 +6,16 @@
 //! binding's shadow profile then decides over the same records and the same
 //! scratch ([`Engine::shadow`]), before the live decision is returned: the
 //! rows, the counts and the session reading are those the live decision
-//! read, and no stage has heard of the request. The shadow writes its own
-//! stages and the scratch, and nothing else: it issues no lease, sends no
-//! event to a stage, moves no session pin and reads no worker a second
-//! time. What is returned is the live decision's value.
+//! read, and no stage has heard of the request. From [`DRAW_FROM`] rows up,
+//! when no standing veto or place constraint applies, `reads` is
+//! [`ShadowRows::Same`] or [`ShadowRows::Unnamed`], remaining budget is at
+//! least [`SHADOW_FLOOR`], and both profiles draw first
+//! ([`Engine::drawn_for_shadow`]), only the rows either draw touches are
+//! written, each at most once, and the shadow runs through
+//! [`Engine::shadow_drawn`]. The shadow writes its own stages and the
+//! scratch, and nothing else: it issues no lease, sends no event to a stage,
+//! moves no session pin and reads no worker a second time. What is returned
+//! is the live decision's value.
 
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
@@ -19,13 +25,13 @@ use std::{
 
 use smg_worker::identity::basic::Worker;
 
-use super::{with_buffers, Buffers, DecisionClock, Live, PoolRecords};
+use super::{with_buffers, Buffers, DecisionClock, Live, PoolRecords, Singly};
 use crate::{
     engine::{
         decision::{Decision, ShadowKind},
         explain::shadow::{budget_left, Shadow, Shadowed, SHADOW_FLOOR},
-        framework::{release, Engine, ShadowRows},
-        view::{Constraints, RequestFacts},
+        framework::{release, Engine, ShadowDrawn, ShadowRows, DRAW_FROM},
+        view::{Candidate, Constraints, PoolFacts, RequestFacts},
     },
     policies::consistent_hashing::LentRing,
 };
@@ -38,7 +44,12 @@ pub(crate) type Lends<'a> = &'a dyn Fn(u16) -> Option<(&'a dyn LentRing, &'a [u6
 /// [`super::decide`] for a request whose binding names a shadow profile:
 /// the live decision, then the shadow's outcome. `shadow` is the binding's
 /// position and rows word ([`Engine::shadow_for`]) and its [`Lends`].
-/// Every worker's record is written once, for both decisions; a live draw
+/// From [`DRAW_FROM`] rows up without standing vetoes or place constraints,
+/// when `reads` is [`ShadowRows::Same`] or [`ShadowRows::Unnamed`], budget is
+/// at least [`SHADOW_FLOOR`], and [`Engine::drawn_for_shadow`] finds both
+/// draws, `draw_shadow` writes only the rows either draw asks about (each at
+/// most once) and runs the shadow via [`Engine::shadow_drawn`]. Otherwise
+/// every worker's record is written once for both decisions; a live draw
 /// over it gives the pick a short write gives. A standing veto is written in
 /// where a profile shows its rows to a plugin ([`super::vetoes::written`]).
 /// The shadow is [`ShadowKind::Skipped`] under [`SHADOW_FLOOR`] of budget
@@ -132,6 +143,32 @@ fn decide_as<const APART: bool, const FOUND: bool>(
     with_buffers(move |buffers: &mut Buffers| {
         if live.unread {
             buffers.scratch.unread(true);
+        }
+        if !APART
+            && !FOUND
+            && pool.len() >= DRAW_FROM
+            && cx.places.is_none()
+            && matches!(reads, ShadowRows::Same | ShadowRows::Unnamed)
+            && budget_left(facts) >= SHADOW_FLOOR
+        {
+            let unsaid = pool.facts(live, false);
+            let unnamed = reads == ShadowRows::Unnamed;
+            if let Some(drawn) =
+                engine.drawn_for_shadow(binding, unnamed, facts, &unsaid, pool.len())
+            {
+                return draw_shadow(
+                    engine,
+                    pool,
+                    drawn,
+                    workers,
+                    live,
+                    facts,
+                    &unsaid,
+                    cx,
+                    (binding, unnamed, lends),
+                    buffers,
+                );
+            }
         }
         let Buffers {
             whole,
@@ -256,6 +293,88 @@ fn decide_as<const APART: bool, const FOUND: bool>(
         };
         (decided, outcome)
     })
+}
+
+/// Runs live and shadow draws over `rows`, writing each touched worker's record at most once.
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one shadowed draw's inputs and the calling thread's buffers"
+)]
+fn draw_shadow(
+    engine: &Engine,
+    pool: &PoolRecords,
+    drawn: ShadowDrawn,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
+    unsaid: &PoolFacts<'_>,
+    cx: &Constraints<'_>,
+    (binding, unnamed, lends): (u32, bool, Lends<'_>),
+    buffers: &mut Buffers,
+) -> (Decision, Shadow) {
+    let (rows, written, mark, scratch) = buffers.stamped(pool.len());
+    let singly = Singly::new(pool, workers, live);
+    let mut write = |fixed: &Candidate, row: &mut Candidate| {
+        singly.write_once(fixed, row, written, mark);
+    };
+    let decided = engine.decide_drawn::<false>(
+        drawn.live(),
+        facts,
+        unsaid,
+        &pool.fixed,
+        rows,
+        &mut write,
+        cx,
+        scratch,
+    );
+    let all_written = !decided.trace().drew_first();
+    let ran = catch_unwind(AssertUnwindSafe(|| {
+        let lent = engine
+            .names_a_shadow_on_a_ring()
+            .then(|| engine.shadow_ring_profile(binding, facts, &pool.fixed))
+            .flatten()
+            .and_then(lends);
+        let restated;
+        let facts = if lent.is_some() || unnamed {
+            restated = RequestFacts {
+                ring: lent.map_or(facts.ring, |(ring, _)| Some(ring)),
+                ring_positions: lent.map_or(facts.ring_positions, |(_, places)| places),
+                named: if unnamed { None } else { facts.named },
+                ..*facts
+            };
+            &restated
+        } else {
+            facts
+        };
+        engine.shadow_drawn(
+            drawn,
+            all_written,
+            facts,
+            unsaid,
+            &pool.fixed,
+            rows,
+            &mut write,
+            cx,
+            scratch,
+        )
+    }));
+    pool.paid(&singly);
+    let outcome = match ran {
+        Ok(decision) => Shadow::Said(Shadowed {
+            binding,
+            kind: ShadowKind::of(&decided, &decision),
+            first: decision
+                .pick()
+                .and_then(|p| p.targets.first())
+                .map(|t| t.id),
+        }),
+        Err(payload) => {
+            release(payload);
+            Shadow::Faulted
+        }
+    };
+    (decided, outcome)
 }
 
 /// `facts` for a shadow profile that shows its rows to a plugin
