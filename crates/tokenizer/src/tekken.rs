@@ -39,9 +39,13 @@ pub(crate) const EOS: &str = "</s>";
 pub(crate) const UNK: &str = "<unk>";
 pub(crate) const PAD: &str = "<pad>";
 
-/// The split pattern of the real files. A test proves it against the own encoder (`tiktoken_rs`),
-/// so a load with it skips that check (see `SHIPPED_PATTERNS` in `tiktoken.rs`).
+/// The split pattern of pre-v15 files (one digit at a time). A test proves it against the own
+/// encoder (`tiktoken_rs`), so a load with it skips that check (see `SHIPPED_PATTERNS` in `tiktoken.rs`).
 pub(crate) const PATTERN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// The split pattern of v15 files: runs of numbers cut into right-aligned groups of three. The native
+/// encoder accepts it and the load skips the `CoreBPE` check (see `SHIPPED_PATTERNS` in `tiktoken.rs`).
+pub(crate) const V15_PATTERN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 /// The most special ids a configuration may name: a bound of this reader, beyond the reference
 /// reader's checks. A load keeps a slot for each; the files in use name 1,000.
@@ -85,8 +89,9 @@ pub(crate) fn has_tekken_file(dir: &Path) -> bool {
     dir.join(FILE_NAME).is_file()
 }
 
-/// The file as written: the configuration block, the ranked tokens and the
-/// special tokens; the image, audio and model-settings blocks are not read.
+/// The file as written: the configuration block, the ranked tokens, the
+/// special tokens, and (for v15+) the model-settings builder; the image and
+/// audio blocks are not read here.
 #[derive(Deserialize)]
 struct File<'a> {
     config: Config,
@@ -94,6 +99,8 @@ struct File<'a> {
     vocab: Vec<Token<'a>>,
     #[serde(default)]
     special_tokens: Option<Vec<SpecialToken>>,
+    #[serde(default)]
+    model_settings_builder: Option<ModelSettingsBuilder>,
 }
 
 #[derive(Deserialize)]
@@ -103,6 +110,68 @@ struct Config {
     default_num_special_tokens: usize,
     #[serde(default)]
     version: Option<String>,
+}
+
+/// The `model_settings_builder` block of a v15 `tekken.json`: which fields
+/// `[MODEL_SETTINGS]` accepts, their allowed values, and their defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub(crate) struct ModelSettingsBuilder {
+    #[serde(default)]
+    pub(crate) reasoning_effort: Option<ReasoningEffortBuilder>,
+    #[serde(default)]
+    pub(crate) json_schema: Option<JsonSchemaBuilder>,
+}
+
+impl ModelSettingsBuilder {
+    fn validate(&self) -> Result<()> {
+        if let Some(re) = &self.reasoning_effort {
+            if !re.accepts_none {
+                bail!("model_settings_builder.reasoning_effort must accept none");
+            }
+            let Some(default) = &re.default else {
+                bail!("model_settings_builder.reasoning_effort must declare a default");
+            };
+            for (i, value) in re.values.iter().enumerate() {
+                if re.values[..i].contains(value) {
+                    bail!("model_settings_builder.reasoning_effort repeats value {value:?}");
+                }
+            }
+            if !re.values.contains(default) {
+                bail!(
+                    "model_settings_builder.reasoning_effort default {default:?} is not in {:?}",
+                    re.values
+                );
+            }
+        }
+        if let Some(js) = &self.json_schema {
+            if !js.accepts_none && js.default.is_some() {
+                bail!(
+                    "model_settings_builder.json_schema cannot set a default when accepts_none is false"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The enum builder for `reasoning_effort` in `model_settings_builder`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct ReasoningEffortBuilder {
+    #[serde(default)]
+    pub(crate) accepts_none: bool,
+    #[serde(default)]
+    pub(crate) default: Option<String>,
+    #[serde(default)]
+    pub(crate) values: Vec<String>,
+}
+
+/// The JSON schema builder for `json_schema` in `model_settings_builder`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct JsonSchemaBuilder {
+    #[serde(default)]
+    pub(crate) accepts_none: bool,
+    #[serde(default)]
+    pub(crate) default: Option<serde_json::Value>,
 }
 
 /// A ranked token; its `token_str` is a rendering of the bytes, null where
@@ -134,6 +203,10 @@ pub(crate) struct Vocabulary {
     /// Special token spellings to id: the file's list, and a filler for
     /// every id of the block it leaves unnamed.
     pub(crate) specials: HashMap<String, TokenIdType>,
+    /// The `config.version` field (e.g. `"v13"`, `"v15"`), when present.
+    pub(crate) version: Option<String>,
+    /// The `model_settings_builder` block (v15+), when present.
+    pub(crate) model_settings_builder: Option<ModelSettingsBuilder>,
 }
 
 impl Vocabulary {
@@ -225,12 +298,14 @@ fn written_layout(text: &str) -> Option<File<'_>> {
     let File {
         config,
         special_tokens,
+        model_settings_builder,
         ..
     } = serde_json::from_str(&around).ok()?;
     Some(File {
         config,
         vocab,
         special_tokens,
+        model_settings_builder,
     })
 }
 
@@ -393,7 +468,17 @@ fn vocabulary(file: File<'_>) -> Result<Vocabulary> {
         config,
         vocab,
         special_tokens,
+        model_settings_builder,
     } = file;
+    if let Some(builder) = &model_settings_builder {
+        if !is_v15(config.version.as_deref()) {
+            bail!(
+                "model_settings_builder is not supported for version {:?}",
+                config.version
+            );
+        }
+        builder.validate()?;
+    }
     let num_special = config.default_num_special_tokens;
     let Some(inner) = config.default_vocab_size.checked_sub(num_special) else {
         bail!(
@@ -495,7 +580,16 @@ fn vocabulary(file: File<'_>) -> Result<Vocabulary> {
         ranks,
         pattern: config.pattern,
         specials,
+        version: config.version,
+        model_settings_builder,
     })
+}
+
+/// Whether `version` is the v15 tekken format (`"v15"`), which renders chat
+/// prompts through the native Mistral v15 encoder and supports
+/// `model_settings_builder`.
+pub(crate) fn is_v15(version: Option<&str>) -> bool {
+    version == Some("v15")
 }
 
 /// Whether a file version predates the `special_tokens` block (`v1` to
@@ -1077,5 +1171,112 @@ mod tests {
         assert_eq!(text, "<s>[INST] hello[/INST]hello[/INST]hello</s>");
         assert_eq!(ids.iter().filter(|&&id| id == 4).count(), 1);
         assert_eq!(tokenizer.decode(&ids, false).unwrap(), text);
+    }
+
+    #[test]
+    fn v15_reads_version_model_settings_builder_and_digit_grouping_on_native_path() {
+        let mut value: serde_json::Value = serde_json::from_str(&testing::tekken_json(
+            &["12", "23", "34", "234", "56", "567"],
+            Some(&[(0, "<unk>"), (1, "<s>"), (2, "</s>")]),
+            3,
+            265,
+            "v15",
+        ))
+        .unwrap();
+        value["config"]["pattern"] = V15_PATTERN.into();
+        value["model_settings_builder"] = json!({
+            "reasoning_effort": {
+                "type": "enum",
+                "accepts_none": true,
+                "default": "high",
+                "values": ["low", "high", "max"]
+            },
+            "json_schema": {
+                "type": "json_schema",
+                "accepts_none": false,
+                "default": null
+            }
+        });
+        let text = value.to_string();
+        assert!(
+            written_layout(&text).is_some(),
+            "v15 file with model_settings_builder should still use written_layout"
+        );
+        let dir = testing::dir_with(&text);
+        let vocab = read(&dir.path().join(FILE_NAME)).unwrap();
+        assert_eq!(vocab.version.as_deref(), Some("v15"));
+        let builder = vocab
+            .model_settings_builder
+            .as_ref()
+            .expect("model_settings_builder");
+        let re = builder.reasoning_effort.as_ref().expect("reasoning_effort");
+        assert!(re.accepts_none);
+        assert_eq!(re.default.as_deref(), Some("high"));
+        assert_eq!(re.values, vec!["low", "high", "max"]);
+        assert!(builder.json_schema.is_some());
+
+        let tokenizer = load(dir.path());
+        assert!(tokenizer.uses_native_encoder());
+        // `1234567` splits right-aligned into `1` + `234` + `567` under V15_PATTERN
+        // (`1` is byte 0x31 -> id 52; `234` is merge 3 -> id 262; `567` is merge 5 -> id 264).
+        assert_eq!(ids(&tokenizer, "1234567", false), [52, 262, 264]);
+        // `12345` splits into `12` + `345` (`12` is merge 0 -> id 259; `34` is merge 2 -> id 261; `5` is byte 0x35 -> id 56).
+        assert_eq!(ids(&tokenizer, "12345", false), [259, 261, 56]);
+    }
+
+    #[test]
+    fn model_settings_builder_validation_refuses_pre_v15_and_invalid_configs() {
+        let mut pre_v15: serde_json::Value = serde_json::from_str(&testing::minimal()).unwrap();
+        pre_v15["model_settings_builder"] = json!({
+            "reasoning_effort": {
+                "type": "enum",
+                "accepts_none": true,
+                "default": "high",
+                "values": ["low", "high", "max"]
+            }
+        });
+        let err = read(
+            &testing::dir_with(&pre_v15.to_string())
+                .path()
+                .join(FILE_NAME),
+        )
+        .err()
+        .expect("pre-v15 with model_settings_builder must fail");
+        assert!(format!("{err:#}").contains("not supported"), "{err:#}");
+
+        let make_v15 = |builder: serde_json::Value| {
+            let mut v: serde_json::Value = serde_json::from_str(&testing::minimal()).unwrap();
+            v["config"]["version"] = "v15".into();
+            v["model_settings_builder"] = builder;
+            read(&testing::dir_with(&v.to_string()).path().join(FILE_NAME))
+                .err()
+                .expect("invalid model_settings_builder must fail")
+        };
+
+        let bad_default = make_v15(json!({
+            "reasoning_effort": {
+                "type": "enum",
+                "accepts_none": true,
+                "default": "medium",
+                "values": ["low", "high", "max"]
+            }
+        }));
+        assert!(
+            format!("{bad_default:#}").contains("is not in"),
+            "{bad_default:#}"
+        );
+
+        let dup_value = make_v15(json!({
+            "reasoning_effort": {
+                "type": "enum",
+                "accepts_none": true,
+                "default": "high",
+                "values": ["high", "high"]
+            }
+        }));
+        assert!(
+            format!("{dup_value:#}").contains("repeats value"),
+            "{dup_value:#}"
+        );
     }
 }

@@ -1482,16 +1482,19 @@ fn load_tokenizer(slug: &str, manifest: &Manifest) -> Result<(Arc<dyn Tokenizer>
 }
 
 /// Tried in order: a `tokenizers` file; a tiktoken file for models without `tokenizer.json` (Kimi);
-/// `vocab.json` + `merges.txt` for models with neither (Qwen3-Omni), counted only whole.
-const VOCABULARIES: [&[&str]; 3] = [
+/// `vocab.json` + `merges.txt` for models with neither (Qwen3-Omni), counted only whole; `tekken.json`
+/// for Mistral-native checkpoints.
+const VOCABULARIES: [&[&str]; 4] = [
     &["tokenizer.json"],
     &["tiktoken.model"],
     &["vocab.json", "merges.txt"],
+    &["tekken.json"],
 ];
 
 /// The checkpoint's tokenizer files at the manifest's revision: the Hugging Face cache snapshot
-/// when it is there, else a one-time download of `tokenizer_config.json`, the first of
-/// [`VOCABULARIES`] served whole, and `config.json` when it has one (renderer detection reads it).
+/// when it is there, else a one-time download of `tokenizer_config.json` and the first of
+/// [`VOCABULARIES`] served whole (or a self-contained `tekken.json` when there is no
+/// `tokenizer_config.json`), plus `config.json` when it has one (renderer detection reads it).
 /// A download is written beside its name and renamed into place, so an interrupted write never
 /// leaves a short file the next run would trust.
 fn tokenizer_dir(model: &str, revision: &str, slug: &str) -> Result<PathBuf, String> {
@@ -1501,7 +1504,7 @@ fn tokenizer_dir(model: &str, revision: &str, slug: &str) -> Result<PathBuf, Str
     let dir = PathBuf::from(CACHE_DIR).join(slug).join(revision);
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let client = common::http_client();
-    download(
+    let has_config = download(
         &client,
         HUB,
         model,
@@ -1510,7 +1513,18 @@ fn tokenizer_dir(model: &str, revision: &str, slug: &str) -> Result<PathBuf, Str
         "tokenizer_config.json",
         100,
     )?
-    .ok_or_else(|| format!("{model} at {revision} serves no tokenizer_config.json"))?;
+    .is_some();
+    if !has_config {
+        download(&client, HUB, model, revision, &dir, "tekken.json", 100_000)?.ok_or_else(
+            || {
+                format!(
+                    "{model} at {revision} serves neither tokenizer_config.json nor tekken.json"
+                )
+            },
+        )?;
+        download(&client, HUB, model, revision, &dir, "config.json", 2)?;
+        return Ok(dir);
+    }
     download(&client, HUB, model, revision, &dir, "config.json", 2)?;
     let mut vocabulary = None;
     for files in VOCABULARIES {
@@ -1600,17 +1614,19 @@ fn hf_cache_snapshot(model: &str, revision: &str) -> Option<PathBuf> {
 }
 
 /// The snapshot of `model` at `revision` under the hub cache `hub`, when it
-/// holds `tokenizer_config.json` and one of [`VOCABULARIES`] whole.
+/// holds a self-contained `tekken.json` or `tokenizer_config.json` with one of
+/// [`VOCABULARIES`] whole.
 fn snapshot_under(hub: &Path, model: &str, revision: &str) -> Option<PathBuf> {
     let dir = hub
         .join(format!("models--{}", model.replace('/', "--")))
         .join("snapshots")
         .join(revision);
-    (dir.join("tokenizer_config.json").is_file()
+    let has_tekken = dir.join("tekken.json").is_file();
+    let has_config_vocab = dir.join("tokenizer_config.json").is_file()
         && VOCABULARIES
             .iter()
-            .any(|files| files.iter().all(|file| dir.join(file).is_file())))
-    .then_some(dir)
+            .any(|files| files.iter().all(|file| dir.join(file).is_file()));
+    (has_tekken || has_config_vocab).then_some(dir)
 }
 
 // The run's own checks, on fixture trees the tests below write.
@@ -1946,6 +1962,7 @@ fn a_cache_snapshot_with_any_whole_vocabulary_is_the_tokenizer_dir() {
             "org/pair",
             &["tokenizer_config.json", "vocab.json", "merges.txt"],
         ),
+        snapshot("org/tekken", &["tekken.json"]),
         snapshot("org/half-pair", &["tokenizer_config.json", "vocab.json"]),
         snapshot("org/no-config", &["vocab.json", "merges.txt"]),
     ]
@@ -1959,6 +1976,7 @@ fn a_cache_snapshot_with_any_whole_vocabulary_is_the_tokenizer_dir() {
         ("org/json", true),
         ("org/tiktoken", true),
         ("org/pair", true),
+        ("org/tekken", true),
         ("org/half-pair", false),
         ("org/no-config", false),
         ("org/absent", false),
