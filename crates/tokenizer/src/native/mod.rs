@@ -157,9 +157,10 @@ const ASCII_HEAD_BYTES: usize = 256;
 ///   spill: 22.5 MiB more at most, emptied with the table, its capacity kept);
 /// - map (`PieceCache::short`), pieces of 16 to 64 bytes: about 140 bytes for a typical entry (a
 ///   20-byte piece with four ids), about 430 at most (a 64-byte piece whose ids are its bytes);
-/// - wide (`PieceCache::wide`), a piece of 16 to 32 bytes with up to seven ids: 65 bytes a slot,
-///   the table between three eighths and three quarters full past 4,096 slots, so 87 to 173 bytes
-///   an entry and 32.5 MiB at the full bound, inside the map's figures; no allocation per entry.
+/// - wide (`PieceCache::wide`), instead of the map for a piece of 16 to 32 bytes with up to seven
+///   ids: 65 bytes a slot, the table between three eighths and three quarters full past 4,096
+///   slots, so 87 to 173 bytes an entry and 32.5 MiB at the full bound, inside the map's figures;
+///   no allocation per entry.
 /// A thread can hold a full packed table and a full map: about 51 MiB with typical map entries,
 /// 147 MiB at the worst case the bounds allow; one that filled its wide table before the map keeps
 /// those slots as well, 32.5 MiB more (about 84 MiB and 180 MiB).
@@ -321,9 +322,9 @@ const GROWN_SHARE_PART: usize = 4;
 /// (`NativeEncoder::thread_piece_cache`), unless it is a thread of a pool: the pool's threads
 /// encode the cuts of a caller's long text, and a wide pool behind few callers is no reason to
 /// share. A caller whose every text is long enough to be cut for the pool (`PARALLEL_MIN_BYTES`)
-/// takes no piece cache of its own, so it is not counted either. The workers of a batch encode,
-/// each of which encodes whole inputs, are not counted. An encoder that only such callers and
-/// threads use shares nothing.
+/// takes no piece cache of its own, so it is not counted either. A thread of any pool is left out
+/// too, so the workers of a batch encode, each of which encodes whole inputs, are not counted. An
+/// encoder that only such callers and threads use shares nothing.
 /// The count never falls: it is of the threads that have called, not of those that call at one
 /// time, so a process whose eight threads have each encoded once shares from then on, however
 /// little it encodes, until the encoder is dropped. Once eight threads are counted, a thread, a
@@ -2368,7 +2369,7 @@ impl NativeEncoder {
     /// Only a dense vocabulary walks (one spelling an id, every id below its length,
     /// `ReadBpe::dense`): the spelling read back for an id is then the one its merge formed; with
     /// two, the alias could take the product's id instead of the merge of its own bytes.
-    /// Byte-level path: only with `ignore_merges` off (the seed then takes each entry's own id) and
+    /// Byte-level path: only with `ignore_merges` off (under it each entry takes its own id) and
     /// the first merges in learned order (`MergeTable::merges_build_up`). Sentencepiece path: an
     /// entry with a character that has no token is never proven (see `sentencepiece`); the first
     /// merges are not sampled, since a converted list may start with merges of long runs of one
@@ -3884,8 +3885,9 @@ impl NativeEncoder {
     /// Where the cut check's window for a candidate at `p` starts: the first space at or before
     /// `p.saturating_sub(CUT_CHECK_WINDOW)` where the whole text's match loop begins a piece, or
     /// the text's start, so that the window's pieces up to `p` are the text's. A space begins no
-    /// piece when a whitespace run took it from a whitespace character before it (a window begun
-    /// on the space would read the run by another alternative, a step behind the text), when it is
+    /// piece when a whitespace run took it from a whitespace character before it (the text lands on
+    /// the character after the run, where a letter run joined by spaces can begin, which a window
+    /// begun on the space would read by another alternative, a step behind the text), when it is
     /// the join of such a run ([`Pattern::spans_space_between`]), or when some alternative of a
     /// stage reads a space after a character like the one before it inside one match
     /// ([`Pattern::reads_space_after`]: `\p{N}+ ?` takes `1 `); a space after any other character
@@ -3927,11 +3929,12 @@ impl NativeEncoder {
     /// and an alternative the end no longer holds gives way to a shorter one that fits:
     /// ` [ a]{1999}| [ a]{999}| a` over a run of ` a` ends its shorter alternative on a candidate
     /// the text's longer one spans, which would approve a cut inside a piece. The space itself lies
-    /// inside the window, so that a lookahead at it reads the space as the text does
-    /// (` a{1000}(?!\s)` holds at the one and fails at the other); nothing from before `p` reads
-    /// past that space (no piece spans it, and `p`'s own left neighbour is no whitespace, so no
-    /// whitespace run spans `p`). When no stage reads a space inside a match the first space on is
-    /// the end: no piece spans `p` then, so an end inside a later piece changes nothing up to `p`.
+    /// inside the window, so that a lookahead at it reads the space as the text does, not the window
+    /// end (` a{1000}(?!\s)` holds at the one and fails at the other); nothing from before `p`
+    /// reads past that space (no piece spans it, and `p`'s own left neighbour is no whitespace, so
+    /// no whitespace run spans `p`). When no stage reads a space inside a match the first space on
+    /// is the end: no piece spans `p` then, so an end inside a later piece changes nothing up to
+    /// `p`.
     /// `None` when no space lies within [`Self::cut_check_reach`] of `p` and the text runs on: the
     /// search skips the candidate ([`Self::stable_cut`]), which keeps the window and its spans
     /// bounded; under a pattern that reads a space inside a match such a stretch is one piece, so
@@ -4888,7 +4891,7 @@ impl NativeEncoder {
     /// one, or any miss of a thread that shares, takes a one-id hole in the output and waits; up to
     /// [`WAITING_PIECES`] are answered together ([`Self::answer_waiting`]), their far seed and
     /// learned-table lines read at once (measured: a first sight of a word list 15 to 17 %
-    /// faster, new text of 16 to 256 tokens 5 to 12 %).
+    /// faster, new text of 16 tokens 5 to 10 %, of 256 tokens 8 to 12 %).
     /// [`Self::seeded`] queues a close miss itself while both lists have room and no answer is due;
     /// this is the rest. False for a miss that stands alone: the seed answers it where it is met.
     /// True for a piece that waits; the waiting pieces are answered here, this one last, when there
@@ -4920,7 +4923,8 @@ impl NativeEncoder {
     /// are in flight together; `std::hint::black_box` keeps the loop (a request: if not honoured,
     /// the pieces are answered one by one, with the same ids). A first loop doing more per piece
     /// keeps less of the gain (measured: one answer bit kept keeps half to seven tenths of it on a
-    /// first sight).
+    /// first sight; a whole walk keeps seven tenths to all of it there and half or less on new text
+    /// of 16 tokens).
     ///
     /// Then the pieces are answered, last hole first, each learned as [`Self::seeded`] and the slow
     /// call learn it: at its vacancy, unless the cache was cleared since the waiting pieces were
@@ -5153,7 +5157,8 @@ impl NativeEncoder {
     /// ([`ShortPieceTable::keep`]), which saves a first-sight word the slow path's frame and an
     /// insert from its ids (70 to 75 instructions a word, counted). False when the seed does not
     /// hold it: the slow path merges it. Out of line and cold: inlined at the probe's miss it cost
-    /// every hit up to ten instructions, a plain call up to twenty-three (counted).
+    /// every hit up to ten instructions, a plain call up to twenty-three; cold, a hit costs what it
+    /// did or less (counted).
     #[cold]
     #[inline(never)]
     fn seeded(&self, vacancy: Vacancy, ids: &mut Vec<u32>, cache: &mut PieceCache) -> bool {
