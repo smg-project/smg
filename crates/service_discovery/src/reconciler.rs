@@ -190,8 +190,9 @@ pub(super) struct ReconcileActions {
 ///
 /// An owned worker is current when it is the published instance (same `discovery_id`) with
 /// the published configuration (same fingerprint) and no removal drains it that an addition
-/// reverses (published again, it is added again and the removal, pinned to what it selected,
-/// leaves it). An endpoint with a current worker is left alone; any other is added. Otherwise:
+/// reverses: published again, it is added again and the removal, pinned to what it selected,
+/// leaves it. An endpoint with a current worker is left alone; any other is added, and one no
+/// longer published is removed. A worker that is not current goes by what it is:
 /// - **A different instance** (or none recorded) is removed and the published one added; this
 ///   covers a stale-scheme sibling the same-URL Upsert cannot replace.
 /// - **The same instance, stale configuration** is not removed: the Upsert replaces it at its
@@ -211,10 +212,10 @@ pub(super) fn compute_actions(
         .map(|(key, worker)| (key, worker.fingerprint()))
         .collect();
 
-    // The bool marks a not-current worker that is the published instance.
     let mut has_current: HashSet<EndpointKey> = HashSet::new();
     let mut draining: HashSet<EndpointKey> = HashSet::new();
     let mut leaving: HashSet<EndpointKey> = HashSet::new();
+    // The bool marks a not-current worker that is the published instance.
     let mut not_current: Vec<(EndpointKey, &OwnedWorker, bool)> = Vec::new();
     for worker in registered {
         let key = worker.endpoint.key();
