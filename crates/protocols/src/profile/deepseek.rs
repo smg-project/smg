@@ -46,7 +46,7 @@ use serde_json::Value;
 
 use crate::{
     chat::{ChatCompletionRequest, ChatMessage, ThinkingType},
-    common::{invalid, FunctionCall, Tool, ToolChoice, ToolChoiceValue},
+    common::{invalid, Tool, ToolChoice, ToolChoiceValue},
 };
 
 const V41_MODELS: [&str; 3] = [
@@ -149,27 +149,31 @@ fn developer_as_system(req: &mut ChatCompletionRequest) {
 /// request conversion resolves a choice over no tools to `auto`
 /// (deepseek-recipe 0.2.3, `convert_tools`).
 ///
-/// A forced choice is `required` or a named choice of type `function`. Where
-/// `tool_choice` is absent, the deprecated `function_call` naming a function
-/// is one too: `normalize` moves it into `tool_choice` after the profile's
-/// rewrites. The API has no such field and serves the plain prompt (5 tokens
-/// on deepseek-flash with thinking off, measured 2026-12-16). Both fields are
-/// cleared together, so a `function_call` that a dropped `tool_choice`
-/// shadowed does not take its place. `none` and `auto` stay as sent. A choice
-/// of another type stays too, and validation refuses it without tools: an
-/// allowed-tools choice, which the API does not have either (a 422 on
-/// deepseek-flash, measured 2026-12-16), or an allowed-tools object carrying a
-/// `function` member, which reads as a named choice of type `allowed_tools`.
+/// A forced choice is `required` or a named choice of type `function`.
+/// `normalize` migrates the deprecated fields before the profile's rewrites,
+/// so the rule reads `tool_choice` and `tools` alone. By then a
+/// `function_call` sent without a `tool_choice` is the choice it names, and
+/// `functions` sent without `tools` are the tools. The API has no
+/// `function_call` field and serves the plain prompt for one naming a
+/// function (5 tokens on deepseek-flash with thinking off, measured
+/// 2026-12-16). `none` and `auto` stay as sent. A choice of another type
+/// stays too, and validation refuses it without tools: an allowed-tools
+/// choice, which the API does not have either (a 422 on deepseek-flash,
+/// measured 2026-12-16), or an allowed-tools object carrying a `function`
+/// member, which reads as a named choice of type `allowed_tools`.
+///
+/// The migration leaves a `function_call` sent beside a `tool_choice` as
+/// sent, so the rule clears it with the choice. Kept, it would take the
+/// dropped choice's place when the request is normalized again, as a worker
+/// that runs SMG does with the body the HTTP router forwards.
 ///
 /// An empty `tools` list lists no tool: with thinking off, `required` beside
-/// one counts 5 on deepseek-flash as well. Where `tools` is absent, the
-/// deprecated `functions` are the request's tools, because `normalize` moves
-/// them into `tools` after the profile's rewrites. Under every other profile,
-/// core validation refuses a forced choice without tools
+/// one counts 5 on deepseek-flash as well. Under every other profile, core
+/// validation refuses a forced choice without tools
 /// (`tool_choice_requires_tools`).
 #[expect(
     deprecated,
-    reason = "the deprecated fields become `tools` and `tool_choice` after the profile's rewrites"
+    reason = "a function_call sent beside the dropped tool_choice is cleared with it"
 )]
 fn drop_forced_choice_without_tools(req: &mut ChatCompletionRequest) {
     let forced = match &req.tool_choice {
@@ -178,20 +182,10 @@ fn drop_forced_choice_without_tools(req: &mut ChatCompletionRequest) {
         Some(
             ToolChoice::Value(ToolChoiceValue::None | ToolChoiceValue::Auto)
             | ToolChoice::AllowedTools { .. },
-        ) => false,
-        None => matches!(req.function_call, Some(FunctionCall::Function { .. })),
+        )
+        | None => false,
     };
-    if !forced {
-        return;
-    }
-    let has_tools = match req.tools.as_deref() {
-        Some(tools) => !tools.is_empty(),
-        None => req
-            .functions
-            .as_deref()
-            .is_some_and(|functions| !functions.is_empty()),
-    };
-    if !has_tools {
+    if forced && req.tools.as_deref().is_none_or(<[Tool]>::is_empty) {
         req.tool_choice = None;
         req.function_call = None;
     }
