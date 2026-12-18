@@ -116,7 +116,7 @@ pub struct Config {
     /// Whether the gRPC wires serve the KV-cache event subscription (`--grpc-kv-events`).
     /// With false it is refused as by an engine without the call: a gateway hears no KV
     /// event from this process over gRPC, while the engines keep their prefix cache and the
-    /// load records stay served. The ZMQ publishers are not touched.
+    /// load records alone stay served. The ZMQ publishers are not touched.
     pub grpc_kv_events: bool,
     /// The API key every gRPC call must carry as `authorization: Bearer KEY`, on every service,
     /// health included; a call without it, or with another, is refused `UNAUTHENTICATED`. `None`,
@@ -1019,10 +1019,11 @@ impl Config {
     }
 
     /// Refuse the shared KV tier's flags where the tier would not take: on a canned engine, on
-    /// prefill or encode workers (their passes write and restore the tier; gRPC prefill workers
-    /// under `--prefill-engine true` run them), with prefix caching off (a restore continues a
-    /// prefix hit), on cache groups other than one main-attention group (the tier holds whole
-    /// blocks of one group), and a restore price with no tier or not a finite number of at least 0.
+    /// prefill or encode workers (they run no passes, which write and restore the tier; gRPC
+    /// prefill workers under `--prefill-engine true` do and take it), with prefix caching off (a
+    /// restore continues a prefix hit), on cache groups other than one main-attention group (the
+    /// tier holds whole blocks of one group), and a restore price with no tier or not a finite
+    /// number of at least 0.
     fn check_global_l3(&self) -> Result<(), String> {
         let (blocks, ms) = (
             self.engine.global_l3_blocks,
@@ -1630,8 +1631,8 @@ mod tests {
         }
     }
 
-    /// An override that would not take is refused: on a canned or prefill engine, naming no worker
-    /// (or a rank, or one twice), out of range (pool, scale), or an item with no `=`.
+    /// An override that would not take is refused: on a canned engine or a prefill worker, naming
+    /// no worker (or a rank, or one twice), out of range (pool, scale), or an item with no `=`.
     #[test]
     fn a_worker_override_is_refused_unless_it_takes() {
         let fleet = [
