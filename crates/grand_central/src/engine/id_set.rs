@@ -22,6 +22,9 @@ pub(crate) const TRIED_LINEAR_LIMIT: usize = 4;
 
 type SliceKey = (*const WorkerId, usize, *const WorkerId, usize);
 
+const EMPTY_KEY: SliceKey = (std::ptr::null(), 0, std::ptr::null(), 0);
+const MAX_SCOPE_DEPTH: usize = 4;
+
 #[inline(always)]
 fn slice_key(first: &[WorkerId], second: &[WorkerId]) -> SliceKey {
     (first.as_ptr(), first.len(), second.as_ptr(), second.len())
@@ -105,19 +108,26 @@ impl IdSet {
 
 struct ThreadIds {
     set: IdSet,
-    bound: Option<SliceKey>,
-    filled_for: Option<SliceKey>,
+    stack: [SliceKey; MAX_SCOPE_DEPTH],
     depth: usize,
+    filled_for: Option<SliceKey>,
 }
 
 impl ThreadIds {
     const fn new() -> Self {
         Self {
             set: IdSet::new(),
-            bound: None,
-            filled_for: None,
+            stack: [EMPTY_KEY; MAX_SCOPE_DEPTH],
             depth: 0,
+            filled_for: None,
         }
+    }
+
+    #[inline(always)]
+    fn bound(&self) -> Option<SliceKey> {
+        self.depth
+            .checked_sub(1)
+            .and_then(|top| self.stack.get(top).copied())
     }
 }
 
@@ -129,7 +139,7 @@ thread_local! {
 /// decision while `first` and `second` stay borrowed.
 pub(crate) struct TriedScope<'a> {
     active: bool,
-    _borrow: PhantomData<(&'a [WorkerId], &'a [WorkerId])>,
+    _borrow: PhantomData<(&'a [WorkerId], &'a [WorkerId], *const ())>,
 }
 
 impl<'a> TriedScope<'a> {
@@ -154,17 +164,19 @@ impl<'a> TriedScope<'a> {
             let Ok(mut state) = cell.try_borrow_mut() else {
                 return false;
             };
-            if state.depth == 0 {
-                state.bound = Some(key);
-                state.filled_for = None;
-                state.depth = 1;
-                true
-            } else if state.bound == Some(key) {
-                state.depth += 1;
-                true
-            } else {
-                false
+            if state.bound() == Some(key) {
+                return false;
             }
+            let depth = state.depth;
+            let Some(slot) = state.stack.get_mut(depth) else {
+                return false;
+            };
+            *slot = key;
+            if depth == 0 {
+                state.filled_for = None;
+            }
+            state.depth = depth + 1;
+            true
         });
         Self {
             active,
@@ -176,11 +188,18 @@ impl<'a> TriedScope<'a> {
     #[inline(never)]
     fn leave() {
         let _ = IDS.try_with(|cell| {
-            if let Ok(mut state) = cell.try_borrow_mut() {
-                state.depth = state.depth.saturating_sub(1);
-                if state.depth == 0 {
-                    state.bound = None;
-                    state.filled_for = None;
+            let borrow = cell.try_borrow_mut();
+            debug_assert!(
+                borrow.is_ok(),
+                "TriedScope dropped while thread-local IdSet is borrowed"
+            );
+            if let Ok(mut state) = borrow {
+                if let Some(next_depth) = state.depth.checked_sub(1) {
+                    state.depth = next_depth;
+                    let popped = state.stack.get(next_depth).copied();
+                    if (popped.is_some() && state.filled_for == popped) || next_depth == 0 {
+                        state.filled_for = None;
+                    }
                 }
             }
         });
@@ -207,15 +226,16 @@ pub(crate) fn with_id_set<R>(
     let key = slice_key(first, second);
     IDS.with(|cell| {
         if let Ok(mut state) = cell.try_borrow_mut() {
-            if !(state.bound == Some(key) && state.filled_for == Some(key)) {
+            let bound = state.bound() == Some(key);
+            if !(bound && state.filled_for == Some(key)) {
                 state.set.fill(first, second);
-                state.filled_for = (state.bound == Some(key)).then_some(key);
+                state.filled_for = bound.then_some(key);
             }
             drop(state);
             let state = cell.borrow();
             run(Some(&state.set))
         } else if let Ok(state) = cell.try_borrow() {
-            if state.bound == Some(key) && state.filled_for == Some(key) {
+            if state.bound() == Some(key) && state.filled_for == Some(key) {
                 run(Some(&state.set))
             } else {
                 run(None)

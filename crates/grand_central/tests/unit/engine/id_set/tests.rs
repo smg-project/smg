@@ -171,3 +171,45 @@ fn held_places_lead_fallback_builds_id_set_once() {
     let second_id = second_pick.targets.first().expect("a target").id;
     assert!(!tried_buf.contains(&second_id));
 }
+
+#[test]
+fn overloaded_held_places_lifted_fallback_reuses_nested_id_set() {
+    let mut candidates = pool(16);
+    for c in &mut candidates[..10] {
+        c.health.overloaded = true;
+    }
+    let places: Vec<u32> = (0..10).collect();
+    let first_five: Vec<WorkerId> = candidates[..5].iter().map(|c| c.id).collect();
+    let facts = RequestFacts {
+        tried: &first_five,
+        ..RequestFacts::default()
+    };
+    let cx = Constraints {
+        places: Some(&places),
+        excluded: &first_five,
+        ..Constraints::default()
+    };
+    let spec = PolicySpec::preset("least_load").expect("preset validates");
+    let applied = AppliedSpec::validate(&spec).expect("spec validates");
+    let pool_facts = PoolFacts {
+        pool_size: candidates.len() as u32,
+        ..PoolFacts::default()
+    };
+    let mut scratch = Scratch::new();
+
+    let before = id_set_fill_count();
+    let decision = applied
+        .engine()
+        .decide(&facts, &pool_facts, &candidates, &cx, &mut scratch);
+    let fills = id_set_fill_count() - before;
+    assert_eq!(
+        fills, 2,
+        "lifted held-places fallback rebuilt nested IdSet ({fills} fills instead of 2)"
+    );
+    let pick = decision.pick().expect("lifted pass keeps unexcluded rows");
+    let picked_id = pick.targets.first().expect("a target").id;
+    assert!(!first_five.contains(&picked_id));
+    assert!(places[5..]
+        .iter()
+        .any(|&p| candidates[p as usize].id == picked_id));
+}

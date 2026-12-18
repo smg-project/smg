@@ -1707,16 +1707,26 @@ impl Table {
         for holder in holders.iter() {
             set(refused, holder.row as usize);
         }
+        struct ClearRefused<'a> {
+            refused: &'a mut [u64],
+            first: &'a [AffinityHolder],
+        }
+        impl Drop for ClearRefused<'_> {
+            fn drop(&mut self) {
+                for holder in self.first {
+                    unset(self.refused, holder.row as usize);
+                }
+            }
+        }
+        let guard = ClearRefused { refused, first };
         let seed = facts.seed ^ SECOND_READ_STREAM;
         let mut draw = Draw::new(seed);
-        let gone = |row: u32| is_set(refused, row as usize);
+        let gone = |row: u32| is_set(guard.refused, row as usize);
         let more = self.cap.saturating_mul(MORE_CAPS);
         self.draw_sent(
             sent, blocks, workers, places, gone, more, &mut draw, holders,
         );
-        for holder in first.iter() {
-            unset(refused, holder.row as usize);
-        }
+        drop(guard);
         holders.sort_unstable_by_key(|holder| drawn(seed, holder.row));
         stand_kept(holders, first, self.cap, facts, kept);
     }
