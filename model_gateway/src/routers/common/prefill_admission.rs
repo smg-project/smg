@@ -31,7 +31,6 @@ pub enum PrefillAdmissionAttempt<T> {
 ///
 /// Callers cannot construct this type directly: use [`PrefillSelectionContext::select`], so the
 /// capacity check and selection stay under the admission lock.
-/// stay under the admission lock.
 pub struct PrefillSelection<T> {
     worker: Arc<dyn Worker>,
     value: T,

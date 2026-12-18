@@ -475,7 +475,8 @@ fn handoff_port(value: &Value) -> Option<u16> {
 }
 
 /// Why a valid handoff from `prefill` does not match the side channel a concurrent decode
-/// side was sent to notify: that decode engine then waits for a push that never comes.
+/// side was sent to notify: that decode engine then waits for a push that never comes. The
+/// engine reports its configured base ports.
 pub(crate) fn moriio_side_channel_error(
     handoff: &RawValue,
     prefill: &MoriIoEndpoint,

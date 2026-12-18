@@ -1,6 +1,6 @@
 //! Cross-router shared utilities: helpers every router (HTTP, gRPC, OpenAI, Anthropic, Gemini,
-//! etc.) needs and none owns, so `routers/mod.rs` keeps only the `RouterTrait` and the per-protocol
-//! submodules.
+//! etc.) needs and none owns, so `routers/mod.rs` stays focused on the `RouterTrait` and the
+//! per-protocol submodules.
 //!
 //! Submodules:
 //! - [`body_policy`] — per-family [`body_policy::BodyPolicy`] capability, the per-request
@@ -265,8 +265,9 @@ pub mod bench_support {
         /// engine alone, who decides ([`OwnPlacer::decider`]); place by the gateway's own placer
         /// where no controller does (a bench registry is under none). Under an engine, lend a hold
         /// for an admission of the spec ([`RequestHold`]) and read it behind the answer: a bench
-        /// request waits for no turn. The routes differ by pool alone (the gRPC stage reads its
-        /// snapshot itself and places over it by the same placer).
+        /// request waits for no turn. The gRPC stage reads its snapshot itself and places over it
+        /// by the same placer, so the bench tells the routes apart by pool alone and no cell counts
+        /// a test of the bench's own.
         #[inline(always)]
         fn single(
             self,
@@ -375,8 +376,8 @@ pub mod bench_support {
         Answer,
         /// The gRPC execution stage's steps behind a placement, and what the stage's plan does
         /// behind a dispatch that answered: it asks the selection whether the request tells its end
-        /// and, on a yes, asks its guards the handle and hands it to the request's stream. A
-        /// classic request pays that test, and its stream is left as it is.
+        /// (the answer's word) and, on a yes, asks its guards the handle and hands it to the
+        /// request's stream. A classic request pays that test, and its stream is left as it is.
         Told,
         /// The same with the guards asked whatever the answer's word says:
         /// the walk a request Grand Central placed makes, counted here
@@ -467,11 +468,11 @@ pub mod bench_support {
 
     /// The test a route makes where it writes a request's body for its worker. A request that
     /// streams asks the callers' word whether its worker is asked for the usage frame
-    /// ([`usage::asks_frame`]); any other pays the test of its stream word. Both words are shown to
-    /// an opaque reader: a route reads the first of its request and keeps the second for the
-    /// stream's relay. The route is the bench's own, so its compare is settled at the build; a
-    /// route makes it under a spec that limits tokens alone. The bench writes no body, so no worker
-    /// is asked here: the form counts the asking.
+    /// ([`usage::asks_frame`]); any other pays the test of its stream word. The stream word and the
+    /// answer are each shown to an opaque reader: a route reads the first of its request and keeps
+    /// the second for the stream's relay. The route is the bench's own, so its compare is settled
+    /// at the build; a route makes it under a spec that limits tokens alone. The bench writes no
+    /// body, so no worker is asked here: the form counts the asking.
     #[inline(always)]
     fn asks_frame(streams: bool, policies: &PolicyRegistry) -> bool {
         black_box(black_box(streams) && usage::asks_frame(USAGE_ROUTE, policies.callers()))
@@ -777,8 +778,8 @@ pub mod bench_support {
         let pairs = registry
             .get_routing_snapshot(model)
             .pd_pairs(PdWire::Grpc, policies.pd_pairing_mode());
-        // The hold for an admission of the spec, lent where an engine stands and read behind the
-        // answer: a bench's pair waits for no turn.
+        // The hold for an admission of the spec, made for every pair as a pair route makes it,
+        // lent where an engine stands and read behind the answer: a bench's pair waits for no turn.
         let hold = RequestHold::default();
         let inputs = PlacementInputs {
             tokens,
