@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Cow,
+    cell::RefCell,
     fmt,
     sync::{Arc, OnceLock},
 };
@@ -339,31 +340,33 @@ impl Qwen3AudioProcessor {
         let frontend = self
             .frontend
             .get_or_init(|| Arc::new(MelFrontend::build(&self.params)));
-        let mut scratch = MelScratch::new(frontend, &self.params);
         let mut attention_mask = Vec::with_capacity(batch_size * max_frames);
         let mut feature_lengths = Vec::with_capacity(batch_size);
         let mut token_counts = Vec::with_capacity(batch_size);
         let mut item_sizes = Vec::with_capacity(batch_size);
 
-        for (features, waveform) in all_features.chunks_exact_mut(clip_values).zip(&waveforms) {
-            let feature_length = (waveform.len() / self.params.hop_length).min(max_frames);
-            frontend.log_mel(
-                waveform,
-                feature_length,
-                max_frames,
-                &self.params,
-                &mut scratch,
-                features,
-            );
+        with_mel_scratch(frontend, &self.params, |scratch| {
+            for (features, waveform) in all_features.chunks_exact_mut(clip_values).zip(&waveforms) {
+                let feature_length = (waveform.len() / self.params.hop_length).min(max_frames);
+                frontend.log_mel(
+                    waveform,
+                    feature_length,
+                    max_frames,
+                    &self.params,
+                    scratch,
+                    features,
+                );
 
-            attention_mask.extend((0..max_frames).map(|frame| i64::from(frame < feature_length)));
-            feature_lengths.push(feature_length as i64);
-            token_counts.push(qwen3_audio_output_length(
-                feature_length,
-                self.params.n_window,
-            ));
-            item_sizes.push((self.params.n_mels as u32, feature_length as u32));
-        }
+                attention_mask
+                    .extend((0..max_frames).map(|frame| i64::from(frame < feature_length)));
+                feature_lengths.push(feature_length as i64);
+                token_counts.push(qwen3_audio_output_length(
+                    feature_length,
+                    self.params.n_window,
+                ));
+                item_sizes.push((self.params.n_mels as u32, feature_length as u32));
+            }
+        });
 
         let encoder_input =
             Array3::from_shape_vec((batch_size, self.params.n_mels, max_frames), all_features)
@@ -595,6 +598,56 @@ impl MelScratch {
             power_cols: vec![ChunkFrames([0.0; FRAMES_PER_CHUNK]); fft_bins],
         }
     }
+}
+
+/// Bounds on `MelScratch` kept per thread (`<= 512 KiB`).
+const MAX_KEPT_FRAMES: usize = FRAMES_PER_CHUNK * 2048;
+const MAX_KEPT_FFT_SCRATCH: usize = 65_536;
+const MAX_KEPT_POWER_COLS: usize = 1025;
+
+thread_local! {
+    static MEL_SCRATCH: RefCell<Option<MelScratch>> = const { RefCell::new(None) };
+}
+
+fn with_mel_scratch<R>(
+    frontend: &MelFrontend,
+    params: &Qwen3AudioParams,
+    f: impl FnOnce(&mut MelScratch) -> R,
+) -> R {
+    let frames_len = FRAMES_PER_CHUNK * params.n_fft;
+    let fft_len = frontend.fft.get_inplace_scratch_len();
+    let fft_bins = params.n_fft / 2 + 1;
+    let kept = MEL_SCRATCH
+        .try_with(|slot| slot.borrow_mut().take())
+        .ok()
+        .flatten();
+    let mut scratch = match kept {
+        Some(mut s) => {
+            if s.frames.len() < frames_len {
+                s.frames.resize(frames_len, Complex32::new(0.0, 0.0));
+            }
+            if s.fft_scratch.len() < fft_len {
+                s.fft_scratch.resize(fft_len, Complex32::new(0.0, 0.0));
+            }
+            s.power_cols
+                .resize(fft_bins, ChunkFrames([0.0; FRAMES_PER_CHUNK]));
+            s
+        }
+        None => MelScratch::new(frontend, params),
+    };
+    let out = f(&mut scratch);
+    if scratch.frames.capacity() <= MAX_KEPT_FRAMES
+        && scratch.fft_scratch.capacity() <= MAX_KEPT_FFT_SCRATCH
+        && scratch.power_cols.capacity() <= MAX_KEPT_POWER_COLS
+    {
+        let _ = MEL_SCRATCH.try_with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if guard.is_none() {
+                *guard = Some(scratch);
+            }
+        });
+    }
+    out
 }
 
 impl MelFrontend {
