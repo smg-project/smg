@@ -86,7 +86,7 @@ fn filed_under(
     store.deciding(|world| {
         let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
-        let lease = issue(store, world, &taken, term, &decision, booked);
+        let lease = issue(store, world, objects, &taken, term, &decision, booked);
         (decision, lease.expect("the store files under its own term"))
     })
 }
@@ -597,7 +597,10 @@ fn a_pick_that_is_filed_no_lease_keeps_no_word() {
         let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
         let ahead = kept(store);
-        (ahead, issue(store, world, &taken, 9, &decision, booked))
+        (
+            ahead,
+            issue(store, world, objects, &taken, 9, &decision, booked),
+        )
     });
     assert!(
         matches!(refused, Err(LeaseRefused::TermAhead { .. })),
@@ -658,7 +661,7 @@ fn two_requests_of_one_seed_filed_crossed_each_true_up_their_own_tenant() {
             let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
             let (decision, booked) = decided.expect("the engine decides");
             between();
-            let filed = issue(store, world, &taken, 1, &decision, booked);
+            let filed = issue(store, world, objects, &taken, 1, &decision, booked);
             let filed = filed.expect("the store files under its own term");
             filed.expect("a pick")
         })
