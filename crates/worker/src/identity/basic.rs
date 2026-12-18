@@ -2102,11 +2102,13 @@ impl Worker for BasicWorker {
 
     fn reset_circuit_breaker(&self) {
         self.circuit_breaker.load().reset();
+        self.publish_state();
     }
 
     fn readmit_circuit_breaker(&self) -> bool {
         let breaker = self.circuit_breaker.load();
         if breaker.try_half_open() {
+            self.publish_state();
             return true;
         }
         breaker.clear_failure_streak();
