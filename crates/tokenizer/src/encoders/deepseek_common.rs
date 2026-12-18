@@ -1520,7 +1520,7 @@ mod tests {
                 panic!("simulated panic");
             });
             let after_panic = deepseek_v41::render_messages(
-                vec![json!({ "role": "user", "content": "ok" })],
+                Cow::Owned(vec![json!({ "role": "user", "content": "ok" })]),
                 None,
                 None,
                 deepseek_v41::ThinkingMode::Chat,
@@ -1536,7 +1536,7 @@ mod tests {
                 json!({ "role": "unknown_role", "content": "boom" }),
             ];
             assert!(deepseek_v41::render_messages(
-                bad_v41,
+                Cow::Owned(bad_v41),
                 None,
                 None,
                 deepseek_v41::ThinkingMode::Chat,
@@ -1549,7 +1549,7 @@ mod tests {
             );
             let fresh_v41 = std::thread::spawn(move || {
                 deepseek_v41::render_messages(
-                    vec![json!({ "role": "user", "content": "ok" })],
+                    Cow::Owned(vec![json!({ "role": "user", "content": "ok" })]),
                     None,
                     None,
                     deepseek_v41::ThinkingMode::Chat,
@@ -1561,7 +1561,7 @@ mod tests {
             .join()
             .unwrap();
             let after_v41_err = deepseek_v41::render_messages(
-                vec![json!({ "role": "user", "content": "ok" })],
+                Cow::Owned(vec![json!({ "role": "user", "content": "ok" })]),
                 None,
                 None,
                 deepseek_v41::ThinkingMode::Chat,
@@ -2080,7 +2080,7 @@ mod tests {
                     effort_table,
                 };
                 let warm = deepseek_v41::render_messages(
-                    msgs.clone(),
+                    Cow::Borrowed(&msgs),
                     req_tools.as_deref(),
                     req_rf.clone(),
                     mode,
@@ -2090,7 +2090,7 @@ mod tests {
                 // Save warm buffer, run on a fresh empty TLS cell, then restore warm buffer.
                 let saved = PROMPT_SCRATCH.with(std::cell::Cell::take);
                 let fresh = deepseek_v41::render_messages(
-                    msgs,
+                    Cow::Owned(msgs),
                     req_tools.as_deref(),
                     req_rf,
                     mode,
