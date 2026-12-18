@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use smg_grpc_client::{tokenizer_bundle, tokenizer_bundle::StreamBundle};
 use smg_worker::{
     identity::basic::{ConnectionMode, Worker},
+    registry::WorkerId,
     worker::WorkerStatus,
 };
 use tracing::{debug, error, info, warn};
@@ -99,11 +100,13 @@ impl TokenizerLoadFailure {
     }
 }
 
+const REMOVED_SKIP_MSG: &str = "Tokenizer was removed; skipping worker autoload";
+
 #[derive(Debug, Default)]
 struct ModelLoadState {
     in_flight: u32,
     failure: Option<TokenizerLoadFailure>,
-    recheck_on_end: bool,
+    recheck_on_end: Option<Option<WorkerId>>,
 }
 
 /// A model is pending while any accepted load is in flight, regardless of earlier failures.
@@ -122,10 +125,18 @@ impl TokenizerLoadFailures {
     /// Count the load and clear any failure while holding the queue slot, just before handoff.
     /// Even a job that finishes immediately must find its count.
     pub fn load_started(&self, model: &str) {
+        self.start_load(model, false);
+    }
+
+    pub(crate) fn start_load(&self, model: &str, keep_removed: bool) {
         let mut state = self.by_model.entry(model.to_string()).or_default();
-        state.recheck_on_end &= state.in_flight > 0;
+        if state.in_flight == 0 {
+            state.recheck_on_end = None;
+        }
         state.in_flight += 1;
-        state.failure = None;
+        if !keep_removed || state.failure != Some(TokenizerLoadFailure::Removed) {
+            state.failure = None;
+        }
     }
 
     /// Returns `true` when no loads remain for this model, including when [`Self::load_started`]
@@ -136,7 +147,9 @@ impl TokenizerLoadFailures {
         };
         state.in_flight = state.in_flight.saturating_sub(1);
         let last = state.in_flight == 0;
-        state.recheck_on_end &= !last;
+        if last {
+            state.recheck_on_end = None;
+        }
         drop(state);
         self.forget_if_blank(model);
         last
@@ -165,35 +178,29 @@ impl TokenizerLoadFailures {
         had
     }
 
-    /// Drop idle recorded failures for models no canonical worker serves.
     pub(crate) fn clear_unserved(&self, workers: &WorkerRegistry) {
         self.by_model
             .retain(|model, state| state.in_flight > 0 || workers.model_has_workers(model));
     }
 
-    /// Record an explicit removal and disarm any pending recheck.
     pub(crate) fn mark_removed(&self, model: &str) -> bool {
         let mut state = self.by_model.entry(model.to_string()).or_default();
-        state.recheck_on_end = false;
-        let newly = state.failure != Some(TokenizerLoadFailure::Removed);
-        state.failure = Some(TokenizerLoadFailure::Removed);
-        newly
+        state.recheck_on_end = None;
+        state.failure.replace(TokenizerLoadFailure::Removed) != Some(TokenizerLoadFailure::Removed)
     }
 
-    /// Whether an explicit removal is recorded, including while a load is in flight.
     pub(crate) fn is_removed(&self, model: &str) -> bool {
         self.by_model
             .get(model)
             .is_some_and(|state| state.failure == Some(TokenizerLoadFailure::Removed))
     }
 
-    /// Decide under one shard lock whether reconciliation should act now, arm
-    /// `recheck_on_end` behind an in-flight load, or skip.
     pub(crate) fn begin_reconcile(
         &self,
         model: &str,
         allow_initial: bool,
         arm_recheck: bool,
+        preferred: Option<&WorkerId>,
         has_source: bool,
     ) -> bool {
         let Some(mut state) = self.by_model.get_mut(model) else {
@@ -201,19 +208,19 @@ impl TokenizerLoadFailures {
         };
         if state.in_flight > 0 {
             if arm_recheck && state.failure != Some(TokenizerLoadFailure::Removed) {
-                state.recheck_on_end = true;
+                let prev = state.recheck_on_end.take().flatten();
+                state.recheck_on_end = Some(preferred.cloned().or(prev));
             }
             return false;
         }
         match state.failure {
             Some(TokenizerLoadFailure::Removed) => false,
             Some(TokenizerLoadFailure::Failed(_)) => true,
-            Some(TokenizerLoadFailure::NoSource) => allow_initial && has_source,
+            Some(TokenizerLoadFailure::NoSource) => has_source,
             None => allow_initial,
         }
     }
 
-    /// End one load atomically under one shard lock. Returns whether an armed recheck should run.
     #[must_use]
     pub(crate) fn finish_load(
         &self,
@@ -221,52 +228,39 @@ impl TokenizerLoadFailures {
         workers: &WorkerRegistry,
         model: &str,
         result: &Result<String, String>,
-    ) -> bool {
+    ) -> Option<Option<WorkerId>> {
         let mut state = self.by_model.entry(model.to_string()).or_default();
         state.in_flight = state.in_flight.saturating_sub(1);
         if state.in_flight > 0 {
-            return false;
+            return None;
         }
-        let should_recheck = std::mem::take(&mut state.recheck_on_end);
-        let loaded = registry.contains(model);
-        if loaded || !workers.model_has_workers(model) {
-            state.failure = None;
-            drop(state);
-            self.forget_if_blank(model);
-            if let (false, Err(error)) = (loaded, result) {
-                debug!(
-                    name = %model,
-                    error = %error,
-                    "Tokenizer load failed for a name no served model carries; nothing to record"
-                );
+        let recheck = state.recheck_on_end.take();
+        let (loaded, served) = (registry.contains(model), workers.model_has_workers(model));
+        if !loaded && served && state.failure == Some(TokenizerLoadFailure::Removed) {
+            return None;
+        }
+        let newly_failed = match result {
+            Err(error) if !loaded && served => {
+                let prev = state
+                    .failure
+                    .replace(TokenizerLoadFailure::Failed(error.clone()));
+                prev != state.failure
             }
-            return false;
-        }
-        if state.failure == Some(TokenizerLoadFailure::Removed) {
-            return false;
-        }
-        match result {
-            Ok(_) => {
+            _ => {
                 state.failure = None;
-                drop(state);
-                self.forget_if_blank(model);
-                should_recheck
+                false
             }
-            Err(error) => {
-                let failure = TokenizerLoadFailure::Failed(error.clone());
-                let newly_failed = state.failure.as_ref() != Some(&failure);
-                state.failure = Some(failure);
-                drop(state);
-                if newly_failed {
-                    warn!(
-                        model = %model,
-                        error = %error,
-                        "Tokenizer load failed for a served model; its requests answer 503 tokenizer_load_failed until a tokenizer is registered"
-                    );
-                }
-                should_recheck
+        };
+        drop(state);
+        self.forget_if_blank(model);
+        if let (false, Err(error)) = (loaded, result) {
+            if !served {
+                debug!(name = %model, error = %error, "Tokenizer load failed for a name no served model carries; nothing to record");
+            } else if newly_failed {
+                warn!(model = %model, error = %error, "Tokenizer load failed for a served model; its requests answer 503 tokenizer_load_failed until a tokenizer is registered");
             }
         }
+        (!loaded && served).then_some(recheck).flatten()
     }
 
     /// The model's recorded failure, unless a load is in flight.
@@ -279,7 +273,7 @@ impl TokenizerLoadFailures {
 
     fn forget_if_blank(&self, model: &str) {
         self.by_model.remove_if(model, |_, state| {
-            state.in_flight == 0 && state.failure.is_none() && !state.recheck_on_end
+            state.in_flight == 0 && state.failure.is_none() && state.recheck_on_end.is_none()
         });
     }
 }
@@ -352,6 +346,9 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                 let name = name.clone();
                 let id = id.clone();
                 async move {
+                    if for_worker && app_context.tokenizer_load_failures.is_removed(&name) {
+                        return Err(REMOVED_SKIP_MSG.to_string());
+                    }
                     let tokenizer = load_tokenizer(
                         &app_context,
                         &id,
@@ -361,6 +358,10 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                         cache_cfg,
                     )
                     .await?;
+                    if for_worker && app_context.tokenizer_load_failures.is_removed(&name) {
+                        app_context.multimodal_config_registry.remove(&id);
+                        return Err(REMOVED_SKIP_MSG.to_string());
+                    }
                     // Record ownership under the per-name lock before publication so readers
                     // can identify worker-loaded entries as soon as they appear.
                     if for_worker {
@@ -373,10 +374,22 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
 
         match result {
             Ok(outcome) => {
+                let loaded = for_worker && matches!(outcome, LoadOutcome::Loaded { .. });
+                if loaded && app_context.tokenizer_load_failures.is_removed(&name) {
+                    let removed = app_context.tokenizer_registry.remove_if_id(&name, &id);
+                    if removed.is_some() {
+                        app_context.multimodal_config_registry.remove(&id);
+                        app_context.worker_loaded_tokenizers.remove(&id);
+                    }
+                    return Err(WorkflowError::StepFailed {
+                        step_id: StepId::new("load_tokenizer"),
+                        message: REMOVED_SKIP_MSG.to_string(),
+                    });
+                }
                 let vocab_size = note_load_outcome(&app_context, config, &outcome)?;
                 // Recheck after publication. If the last worker left mid-load, its removal
                 // could not release the unpublished entry.
-                if for_worker && matches!(outcome, LoadOutcome::Loaded { .. }) {
+                if loaded {
                     ReleaseTokenizerStep::release_if_unserved(&app_context, &name);
                 }
 
@@ -387,17 +400,23 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                 Ok(StepResult::Success)
             }
             Err(e) => {
-                error!("Failed to load tokenizer '{}': {}", name, e);
+                let message = e.to_string();
+                if message != REMOVED_SKIP_MSG {
+                    error!("Failed to load tokenizer '{}': {}", name, message);
+                }
                 Err(WorkflowError::StepFailed {
                     step_id: StepId::new("load_tokenizer"),
-                    message: e.to_string(),
+                    message,
                 })
             }
         }
     }
 
-    fn is_retryable(&self, _error: &WorkflowError) -> bool {
-        true
+    fn is_retryable(&self, error: &WorkflowError) -> bool {
+        !matches!(
+            error,
+            WorkflowError::StepFailed { message, .. } if message == REMOVED_SKIP_MSG
+        )
     }
 }
 

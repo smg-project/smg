@@ -18,8 +18,9 @@ use super::steps::local::{
 use crate::app_context::AppContext;
 
 pub(crate) enum ReconcileMode<'a> {
+    Import,
     ReadyPromotion(Option<&'a WorkerId>),
-    PostLoadRecheck(Option<(&'a str, Option<&'a str>)>),
+    PostLoadRecheck(Option<&'a WorkerId>, Option<(&'a str, Option<&'a str>)>),
 }
 
 /// Spawns the task that follows the registry's events. With tokenizer
@@ -142,11 +143,11 @@ async fn load_tokenizer_of_import(context: &AppContext, worker_id: &WorkerId) {
     let Some(job_queue) = context.worker_job_queue.get() else {
         return;
     };
-    let chat_template = match worker_source(context, worker.as_ref()) {
-        Some(_) => resolve_chat_template(context, worker.as_ref(), model_id, true).await,
-        None if any_source(context, &live_grpc_workers(context, model_id)) => return,
-        None => None,
-    };
+    if worker_source(context, worker.as_ref()).is_none() {
+        reconcile_model_tokenizer(context, model_id, ReconcileMode::Import).await;
+        return;
+    }
+    let chat_template = resolve_chat_template(context, worker.as_ref(), model_id, true).await;
     if !reg.get(worker_id).is_some_and(|c| Arc::ptr_eq(&worker, &c)) || skip() {
         return;
     }
@@ -156,17 +157,11 @@ async fn load_tokenizer_of_import(context: &AppContext, worker_id: &WorkerId) {
 
 fn worker_source<'a>(context: &'a AppContext, worker: &'a dyn Worker) -> Option<&'a str> {
     let cfg = &context.router_config;
-    let labels = &worker.metadata().spec.labels;
     tokenizer_source(
-        labels,
+        &worker.metadata().spec.labels,
         cfg.tokenizer_path.as_deref(),
         cfg.model_path.as_deref(),
     )
-}
-
-fn any_source(context: &AppContext, live: &[(WorkerId, Arc<dyn Worker>, bool)]) -> bool {
-    live.iter()
-        .any(|(_, w, _)| worker_source(context, w.as_ref()).is_some())
 }
 
 /// Reconciles the autoloaded tokenizer of `model_id` from its live canonical
@@ -190,17 +185,18 @@ pub(crate) async fn reconcile_model_tokenizer(
         return;
     };
     let live = live_grpc_workers(context, model_id);
-    let (is_recheck, preferred, failed) = match mode {
-        ReconcileMode::ReadyPromotion(id) => (false, id, None),
-        ReconcileMode::PostLoadRecheck(failed) => (true, None, failed),
+    let (allow_initial, arm_recheck, require_ready, preferred, failed) = match mode {
+        ReconcileMode::Import => (true, true, false, None, None),
+        ReconcileMode::ReadyPromotion(id) => (false, true, true, id, None),
+        ReconcileMode::PostLoadRecheck(id, failed) => (true, false, false, id, failed),
     };
-    let has_ready = live
+    let has_ready = !require_ready || live.iter().any(|x| x.1.status() == WorkerStatus::Ready);
+    let has_src = live
         .iter()
-        .any(|(_, w, _)| w.status() == WorkerStatus::Ready);
-    let has_source = any_source(context, &live);
+        .any(|x| worker_source(context, x.1.as_ref()).is_some());
     if live.is_empty()
-        || (!is_recheck && !has_ready)
-        || !failures.begin_reconcile(model_id, is_recheck, !is_recheck, has_source)
+        || !has_ready
+        || !failures.begin_reconcile(model_id, allow_initial, arm_recheck, preferred, has_src)
     {
         return;
     }
@@ -215,8 +211,8 @@ pub(crate) async fn reconcile_model_tokenizer(
             };
             let key = (
                 rank,
-                failed.is_some_and(|(fs, ft)| src == fs && tpl.as_deref() == ft),
                 preferred.is_some_and(|p| p != id),
+                failed.is_some_and(|(fs, ft)| src == fs && tpl.as_deref() == ft),
                 *imported,
             );
             if best.as_ref().is_none_or(|(k, _, _)| key < *k) {
@@ -242,10 +238,8 @@ fn live_grpc_workers(
             let id = reg.get_id_by_url(entry.url())?;
             let w = reg.get(&id)?;
             let canonical = w.model_id() == model_id || w.any_model(&mut |c| c.id == model_id);
-            (canonical && w.connection_mode().uses_grpc_pipeline()).then(|| {
-                reg.origin_of(&id)
-                    .map(|o| (id, w, follows || o == WorkerOrigin::Mesh))
-            })?
+            let imported = follows || reg.origin_of(&id)? == WorkerOrigin::Mesh;
+            (canonical && w.connection_mode().uses_grpc_pipeline()).then_some((id, w, imported))
         })
         .collect()
 }
@@ -261,13 +255,8 @@ async fn resolve_chat_template(
         .iter()
         .find(|c| c.id == model_id)
         .and_then(|c| c.chat_template.clone());
-    if !imported {
-        return card.or_else(|| context.router_config.chat_template.clone());
-    }
-    // The card's template is a path on the owner's node: use it where the file
-    // stands here too; where not, this node's configured template wins.
     match card {
-        Some(path) if tokio::fs::try_exists(&path).await.unwrap_or(false) => Some(path),
+        Some(p) if !imported || tokio::fs::try_exists(&p).await.unwrap_or(false) => Some(p),
         card => context.router_config.chat_template.clone().or(card),
     }
 }

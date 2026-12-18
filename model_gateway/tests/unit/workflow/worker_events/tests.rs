@@ -60,11 +60,12 @@ impl Harness {
         self.sentinel_seq += 1;
         let seq = self.sentinel_seq;
         let sentinel_model = format!("__sync_sentinel_{seq}__");
-        let sentinel_worker = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{}", 40000 + seq))
-            .model(ModelCard::new(&sentinel_model))
-            .label("tokenizer_path", "/sentinel/tok")
-            .connection_mode(ConnectionMode::Grpc)
-            .build();
+        let sentinel_worker =
+            BasicWorkerBuilder::new(format!("grpc://sync-sentinel.invalid:{}", 40000 + seq))
+                .model(ModelCard::new(&sentinel_model))
+                .label("tokenizer_path", "/sentinel/tok")
+                .connection_mode(ConnectionMode::Grpc)
+                .build();
         self.app
             .worker_registry
             .on_remote_worker_state(&RemoteWorkerState {
@@ -1256,16 +1257,23 @@ async fn auto_released_ok_load_reconciles_deferred_promotion() {
         "promotion while in_flight == 1 must defer and arm recheck_on_end"
     );
 
-    assert!(
-        h.app.tokenizer_load_failures.finish_load(
+    let preferred = h
+        .app
+        .tokenizer_load_failures
+        .finish_load(
             &h.app.tokenizer_registry,
             &h.app.worker_registry,
             "auto-rel",
             &Ok("loaded then auto-released".to_owned()),
-        ),
-        "final Ok completion with no registered tokenizer must trigger post-load recheck"
-    );
-    reconcile_model_tokenizer(&h.app, "auto-rel", ReconcileMode::PostLoadRecheck(None)).await;
+        )
+        .expect("final Ok completion with no registered tokenizer must trigger post-load recheck");
+    assert_eq!(preferred, Some(id_v2));
+    reconcile_model_tokenizer(
+        &h.app,
+        "auto-rel",
+        ReconcileMode::PostLoadRecheck(preferred.as_ref(), None),
+    )
+    .await;
 
     let retried = h.drain_tokenizer_jobs().await;
     assert_eq!(retried.len(), 1);
@@ -1460,5 +1468,163 @@ async fn queued_overlapping_import_skips_after_explicit_delete() {
     assert_eq!(
         h.app.tokenizer_load_failures.get("del-overlap-model"),
         Some(TokenizerLoadFailure::Removed)
+    );
+}
+
+/// A sourceless primary import reconciles from a live multi-model peer that advertises the model.
+#[tokio::test]
+async fn sourceless_import_reconciles_from_multi_model_peer_source() {
+    let mut h = Harness::new(default_config()).await;
+    let multi = BasicWorkerBuilder::new("grpc://127.0.0.1:31098")
+        .models(vec![ModelCard::new("peer-a"), ModelCard::new("peer-b")])
+        .label("tokenizer_path", "/tok/peer-ab")
+        .connection_mode(ConnectionMode::Grpc)
+        .build();
+    h.app
+        .worker_registry
+        .on_remote_worker_state(&RemoteWorkerState {
+            worker_id: "mesh-multi-src".to_owned(),
+            model_id: "peer-a".to_owned(),
+            url: multi.url().to_owned(),
+            health: true,
+            version: 1,
+            spec: serde_json::to_vec(&multi.metadata().spec).expect("multi spec serializes"),
+        });
+    let initial = h.drain_tokenizer_jobs().await;
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].name, "peer-a");
+
+    h.import_mesh_worker(
+        "mesh-sourceless-b",
+        "grpc://127.0.0.1:31099",
+        "peer-b",
+        None,
+        None,
+        true,
+    );
+    let jobs = h.drain_tokenizer_jobs().await;
+    assert_eq!(
+        jobs.len(),
+        1,
+        "sourceless primary-b import must reconcile from multi-model peer source"
+    );
+    assert_eq!(jobs[0].name, "peer-b");
+    assert_eq!(jobs[0].source, "/tok/peer-ab");
+}
+
+/// An import blocked in queue capacity reservation preserves an explicit DELETE once accepted.
+#[tokio::test]
+async fn queued_worker_autoload_waiting_for_slot_preserves_explicit_delete() {
+    let mut h = Harness::new(default_config()).await;
+    let dir = tokenizer_dir();
+    let valid_source = dir.path().to_str().expect("utf8").to_owned();
+    h.app
+        .workflow_engines
+        .set(WorkflowEngines::new(&h.app.router_config))
+        .ok();
+    let queue = Arc::clone(h.app.worker_job_queue.get().expect("queue"));
+
+    let mut held = Vec::new();
+    for _ in 0..QueueTest::capacity(&queue) {
+        held.push(QueueTest::reserve_slot(&queue).await.expect("slot"));
+    }
+
+    h.import_mesh_worker(
+        "mesh-slot-wait",
+        "grpc://127.0.0.1:31100",
+        "slot-wait-model",
+        Some(&valid_source),
+        None,
+        true,
+    );
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    note_tokenizer_removed(
+        &h.app.tokenizer_load_failures,
+        &h.app.worker_registry,
+        "slot-wait-model",
+    );
+    assert_eq!(
+        h.app.tokenizer_load_failures.get("slot-wait-model"),
+        Some(TokenizerLoadFailure::Removed)
+    );
+    drop(held);
+
+    let jobs = h.drain_tokenizer_jobs().await;
+    assert_eq!(
+        jobs.len(),
+        1,
+        "import must have passed pre-submit check and waited on tx.reserve"
+    );
+    assert!(
+        h.execute_tokenizer_job(jobs.into_iter().next().expect("job"))
+            .await
+            .is_err(),
+        "worker autoload accepted after DELETE must skip instead of publishing"
+    );
+    assert!(!h.app.tokenizer_registry.contains("slot-wait-model"));
+    assert_eq!(
+        h.app.tokenizer_load_failures.get("slot-wait-model"),
+        Some(TokenizerLoadFailure::Removed)
+    );
+}
+
+/// A deferred Ready promotion retains its worker ID and prefers that worker on PostLoadRecheck.
+#[tokio::test]
+async fn deferred_promotion_prefers_promoted_ready_worker_over_failed_peer() {
+    let mut h = Harness::new(default_config()).await;
+
+    h.import_mesh_worker(
+        "mesh-def-a",
+        "grpc://127.0.0.1:31101",
+        "deferred-promo-model",
+        Some("/worker-only/a"),
+        Some("/peer-only/missing.jinja"),
+        true,
+    );
+    let initial = h.drain_tokenizer_jobs().await;
+    assert_eq!(initial.len(), 1);
+    let job_a = initial.into_iter().next().expect("job_a");
+
+    // NotReady worker B starts its own load while Ready worker A is in flight.
+    h.import_mesh_worker(
+        "mesh-def-b",
+        "grpc://127.0.0.1:31102",
+        "deferred-promo-model",
+        Some("/worker-only/b"),
+        None,
+        false,
+    );
+    let peer = h.drain_tokenizer_jobs().await;
+    assert_eq!(peer.len(), 1);
+    let job_b = peer.into_iter().next().expect("job_b");
+
+    assert!(h.execute_tokenizer_job(job_a).await.is_err());
+    assert!(h.drain_tokenizer_jobs().await.is_empty());
+
+    // B promotes to Ready while its own load is still ending, arming a deferred recheck.
+    h.import_mesh_worker(
+        "mesh-def-b",
+        "grpc://127.0.0.1:31102",
+        "deferred-promo-model",
+        Some("/worker-only/b"),
+        None,
+        true,
+    );
+    assert!(h.drain_tokenizer_jobs().await.is_empty());
+
+    // B fails last: the recheck must still prefer newly Ready B over A's missing template.
+    assert!(h.execute_tokenizer_job(job_b).await.is_err());
+    let rechecked = h.drain_tokenizer_jobs().await;
+    assert_eq!(rechecked.len(), 1);
+    assert_eq!(
+        (
+            rechecked[0].source.as_str(),
+            rechecked[0].chat_template_path.as_deref()
+        ),
+        ("/worker-only/b", None),
+        "deferred promotion must prefer the newly Ready worker over an earlier failed peer"
     );
 }

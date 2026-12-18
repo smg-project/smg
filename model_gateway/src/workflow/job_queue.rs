@@ -589,7 +589,8 @@ impl JobHost for AppContext {
 
     fn accepted(&self, job: &Job) {
         if let Job::AddTokenizer { config } = job {
-            self.tokenizer_load_failures.load_started(&config.name);
+            self.tokenizer_load_failures
+                .start_load(&config.name, config.for_worker);
         }
     }
 
@@ -1060,10 +1061,6 @@ impl JobHost for AppContext {
                 // noted for the model (a failure of the model's last load
                 // answers its requests 503 tokenizer_load_failed).
                 let result = async {
-                    if config.for_worker && context.tokenizer_load_failures.is_removed(&config.name)
-                    {
-                        return Err("Tokenizer was removed; skipping worker autoload".to_string());
-                    }
                     let engines = workflow_engines(context)?;
 
                     let workflow_data =
@@ -1091,7 +1088,7 @@ impl JobHost for AppContext {
                         .await
                 }
                 .await;
-                if context.tokenizer_load_failures.finish_load(
+                if let Some(preferred) = context.tokenizer_load_failures.finish_load(
                     &context.tokenizer_registry,
                     &context.worker_registry,
                     &config.name,
@@ -1100,7 +1097,7 @@ impl JobHost for AppContext {
                     let failed = result
                         .is_err()
                         .then_some((config.source.as_str(), config.chat_template_path.as_deref()));
-                    let mode = ReconcileMode::PostLoadRecheck(failed);
+                    let mode = ReconcileMode::PostLoadRecheck(preferred.as_ref(), failed);
                     reconcile_model_tokenizer(context, &config.name, mode).await;
                 }
                 result

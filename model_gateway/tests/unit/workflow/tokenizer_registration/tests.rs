@@ -394,14 +394,18 @@ fn recheck_on_end_waits_for_last_in_flight_load_and_fires_once() {
 
     failures.load_started("m");
     failures.load_started("m");
-    assert!(!failures.begin_reconcile("m", false, true, true));
+    let promoted = WorkerId::from_string("w-promoted".to_string());
+    assert!(!failures.begin_reconcile("m", false, true, Some(&promoted), true));
 
-    assert!(!failures.finish_load(&registry, &workers, "m", &Err("first".to_string())));
+    assert!(failures
+        .finish_load(&registry, &workers, "m", &Err("first".to_string()))
+        .is_none());
     assert_eq!(failures.get("m"), None, "second load still in flight");
 
-    assert!(
+    assert_eq!(
         failures.finish_load(&registry, &workers, "m", &Err("second".to_string())),
-        "last failed load consumes the armed recheck"
+        Some(Some(promoted)),
+        "last failed load consumes the armed recheck with its promoted worker id"
     );
     assert_eq!(
         failures.get("m"),
@@ -410,7 +414,9 @@ fn recheck_on_end_waits_for_last_in_flight_load_and_fires_once() {
 
     failures.load_started("m");
     assert!(
-        !failures.finish_load(&registry, &workers, "m", &Err("third".to_string())),
+        failures
+            .finish_load(&registry, &workers, "m", &Err("third".to_string()))
+            .is_none(),
         "no second recheck without a new promotion"
     );
 }
@@ -444,12 +450,16 @@ fn load_started_preserves_armed_recheck_while_another_load_is_in_flight() {
     let workers = serving("m");
 
     failures.load_started("m");
-    assert!(!failures.begin_reconcile("m", true, true, true));
+    assert!(!failures.begin_reconcile("m", true, true, None, true));
     failures.load_started("m");
 
-    assert!(!failures.finish_load(&registry, &workers, "m", &Err("first".to_string())));
+    assert!(failures
+        .finish_load(&registry, &workers, "m", &Err("first".to_string()))
+        .is_none());
     assert!(
-        failures.finish_load(&registry, &workers, "m", &Err("second".to_string())),
+        failures
+            .finish_load(&registry, &workers, "m", &Err("second".to_string()))
+            .is_some(),
         "a second load_started while in_flight > 0 must preserve recheck_on_end"
     );
 }
@@ -463,17 +473,21 @@ fn finish_load_ok_rechecks_deferred_import_after_auto_release_but_preserves_dele
     let workers = serving("m");
 
     failures.load_started("m");
-    assert!(!failures.begin_reconcile("m", true, true, true));
+    assert!(!failures.begin_reconcile("m", true, true, None, true));
     assert!(
-        failures.finish_load(&registry, &workers, "m", &Ok("released".to_string())),
+        failures
+            .finish_load(&registry, &workers, "m", &Ok("released".to_string()))
+            .is_some(),
         "final Ok completion with no registered tokenizer and an armed recheck must reconcile"
     );
 
     failures.load_started("m");
-    assert!(!failures.begin_reconcile("m", false, true, true));
+    assert!(!failures.begin_reconcile("m", false, true, None, true));
     note_tokenizer_removed(&failures, &workers, "m");
     assert!(
-        !failures.finish_load(&registry, &workers, "m", &Ok("deleted".to_string())),
+        failures
+            .finish_load(&registry, &workers, "m", &Ok("deleted".to_string()))
+            .is_none(),
         "explicit DELETE before final Ok completion must suppress recheck"
     );
     assert_eq!(
@@ -491,10 +505,12 @@ fn finish_load_err_preserves_explicit_delete_and_skips_recheck() {
     let workers = serving("m");
 
     failures.load_started("m");
-    assert!(!failures.begin_reconcile("m", false, true, true));
+    assert!(!failures.begin_reconcile("m", false, true, None, true));
     note_tokenizer_removed(&failures, &workers, "m");
     assert!(
-        !failures.finish_load(&registry, &workers, "m", &Err("boom".to_string())),
+        failures
+            .finish_load(&registry, &workers, "m", &Err("boom".to_string()))
+            .is_none(),
         "explicit DELETE before final Err completion must suppress recheck"
     );
     assert_eq!(
@@ -503,7 +519,7 @@ fn finish_load_err_preserves_explicit_delete_and_skips_recheck() {
         "explicit DELETE before final Err completion must stay Removed"
     );
     assert!(
-        !failures.begin_reconcile("m", true, true, true),
+        !failures.begin_reconcile("m", true, true, None, true),
         "subsequent imports or promotions must still skip Removed"
     );
 }
@@ -1140,4 +1156,71 @@ fn a_tiktoken_bundle_beside_a_template_that_does_not_load_registers_without_remo
 
     assert!(released.is_ok(), "{:?}", released.err());
     assert!(load_tokenizer_from_bundle(&bundle, None, true).is_err());
+}
+
+/// An already-running worker autoload attempt skips under the per-name loading lock
+/// and stops retrying after an explicit DELETE, while an operator load still runs.
+#[tokio::test]
+async fn in_flight_worker_retry_skips_after_explicit_delete() {
+    let dir = test_support::tokenizer_dir();
+    let source = dir.path().to_str().unwrap();
+    let app_context = app_context(serving("m"));
+    note_tokenizer_removed(
+        &app_context.tokenizer_load_failures,
+        &app_context.worker_registry,
+        "m",
+    );
+
+    let worker_req = TokenizerConfigRequest {
+        id: "t-worker-retry".to_string(),
+        name: "m".to_string(),
+        source: source.to_string(),
+        chat_template_path: None,
+        cache_config: None,
+        fail_on_duplicate: false,
+        for_worker: true,
+    };
+    let mut ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(worker_req.clone(), Arc::clone(&app_context)),
+    );
+    let err = LoadTokenizerStep
+        .execute(&mut ctx)
+        .await
+        .expect_err("worker retry must skip after explicit DELETE");
+    assert!(
+        !LoadTokenizerStep.is_retryable(&err),
+        "removed worker autoload must not keep retrying"
+    );
+    assert!(!app_context.tokenizer_registry.contains("m"));
+
+    let engines = crate::workflow::WorkflowEngines::new(&app_context.router_config);
+    let id = engines
+        .tokenizer
+        .start_workflow(
+            wfaas::WorkflowId::new("tokenizer_registration"),
+            create_tokenizer_workflow_data(worker_req, Arc::clone(&app_context)),
+        )
+        .await
+        .expect("workflow starts");
+    let state = engines
+        .tokenizer
+        .wait_for_terminal_state(id, "t-worker-retry", Duration::from_secs(5))
+        .await
+        .expect("workflow ends");
+    assert_eq!(state.status, wfaas::WorkflowStatus::Failed);
+    assert_eq!(
+        state
+            .step_states
+            .get(&StepId::new("load_tokenizer"))
+            .expect("step state")
+            .attempt,
+        1,
+        "removed worker autoload must fail on attempt 1 without backoff retries"
+    );
+    assert!(!app_context.tokenizer_registry.contains("m"));
+
+    // An operator registration (`for_worker: false`) still loads after DELETE.
+    load(&app_context, "t-op", "m", source, false).await;
+    assert!(app_context.tokenizer_registry.contains("m"));
 }
