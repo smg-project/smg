@@ -1164,7 +1164,9 @@ bindings:
         ..Seen::default()
     };
     let client = http::client().unwrap();
-    let findings = evaluate(&cell, &seen, &bed, &client).await.unwrap();
+    let eval = evaluate(&cell, &seen, &bed, &client, Checks::All).await;
+    assert!(eval.error.is_none(), "{:?}", eval.error);
+    let findings = eval.findings;
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(
         findings[0].starts_with("`lead`: rate limit:") && findings[0].contains("passed 3"),
@@ -1302,7 +1304,10 @@ bindings:
     let client = http::client().unwrap();
     let error = format!(
         "{:#}",
-        evaluate(&cell, &seen, &bed, &client).await.unwrap_err()
+        evaluate(&cell, &seen, &bed, &client, Checks::All)
+            .await
+            .error
+            .unwrap()
     );
     assert!(
         error.contains("controller `lead`'s metrics page") && !error.contains("the gateway"),
@@ -2453,9 +2458,10 @@ expect: [{ answers: { of: one, status: 200 } }]
     let client = http::client().unwrap();
     let error = format!(
         "{:#}",
-        evaluate(&loaded, &Seen::default(), &bed, &client)
+        evaluate(&loaded, &Seen::default(), &bed, &client, Checks::All)
             .await
-            .unwrap_err()
+            .error
+            .unwrap()
     );
     assert_eq!(
         error,
@@ -2687,7 +2693,9 @@ bindings:
         ..Seen::default()
     };
     let client = http::client().unwrap();
-    let findings = evaluate(&loaded, &seen, &bed, &client).await.unwrap();
+    let eval = evaluate(&loaded, &seen, &bed, &client, Checks::All).await;
+    assert!(eval.error.is_none(), "{:?}", eval.error);
+    let findings = eval.findings;
     assert!(
         findings.is_empty(),
         "two legal pre-edit admissions at 2 RPM followed by reduction to 1 RPM should pass: {findings:?}"
@@ -2914,7 +2922,9 @@ bindings:
         ..Seen::default()
     };
     let client = http::client().unwrap();
-    let findings = evaluate(&loaded, &seen, &bed, &client).await.unwrap();
+    let eval = evaluate(&loaded, &seen, &bed, &client, Checks::All).await;
+    assert!(eval.error.is_none(), "{:?}", eval.error);
+    let findings = eval.findings;
     assert!(
         findings.is_empty(),
         "standalone gateway keeps startup request-id restatement after sampling is disabled: {findings:?}"
@@ -3343,4 +3353,118 @@ bindings:
         &fill,
     );
     assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[tokio::test]
+async fn scheduler_settle_error_preserves_at_rest_findings_and_until_broken_stops_early() {
+    use std::sync::{atomic::AtomicUsize, Arc};
+
+    use crate::bed::tests::{metrics_of, serving, with_admin, writing};
+
+    let cell = cell::parse(
+        "
+shows: Priority scheduler cell with at-rest violation before failed scheduler scrape.
+gateway: { args: [--priority-scheduler-enabled] }
+workers: [{ name: a }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+",
+    )
+    .unwrap();
+    let loaded = Loaded {
+        name: "scheduler/partial".to_string(),
+        dir: PathBuf::new(),
+        cell,
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: BTreeMap::new(),
+    };
+    let seen = Seen::default();
+    let client = http::client().unwrap();
+
+    // Checks::All returns the at-rest finding alongside the failed scheduler read.
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let admin_reads = Arc::new(AtomicUsize::new(0));
+    let admin_reads_in = Arc::clone(&admin_reads);
+    with_admin(
+        &mut bed,
+        "a",
+        &serving(move |_| {
+            admin_reads_in.fetch_add(1, Ordering::SeqCst);
+            json!({ "workers": [{ "worker": "http:7001", "requests": 0 }] })
+        }),
+        "http:7001",
+    );
+    let metrics_reads = Arc::new(AtomicUsize::new(0));
+    *metrics_of(&mut bed) = writing(move |_| {
+        // `at_rest` reads worker admin before scraping gateway metrics; the
+        // scheduler settle scrapes gateway metrics alone.
+        if metrics_reads.fetch_add(1, Ordering::SeqCst) < admin_reads.load(Ordering::SeqCst) {
+            let body = "smg_policy_admission_held{admission=\"gate\"} 1\n";
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        } else {
+            "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 4\r\nconnection: close\r\n\r\nbusy"
+                .to_string()
+        }
+    });
+    let eval = evaluate_with(
+        &loaded,
+        &seen,
+        &bed,
+        &client,
+        Checks::All,
+        Duration::from_millis(80),
+        Duration::from_millis(10),
+    )
+    .await;
+    assert!(
+        eval.findings
+            .iter()
+            .any(|f| f.contains("nothing held at rest")),
+        "Checks::All must keep at-rest findings when scheduler scrape fails: {:?}",
+        eval.findings
+    );
+    assert!(
+        eval.error
+            .as_ref()
+            .is_some_and(|e| format!("{e:#}").contains("503")),
+        "expected 503 scheduler scrape error, got: {:?}",
+        eval.error
+    );
+
+    // Checks::UntilBroken stops on the at-rest finding without scraping for the scheduler.
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    with_admin(
+        &mut bed,
+        "a",
+        &serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 0 }] })),
+        "http:7001",
+    );
+    *metrics_of(&mut bed) = writing(|_| {
+        let body = "smg_policy_admission_held{admission=\"gate\"} 1\n";
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let eval = evaluate_with(
+        &loaded,
+        &seen,
+        &bed,
+        &client,
+        Checks::UntilBroken,
+        Duration::from_millis(80),
+        Duration::from_secs(60),
+    )
+    .await;
+    assert!(eval.error.is_none(), "{:?}", eval.error);
+    assert!(
+        eval.findings
+            .iter()
+            .any(|f| f.contains("nothing held at rest")),
+        "{:?}",
+        eval.findings
+    );
 }

@@ -33,11 +33,6 @@ impl fmt::Display for MembershipMismatch {
 
 impl std::error::Error for MembershipMismatch {}
 
-enum LastPoll {
-    Observed(String),
-    Failed(String),
-}
-
 impl Bed {
     /// Starts a worker stated for later and registers it on every gateway via
     /// `POST /workers`, waiting until each lists it as healthy.
@@ -205,14 +200,15 @@ impl Bed {
     ) -> Result<()> {
         let endpoint = format!("{gateway}/workers");
         let deadline = tokio::time::Instant::from_std(deadline);
-        let mut last: Option<LastPoll> = None;
+        let mut last_observed: Option<String> = None;
+        let mut last_failed: Option<String> = None;
         loop {
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 break;
             }
-            let had_observed = matches!(last, Some(LastPoll::Observed(_)));
-            let read_cutoff = if had_observed {
+            let had_observed = last_observed.is_some();
+            let read_cutoff = if had_observed && last_failed.is_none() {
                 now + read_timeout
             } else {
                 (now + read_timeout).min(deadline)
@@ -220,31 +216,32 @@ impl Bed {
             match timeout_at(read_cutoff, http::get_text(client, &endpoint)).await {
                 Ok(Ok(list)) => {
                     let in_time = tokio::time::Instant::now() < deadline;
-                    if holds(&list) {
-                        if in_time {
-                            return Ok(());
+                    match valid_workers(&list) {
+                        Ok(workers) => {
+                            if holds(&list) {
+                                if in_time {
+                                    return Ok(());
+                                }
+                                bail!(
+                                    "{expired}; condition held only after the deadline\n{}",
+                                    self.program_tails()
+                                );
+                            }
+                            if in_time || had_observed {
+                                last_observed = Some(row_detail(&workers, url));
+                            } else {
+                                last_failed.get_or_insert_with(|| {
+                                    "no `/workers` read finished before the deadline".to_string()
+                                });
+                            }
                         }
-                        bail!(
-                            "{expired}; condition held only after the deadline\n{}",
-                            self.program_tails()
-                        );
-                    }
-                    match classify_list(&list, url) {
-                        LastPoll::Observed(detail) if in_time || had_observed => {
-                            last = Some(LastPoll::Observed(detail));
-                        }
-                        LastPoll::Observed(_) => {
-                            last = Some(LastPoll::Failed(
-                                "no `/workers` read finished before the deadline".to_string(),
-                            ));
-                        }
-                        LastPoll::Failed(detail) => last = Some(LastPoll::Failed(detail)),
+                        Err(detail) => last_failed = Some(detail),
                     }
                 }
-                Ok(Err(error)) => last = Some(LastPoll::Failed(format!("{error:#}"))),
+                Ok(Err(error)) => last_failed = Some(format!("{error:#}")),
                 Err(_) => {
                     let at_deadline = tokio::time::Instant::now() >= deadline;
-                    if at_deadline && matches!(last, Some(LastPoll::Failed(_))) {
+                    if at_deadline && last_failed.is_some() {
                         break;
                     }
                     let detail = if at_deadline && !had_observed {
@@ -252,7 +249,7 @@ impl Bed {
                     } else {
                         format!("reading `/workers` did not answer within {read_timeout:?}")
                     };
-                    last = Some(LastPoll::Failed(detail));
+                    last_failed = Some(detail);
                 }
             }
             self.all_alive()?;
@@ -263,16 +260,18 @@ impl Bed {
             sleep(POLL.min(remaining)).await;
         }
         self.all_alive()?;
-        match last {
-            Some(LastPoll::Observed(detail)) => Err(MembershipMismatch(format!(
+        if let Some(detail) = last_failed {
+            bail!(
+                "{expired}; it last listed: {detail}\n{}",
+                self.program_tails()
+            );
+        }
+        match last_observed {
+            Some(detail) => Err(MembershipMismatch(format!(
                 "{expired}; it last listed: {detail}\n{}",
                 self.program_tails()
             ))
             .into()),
-            Some(LastPoll::Failed(detail)) => bail!(
-                "{expired}; it last listed: {detail}\n{}",
-                self.program_tails()
-            ),
             None => bail!(
                 "{expired}; it last listed: no answer\n{}",
                 self.program_tails()
@@ -281,23 +280,38 @@ impl Bed {
     }
 }
 
-fn classify_list(list: &str, url: &str) -> LastPoll {
-    let parsed = serde_json::from_str::<Value>(list).ok();
-    let Some(workers) = parsed.as_ref().and_then(|v| v["workers"].as_array()) else {
+fn valid_workers(list: &str) -> std::result::Result<Vec<Value>, String> {
+    let unexpected = || {
         let head: String = list.chars().take(200).collect();
-        return LastPoll::Failed(format!("unexpected `{head}`"));
+        format!("unexpected `{head}`")
     };
-    let row = workers
+    let mut parsed = serde_json::from_str::<Value>(list).map_err(|_| unexpected())?;
+    let workers = parsed
+        .get_mut("workers")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(unexpected)?;
+    if workers
+        .iter()
+        .all(|row| row.is_object() && row["url"].is_string() && row["is_healthy"].is_boolean())
+    {
+        Ok(std::mem::take(workers))
+    } else {
+        Err(unexpected())
+    }
+}
+
+fn row_detail(workers: &[Value], url: &str) -> String {
+    workers
         .iter()
         .find(|row| same_url(row, url))
-        .map_or_else(|| "absent".to_string(), Value::to_string);
-    LastPoll::Observed(row)
+        .map_or_else(|| "absent".to_string(), Value::to_string)
 }
 
 #[cfg(test)]
 fn last_row(list: &str, url: &str) -> String {
-    match classify_list(list, url) {
-        LastPoll::Observed(detail) | LastPoll::Failed(detail) => detail,
+    match valid_workers(list) {
+        Ok(workers) => row_detail(&workers, url),
+        Err(detail) => detail,
     }
 }
 

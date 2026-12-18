@@ -489,19 +489,15 @@ pub(crate) async fn evaluate_on_bed(
     if checks == Checks::UntilBroken && !findings.is_empty() {
         return CellRun::Checked(findings);
     }
-    match invariants::evaluate(cell, &seen, bed, client).await {
-        Ok(invariant_findings) => {
-            findings.extend(invariant_findings);
+    let evaluation = invariants::evaluate(cell, &seen, bed, client, checks).await;
+    findings.extend(evaluation.findings);
+    match evaluation.error {
+        None => CellRun::Checked(findings),
+        Some(error) if checks == Checks::All => {
+            findings.push(format!("{error:#}"));
             CellRun::Checked(findings)
         }
-        Err(error) => {
-            if checks == Checks::All {
-                findings.push(format!("{error:#}"));
-                CellRun::Checked(findings)
-            } else {
-                CellRun::HarnessError(error)
-            }
-        }
+        Some(error) => CellRun::HarnessError(error),
     }
 }
 

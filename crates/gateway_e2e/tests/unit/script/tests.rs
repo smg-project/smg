@@ -17,7 +17,8 @@ use tokio::process::Command;
 use super::*;
 use crate::bed::tests::{
     add_later_worker, bed_of, configure_mock_worker, gateway_of, metrics_of, serving,
-    set_worker_ports, spawn_test_program, stop_test_program, with_admin, writing,
+    set_worker_ports, spawn_test_program, stop_test_program, stop_test_program_with,
+    wait_test_program_exited, with_admin, writing,
 };
 
 pub(super) fn bed() -> Bed {
@@ -310,11 +311,15 @@ async fn an_open_gateway_failure_during_worker_restart_stays_behavioral_in_both_
     spawn_test_program(&mut bed, "worker-a", cmd, root.path()).await;
     let mut open = JoinSet::new();
     let step_result: Result<(), Failure> = {
-        let mut stop = Box::pin(stop_test_program(&mut bed, "worker-a"));
+        let mut stop = Box::pin(stop_test_program_with(
+            &mut bed,
+            "worker-a",
+            std::future::pending(),
+        ));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(
             stop.as_mut().poll(&mut cx).is_pending(),
-            "stop_program should yield while waiting for SIGKILLed child"
+            "stop_program_with must suspend at the post-stopping barrier"
         );
         let h = open.spawn(async { Err(Failure::Behavior(anyhow!("gateway refused"))) });
         while !h.is_finished() {
@@ -324,7 +329,7 @@ async fn an_open_gateway_failure_during_worker_restart_stays_behavioral_in_both_
             .await
             .and_then(|res| res.map_err(Failure::Harness))
     };
-    sleep(Duration::from_millis(50)).await;
+    wait_test_program_exited(&mut bed, "worker-a").await;
     let err = check_alive_on_behavior(&mut bed, step_result).unwrap_err();
     assert!(
         matches!(err, Failure::Behavior(_)),
@@ -363,10 +368,14 @@ async fn an_open_gateway_failure_during_worker_restart_stays_behavioral_in_both_
     let mut crashed = Command::new("sh");
     crashed.args(["-c", "exit 1"]);
     spawn_test_program(&mut bed, "gateway", crashed, root.path()).await;
-    sleep(Duration::from_millis(50)).await;
+    wait_test_program_exited(&mut bed, "gateway").await;
     let mut open = JoinSet::new();
     let step_result: Result<(), Failure> = {
-        let mut stop = Box::pin(stop_test_program(&mut bed, "worker-a"));
+        let mut stop = Box::pin(stop_test_program_with(
+            &mut bed,
+            "worker-a",
+            std::future::pending(),
+        ));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(stop.as_mut().poll(&mut cx).is_pending());
         let h = open.spawn(async { Err(Failure::Behavior(anyhow!("gateway refused"))) });
@@ -377,7 +386,7 @@ async fn an_open_gateway_failure_during_worker_restart_stays_behavioral_in_both_
             .await
             .and_then(|res| res.map_err(Failure::Harness))
     };
-    sleep(Duration::from_millis(50)).await;
+    wait_test_program_exited(&mut bed, "worker-a").await;
     let err = check_alive_on_behavior(&mut bed, step_result).unwrap_err();
     assert!(
         matches!(err, Failure::Harness(_)),
@@ -551,6 +560,58 @@ async fn an_observed_membership_timeout_is_behavioral_while_a_failed_observation
         matches!(err, Failure::Harness(_)),
         "leave malformed JSON observation failure must be Harness, got: {err:?}"
     );
+
+    // 7. leave: after DELETE, HTTP 503 followed by a valid mismatch -> Harness.
+    let url = worker_addr.clone();
+    let gw = mock_http(move |line, n| {
+        if line.starts_with("DELETE /workers/") {
+            return "HTTP/1.1 202 Accepted\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
+                .to_string();
+        }
+        if n == 2 {
+            return "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 4\r\nconnection: close\r\n\r\nbusy"
+                .to_string();
+        }
+        ok_json(
+            &json!({ "workers": [{ "id": "wid-a", "url": url, "is_healthy": true }] }).to_string(),
+        )
+    });
+    let mut bed = bed_of(&[("a", &worker_addr)]);
+    *gateway_of(&mut bed) = gw;
+    let mut open = JoinSet::new();
+    let err = membership::leave_within("a", short, &mut bed, &mut open)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Failure::Harness(_)),
+        "leave 503 followed by valid mismatch must be Harness, got: {err:?}"
+    );
+
+    // 8. join: malformed worker row ("is_healthy": "true") -> Harness.
+    let url = worker_addr.clone();
+    let gw = mock_http(move |line, _| {
+        if line.starts_with("POST /workers ") {
+            return "HTTP/1.1 202 Accepted\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
+                .to_string();
+        }
+        ok_json(
+            &json!({ "workers": [{ "id": "wid-c", "url": url, "is_healthy": "true" }] })
+                .to_string(),
+        )
+    });
+    let mut bed = bed_of(&[]);
+    *gateway_of(&mut bed) = gw;
+    configure_mock_worker(&mut bed, root.path().to_path_buf(), mock.clone());
+    add_later_worker(&mut bed, "c", (worker_port, admin_port));
+    let mut open = JoinSet::new();
+    let err = membership::join_within("c", short, &mut bed, &mut open)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Failure::Harness(_)),
+        "join malformed is_healthy row must be Harness, got: {err:?}"
+    );
+    bed.stop().await;
 }
 
 #[test]

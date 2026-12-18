@@ -246,7 +246,7 @@ fn every_mutant_in_the_cells_patches_its_spec() {
 }
 
 #[test]
-fn pilot_mutants_change_only_their_pinned_spec_paths() {
+fn every_cell_mutant_changes_only_its_pinned_spec_paths() {
     fn diff_paths(
         prefix: &str,
         base: &serde_json::Value,
@@ -342,22 +342,48 @@ fn pilot_mutants_change_only_their_pinned_spec_paths() {
             &["bindings.0.canary.tenants.1"],
         ),
     ];
-    for &(cell_name, mutant_name, want) in expected {
-        let loaded = cell::load(&root, &root.join(cell_name)).unwrap();
-        let base = cell::read_spec(&loaded.spec_text).unwrap();
-        let planned = plan(&[loaded], &[]).unwrap();
-        let case = planned
-            .cases
-            .iter()
-            .find(|c| c.mutant == mutant_name)
-            .unwrap_or_else(|| panic!("missing mutant `{mutant_name}` on `{cell_name}`"));
+    let dirs = cell::find(&root).unwrap();
+    let cells: Vec<Loaded> = dirs
+        .iter()
+        .map(|dir| cell::load(&root, dir).unwrap())
+        .collect();
+    let planned = plan(&cells, &[]).unwrap();
+    let bases: BTreeMap<&str, serde_json::Value> = cells
+        .iter()
+        .map(|loaded| {
+            (
+                loaded.name.as_str(),
+                cell::read_spec(&loaded.spec_text).unwrap(),
+            )
+        })
+        .collect();
+    let pinned: BTreeMap<(&str, &str), &[&str]> = expected
+        .iter()
+        .map(|&(cell_name, mutant_name, paths)| ((cell_name, mutant_name), paths))
+        .collect();
+    let planned_keys: std::collections::BTreeSet<(&str, &str)> = planned
+        .cases
+        .iter()
+        .map(|case| (case.cell_name.as_str(), case.mutant.as_str()))
+        .collect();
+    let pinned_keys: std::collections::BTreeSet<(&str, &str)> = pinned.keys().copied().collect();
+    assert_eq!(
+        planned_keys, pinned_keys,
+        "every mutant under cells/ must have its changed spec paths pinned in this test"
+    );
+    for case in &planned.cases {
+        let base = &bases[case.cell_name.as_str()];
         let patched = cell::read_spec(&case.spec_text).unwrap();
         let mut changed = Vec::new();
-        diff_paths("", &base, &patched, &mut changed);
-        let want: Vec<String> = want.iter().map(|s| (*s).to_string()).collect();
+        diff_paths("", base, &patched, &mut changed);
+        let want: Vec<String> = pinned[&(case.cell_name.as_str(), case.mutant.as_str())]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
         assert_eq!(
             changed, want,
-            "mutant `{cell_name} [{mutant_name}]` changed unexpected spec paths"
+            "mutant `{} [{}]` changed unexpected spec paths",
+            case.cell_name, case.mutant
         );
     }
 }
@@ -1187,5 +1213,126 @@ mutants:
     assert!(
         error.contains("`mutants` with a `spec` step is not supported yet"),
         "{error}"
+    );
+}
+
+#[tokio::test]
+async fn rate_limit_finding_survives_a_later_at_rest_read_error() {
+    use std::sync::{atomic::AtomicUsize, Arc};
+
+    use crate::{
+        bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing},
+        http,
+        suite::{CellRun, Checks},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let spec = "\
+apiVersion: smg.policy/v1
+admissions:
+  gate:
+    share: 1.0
+    rate_limits:
+      - requests_per_minute: 2
+        mode: enforce
+profiles:
+  rr:
+    pick: round-robin
+bindings:
+  - admission: gate
+    profile: rr
+";
+    let cell = cell::parse(
+        "
+shows: Rate limit finding before a failed at-rest read.
+workers: [{ name: only }]
+script:
+  - send: { as: burst, count: 4 }
+expect:
+  - answers: { of: burst, status: 200 }
+",
+    )
+    .unwrap();
+    let loaded = Loaded {
+        name: "plans/rl".to_string(),
+        dir: root.path().to_path_buf(),
+        cell,
+        spec_text: spec.as_bytes().to_vec(),
+        specs: BTreeMap::new(),
+    };
+    let client = http::client().unwrap();
+
+    let run_case = |checks: Checks, tag: &str| {
+        let loaded = loaded.clone();
+        let client = client.clone();
+        let dir = root.path().join(tag);
+        fs::create_dir_all(&dir).unwrap();
+        async move {
+            let scrapes = Arc::new(AtomicUsize::new(0));
+            let scrapes_in = Arc::clone(&scrapes);
+            let mut bed = bed_of(&[("only", "http://127.0.0.1:7001")]);
+            with_admin(
+                &mut bed,
+                "only",
+                &serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 4 }] })),
+                "http:7001",
+            );
+            *gateway_of(&mut bed) = writing(|_| {
+                let body = "{}";
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                     x-smg-routed-worker-id: http://127.0.0.1:7001\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            });
+            *metrics_of(&mut bed) = writing(move |_| {
+                if scrapes_in.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let body = "smg_policy_admission_rate_limit_requests_total{admission=\"gate\",result=\"allowed\"} 4\n";
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 4\r\nconnection: close\r\n\r\nbusy"
+                        .to_string()
+                }
+            });
+            let outcome = suite::evaluate_on_bed(&loaded, &mut bed, &dir, &client, checks).await;
+            (outcome, scrapes.load(Ordering::SeqCst))
+        }
+    };
+
+    // Checks::All preserves both the rate-limit finding and the at-rest error.
+    let (all_run, all_scrapes) = run_case(Checks::All, "out-all").await;
+    assert!(
+        all_scrapes >= 2,
+        "expected at-rest scrape, got {all_scrapes}"
+    );
+    let CellRun::Checked(all_findings) = all_run else {
+        panic!("expected Checked under Checks::All, got {all_run:?}");
+    };
+    assert!(
+        all_findings.iter().any(|f| f.contains("rate limit")),
+        "Checks::All must preserve rate-limit finding beside read error, got: {all_findings:?}"
+    );
+    assert!(
+        all_findings.iter().any(|f| f.contains("503")),
+        "Checks::All must include the at-rest read error, got: {all_findings:?}"
+    );
+
+    // Checks::UntilBroken stops on the rate-limit finding without reading at rest.
+    let (mutant_run, mutant_scrapes) = run_case(Checks::UntilBroken, "out-mutant").await;
+    assert_eq!(
+        mutant_scrapes, 1,
+        "Checks::UntilBroken should stop before at-rest reads, got {mutant_scrapes} scrapes"
+    );
+    let (findings, killed_by) = verdict("m", mutant_run);
+    assert!(findings.is_empty(), "{findings:?}");
+    assert!(
+        killed_by
+            .as_deref()
+            .is_some_and(|s| s.contains("rate limit")),
+        "rate-limit finding must kill mutant instead of becoming HarnessError: {killed_by:?}"
     );
 }

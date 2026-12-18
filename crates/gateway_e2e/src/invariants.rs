@@ -25,6 +25,7 @@ use crate::{
     http,
     metrics::{self, Sample},
     script::{self, Seen},
+    suite::Checks,
 };
 
 pub(crate) mod rate_limit;
@@ -94,20 +95,63 @@ pub struct CreditLimit {
     pub load_limit: String,
 }
 
-/// Evaluates the rules on a cell's run, returning `Err` when the harness could
-/// not read the spec, a worker's count, or the gateway's metrics page at rest.
+/// Invariant findings gathered so far alongside any observation error that
+/// interrupted a later stage.
+pub(crate) struct Evaluation {
+    pub findings: Vec<String>,
+    pub error: Option<anyhow::Error>,
+}
+
+/// Evaluates the rules on a cell's run. Under [`Checks::UntilBroken`], stops as
+/// soon as a stage records a behavioral finding so a later read error cannot
+/// mask it. Under [`Checks::All`], keeps every finding gathered before any
+/// observation error.
 pub(crate) async fn evaluate(
     cell: &Loaded,
     seen: &Seen,
     bed: &Bed,
     client: &Client,
-) -> Result<Vec<String>> {
-    let spec_bytes = cell.final_spec().ok_or_else(|| {
-        anyhow!("the rules could not read the cell's spec: its final spec file was not loaded")
-    })?;
-    let spec = read_spec(spec_bytes)
-        .map_err(|error| anyhow!("the rules could not read the cell's spec: {error}"))?;
+    checks: Checks,
+) -> Evaluation {
+    evaluate_with(
+        cell,
+        seen,
+        bed,
+        client,
+        checks,
+        REST_WITHIN,
+        SCHEDULER_SAMPLE_WAIT,
+    )
+    .await
+}
+
+async fn evaluate_with(
+    cell: &Loaded,
+    seen: &Seen,
+    bed: &Bed,
+    client: &Client,
+    checks: Checks,
+    rest_within: Duration,
+    scheduler_wait: Duration,
+) -> Evaluation {
     let mut findings = Vec::new();
+    let Some(spec_bytes) = cell.final_spec() else {
+        return Evaluation {
+            findings,
+            error: Some(anyhow!(
+                "the rules could not read the cell's spec: its final spec file was not loaded"
+            )),
+        };
+    };
+    let spec = match read_spec(spec_bytes) {
+        Ok(spec) => spec,
+        Err(error) => {
+            return Evaluation {
+                findings,
+                error: Some(anyhow!("the rules could not read the cell's spec: {error}")),
+            };
+        }
+    };
     let gateway_names = bed.gateway_names();
     let gateways: Vec<(&str, &[Sample])> = gateway_names
         .iter()
@@ -132,33 +176,62 @@ pub(crate) async fn evaluate(
         controller,
         &fill,
     ));
+    if checks == Checks::UntilBroken && !findings.is_empty() {
+        return Evaluation {
+            findings,
+            error: None,
+        };
+    }
     let holds: Vec<Series> = holding(&spec).collect();
     let credits = credit_limits(&spec);
     let sent = sent_by_gateway(&cell.cell);
-    findings.extend(
-        settle_within(
-            REST_WITHIN,
+    match settle_within(
+        rest_within,
+        READ_TIMEOUT,
+        IN_FLIGHT_GRACE,
+        || at_rest(seen, bed, client),
+        |read: &AtRest| rules_at_rest(read, &holds, &credits, &sent),
+    )
+    .await
+    {
+        Ok(rest_findings) => findings.extend(rest_findings),
+        Err(error) => {
+            return Evaluation {
+                findings,
+                error: Some(error),
+            };
+        }
+    }
+    if checks == Checks::UntilBroken && !findings.is_empty() {
+        return Evaluation {
+            findings,
+            error: None,
+        };
+    }
+    if priority_scheduler_enabled(&cell.cell.gateway.args) {
+        match settle_after_within(
+            sleep(scheduler_wait),
+            rest_within,
             READ_TIMEOUT,
             IN_FLIGHT_GRACE,
-            || at_rest(seen, bed, client),
-            |read: &AtRest| rules_at_rest(read, &holds, &credits, &sent),
+            || gateway_pages(bed, client),
+            |pages| scheduler_rules_at_rest(pages),
         )
-        .await?,
-    );
-    if priority_scheduler_enabled(&cell.cell.gateway.args) {
-        findings.extend(
-            settle_after_within(
-                sleep(SCHEDULER_SAMPLE_WAIT),
-                REST_WITHIN,
-                READ_TIMEOUT,
-                IN_FLIGHT_GRACE,
-                || gateway_pages(bed, client),
-                |pages| scheduler_rules_at_rest(pages),
-            )
-            .await?,
-        );
+        .await
+        {
+            Ok(sched_findings) => findings.extend(sched_findings),
+            Err(error) => {
+                return Evaluation {
+                    findings,
+                    error: Some(error),
+                };
+            }
+        }
     }
-    Ok(findings)
+    Evaluation {
+        findings,
+        error: None,
+    }
 }
 
 /// Applies every at-rest rule across the bed's gateways and controller.

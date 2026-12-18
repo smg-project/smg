@@ -22,6 +22,7 @@ mod worker;
 
 use std::{
     collections::BTreeMap,
+    future::Future,
     path::{Path, PathBuf},
     process::Stdio,
     slice,
@@ -399,6 +400,14 @@ impl Bed {
     /// Stops and reaps the named program, removing it from the bed's live list
     /// only once it has ended.
     pub(super) async fn stop_program(&mut self, name: &str) -> Result<()> {
+        self.stop_program_with(name, std::future::ready(())).await
+    }
+
+    async fn stop_program_with(
+        &mut self,
+        name: &str,
+        before_wait: impl Future<Output = ()>,
+    ) -> Result<()> {
         let at = self
             .programs
             .iter()
@@ -416,6 +425,7 @@ impl Bed {
                 .start_kill()
                 .with_context(|| format!("stopping `{name}`"))?;
             program.stopping = true;
+            before_wait.await;
             program
                 .child
                 .wait()

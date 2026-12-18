@@ -1755,6 +1755,26 @@ pub(crate) async fn stop_test_program(bed: &mut Bed, name: &str) -> Result<()> {
     bed.stop_program(name).await
 }
 
+pub(crate) async fn stop_test_program_with(
+    bed: &mut Bed,
+    name: &str,
+    before_wait: impl Future<Output = ()>,
+) -> Result<()> {
+    bed.stop_program_with(name, before_wait).await
+}
+
+pub(crate) async fn wait_test_program_exited(bed: &mut Bed, name: &str) {
+    let program = bed
+        .programs
+        .iter_mut()
+        .find(|program| program.name == name)
+        .unwrap_or_else(|| panic!("no program `{name}`"));
+    tokio::time::timeout(Duration::from_secs(5), program.child.wait())
+        .await
+        .expect("program did not exit in time")
+        .unwrap();
+}
+
 pub(crate) fn configure_mock_worker(bed: &mut Bed, dir: PathBuf, mock: PathBuf) {
     bed.dir = dir;
     bed.paths.mock_worker = mock;
