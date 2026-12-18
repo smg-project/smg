@@ -60,10 +60,7 @@ impl Admitted {
         if due(self.valid_through.load(Acquire)) {
             let mut kept = self.kept.lock();
             if due(self.valid_through.load(Relaxed)) {
-                if due(kept.report_valid_through) {
-                    return self.restated(&mut kept, Update::Refresh, clock, now);
-                }
-                return self.refresh_due_windows(&mut kept, at);
+                return self.restated(&mut kept, Update::Refresh, clock, now);
             }
         }
         false
@@ -78,15 +75,12 @@ impl Held {
         age: u64,
         columns: &[SignalColumn],
         changed: bool,
-    ) -> (u64, u64, bool) {
-        let due = self.valid_through == 0 || now > self.valid_through || now > self.window_through;
-        if !changed && !due {
-            return (self.valid_through, self.window_through, false);
+    ) -> (u64, bool) {
+        if !changed && self.valid_through != 0 && now <= self.valid_through {
+            return (self.valid_through, false);
         }
         let reopened = self.restate(key, now, age, true);
-        let report = self
-            .report
-            .map(|report| report.sampled_at_micros.saturating_add(age));
+        let report = self.report.map(|(_, sampled)| sampled.saturating_add(age));
         let signals = ReportSignals::new(self.cells.row(0).unwrap_or_default());
         let ends = columns.iter().filter_map(|column| {
             let cell = column.told(signals)?;
@@ -100,20 +94,7 @@ impl Held {
             .filter(|&end| end >= now)
             .min()
             .unwrap_or(u64::MAX);
-        let reads_window = self
-            .of
-            .iter()
-            .any(|member| member.load_limits.window_pools & (1 << member.pool) != 0);
-        let window = reads_window
-            .then(|| {
-                self.report
-                    .and_then(|report| report.running_window)
-                    .map(|(_, at)| at.saturating_add(age))
-            })
-            .flatten()
-            .filter(|&end| end >= now && end < self.valid_through)
-            .unwrap_or(u64::MAX);
-        (self.valid_through, window, reopened)
+        (self.valid_through, reopened)
     }
 }
 

@@ -442,7 +442,7 @@ The scheduler uses only those that count sends.
 
 - **The running window as a limit.**
   `limit: load.max_running` reserves headroom against each worker's maximum concurrent requests.
-  A complete report's positive window applies within `view.max_report_age_ms` or at any age by default.
+  A complete report's positive window applies while the worker's report is within `view.max_report_age_ms`, or at any age by default.
   Otherwise the worker's `max_num_seqs` or `max_running_requests` registration label applies without expiring.
 
 - **A worker that states no window is counted and not bound.**
@@ -454,7 +454,7 @@ The scheduler uses only those that count sends.
 
 - **A window that a controller is given as a field alone binds late.**
   A load limit asks the worker for its label, in a gateway and in a controller.
-  A worker that is registered at a controller with `max_running` and no such label states no window until its first fresh complete report, and again while that window is stale.
+  A worker that is registered at a controller with `max_running` and no such label states no window until its first fresh complete report, and again while its report is stale.
   Write the window as a label to bind the worker from its registration on.
 
 - **A label states one number for the whole worker.**
@@ -467,7 +467,7 @@ The scheduler uses only those that count sends.
 
 - **A partial report keeps the last complete window.**
   A partial, excluded-rank, or mixed-window report still states those ranks' running requests.
-  Its window stays the last fresh complete window, else the registration label.
+  Its window stays the last complete window while reports stay fresh, else the registration label.
   A complete all-zero report or restart clears it.
 
 - **Which workers.**

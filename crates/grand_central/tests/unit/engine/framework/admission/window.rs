@@ -732,27 +732,36 @@ fn a_width_change_updates_the_window_only_when_complete() {
 }
 
 #[test]
-fn a_kept_window_still_ages_out_while_partial_reports_arrive() {
+fn a_kept_window_stays_in_force_while_partial_reports_are_fresh_and_ages_with_the_report() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let room = windowed(
+        load_limit(&[(SENT, 1.0)], 1.0, Some(&tally)),
+        100,
+        &[Some(64)],
+    );
     let start = Instant::now();
     let t10 = start + Duration::from_secs(10);
     let t16 = start + MAX_AGE + Duration::from_secs(1);
-
-    // Off-request-path expiry via a partial report arriving past the window's age bound.
-    let room = windowed(load_limit(&[(RUNNING, 1.0)], 1.0, None), 100, &[Some(100)]);
+    let stale = t16 + MAX_AGE + Duration::from_secs(1);
     let (feed, rx) = feed_pair();
     let report = |resp| publish_reports(&feed, &rx, [(room.workers[0].url().to_owned(), resp)]);
+
     room.staffed(&report(ranked_report(4, &[(10, 64); 4], start)), start);
-    assert_eq!(room.first(), (40.0, 256.0, 1));
+    assert_eq!(room.first(), (0.0, 256.0, 1));
+
+    // Fresh partial reports keep the last complete window without adding an earlier window deadline.
     room.admitted.reported(
         &report(ranked_report(4, &[(10, 64)], t10)),
         &room.clock,
         t10,
     );
+    assert_eq!(room.first(), (0.0, 256.0, 1));
     assert_eq!(
-        room.first(),
-        (10.0, 256.0, 1),
-        "kept window still fresh at 10s"
+        room.admitted.valid_through.load(Relaxed),
+        room.clock.micros(t10 + MAX_AGE),
+        "valid_through follows only the report deadline"
     );
+
     room.admitted.reported(
         &report(ranked_report(4, &[(10, 64)], t16)),
         &room.clock,
@@ -760,26 +769,20 @@ fn a_kept_window_still_ages_out_while_partial_reports_arrive() {
     );
     assert_eq!(
         room.first(),
-        (10.0, 100.0, 1),
-        "partial report past max age expires kept window back to registration label"
+        (0.0, 256.0, 1),
+        "fresh partial report past the first complete report's age keeps the retained window"
+    );
+    assert_eq!(
+        room.admitted.valid_through.load(Relaxed),
+        room.clock.micros(t16 + MAX_AGE)
     );
 
-    // Off-request-path expiry via upkeep sweep when no further report arrives after t10.
-    let swept = windowed(load_limit(&[(RUNNING, 1.0)], 1.0, None), 100, &[Some(100)]);
-    let (feed, rx) = feed_pair();
-    let report = |resp| publish_reports(&feed, &rx, [(swept.workers[0].url().to_owned(), resp)]);
-    swept.staffed(&report(ranked_report(4, &[(10, 64); 4], start)), start);
-    swept.admitted.reported(
-        &report(ranked_report(4, &[(10, 64)], t10)),
-        &swept.clock,
-        t10,
-    );
-    assert_eq!(swept.first(), (10.0, 256.0, 1));
-    swept.admitted.swept(&swept.clock, t16);
+    // Once reports stop arriving and the partial report ages out, admission falls back to the label.
+    room.admitted.swept(&room.clock, stale);
     assert_eq!(
-        swept.first(),
-        (10.0, 100.0, 1),
-        "upkeep sweep expires kept window back to registration label"
+        room.first(),
+        (0.0, 64.0, 1),
+        "stale report expires the retained window back to the registration label"
     );
 }
 
@@ -891,165 +894,4 @@ async fn a_coalesced_complete_report_before_a_partial_report_updates_the_window(
         "missed complete shrink must still be observed through the snapshot"
     );
     monitor.stop().await;
-}
-
-#[test]
-fn a_retained_window_expiry_does_not_pull_valid_through_without_window_rule() {
-    let start = Instant::now();
-    let t10 = start + Duration::from_secs(10);
-    let mut room = room(vec![load_limit(&[(RUNNING, 1.0)], 100.0, None)], 0);
-    room.workers = [worker(0, Some(100))].into();
-    room.ids.push(worker_id(&*room.workers[0]));
-    let (feed, rx) = feed_pair();
-    let report = |resp| publish_reports(&feed, &rx, [(room.workers[0].url().to_owned(), resp)]);
-    room.staffed(&report(ranked_report(4, &[(10, 64); 4], start)), start);
-    room.admitted.reported(
-        &report(ranked_report(4, &[(10, 64)], t10)),
-        &room.clock,
-        t10,
-    );
-    assert_eq!(
-        room.admitted.valid_through.load(Relaxed),
-        room.clock.micros(t10 + MAX_AGE),
-        "retained window expiry must not pull valid_through when no rule reads load.max_running"
-    );
-}
-
-#[test]
-fn a_retained_window_expires_on_refresh_before_the_next_upkeep_sweep() {
-    let start = Instant::now();
-    let t12 = start + Duration::from_secs(12);
-    let expired = start + MAX_AGE + Duration::from_millis(20);
-    let room = windowed(load_limit(&[(RUNNING, 1.0)], 1.0, None), 100, &[Some(64)]);
-    let (feed, rx) = feed_pair();
-    let report = |resp| publish_reports(&feed, &rx, [(room.workers[0].url().to_owned(), resp)]);
-
-    // Complete 256-slot report at start, then fresh partial report at 12s with 80 running.
-    room.staffed(&report(ranked_report(4, &[(10, 64); 4], start)), start);
-    assert!(!room.overloaded(0));
-    room.admitted.reported(
-        &report(ranked_report(4, &[(80, 64)], t12)),
-        &room.clock,
-        t12,
-    );
-    assert!(
-        !room.overloaded(0),
-        "80 running fits in the fresh 256-slot window"
-    );
-    assert_eq!(
-        room.admitted.valid_through.load(Relaxed),
-        room.clock.micros(start + MAX_AGE),
-        "window rule must schedule expiry at the retained window's deadline"
-    );
-
-    // Past the window's age bound (and before the partial report expires or any upkeep sweep),
-    // refresh drops the expired 256-slot window back to the 64-slot registration label.
-    room.admitted.refresh(&room.clock, expired);
-    assert!(
-        room.overloaded(0),
-        "80 running must exceed the 64-slot label once the retained window expires"
-    );
-    assert_eq!(room.first(), (80.0, 64.0, 1));
-    assert_eq!(
-        room.admitted.valid_through.load(Relaxed),
-        room.clock.micros(t12 + MAX_AGE),
-        "valid_through advances to the partial report's deadline after expiring the window once"
-    );
-}
-
-#[test]
-fn a_window_only_refresh_touches_only_due_workers() {
-    let start = Instant::now();
-    let t3 = start + Duration::from_secs(3);
-    let t12 = start + Duration::from_secs(12);
-    let t13 = start + Duration::from_secs(13);
-    let after_w0 = start + MAX_AGE + Duration::from_millis(20);
-    let after_w1 = t3 + MAX_AGE + Duration::from_millis(20);
-
-    let room = windowed(
-        load_limit(&[(RUNNING, 1.0)], 1.0, None),
-        100,
-        &[Some(64), Some(64), Some(64), Some(64)],
-    );
-    let (feed, rx) = feed_pair();
-    let url = |i: usize| room.workers[i].url().to_owned();
-    let snap = |items: Vec<(String, WorkerLoadResponse)>| publish_reports(&feed, &rx, items);
-
-    // Worker 0 gets a complete 256-slot report at t0; workers 1..4 start complete at t0 too.
-    room.staffed(
-        &snap(vec![
-            (url(0), ranked_report(4, &[(10, 64); 4], start)),
-            (url(1), ranked_report(4, &[(10, 64); 4], start)),
-            (url(2), ranked_report(4, &[(10, 64); 4], start)),
-            (url(3), ranked_report(4, &[(10, 64); 4], start)),
-        ]),
-        start,
-    );
-
-    // Worker 1 refreshes its complete window at t3.
-    room.admitted.reported(
-        &snap(vec![
-            (url(0), ranked_report(4, &[(10, 64); 4], start)),
-            (url(1), ranked_report(4, &[(10, 64); 4], t3)),
-            (url(2), ranked_report(4, &[(10, 64); 4], t3)),
-            (url(3), ranked_report(4, &[(10, 64); 4], t3)),
-        ]),
-        &room.clock,
-        t3,
-    );
-
-    // At t12, workers 0 and 1 send fresh partial reports (80 running, 27s report deadline) while
-    // workers 2 and 3 send complete reports (27s deadline). Window deadlines: w0 at 15s, w1 at 18s.
-    room.admitted.reported(
-        &snap(vec![
-            (url(0), ranked_report(4, &[(80, 64)], t12)),
-            (url(1), ranked_report(4, &[(80, 64)], t12)),
-            (url(2), ranked_report(4, &[(10, 64); 4], t12)),
-            (url(3), ranked_report(4, &[(10, 64); 4], t12)),
-        ]),
-        &room.clock,
-        t12,
-    );
-    assert!(!room.overloaded(0));
-    assert!(!room.overloaded(1));
-    assert_eq!(
-        room.admitted.valid_through.load(Relaxed),
-        room.clock.micros(start + MAX_AGE)
-    );
-
-    // Window-only refresh past w0's 15s expiry must touch only worker 0, not scan all 4 workers.
-    room.admitted.refresh_visits.store(0, Relaxed);
-    room.admitted.refresh(&room.clock, after_w0);
-    assert_eq!(
-        room.admitted.refresh_visits.load(Relaxed),
-        1,
-        "window-only refresh must touch only due workers"
-    );
-    assert!(room.overloaded(0), "w0 must drop to its 64-slot label");
-    assert!(!room.overloaded(1), "w1 window is still fresh until 18s");
-    assert_eq!(
-        room.admitted.valid_through.load(Relaxed),
-        room.clock.micros(t3 + MAX_AGE),
-        "valid_through advances to w1's window deadline"
-    );
-
-    // Giving worker 1 a fresh complete report at t13 removes its 18s window deadline so
-    // valid_through advances straight to 27s and refresh at 18.02s touches 0 workers.
-    room.admitted.reported(
-        &snap(vec![
-            (url(0), ranked_report(4, &[(80, 64)], t12)),
-            (url(1), ranked_report(4, &[(10, 64); 4], t13)),
-            (url(2), ranked_report(4, &[(10, 64); 4], t12)),
-            (url(3), ranked_report(4, &[(10, 64); 4], t12)),
-        ]),
-        &room.clock,
-        t13,
-    );
-    assert_eq!(
-        room.admitted.valid_through.load(Relaxed),
-        room.clock.micros(t12 + MAX_AGE)
-    );
-    room.admitted.refresh_visits.store(0, Relaxed);
-    room.admitted.refresh(&room.clock, after_w1);
-    assert_eq!(room.admitted.refresh_visits.load(Relaxed), 0);
 }

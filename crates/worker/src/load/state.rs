@@ -54,7 +54,7 @@ use crate::identity::basic::BasicWorker;
 use crate::{
     identity::{
         basic::Worker,
-        running_window::{StatedWindow, WindowAccumulator},
+        running_window::{stated_running_window, StatedWindow},
     },
     registry::{Generation, WorkerRegistry},
     value_bounds::MAX_RANKS,
@@ -95,17 +95,6 @@ impl LoadOutcome {
         }
         self
     }
-
-    /// Mark a complete window from an unreconciled remap union as transient:
-    /// it still pairs with this snapshot's rows, while later incomplete reports
-    /// inherit the last uncontested window instead.
-    pub(super) fn transient_window(mut self) -> Self {
-        if let Self::Report(sample) = &mut self {
-            sample.window_transient = true;
-            sample.retained_window = None;
-        }
-        self
-    }
 }
 
 #[cfg_attr(test, derive(Debug))]
@@ -125,10 +114,8 @@ pub(super) struct Reading {
     /// Reconciled local in-flight baseline for this sample (or `None` when
     /// unknown or built from synthetic test fixtures without live workers).
     local_at_sample: Option<usize>,
-    running_window: Option<(u32, Instant)>,
-    retained_window: Option<(u32, Instant)>,
+    running_window: Option<u32>,
     window_incomplete: bool,
-    window_transient: bool,
     state: SampleState,
     busy: bool,
 }
@@ -143,27 +130,26 @@ impl Reading {
         let (running_window, window_incomplete) = if state == SampleState::Starting {
             (None, false)
         } else {
-            classify_running_window(&load, sampled_at)
+            match stated_running_window(&load) {
+                StatedWindow::Known(window) => (Some(window), false),
+                StatedWindow::None => (None, false),
+                StatedWindow::Incomplete => (None, true),
+            }
         };
         Self {
             load,
             sampled_at,
             local_at_sample: None,
             running_window,
-            retained_window: running_window,
             window_incomplete,
-            window_transient: false,
             state,
             busy,
         }
     }
 
-    fn inherit_window(&mut self, earlier: Option<(u32, Instant)>) {
+    fn inherit_window(&mut self, earlier: Option<u32>) {
         if self.window_incomplete {
             self.running_window = earlier;
-            self.retained_window = earlier;
-        } else if self.window_transient {
-            self.retained_window = earlier;
         }
     }
 
@@ -290,10 +276,9 @@ pub struct LoadSample<'a> {
     /// A starting record, which no engine stated: it says the worker is idle,
     /// but not which sends its engine has seen.
     pub starting: bool,
-    /// Complete running window for this sample (or the last uncontested
-    /// complete window across incomplete reports and failed polls) with its
-    /// oldest rank's sample instant.
-    pub running_window: Option<(u32, Instant)>,
+    /// Complete running window for this sample (or the last complete
+    /// window across incomplete reports and failed polls).
+    pub running_window: Option<u32>,
 }
 
 /// An immutable point-in-time view of every published worker load.
@@ -405,11 +390,11 @@ impl LoadSnapshot {
     }
 
     #[cfg(any(test, feature = "test-util"))]
-    fn prior_window(&self, url: &str) -> Option<(u32, Instant)> {
+    fn prior_window(&self, url: &str) -> Option<u32> {
         self.entries
             .get(url)
             .and_then(|entry| entry.sample.as_ref())
-            .and_then(|sample| sample.retained_window)
+            .and_then(|sample| sample.running_window)
     }
 
     /// Test reports with no live source match by URL in `sample_for`.
@@ -715,9 +700,7 @@ impl<G: Generation> LoadState<G> {
                     Some(Reading::new(idle, now, SampleState::Starting))
                 }
                 LoadOutcome::Report(mut report) => {
-                    if !report.window_transient {
-                        worker.record_running_window(&report.load);
-                    }
+                    worker.record_running_window(&report.load);
                     let earlier = snapshot
                         .entries
                         .get(url)
@@ -726,7 +709,7 @@ impl<G: Generation> LoadState<G> {
                     if let Some(earlier) = earlier {
                         report.local_at_sample =
                             resolve_local_at_sample(earlier, &report.load, report.local_at_sample);
-                        report.inherit_window(earlier.retained_window);
+                        report.inherit_window(earlier.running_window);
                     }
                     Some(report)
                 }
@@ -919,30 +902,6 @@ impl<G: Generation> LoadState<G> {
             }
             changed
         });
-    }
-}
-
-fn classify_running_window(
-    load: &WorkerLoadResponse,
-    sampled_at: Instant,
-) -> (Option<(u32, Instant)>, bool) {
-    if !load.lists_every_rank() {
-        return (None, true);
-    }
-    let mut acc = WindowAccumulator::default();
-    let mut oldest: Option<Instant> = None;
-    for rank in &load.loads {
-        if rank.verdict_excluded {
-            return (None, true);
-        }
-        acc.push(rank.max_running_requests);
-        let at = rank.sampled_at.unwrap_or(sampled_at);
-        oldest = Some(oldest.map_or(at, |prev| prev.min(at)));
-    }
-    match acc.finish() {
-        StatedWindow::Known(window) => (Some((window, oldest.unwrap_or(sampled_at))), false),
-        StatedWindow::None => (None, false),
-        StatedWindow::Incomplete => (None, true),
     }
 }
 
@@ -2034,17 +1993,17 @@ mod tests {
 
     fn windowed_outcome(
         dp_rank_count: i32,
-        ranks: &[(i32, Instant, bool)],
+        ranks: &[(i32, bool)],
         sampled_at: Instant,
     ) -> LoadOutcome {
         let loads = ranks
             .iter()
             .enumerate()
             .map(
-                |(dp_rank, &(max_running_requests, at, verdict_excluded))| SchedulerLoadSnapshot {
+                |(dp_rank, &(max_running_requests, verdict_excluded))| SchedulerLoadSnapshot {
                     dp_rank: dp_rank as i32,
                     max_running_requests,
-                    sampled_at: Some(at),
+                    sampled_at: Some(sampled_at),
                     verdict_excluded,
                     ..Default::default()
                 },
@@ -2073,57 +2032,57 @@ mod tests {
 
         let _ = state.publish(vec![(
             Arc::clone(&worker),
-            windowed_outcome(2, &[(128, t0, false), (128, t1, false)], t1),
+            windowed_outcome(2, &[(128, false), (128, false)], t1),
         )]);
         assert_eq!(
             state.snapshot().sample_for(&worker).unwrap().running_window,
-            Some((256, t0)),
-            "complete report records sum and oldest rank sample instant"
+            Some(256),
+            "complete report records summed window"
         );
 
-        // Complete shrink followed by a partial report preserves the shrunk window and its sample time.
+        // Complete shrink followed by a partial report preserves the shrunk window.
         let _ = state.publish(vec![(
             Arc::clone(&worker),
-            windowed_outcome(2, &[(64, t1, false), (64, t2, false)], t2),
+            windowed_outcome(2, &[(64, false), (64, false)], t2),
         )]);
         let _ = state.publish(vec![(
             Arc::clone(&worker),
-            windowed_outcome(2, &[(64, t3, false)], t3),
+            windowed_outcome(2, &[(64, false)], t3),
         )]);
         assert_eq!(
             state.snapshot().sample_for(&worker).unwrap().running_window,
-            Some((128, t1))
+            Some(128)
         );
 
         // Mixed known/unknown rank windows and excluded ranks keep the previous window.
         let _ = state.publish(vec![(
             Arc::clone(&worker),
-            windowed_outcome(2, &[(64, t3, false), (0, t3, false)], t3),
+            windowed_outcome(2, &[(64, false), (0, false)], t3),
         )]);
         assert_eq!(
             state.snapshot().sample_for(&worker).unwrap().running_window,
-            Some((128, t1))
+            Some(128)
         );
         let _ = state.publish(vec![(
             Arc::clone(&worker),
-            windowed_outcome(2, &[(64, t4, true), (64, t4, false)], t4),
+            windowed_outcome(2, &[(64, true), (64, false)], t4),
         )]);
         assert_eq!(
             state.snapshot().sample_for(&worker).unwrap().running_window,
-            Some((128, t1))
+            Some(128)
         );
 
-        // A failed poll preserves the retained window and its original sample instant.
+        // A failed poll preserves the retained window.
         let _ = state.publish(vec![(Arc::clone(&worker), Failed)]);
         assert_eq!(
             state.snapshot().sample_for(&worker).unwrap().running_window,
-            Some((128, t1))
+            Some(128)
         );
 
         // Complete all-zero report clears the retained window.
         let _ = state.publish(vec![(
             Arc::clone(&worker),
-            windowed_outcome(2, &[(0, t5, false), (0, t5, false)], t5),
+            windowed_outcome(2, &[(0, false), (0, false)], t5),
         )]);
         assert_eq!(
             state.snapshot().sample_for(&worker).unwrap().running_window,
@@ -2141,11 +2100,11 @@ mod tests {
 
         let _ = state.publish(vec![(
             Arc::clone(&worker),
-            windowed_outcome(2, &[(64, t0, false), (64, t0, false)], t0),
+            windowed_outcome(2, &[(64, false), (64, false)], t0),
         )]);
         assert_eq!(
             state.snapshot().sample_for(&worker).unwrap().running_window,
-            Some((128, t0))
+            Some(128)
         );
 
         // Withdrawal drops the sample and its retained window.
@@ -2155,7 +2114,7 @@ mod tests {
         // NotReady eviction + Ready start clears the retained window even across partial reports.
         let _ = state.publish(vec![(
             Arc::clone(&worker),
-            windowed_outcome(2, &[(64, t0, false), (64, t0, false)], t0),
+            windowed_outcome(2, &[(64, false), (64, false)], t0),
         )]);
         worker.set_status(WorkerStatus::NotReady);
         state.enqueue_eviction(Arc::clone(&worker));
@@ -2168,7 +2127,7 @@ mod tests {
         );
         let _ = state.publish(vec![(
             Arc::clone(&worker),
-            windowed_outcome(2, &[(64, t1, false)], t1),
+            windowed_outcome(2, &[(64, false)], t1),
         )]);
         assert_eq!(
             state.snapshot().sample_for(&worker).unwrap().running_window,
@@ -2178,7 +2137,7 @@ mod tests {
         // Monitor stop (`clear`) + Start clears the retained window.
         let _ = state.publish(vec![(
             Arc::clone(&worker),
-            windowed_outcome(2, &[(64, t0, false), (64, t0, false)], t0),
+            windowed_outcome(2, &[(64, false), (64, false)], t0),
         )]);
         state.clear();
         let _ = state.publish(vec![(Arc::clone(&worker), Start)]);
@@ -2190,72 +2149,17 @@ mod tests {
         // Replacement at the same URL never inherits its predecessor's retained window.
         let _ = state.publish(vec![(
             Arc::clone(&worker),
-            windowed_outcome(2, &[(64, t0, false), (64, t0, false)], t0),
+            windowed_outcome(2, &[(64, false), (64, false)], t0),
         )]);
         let next = ready_worker("http://w1:8080", "m");
         assert!(registry.replace(&id, Arc::clone(&next)));
         let _ = state.publish(vec![(
             Arc::clone(&next),
-            windowed_outcome(2, &[(64, t1, false)], t1),
+            windowed_outcome(2, &[(64, false)], t1),
         )]);
         assert_eq!(
             state.snapshot().sample_for(&next).unwrap().running_window,
             None
-        );
-    }
-
-    #[test]
-    fn transient_window_pairs_with_current_rows_without_replacing_retained_window() {
-        let (registry, state) = setup();
-        let worker = ready_worker("http://w-transient:8080", "m");
-        registry.register(Arc::clone(&worker)).unwrap();
-        let t0 = Instant::now();
-        let t1 = t0 + time::Duration::from_secs(1);
-        let t2 = t0 + time::Duration::from_secs(2);
-
-        // Cold-start transient union pairs 256 with its 4 rows but leaves retained window None.
-        let _ = state.publish(vec![(
-            Arc::clone(&worker),
-            windowed_outcome(4, &[(64, t0, false); 4], t0).transient_window(),
-        )]);
-        assert_eq!(
-            state.snapshot().sample_for(&worker).unwrap().running_window,
-            Some((256, t0))
-        );
-        let _ = state.publish(vec![(
-            Arc::clone(&worker),
-            windowed_outcome(4, &[(64, t1, false); 2], t1),
-        )]);
-        assert_eq!(
-            state.snapshot().sample_for(&worker).unwrap().running_window,
-            None
-        );
-
-        // Prior uncontested 128 window survives a transient 256 union and Failed poll.
-        let _ = state.publish(vec![(
-            Arc::clone(&worker),
-            windowed_outcome(2, &[(64, t0, false); 2], t0),
-        )]);
-        let _ = state.publish(vec![(
-            Arc::clone(&worker),
-            windowed_outcome(4, &[(64, t1, false); 4], t1).transient_window(),
-        )]);
-        assert_eq!(
-            state.snapshot().sample_for(&worker).unwrap().running_window,
-            Some((256, t1))
-        );
-        let _ = state.publish(vec![(Arc::clone(&worker), Failed)]);
-        assert_eq!(
-            state.snapshot().sample_for(&worker).unwrap().running_window,
-            Some((256, t1))
-        );
-        let _ = state.publish(vec![(
-            Arc::clone(&worker),
-            windowed_outcome(4, &[(64, t2, false); 2], t2),
-        )]);
-        assert_eq!(
-            state.snapshot().sample_for(&worker).unwrap().running_window,
-            Some((128, t0))
         );
     }
 }

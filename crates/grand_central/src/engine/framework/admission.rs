@@ -25,7 +25,6 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeSet,
     fmt, hint,
     sync::{
         atomic::{
@@ -220,12 +219,11 @@ pub(crate) enum OwnLimit {
     RunningWindow,
 }
 
-/// Current `LoadSample` converted onto the engine's clock.
+/// Current `LoadSample` row and retained complete running window.
 #[derive(Clone, Copy, Debug)]
 struct StatedReport {
     row: LoadRow,
-    sampled_at_micros: u64,
-    running_window: Option<(u32, u64)>,
+    running_window: Option<u32>,
 }
 
 /// A fresh complete running window from the worker's snapshot takes precedence over ageless
@@ -233,16 +231,14 @@ struct StatedReport {
 #[inline(never)]
 fn running_window(
     worker: &dyn Worker,
-    report: Option<&StatedReport>,
+    report: Option<&(StatedReport, u64)>,
     now_micros: u64,
     max_age_micros: u64,
 ) -> Option<u32> {
-    let reported = report
-        .and_then(|report| report.running_window)
-        .filter(|&(_, sampled_at_micros)| {
-            now_micros.saturating_sub(sampled_at_micros) <= max_age_micros
-        })
-        .map(|(window, _)| window);
+    let fresh = report.filter(|(_, sampled_at_micros)| {
+        now_micros.saturating_sub(*sampled_at_micros) <= max_age_micros
+    });
+    let reported = fresh.and_then(|(stated, _)| stated.running_window);
     reported.or_else(|| worker.metadata().running_window.map(u32::from))
 }
 
@@ -312,15 +308,15 @@ impl LoadLimitRule {
         &self,
         id: WorkerId,
         ranks: (u16, u16),
-        (worker, report): (&Arc<dyn Worker>, Option<&StatedReport>),
+        (worker, report): (&Arc<dyn Worker>, Option<&(StatedReport, u64)>),
         cells: &[SignalCell],
         (now_micros, max_age_micros): (u64, u64),
         before_end: Option<&put_out::Restated>,
     ) -> Option<(f64, f64, f64)> {
         let mut used = 0.0;
         if self.loads {
-            let stated = report?;
-            if now_micros.saturating_sub(stated.sampled_at_micros) > max_age_micros {
+            let (stated, sampled_at_micros) = report?;
+            if now_micros.saturating_sub(*sampled_at_micros) > max_age_micros {
                 return None;
             }
             used = self.terms.report_sum(&stated.row)?;
@@ -337,7 +333,7 @@ impl LoadLimitRule {
             (&self.untold, true, own),
         ];
         // A starting record, which no engine stated, ends no send.
-        let stated = report.filter(|stated| stated.row.source != SignalSource::None);
+        let stated = report.filter(|(stated, _)| stated.row.source != SignalSource::None);
         for (sent, whole, left) in counts {
             let Some(sent) = sent else {
                 continue;
@@ -350,8 +346,8 @@ impl LoadLimitRule {
             let ends = sent.takes_ends();
             let mut row = Candidate {
                 id,
-                load: stated.map(|stated| stated.row),
-                load_sampled_at_micros: stated.map_or(0, |stated| stated.sampled_at_micros),
+                load: stated.map(|(stated, _)| stated.row),
+                load_sampled_at_micros: stated.map_or(0, |(_, at)| *at),
                 ..Candidate::default()
             };
             for rank in ranks.0..ranks.0.saturating_add(ranks.1) {
@@ -637,8 +633,6 @@ pub(crate) struct LoadLimits {
     filtered_pools: u8,
     local_pools: u8,
     queue_pools: u8,
-    /// Pools with a rule whose capacity is `load.max_running`.
-    window_pools: u8,
     /// Crossing and uncounted bits of the limits that count sends.
     queue_rules: u64,
     /// Crossing and uncounted bits of the limits that read a load report.
@@ -695,14 +689,11 @@ impl LoadLimits {
         let banded = if hold.entries.banded() { BANDED } else { 0 };
         let waiting = if hold.follows() { BEFORE_COUNT } else { 0 };
         let mut pools: [PoolRoom; POOLS] = Default::default();
-        let (mut filtered_pools, mut local_pools, mut queue_pools, mut window_pools) = (0, 0, 0, 0);
-        let (mut queue_rules, mut report_rules) = (0, 0);
+        let (mut filtered_pools, mut local_pools, mut queue_pools, mut queue_rules) = (0, 0, 0, 0);
+        let mut report_rules = 0;
         for (at, rule) in rules.iter().enumerate() {
             let pool = 1 << rule.pool;
             filtered_pools |= pool;
-            if matches!(rule.capacity, Some(OwnLimit::RunningWindow)) {
-                window_pools |= pool;
-            }
             if rule.reads_report() {
                 report_rules |= uncounted_bit(at) | (every * over_bit(at, 0));
             }
@@ -729,7 +720,6 @@ impl LoadLimits {
             filtered_pools,
             local_pools,
             queue_pools,
-            window_pools,
             queue_rules,
             report_rules,
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
@@ -1581,16 +1571,14 @@ struct Held {
     role: Role,
     /// How many ranks the object stands for, from its first.
     ranks: u16,
-    /// The current snapshot's summed row and complete window on the engine's clock.
-    report: Option<StatedReport>,
+    /// The summed row, retained complete window, and oldest rank's sample on the engine's clock.
+    report: Option<(StatedReport, u64)>,
     publication: u64,
     /// The report and rank samples at full precision for detecting repeats.
     samples: Vec<ReportSample>,
     /// One row if a limit names a signal, empty until a report is read.
     cells: SignalCells,
     valid_through: u64,
-    /// Retained-window deadline indexed in `Kept::window_deadlines`, or `u64::MAX`.
-    window_through: u64,
     of: Vec<Member>,
 }
 
@@ -1606,7 +1594,6 @@ impl Held {
             samples: Vec::new(),
             cells: SignalCells::default(),
             valid_through: u64::MAX,
-            window_through: u64::MAX,
             of: Vec::new(),
         }
     }
@@ -1638,12 +1625,10 @@ impl Held {
             return true;
         };
         let (report, sampled_at) = (sample.load, sample.sampled_at);
-        let running_window = sample
-            .running_window
-            .map(|(window, at)| (window, clock.micros(at)));
+        let running_window = sample.running_window;
         let same_window = self
             .report
-            .is_some_and(|kept| kept.running_window == running_window);
+            .is_some_and(|(kept, _)| kept.running_window == running_window);
         if !sample.starting && !report_samples(report, sampled_at, &mut self.samples) && same_window
         {
             return false;
@@ -1654,11 +1639,13 @@ impl Held {
             self.samples.clear();
             row.source = SignalSource::None;
         }
-        self.report = Some(StatedReport {
-            row,
-            sampled_at_micros: at,
-            running_window,
-        });
+        self.report = Some((
+            StatedReport {
+                row,
+                running_window,
+            },
+            at,
+        ));
         if !columns.is_empty() {
             let (ranks, cells) = (usize::from(self.ranks), &mut self.cells);
             stated_signals(report, sampled_at, ranks, columns, clock, cells);
@@ -1829,14 +1816,7 @@ impl Held {
     }
 
     /// Keep pool memberships but discard the previous registration's report.
-    fn stand_as(
-        &mut self,
-        worker: &Arc<dyn Worker>,
-        key: Key,
-        wake: Option<&InFlightWake>,
-        window_deadlines: &mut BTreeSet<(u64, Key)>,
-    ) {
-        update_window_deadline(window_deadlines, key, self, u64::MAX);
+    fn stand_as(&mut self, worker: &Arc<dyn Worker>, key: Key, wake: Option<&InFlightWake>) {
         let old = std::mem::replace(self, Self::of(worker));
         for member in old.of {
             member.since.gone();
@@ -1980,54 +1960,11 @@ struct Known {
 }
 
 /// A list joins under the same lock that guards publication.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Kept {
     latest: Option<Arc<LoadSnapshot>>,
     known: Vec<Known>,
     workers: FxHashMap<Key, Held>,
-    /// Earliest non-window deadline (`report` or signal) across `workers`, or `0` to force a full refresh.
-    report_valid_through: u64,
-    /// Workers whose retained running window expires before their own report or signal deadline.
-    window_deadlines: BTreeSet<(u64, Key)>,
-}
-
-impl Default for Kept {
-    fn default() -> Self {
-        Self {
-            latest: None,
-            known: Vec::new(),
-            workers: FxHashMap::default(),
-            report_valid_through: u64::MAX,
-            window_deadlines: BTreeSet::new(),
-        }
-    }
-}
-
-impl Kept {
-    fn valid_through(&self) -> u64 {
-        let next_window = self
-            .window_deadlines
-            .first()
-            .map_or(u64::MAX, |&(end, _)| end);
-        self.report_valid_through.min(next_window)
-    }
-}
-
-fn update_window_deadline(
-    deadlines: &mut BTreeSet<(u64, Key)>,
-    key: Key,
-    held: &mut Held,
-    next: u64,
-) {
-    let prev = std::mem::replace(&mut held.window_through, next);
-    if prev != next {
-        if prev != u64::MAX {
-            deadlines.remove(&(prev, key));
-        }
-        if next != u64::MAX {
-            deadlines.insert((next, key));
-        }
-    }
 }
 
 enum Update<'a> {
@@ -2113,8 +2050,6 @@ pub(crate) struct Admitted {
     turning: Mutex<()>,
     owes: Arc<AtomicBool>,
     in_flight_wake: OnceLock<InFlightWake>,
-    #[cfg(test)]
-    refresh_visits: AtomicUsize,
 }
 
 impl Admitted {
@@ -2147,8 +2082,6 @@ impl Admitted {
             turning: Mutex::default(),
             owes: Arc::default(),
             in_flight_wake: OnceLock::new(),
-            #[cfg(test)]
-            refresh_visits: AtomicUsize::new(0),
         }
     }
 
@@ -2478,10 +2411,7 @@ impl Admitted {
         }
         for held in kept.workers.values_mut() {
             held.forget_report();
-            held.window_through = u64::MAX;
         }
-        kept.window_deadlines.clear();
-        kept.report_valid_through = 0;
         self.valid_through.store(0, Release);
     }
 
@@ -2555,7 +2485,6 @@ impl Admitted {
         let Kept {
             known,
             workers: held,
-            window_deadlines,
             ..
         } = &mut *kept;
         let Some(known) = known
@@ -2579,7 +2508,7 @@ impl Admitted {
                 // The last list asked wins, even an older registration. While unready it
                 // does not count. After its list drops, a whole pass can restore the current
                 // object. A sweep reads no report, so a later snapshot must supply it.
-                held.stand_as(worker, key, wake, window_deadlines);
+                held.stand_as(worker, key, wake);
             }
             held.join(load_limits, pool, key, wake);
         }
@@ -2754,14 +2683,8 @@ impl Admitted {
         now: Instant,
     ) -> bool {
         let now_micros = clock.micros(now);
-        let Kept {
-            latest,
-            known,
-            workers,
-            window_deadlines,
-            ..
-        } = kept;
-        let latest = latest.as_deref();
+        let (known, workers) = (&mut kept.known, &mut kept.workers);
+        let latest = kept.latest.as_deref();
         let (whole, given, published) = match update {
             Update::Join(loads) => (true, loads, latest),
             Update::Publication => (false, None, latest),
@@ -2812,20 +2735,14 @@ impl Admitted {
                         list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
-                        held.stand_as(stands, *key, self.in_flight_wake.get(), window_deadlines);
+                        held.stand_as(stands, *key, self.in_flight_wake.get());
                     }
                 }
                 for member in leave {
                     member.since.gone();
                 }
             }
-            workers.retain(|key, held| {
-                let keep = held.in_a_pool();
-                if !keep && held.window_through != u64::MAX {
-                    window_deadlines.remove(&(held.window_through, *key));
-                }
-                keep
-            });
+            workers.retain(|_, held| held.in_a_pool());
             let mut senders = Senders::default();
             for (key, held) in workers.iter() {
                 senders.extend(held.senders(*key));
@@ -2855,19 +2772,14 @@ impl Admitted {
             Vec::new()
         };
         for (key, held) in workers.iter_mut() {
-            #[cfg(test)]
-            if matches!(update, Update::Refresh) {
-                self.refresh_visits.fetch_add(1, Relaxed);
-            }
             let new = held.read(given, published, clock, &self.columns);
-            let (until, window_until, woke) = held.refresh_until(
+            let (until, woke) = held.refresh_until(
                 *key,
                 now_micros,
                 self.max_age_micros,
                 &self.columns,
                 new || whole,
             );
-            update_window_deadline(window_deadlines, *key, held, window_until);
             through = through.min(until);
             reopened |= woke;
         }
@@ -2876,30 +2788,8 @@ impl Admitted {
                 reopened = true;
             }
         }
-        kept.report_valid_through = through;
-        self.latched(&mut kept.known);
-        self.valid_through.store(kept.valid_through(), Release);
-        reopened | self.takes_owed()
-    }
-
-    /// Restate only workers whose retained running window has expired, avoiding
-    /// a full-worker scan when no report or signal deadline is due.
-    fn refresh_due_windows(&self, kept: &mut Kept, now_micros: u64) -> bool {
-        let mut reopened = false;
-        while let Some(&(end, key)) = kept.window_deadlines.first() {
-            if end >= now_micros {
-                break;
-            }
-            kept.window_deadlines.pop_first();
-            if let Some(held) = kept.workers.get_mut(&key) {
-                #[cfg(test)]
-                self.refresh_visits.fetch_add(1, Relaxed);
-                held.window_through = u64::MAX;
-                reopened |= held.restate(key, now_micros, self.max_age_micros, true);
-            }
-        }
-        self.latched(&mut kept.known);
-        self.valid_through.store(kept.valid_through(), Release);
+        self.latched(known);
+        self.valid_through.store(through, Release);
         reopened | self.takes_owed()
     }
 
