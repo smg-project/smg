@@ -132,7 +132,7 @@ fn a_jpeg_charges_each_term_the_larger_of_its_two_frames() {
 }
 
 /// The walk reads a length behind a restart marker; libjpeg-turbo takes the marker alone and
-/// decodes the frame inside. The charge holds the decoded pixels and the most such a frame holds.
+/// decodes the frame inside. The charge holds its pixels and the most a frame of its size holds.
 #[test]
 fn a_jpeg_charges_the_frame_its_decode_reads_where_the_walk_reads_another() {
     let mut walked = header(0xC0, 3);
@@ -253,8 +253,8 @@ fn a_jpeg_stored_sideways_charges_the_blocks_of_the_frame_it_stores() {
 }
 
 /// A segment the walk leaves to the decoder (an `APP14` body shorter than the Adobe tag) takes the
-/// size from the walk, not the frame behind it: its own count stands, none for a baseline frame
-/// whose first scan names every component.
+/// size away from the walk but not the frame read behind it: its own count stands, none for a
+/// baseline frame whose first scan names every component.
 #[test]
 fn a_segment_left_to_the_decoder_keeps_the_count_of_the_frame_behind_it() {
     for (sof, coefficients) in [(0xC0, 0), (0xC2, (64 + 16 + 16) * 128)] {

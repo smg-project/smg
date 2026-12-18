@@ -304,8 +304,8 @@ mod avx2 {
 
     use crate::vision::rgb_runs::avx2::{interleave16, kernel_or_plain, place};
 
-    /// The leading whole blocks of sixteen CMYK pixels of `buf` (`4 * n` bytes) converted in place;
-    /// returns the pixels done, the rest being the caller's. Zero on a core without AVX2.
+    /// The leading whole blocks of sixteen CMYK pixels of `buf` (`4 * n` bytes) converted in place
+    /// to RGB at `3i`; returns the pixels done, the rest being the caller's. Zero without AVX2.
     pub(super) fn convert_in_place(buf: &mut [u8]) -> usize {
         if !std::arch::is_x86_feature_detected!("avx2") {
             return 0;
@@ -791,12 +791,12 @@ fn single_scan(bytes: &[u8]) -> bool {
 /// Whether the reference decoder serves a frame from a file that ends as this one does, read
 /// without a decode. The decoder ignores a missing end-of-image marker once every row is out,
 /// which for a single-scan file is once a marker ends its entropy-coded data. It refuses:
-/// - a file whose entropy-coded data runs out (a scan cut short, or a bare end), or a marker
-///   libjpeg refuses;
+/// - a file whose entropy-coded data runs out (a scan cut short, or a bare end with nothing behind
+///   it), or a marker libjpeg refuses;
 /// - a progressive or multi-scan file that does not reach its end marker (read through to it
 ///   before the first row);
 /// - a second scan header behind a single-scan frame's scan, end marker or not;
-/// - a table there, end marker or not: libjpeg refuses a malformed one, which the walk cannot tell.
+/// - a malformed table there, end marker or not, which the walk cannot tell from a valid one.
 ///
 /// Three files the reference serves are refused here: a single-scan file whose data is followed by
 /// bytes holding no marker (the walk cannot tell them from the data); one whose data is followed
@@ -907,9 +907,9 @@ fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage
     //   of the RGB call below asked of the row of levels. The levels are read only on `Keep`: a
     //   return of 0, or -1 with the warning reading, the end served and the row overwritten. A
     //   row still holding the sentinel after a warning is a write a fatal error stopped short or
-    //   a written row that equals it; that frame takes the `TJPF_RGB` call,
-    //   sentinel first. Any other return is refused, as that call refuses it: the return and the
-    //   warning reading are the same for either pixel format, as the entropy decode is.
+    //   a written row that equals it; that frame takes the `TJPF_RGB` call, sentinel first. Any
+    //   other return is refused, as that call refuses it: the return and the warning reading are
+    //   the same for either pixel format, as the entropy decode is.
     unsafe {
         let handle = (tj.init)();
         if handle.is_null() {
@@ -1094,7 +1094,7 @@ fn after_levels(rc: c_int, warned: bool, end_served: bool, holds_sentinel: bool)
 }
 
 /// The seed of the levels' sentinel: a value from the standard library's randomly keyed hasher,
-/// drawn once a process, so that no file can be made to hold the sentinel in its last row.
+/// drawn once a process, so no file can be made to hold the sentinel in its last row on purpose.
 fn levels_sentinel_seed() -> u64 {
     static SEED: OnceLock<u64> = OnceLock::new();
     *SEED.get_or_init(|| RandomState::new().hash_one(0x6772_6179_u64))
@@ -1316,7 +1316,8 @@ mod tests {
     }
 
     /// The three 16x16 four-component fixtures (CMYK by PIL; YCCK 4:4:4 and 4:2:0 by TurboJPEG)
-    /// decode to PIL 12.3's pixels and FNV-1a 64 hash on libjpeg-turbo 2.1.5; skips without it.
+    /// decode to PIL 12.3's pixels and FNV-1a 64 hash on libjpeg-turbo 2.1.5; skips without
+    /// libturbojpeg (the fallback's pixels differ), or fails where `SMG_REQUIRE_TURBOJPEG` is set.
     #[test]
     fn cmyk_and_ycck_jpegs_decode_to_pils_pixels() {
         if !turbojpeg_or_skip("the CMYK parity test") {
