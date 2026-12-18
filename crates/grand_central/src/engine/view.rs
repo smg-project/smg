@@ -934,10 +934,6 @@ pub struct Candidate {
     /// dispatch a row has folded leaves with the newest of its fold.
     /// In-process only; the wire carries the row's age.
     pub load_sampled_at_micros: u64,
-    /// Host's own in-flight count reconciled at `load_sampled_at_micros`;
-    /// `0` when unknown or zero at sample, so external load is never deducted.
-    /// In-process only; no wire form carries it.
-    pub(crate) load_local_at_sample: u32,
     /// The session key of the request is pinned to this worker. A host
     /// writes it into a row it copies for the decision.
     pub session_hit: bool,

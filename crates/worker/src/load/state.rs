@@ -303,21 +303,6 @@ impl LoadSnapshot {
             .then_some((sample.load.as_ref(), sample.sampled_at))
     }
 
-    /// [`Self::report_or_kept`] alongside the reconciled local in-flight baseline
-    /// at the report's sample instant (`None` when unknown or synthetic).
-    #[inline]
-    pub fn report_or_kept_with_baseline(
-        &self,
-        url: &str,
-    ) -> Option<(&WorkerLoadResponse, Instant, Option<usize>)> {
-        let sample = self.entries.get(url)?.sample.as_ref()?;
-        sample.scored().then_some((
-            sample.load.as_ref(),
-            sample.sampled_at,
-            sample.local_at_sample,
-        ))
-    }
-
     /// The live or retained report only if `worker` produced it. The registry
     /// can replace a worker at the same URL before its report is evicted.
     pub fn report_or_kept_for(&self, worker: &Arc<dyn Worker>) -> Option<&WorkerLoadResponse> {

@@ -148,11 +148,13 @@ fn a_dispatch_that_states_no_size_is_credited_at_the_stages_own_mean() {
         ..unstated
     };
     let report = pool[0].load.as_ref().unwrap();
+    let facts = RequestFacts::default();
     for mean in [512, 2_048] {
         let ll = LeastLoad::new(0.15, mean, 2000.0);
+        let running_mean = mean as f32 * LeastLoad::running_work_share(pool[0].role);
         // Two requests in flight that no report and no credit account
         // for cost the stage's mean each.
-        let in_flight = ll.credit_work(report, report.running, 2, 0, 0);
+        let in_flight = ll.owed_row(report, 2, SentCredit::default(), running_mean);
         assert_eq!(in_flight, 2.0 * mean as f32);
         // The first dispatch to a rank enters it and the second finds
         // it: each is credited at that mean, so the two cost dispatched
@@ -161,14 +163,30 @@ fn a_dispatch_that_states_no_size_is_credited_at_the_stages_own_mean() {
             ll.on_dispatched(&unstated, &target_of(&pool[0]), Side::Single, 0);
             ll.on_dispatched(&stated, &target_of(&pool[1]), Side::Single, 0);
         }
-        let (tokens, requests) = ll.held_word_at(pool[0].id, 0);
-        assert_eq!((tokens, requests), (2 * u64::from(mean), 2));
+        assert_eq!(ll.held_word_at(pool[0].id, 0), (2 * u64::from(mean), 2));
+        let unstated_read = ll.sent.read(&facts, &pool[0]);
+        let unstated_sent = SentCredit {
+            requests: unstated_read.requests,
+            tokens: unstated_read.tokens,
+            unsized_requests: unstated_read.unsized_requests,
+        };
         assert_eq!(
-            ll.credit_work(report, report.running, 2, tokens, requests),
+            (unstated_sent.tokens, unstated_sent.unsized_requests),
+            (0, 2)
+        );
+        assert_eq!(
+            ll.owed_row(report, 2, unstated_sent, running_mean),
             in_flight
         );
         // A stated size is credited as stated.
         assert_eq!(ll.held_word_at(pool[1].id, 0), (96, 2));
+        let stated_read = ll.sent.read(&facts, &pool[1]);
+        let stated_sent = SentCredit {
+            requests: stated_read.requests,
+            tokens: stated_read.tokens,
+            unsized_requests: stated_read.unsized_requests,
+        };
+        assert_eq!(ll.owed_row(report, 2, stated_sent, running_mean), 96.0);
     }
 }
 
@@ -1159,13 +1177,18 @@ fn the_stages_costs_are_the_formulas_over_drawn_fleets() {
     };
     let facts = RequestFacts::default();
     let mut most_waiting = 0;
+    let roles = [Role::Single, Role::Decode, Role::Prefill, Role::Encode];
     for fleet in 0..100 {
         let ll = LeastLoad::new(0.15, 1024, 2000.0);
         let rows = 1 + draw(90) as u32;
         let mut pool: Vec<Candidate> = (0..rows)
             .map(|at| {
                 let mut row = candidate(at, draw(6) as u32);
-                row.role = Role::Prefill;
+                row.role = if fleet % 2 == 0 {
+                    Role::Prefill
+                } else {
+                    roles[draw(roles.len() as u64) as usize]
+                };
                 row
             })
             .collect();
@@ -1187,7 +1210,6 @@ fn the_stages_costs_are_the_formulas_over_drawn_fleets() {
                 ..LoadRow::default()
             });
             row.load_sampled_at_micros = 1_000;
-            row.load_local_at_sample = draw(8) as u32;
             if draw(3) == 0 {
                 send_to(&ll, row, 2_000, draw(4_096) as u32);
             }
@@ -1201,13 +1223,6 @@ fn the_stages_costs_are_the_formulas_over_drawn_fleets() {
         let cost = |row: &Candidate| {
             row.load.as_ref().map(|report| {
                 let sent = ll.sent.read(&facts, row);
-                let requests = u64::from(sent.requests);
-                let effective = LeastLoad::effective_running(
-                    report,
-                    row.in_flight,
-                    row.load_local_at_sample,
-                    requests,
-                );
                 let running_mean =
                     ll.mean_prefill_tokens as f32 * LeastLoad::running_work_share(row.role);
                 let sent_credit = SentCredit {
@@ -1215,13 +1230,15 @@ fn the_stages_costs_are_the_formulas_over_drawn_fleets() {
                     tokens: sent.tokens,
                     unsized_requests: sent.unsized_requests,
                 };
-                let owed = ll.owed_row(report, effective, row.in_flight, sent_credit, running_mean);
-                let drain = if report.live_rate > 0 {
+                let owed = ll.owed_row(report, row.in_flight, sent_credit, running_mean);
+                let drain = if LeastLoad::uses_default_rate(row.role) {
+                    ll.default_throughput
+                } else if report.live_rate > 0 {
                     report.live_rate as f32
                 } else {
                     mean
                 };
-                ll.wait_of_effective(report, effective, owed, drain)
+                ll.wait_of(report, owed, drain)
             })
         };
         let reported: Vec<Option<f32>> = pool.iter().map(cost).collect();
@@ -1242,7 +1259,12 @@ fn the_stages_costs_are_the_formulas_over_drawn_fleets() {
             .zip(&reported)
             .map(|(row, cost)| {
                 cost.unwrap_or_else(|| {
-                    ll.unreported_cost(row.role, row.in_flight, rate, fleet_has_loads, baseline)
+                    let row_rate = if LeastLoad::uses_default_rate(row.role) {
+                        ll.default_throughput
+                    } else {
+                        rate
+                    };
+                    ll.unreported_cost(row.role, row.in_flight, row_rate, fleet_has_loads, baseline)
                 })
             })
             .collect();
@@ -1253,7 +1275,10 @@ fn the_stages_costs_are_the_formulas_over_drawn_fleets() {
             TieBand::NORMALIZED
         };
         assert_eq!((scores, band), (formula, formula_band), "fleet {fleet}");
-        let waits = |row: &&Candidate| row.load.is_some_and(|load| load.live_rate == 0);
+        let waits = |row: &&Candidate| {
+            !LeastLoad::uses_default_rate(row.role)
+                && row.load.is_some_and(|load| load.live_rate == 0)
+        };
         most_waiting = most_waiting.max(pool.iter().filter(waits).count());
     }
     assert!(most_waiting > LISTED, "{most_waiting}");
@@ -1631,7 +1656,6 @@ fn pair_fast_path_matches_general_scoring_across_roles_and_reports() {
                     ..LoadRow::default()
                 });
                 row.load_sampled_at_micros = 10_000;
-                row.load_local_at_sample = draw(8) as u32;
                 row
             };
             let pool = [make_row(0), make_row(1)];
@@ -1690,7 +1714,79 @@ fn pair_fast_path_matches_general_scoring_across_roles_and_reports() {
     }
 }
 
-/// A newly credited short prompt must outscore a peer running one more decode request despite KV delta.
+/// Bounded KV pressure keeps a much deeper queue at 0.935 KV from beating a shallower queue at 0.997-1.0 KV.
+#[test]
+fn near_full_kv_pressure_does_not_outweigh_a_deeper_queue() {
+    use crate::{
+        document::PolicySpec,
+        engine::{
+            decision::LiftedVeto,
+            view::{Constraints, PoolFacts},
+            Scratch,
+        },
+    };
+
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let make_row = |at: u32, queued: u32, active_kv_permille: u16| {
+        let mut row = candidate(at, 48 + queued);
+        row.role = Role::Single;
+        row.health.overloaded = true;
+        row.load = Some(LoadRow {
+            running: 48,
+            queued,
+            kv_usage_permille: active_kv_permille,
+            active_kv_permille,
+            ..LoadRow::default()
+        });
+        row
+    };
+
+    let facts = RequestFacts::default();
+    for (deep_q, shallow_q, high_kv) in [(650, 580, 997), (680, 580, 1000)] {
+        let pool = [make_row(0, deep_q, 935), make_row(1, shallow_q, high_kv)];
+        let mut scores = [0.0f32; 2];
+        ll.score(&facts, &pool, &kept(2), &mut scores);
+        assert!(
+            scores[1] > scores[0],
+            "shallow queue ({shallow_q} at {high_kv} permille) must beat deeper queue ({deep_q} at 935 permille): {scores:?}"
+        );
+    }
+
+    let engine = PolicySpec::preset("power_of_two")
+        .expect("preset exists")
+        .validate()
+        .expect("preset validates");
+    let pool = [make_row(0, 650, 935), make_row(1, 580, 997)];
+    let pool_facts = PoolFacts {
+        pool_size: 2,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let mut scratch = Scratch::new();
+    for seed in 1..=8 {
+        let req = RequestFacts {
+            model: "m",
+            seed,
+            ..RequestFacts::default()
+        };
+        let decision = engine.decide(
+            &req,
+            &pool_facts,
+            &pool,
+            &Constraints::default(),
+            &mut scratch,
+        );
+        let pick = decision.pick().expect("steered pick");
+        assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
+        assert_eq!(
+            pick.targets.first().map(|t| t.position),
+            Some(1),
+            "seed {seed}: power_of_two under AllVetoed::Steer must pick shallower queue"
+        );
+    }
+}
+
+/// On `Role::Single`, a newly credited short prompt outscores a peer running one more decode request despite KV delta.
 #[test]
 fn short_prompt_credit_outweighs_running_decode_and_kv_delta() {
     let ll = LeastLoad::new(0.15, 1024, 2000.0);
@@ -1741,7 +1837,7 @@ fn short_prompt_credit_outweighs_running_decode_and_kv_delta() {
     );
 }
 
-/// Medium and long prompt dispatch credits continue to scale proportionally in exact prompt tokens.
+/// Medium and long prompt dispatch credits scale proportionally in exact prompt tokens while held.
 #[test]
 fn medium_and_long_prompt_credits_scale_with_prompt_tokens() {
     let ll = LeastLoad::new(0.15, 1024, 2000.0);
@@ -1777,151 +1873,66 @@ fn medium_and_long_prompt_credits_scale_with_prompt_tokens() {
     assert_eq!(pair_scores, [1.0, 1.0]);
 }
 
-/// Stale running counts deduct only verified local drops and never over-deduct below continuing local work.
+/// Disaggregated `Role::Decode` keeps reported running decodes and unsized decode bookings symmetric at 1.0x.
 #[test]
-fn effective_running_deducts_local_drops_and_scales_stale_active_kv() {
+fn decode_running_and_unsized_credits_stay_symmetric() {
     let ll = LeastLoad::new(0.15, 1024, 2000.0);
     let facts = RequestFacts::default();
+    let mut held = candidate(0, 67);
+    held.role = Role::Decode;
+    held.load = Some(report(67, 0));
+    held.load_sampled_at_micros = 1_000;
 
-    // Newly idle worker with stale running=1 and high end-of-decode active KV beats busy peer.
-    let mut pool = [candidate(0, 0), candidate(1, 1)];
-    pool[0].load = Some(LoadRow {
-        running: 1,
-        active_kv_permille: 800,
-        ..report(1, 0)
-    });
-    pool[0].load_sampled_at_micros = 1_000;
-    pool[0].load_local_at_sample = 1;
-    pool[1].load = Some(LoadRow {
-        running: 1,
-        active_kv_permille: 10,
-        ..report(1, 0)
-    });
-    pool[1].load_sampled_at_micros = 1_000;
-    pool[1].load_local_at_sample = 1;
-    let mut scores = [0.0f32; 2];
-    ll.score(&facts, &pool, &kept(2), &mut scores);
+    let mut idle = candidate(1, 0);
+    idle.role = Role::Decode;
+    idle.load = Some(report(0, 0));
+    idle.load_sampled_at_micros = 1_000;
+
+    for n in 0..64u64 {
+        idle.in_flight = n as u32;
+        let pool = [held, idle];
+        let mut scores = [0.0f32; 2];
+        ll.score(&facts, &pool, &kept(2), &mut scores);
+        assert!(
+            scores[1] > scores[0],
+            "ask {n}: idle decode with {n} unsized bookings must beat 67 running decodes: {scores:?}"
+        );
+        send_to(&ll, &idle, 2_000 + n, 0);
+    }
+
+    // One reported running decode ties one unsized decode credit, while Role::Single prices running at 0.25x.
+    let ll_unit = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut dec_a = candidate(0, 1);
+    dec_a.role = Role::Decode;
+    dec_a.load = Some(report(1, 0));
+    dec_a.load_sampled_at_micros = 1_000;
+    let mut dec_b = candidate(1, 1);
+    dec_b.role = Role::Decode;
+    dec_b.load = Some(report(0, 0));
+    dec_b.load_sampled_at_micros = 1_000;
+    send_to(&ll_unit, &dec_b, 2_000, 0);
+    let mut unit_scores = [0.0f32; 2];
+    ll_unit.score(&facts, &[dec_a, dec_b], &kept(2), &mut unit_scores);
     assert_eq!(
-        scores,
-        [1.0, 0.0],
-        "idle worker with stale running=1 and active_kv=0.8 beats busy peer"
-    );
-
-    // Backdated sample where report already dropped to 3 while local_at_sample=4 keeps running=3.
-    let fresh = report(3, 0);
-    assert_eq!(LeastLoad::effective_running(&fresh, 3, 4, 0), 3);
-    // Multi-gateway: local dropped 1 of 1 while 10 external requests remain running -> 10.
-    let multi = report(11, 0);
-    assert_eq!(LeastLoad::effective_running(&multi, 0, 1, 0), 10);
-    // Post-completion arrival credited before next report avoids double-counting the finished request.
-    let stale = report(1, 0);
-    assert_eq!(LeastLoad::effective_running(&stale, 1, 1, 1), 0);
-    // Unreconciled baseline (0) never lowers reported running.
-    assert_eq!(LeastLoad::effective_running(&multi, 0, 0, 0), 11);
-
-    // Saturated stale report scales physical KV before the 0.97 barrier clamp,
-    // matching an equivalent fresh report (50->49 at 100% KV == fresh 49 at 98% KV).
-    let mut sat_stale = candidate(0, 49);
-    sat_stale.load = Some(LoadRow {
-        running: 50,
-        active_kv_permille: 1000,
-        ..report(50, 0)
-    });
-    sat_stale.load_sampled_at_micros = 1_000;
-    sat_stale.load_local_at_sample = 50;
-    let mut sat_fresh = candidate(1, 49);
-    sat_fresh.load = Some(LoadRow {
-        running: 49,
-        active_kv_permille: 980,
-        ..report(49, 0)
-    });
-    sat_fresh.load_sampled_at_micros = 1_000;
-    sat_fresh.load_local_at_sample = 49;
-    let mut sat_scores = [0.0f32; 2];
-    ll.score(&facts, &[sat_stale, sat_fresh], &kept(2), &mut sat_scores);
-    assert_eq!(
-        sat_scores,
+        unit_scores,
         [1.0, 1.0],
-        "scaled saturated active KV must clamp at 0.97 after scaling to match a fresh report"
+        "Role::Decode running=1 must tie one unsized decode credit"
     );
-}
 
-/// Bounded KV pressure keeps a much deeper queue at 0.935 KV from beating a shallower queue at 0.997-1.0 KV.
-#[test]
-fn near_full_kv_pressure_does_not_outweigh_a_deeper_queue() {
-    use crate::{
-        document::PolicySpec,
-        engine::{
-            decision::LiftedVeto,
-            view::{Constraints, PoolFacts},
-            Scratch,
-        },
-    };
-
-    let ll = LeastLoad::new(0.15, 1024, 2000.0);
-    let make_row = |at: u32, queued: u32, active_kv_permille: u16| {
-        let mut row = candidate(at, 48 + queued);
-        row.role = Role::Single;
-        row.health.overloaded = true;
-        row.load = Some(LoadRow {
-            running: 48,
-            queued,
-            kv_usage_permille: active_kv_permille,
-            active_kv_permille,
-            ..LoadRow::default()
-        });
-        row
-    };
-
-    let facts = RequestFacts::default();
-    for with_baseline in [false, true] {
-        for (deep_q, shallow_q, high_kv) in [(650, 580, 997), (680, 580, 1000)] {
-            let mut deep = make_row(0, deep_q, 935);
-            let mut shallow = make_row(1, shallow_q, high_kv);
-            if with_baseline {
-                deep.load_local_at_sample = 48 + deep_q;
-                shallow.load_local_at_sample = 48 + shallow_q;
-            }
-            let pool = [deep, shallow];
-            let mut scores = [0.0f32; 2];
-            ll.score(&facts, &pool, &kept(2), &mut scores);
-            assert!(
-                scores[1] > scores[0],
-                "with_baseline={with_baseline}: shallow queue ({shallow_q} at {high_kv} permille) must beat deeper queue ({deep_q} at 935 permille): {scores:?}"
-            );
-        }
-    }
-
-    let engine = PolicySpec::preset("power_of_two")
-        .expect("preset exists")
-        .validate()
-        .expect("preset validates");
-    let pool = [make_row(0, 650, 935), make_row(1, 580, 997)];
-    let pool_facts = PoolFacts {
-        pool_size: 2,
-        generation: 1,
-        ..PoolFacts::default()
-    };
-    let mut scratch = Scratch::new();
-    for seed in 1..=8 {
-        let req = RequestFacts {
-            model: "m",
-            seed,
-            ..RequestFacts::default()
-        };
-        let decision = engine.decide(
-            &req,
-            &pool_facts,
-            &pool,
-            &Constraints::default(),
-            &mut scratch,
-        );
-        let pick = decision.pick().expect("steered pick");
-        assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
-        assert_eq!(
-            pick.targets.first().map(|t| t.position),
-            Some(1),
-            "seed {seed}: power_of_two under AllVetoed::Steer must pick shallower queue"
-        );
-    }
+    let ll_single = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut sin_a = candidate(0, 1);
+    sin_a.role = Role::Single;
+    sin_a.load = Some(report(1, 0));
+    sin_a.load_sampled_at_micros = 1_000;
+    let mut sin_b = candidate(1, 1);
+    sin_b.role = Role::Single;
+    sin_b.load = Some(report(0, 0));
+    sin_b.load_sampled_at_micros = 1_000;
+    send_to(&ll_single, &sin_b, 2_000, 0);
+    ll_single.score(&facts, &[sin_a, sin_b], &kept(2), &mut unit_scores);
+    assert_eq!(
+        unit_scores,
+        [1.0, 0.0],
+        "Role::Single running=1 (0.25x) must beat one unsized credit (1.0x)"
+    );
 }

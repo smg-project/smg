@@ -37,12 +37,7 @@ fn wit_mirrors() -> Vec<WitMirror> {
         WitMirror {
             record: "candidate",
             crate_record: candidate_record(),
-            host_only: &[
-                "position",
-                "load_sampled_at_micros",
-                "load_local_at_sample",
-                "engine",
-            ],
+            host_only: &["position", "load_sampled_at_micros", "engine"],
             before: &[],
             beside: affinity_record(),
         },
