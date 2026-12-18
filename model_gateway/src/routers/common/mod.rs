@@ -1,62 +1,51 @@
-//! Cross-router shared utilities.
-//!
-//! This module collects helpers that every router (HTTP, gRPC,
-//! OpenAI, Anthropic, Gemini, etc.) needs but no individual router
-//! owns. Putting them here keeps `routers/mod.rs` focused on the
-//! `RouterTrait` definition and the per-protocol submodules.
+//! Cross-router shared utilities: helpers every router (HTTP, gRPC, OpenAI, Anthropic, Gemini,
+//! etc.) needs and none owns, so `routers/mod.rs` keeps only the `RouterTrait` and the per-protocol
+//! submodules.
 //!
 //! Submodules:
-//! - [`body_policy`] — per-family [`body_policy::BodyPolicy`] capability,
-//!   the per-request buffer-vs-stream decision matrix and its counter
-//!   vocabulary
-//! - [`header_utils`] — request header parsing helpers
-//!   (`extract_routing_key`, `extract_target_worker`, etc.)
+//! - [`body_policy`] — per-family [`body_policy::BodyPolicy`] capability, the per-request
+//!   buffer-vs-stream decision matrix and its counter vocabulary
+//! - [`header_utils`] — request header parsing helpers (`extract_routing_key`,
+//!   `extract_target_worker`, etc.)
 //! - [`mcp_utils`] — Model Context Protocol tool-call orchestration
-//! - [`persistence_utils`] — response/conversation persistence
-//!   helpers shared across the chat / responses / messages routes
-//! - [`realtime`] — Realtime API transport (WS/WebRTC/REST relay +
-//!   session registry) shared by the OpenAI and HTTP routers
-//! - [`overload`] — shed responses for the absolute worker-overload
-//!   guard, shared by the HTTP and gRPC selection paths
-//! - `pair_classes` — a pair index's partner lists as Grand Central
-//!   reads them: a class on each worker and the table of classes that pair
-//! - `pair_index` — the prefill and decode workers that may pair, decided
-//!   once for a membership generation and read by every placement
-//! - [`pd_admission`] — the disaggregated dispatch's admission gate: never
-//!   post more bootstrap rooms to a pair than its decode engine can admit
-//! - `pd_failure` — the one vocabulary a prefill or decode side's failure is
-//!   named by (the side, the phase, the failure's own status), the HTTP and
-//!   gRPC prefill-decode paths' answers built from it
-//! - `placement` — policy-driven worker placement over the routing
-//!   pools (single worker and prefill/decode pairs), the one sequence the
-//!   HTTP and gRPC families used to each carry a copy of
-//! - [`worker_selection`] — per-request worker-selection helpers used
-//!   by every routing path (regular, PD, fallback, external provider)
-//! - `test_support` (test builds only) — the fast retry policy the HTTP
-//!   and gRPC routers' tests retry under
-//! - `bench_support` (test builds and the `test-util` feature) — the
-//!   regular and the pair selection over a registered fleet, for a
-//!   benchmark of each path
-//! - `attempt_ledger` — one request's bookkeeping across its retry
-//!   attempts: the circuit breaker charged once per request per worker,
-//!   and a worker's definitive answer never replayed on it
-//! - `rate_limit_cell` — one logical request's tenant rate-limit
-//!   reservation: reserved once before any dispatch, then settled, handed
-//!   to a streaming body, or closed unsettled
-//! - [`request_lease`] — dispatch-phase owner of a request's parsed
-//!   body, routing derivatives and serialized upstream bytes, with a
-//!   retry-aware release point
-//! - [`retry`] — generic async retry executor + backoff calculator,
-//!   used by every router for transport-level retries. Has zero
-//!   coupling to the `Worker` trait — it lived in `worker/` for
-//!   historical reasons before this extraction.
-//! - [`sglang_fields`] — the engine-specific request fields the HTTP proxy
-//!   strips at their defaults and the provider transformers drop outright
-//! - [`snapshot`] — the gateway's value of a membership generation (the
-//!   routing pools, the pairs, the window floors and the labels kept with
-//!   the members), and the registry and the load monitor named over it
-//! - [`sse`] — shared SSE codec (encoder + decoder) for streaming
-//!   responses to clients and parsing upstream SSE byte streams
+//! - [`persistence_utils`] — response/conversation persistence helpers shared across the chat /
+//!   responses / messages routes
+//! - [`realtime`] — Realtime API transport (WS/WebRTC/REST relay + session registry) shared by
+//!   the OpenAI and HTTP routers
+//! - [`overload`] — shed responses for the absolute worker-overload guard, shared by the HTTP and
+//!   gRPC selection paths
+//! - `pair_classes` — a pair index's partner lists as Grand Central reads them: a class on each
+//!   worker and the table of classes that pair
+//! - `pair_index` — the prefill and decode workers that may pair, decided once for a membership
+//!   generation and read by every placement
+//! - [`pd_admission`] — the disaggregated dispatch's admission gate: never post more bootstrap
+//!   rooms to a pair than its decode engine can admit
+//! - `pd_failure` — the one vocabulary a prefill or decode side's failure is named by (the side,
+//!   the phase, the failure's own status), and the HTTP and gRPC prefill-decode answers built
+//!   from it
+//! - `placement` — policy-driven worker placement over the routing pools (single worker and
+//!   prefill/decode pairs), shared by the HTTP and gRPC families
+//! - [`worker_selection`] — per-request worker-selection helpers used by every routing path
+//!   (regular, PD, fallback, external provider)
+//! - `test_support` (test builds only) — the fast retry policy the HTTP and gRPC routers' tests
+//!   retry under
+//! - `bench_support` (test builds and the `test-util` feature) — the regular and the pair
+//!   selection over a registered fleet, for a benchmark of each path
+//! - `attempt_ledger` — one request's bookkeeping across its retry attempts: the circuit breaker
+//!   charged once per request per worker, and a worker's definitive answer never replayed on it
+//! - `rate_limit_cell` — one logical request's tenant rate-limit reservation: reserved once
+//!   before any dispatch, then settled, handed to a streaming body, or closed unsettled
+//! - [`request_lease`] — dispatch-phase owner of a request's parsed body, routing derivatives and
+//!   serialized upstream bytes, with a retry-aware release point
+//! - [`retry`] — generic async retry executor + backoff calculator, used by every router for
+//!   transport-level retries; no coupling to the `Worker` trait
+//! - [`sglang_fields`] — the engine-specific request fields the HTTP proxy strips at their
+//!   defaults and the provider transformers drop outright
+//! - [`snapshot`] — the gateway's value of a membership generation (the routing pools, the pairs,
+//!   the window floors and the labels kept with the members), and the registry and the load
+//!   monitor named over it
+//! - [`sse`] — shared SSE codec (encoder + decoder) for streaming responses to clients and
+//!   parsing upstream SSE byte streams
 
 pub(crate) mod attempt_ledger;
 pub mod body_policy;
@@ -87,13 +76,11 @@ pub mod stream;
 mod worker_health_tests;
 pub mod worker_selection;
 
-/// Threshold above which upstream request bodies are sent as one-shot
-/// streams. A streamed body's `try_clone()` is `None` in every layer that
-/// would otherwise hold a refcount until response headers (the stale-conn
-/// resend guard, reqwest's internal retry and redirect clones), so the
-/// allocation frees at upload completion instead of living for the whole
-/// generation on buffered upstreams. The explicit Content-Length keeps h1
-/// framing non-chunked; h2 is unaffected.
+/// Body size from which upstream request bodies are sent as one-shot streams. A streamed body's
+/// `try_clone()` is `None` in every layer that would otherwise hold a refcount until response
+/// headers (the stale-conn resend guard, reqwest's internal retry and redirect clones), so the
+/// allocation frees at upload completion, not after the whole generation on buffered upstreams.
+/// The explicit Content-Length keeps h1 framing non-chunked; h2 is unaffected.
 pub(crate) const STREAM_UPSTREAM_BODY_OVER: usize = 1 << 20;
 
 /// Buffer capacity for reserializing a parsed request of `raw_len` incoming
@@ -114,10 +101,8 @@ pub(crate) fn serialize_json_sized<T: serde::Serialize>(
     Ok(buf)
 }
 
-/// The capacity a thread's JSON answer buffer keeps between answers: a chat
-/// completion, a Messages answer or a JSON-schema answer of a few hundred
-/// bytes fits it many times over; the buffer a larger answer grew goes with
-/// that answer.
+/// The capacity a thread's JSON answer buffer keeps between answers: an answer of a few hundred
+/// bytes fits it many times over; the buffer a larger answer grew goes with that answer.
 const JSON_ANSWER_RETAINED: usize = 64 * 1024;
 
 thread_local! {
@@ -126,19 +111,16 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// A typed answer as a JSON response: serialized once into the thread's
-/// buffer (serde's own sink, one `extend_from_slice` per write) and copied
-/// once into a body of exactly its size, with the `application/json`
-/// content type. That is one allocation per answer: a buffer sized per
-/// answer and handed to the body by refcount cost two, the buffer and the
-/// shared header `Bytes::from` boxes for a buffer with spare capacity, and
-/// grew again for a body past its size. `axum::Json` writes the same bytes
-/// through `BytesMut::with_capacity(128).writer()`: the `bytes` writer
-/// adapter slices every write to the buffer's remaining room before it
-/// appends, which prices the one-byte JSON tokens (2.5 % of a chat
-/// request's user instructions on the mock bed), and the 128-byte start
-/// reallocates and copies a 700-byte body three times. A value that does
-/// not serialize answers as axum does: a 500 with the error's text.
+/// A typed answer as a JSON response with the `application/json` content type: serialized once
+/// into the thread's buffer (serde's own sink, one `extend_from_slice` per write) and copied once
+/// into a body of exactly its size. That is one allocation per answer; a buffer sized per answer
+/// and handed to the body by refcount cost two (the buffer and the shared header `Bytes::from`
+/// boxes for spare capacity) and grew again for a body past its size. `axum::Json` writes the
+/// same bytes through `BytesMut::with_capacity(128).writer()`: that adapter slices every write to
+/// the buffer's remaining room, which prices the one-byte JSON tokens (2.5 % of a chat request's
+/// user instructions on the mock bed), and the 128-byte start reallocates and copies a 700-byte
+/// body three times. A value that does not serialize answers as axum does: a 500 with the error's
+/// text.
 pub fn json_response<T: serde::Serialize>(value: &T) -> axum::response::Response {
     JSON_ANSWER_BUFFER.with(|cell| match cell.try_borrow_mut() {
         Ok(mut buffer) => {
@@ -150,8 +132,8 @@ pub fn json_response<T: serde::Serialize>(value: &T) -> axum::response::Response
             }
             response
         }
-        // A serializer that answers while this thread's buffer is borrowed
-        // (none does today): a buffer of this answer's own.
+        // A serializer that answers while this thread's buffer is borrowed (none does today) gets a
+        // buffer of this answer's own.
         Err(_) => {
             let mut buffer = Vec::new();
             let result = serde_json::to_writer(&mut buffer, value);
@@ -279,17 +261,12 @@ pub mod bench_support {
             }
         }
 
-        /// A single placement as the route's router makes it. Each router
-        /// reads the engine once and, under an engine alone, who decides
-        /// the request ([`OwnPlacer::decider`]). It places by the gateway's
-        /// own placer where no controller does: a bench's registry is under
-        /// none. The gRPC stage reads a snapshot itself and places over it
-        /// by the same placer. Under an engine each router lends its hold
-        /// for an admission of the spec ([`RequestHold`]) and reads it
-        /// behind the answer: a bench's request waits for no turn.
-        ///
-        /// So the bench tells its two routes apart by their pools alone, and
-        /// no cell counts a test of the bench's own.
+        /// A single placement as the route's router makes it: read the engine once and, under an
+        /// engine alone, who decides ([`OwnPlacer::decider`]); place by the gateway's own placer
+        /// where no controller does (a bench registry is under none). Under an engine, lend a hold
+        /// for an admission of the spec ([`RequestHold`]) and read it behind the answer: a bench
+        /// request waits for no turn. The routes differ by pool alone (the gRPC stage reads its
+        /// snapshot itself and places over it by the same placer).
         #[inline(always)]
         fn single(
             self,
@@ -321,13 +298,11 @@ pub mod bench_support {
             }
         }
 
-        /// A retry's single placement as the gRPC stage makes it where it
-        /// selects again (`WorkerSelectionStage::reselect_workers`): pinned
-        /// to `wire`, the wire of the request's retained plan, and placed by
-        /// the gateway's own placer where no controller decides. That stage
-        /// lends a retry no hold, so none is lent or read here. A function
-        /// of its own, so that a first attempt runs the code it ran before
-        /// this one.
+        /// A retry's single placement as the gRPC stage makes it where it selects again
+        /// (`WorkerSelectionStage::reselect_workers`): pinned to `wire`, the wire of the request's
+        /// retained plan, and placed by the gateway's own placer where no controller decides. That
+        /// stage lends a retry no hold, so none is lent or read here. A function of its own, so a
+        /// first attempt's code is unchanged.
         #[inline(always)]
         fn single_again(
             self,
@@ -381,45 +356,37 @@ pub mod bench_support {
         /// The guard is shown to an opaque reader and nobody reports: what
         /// [`Self::Streamed`] is counted against.
         Passed,
-        /// A streamed answer: its route asks the guard a handle on the
-        /// request's end, and the stream's reader reports through it while
-        /// the guard stands. The route first asks the handle whether the
-        /// stream is scanned for its usage, on the handle as it made it and
-        /// ahead of the handle's move to the reader. The reader states what
-        /// the scan reported. An empty handle asks for no scan, and so does
-        /// a spec that limits no tokens. On a pair route that reader is the
-        /// decode's, and the prefill is told through its guard. Where it
-        /// wrote the stream's body the route asked whether the worker is
-        /// asked for its usage frame: a stream so asked is scanned too.
+        /// A streamed answer: its route asks the guard a handle on the request's end, and the
+        /// stream's reader reports through it while the guard stands. The route first asks the
+        /// handle, before its move to the reader, whether the stream is scanned for its usage; the
+        /// reader states what the scan reported. An empty handle asks for no scan, and so does a
+        /// spec that limits no tokens. On a pair route that reader is the decode's, and the prefill
+        /// is told through its guard. A stream whose worker the route asked for its usage frame
+        /// (`asks_frame`) is scanned too.
         Streamed,
         /// The route keeps its answer past the guard and nobody reports:
         /// what [`Self::Answer`] is counted against.
         Kept,
-        /// An answer read whole: the route keeps its answer and reports
-        /// through it. Behind its guard it asks whether the answer's usage
-        /// is read for the request's end: the callers' word first, and the
-        /// guard's handle under a spec that limits tokens alone. A spec
-        /// that limits none reads nothing and asks the guard nothing. A
-        /// pair route tells each side through its guard, and asks the
-        /// handle its decode's report goes through.
+        /// An answer read whole: the route keeps its answer and reports through it. Behind its
+        /// guard it asks whether the answer's usage is read for the request's end: the callers'
+        /// word first, and the guard's handle under a spec that limits tokens alone. A spec that
+        /// limits none reads nothing and asks the guard nothing. A pair route tells each side
+        /// through its guard, and asks the handle its decode's report goes through.
         Answer,
-        /// The gRPC execution stage's steps behind a placement, and what the
-        /// stage's plan does behind a dispatch that answered: it asks the
-        /// selection whether the request tells its end, the answer's word,
-        /// and behind a yes asks its guards the handle and hands it to the
-        /// request's stream. A classic request pays that test, and its
-        /// stream is left as it is.
+        /// The gRPC execution stage's steps behind a placement, and what the stage's plan does
+        /// behind a dispatch that answered: it asks the selection whether the request tells its end
+        /// and, on a yes, asks its guards the handle and hands it to the request's stream. A
+        /// classic request pays that test, and its stream is left as it is.
         Told,
         /// The same with the guards asked whatever the answer's word says:
         /// the walk a request Grand Central placed makes, counted here
         /// on a classic guard.
         Walked,
-        /// The stage's steps with nobody asking: the selection keeps the
-        /// answer, the attempt's guards are made from it and a tracked
-        /// stream stands for the call's. What the gRPC forms are counted
-        /// against. It stands among them in this list, so that the choice
-        /// among the forms costs it what it costs them: a form at the
-        /// list's edge is told apart by a range test, the others by a jump.
+        /// The stage's steps with nobody asking: the selection keeps the answer, the attempt's
+        /// guards are made from it and a tracked stream stands for the call's. What the gRPC forms
+        /// are counted against. It stands among them in this list so that choosing a form costs it
+        /// what it costs them: a form at the list's edge is told apart by a range test, the others
+        /// by a jump.
         Dispatched,
         /// The same as [`Self::Dispatched`], and the stream is read once, to
         /// its end: one walk of a classic request's stream through its
@@ -482,17 +449,12 @@ pub mod bench_support {
     const USAGE_ROUTE: &str = "/v1/chat/completions";
     const WHOLE_ANSWER: &[u8] = br#"{"usage":{"prompt_tokens":7,"completion_tokens":9}}"#;
 
-    /// A stream's scan for its request's end, on a stream no tenant's
-    /// observer reads, behind the route's test of the handle as it made it
-    /// ([`usage::end_takes`]): whether the handle is full, and under a full
-    /// handle whether the spec in force limits tokens. Out of line: the
-    /// route builds the scan's arguments here, and the scan states what it
-    /// reported, so a request that owes no report of use runs no row of a
-    /// scan, not the room for one. The bench passes no frame, so a scan
-    /// states nothing here: the form counts the asking. The form's report
-    /// follows where it stood before a stream was scanned. `asked` is the
-    /// route's word that it asked the stream's worker for its usage frame
-    /// ([`asks_frame`]): such a stream is scanned whoever reads.
+    /// A stream's scan for its request's end, on a stream no tenant's observer reads, behind the
+    /// route's test of the handle as it made it ([`usage::end_takes`]). Out of line, so a request
+    /// that owes no report of use builds none of the scan's arguments. The bench passes no frame,
+    /// so the scan states nothing: the form counts the asking. `asked` is the route's word that it
+    /// asked the stream's worker for its usage frame ([`asks_frame`]): such a stream is scanned
+    /// whoever reads.
     #[inline(never)]
     fn scanned(end: &RequestEnd, policies: &PolicyRegistry, asked: bool) {
         let callers = policies.callers();
@@ -503,16 +465,13 @@ pub mod bench_support {
         }
     }
 
-    /// The test a route makes where it writes a request's body for its
-    /// worker. A request that streams asks the callers' word whether its
-    /// worker is asked for the usage frame ([`usage::asks_frame`]), and any
-    /// other pays the test of its stream word. The stream word and the
-    /// answer are each shown to an opaque reader: a route reads the first
-    /// of its request and keeps the second for the stream's relay. The
-    /// route is the bench's own, so its compare is settled at the build: a
-    /// route makes it under a spec that limits tokens alone. The bench
-    /// writes no body, so no worker is asked here: the form counts the
-    /// asking.
+    /// The test a route makes where it writes a request's body for its worker. A request that
+    /// streams asks the callers' word whether its worker is asked for the usage frame
+    /// ([`usage::asks_frame`]); any other pays the test of its stream word. Both words are shown to
+    /// an opaque reader: a route reads the first of its request and keeps the second for the
+    /// stream's relay. The route is the bench's own, so its compare is settled at the build; a
+    /// route makes it under a spec that limits tokens alone. The bench writes no body, so no worker
+    /// is asked here: the form counts the asking.
     #[inline(always)]
     fn asks_frame(streams: bool, policies: &PolicyRegistry) -> bool {
         black_box(black_box(streams) && usage::asks_frame(USAGE_ROUTE, policies.callers()))
@@ -609,16 +568,12 @@ pub mod bench_support {
         Some(went)
     }
 
-    /// [`route_classic`] on the regular HTTP router of a gateway under a
-    /// controller's address. The route reads who decides the request, asks
-    /// the controller, waits for its answer and places the request by it:
-    /// the two halves that router takes around its wait (`Asking::ask`,
-    /// then the selection of the asking's own placer over the snapshot as
-    /// it stands behind the wait, `Asking::placer` and
-    /// `OwnPlacer::select_single_of`, with the answer). Where no
-    /// controller decides, the gateway's own placer places the request. A
-    /// function of its own, so that every other cell runs the code it ran
-    /// before this one.
+    /// [`route_classic`] on the regular HTTP router of a gateway under a controller's address: read
+    /// who decides the request, ask the controller, wait for its answer and place by it. Those are
+    /// the two halves that router takes around its wait (`Asking::ask`, then the selection of the
+    /// asking's own placer over the snapshot as it stands behind the wait, `Asking::placer` and
+    /// `OwnPlacer::select_single_of`, with the answer). Where no controller decides, the gateway's
+    /// own placer places the request. A function of its own, so the other cells' code is unchanged.
     pub async fn route_asked(
         registry: &WorkerRegistry,
         policies: &PolicyRegistry,
@@ -659,9 +614,8 @@ pub mod bench_support {
     }
 
     /// [`route_classic`] for a request whose route states a rule of its own
-    /// (`PlacementInputs::candidate_filter`): one that refuses the fleet's
-    /// first worker and takes every other. A function of its own, so that
-    /// a request with no rule runs the code it ran before this one.
+    /// (`PlacementInputs::candidate_filter`): one that refuses the fleet's first worker and takes
+    /// every other. A function of its own, so a request with no rule has its code unchanged.
     pub fn route_ruled(
         registry: &WorkerRegistry,
         policies: &PolicyRegistry,
@@ -699,14 +653,12 @@ pub mod bench_support {
         Some(went)
     }
 
-    /// [`route_classic`] for a request's retry, as the gRPC stage selects
-    /// again for one (`WorkerSelectionStage::reselect_workers`). Its first
-    /// attempt went to the engines `tried` names
-    /// (`PlacementInputs::tried`). Its selection is pinned to `wire`, the
-    /// wire of its retained plan, and states a rule of its stage
-    /// (`PlacementInputs::candidate_filter`): here one that takes every
-    /// worker and costs nothing itself. A function of its own, so that a
-    /// first attempt runs the code it ran before this one.
+    /// [`route_classic`] for a request's retry, as the gRPC stage selects again for one
+    /// (`WorkerSelectionStage::reselect_workers`). Its first attempt went to the engines `tried`
+    /// names (`PlacementInputs::tried`). Its selection is pinned to `wire`, the wire of its
+    /// retained plan, and states a rule of its stage (`PlacementInputs::candidate_filter`): here
+    /// one that takes every worker and costs nothing itself. A function of its own, so a first
+    /// attempt's code is unchanged.
     pub fn route_retried(
         registry: &WorkerRegistry,
         policies: &PolicyRegistry,
@@ -735,13 +687,11 @@ pub mod bench_support {
         Some(went)
     }
 
-    /// [`route_retried`] under a rule that refuses one worker: the fleet's
-    /// second, the first in the fleet's order that the retry did not try. A
-    /// selection in that order would land on that worker. The classic path
-    /// narrows its list by the rule ahead of its policy, and the engine is
-    /// handed the rule, which refuses the worker it names first. A function
-    /// of its own, so that a retry whose rule takes every worker runs the
-    /// code it ran before this one.
+    /// [`route_retried`] under a rule that refuses one worker: the fleet's second, the first in the
+    /// fleet's order that the retry did not try. A selection in that order would land on that
+    /// worker. The classic path narrows its list by the rule ahead of its policy, and the engine is
+    /// handed the rule, which refuses the worker it names first. A function of its own, so a retry
+    /// whose rule takes every worker has its code unchanged.
     pub fn route_retried_refused(
         registry: &WorkerRegistry,
         policies: &PolicyRegistry,
@@ -770,10 +720,9 @@ pub mod bench_support {
         Some(went)
     }
 
-    /// [`route_classic`] for a request that holds its prompt as text and no
-    /// token ids, as a request the HTTP router did not tokenize does. A
-    /// function of its own, so that a request of token ids runs the code it
-    /// ran before this one.
+    /// [`route_classic`] for a request that holds its prompt as text and no token ids, as a request
+    /// the HTTP router did not tokenize does. A function of its own, so a request of token ids has
+    /// its code unchanged.
     pub fn route_text(
         registry: &WorkerRegistry,
         policies: &PolicyRegistry,
@@ -814,10 +763,9 @@ pub mod bench_support {
         route_pair_by(registry, policies, model, tokens, None)
     }
 
-    /// The body of [`route_pair`], handed the controller's answer where the
-    /// route holds one for the pair. Laid by force into each front: a pair
-    /// of [`route_pair`] hands a literal `None` and runs the code it ran
-    /// before.
+    /// The body of [`route_pair`], handed the controller's answer where the route holds one for the
+    /// pair. Forced inline into each front, so [`route_pair`] passes a literal `None` and its code
+    /// is unchanged.
     #[inline(always)]
     fn route_pair_by(
         registry: &WorkerRegistry,
@@ -829,9 +777,8 @@ pub mod bench_support {
         let pairs = registry
             .get_routing_snapshot(model)
             .pd_pairs(PdWire::Grpc, policies.pd_pairing_mode());
-        // The route's hold for an admission of the spec, as a pair route
-        // makes it for every pair, lends it where an engine stands and
-        // reads it behind the answer: a bench's pair waits for no turn.
+        // The hold for an admission of the spec, lent where an engine stands and read behind the
+        // answer: a bench's pair waits for no turn.
         let hold = RequestHold::default();
         let inputs = PlacementInputs {
             tokens,
@@ -874,13 +821,11 @@ pub mod bench_support {
         Some(went)
     }
 
-    /// [`route_pair`] as the HTTP pair router places a pair. The route
-    /// first reads who decides the pair (`OwnPlacer::decider`), ahead of
-    /// its admission queue. A gateway under no controller asks nobody
-    /// there and never waits. The route's one selection then places the
-    /// pair, handed the slot of the answer. The route holds that slot
-    /// across its queue, so it is shown to an opaque reader here. No pair
-    /// cell of the bench is under a controller: under one this front
+    /// [`route_pair`] as the HTTP pair router places a pair. The route first reads who decides the
+    /// pair (`OwnPlacer::decider`), ahead of its admission queue; a gateway under no controller
+    /// asks nobody there and never waits. The route's one selection then places the pair, handed
+    /// the slot of the answer. The route holds that slot across its queue, so it is shown to an
+    /// opaque reader here. No pair cell of the bench is under a controller: under one this front
     /// answers `None` and asks nobody.
     pub fn route_pair_asked(
         registry: &WorkerRegistry,
@@ -933,10 +878,9 @@ pub mod bench_support {
                 // stream whose worker it asked for the usage frame is
                 // scanned whoever reads.
                 let keeps = asks_frame(true, policies);
-                // The route makes the reader's test on the handle as it
-                // made it. The handle then moves to the relay, shown to an
-                // opaque reader as a route hands it to another task, and
-                // the relay reports.
+                // The route makes the reader's test on the handle as it made it. The handle then
+                // moves to the relay, shown to an opaque reader as a route hands it to another
+                // task, and the relay reports.
                 let asked = RequestEnd::of(black_box(&guard));
                 if keeps || usage::end_takes(&asked, policies.callers()) {
                     scanned(&asked, policies, keeps);
@@ -949,12 +893,11 @@ pub mod bench_support {
             Ended::Kept | Ended::Answer => {
                 let guard = worker.guard_keeping_end(key);
                 black_box(&guard);
-                // The route's test where it wrote the body: a request that
-                // does not stream pays the test of its stream word.
+                // The route's test where it wrote the body: a request that does not stream pays
+                // the test of its stream word.
                 asks_frame(false, policies);
-                // One test tells the form from its control, as before: the
-                // form reads its whole answer behind the guard, then
-                // reports through the answer it keeps.
+                // One test tells the form from its control: the form reads its whole answer
+                // behind the guard, then reports through the answer it keeps.
                 if end == Ended::Answer {
                     // The route's two tests ahead of the reading: no
                     // tenant's metrics read this answer, and the callers'
@@ -1016,15 +959,13 @@ pub mod bench_support {
         Some(went)
     }
 
-    /// [`route_pair`] on a route that tells each side's end. Both loads
-    /// stand where they are, shown to an opaque reader: the prefill's as a
-    /// pair route holds it with no admission bound (`hold_unbounded`),
-    /// the decode's as its guard. Under [`Ended::Answer`] each side is told
-    /// through its guard, as a pair read whole. Under [`Ended::Streamed`]
-    /// the prefill is told through its guard, and the decode's reader
-    /// reports through the handle asked of the decode's guard. A pair route
-    /// keeps no answer, and the gRPC stage's forms are a single request's:
-    /// every other form ends as [`Ended::Passed`] does.
+    /// [`route_pair`] on a route that tells each side's end. Both loads stand where they are, shown
+    /// to an opaque reader: the prefill's as a pair route holds it with no admission bound
+    /// (`hold_unbounded`), the decode's as its guard. Under [`Ended::Answer`] each side is told
+    /// through its guard, as a pair read whole. Under [`Ended::Streamed`] the prefill is told
+    /// through its guard, and the decode's reader reports through the handle asked of the decode's
+    /// guard. Every other form ends as [`Ended::Passed`] does: a pair route keeps no answer, and
+    /// the gRPC stage's forms are a single request's.
     pub fn route_pair_ended(
         registry: &WorkerRegistry,
         policies: &PolicyRegistry,
