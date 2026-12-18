@@ -1,21 +1,17 @@
 //! Level-triggered worker reconciliation, shared by every discovery provider.
 //!
-//! Takes the workers a provider published, diffs them against the registry
-//! entries this reconciler owns, and hands the gap to the host's job queue as
-//! registrations and removals. Failed or missed work is retried on the next
-//! pass by construction.
+//! Diffs the workers a provider published (as [`DiscoveredWorker`]s, with its
+//! [`DiscoveryKind`]) against the registry entries this reconciler owns, and hands the gap
+//! to the host's job queue as registrations and removals. Failed or missed work is retried
+//! on the next pass by construction.
 //!
-//! Nothing here is specific to a provider. A provider hands over
-//! [`DiscoveredWorker`]s and its [`DiscoveryKind`], and ownership and matching
-//! run on the provenance labels this module stamps on every worker it
-//! registers:
+//! Ownership and matching run on the provenance labels this module stamps on every worker it
+//! registers, so nothing here is specific to a provider:
 //!
-//! - [`DISCOVERY_PROVIDER_LABEL`] decides which workers a provider owns.
-//! - [`DISCOVERY_ID_LABEL`] decides whether an owned worker is still the
-//!   instance the provider is describing.
-//! - [`DISCOVERY_SPEC_HASH_LABEL`] records the configuration it was
-//!   registered with. A worker whose configuration no longer matches what is
-//!   published is updated in place.
+//! - [`DISCOVERY_PROVIDER_LABEL`]: which workers a provider owns.
+//! - [`DISCOVERY_ID_LABEL`]: whether an owned worker is still the instance the provider describes.
+//! - [`DISCOVERY_SPEC_HASH_LABEL`]: the configuration it was registered with. A worker whose
+//!   configuration no longer matches what is published is updated in place.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -37,12 +33,11 @@ use super::{
     series,
 };
 
-/// Prefix reserved for discovery provenance. Only this module writes labels
-/// under it; a provider's compatibility labels may not, and neither may the
-/// worker API (`WorkerService` refuses them).
+/// Reserved for discovery provenance: only this module writes labels under it. A provider's
+/// compatibility labels may not, and neither may the worker API (`WorkerService` refuses them).
 pub const DISCOVERY_LABEL_PREFIX: &str = "smg.ai/discovery-";
 /// Which provider owns the worker: `kubernetes`, `file`, `slurm` or `consul`.
-/// It lives in the worker crate, whose health checker reads it.
+/// Defined in the worker crate, whose health checker reads it.
 pub use smg_worker::labels::DISCOVERY_PROVIDER_LABEL;
 /// The provider's stable identity for the worker instance.
 pub const DISCOVERY_ID_LABEL: &str = "smg.ai/discovery-id";
@@ -52,20 +47,16 @@ pub const DISCOVERY_SPEC_HASH_LABEL: &str = "smg.ai/discovery-spec-hash";
 
 /// What a provider currently publishes, by canonical endpoint.
 ///
-/// One set. A provider publishes only the workers it considers eligible, so
-/// there is no "present but not yet addable" state for the reconciler to hold
-/// a worker in.
+/// A provider publishes only the workers it considers eligible, so the reconciler holds no
+/// worker in a "present but not yet addable" state.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct DesiredState {
     pub(super) workers: BTreeMap<EndpointKey, DiscoveredWorker>,
 }
 
 impl DesiredState {
-    /// Index the published workers by canonical endpoint.
-    ///
-    /// When two records claim one endpoint the first is kept, which preserves
-    /// what Kubernetes did before this moved here. Rejecting such a snapshot
-    /// outright is a separate, deliberate change.
+    /// Index the published workers by canonical endpoint; of two records claiming one
+    /// endpoint, the first is kept.
     pub(super) fn from_workers(workers: impl IntoIterator<Item = DiscoveredWorker>) -> Self {
         let mut state = Self::default();
         for worker in workers {
@@ -78,72 +69,60 @@ impl DesiredState {
 /// A registry worker this provider owns.
 #[derive(Debug, Clone)]
 pub(super) struct OwnedWorker {
-    /// The registry's id for this one registration. A DP group has several
-    /// under one endpoint, and the removal guard pins each to its own revision.
+    /// The registry's id for this registration. A DP group has several under one endpoint;
+    /// the removal guard pins each to its own revision.
     pub(super) worker_id: WorkerId,
-    /// The provider's id for the instance, read back from
-    /// [`DISCOVERY_ID_LABEL`]. Every rank of a DP group carries the same one.
-    ///
-    /// `None` when the label is missing. That is kept distinct from any string
-    /// rather than defaulted to `""`, because a provider is free to publish an
-    /// empty id and the two would then compare equal — leaving an unlabelled
-    /// worker matched forever instead of replaced.
+    /// Read from [`DISCOVERY_ID_LABEL`]; every rank of a DP group carries the same one.
+    /// `None` if missing, not `""`: a provider may publish an empty id, which an unlabelled
+    /// worker would then match forever.
     pub(super) discovery_id: Option<String>,
-    /// The fingerprint of the configuration it was registered with, read back
-    /// from [`DISCOVERY_SPEC_HASH_LABEL`]. `None` when the label is missing,
-    /// which matches nothing, so such a worker is updated and relabelled.
+    /// Read from [`DISCOVERY_SPEC_HASH_LABEL`]. `None` (label missing) matches nothing, so
+    /// such a worker is updated and relabelled.
     pub(super) spec_hash: Option<String>,
-    /// The registered address, parsed. Its [`Endpoint::key`] is the identity
-    /// used for grouping; the endpoint itself is kept so a removal can submit
-    /// a form that parses back (an IPC key is a bare socket path).
+    /// The registered address, parsed. Kept whole so a removal can submit a form that parses
+    /// back; an IPC [`Endpoint::key`] (a bare socket path) does not.
     pub(super) endpoint: Endpoint,
     /// Revision guard for removal: a concurrently replaced worker is skipped
     /// and re-evaluated on the next pass instead of removed blindly.
     pub(super) revision: u64,
-    /// Whether a removal drains it, and whether an addition would bring it
-    /// back.
     pub(super) drain: Drain,
 }
 
 /// What a removal in flight means for an owned worker.
+///
+/// `Final` marks a worker an addition must not bring back: the registration workflow does
+/// not activate a ZMQ worker (it waits for the worker's connect signal), and a `DELETE`
+/// holds the worker's own URL (a DP rank's carries its rank) and removes what stands there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Drain {
     /// No removal drains it.
     None,
     /// A removal drains it, and an addition would put it back in service.
     Reclaimable,
-    /// A removal drains it and an addition is not to bring it back: the
-    /// registration workflow does not activate a ZMQ worker (it waits for
-    /// the worker's connect signal), and a `DELETE` holds the worker's own
-    /// URL (a DP rank's carries its rank) and removes what stands there.
+    /// A removal drains it and an addition is not to bring it back (see the type).
     Final,
 }
 
-/// One canonical endpoint to remove, carrying every registry worker that
-/// shares it.
+/// One canonical endpoint to remove, carrying every registry worker that shares it.
 ///
-/// DP-rank expansions collapse to one canonical endpoint but hold independent
-/// revisions, so a single scalar cannot guard the group: it would silently drop
-/// the ranks whose revision differs, leaving them registered against an
+/// DP ranks collapse to one endpoint but hold independent revisions, so a single scalar
+/// guard would drop the ranks whose revision differs, leaving them registered against an
 /// instance that is already gone.
 #[derive(Debug, Clone)]
 pub(super) struct RemovalTarget {
     /// One member's parsed address; every member shares its key.
     pub(super) endpoint: Endpoint,
-    /// The provider id of whichever member the registry happened to yield
-    /// first. Ranks of one DP group do share it, but a stale-scheme sibling
-    /// may not: `grpc://h:p` and `http://h:p` canonicalize alike, so two
-    /// registrations of different instances can land in one target. Logged
-    /// only, never matched on — the removal is decided by [`Self::guards`].
+    /// Provider id of the first member the registry yielded; logged only, never matched on
+    /// ([`Self::guards`] decide). Members may differ: `grpc://h:p` and `http://h:p`
+    /// canonicalize alike.
     pub(super) discovery_id: Option<String>,
     /// `(worker_id, revision)` as observed in this snapshot, one per rank.
     pub(super) guards: Vec<(WorkerId, u64)>,
 }
 
 /// Snapshot the registry workers this provider owns: locally registered (never
-/// mesh-imported) and stamped with this provider's label. Manually added and
-/// statically configured workers carry no provider label and are never
-/// touched, and neither are workers another provider owns.
+/// mesh-imported) and stamped with this provider's label. Manual and static workers carry
+/// no provider label, and another provider's carry its own, so none of them is touched.
 fn owned_workers(host: &dyn DiscoveryHost, kind: DiscoveryKind) -> Vec<OwnedWorker> {
     let jobs = host.jobs();
     host.workers()
@@ -156,14 +135,10 @@ fn owned_workers(host: &dyn DiscoveryHost, kind: DiscoveryKind) -> Vec<OwnedWork
             if labels.get(DISCOVERY_PROVIDER_LABEL).map(String::as_str) != Some(kind.as_label()) {
                 return None;
             }
-            // A missing id stays `None`, which never equals a published id, so
-            // an owned worker without one is replaced on this pass and comes
-            // back labelled properly.
             let discovery_id = labels.get(DISCOVERY_ID_LABEL).cloned();
             let spec_hash = labels.get(DISCOVERY_SPEC_HASH_LABEL).cloned();
-            // A registered address the shared parser rejects is one this
-            // reconciler cannot safely match against a published endpoint, so
-            // it is left alone rather than guessed at.
+            // An address the shared parser rejects cannot be safely matched against a
+            // published endpoint, so the worker is left alone.
             let endpoint = match Endpoint::parse_with_rank(worker.url()) {
                 Ok((endpoint, _)) => endpoint,
                 Err(e) => {
@@ -203,40 +178,26 @@ fn owned_workers(host: &dyn DiscoveryHost, kind: DiscoveryKind) -> Vec<OwnedWork
 
 #[derive(Debug, Default)]
 pub(super) struct ReconcileActions {
-    /// Workers to register: endpoints this provider does not own yet, plus
-    /// endpoints whose owned worker is a different instance than the one
-    /// published, or the same one registered with a different configuration.
-    /// Registration is an Upsert, so the last case updates the worker in place.
+    /// Workers to register: endpoints not owned yet, owned by a different instance, or by the
+    /// same one with a different configuration (the Upsert updates it in place).
     pub(super) add: Vec<DiscoveredWorker>,
-    /// Workers to remove: endpoint no longer published, held by a different
-    /// instance than the one published (which also covers a stale-scheme
-    /// sibling the same-URL Upsert cannot replace), or a stale registration of
-    /// the published instance left beside its current one. One entry per canonical
-    /// endpoint, carrying every rank that shares it.
+    /// Workers to remove: endpoint no longer published, held by a different instance, or a
+    /// stale registration of the published instance beside its current one.
     pub(super) remove: Vec<RemovalTarget>,
 }
 
 /// Diff what a provider publishes against what it owns, by canonical endpoint.
 ///
-/// An owned worker is current when it is the instance the provider describes
-/// (same `discovery_id`) registered with the configuration it now publishes
-/// (same fingerprint), and no removal drains it that an addition reverses:
-/// published again, such a worker is added again, the Upsert puts it back in
-/// service, and the removal, pinned to what it selected, leaves it. An
-/// endpoint with a current worker is left alone, and one without is added.
-/// Owned workers that are not current are handled by what they are:
-///
-/// - **A different instance** (or none recorded) is removed, and the published
-///   one added in its place.
-/// - **The same instance with a stale configuration** is not removed: the add
-///   is an Upsert, which replaces the registration at its URL in place. A
-///   removal beside it would drain the worker, then delete whatever sits at
-///   the URL when the drain ends, which by then is the updated worker. It is
-///   removed only as a leftover beside a current registration, such as the old
-///   spelling after a scheme change, whose URL differs from the current one.
-///
-/// An endpoint no longer published is removed. A DP group yields one removal
-/// per endpoint, carrying a guard for every rank.
+/// An owned worker is current when it is the published instance (same `discovery_id`) with
+/// the published configuration (same fingerprint) and no removal drains it that an addition
+/// reverses (published again, it is added again and the removal, pinned to what it selected,
+/// leaves it). An endpoint with a current worker is left alone; any other is added. Otherwise:
+/// - **A different instance** (or none recorded) is removed and the published one added; this
+///   covers a stale-scheme sibling the same-URL Upsert cannot replace.
+/// - **The same instance, stale configuration** is not removed: the Upsert replaces it at its
+///   URL in place, whereas a removal would drain it, then delete whatever sits at the URL when
+///   the drain ends, by then the updated worker. It is removed only as a leftover beside a
+///   current registration whose URL differs, such as the old spelling after a scheme change.
 pub(super) fn compute_actions(
     desired: &DesiredState,
     registered: &[OwnedWorker],
@@ -250,8 +211,7 @@ pub(super) fn compute_actions(
         .map(|(key, worker)| (key, worker.fingerprint()))
         .collect();
 
-    // Endpoints with a current registration, and the owned workers that are
-    // not current, each marked with whether it is the published instance.
+    // The bool marks a not-current worker that is the published instance.
     let mut has_current: HashSet<EndpointKey> = HashSet::new();
     let mut draining: HashSet<EndpointKey> = HashSet::new();
     let mut leaving: HashSet<EndpointKey> = HashSet::new();
@@ -282,9 +242,7 @@ pub(super) fn compute_actions(
     // bring back keeps the endpoint as it stands, and each removal runs on.
     has_current.extend(leaving);
 
-    // DP-rank expansions share one canonical endpoint: remove it once, but keep
-    // every rank's own `(worker_id, revision)` so the guard cannot drop the
-    // ranks whose revision happens to differ from an arbitrarily chosen one.
+    // One removal per endpoint; each rank keeps its own `(worker_id, revision)` guard.
     let mut remove_by_key: HashMap<EndpointKey, RemovalTarget> = HashMap::new();
     for (key, worker, same_instance) in not_current {
         if same_instance && !has_current.contains(&key) {
@@ -302,8 +260,7 @@ pub(super) fn compute_actions(
             .push((worker.worker_id.clone(), worker.revision));
     }
     actions.remove = remove_by_key.into_values().collect();
-    // `HashMap` iteration order is unspecified; sort so a pass submits jobs
-    // and logs them in a stable order.
+    // `HashMap` order is unspecified; sort so a pass submits and logs in a stable order.
     actions
         .remove
         .sort_unstable_by_key(|target| target.endpoint.key());
@@ -321,12 +278,9 @@ pub(super) fn compute_actions(
     actions
 }
 
-/// Turn a published worker into the spec its registration job will carry.
-///
-/// Compatibility labels go in first, then provenance — so a provider cannot
-/// overwrite ownership — then the settings the host controls. The fingerprint
-/// is taken from the record, never from this spec, so none of what is added
-/// here can move it.
+/// Turn a published worker into the spec its registration job will carry: compatibility
+/// labels first, then provenance (so a provider cannot overwrite ownership), then the
+/// settings the host controls.
 fn build_worker_spec(
     worker: &DiscoveredWorker,
     kind: DiscoveryKind,
@@ -335,9 +289,8 @@ fn build_worker_spec(
     let mut spec = WorkerSpec::new(worker.endpoint.render());
     spec.worker_type = worker.worker_type;
     spec.bootstrap_port = worker.bootstrap_port;
-    // A provider's compatibility labels go in first and verbatim, so the
-    // provenance written after them always wins. Nothing under the reserved
-    // prefix is taken from a provider: ownership comes from this module alone.
+    // Nothing under the reserved prefix is taken from a provider: ownership comes from this
+    // module alone.
     for (key, value) in &worker.compat_labels {
         if key.starts_with(DISCOVERY_LABEL_PREFIX) {
             warn!(
@@ -372,22 +325,17 @@ fn build_worker_spec(
     spec.kv_connector.clone_from(&worker.kv_connector);
     spec.kv_role.clone_from(&worker.kv_role);
     spec.kv_engine_id.clone_from(&worker.kv_engine_id);
-    // On the spec it is the explicit protocol, which the pairing prefers to
-    // the one an engine reports about itself (a worker label): what the
-    // source states for its rollout outranks what the engine was started
-    // with.
+    // The explicit protocol, which pairing prefers to the one an engine reports about itself
+    // (a worker label): what the source states for its rollout outranks how the engine started.
     spec.pairing_protocol.clone_from(&worker.pairing_protocol);
     host.stamp(&mut spec);
     spec
 }
 
-/// Drops desired entries whose canonical endpoint is already held by a worker
-/// that this provider does not own (manual, static, another discovery provider,
-/// or mesh-imported), recording a conflict skip for each.
-///
-/// Called by `InferencePool` discovery before [`reconcile`] so an `Upsert`
-/// never overwrites a foreign worker at the same Pod address and two providers
-/// never flap on one address.
+/// Drops desired entries whose canonical endpoint is held by a worker this provider does not
+/// own (manual, static, another provider's, or mesh-imported), recording a conflict skip for
+/// each. `InferencePool` discovery calls it before [`reconcile`], so an `Upsert` never
+/// overwrites a foreign worker at the same Pod address and two providers never flap on it.
 #[cfg(any(test, feature = "kubernetes"))]
 pub(super) fn drop_foreign_addresses(
     desired: &mut DesiredState,
@@ -436,12 +384,11 @@ pub(super) fn drop_foreign_addresses(
     });
 }
 
-/// One reconcile pass: diff the workers a provider published against the
-/// registry entries it owns and submit Add/Remove jobs for the gap. Failed or
-/// missed work is retried on the next pass by construction.
+/// One reconcile pass: submit Add/Remove jobs for the gap between the published workers and
+/// the registry entries this provider owns.
 ///
-/// `started_at` is taken by the caller so the sync-duration metric still
-/// covers the provider's own snapshot conversion.
+/// `started_at` is the caller's, so the sync-duration metric covers the provider's own
+/// snapshot conversion.
 pub(super) async fn reconcile(
     desired: &DesiredState,
     kind: DiscoveryKind,

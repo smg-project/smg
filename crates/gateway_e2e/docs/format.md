@@ -16,7 +16,7 @@ The [README](../README.md) shows a whole cell, and how to write and run one.
 | `workers[].role` | `single`, `prefill`, `decode` or `encode`: the part of a request the worker serves. Unwritten, `single`. Not supported yet. |
 | `workers[].ranks` | The worker's data-parallel ranks, 2 and up. Not supported yet. |
 | `workers[].provider` | `openai`: the worker is registered as an external provider. Not supported yet. |
-| `workers[].joins` | `at-start` or `later`: `later` starts and registers the worker at a `join` step, for in-process HTTP workers. Unwritten, `at-start`. Under `controller` or over gRPC, `later` is not supported yet. |
+| `workers[].joins` | `at-start` or `later`: `later` starts and registers the worker at a `join` step. Unwritten, `at-start`. |
 | `controller.replicas` | The names of the controller's replicas, the first one leading at the start. One replica runs: the leader, a process of its own. A second is not supported yet. See [the controller bed](deployment.md). |
 | `controller.copies` | `false`: the standbys copy nothing of the leader. Unwritten, they do. Not supported yet. |
 | `controller.dial` | The replica the gateways dial. Unwritten, the last one. Not supported yet. |
@@ -38,7 +38,7 @@ The harness reads the gateway's worker list with no credential, so such a gatewa
 
 ## The steps of `script`
 
-Each step is a map of one key: `send`, `wait`, `until`, `state_load`, `mark`, `join`, `leave`, `restart` or `spec`, or one of the keys of the last table of this section, which are not supported yet.
+Each step is a map of one key: `send`, `wait`, `until`, `state_load`, `mark`, `join`, `leave`, `restart`, `replace`, `kill` or `spec`, or one of the keys of the last table of this section, which are not supported yet.
 
 **`send`** sends requests.
 
@@ -67,7 +67,7 @@ So the `until` behind a held send first waits for the count of requests held, `s
 Its `metric.of` names the same gateway as the send's `via` (both default to the first gateway), and never `each`.
 It then waits for the value it names, read on pages scraped after that rise: the gateway writes the held gauge before the counts, so the page that shows the rise may show no queue yet.
 That count only rises, so a request that leaves the hold as another comes does not hide the new one.
-And nothing behind a held send reads a worker's count: an open send that is not held, a send to a worker itself, a `restart`, and a `received` entry are refused there.
+And nothing behind a held send reads a worker's count: an open send that is not held, a send to a worker itself, a `restart`, a `replace`, a `kill`, and a `received` entry are refused there.
 A request is decided and placed before its answer and before a worker counts it, so the script's end orders what `expect` reads, except for a held request.
 A held request can be placed after the script's end, and its placement moves the body path, the pick, the send to a worker, a ticket's end and the held gauge.
 So behind a held send, `expect` reads only the counters a decision moves and nothing later does, `COUNTED_AT_DECISION` in `src/metrics.rs`, and an `until` reads every other series.
@@ -119,18 +119,24 @@ The `load` is the body of the mock worker's `POST /admin/load/{name}`, which its
 The harness fills `{name}` with the name the worker's process goes by, which is not the cell's name of the worker.
 A `rank` beside the `load`, the rank of a worker with data-parallel ranks, is not supported yet.
 
-**`join`** starts a worker declared `joins: later` and registers it on every gateway via `POST /workers`, waiting until every gateway lists it as healthy: `join: b`.
+**`join`** starts a worker declared `joins: later` and registers it (via `POST /workers` on every gateway, or via the controller's discovery manifest under `controller`), waiting until every gateway lists it as healthy (and ready over gRPC): `join: b`.
 At least one worker must start at the start, every `joins: later` worker must be joined once, and no earlier step may reference it.
-Refused under `controller` and over gRPC.
 
-**`leave`** removes a worker from every gateway via `DELETE /workers/{id}` and waits until none lists it: `leave: b`.
-The worker's process keeps running so its received count stays readable.
+**`leave`** removes a worker (via `DELETE /workers/{id}` on every gateway, or from the controller's discovery manifest under `controller`) and waits until none lists it: `leave: b`.
+The worker's process stays as it was so its received count stays readable.
 A worker leaves once, and no later `until.report_read` may name it.
-Refused under `controller` and over gRPC.
 
-**`restart`** ends a running worker process and starts it again on the same ports, preserving its earlier received count and receipts: `restart: a`.
-If the worker is listed, the step waits until every gateway lists it as healthy.
-Restarting a gateway or controller, or restarting under `controller` or over gRPC, is not supported yet.
+**`restart`** ends a running worker process (or starts a killed one again) on the same ports, preserving its earlier received count and receipts: `restart: a`.
+If the worker is listed, the step waits until every gateway lists it as healthy (and ready over gRPC).
+Restarting a gateway or controller replica is not supported yet.
+
+**`replace`** removes a listed worker, ends its process if running, starts a fresh process on the same ports, and registers it again, waiting until every gateway lists it as healthy under a new worker ID: `replace: a`.
+Its earlier received count and receipts are preserved.
+Replacing a gateway or controller replica is not supported yet.
+
+**`kill`** ends a running worker process abruptly without removing it from the gateways, preserving its earlier received count and receipts: `kill: b`.
+A killed worker cannot take direct sends (`send.to`) or `state_load` until a later `restart` or `replace` starts it again.
+Killing a gateway, a controller replica, or `{ process, at }` at a lease point is not supported yet.
 
 **`spec`** replaces the gateway's watched `spec.yaml` with another file of the cell's folder, and waits for the gateway to take or refuse it: `spec: { file: spec-2.yaml }`.
 `file` is a plain file name in the cell's folder (not `cell.yaml`), read when the cell loads, up to 128 KiB.
@@ -150,7 +156,6 @@ A header's `less_seconds_since` reads elapsed time from a mark that stands befor
 | Step | What it is |
 |---|---|
 | `pause`, `resume` | A process, by name, stopped and let go on. |
-| `kill` | A process, by name, or `{ process, at }` with `at` `after-renewal` or `before-renewal` for a controller replica. |
 | `health` | `{ worker, serving }`: the worker's health route answers as stated. |
 | `reports` | `{ worker, muted }`: whether the worker sends load reports. |
 | `load` | `{ as, rate }` and a send's `via`, `path`, `headers`, `prompt_tokens` and `body`: requests at `rate` a second, in the background. |

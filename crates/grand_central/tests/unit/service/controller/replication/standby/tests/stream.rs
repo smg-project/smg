@@ -1520,7 +1520,7 @@ async fn a_standby_redialed_across_its_leaders_retake_is_synced_with_the_new_tak
     let leader = replica();
     // The take whose term the log starts, and its renewals to its lead.
     let (mut b, t0) = standby_reading_stream(&lease, &lag);
-    let took = a.tick_taking(t0 - 2 * p, |term| taken(&leader.0, term));
+    let took = a.tick_taking(t0 - 2 * p, |term, synced| taken(&leader.0, term, synced));
     assert_eq!(took.expect("the take"), TickOutcome::Acquired { term: 1 });
     for at in [t0 - p, t0] {
         assert_eq!(
@@ -1571,7 +1571,7 @@ async fn a_standby_redialed_across_its_leaders_retake_is_synced_with_the_new_tak
     assert!(lag.synced(lag.origin));
     let retake = t0 + BEAT + BEAT / 2;
     assert!(a.release().expect("the release"));
-    let took = a.tick_taking(retake, |term| taken(&leader.0, term));
+    let took = a.tick_taking(retake, |term, synced| taken(&leader.0, term, synced));
     assert_eq!(took.expect("the take"), TickOutcome::Acquired { term: 2 });
     assert!(
         !matches!(feed.look(retake), Step::Batch(_)),

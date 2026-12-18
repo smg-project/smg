@@ -32,7 +32,7 @@ use ndarray::Array3;
 use crate::{
     buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput, PixelNorm},
-    pixel_convert::WireWriter,
+    pixel_convert::{F16Formula, F16FormulaVerdict, StripWriter, WireWriter},
     types::RgbFrameRef,
     vision::{
         execution::{scope as parallel_scope, task_count},
@@ -641,10 +641,21 @@ struct QwenTransforms {
     filter: FilterType,
     do_resize: bool,
     norm: PixelNorm,
+    f16_formula: F16FormulaVerdict,
 }
 
 impl QwenTransforms {
-    fn resolve(geometry: &QwenVLConfig, config: &PreProcessorConfig) -> Self {
+    fn resolve(geometry: &QwenVLConfig, config: &PreProcessorConfig, prior: Option<&Self>) -> Self {
+        let norm = pixel_norm(
+            config,
+            geometry.mean,
+            geometry.std,
+            geometry.channel_block(),
+        );
+        let f16_formula = match prior {
+            Some(prev) if same_norm(&prev.norm, &norm) => prev.f16_formula,
+            _ => F16FormulaVerdict::for_norm(&norm),
+        };
         Self {
             // Qwen2VL/Qwen3VL image processors default to BICUBIC (PIL resample=3)
             // when the preprocessor config omits `resample`. The global pil_to_filter
@@ -652,14 +663,16 @@ impl QwenTransforms {
             // degrades VLM accuracy, so pin the HF-correct default here.
             filter: pil_to_filter(config.resampling.or(Some(3))),
             do_resize: config.do_resize.unwrap_or(true),
-            norm: pixel_norm(
-                config,
-                geometry.mean,
-                geometry.std,
-                geometry.channel_block(),
-            ),
+            norm,
+            f16_formula,
         }
     }
+}
+
+fn same_norm(a: &PixelNorm, b: &PixelNorm) -> bool {
+    a.scale.to_bits() == b.scale.to_bits()
+        && a.offset.map(f32::to_bits) == b.offset.map(f32::to_bits)
+        && a.divisor.map(f32::to_bits) == b.divisor.map(f32::to_bits)
 }
 
 impl QwenVLProcessorBase {
@@ -677,7 +690,7 @@ impl QwenVLProcessorBase {
         preprocessor_config: &PreProcessorConfig,
     ) -> Self {
         Self {
-            transforms: QwenTransforms::resolve(&config, preprocessor_config),
+            transforms: QwenTransforms::resolve(&config, preprocessor_config, None),
             config,
             allow_video_dimensions_below_factor: false,
             raise_rounded_sides_to_factor: false,
@@ -687,9 +700,10 @@ impl QwenVLProcessorBase {
     }
 
     /// Resolve the transforms from `config`, keeping this processor's
-    /// geometry.
+    /// geometry and reusing the validated `float16` formula when the
+    /// normalization is unchanged.
     pub(crate) fn with_preprocessor_config(mut self, config: &PreProcessorConfig) -> Self {
-        self.transforms = QwenTransforms::resolve(&self.config, config);
+        self.transforms = QwenTransforms::resolve(&self.config, config, Some(&self.transforms));
         self
     }
 
@@ -1800,6 +1814,7 @@ impl QwenVLProcessorBase {
             filter,
             do_resize,
             norm,
+            ..
         } = self.transforms;
 
         let patch_size = self.config.patch_size;
@@ -1875,14 +1890,35 @@ impl QwenVLProcessorBase {
             Ok(batch) => batch,
             Err(error) => return Some(Err(error)),
         };
+        if dtype == EncoderDtype::Float16 {
+            if let Some(formula) = self.transforms.f16_formula.formula() {
+                return Some(self.preprocess_batch_into_wire(
+                    images,
+                    batch,
+                    EncoderDtype::Float16,
+                    &formula,
+                ));
+            }
+        }
         let writer = WireWriter::new(&batch.norm, dtype)?;
+        Some(self.preprocess_batch_into_wire(images, batch, dtype, &writer))
+    }
+
+    #[inline(never)]
+    fn preprocess_batch_into_wire<W: QwenRunWriter>(
+        &self,
+        images: &[&DynamicImage],
+        batch: ImageBatchPlan,
+        dtype: EncoderDtype,
+        writer: &W,
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
         let element_size = writer.element_size();
         let wire_len = batch.total_patch_values * element_size;
         // A pooled buffer: its bytes are a previous request's until the
         // bands below, which cover it exactly, are written.
         let mut wire: Vec<u8> = match buffer_pool::try_take(wire_len) {
             Ok(wire) => wire,
-            Err(error) => return Some(Err(self.refused(error))),
+            Err(error) => return Err(self.refused(error)),
         };
         let mut bands = Vec::with_capacity(images.len());
         let mut remaining = wire.as_mut_slice();
@@ -1893,7 +1929,6 @@ impl QwenVLProcessorBase {
         }
         debug_assert!(remaining.is_empty(), "the image bands cover the wire");
         let filter = batch.filter;
-        let writer = &writer;
         let mut errors: Vec<Option<TransformError>> = (0..images.len()).map(|_| None).collect();
         // One image's resize and patch layout into its band: the work of one
         // task, whether it runs here or on the pool.
@@ -1901,7 +1936,7 @@ impl QwenVLProcessorBase {
             let resized = plan.resized(image, filter);
             let img_ref = resized.as_ref().unwrap_or(image);
             let outcome =
-                self.patchify_image_rgb_wire_into(img_ref, plan.grid_h, plan.grid_w, band, writer);
+                self.patchify_image_rgb_wire_with(img_ref, plan.grid_h, plan.grid_w, band, writer);
             // The resized pixels have been read for the last time.
             if let Some(resized) = resized {
                 buffer_pool::recycle_image(resized);
@@ -1947,30 +1982,25 @@ impl QwenVLProcessorBase {
             });
         }
         if let Some(error) = errors.into_iter().flatten().next() {
-            return Some(Err(error));
+            return Err(error);
         }
         let shape = vec![batch.total_patches, batch.patch_features];
-        Some(
-            EncoderInput::wire(wire, dtype, shape, batch.norm)
-                .map(|encoder_input| batch.result(encoder_input))
-                .map_err(TransformError::ShapeError),
-        )
+        EncoderInput::wire(wire, dtype, shape, batch.norm)
+            .map(|encoder_input| batch.result(encoder_input))
+            .map_err(TransformError::ShapeError)
     }
 
     /// [`patchify_image_rgb_into`](Self::patchify_image_rgb_into) writing
-    /// `writer`'s words instead of the bytes: the same blocks, the same
-    /// order. A sub-patch's source rows are split once into its three
-    /// channel planes (the vector loads of the byte layout), each plane is
-    /// converted in one run into its first temporal copy, and the other
-    /// copies repeat the converted words; nothing is converted per row or
-    /// per temporal copy.
-    fn patchify_image_rgb_wire_into(
+    /// `writer`'s words instead of the bytes in the same block order: each
+    /// sub-patch splits once into three channel planes, converts each plane
+    /// into its first temporal copy, and repeats it for the remaining copies.
+    fn patchify_image_rgb_wire_with<W: QwenRunWriter>(
         &self,
         image: &DynamicImage,
         grid_h: usize,
         grid_w: usize,
         output: &mut [u8],
-        writer: &WireWriter,
+        writer: &W,
     ) -> Result<(), TransformError> {
         let (width, height, data) = rgb_bytes(image);
         let patch_size = self.config.patch_size;
@@ -2027,7 +2057,7 @@ impl QwenVLProcessorBase {
         with_split!(
             SubPatchSplit::for_image(patch_size),
             S => dispatch_patch_blocks(output, n_blocks, block_bytes, |block_start, band| {
-                Self::patchify_image_rgb_wire_block_band::<S, false>(
+                Self::patchify_image_rgb_wire_block_band::<S, false, W>(
                     raw,
                     width,
                     patch_size,
@@ -2045,14 +2075,14 @@ impl QwenVLProcessorBase {
     }
 
     /// Out-of-line patch-14 temporal-2 bfloat16 dispatcher, keeping the base
-    /// `patchify_image_rgb_wire_into` codegen untouched for other patch sizes
+    /// `patchify_image_rgb_wire_with` codegen untouched for other patch sizes
     /// and dtypes.
     #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
         reason = "dispatches patch-14 temporal-2 wire blocks with the image layout and writer"
     )]
-    fn patchify_image_rgb_wire_twin14(
+    fn patchify_image_rgb_wire_twin14<W: QwenRunWriter>(
         raw: &[u8],
         width: usize,
         merge_size: usize,
@@ -2061,10 +2091,10 @@ impl QwenVLProcessorBase {
         n_blocks: usize,
         block_bytes: usize,
         output: &mut [u8],
-        writer: &WireWriter,
+        writer: &W,
     ) {
         dispatch_patch_blocks(output, n_blocks, block_bytes, |block_start, band| {
-            Self::patchify_image_rgb_wire_block_band::<SplitShortRows, true>(
+            Self::patchify_image_rgb_wire_block_band::<SplitShortRows, true, W>(
                 raw,
                 width,
                 14,
@@ -2083,7 +2113,11 @@ impl QwenVLProcessorBase {
         clippy::too_many_arguments,
         reason = "RGB image patchifier to the wire: raw bytes + grid dims + output band + the writer"
     )]
-    fn patchify_image_rgb_wire_block_band<S: SplitSubPatch, const TWIN_BF16: bool>(
+    fn patchify_image_rgb_wire_block_band<
+        S: SplitSubPatch,
+        const TWIN_BF16: bool,
+        W: QwenRunWriter,
+    >(
         raw: &[u8],
         width: usize,
         patch_size: usize,
@@ -2093,7 +2127,7 @@ impl QwenVLProcessorBase {
         pc_blocks: usize,
         block_start: usize,
         band: &mut [u8],
-        writer: &WireWriter,
+        writer: &W,
     ) {
         let element_size = writer.element_size();
         // One sub-patch's channel plane, `[patch_h, patch_w]`; its channel
@@ -2151,6 +2185,33 @@ impl QwenVLProcessorBase {
         }
     }
 }
+
+/// Strip writer parameterizing Qwen image wire patchification.
+trait QwenRunWriter: StripWriter {
+    fn uses_bf16_affine_twin(&self, _patch: usize, _temporal: usize, _wire_bytes: usize) -> bool {
+        false
+    }
+    fn write_run_twin(&self, first: &mut [u8], copies: &mut [u8], src: &[u8], channel: usize) {
+        self.write_run(first, src, channel);
+        for copy in copies.chunks_exact_mut(first.len()) {
+            copy.copy_from_slice(first);
+        }
+    }
+}
+
+impl QwenRunWriter for WireWriter {
+    #[inline(always)]
+    fn uses_bf16_affine_twin(&self, patch: usize, temporal: usize, wire_bytes: usize) -> bool {
+        WireWriter::uses_bf16_affine_twin(self, patch, temporal, wire_bytes)
+    }
+
+    #[inline(always)]
+    fn write_run_twin(&self, first: &mut [u8], copies: &mut [u8], src: &[u8], channel: usize) {
+        WireWriter::write_run_twin(self, first, copies, src, channel);
+    }
+}
+
+impl QwenRunWriter for F16Formula {}
 
 impl VisionPreProcessor for QwenVLProcessorBase {
     fn emits_pixel_bytes(&self) -> bool {
@@ -3417,7 +3478,7 @@ mod buffer_pool_tests {
             let mut primed = vec![SENTINEL; len];
             for band in [&mut zeroed, &mut primed] {
                 processor
-                    .patchify_image_rgb_wire_into(&image, plan.grid_h, plan.grid_w, band, &writer)
+                    .patchify_image_rgb_wire_with(&image, plan.grid_h, plan.grid_w, band, &writer)
                     .expect("written");
             }
             assert!(
@@ -3717,7 +3778,7 @@ mod layout_tests {
                     let mut wire = vec![0u8; expected_wire.len()];
                     let write = |wire: &mut [u8]| {
                         processor
-                            .patchify_image_rgb_wire_into(&image, grid_h, grid_w, wire, &writer)
+                            .patchify_image_rgb_wire_with(&image, grid_h, grid_w, wire, &writer)
                             .expect("written");
                     };
                     if caller {
@@ -3777,7 +3838,7 @@ mod layout_tests {
                 .expect("a float writer");
             let mut wire = vec![0u8; expected_wire.len()];
             processor
-                .patchify_image_rgb_wire_into(&image, grid_h, grid_w, &mut wire, &writer)
+                .patchify_image_rgb_wire_with(&image, grid_h, grid_w, &mut wire, &writer)
                 .expect("written");
             let frames = [&rgb[..], &rgb2[..]].map(|data| VideoFrameRgb {
                 width,
@@ -3938,7 +3999,7 @@ mod layout_tests {
                 let writer = WireWriter::new(&processor.transforms.norm, dtype).unwrap();
                 let mut dirty = vec![0xA5u8; want.len()];
                 processor
-                    .patchify_image_rgb_wire_into(&image, grid_h, grid_w, &mut dirty, &writer)
+                    .patchify_image_rgb_wire_with(&image, grid_h, grid_w, &mut dirty, &writer)
                     .unwrap();
                 assert_eq!(
                     dirty, want,
@@ -4033,7 +4094,7 @@ mod layout_tests {
             let (calls, dirty) = on_caller(|| {
                 let before = twin14_probe::count();
                 let mut dirty = vec![0xA5u8; len];
-                p14.patchify_image_rgb_wire_into(&image, grid_h, grid_w, &mut dirty, &writer)
+                p14.patchify_image_rgb_wire_with(&image, grid_h, grid_w, &mut dirty, &writer)
                     .unwrap();
                 (twin14_probe::count() - before, dirty)
             });
@@ -4232,5 +4293,32 @@ mod layout_tests {
             );
             assert_eq!(got_mixed, want_mixed, "{name} mixed batch");
         }
+    }
+
+    /// Pins `QwenRunWriter::write_run_twin`'s default implementation so it writes
+    /// the first copy and repeats it into every remaining copy over dirty bytes.
+    #[test]
+    fn default_write_run_twin_fills_every_copy_over_dirty_bytes() {
+        struct CopyWriter;
+        impl StripWriter for CopyWriter {
+            fn element_size(&self) -> usize {
+                2
+            }
+            fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+                for (out, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+                    *out = [v, channel as u8];
+                }
+            }
+        }
+        impl QwenRunWriter for CopyWriter {}
+
+        let src = [10u8, 20, 30, 40];
+        let mut first = [0xA5u8; 8];
+        let mut copies = [0xA5u8; 16];
+        CopyWriter.write_run_twin(&mut first, &mut copies, &src, 2);
+        let want = [10, 2, 20, 2, 30, 2, 40, 2];
+        assert_eq!(first, want);
+        assert_eq!(&copies[..8], &want);
+        assert_eq!(&copies[8..], &want);
     }
 }

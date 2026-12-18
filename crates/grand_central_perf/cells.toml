@@ -150,6 +150,12 @@ args = "--cell pair_power_of_two --workers {workers} --callers 1 --decisions {co
 control = "pair-two"
 
 [[cell]]
+name = "pair-decode-later"
+part = "A decode asked after its prefill over the pool's prefills and 8 decodes, with the held prefill at the midpoint."
+program = "in_process"
+args = "--cell pair_decode_later --workers {workers} --callers 1 --decisions {count} --upkeep-thread 0"
+
+[[cell]]
 name = "all-overloaded"
 part = "A decision over a pool whose every worker is over its overload threshold."
 program = "in_process"
@@ -286,7 +292,7 @@ control = "pick-random"
 
 [[cell]]
 name = "pick-best-sample"
-part = "The `best` picker with a sample of 16, over no scorer, for a request whose host names no holder: it draws no sample and decides as `best` does."
+part = "The `best` picker with a sample of 16, over no filter, no scorer and no affinity stage: over a pool above twice the sample it draws the whole pass's four rows directly."
 program = "in_process"
 args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"pick":{"best":{"sample":16}}}'
 control = "pick-best"
@@ -471,6 +477,13 @@ name = "compose-prefix-least-load-sample"
 part = "A profile a user writes: the two standard filters, `prefix-affinity` at weight 4 and `least-load`, and `best` with a sample of 16, over a request whose host names no holder."
 program = "in_process"
 args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"filter":["healthy","not-overloaded"],"score":[{"prefix-affinity":{"weight":4}},"least-load"],"pick":{"best":{"sample":16}}}'
+control = "plain"
+
+[[cell]]
+name = "compose-least-load-sample"
+part = "The two standard filters, `least-load` with no affinity stage, and `best` with a sample of 16: draws its sample on every request."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"filter":["healthy","not-overloaded"],"score":["least-load"],"pick":{"best":{"sample":16}}}'
 control = "plain"
 
 [[cell]]
