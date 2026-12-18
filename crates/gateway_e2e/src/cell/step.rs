@@ -151,6 +151,7 @@ impl TryFrom<StepFile> for Step {
                 kind(wait, Step::Wait),
                 kind(until, Step::Until),
                 kind(state_load, Step::StateLoad),
+                kind(mark, Step::Mark),
                 kind(join, Step::Join),
                 kind(leave, Step::Leave),
                 kind(restart, Step::Restart),
@@ -159,7 +160,6 @@ impl TryFrom<StepFile> for Step {
                 kind(spec, Step::Spec),
             ],
             [
-                ("mark", kind(mark, Step::Mark)),
                 ("pause", kind(pause, Step::Pause)),
                 ("resume", kind(resume, Step::Resume)),
                 ("health", kind(health, Step::Health)),
