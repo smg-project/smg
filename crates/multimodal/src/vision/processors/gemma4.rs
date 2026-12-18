@@ -290,11 +290,14 @@ impl Pixels {
 
 trait RgbSource {
     fn dimensions(&self) -> (u32, u32);
-    /// Whether `rgb` succeeds, checked without converting. `stack` shares a clip kernel
-    /// (which `KEPT_KERNELS` keeps on first use) only when every frame passes, so an impl
-    /// whose `rgb` can fail must override this, or a refused batch can keep a set.
+    /// Whether `rgb` succeeds, checked without converting or allocating.
     fn has_valid_rgb(&self) -> bool {
         true
+    }
+    /// Validate `rgb` without converting. `stack` runs this per frame ahead of any resize or
+    /// kernel cache admission, so an impl whose `rgb` can fail must override this.
+    fn validate_rgb(&self) -> Result<(), TransformError> {
+        Ok(())
     }
     fn rgb(&self) -> Result<Cow<'_, [u8]>, TransformError>;
 }
@@ -333,9 +336,9 @@ impl RgbSource for RgbFrameRef<'_> {
             == Some(self.data.len())
     }
 
-    fn rgb(&self) -> Result<Cow<'_, [u8]>, TransformError> {
+    fn validate_rgb(&self) -> Result<(), TransformError> {
         if self.has_valid_rgb() {
-            return Ok(Cow::Borrowed(self.data));
+            return Ok(());
         }
         let expected = (self.width as usize)
             .saturating_mul(self.height as usize)
@@ -346,6 +349,10 @@ impl RgbSource for RgbFrameRef<'_> {
             self.width,
             self.height
         )))
+    }
+
+    fn rgb(&self) -> Result<Cow<'_, [u8]>, TransformError> {
+        self.validate_rgb().map(|()| Cow::Borrowed(self.data))
     }
 }
 
@@ -522,20 +529,19 @@ impl<'a> BatchEncoder<'a> {
         }
     }
 
-    /// Write one frame's patches and zero padding into `band`, returning its layout.
+    /// Write one pre-validated frame's patches and zero padding into `band`.
     fn encode<F: RgbSource>(
         &mut self,
         frame: &F,
+        layout: &Layout,
         share: bool,
         band: &mut [f32],
-    ) -> Result<Layout, TransformError> {
+    ) -> Result<(), TransformError> {
         let (src_w, src_h) = frame.dimensions();
         let (source_w, source_h) = (src_w as usize, src_h as usize);
-        let layout = Layout::new(source_w, source_h, self.params, self.pixels)?;
-        // Validate frame bytes before building resize kernels or writer tables, matching `main`.
         let raw = frame.rgb()?;
         let filter = self.pixels.filter;
-        let shared = self.shared_resize(share, (src_w, src_h), &layout);
+        let shared = self.shared_resize(share, (src_w, src_h), layout);
         let data = layout.pixels_shared(raw, source_w, source_h, filter, shared)?;
         // Drop a shared kernel once its last matching frame finishes so wide kernels do not stay
         // live across unrelated later frames.
@@ -549,12 +555,12 @@ impl<'a> BatchEncoder<'a> {
         }
         let params = self.params;
         let written = if let Some(writer) = self.writer() {
-            write_patches_with_writer(writer, &data, &layout, params, band)
+            write_patches_with_writer(writer, &data, layout, params, band)
         } else {
-            write_patches_with_lut(&self.pixels.lut, &data, &layout, params, band)
+            write_patches_with_lut(&self.pixels.lut, &data, layout, params, band)
         };
         band[written..].fill(0.0);
-        Ok(layout)
+        Ok(())
     }
 }
 
@@ -687,6 +693,21 @@ fn shares_with_next<F: RgbSource>(frames: &[F], index: usize, pixels: &Pixels) -
             .is_some_and(|next| next.dimensions() == frames[index].dimensions())
 }
 
+/// Validate every frame's layout and RGB byte length in frame order before any resize runs.
+fn preflight_layouts<F: RgbSource>(
+    frames: &[F],
+    params: Params,
+    pixels: &Pixels,
+) -> Result<Vec<Layout>, TransformError> {
+    let mut layouts = Vec::with_capacity(frames.len());
+    for frame in frames {
+        let (src_w, src_h) = frame.dimensions();
+        layouts.push(Layout::new(src_w as usize, src_h as usize, params, pixels)?);
+        frame.validate_rgb()?;
+    }
+    Ok(layouts)
+}
+
 /// Encode a batch of images or frames along the first dimension.
 fn stack<F: RgbSource>(
     frames: &[F],
@@ -707,16 +728,16 @@ fn stack<F: RgbSource>(
     })?;
     // Pooled buffer reused without clearing; each frame writes all its patches and padding.
     let mut values = scratch::try_take_f32_for_whole_write(elements).map_err(refused)?;
+    let layouts = preflight_layouts(frames, params, pixels)?;
     let mut encoder = BatchEncoder::new(params, pixels);
-    let mut layouts = Vec::with_capacity(count);
-    let all_valid = frames.iter().all(RgbSource::has_valid_rgb);
-    for (index, (frame, band)) in frames
+    for (index, ((frame, layout), band)) in frames
         .iter()
+        .zip(&layouts)
         .zip(values.chunks_exact_mut(frame_values))
         .enumerate()
     {
-        let share = all_valid && shares_with_next(frames, index, pixels);
-        layouts.push(encoder.encode(frame, share, band)?);
+        let share = shares_with_next(frames, index, pixels);
+        encoder.encode(frame, layout, share, band)?;
     }
     // Release resize kernels and writer tables before allocating `positions` to keep peak live
     // bytes below the per-frame resize peak.
@@ -1189,7 +1210,8 @@ mod tests {
         let mut values = vec![f32::NAN; params.max_patches() * params.patch_pixels()];
         let mut positions = vec![99_i64; params.max_patches() * 2];
         let mut encoder = BatchEncoder::new(params, &pipeline);
-        let layout = encoder.encode(&frame, false, &mut values).unwrap();
+        let layout = Layout::new(width, height, params, &pipeline).unwrap();
+        encoder.encode(&frame, &layout, false, &mut values).unwrap();
         layout.write_positions(&mut positions);
         let tokens = layout.num_patches() / (params.pool * params.pool);
         let (patch, patch_pixels) = (params.patch, params.patch_pixels());
