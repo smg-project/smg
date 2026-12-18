@@ -1016,12 +1016,13 @@ fn a_malformed_gemma4_video_frame_builds_no_resize_kernels() {
         "{result:?}"
     );
     assert!(
-        count.large <= 1 && count.bytes < batch_tensor_bytes + LARGE,
-        "malformed frame must allocate no resize kernels: {count:?}"
+        count.large <= 1 && count.bytes < batch_tensor_bytes + 2_048,
+        "malformed frame must allocate no resize kernels or writer table: {count:?}"
     );
 }
 
-/// Five Gemma 4 images of distinct sizes never evict kept resize kernel sets from `KEPT_KERNELS`.
+/// Five Gemma 4 images of distinct sizes (including shared-width and shared-height pairs)
+/// never evict kept resize kernel sets from `KEPT_KERNELS`.
 #[test]
 fn gemma4_mixed_size_image_batch_evicts_no_kept_kernels() {
     let _window = window();
@@ -1057,12 +1058,12 @@ fn gemma4_mixed_size_image_batch_evicts_no_kept_kernels() {
         hit_calls[idx] = third;
     }
 
-    // Five pictures of distinct sizes must not enter `KEPT_KERNELS.shared` or evict any kept slot.
+    // Five distinct sizes (with a same-width pair and a same-height pair) must not evict slots.
     let processor = Gemma4Processor::new();
     let pictures = [
         img(601, 401),
-        img(607, 409),
-        img(617, 421),
+        img(601, 409),
+        img(617, 409),
         img(631, 431),
         img(641, 433),
     ];
@@ -1076,6 +1077,80 @@ fn gemma4_mixed_size_image_batch_evicts_no_kept_kernels() {
             "kept slot {idx} ({w}x{h}) was evicted by mixed-size image batch: expected {} calls, got {after}",
             hit_calls[idx]
         );
+    }
+}
+
+/// A Gemma 4 video clip whose frame 0 is valid and whose frame 1 lacks bytes evicts no kept
+/// resize kernel set from `KEPT_KERNELS`.
+#[test]
+fn gemma4_good_then_bad_video_clip_evicts_no_kept_kernels() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let rgb = |w: u32, h: u32| -> Vec<u8> {
+        (0..(w as usize) * (h as usize) * 3)
+            .map(|i| (i % 251) as u8)
+            .collect()
+    };
+    let img =
+        |w: u32, h: u32| DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, rgb(w, h)).expect("rgb"));
+    let kept_sizes = [
+        (541_u32, 331_u32, 256_u32, 160_u32),
+        (547, 337, 256, 160),
+        (557, 347, 256, 160),
+        (563, 349, 256, 160),
+    ];
+    let kept_imgs: Vec<DynamicImage> = kept_sizes.iter().map(|&(w, h, _, _)| img(w, h)).collect();
+    let mut hit_calls = [0_usize; 4];
+    for (idx, (&(w, h, ow, oh), src)) in kept_sizes.iter().zip(&kept_imgs).enumerate() {
+        let first = counted(|| resize_bicubic_pil(src, ow, oh)).1.calls;
+        drop(resize_bicubic_pil(src, ow, oh));
+        let third = counted(|| resize_bicubic_pil(src, ow, oh)).1.calls;
+        assert!(
+            third < first,
+            "slot {idx} ({w}x{h}) must be cached: {first} -> {third}"
+        );
+        hit_calls[idx] = third;
+    }
+
+    let processor =
+        Gemma4Processor::from_config_for(&PreProcessorConfig::default(), Modality::Video)
+            .expect("video processor");
+    let clip = VideoClipOptions::sampled_at(2.0);
+    for (label, w, h, bad_len) in [
+        ("empty_f1", 653_u32, 439_u32, 0_usize),
+        ("short_f1", 659, 443, 659 * 443 * 3 - 3),
+    ] {
+        let good = rgb(w, h);
+        let bad = vec![11_u8; bad_len];
+        let frames = [
+            RgbFrameRef {
+                width: w,
+                height: h,
+                data: &good,
+            },
+            RgbFrameRef {
+                width: w,
+                height: h,
+                data: &bad,
+            },
+        ];
+        let res = processor.preprocess_video_rgb(&frames, &clip);
+        assert!(
+            matches!(res, Err(TransformError::ShapeError(_))),
+            "{label}: expected ShapeError, got {res:?}"
+        );
+        for (idx, (&(kw, kh, ow, oh), src)) in kept_sizes.iter().zip(&kept_imgs).enumerate() {
+            let after = counted(|| resize_bicubic_pil(src, ow, oh)).1.calls;
+            assert_eq!(
+                after, hit_calls[idx],
+                "{label}: kept slot {idx} ({kw}x{kh}) evicted by good-then-bad clip: expected {}, got {after}",
+                hit_calls[idx]
+            );
+        }
     }
 }
 
