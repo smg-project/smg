@@ -182,7 +182,7 @@ impl<'a> WorkerSelector<'a> {
         // each of these requests into three registry walks and up to 5 s of
         // network wait to reach a 503 that carries neither the shed error code
         // nor the shed counter.
-        if let Some(verdict) = self.all_overloaded_verdict(req) {
+        if let Some(verdict) = self.veto_miss_verdict(req) {
             return verdict;
         }
 
@@ -248,22 +248,34 @@ impl<'a> WorkerSelector<'a> {
     /// worker is overloaded under `--worker-overload-shed`, the least-loaded
     /// vetoed worker when steering is permitted, or an eligible worker when a
     /// veto lifted between reads. `None` when nothing in the pool is routable.
-    fn all_overloaded_verdict(
+    fn veto_miss_verdict(
         &self,
         req: &SelectWorkerRequest<'_>,
     ) -> Option<Result<Arc<dyn Worker>, Response>> {
-        let candidates = self.candidate_pool(req, false);
         let shedding = self.registry.overload_shed_enabled();
-        match overload::evaluate_veto_miss(&candidates, req.model_id, STAGE_SELECTION, shedding) {
-            overload::VetoOutcome::AllOverloaded => {
-                Some(Err(overload::selection_shed(req.model_id)))
+        for retry in 0..2 {
+            let candidates = self.candidate_pool(req, false);
+            match overload::evaluate_veto_miss(&candidates, req.model_id, STAGE_SELECTION, shedding)
+            {
+                overload::VetoOutcome::AllOverloaded => {
+                    return Some(Err(overload::selection_shed(req.model_id)));
+                }
+                overload::VetoOutcome::Steered(worker) => return Some(Ok(worker)),
+                overload::VetoOutcome::AvailableNow(worker) => {
+                    if retry == 0 {
+                        if let Some(best) = self.find_best_worker(req) {
+                            return Some(Ok(best));
+                        }
+                    } else {
+                        return Some(Ok(worker));
+                    }
+                }
+                overload::VetoOutcome::TargetMissed | overload::VetoOutcome::Unavailable => {
+                    return None;
+                }
             }
-            overload::VetoOutcome::Steered(worker) => Some(Ok(worker)),
-            overload::VetoOutcome::AvailableNow(worker) => {
-                Some(Ok(self.find_best_worker(req).unwrap_or(worker)))
-            }
-            overload::VetoOutcome::Unavailable => None,
         }
+        None
     }
 
     /// Check if any healthy worker supports the model (regardless of circuit breaker).
@@ -605,6 +617,43 @@ mod tests {
             error::extract_error_code_from_response(&refused),
             "worker_overload_protection_shed"
         );
+    }
+
+    #[tokio::test]
+    async fn all_overloaded_verdict_sheds_when_worker_re_overloads_after_recovery() {
+        use crate::routers::common::placement::tests::overload_fallback::ScriptedOverload;
+
+        let registry = WorkerRegistry::new();
+        registry.set_overload_shed(true);
+        let worker =
+            ScriptedOverload::with_sequence("grpc://127.0.0.1:18190", &[true, false, true]);
+        registry.register(worker).unwrap();
+
+        let refused = WorkerSelector::new(&registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "m",
+                ..Default::default()
+            })
+            .await
+            .expect_err("re-overloaded worker must be shed, not dispatched");
+        assert_eq!(
+            error::extract_error_code_from_response(&refused),
+            overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
+        );
+
+        let registry_ok = WorkerRegistry::new();
+        registry_ok.set_overload_shed(true);
+        let worker_ok =
+            ScriptedOverload::with_sequence("grpc://127.0.0.1:18191", &[true, false, true, false]);
+        registry_ok.register(worker_ok).unwrap();
+        let picked = WorkerSelector::new(&registry_ok)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "m",
+                ..Default::default()
+            })
+            .await
+            .expect("worker eligible on latest read must be selected");
+        assert_eq!(picked.url(), "grpc://127.0.0.1:18191");
     }
 
     /// One of the five production joins, on a worker registered with a

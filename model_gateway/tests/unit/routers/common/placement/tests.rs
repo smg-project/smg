@@ -37,7 +37,7 @@ use smg_worker::{
 };
 use tracing_subscriber::Layer;
 
-mod overload_fallback;
+pub(crate) mod overload_fallback;
 
 use super::*;
 use crate::{
