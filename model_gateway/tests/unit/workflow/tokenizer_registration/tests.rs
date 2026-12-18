@@ -385,6 +385,57 @@ fn a_removed_tokenizer_is_recorded_only_for_a_served_model() {
     assert_eq!(failures.get("other"), None);
 }
 
+/// `recheck_on_end` stays armed until the last in-flight load fails, fires once, and resets.
+#[test]
+fn recheck_on_end_waits_for_last_in_flight_load_and_fires_once() {
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = serving("m");
+
+    failures.load_started("m");
+    failures.load_started("m");
+    assert!(!failures.begin_reconcile("m", false, true, true));
+
+    assert!(!failures.finish_load(&registry, &workers, "m", &Err("first".to_string())));
+    assert_eq!(failures.get("m"), None, "second load still in flight");
+
+    assert!(
+        failures.finish_load(&registry, &workers, "m", &Err("second".to_string())),
+        "last failed load consumes the armed recheck"
+    );
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::Failed("second".to_string()))
+    );
+
+    failures.load_started("m");
+    assert!(
+        !failures.finish_load(&registry, &workers, "m", &Err("third".to_string())),
+        "no second recheck without a new promotion"
+    );
+}
+
+/// `clear_unserved` drops idle failures for unserved models and preserves in-flight loads.
+#[test]
+fn clear_unserved_drops_idle_unserved_failures_and_keeps_in_flight_ones() {
+    let failures = TokenizerLoadFailures::new();
+    let workers = serving("served");
+
+    assert!(failures.record("served", TokenizerLoadFailure::Failed("x".to_string())));
+    assert!(failures.record("gone", TokenizerLoadFailure::Failed("y".to_string())));
+    failures.load_started("in_flight_gone");
+
+    failures.clear_unserved(&workers);
+
+    assert_eq!(
+        failures.get("served"),
+        Some(TokenizerLoadFailure::Failed("x".to_string()))
+    );
+    assert_eq!(failures.get("gone"), None);
+    assert!(!failures.record("in_flight_gone", TokenizerLoadFailure::NoSource));
+    assert!(failures.load_ended("in_flight_gone"));
+}
+
 /// The application context the step runs on, its worker registry given.
 fn app_context(workers: WorkerRegistry) -> Arc<AppContext> {
     app_context_for_tests(

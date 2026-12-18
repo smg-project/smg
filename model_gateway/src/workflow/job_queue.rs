@@ -36,8 +36,9 @@ use crate::{
         create_wasm_module_registration_workflow, create_wasm_registration_workflow_data,
         create_wasm_removal_workflow_data, create_worker_removal_workflow,
         create_worker_removal_workflow_data, create_worker_update_workflow,
-        create_worker_update_workflow_data, create_worker_workflow_data,
-        note_tokenizer_load_outcome, note_tokenizer_removed, registered_entries, registered_in,
+        create_worker_update_workflow_data, create_worker_workflow_data, note_tokenizer_removed,
+        registered_entries, registered_in,
+        worker_events::{reconcile_model_tokenizer, ReconcileMode},
         McpServerConfigRequest, TokenizerConfigRequest, TokenizerRemovalRequest,
         WasmModuleConfigRequest, WasmModuleRemovalRequest, WorkerRegistrationMode, WorkflowEngines,
     },
@@ -1086,13 +1087,19 @@ impl JobHost for AppContext {
                         .await
                 }
                 .await;
-                note_tokenizer_load_outcome(
-                    &context.tokenizer_load_failures,
+                if context.tokenizer_load_failures.finish_load(
                     &context.tokenizer_registry,
                     &context.worker_registry,
                     &config.name,
                     &result,
-                );
+                ) {
+                    reconcile_model_tokenizer(
+                        context,
+                        &config.name,
+                        ReconcileMode::PostFailureRecheck,
+                    )
+                    .await;
+                }
                 result
             }
             Job::RemoveTokenizer { request } => {

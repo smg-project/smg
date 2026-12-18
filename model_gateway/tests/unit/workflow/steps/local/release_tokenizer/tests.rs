@@ -635,3 +635,18 @@ async fn a_release_under_a_put_backs_load_of_the_same_entry_takes_nothing() {
     );
     assert_eq!(app_context.tokenizer_registry.len(), 1);
 }
+
+/// Removing the last worker of a failed model clears its stale load failure.
+#[tokio::test]
+async fn removing_the_last_worker_clears_a_stale_load_failure() {
+    use crate::workflow::TokenizerLoadFailure;
+
+    let app_context = app_context();
+    let only = worker(&app_context, "grpc://w1:30000", "m", "/tok/m");
+    assert!(app_context
+        .tokenizer_load_failures
+        .record("m", TokenizerLoadFailure::Failed("boom".to_string())));
+
+    remove(&app_context, only).await;
+    assert_eq!(app_context.tokenizer_load_failures.get("m"), None);
+}

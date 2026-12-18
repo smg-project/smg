@@ -38,6 +38,12 @@ impl StepExecutor<WorkerRemovalWorkflowData> for ReleaseTokenizerStep {
             .flatten()
             .chain(&context.data.removed_workers)
             .collect();
+        for worker in &removed {
+            let model_id = worker.model_id();
+            if !app_context.worker_registry.model_has_workers(model_id) {
+                app_context.tokenizer_load_failures.clear(model_id);
+            }
+        }
         let mut released = 0usize;
         for (model_id, entry_id) in Self::candidates(app_context, &removed) {
             if Self::release(app_context, &model_id, &entry_id) {
@@ -152,6 +158,9 @@ impl ReleaseTokenizerStep {
     /// in `worker_loaded_tokenizers` before publishing the name. This puts the ownership
     /// record in place before [`Self::release`] can remove the published entry.
     pub(crate) fn release_if_unserved(app_context: &Arc<AppContext>, model_id: &str) {
+        if !app_context.worker_registry.model_has_workers(model_id) {
+            app_context.tokenizer_load_failures.clear(model_id);
+        }
         if app_context.worker_registry.contains_model(model_id) {
             return;
         }

@@ -103,6 +103,7 @@ impl TokenizerLoadFailure {
 struct ModelLoadState {
     in_flight: u32,
     failure: Option<TokenizerLoadFailure>,
+    recheck_on_end: bool,
 }
 
 /// A model is pending while any accepted load is in flight, regardless of earlier failures.
@@ -124,6 +125,7 @@ impl TokenizerLoadFailures {
         let mut state = self.by_model.entry(model.to_string()).or_default();
         state.in_flight += 1;
         state.failure = None;
+        state.recheck_on_end = false;
     }
 
     /// Returns `true` when no loads remain for this model, including when [`Self::load_started`]
@@ -134,6 +136,9 @@ impl TokenizerLoadFailures {
         };
         state.in_flight = state.in_flight.saturating_sub(1);
         let last = state.in_flight == 0;
+        if last {
+            state.recheck_on_end = false;
+        }
         drop(state);
         self.forget_if_blank(model);
         last
@@ -162,6 +167,97 @@ impl TokenizerLoadFailures {
         had
     }
 
+    /// Drop idle recorded failures for models no canonical worker serves.
+    pub(crate) fn clear_unserved(&self, workers: &WorkerRegistry) {
+        self.by_model
+            .retain(|model, state| state.in_flight > 0 || workers.model_has_workers(model));
+    }
+
+    /// Decide under one shard lock whether reconciliation should act now, arm
+    /// `recheck_on_end` behind an in-flight load, or skip.
+    pub(crate) fn begin_reconcile(
+        &self,
+        model: &str,
+        allow_initial: bool,
+        arm_recheck: bool,
+        has_source: bool,
+    ) -> bool {
+        let Some(mut state) = self.by_model.get_mut(model) else {
+            return allow_initial;
+        };
+        if state.in_flight > 0 {
+            if arm_recheck {
+                state.recheck_on_end = true;
+            }
+            return false;
+        }
+        match state.failure {
+            Some(TokenizerLoadFailure::Removed) => false,
+            Some(TokenizerLoadFailure::Failed(_)) => true,
+            Some(TokenizerLoadFailure::NoSource) => allow_initial && has_source,
+            None => allow_initial,
+        }
+    }
+
+    /// End one load atomically under one shard lock so a concurrent promotion
+    /// cannot observe neither `in_flight > 0` nor `Failed(_)`. Returns whether
+    /// an armed post-failure recheck should run.
+    pub(crate) fn finish_load(
+        &self,
+        registry: &TokenizerRegistry,
+        workers: &WorkerRegistry,
+        model: &str,
+        result: &Result<String, String>,
+    ) -> bool {
+        match result {
+            Ok(_) => {
+                if let Some(mut state) = self.by_model.get_mut(model) {
+                    state.in_flight = state.in_flight.saturating_sub(1);
+                    state.failure = None;
+                    state.recheck_on_end = false;
+                }
+                self.forget_if_blank(model);
+                false
+            }
+            Err(error) => {
+                let mut state = self.by_model.entry(model.to_string()).or_default();
+                state.in_flight = state.in_flight.saturating_sub(1);
+                if state.in_flight > 0 {
+                    return false;
+                }
+                let should_recheck = std::mem::take(&mut state.recheck_on_end);
+                if registry.contains(model) {
+                    drop(state);
+                    self.forget_if_blank(model);
+                    return false;
+                }
+                if !workers.model_has_workers(model) {
+                    state.failure = None;
+                    drop(state);
+                    self.forget_if_blank(model);
+                    debug!(
+                        name = %model,
+                        error = %error,
+                        "Tokenizer load failed for a name no served model carries; nothing to record"
+                    );
+                    return false;
+                }
+                let failure = TokenizerLoadFailure::Failed(error.clone());
+                let newly_failed = state.failure.as_ref() != Some(&failure);
+                state.failure = Some(failure);
+                drop(state);
+                if newly_failed {
+                    warn!(
+                        model = %model,
+                        error = %error,
+                        "Tokenizer load failed for a served model; its requests answer 503 tokenizer_load_failed until a tokenizer is registered"
+                    );
+                }
+                should_recheck
+            }
+        }
+    }
+
     /// The model's recorded failure, unless a load is in flight.
     pub fn get(&self, model: &str) -> Option<TokenizerLoadFailure> {
         self.by_model
@@ -172,7 +268,7 @@ impl TokenizerLoadFailures {
 
     fn forget_if_blank(&self, model: &str) {
         self.by_model.remove_if(model, |_, state| {
-            state.in_flight == 0 && state.failure.is_none()
+            state.in_flight == 0 && state.failure.is_none() && !state.recheck_on_end
         });
     }
 }
@@ -187,29 +283,7 @@ pub fn note_tokenizer_load_outcome(
     model: &str,
     result: &Result<String, String>,
 ) {
-    let last = failures.load_ended(model);
-    match result {
-        Ok(_) => {
-            failures.clear(model);
-        }
-        Err(_) if !last || registry.contains(model) => {}
-        Err(error) if !workers.contains_model(model) => {
-            debug!(
-                name = %model,
-                error = %error,
-                "Tokenizer load failed for a name no served model carries; nothing to record"
-            );
-        }
-        Err(error) => {
-            if failures.record(model, TokenizerLoadFailure::Failed(error.clone())) {
-                warn!(
-                    model = %model,
-                    error = %error,
-                    "Tokenizer load failed for a served model; its requests answer 503 tokenizer_load_failed until a tokenizer is registered"
-                );
-            }
-        }
-    }
+    let _ = failures.finish_load(registry, workers, model, result);
 }
 
 /// Record [`TokenizerLoadFailure::Removed`] for a still-served model unless a load is in flight.
@@ -218,7 +292,7 @@ pub fn note_tokenizer_removed(
     workers: &WorkerRegistry,
     name: &str,
 ) {
-    if workers.contains_model(name) && failures.record(name, TokenizerLoadFailure::Removed) {
+    if workers.model_has_workers(name) && failures.record(name, TokenizerLoadFailure::Removed) {
         warn!(
             model = %name,
             "Tokenizer removed for a served model; its requests answer 503 tokenizer_load_failed until a tokenizer is registered"
