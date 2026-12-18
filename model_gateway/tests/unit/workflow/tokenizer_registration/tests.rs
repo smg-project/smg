@@ -1137,7 +1137,9 @@ impl TokenSpeedScheduler for CountingTokenizerEngine {
             return Err(Status::unimplemented("no tokenizer bundle"));
         };
         let chunk = common::GetTokenizerChunk {
-            data: bundle.compressed_data.clone(),
+            data: bundle
+                .read_bytes()
+                .map_err(|err| Status::internal(err.to_string()))?,
             sha256: bundle.sha256.clone(),
         };
         Ok(Response::new(Box::pin(futures::stream::once(async move {
