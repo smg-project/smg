@@ -274,7 +274,8 @@ def joined(*parts: list[str] | str) -> str:
 
 
 # Each row: the files before, the files after, and the blocks reported as (path, line, length,
-# was). A block is compared with the longest old block of its kind that it continues.
+# was). A block is compared with the longest old block of its kind that it continues. Removed
+# blocks are shared out one to one; no row's verdict may depend on the order of its files.
 CONTINUED = {
     "left alone": ({"src/a.rs": joined(DOC, FN)}, {"src/a.rs": joined(DOC, FN, "fn b() {}\n")}, []),
     "made longer inside": (
@@ -371,6 +372,48 @@ CONTINUED = {
         {"src/a.rs": joined("fn a() {}\n", SIX[:3], "\n", SIX[3:], functions(8), "fn z() {}\n")},
         [],
     ),
+    "moved, a longer block written in its place": (
+        {"src/a.rs": joined("fn keep() {}\n", SIX, "fn b() {}\n")},
+        {
+            "src/a.rs": joined("fn keep() {}\n", block("// y", 10), "fn y() {}\n"),
+            "src/b.rs": joined(SIX, "fn b() {}\n"),
+        },
+        [("src/a.rs", 2, 10, 0)],
+    ),
+    "a longer block moved, a shorter one rewritten in the same hunk": (
+        {
+            "src/a.rs": joined(
+                "fn keep() {}\n", block("// x", 10), "fn x() {}\n", SIX, "fn b() {}\n"
+            )
+        },
+        {
+            "src/a.rs": joined("fn keep() {}\n", NEW_SIX, "fn b() {}\n"),
+            "src/b.rs": joined(block("// x", 10), "fn x() {}\n"),
+        },
+        [],
+    ),
+    "swapped between two files": (
+        {"src/a.rs": joined(SEVEN, "fn a() {}\n"), "src/b.rs": joined(SIX, "fn b() {}\n")},
+        {"src/a.rs": joined(SIX, "fn a() {}\n"), "src/b.rs": joined(SEVEN, "fn b() {}\n")},
+        [],
+    ),
+    "a shorter and a longer block reworded in one hunk": (
+        {"src/a.rs": joined(SIX, "fn a() {}\n", SEVEN, FN)},
+        {"src/a.rs": joined(NEW_SIX, "fn c() {}\n", block("// n", 7), FN)},
+        [],
+    ),
+    "moved from one of two copies, the other rewritten in place": (
+        {
+            "src/b.rs": joined("fn keep() {}\n", SIX, "fn b() {}\n"),
+            "src/c.rs": joined("fn keep() {}\n", SIX, "fn c() {}\n"),
+        },
+        {
+            "src/a.rs": joined(SIX, "fn a() {}\n"),
+            "src/b.rs": joined("fn keep() {}\n", NEW_SIX, "fn b() {}\n"),
+            "src/c.rs": "fn keep() {}\nfn c() {}\n",
+        },
+        [],
+    ),
 }
 
 
@@ -380,6 +423,26 @@ def test_a_block_is_compared_with_the_old_block_it_continues(tree, before, after
     tree.base = tree.commit("before")
     result = tree.measure(after)
     assert [(b.path, b.line, b.length, b.was) for b in result.blocks] == reported
+
+
+def test_two_paths_that_print_alike_are_two_files(tree, tmp_path: Path) -> None:
+    """Both names decode to the same replacement character, so only their bytes tell them apart;
+    the commits are made without a checkout, as some file systems refuse such names."""
+
+    def commit(files: dict[str, str], parent: str) -> str:
+        tree.git("read-tree", "--empty")
+        for path, content in files.items():
+            (tmp_path / "blob").write_text(content)
+            blob = tree.git("hash-object", "-w", str(tmp_path / "blob"))
+            tree.git("update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
+        return tree.git("commit-tree", tree.git("write-tree"), "-p", parent, "-m", "x")
+
+    first, second = os.fsdecode(b"src/\xfe.rs"), os.fsdecode(b"src/\xff.rs")
+    code = "".join(f"fn f{i}() {{}}\n" for i in range(6))
+    base = commit({first: joined(code, FN), second: joined(SIX, "fn b() {}\n")}, tree.base)
+    head = commit({first: joined(NEW_SIX, FN), second: "fn b() {}\n"}, base)
+    result = limit.measure(tree.root, base, head)
+    assert [(b.line, b.length, b.was) for b in result.blocks] == [(1, 6, 0)]
 
 
 # --- files ---------------------------------------------------------------------------------
@@ -392,12 +455,14 @@ GIT_LINES = {
     "one line ended": ("fn a() {}\n", 1),
     "two lines": ("fn a() {}\n// b", 2),
     "a blank line ended": ("fn a() {}\n\n", 2),
+    "a byte order mark alone": ("\ufeff", 1),
+    "a byte order mark and a line": ("\ufefffn a() {}\n", 1),
 }
 
 
 @pytest.mark.parametrize("text,lines", GIT_LINES.values(), ids=GIT_LINES.keys())
 def test_a_text_has_the_lines_git_numbers(text, lines) -> None:
-    assert len(limit.classify(text).kind) == lines
+    assert len(limit.classify(text.encode()).kind) == lines
 
 
 # Each row: the file before and after (None: absent), and its comment and code lines added and
@@ -408,6 +473,7 @@ FINAL_NEWLINE = {
     "removed, with no final newline": ("fn a() {}\n// b", None, (0, 1, 0, 1)),
     "added, with no final newline": (None, "fn a() {}\n// b", (1, 0, 1, 0)),
     "emptied": ("fn a() {}\n", "", (0, 0, 0, 1)),
+    "a byte order mark alone replaced": ("\ufeff", block("//", 6).rstrip("\n"), (6, 0, 0, 0)),
 }
 
 

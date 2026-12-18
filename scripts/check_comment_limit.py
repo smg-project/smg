@@ -11,9 +11,10 @@ A block is a run of comment lines of one kind (`//!` or `/*!`, `///` or `/**`, `
 blank lines inside it do not end it. A block is reported when it is over its cap and longer than
 the longest old block of its kind it continues: one it keeps a comment line of; for a block that
 keeps none, one the change removed whole, in its place or, with the same words, anywhere else
-(moved code). A removed block is continued by one new block at most. So a block the change
-leaves alone, shortens or moves is never reported. One that was over its
-cap before is reported with both lengths: not growing it is enough.
+(moved code). Removed blocks are shared out one to one: blocks with the same words pair first,
+then as many new blocks as can get one at least as long, so the order of the files changes no
+verdict. A block the change leaves alone, shortens or moves is never reported. One that was over
+its cap before is reported with both lengths: not growing it is enough.
 
 The lines of a fenced code block inside a doc comment are tests and count for neither rule. A
 `// SAFETY:` comment, to the end of its block, and the `# Safety`, `# Errors` and `# Panics`
@@ -42,6 +43,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 from ci_comments_only import Unlexed, blobs, decoded, git, pieces
 
@@ -50,7 +52,7 @@ COMMENTS_PER_100_CODE = 10
 BLOCK_CAPS = {"//!": 25, "///": 12, "//": 5}
 EXEMPT_DOC_SECTIONS = ("# Safety", "# Errors", "# Panics")
 SAFETY = "SAFETY:"
-GENERATED_MARK = "@generated"
+GENERATED_MARK = b"@generated"
 GENERATED_LINES = 5
 FENCE = re.compile(r"(`{3,}|~{3,})(.*)")
 MOST_FILES = 10
@@ -182,10 +184,13 @@ def comment_words(part: str) -> str:
     return part.strip().lstrip("*").strip()
 
 
-def classify(text: str) -> Lines:
-    """Each line's kind, comment style and whether it counts towards its block's length."""
-    # as git numbers lines: a final newline ends the last line and opens none
-    count = text.count("\n") + (bool(text) and not text.endswith("\n"))
+def classify(data: bytes) -> Lines:
+    """Each line's kind, comment style and whether it counts towards its block's length. Raises
+    Unlexed for a text the lexer cannot read."""
+    text = decoded(data)
+    # as git numbers lines, in the bytes: a final newline ends the last line and opens none, and a
+    # byte order mark alone is one
+    count = data.count(b"\n") + (bool(data) and not data.endswith(b"\n"))
     code = [False] * count
     style: list[str | None] = [None] * count
     words = [""] * count
@@ -251,8 +256,8 @@ def closes(fence: str, said: str) -> bool:
     )
 
 
-def generated(text: str) -> bool:
-    head = text.split("\n", GENERATED_LINES)[:GENERATED_LINES]
+def generated(data: bytes) -> bool:
+    head = data.split(b"\n", GENERATED_LINES)[:GENERATED_LINES]
     return any(GENERATED_MARK in line for line in head)
 
 
@@ -344,9 +349,10 @@ def blocks(lines: Lines) -> list[Span]:
     return [Span(style, tuple(at), counted, tuple(words)) for style, at, counted, words in found]
 
 
-@dataclass
+@dataclass(eq=False)
 class Side:
-    """One changed file, read before and after."""
+    """One changed file, read before and after; two are told apart by identity, not by ``path``,
+    as two paths may print alike."""
 
     path: str
     hunks: list[Hunk]
@@ -381,6 +387,14 @@ class Side:
         kept = set(self.kept)
         return [b for b in blocks(self.old) if kept.isdisjoint(b.lines)]
 
+    def added_whole(self) -> list[Span]:
+        """The new blocks over their cap the change kept no line of."""
+        return [
+            b
+            for b in blocks(self.new)
+            if b.counted > BLOCK_CAPS[b.style] and all(self.kept[n] is None for n in b.lines)
+        ]
+
     def replaced(self, block: Span) -> list[int]:
         """The old lines removed by the hunks that added a line of ``block``."""
         return [
@@ -392,7 +406,7 @@ class Side:
 
     def grown_blocks(self, removed: RemovedBlocks) -> list[Block]:
         """The blocks of the new text over their cap that are longer than the old blocks they
-        continue: those whose comment lines they keep, else the one ``removed`` lends them."""
+        continue: those whose comment lines they keep, else the one ``removed`` pairs them with."""
         owner: dict[int, Span] = {}
         for b in blocks(self.old):
             owner.update(dict.fromkeys(b.lines, b))
@@ -407,43 +421,81 @@ class Side:
                     default=0,
                 )
             else:
-                was = removed.lend(self, b)
+                was = removed.continued(self, b)
             if b.counted > was:
                 found.append(Block(self.path, b.lines[0] + 1, b.style, b.counted, was))
         return found
 
 
+class FileBlock(NamedTuple):
+    side: Side
+    block: Span
+
+
 class RemovedBlocks:
-    """The old blocks the change kept no comment line of, each lent to one new block at most."""
+    """The old blocks the change kept no comment line of, paired one to one with the new blocks over
+    their cap that keep none: in place when at least as long, anywhere with the same words (moved
+    code). Moves pair first, then the pairing is made maximum, so no order changes a verdict."""
 
     def __init__(self, sides: list[Side]) -> None:
-        self.at: dict[tuple[str, int], Span] = {}  # by path and each of its lines
-        self.by_words: dict[tuple[str, tuple[str, ...]], list[tuple[str, Span]]] = {}
+        at: dict[tuple[Side, int], FileBlock] = {}
+        by_words: dict[tuple[str, tuple[str, ...]], list[FileBlock]] = {}
         for side in sides:
             for b in side.removed_whole():
-                self.at.update(dict.fromkeys(((side.path, o) for o in b.lines), b))
-                self.by_words.setdefault((b.style, b.words), []).append((side.path, b))
-        self.lent: set[tuple[str, int]] = set()
+                at.update(dict.fromkeys(((side, o) for o in b.lines), FileBlock(side, b)))
+                by_words.setdefault((b.style, b.words), []).append(FileBlock(side, b))
+        self.in_place: dict[FileBlock, list[FileBlock]] = {}
+        moves: dict[FileBlock, list[FileBlock]] = {}
+        fits: dict[FileBlock, list[FileBlock]] = {}
+        for side in sides:
+            for b in side.added_whole():
+                added = FileBlock(side, b)
+                replaced = dict.fromkeys(at[side, o] for o in side.replaced(b) if (side, o) in at)
+                self.in_place[added] = [r for r in replaced if r.block.style == b.style]
+                moves[added] = by_words.get((b.style, b.words), [])
+                fits[added] = moves[added] + [
+                    r for r in self.in_place[added] if r.block.counted >= b.counted
+                ]
+        self.partner: dict[FileBlock, FileBlock] = {}  # old block to new
+        for added, copies in moves.items():
+            if free := next((r for r in copies if r not in self.partner), None):
+                self.partner[free] = added
+        paired = set(self.partner.values())
+        for added in fits:
+            if added not in paired:
+                self.pair(added, fits)
+        self.pairs = {added: removed for removed, added in self.partner.items()}
 
-    def lend(self, side: Side, block: Span) -> int:
-        """The length of the longest free block of ``block``'s style that it replaced in place
-        or that has its words (moved code), the first on a tie; 0 when there is none."""
-        in_place = [
-            (side.path, self.at[side.path, o])
-            for o in side.replaced(block)
-            if (side.path, o) in self.at
-        ]
-        moved = self.by_words.get((block.style, block.words), [])
-        free = [
-            (path, b)
-            for path, b in in_place + moved
-            if b.style == block.style and (path, b.lines[0]) not in self.lent
-        ]
-        if not free:
-            return 0
-        path, b = max(free, key=lambda pair: pair[1].counted)
-        self.lent.add((path, b.lines[0]))
-        return b.counted
+    def pair(self, start: FileBlock, fits: dict[FileBlock, list[FileBlock]]) -> None:
+        """Pairs ``start`` along the shortest chain of re-pairings that frees a block for it, if
+        there is one."""
+        reached_from: dict[FileBlock, FileBlock] = {}
+        given_up: dict[FileBlock, FileBlock] = {}
+        queue = [start]
+        for added in queue:
+            for removed in fits[added]:
+                if removed in reached_from:
+                    continue
+                reached_from[removed] = added
+                if removed not in self.partner:
+                    while (taker := reached_from[removed]) != start:
+                        self.partner[removed] = taker
+                        removed = given_up[taker]
+                    self.partner[removed] = start
+                    return
+                holder = self.partner[removed]
+                given_up[holder] = removed
+                queue.append(holder)
+
+    def continued(self, side: Side, block: Span) -> int:
+        """The length of the old block paired with ``block``, else of the longest unpaired one of
+        its kind it replaced in place, which the report names; 0 when there is none."""
+        added = FileBlock(side, block)
+        if paired := self.pairs.get(added):
+            return paired.block.counted
+        return max(
+            (r.block.counted for r in self.in_place[added] if r not in self.partner), default=0
+        )
 
 
 def measure(repository: Path, base: str, head: str) -> Result:
@@ -460,13 +512,13 @@ def measure(repository: Path, base: str, head: str) -> Result:
     result = Result([], [], [])
     sides = []
     for f in changed:
+        old_data = b"" if NO_BLOB.match(f.old_blob) else texts[f.old_blob]
+        new_data = b"" if NO_BLOB.match(f.new_blob) else texts[f.new_blob]
+        if generated(old_data) or generated(new_data):
+            result.generated.append(f.path)
+            continue
         try:
-            old_text = "" if NO_BLOB.match(f.old_blob) else decoded(texts[f.old_blob])
-            new_text = "" if NO_BLOB.match(f.new_blob) else decoded(texts[f.new_blob])
-            if generated(old_text) or generated(new_text):
-                result.generated.append(f.path)
-                continue
-            old, new = classify(old_text), classify(new_text)
+            old, new = classify(old_data), classify(new_data)
         except Unlexed as error:
             raise Unlexed(f"{f.path}: {error}") from error
         side = Side(f.path, f.hunks, old, new, new_to_old(f.hunks, len(new.kind)))
