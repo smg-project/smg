@@ -2329,17 +2329,46 @@ pub(crate) fn watched(
     policies: &PolicyRegistry,
     work: impl Future<Output = Response>,
 ) -> impl Future<Output = Response> {
-    use std::{cell::Cell, task::Poll};
+    use std::convert::Infallible;
 
     use futures_util::future::Either;
 
     if !policies.engine().is_some_and(InProcess::can_preempt) {
         return Either::Left(work);
     }
+    Either::Right(async move {
+        let Ok(response) = watch_result(async move { Ok::<_, Infallible>(work.await) }).await;
+        response
+    })
+}
+
+/// [`watched`] for a fallible fast path (such as streamed body dispatch) that
+/// returns `Err(back)` to hand an unconsumed request to a fallback route.
+pub(crate) fn watched_result<T>(
+    policies: &PolicyRegistry,
+    work: impl Future<Output = Result<Response, T>>,
+) -> impl Future<Output = Result<Response, T>> {
+    use futures_util::future::Either;
+
+    if !policies.engine().is_some_and(InProcess::can_preempt) {
+        return Either::Left(work);
+    }
+    Either::Right(watch_result(work))
+}
+
+fn watch_result<T>(
+    work: impl Future<Output = Result<Response, T>>,
+) -> impl Future<Output = Result<Response, T>> {
+    use std::{cell::Cell, task::Poll};
+
     let watch = async move {
         let mut work = std::pin::pin!(work);
         let race = std::future::poll_fn(|cx| {
-            let polled = work.as_mut().poll(cx);
+            let polled = match work.as_mut().poll(cx) {
+                Poll::Ready(Err(back)) => return Poll::Ready(Err(back)),
+                Poll::Ready(Ok(response)) => Poll::Ready(response),
+                Poll::Pending => Poll::Pending,
+            };
             // The wait that a placing call left, read out of its cell.
             let wait = PUT_OUT.try_with(|(_, kept)| kept.take()).ok().flatten();
             let put_out = match &wait {
@@ -2354,14 +2383,16 @@ pub(crate) fn watched(
                 (Poll::Ready(put_out), _) => {
                     let word = put_out.refusal();
                     let answer = word.and_then(|word| refusal_answer(word, None));
-                    Poll::Ready(answer.unwrap_or_else(|| preempted(Some(NonZeroU16::MIN))))
+                    Poll::Ready(Ok(
+                        answer.unwrap_or_else(|| preempted(Some(NonZeroU16::MIN)))
+                    ))
                 }
                 // The answer's head: its body keeps the wait from here on.
                 (Poll::Pending, Poll::Ready(mut response)) => {
                     if let Some(wait) = wait {
                         BodyDuties::hand(&mut response, |duties| duties.placed = Some(wait));
                     }
-                    Poll::Ready(response)
+                    Poll::Ready(Ok(response))
                 }
                 // The wait stays in its cell for the watch's next poll.
                 (Poll::Pending, Poll::Pending) => {
@@ -2374,7 +2405,7 @@ pub(crate) fn watched(
         });
         race.await
     };
-    Either::Right(PUT_OUT.scope((Cell::new(false), Cell::new(None)), watch))
+    PUT_OUT.scope((Cell::new(false), Cell::new(None)), watch)
 }
 
 /// The calling task's request comes to work that no later ask of its client

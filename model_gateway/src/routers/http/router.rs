@@ -3954,6 +3954,10 @@ impl Router {
             }
         };
         let worker = placed.worker();
+        if worker.metadata().spec.runtime_type == RuntimeType::External {
+            Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_MODEL_SELECTION);
+            return Err(req);
+        }
         if worker.mutates_request() {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_WORKER_MUTATES_BODY);
             return Err(req);
@@ -4200,6 +4204,7 @@ where
             }
         };
         let wasm_request_hooks = self.state.wasm_request_hooks();
+        let context = Arc::clone(&self.state.context);
         let cancel = PreemptionGuard::from_extensions(req.extensions());
         // The route service a declined request is handed to is the one that
         // reported ready, as tower's contract has it; the clone stays here.
@@ -4211,9 +4216,11 @@ where
                     let Some(http) = resolved.as_any().downcast_ref::<Router>() else {
                         return route_request(inner, req).await;
                     };
-                    match http
-                        .route_streaming_request(req, route, wasm_request_hooks)
-                        .await
+                    match placement::watched_result(
+                        &context.policy_registry,
+                        http.route_streaming_request(req, route, wasm_request_hooks),
+                    )
+                    .await
                     {
                         Ok(response) => response,
                         Err(req) => route_request(inner, req).await,

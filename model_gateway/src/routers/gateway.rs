@@ -1037,7 +1037,9 @@ impl Gateway {
     /// The one router every request to the current fleet reaches without
     /// reading its body. In IGW mode (including `--grand-central-address`
     /// and service discovery), this holds when every registered worker belongs
-    /// to the non-external regular HTTP pool.
+    /// to the non-external regular HTTP pool. `route` names the request path
+    /// (`None` means any route, so `request_body_policy` skips the `/generate`
+    /// untagged-fleet exception).
     fn sole_body_router(&self, route: Option<&str>) -> Option<Arc<dyn RouterTrait>> {
         if !self.enable_igw {
             if self.router_count() != 1 {
@@ -1058,6 +1060,10 @@ impl Gateway {
         if http_regular.len() != fleet.len() || !routing.pool(RoutingPool::External).is_empty() {
             return None;
         }
+        // `route_generate` reads a model-less body to answer `missing_model` on
+        // an untagged fleet. The first worker speaks for the fleet: one mixing
+        // untagged and named workers counts two models and buffers in
+        // `Router::request_body_path` (`model_ambiguous`).
         if route == Some("/generate")
             && http_regular
                 .first()
@@ -1991,7 +1997,7 @@ mod tests {
             BodyPolicy::MustBuffer("pd")
         );
 
-        let manager = test_gateway(true);
+        let manager = test_gateway(false);
         manager.register_router(router_ids::HTTP_PD, Arc::new(PdStubRouter));
         assert_eq!(
             manager.request_body_policy(),
