@@ -74,21 +74,16 @@ const JOINED_LETTERS: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?(?
 /// The cased template without the clitic group and with one digit at a
 /// time.
 const TEKKEN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
-/// The cased template whose number rule cuts a run of the numbers (the
-/// decimal digits and the other numerals) into groups of three from its
-/// end, the lookahead closed by a negative lookahead over the numbers,
-/// and a run of one or two beside it.
+/// The cased template whose number rule cuts a run of numbers (decimal digits and other numerals)
+/// into groups of three from its end; a run of one or two is matched beside it.
 const NUMBER_GROUPS: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
-/// The digit-grouping split before the cased template: a digit run is cut
-/// into groups of three from its end, the first group taking the
-/// remainder.
+/// The digit-grouping split before the cased template: a digit run is cut into groups of three from
+/// its end, the first group taking the remainder.
 const DIGIT_GROUPS: &str = r"\d{1,3}(?=(?:\d{3})*\b)";
-/// The digit stages of a 200k byte-level family, between its `Digits` split
-/// and its letter template: a digit run cut into pieces of at most 510 from
-/// its end, a piece's first one or two digits cut off when groups of three
-/// fill the rest, then groups of three from the piece's start. `\A`, `\z`
-/// and `\G` read the bounds of the piece a stage runs over and where the
-/// search in it began. Then the family's runs of several scripts.
+/// The digit stages of a 200k byte-level family between its `Digits` split and letter template:
+/// pieces of at most 510 digits cut from the run's end (a piece's first one or two digits split off
+/// when threes fill the rest), then threes from the piece's start. `\A`, `\z` and `\G` read the
+/// piece's bounds and where the search began. Then the family's runs of several scripts.
 const WIDE_DIGIT_GROUPS: &str = r"\p{Nd}{1,510}(?=(?>\p{Nd}{510})*(?:\P{Nd}|$))|\G\p{Nd}{510}";
 const DIGIT_GROUP_HEAD: &str = r"\A\p{Nd}{1,2}(?=\p{Nd}{3}+\z)";
 const DIGIT_GROUPS_FROM_THE_START: &str = r"\A\p{Nd}{3}|\G\p{Nd}{3}";
@@ -157,9 +152,8 @@ const POOL: &[char] = &[
     ')',
     '€',
     '→',
-    // Punctuation beyond ASCII, for the `Punctuation` shapes: two code
-    // points where the reference's set and the engine's category differ
-    // (U+2E43 only in the category, U+166D only in the set).
+    // Punctuation beyond ASCII for the `Punctuation` shapes: two code points where the reference's
+    // set and the engine's category differ (U+2E43 only in the category, U+166D only in the set).
     '¿',
     '«',
     '…',
@@ -310,9 +304,8 @@ struct Shape {
     ignore_merges: bool,
     special: &'static [&'static str],
     added: &'static [(&'static str, bool)],
-    /// Added tokens with `lstrip` / `rstrip`: content, lstrip, rstrip, and
-    /// whether the token is special (matched on the raw text; a plain one
-    /// is matched after normalization).
+    /// Added tokens as (content, lstrip, rstrip, special): a special token is matched on the raw
+    /// text, a plain one after normalization.
     stripped: &'static [(&'static str, bool, bool, bool)],
 }
 
@@ -378,12 +371,10 @@ fn shapes() -> Vec<Shape> {
             added: &[],
             stripped: &[],
         },
-        // A lone `Removed` split before a `ByteLevel` without its regex: the
-        // gaps alone, under the generic walk (the single-stage loop takes a
-        // stage whose pieces are its matches). The literal is the space: the
-        // stage matches at every space, so the chunking sweeps find their
-        // cuts there (a lone stage that never matches at a space leaves a
-        // long text one unit).
+        // A lone `Removed` split before a `ByteLevel` without its regex: the gaps alone, under the
+        // generic walk (the single-stage loop takes a stage whose pieces are its matches). The
+        // literal is the space, so the chunking sweeps cut there (a lone stage that never matches
+        // at a space leaves a long text one unit).
         Shape {
             name: "removed-literal",
             normalizer: Normalizer::None,
@@ -412,8 +403,7 @@ fn shapes() -> Vec<Shape> {
             added: &[],
             stripped: &[],
         },
-        // The NFC normalizer, the split whose second alternative is the joined
-        // letter run (words joined by single spaces as one piece), and the
+        // The NFC normalizer, the split whose second alternative is the joined letter run, and the
         // `ByteLevel` without its regex: the chain of a family's files.
         Shape {
             name: "nfc-then-joined-letter-runs",
@@ -427,9 +417,8 @@ fn shapes() -> Vec<Shape> {
             added: &[],
             stripped: &[],
         },
-        // A line-break stage with `MergedWithNext` (each run of line breaks
-        // glued to the text after it), the cl100k-style regex, and the
-        // `ByteLevel` without its regex: the chain of a code family's files.
+        // A line-break stage with `MergedWithNext`, the cl100k-style regex, and the `ByteLevel`
+        // without its regex: the chain of a code family's files.
         Shape {
             name: "merged-line-breaks-then-cl100k",
             normalizer: Normalizer::None,
@@ -578,10 +567,9 @@ fn shapes() -> Vec<Shape> {
             added: &[],
             stripped: &[],
         },
-        // Five `Split` stages before `Digits` and a `ByteLevel` without its
-        // regex, the fourth anchored at the end (`\s+$`, a whitespace run
-        // that ends its piece): the pieces are cut stage by stage and the
-        // anchor reads each piece's end.
+        // Five `Split` stages before `Digits` and a `ByteLevel` without its regex, the fourth
+        // anchored at the end (`\s+$`, a whitespace run that ends its piece): pieces are cut stage
+        // by stage and the anchor reads each piece's end.
         Shape {
             name: "end-anchored-splits",
             normalizer: Normalizer::None,
@@ -599,9 +587,8 @@ fn shapes() -> Vec<Shape> {
             added: &[],
             stripped: &[],
         },
-        // The cased template with the number rule that cuts a run of the
-        // numbers into groups of three from its end, and a `ByteLevel`
-        // without its regex: a numeral beyond the decimal digits (a
+        // The cased template with the number rule (a run of numbers cut into groups of three from
+        // its end) and a `ByteLevel` without its regex: a numeral beyond the decimal digits (a
         // superscript, a fraction, a Roman numeral) counts in the run.
         Shape {
             name: "number-groups-in-the-cased-template",
@@ -615,9 +602,7 @@ fn shapes() -> Vec<Shape> {
             added: &[("<think>", false)],
             stripped: &[],
         },
-        // The digit-grouping split before the cased template and a
-        // `ByteLevel` without its regex: a digit run is cut into groups of
-        // three from its end, the first group taking the remainder, and a
+        // The digit-grouping split before the cased template and a `ByteLevel` without its regex: a
         // run that meets a word character stays whole for the template.
         Shape {
             name: "digit-groups-then-cased-template",
@@ -632,11 +617,10 @@ fn shapes() -> Vec<Shape> {
             added: &[],
             stripped: &[],
         },
-        // A literal split with `Removed` first (the first stage of a parse
-        // family's chain): its matches are dropped, the pieces on either
-        // side of one stay apart through the later stages and the model,
-        // and two adjacent matches leave no piece between them. The dash is
-        // in the random texts' pool, so the sweeps cut at it.
+        // A literal split with `Removed` first (the first stage of a parse family's chain): its
+        // matches are dropped, the pieces on either side of one stay apart through the later stages
+        // and the model, and two adjacent matches leave no piece between them. The dash is in the
+        // random texts' pool, so the sweeps cut at it.
         Shape {
             name: "removed-literal-then-digits-then-byte-level-regex",
             normalizer: Normalizer::None,
@@ -657,10 +641,8 @@ fn shapes() -> Vec<Shape> {
             added: &[("<tool_call>", false)],
             stripped: &[],
         },
-        // A punctuation stage written as a capturing group read back at once
-        // (a run of one repeated character), before `Digits` and the
-        // `ByteLevel` with its regex: each run is one piece, as the engine
-        // cuts it.
+        // A punctuation stage written as a capturing group read back at once, before `Digits` and
+        // the `ByteLevel` with its regex: each run is one piece, as the engine cuts it.
         Shape {
             name: "repeated-punctuation-then-digits-then-byte-level-regex",
             normalizer: Normalizer::None,
@@ -716,10 +698,9 @@ fn shapes() -> Vec<Shape> {
             added: &[],
             stripped: &[],
         },
-        // A `Digits` after the `ByteLevel` map (a `Punctuation` before it):
-        // the digits stage runs over the byte-level image, where the map's
-        // Latin-1 numerics (six bytes beyond ASCII, inside multi-byte
-        // characters too) are numeric, each a piece of its own.
+        // A `Digits` after the `ByteLevel` map (a `Punctuation` before it): the stage runs over the
+        // byte-level image, where the map's Latin-1 numerics (six bytes beyond ASCII, also inside
+        // multi-byte characters) are numeric, each a piece of its own.
         Shape {
             name: "punctuation-then-byte-level-regex-then-digits",
             normalizer: Normalizer::None,
@@ -868,16 +849,16 @@ fn every_shape_gets_a_native_path() {
     }
 }
 
-/// A vocabulary without a token for one byte (some files lack one for a
-/// byte no text of theirs holds) keeps its merge table: the pieces that
-/// hold the byte are the model's, every other piece merges in the table.
+/// A vocabulary without a token for one byte (some files lack one for a byte no text of theirs
+/// holds) keeps its merge table: the pieces that hold the byte are the model's, every other piece
+/// merges in the table.
 #[test]
 fn a_byte_without_a_token_leaves_its_pieces_to_the_model() {
     let mut state = 0xB17E_0000_0000_0001u64;
     let shape = &shapes()[0];
     let mut tokenizer = tokenizer_of(shape, &mut state);
-    // The vertical tab's token taken out, with every merge that names it
-    // (a vocabulary without the byte's token has none).
+    // The vertical tab's token and every merge that names it removed, as a vocabulary without the
+    // byte's token has none.
     let gone = bytes_char()[0x0B].to_string();
     let mut model = serde_json::to_value(tokenizer.get_model()).expect("the model as JSON");
     let vocab = model["vocab"].as_object_mut().expect("the vocabulary");
@@ -1017,10 +998,9 @@ fn shapes_outside_the_path_are_declined() {
         declined(&tokenizer),
         r"a split pattern anchored to its text (\A, \z or \G) over more than decimal digits"
     );
-    // The `\z` that ends a digit-grouping lookahead is an anchor as the bare
-    // one is; and an anchored stage after a stage other than `Digits` (a gap
-    // of that stage holding digits can end at a unit's end, where the text
-    // goes on).
+    // The `\z` that ends a digit-grouping lookahead is an anchor like the bare one; and an anchored
+    // stage after a stage other than `Digits` (a gap of that stage holding digits can end at a
+    // unit's end, where the text goes on).
     let mut tokenizer = tokenizer_of(base, &mut state);
     tokenizer.with_pre_tokenizer(Some(PreTokenizerWrapper::Sequence(Sequence::new(vec![
         split(
@@ -1082,11 +1062,9 @@ fn shapes_outside_the_path_are_declined() {
     );
 }
 
-/// `NativeEncoder::check_anchors` accepts an anchored digit stage after a
-/// `Digits` split because every decimal digit of the engine (`\p{Nd}`,
-/// `unicode::DIGIT`, the engine's tables) is numeric to the split
-/// (`unicode::STD_NUMERIC`, the toolchain's); the two tables regenerate on
-/// different triggers, so the inclusion is pinned here.
+/// `NativeEncoder::check_anchors` accepts an anchored digit stage after `Digits` because
+/// `unicode::DIGIT` (the engine's `\p{Nd}`) lies inside `unicode::STD_NUMERIC` (the toolchain's
+/// numeric set); the two tables regenerate on different triggers, so the inclusion is pinned here.
 #[test]
 fn every_engine_decimal_digit_is_numeric() {
     for &(lo, hi) in unicode::DIGIT {
@@ -1097,9 +1075,8 @@ fn every_engine_decimal_digit_is_numeric() {
     }
 }
 
-/// The `Digits` stage holds exactly what `char::is_numeric` accepts, the
-/// reference's test, over every scalar value: the toolchain's numeric set,
-/// not the engine's `\p{N}` (another Unicode version); a toolchain bump that
+/// The `Digits` stage holds exactly what `char::is_numeric` accepts (the reference's test) over
+/// every scalar value, not the engine's `\p{N}` (another Unicode version); a toolchain bump that
 /// widens the set fails here, not in the ids.
 #[test]
 fn the_digits_stage_holds_what_is_numeric_accepts() {
@@ -1119,11 +1096,10 @@ fn the_digits_stage_holds_what_is_numeric_accepts() {
     }
 }
 
-/// Two numeric characters the regex engine's `\p{N}` table lacks (U+11DE0
-/// and U+11DE1, numeric to the toolchain), with a merge across their
-/// boundary in the vocabulary: the reference's `Digits` under
-/// `individual_digits` cuts between them, so the merge never applies, and
-/// the native stage cuts there too.
+/// Two numeric characters the engine's `\p{N}` table lacks (U+11DE0, U+11DE1; numeric to the
+/// toolchain), with a merge across their boundary in the vocabulary: the reference's `Digits` under
+/// `individual_digits` cuts between them, so the merge never applies, and the native stage cuts
+/// there too.
 #[test]
 fn digits_the_engine_table_lacks_are_cut_apart_before_a_merge_across_them() {
     let mut state = 0xD161_7000_0000_0001u64;
@@ -1166,11 +1142,10 @@ fn digits_the_engine_table_lacks_are_cut_apart_before_a_merge_across_them() {
     }
 }
 
-/// The punctuation stage holds exactly the characters the reference's
-/// `Punctuation` pre-tokenizer cuts on: every code point of the Basic
-/// Multilingual Plane, and both edges of every range of the engine's `\p{P}`
-/// table and of the reference's set beyond it (the two sets differ, and the
-/// stage follows the reference).
+/// The punctuation stage holds exactly the characters the reference's `Punctuation` cuts on: every
+/// code point of the Basic Multilingual Plane, and both edges of every range of the engine's
+/// `\p{P}` table and of the reference's set beyond it (the sets differ; the stage follows the
+/// reference).
 #[test]
 fn the_punctuation_stage_holds_what_the_reference_cuts_on() {
     let stage = NativeEncoder::split_stage(&serde_json::json!(
@@ -1206,11 +1181,10 @@ fn the_punctuation_stage_holds_what_the_reference_cuts_on() {
     }
 }
 
-/// Added tokens with `lstrip` / `rstrip` take the whitespace beside them, as
-/// the reference's matcher widens them: the whitespace is in no id, the
-/// whitespace between an `rstrip` token and an `lstrip` token goes to the
-/// first, a token at the text's start or end takes what is there, and an
-/// unflagged token beside whitespace leaves it to the text.
+/// Added tokens with `lstrip` / `rstrip` take the whitespace beside them, as the reference's
+/// matcher widens them: the whitespace is in no id; between an `rstrip` token and an `lstrip` token
+/// it goes to the first; a token at the text's start or end takes what is there; an unflagged token
+/// beside whitespace leaves it to the text.
 #[test]
 fn stripped_added_tokens_take_their_whitespace_as_tokenizers_does() {
     let mut state = 0x57A1_57A1_0000_0001u64;
@@ -1267,15 +1241,13 @@ fn stripped_added_tokens_take_their_whitespace_as_tokenizers_does() {
     }
 }
 
-/// A whitespace token under `lstrip` whose match a stripped neighbour's
-/// widening took whole emits no id, as the library drops the empty split it
-/// makes of it, where the same token standing on its own is one id. Its
-/// shape stands apart from the shape set: the random texts hold that
-/// character, and the library's own matcher panics on a text where a
-/// neighbour's whitespace runs past such a token (a split whose start passes
-/// its end), so there is nothing to compare against there; the native path
-/// answers, the empty range leaving the matcher's clamp where it was, so a
-/// later token's widening reaches into no earlier range.
+/// A whitespace token under `lstrip` whose match a stripped neighbour's widening took whole emits
+/// no id (the library drops the empty split it makes), where the same token on its own is one id.
+/// Its shape stands apart from the shape set: the random texts hold that character, and the
+/// library's matcher panics on a text where a neighbour's whitespace runs past such a token (a
+/// split whose start passes its end), so there is nothing to compare against; the native path
+/// answers, the empty range leaving the matcher's clamp where it was, so a later token's widening
+/// reaches into no earlier range.
 #[test]
 fn a_whitespace_token_inside_a_neighbors_whitespace_emits_no_id() {
     let mut state = 0x57A1_57A1_0000_0002u64;
@@ -1328,14 +1300,12 @@ fn a_whitespace_token_inside_a_neighbors_whitespace_emits_no_id() {
 
 #[test]
 fn compatibility_characters_spell_out_under_nfkc_as_the_library_does() {
-    // The NFKC shape on texts NFC leaves as they are: a ligature, fullwidth
-    // forms and an ideographic space, a circled digit (a digit after
-    // normalization, which the `Digits` stage then cuts), the Kelvin sign
-    // and a long s with a dot above (composed again once the s spells out),
-    // beside a text in NFKC already, a mark to compose, an added token with
-    // a ligature right after it, and the normalized added token in both its
-    // spellings next to the raw one (the library spells it `file` at load
-    // and matches it on `file` and on the ligature).
+    // The NFKC shape on texts NFC leaves as they are: a ligature, fullwidth forms and an
+    // ideographic space, a circled digit (a digit after normalization, which `Digits` then cuts),
+    // the Kelvin sign and a long s with a dot above (composed again once the s spells out), a text
+    // already in NFKC, a mark to compose, an added token with a ligature right after it, and the
+    // normalized added token in both spellings next to the raw one (the library spells it `file` at
+    // load and matches it on `file` and on the ligature).
     let mut state = 0x4E46_4B43_0000_0001u64;
     let shape = shapes()
         .into_iter()
@@ -1361,10 +1331,9 @@ fn compatibility_characters_spell_out_under_nfkc_as_the_library_does() {
     }
 }
 
-/// The cut check's three span lists are the calling thread's scratch,
-/// apart from its piece cache: they grow at the thread's first search and
-/// keep their room through the next, the cut the same, and the search
-/// gives the thread no piece cache (a thread is counted when it encodes).
+/// The cut check's three span lists are the calling thread's scratch, apart from its piece cache:
+/// they grow at the thread's first search and keep their room through the next, the cut the same,
+/// and the search gives the thread no piece cache (a thread is counted when it encodes).
 #[test]
 fn the_cut_check_keeps_its_span_lists_in_the_threads_scratch() {
     let mut state = 0x5C5C_A11A_0000_0002u64;
@@ -1490,14 +1459,12 @@ fn an_end_anchored_chain_keeps_a_long_text_whole() {
     }
 }
 
-/// A stage after the `ByteLevel` map whose pattern reads beyond printable
-/// ASCII (a `Digits`, each digit or each run a piece, with a split of three
-/// digits after it in one shape) runs over each piece's byte-level image, as
-/// the reference runs it: the Latin-1 numerics the map makes of six bytes
-/// beyond ASCII are pieces of their own, inside a multi-byte character too,
-/// so a piece is not always a whole character; the native path's ids are
-/// the reference's on such texts, serial and pooled, and a long text stays
-/// one unit (the cut check reads the raw text).
+/// A stage after the `ByteLevel` map whose pattern reads beyond printable ASCII (`Digits`, per
+/// digit or per run, with a split of three digits after it in one shape) runs over each piece's
+/// byte-level image, as the reference does: the Latin-1 numerics the map makes of six bytes beyond
+/// ASCII are pieces of their own, inside a multi-byte character too. The native ids are the
+/// reference's on such texts, serial and pooled, and a long text stays one unit (the cut check
+/// reads the raw text).
 #[test]
 fn a_stage_after_the_byte_level_reads_the_image() {
     let mut state = 0x1A6E_0000_0000_0001u64;
@@ -1551,15 +1518,12 @@ fn a_stage_after_the_byte_level_reads_the_image() {
             );
         }
     }
-    // The two configurations whose decline rows went with this change, on
-    // the direct path now: a regex `Split` after the `ByteLevel` that reads
-    // beyond ASCII through the engine's `\p{N}`, and one with the end
-    // anchor, where `end_anchored` and `mapped_from` both hold (over the
-    // image `$` holds only at an image piece's end: a `\n` is `Ċ` there);
-    // then the first again with its pieces dropped (`Removed`) and with its
-    // gaps dropped (`Removed` inverted): the image walk skips the dropped
-    // span and its raw cursor still advances over it, which in the CJK
-    // texts is a byte inside a character.
+    // Two configurations on the direct path: a regex `Split` after the `ByteLevel` that reads
+    // beyond ASCII through the engine's `\p{N}`, and one with the end anchor, where `end_anchored`
+    // and `mapped_from` both hold (over the image `$` holds only at an image piece's end: a `\n` is
+    // `Ċ` there); then the first again with its pieces dropped (`Removed`) and with its gaps
+    // dropped (`Removed` inverted): the image walk skips the dropped span and its raw cursor still
+    // advances over it, which in the CJK texts is a byte inside a character.
     let base = &shapes()[0];
     for (pattern, behavior, invert, anchored) in [
         (r"\p{N}", SplitDelimiterBehavior::Isolated, false, false),
@@ -1782,29 +1746,25 @@ fn a_joined_letter_run_encodes_as_the_library_does() {
     }
 }
 
-/// A letter run joined by spaces can span the pool's cut candidates, and a
-/// window started at one of its joins would read the space by another
-/// alternative (` \p{L}` at once; ` ?\p{L}+` after a comma, where the run
-/// does not restart), part from the whole text's pieces and approve a cut
-/// inside the run; so would a window begun at a space a whitespace run took
-/// (the text lands on the letter after it, where the run begins, the window
-/// reads ` b` instead), or at a space some other alternative reads after
-/// the character before it inside one match (`\p{N}+ ?` takes `1 `,
-/// `[^\s\p{L}\p{N}]+ ?` takes `, `, a literal prefix takes `x `, an optional
-/// digit or prefix before the space the same; the text lands on the letter
-/// after the space the same way): the check starts its
-/// window at a space after a character that is neither whitespace, nor one
-/// a run reaches the space from, nor one such an alternative reads before a
-/// space, and refuses a candidate without one in reach; a pattern without
-/// a joined run whose letter run reads an optional space takes the same
-/// guarded start. The patterns, the family's, five with such an alternative
-/// and the one without a run, on a text that is one run, on prose with a
-/// comma, on runs after two spaces and after a line break with a space, on
-/// prose joined by a period and two spaces, on lines indented by four
-/// spaces, on runs after `1 `, after `, `, after a literal prefix and after
-/// an optional one, and on single-spaced words: the pool's units hold the
-/// whole text's pieces, and the pool's ids are the serial encode's and the
-/// library's.
+/// A letter run joined by spaces can span the pool's cut candidates. A window started at one of
+/// these would read the space by another alternative, part from the whole text's pieces and approve
+/// a cut inside the run:
+/// - one of the run's joins (` \p{L}` at once; ` ?\p{L}+` after a comma, where the run does not
+///   restart);
+/// - a space a whitespace run took (the text lands on the letter after it, where the run begins;
+///   the window reads ` b`);
+/// - a space some other alternative reads after the character before it inside one match (`\p{N}+
+///   ?` takes `1 `, `[^\s\p{L}\p{N}]+ ?` takes `, `, a literal prefix takes `x `, an optional
+///   digit or prefix before the space the same; the text lands on the letter after the space the
+///   same way).
+///
+/// The check starts its window at a space after a character that is neither whitespace, nor one a
+/// run reaches the space from, nor one such an alternative reads before a space, and refuses a
+/// candidate without one in reach; a pattern without a joined run whose letter run reads an
+/// optional space takes the same guarded start.
+/// The patterns (the family's, five with such an alternative and one without a run) run over texts
+/// that put each case within reach of a cut candidate: the pool's units hold the whole text's
+/// pieces, and the pool's ids are the serial encode's and the library's.
 #[test]
 fn a_space_joined_run_is_never_cut_by_the_pool() {
     let mut state = 0x4A4F_494E_4544_5203u64;
@@ -1975,13 +1935,10 @@ fn a_cut_window_begins_where_a_whitespace_run_begins_under_a_fixed_count_alterna
     }
 }
 
-/// A whitespace run longer than a chunk before a candidate: the window
-/// would begin at the run's start, however far back, and under a
-/// whitespace split the check would collect one span per space over it, so
-/// the candidate has no window and the search skips it instead; the text,
-/// with no other candidate, stays one unit, its pool ids the serial
-/// encode's and the library's; a run within a chunk keeps its cut, the
-/// window begun at the run's start.
+/// A whitespace run longer than a chunk before a candidate leaves it no window (the window would
+/// begin at the run's start, however far back, one span per space under a whitespace split), so the
+/// search skips it; with no other candidate the text stays one unit. A run within a chunk keeps its
+/// cut, the window begun at the run's start. Pool ids are the serial encode's and the library's.
 #[test]
 fn a_whitespace_run_past_a_chunk_before_a_candidate_refuses_the_cut() {
     let mut state = 0x5245_4143_4852_554Eu64;
@@ -2035,14 +1992,12 @@ fn a_whitespace_run_past_a_chunk_before_a_candidate_refuses_the_cut() {
     );
 }
 
-/// A stretch without a space longer than a chunk before or after a
-/// candidate (line breaks under a whitespace split, digits under a digit
-/// split: one piece per byte, one span each in the check): the window
-/// would begin at the stretch's start or end at its end, however far, so
-/// the candidate has no window and the search skips it instead; the text,
-/// with no other candidate, stays one unit, its pool ids the serial
-/// encode's and the library's; a stretch within a chunk keeps its cut, the
-/// window begun at the space before it.
+/// A stretch without a space longer than a chunk before or after a candidate (line breaks under a
+/// whitespace split, digits under a digit split: one piece per byte, one span each in the check)
+/// leaves it no window (the window would begin at the stretch's start or end at its end, however
+/// far), so the search skips it; with no other candidate the text stays one unit. A stretch within
+/// a chunk keeps its cut, the window begun at the space before it. Pool ids are the serial
+/// encode's and the library's.
 #[test]
 fn a_space_free_stretch_past_a_chunk_around_a_candidate_refuses_the_cut() {
     let mut state = 0x5354_5245_5443_4821u64;
@@ -2124,13 +2079,11 @@ fn a_space_free_stretch_past_a_chunk_around_a_candidate_refuses_the_cut() {
     );
 }
 
-/// A stretch without a space longer than a chunk, followed by prose: the
-/// candidates in the first window of prose after it have no window within
-/// the reach (their walks back meet the stretch) and would end the search
-/// if they counted as rejections, the whole tail one unit; skipped, the
-/// search cuts at the first candidate past that window, so the prose keeps
-/// its pool cuts, before such a stretch and after it, with the pooled ids
-/// the serial encode's and the library's.
+/// A stretch without a space longer than a chunk, then prose: the candidates in the first window of
+/// prose after it have no window within reach (their walks back meet the stretch). Counted as
+/// rejections they would end the search and leave the tail one unit; skipped, the search cuts at
+/// the first candidate past that window. The prose keeps its pool cuts before and after such a
+/// stretch, with pooled ids the serial encode's and the library's.
 #[test]
 fn a_space_free_stretch_longer_than_a_chunk_keeps_the_cuts_of_the_prose_after_it() {
     let mut state = 0x5441_494C_4355_5453u64;
@@ -2187,14 +2140,11 @@ fn a_space_free_stretch_longer_than_a_chunk_keeps_the_cuts_of_the_prose_after_it
 
 #[test]
 fn a_later_stage_runs_over_the_earlier_stage_pieces_of_the_cut_window() {
-    // Stacked stages around a cut candidate, each case a chain of splits
-    // (the byte level after them) and a text: two isolated stages whose
-    // later one begins its match where the earlier one's piece ends (the
-    // cut check ran it from the window's start instead); two whose later
-    // one splits the earlier one's match on the candidate, where the next
-    // unit's first stage begins inside that match (the check read the text
-    // before the candidate on its own and nothing from it on); and a
-    // dropped match the next unit begins inside the same way.
+    // Stacked stages around a cut candidate, each case a chain of splits (the byte level after
+    // them) and a text: two isolated stages whose later one begins its match where the earlier
+    // one's piece ends; two whose later one splits the earlier one's match on the candidate, where
+    // the next unit's first stage begins inside that match; and a dropped match the next unit
+    // begins inside the same way.
     let mut state = 0x5354_4147_4544_0001u64;
     let cases: [(Vec<PreTokenizerWrapper>, String); 4] = [
         (
@@ -2285,12 +2235,11 @@ fn a_later_stage_runs_over_the_earlier_stage_pieces_of_the_cut_window() {
     }
 }
 
-/// When no stage reads a space after a non-whitespace character inside one
-/// match (the shape's before-space classes are whitespace alone), the cut
-/// check's window starts at the nearest space back that begins a whitespace
-/// run, within a chunk of the candidate: a text whose spaces stand further
-/// apart than the check's reach keeps its pool cuts, and the pool's ids are
-/// the serial encode's and the library's.
+/// With no stage reading a space after a non-whitespace character inside one match (the shape's
+/// before-space classes are whitespace alone), the cut check's window starts at the nearest space
+/// back that begins a whitespace run, within a chunk of the candidate. A text whose spaces stand
+/// further apart than that reach keeps its pool cuts; pool ids are the serial encode's and the
+/// library's.
 #[test]
 fn sparse_spaces_keep_the_pool_cuts_without_a_joined_run() {
     let mut state = 0x5350_4152_5345_0001u64;
@@ -2324,9 +2273,8 @@ fn sparse_spaces_keep_the_pool_cuts_without_a_joined_run() {
 
 #[test]
 fn a_merged_with_next_split_glues_each_match_to_the_text_after_it() {
-    // The merged-line-breaks shape on texts with line breaks between words,
-    // runs of them, a lone `\r` (no match), breaks at both ends, alone,
-    // next to digits, indentation and an added token, and absent.
+    // Texts with line breaks between words, in runs, a lone `\r` (no match), at both ends, alone,
+    // next to digits, indentation or an added token, and none.
     let mut state = 0x4D45_5247_4544_4E01u64;
     let shape = shapes()
         .into_iter()
@@ -2355,11 +2303,9 @@ fn a_merged_with_next_split_glues_each_match_to_the_text_after_it() {
 
 #[test]
 fn number_groups_are_cut_from_the_end_of_a_run_as_the_library_does() {
-    // The number-grouping rule inside the cased template on runs of the
-    // decimal digits of two scripts and of the other numerals, alone and
-    // mixed, of every length up to twelve, beside spaces, letters,
-    // punctuation, a mark, an underscore and a joiner, whole and through
-    // the pool.
+    // Runs of the decimal digits of two scripts and of the other numerals, alone and mixed, of
+    // every length up to twelve, beside spaces, letters, punctuation, a mark, an underscore and a
+    // joiner, whole and through the pool.
     let mut state = 0x9E5F_0A2B_0000_0003u64;
     let shape = shapes()
         .into_iter()
@@ -2432,10 +2378,9 @@ fn a_batch_takes_the_direct_path_input_by_input() {
         let mut texts: Vec<String> = (0..8)
             .map(|round| random_text(&mut state, 1 + round * 5, &added))
             .collect();
-        // Under a normalizer, one input not in its form sits in the middle
-        // of the batch (a mark to compose under either form, a ligature to
-        // spell out under NFKC): it is normalized and encoded on the direct
-        // path like its neighbors.
+        // Under a normalizer, one input not in its form sits in the middle of the batch (a mark to
+        // compose under either form, a ligature to spell out under NFKC): it is normalized and
+        // encoded on the direct path like its neighbors.
         if shape.normalizer != Normalizer::None {
             texts.insert(texts.len() / 2, "e\u{301}\u{FB01}".to_string());
         }
@@ -2459,8 +2404,8 @@ fn a_batch_takes_the_direct_path_input_by_input() {
     }
 }
 
-/// A text long enough for the pool, with spaces, words, digits, CJK and
-/// added tokens, so that stable cuts exist and the units are several.
+/// A text long enough for the pool, with spaces, words, digits, CJK and added tokens: stable cuts
+/// exist and the units are several.
 fn long_text(state: &mut u64, added: &[&str], bytes: usize) -> String {
     let mut text = String::with_capacity(bytes + 64);
     while text.len() < bytes {
@@ -2477,12 +2422,11 @@ fn long_text(state: &mut u64, added: &[&str], bytes: usize) -> String {
     text
 }
 
-/// The anchored digit stages cut digit runs as the library does: runs of
-/// every length around the stages' group sizes, in the digits of two scripts
-/// and beside the other numbers the `Digits` split takes with them, in one
-/// piece; and a long text of such runs on the thread pool, whose units are
-/// cut between the first stage's pieces, so a later stage sees the same piece
-/// bounds (`\A`, `\z`) and search starts (`\G`) in a unit as in the whole.
+/// The anchored digit stages cut digit runs as the library does: runs of every length around the
+/// stages' group sizes, in the digits of two scripts and beside the other numbers the `Digits`
+/// split takes with them; and a long text of such runs on the thread pool, whose units are cut
+/// between the first stage's pieces, so a later stage sees the same piece bounds (`\A`, `\z`) and
+/// search starts (`\G`) in a unit as in the whole.
 #[test]
 fn anchored_digit_stages_cut_digit_runs_as_the_library_does() {
     let mut state = 0xA11C_0DE5_0000_0001u64;
@@ -2568,9 +2512,8 @@ fn a_long_text_encodes_the_same_on_the_pool_as_in_one_piece() {
             .collect();
         let mut compared = 0;
         for round in 0..3 {
-            // The third text has a handful of units, which the threads take
-            // as their own: fewer than the larger pool has threads. The
-            // others have thousands.
+            // The third text has a handful of units (fewer than the larger pool has threads), which
+            // the threads take as their own; the others have thousands.
             let text = if round < 2 {
                 long_text(&mut state, &added, 3 * PARALLEL_MIN_BYTES)
             } else {
@@ -2641,9 +2584,9 @@ fn a_pool_thread_takes_its_own_unit_of_a_long_text_first() {
         .num_threads(2)
         .build()
         .expect("pool");
-    // Thread 1 holds `reading` from before the two meet until it returns or
-    // unwinds, and thread 0 waits for it inside its own callback: it can
-    // neither take a unit nor outlast a panic of thread 1.
+    // Thread 1 holds `reading` from before the two meet until it returns or unwinds; thread 0 waits
+    // for it inside its own callback, so it can neither take a unit nor outlast a panic of thread
+    // 1.
     let (met, reading) = (Barrier::new(2), Mutex::new(()));
     let last_was_ascii = pool.broadcast(|context| {
         if context.index() == 0 {
@@ -2660,23 +2603,16 @@ fn a_pool_thread_takes_its_own_unit_of_a_long_text_first() {
     assert!(last_was_ascii[1], "thread 1 read the second unit first");
 }
 
-/// The added-token search through the tokens' prefixes finds what the
-/// automaton's unanchored leftmost-longest search finds: the same ranges and
-/// the same tokens, on texts made of the tokens, their prefixes, other text
-/// and characters sharing a token's first bytes; for a set of one first byte
-/// (the automaton's own search), one with `/t` (the split search, from a
-/// text's second lone slash on), one of two first bytes with the common one
-/// last (`ed`), one whose token holds two places of the search past its
-/// start (`aaaab`: the automaton's own search again), one with a token in
-/// fullwidth bars among `<` tokens (the chain shape), one of tokens beyond
-/// ASCII only,
-/// one with more than three first bytes (tab and newline runs, `<`, `[` and
-/// runs of a mark beyond ASCII), one whose prefixes stand whole (every
-/// token shorter than the prefix length), one the library declines as it
-/// stands (one-byte tab and newline tokens among twenty-two prefixes: the
-/// tokens' five first bytes stand in), two sets of added words whose
-/// prefixes would be under the floor (they keep the automaton's search),
-/// and one cut to thirteen-byte prefixes for the narrow searcher.
+/// The added-token search through the tokens' prefixes finds the same ranges and tokens as the
+/// automaton's unanchored leftmost-longest search, on texts made of the tokens, their prefixes,
+/// other text and characters sharing a token's first bytes. The sets: one first byte (the
+/// automaton's own search); one with `/t` (the split search, from a text's second lone slash on);
+/// two first bytes with the common one last (`ed`); one whose token holds two places of the search
+/// past its start (`aaaab`: the automaton's own search again); fullwidth bars among `<` tokens (the
+/// chain shape); tokens beyond ASCII only; more than three first bytes (tab and newline runs, `<`,
+/// `[` and runs of a mark beyond ASCII); prefixes that stand whole (every token shorter than the
+/// prefix length); one the library declines as it stands; two sets of added words whose prefixes
+/// would be under the floor; and one cut to thirteen-byte prefixes for the narrow searcher.
 #[test]
 fn added_tokens_are_found_where_the_unanchored_search_finds_them() {
     let sets: [(&[&str], bool); 8] = [
@@ -2774,9 +2710,9 @@ fn added_tokens_are_found_where_the_unanchored_search_finds_them() {
         "<\u{FF5C}call_07__",
         "\u{FF5C}end\u{FF5C}",
     ];
-    // Sets of added words: the prefixes that fit are one byte (70 words with
-    // distinct two-byte prefixes) or two bytes (60 pairs sharing one), under
-    // the floor, so both keep the automaton's own search.
+    // Sets of added words whose fitting prefixes are one byte (70 words with distinct two-byte
+    // prefixes) or two bytes (60 pairs sharing one): under the floor, so both keep the automaton's
+    // own search.
     let letter = |i: usize| (b'a' + (i % 26) as u8) as char;
     let words_one: Vec<String> = (0..70)
         .map(|i| format!("{}{}ing", letter(i), letter(i / 26)))
@@ -2862,9 +2798,9 @@ fn bar_fenced_calls() -> Vec<String> {
         .collect()
 }
 
-/// The prefixes an added-token set is searched by: the longest of at most
-/// thirty-two when they keep eight bytes or more (the library then takes
-/// its narrow searcher), else the longest of at most sixty-four.
+/// The prefixes an added-token set is searched by: the longest of at most thirty-two when they keep
+/// eight bytes or more (the library then takes its narrow searcher), else the longest of at most
+/// sixty-four.
 #[test]
 fn the_added_tokens_prefixes_fit_the_narrow_searcher_where_they_stay_long() {
     let chosen = |tokens: Vec<String>| {
@@ -2880,8 +2816,7 @@ fn the_added_tokens_prefixes_fit_the_narrow_searcher_where_they_stay_long() {
         picked
     };
     let letter = |i: usize| (b'a' + i as u8) as char;
-    // Forty-one prefixes of sixteen bytes, twenty-one of thirteen: cut to
-    // the narrow searcher's count.
+    // Cut to the narrow searcher's count.
     assert_eq!(chosen(bar_fenced_calls()), Some((21, 13)));
     // Thirty-two prefixes of sixteen bytes fit as they stand; a
     // thirty-third cuts them to the fifteen bytes that five share.
@@ -2906,9 +2841,9 @@ fn the_added_tokens_prefixes_fit_the_narrow_searcher_where_they_stay_long() {
     assert_eq!(chosen(words), None);
 }
 
-/// An added token matched after normalization whose inner space is the
-/// first cut candidate past the chunk size: it comes out as a unit of its
-/// own before any cut, so the pooled ids are the one-piece ids.
+/// An added token matched after normalization whose inner space is the first cut candidate past the
+/// chunk size comes out as a unit of its own before any cut, so the pooled ids are the one-piece
+/// ids.
 #[test]
 fn a_normalized_added_token_across_a_cut_stays_whole() {
     let mut state = 0x0F1E_2D3C_4B5A_6978u64;
@@ -2950,9 +2885,8 @@ fn a_normalized_added_token_across_a_cut_stays_whole() {
     assert!(pooled.contains(&foo_bar), "the token's id is in the ids");
 }
 
-/// A stretch without a cut candidate (a table of numbers: spaces before
-/// digits, never before a letter) longer than two chunks, then prose: the
-/// search goes on past the stretch and the prose is chunked.
+/// A stretch without a cut candidate (a table of numbers: spaces before digits, never before a
+/// letter) longer than two chunks, then prose: the search goes on past it and the prose is chunked.
 #[test]
 fn chunking_goes_on_past_a_stretch_without_candidates() {
     let mut state = 0x7E57_C0DE_0BAD_F00Du64;
@@ -3112,9 +3046,9 @@ fn fixed_texts_match_tokenizers_for_every_shape() {
     }
 }
 
-/// The letters-only split of the Qwen2 family, under which a combining
-/// mark (`\p{M}`) starts a new piece; the Qwen3.5-family files carry
-/// [`QWEN35`], whose `[\p{L}\p{M}]+` keeps a letter and its marks together.
+/// The letters-only split of the Qwen2 family, under which a combining mark (`\p{M}`) starts a new
+/// piece; the Qwen3.5-family files carry [`QWEN35`], whose `[\p{L}\p{M}]+` keeps a letter and its
+/// marks together.
 const LETTERS_ONLY: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 /// A byte-level BPE that learned `letter` and `marks` byte by byte and
@@ -3172,18 +3106,16 @@ fn split_tokenizer(pattern: &str, model: BPE) -> HfTokenizer {
     tokenizer
 }
 
-/// The pieces the native pre-tokenizer cuts `text` into.
 fn native_pieces(native: &NativeEncoder, text: &str) -> Vec<String> {
     let mut pieces = Vec::new();
     native.staged_pieces(text, |piece| pieces.push(piece.to_owned()));
     pieces
 }
 
-/// A letter followed by its combining `marks` is one piece under a split
-/// that admits marks, and so one token when the vocabulary has it, and two
-/// pieces and two tokens under the letters-only split: the native path
-/// follows the file's pattern either way and gives `tokenizers`' ids on
-/// the cluster and on `sentence`.
+/// A letter and its combining `marks` are one piece under a split that admits marks, so one token
+/// when the vocabulary has it, and two pieces and two tokens under the letters-only split: the
+/// native path follows the file's pattern and gives `tokenizers`' ids on the cluster and on
+/// `sentence`.
 fn marks_stay_with_their_letter(letter: &str, marks: &str, sentence: &str) {
     let cluster = format!("{letter}{marks}");
     let model = || cluster_model(letter, marks);
@@ -3349,10 +3281,9 @@ fn text_not_in_nfc_is_normalized_gap_by_gap_and_encoded_natively() {
 
 #[test]
 fn text_that_leaves_nfc_after_raw_tokens_encodes_as_the_reference() {
-    // Gaps between raw tokens in NFC and out of it, in every order, so
-    // that the first stretch not in NFC falls in the first gap or in a
-    // later one: the ids are the reference's whichever way each gap is
-    // read.
+    // Gaps between raw tokens in NFC and out of it, in every order, so the first stretch not in NFC
+    // falls in the first gap or in a later one: the ids are the reference's whichever way each gap
+    // is read.
     use unicode_normalization_alignments::is_nfc as library_is_nfc;
 
     let mut state = 0x0F1E_2D3C_4B5A_6978u64;
@@ -3483,13 +3414,11 @@ fn marks_and_compositions_newer_than_the_library_tables_read_as_the_library_does
 
 #[test]
 fn the_normalization_check_and_copy_read_every_stretch_as_the_library_does() {
-    // The stretch-wise check and copy against the library's crate run over
-    // the whole text, on texts that put non-ASCII runs at the start, at the
-    // end, right after one ASCII character, across the eight-byte steps of
-    // the scan, next to each other, and nowhere; for NFKC, compatibility
-    // characters among them (a ligature, a fullwidth letter and comma, the
-    // Kelvin sign, a long s with a dot above that composes again once the
-    // s spells out, a circled digit).
+    // The stretch-wise check and copy against the library's crate run over the whole text, on texts
+    // with non-ASCII runs at the start, at the end, right after one ASCII character, across the
+    // eight-byte steps of the scan, next to each other, and none; for NFKC, compatibility
+    // characters among them (a ligature, a fullwidth letter and comma, the Kelvin sign, a long s
+    // with a dot above that composes again once the s spells out, a circled digit).
     use unicode_normalization_alignments::{is_nfc as library_is_nfc, is_nfkc as library_is_nfkc};
     let library_nfc = |text: &str| -> String { text.nfc().map(|(ch, _)| ch).collect() };
     let library_nfkc = |text: &str| -> String { text.nfkc().map(|(ch, _)| ch).collect() };
@@ -3768,8 +3697,8 @@ fn an_input_the_direct_encoder_gives_up_is_counted_and_encoded_by_tokenizers() {
     bpe.unk_token = Some("<unk>".to_owned());
     reference.with_model(bpe);
     let ours = HuggingFaceTokenizer::from_tokenizer(reference.clone());
-    // The count applies to the direct path: with the v1 feature on, the
-    // shape's split pattern is one the pipeline declines today.
+    // The count applies to the direct path: with the v1 feature on, the shape's split pattern is
+    // one the pipeline declines today.
     assert_eq!(ours.encode_path(), EncodePath::Native);
     let declined = |stats: &[EncodeFallbacks; 1]| {
         stats
@@ -3954,15 +3883,12 @@ fn the_seed_with_the_proof_holds_what_the_seed_without_it_holds() {
     assert!(proved > 0, "no shape reached the walk");
 }
 
-/// A load walks the file's merges once where they are in learned order, and
-/// only there: the merges are taken out of the file's read before the model
-/// that holds the read moves into the built tokenizer. A reversed list, a
-/// list under `ignore_merges` and a model with merge dropout (which gets no
-/// seed) are not walked at all. A walked load seeds each entry with the ids
-/// `tokenizers` encodes it to: its own id where the merges form it, the
-/// merge of its bytes where an earlier merge cuts across it. (The v1
-/// pipeline, behind its feature, takes these files before the direct
-/// encoder.)
+/// A load walks the file's merges once, and only where they are in learned order: the merges are
+/// taken out of the file's read before the model that holds the read moves into the built
+/// tokenizer. A reversed list, a list under `ignore_merges` and a model with merge dropout (which
+/// gets no seed) are not walked. A walked load seeds each entry with the ids `tokenizers` encodes
+/// it to: its own id where the merges form it, the merge of its bytes where an earlier merge cuts
+/// across it. (The v1 pipeline, behind its feature, takes these files before the direct encoder.)
 #[cfg(not(feature = "tokenizers-v1"))]
 #[test]
 fn a_load_walks_merges_in_learned_order_and_no_others() {
@@ -4068,14 +3994,12 @@ fn a_load_walks_merges_in_learned_order_and_no_others() {
     }
 }
 
-/// A vocabulary that gives one id two spellings is not walked: the seed
-/// reads a proven id's spelling back by id, and that could be the alias,
-/// which would take the product's id instead of the merge of its own bytes.
-/// Each alias (two letters no merge joins) on the first 40 products encodes
-/// to its two letters' ids, as in `tokenizers`; the model reads either
-/// spelling back for an aliased id, so the file is loaded five times. The
-/// test compares encoded ids, so it fails without the dense gate whether or
-/// not debug assertions are on (with them, the seed's check panics first).
+/// A vocabulary that gives one id two spellings is not walked: the seed reads a proven id's
+/// spelling back by id, which could be the alias and take the product's id instead of the merge of
+/// its own bytes. Each alias (two letters no merge joins) on the first 40 products encodes to its
+/// two letters' ids, as in `tokenizers`; the model reads either spelling back for an aliased id, so
+/// the file is loaded five times. The test compares encoded ids, so it fails without the dense gate
+/// whether or not debug assertions are on (with them, the seed's check panics first).
 #[cfg(not(feature = "tokenizers-v1"))]
 #[test]
 fn an_alias_on_a_proven_id_encodes_as_the_merge_of_its_own_bytes() {
@@ -4332,15 +4256,13 @@ fn sentencepiece_json(vocab_text: &str, merges_text: &[String]) -> String {
     )
 }
 
-/// A sentencepiece file's load walks the merges on a dense vocabulary with
-/// one spelling an id and every id below its length, and on no other (an
-/// alias on a product or on a character's token, or holes). For every dense
-/// kind, every entry is seeded with the ids main's road seeds it with (the
-/// merge of its characters over the table, read from the library's model of
-/// the same file), every proven entry is seeded as itself on main's road,
-/// and a list in learned order proves some. For alias and hole kinds, no
-/// walk runs and representative encoded ids match the library's model.
-/// `count` files a departure.
+/// A load walks the merges only on a dense vocabulary (one spelling an id, every id below its
+/// length); on alias and hole kinds no walk runs and representative encoded ids match the
+/// library's model. On a
+/// dense kind every entry is seeded with the ids main's road gives it (the merge of its
+/// characters over the table, read from the library's model of the same file) and every proven
+/// entry is seeded as itself there; a list in learned order proves some. `count` files a
+/// departure.
 #[cfg(not(feature = "tokenizers-v1"))]
 fn assert_sentencepiece_loads_seed_as_main(count: usize) {
     use SentencepieceFile::*;
@@ -4376,9 +4298,8 @@ fn assert_sentencepiece_loads_seed_as_main(count: usize) {
             );
             let reference = tokenizers::Tokenizer::from_file(path).expect("the library loads it");
             if !one_spelling_an_id {
-                // Not walked: the load runs main's seed. Compare encoded ids
-                // against the library rather than reverse-lookup seed entries
-                // (an aliased id has two spellings).
+                // Not walked (the load runs main's seed): compare encoded ids with the library's,
+                // not reverse-looked-up seed entries (an aliased id has two spellings).
                 let aliases: Vec<String> = vocab
                     .keys()
                     .filter(|token| token.starts_with("QQ"))
@@ -4420,9 +4341,8 @@ fn assert_sentencepiece_loads_seed_as_main(count: usize) {
             }
             let main = seeded(&reference);
             assert_eq!(native.seed.len(), main.seed.len(), "{kind:?} {round}");
-            // What the load's walk proves of the file's merges: each proven
-            // entry is seeded as itself on main's road too, and a list in
-            // learned order proves some.
+            // What the load's walk proves of the merges: each proven entry is seeded as itself on
+            // main's road too.
             let pairs: Vec<[u32; 3]> = list
                 .iter()
                 .map(|(a, b)| [vocab[a], vocab[b], vocab[&format!("{a}{b}")]])
@@ -4467,9 +4387,8 @@ fn a_sentencepiece_load_seeds_every_entry_as_main_does() {
     assert_sentencepiece_loads_seed_as_main(6);
 }
 
-/// The sentencepiece load walks the merges from exactly `WHOLE_SAMPLE` merges
-/// on and declines below it (`WHOLE_SAMPLE - 1`); at each boundary length the
-/// seeded table equals the unwalked seed.
+/// The sentencepiece load walks from exactly `WHOLE_SAMPLE` merges on and declines below it
+/// (`WHOLE_SAMPLE - 1`); at each boundary length the seeded table equals the unwalked seed.
 #[cfg(not(feature = "tokenizers-v1"))]
 #[test]
 fn a_sentencepiece_load_walks_from_whole_sample_merges_and_not_below() {
@@ -4595,9 +4514,8 @@ fn learned_merges_for_files(count: usize) -> Vec<(String, String)> {
     list
 }
 
-/// The sentencepiece seed holds every short vocabulary entry with the ids
-/// the model gives it (the pass merges the entry's symbols over the
-/// character-symbol table instead of asking the model), and nothing else.
+/// The sentencepiece seed holds every short entry with the ids the model gives it, and nothing
+/// else (the pass merges an entry's symbols over the character-symbol table, not the model).
 #[test]
 fn the_sentencepiece_seed_holds_every_short_vocabulary_entry_with_the_models_ids() {
     let mut state = 0x5EED_5EED_5EED_5EEDu64;
@@ -4634,10 +4552,9 @@ fn the_sentencepiece_seed_holds_every_short_vocabulary_entry_with_the_models_ids
 
 #[test]
 fn an_entry_the_merges_do_not_reach_is_seeded_as_the_model_tokenizes_it() {
-    // The vocabulary has "xyz" but the merges make only "xy": the model
-    // tokenizes its own entry as two ids under the merges and as itself under
-    // `ignore_merges`; the seed holds what the model gives, either way, and
-    // so does the encode.
+    // The vocabulary has "xyz" but the merges make only "xy": the model tokenizes its own entry
+    // as two ids under the merges and as itself under `ignore_merges`; the seed holds what the
+    // model gives, either way, and so does the encode.
     for ignore_merges in [false, true] {
         let mut vocab = Vocab::default();
         for (id, c) in bytes_char().iter().enumerate() {
@@ -4683,12 +4600,10 @@ fn an_entry_the_merges_do_not_reach_is_seeded_as_the_model_tokenizes_it() {
 
 #[test]
 fn a_seeded_entry_of_more_ids_than_an_entry_holds_goes_through_the_insert() {
-    // The vocabulary has "abcdef" and no merge reaches it: the model
-    // tokenizes its own entry as six ids, more than a table's entry holds
-    // inline, so the seed keeps them in its spill. A thread's table cannot
-    // take that entry as a copy (the spill is the seed's own): the ids go
-    // through the insert into the thread's spill, and the second encode
-    // reads them from there.
+    // The vocabulary has "abcdef" and no merge reaches it: the model tokenizes it as six ids,
+    // more than a table's entry holds inline, so the seed keeps them in its spill. A thread's
+    // table cannot take that entry as a copy (the spill is the seed's own): the ids go through
+    // the insert into the thread's spill, and the second encode reads them from there.
     let mut vocab = Vocab::default();
     for (id, c) in bytes_char().iter().enumerate() {
         vocab.insert(c.to_string(), id as u32);
@@ -4736,11 +4651,10 @@ fn a_seeded_entry_of_more_ids_than_an_entry_holds_goes_through_the_insert() {
 
 #[test]
 fn a_vocabulary_with_gaps_in_its_ids_keeps_the_whole_piece_lookup() {
-    // The seed reads the ids `0..vocab_size`: with "xy" at 300 and "xyz" at
-    // 301 in a vocabulary of 258 entries both lie beyond it, so the seed does
-    // not cover the short entries and the whole-piece lookup of
-    // `ignore_merges` stays on; "xyz" is then its own entry, as the model
-    // says, where the lookup skipped would give the merge's two ids.
+    // The seed reads the ids `0..vocab_size`: "xy" at 300 and "xyz" at 301 in a vocabulary of 258
+    // entries lie beyond it, so the seed does not cover the short entries and the whole-piece
+    // lookup of `ignore_merges` stays on: "xyz" is its own entry, as the model says, where the
+    // lookup skipped would give the merge's two ids.
     let mut vocab = Vocab::default();
     for (id, c) in bytes_char().iter().enumerate() {
         vocab.insert(c.to_string(), id as u32);
@@ -4802,12 +4716,11 @@ fn ignoring_merges(words: &[String]) -> (HfTokenizer, NativeEncoder) {
 
 #[test]
 fn a_short_entry_the_seed_refuses_keeps_the_whole_piece_lookup() {
-    // Every id of `0..vocab_size` is an entry, but "xyz" comes after
-    // `PROBE_SLOTS - 1` entries with its first slot in the table the seed
-    // grows into: its insert would make a run of `PROBE_SLOTS` taken slots,
-    // so the seed refuses it and does not cover the short entries. The
-    // whole-piece lookup of `ignore_merges` stays on and "xyz" is its own
-    // entry, where the lookup skipped would give the merge's two ids.
+    // Every id of `0..vocab_size` is an entry, but "xyz" comes after `PROBE_SLOTS - 1` entries
+    // with its first slot in the table the seed grows into: its insert would make a run of
+    // `PROBE_SLOTS` taken slots, so the seed refuses it and does not cover the short entries. The
+    // whole-piece lookup of `ignore_merges` stays on and "xyz" is its own entry, where the lookup
+    // skipped would give the merge's two ids.
     let slots = ShortPieceTable::slots_for(256 + 1 + PROBE_SLOTS);
     let home = first_slot("xyz", slots);
     let mut words: Vec<String> = (0..)
@@ -4836,15 +4749,13 @@ fn a_short_entry_the_seed_refuses_keeps_the_whole_piece_lookup() {
 
 #[test]
 fn a_short_entry_the_fitted_seed_refuses_keeps_the_whole_piece_lookup() {
-    // The entries longer than a key bring the vocabulary to a size that
-    // lets the seed grow to 4,096 slots, where the pass takes every short
-    // entry: two runs of 520 pieces, 2,048 slots apart. The short entries
-    // then fit in 2,048 slots, and the table made anew there stores them in
-    // slot order with both runs on one first slot: the last pieces of the
-    // second would make a run of `PROBE_SLOTS` taken slots and are refused.
-    // The seed holds fewer entries than the pass took, so it does not cover
-    // the short entries, and the last piece is its own entry by the
-    // whole-piece lookup.
+    // The entries longer than a key bring the vocabulary to a size that lets the seed grow to
+    // 4,096 slots, where the pass takes every short entry: two runs of 520 pieces, 2,048 slots
+    // apart. The short entries then fit in 2,048 slots, and the table made anew there stores them
+    // in slot order with both runs on one first slot: the last pieces of the second would make a
+    // run of `PROBE_SLOTS` taken slots and are refused. The seed holds fewer entries than the
+    // pass took, so it does not cover the short entries, and the last piece is its own entry by
+    // the whole-piece lookup.
     const RUN: usize = 520;
     let grown = 4_096;
     let homes = [100, 100 + grown / 2];
@@ -4889,11 +4800,10 @@ fn a_short_entry_the_fitted_seed_refuses_keeps_the_whole_piece_lookup() {
 
 #[test]
 fn a_long_entry_the_merges_do_not_reach_is_its_own_id_under_ignore_merges() {
-    // A 20-byte entry the merges never build lies past the seed's keys: the
-    // whole-piece lookup of `ignore_merges` finds it, and the filter over
-    // the long entries, built from the bytes the pass read back from the
-    // alphabet, must admit the bytes the piece arrives with. A 20-byte piece
-    // that is no entry merges (to its bytes here: no merge reaches it).
+    // A 20-byte entry the merges never build lies past the seed's keys: the whole-piece lookup of
+    // `ignore_merges` finds it, and the filter over the long entries, built from the bytes the
+    // pass read back from the alphabet, must admit the bytes the piece arrives with. A 20-byte
+    // piece that is no entry merges (to its bytes here: no merge reaches it).
     let long = "abcdefghijklmnopqrst";
     let other = "abcdefghijklmnopqrsu";
     let mut vocab = Vocab::default();
@@ -4934,9 +4844,9 @@ fn a_long_entry_the_merges_do_not_reach_is_its_own_id_under_ignore_merges() {
 
 #[test]
 fn a_vocabulary_with_gaps_in_its_ids_keeps_the_whole_piece_lookup_for_long_entries_too() {
-    // As above with the long entry at 301, past the 258 ids the seed's pass
-    // reads: the pass did not read every entry, so there is no filter and
-    // the lookup stays for long pieces as for short ones.
+    // As above with the long entry at 301, past the 258 ids the seed's pass reads: the pass did
+    // not read every entry, so there is no filter and the lookup stays for long pieces as for
+    // short ones.
     let long = "abcdefghijklmnopqrst";
     let mut vocab = Vocab::default();
     for (id, c) in bytes_char().iter().enumerate() {
@@ -4965,10 +4875,9 @@ fn a_vocabulary_with_gaps_in_its_ids_keeps_the_whole_piece_lookup_for_long_entri
 
 #[test]
 fn the_seed_answers_a_vocabulary_piece_before_the_model_does() {
-    // The encoder is built over a model with `ignore_merges` on, so its seed
-    // holds "xyz" as the entry's own id; the encode then runs over a copy of
-    // the model with `ignore_merges` off, which merges "xyz" into two ids.
-    // A vocabulary word is answered by the seed (the entry's id), a piece the
+    // The encoder is built over a model with `ignore_merges` on, so its seed holds "xyz" as the
+    // entry's own id; the encode runs over a copy with `ignore_merges` off, which merges "xyz"
+    // into two ids. A vocabulary word is answered by the seed (the entry's id), a piece the
     // vocabulary lacks by the model; both land in the thread's packed tier.
     let mut vocab = Vocab::default();
     for (id, c) in bytes_char().iter().enumerate() {
@@ -5060,9 +4969,8 @@ fn miss(native: &NativeEncoder, piece: &[u8], ids: &mut Vec<u32>, cache: &mut Pi
     native.seeded(vacancy, ids, cache)
 }
 
-/// A miss close behind another takes a hole of one id and waits; the answer
-/// writes the seed's id into the hole, and the thread's table has learned
-/// the piece.
+/// A miss close behind another takes a hole of one id and waits; the answer writes the seed's id
+/// into the hole, and the thread's table has learned the piece.
 #[test]
 fn a_miss_close_behind_another_waits_and_takes_its_id_at_its_hole() {
     let (tokenizer, native) = waiting_fixture();
@@ -5089,9 +4997,8 @@ fn a_miss_close_behind_another_waits_and_takes_its_id_at_its_hole() {
     assert_eq!(ids, [7, 8, 9, xy, 10, xy]);
 }
 
-/// An answer that is not one id moves the ids behind its own hole and
-/// leaves the holes before it where they are: the seed's two ids of an
-/// entry no merge reaches, and the two ids of a merged piece.
+/// An answer that is not one id moves the ids behind its own hole and leaves the holes before it
+/// where they are: the seed's two ids of an entry no merge reaches; a merged piece's two ids.
 #[test]
 fn an_answer_of_several_ids_moves_only_the_ids_behind_its_hole() {
     let (tokenizer, native) = waiting_fixture();
@@ -5114,9 +5021,8 @@ fn an_answer_of_several_ids_moves_only_the_ids_behind_its_hole() {
     assert_eq!(cache.packed.len(), 3);
 }
 
-/// A piece met twice while it waits takes its ids at both holes: the later
-/// hole's answer is learned, and the earlier hole reads it from the
-/// thread's table, so the piece is merged once.
+/// A piece met twice while it waits takes its ids at both holes: the later hole's answer is
+/// learned, and the earlier hole reads it from the thread's table, so the piece is merged once.
 #[test]
 fn a_piece_that_waits_twice_takes_its_ids_at_both_holes() {
     let (tokenizer, native) = waiting_fixture();
@@ -5137,9 +5043,8 @@ fn a_piece_that_waits_twice_takes_its_ids_at_both_holes() {
     assert_eq!(cache.packed.len(), 2);
 }
 
-/// A piece the seed holds that is met twice while it waits is learned once:
-/// the later hole's answer takes the vacancy, and the earlier hole's copy
-/// reads it directly from that slot with no `keep` and no insert.
+/// A piece the seed holds, met twice while it waits, is learned once: the later hole's answer
+/// takes the vacancy, and the earlier hole's copy reads that slot with no `keep` and no insert.
 #[test]
 fn a_seeded_piece_that_waits_twice_is_learned_once() {
     let (tokenizer, native) = waiting_fixture();
@@ -5160,10 +5065,9 @@ fn a_seeded_piece_that_waits_twice_is_learned_once() {
     assert_eq!(cache.packed.len(), 2);
 }
 
-/// Waiting duplicates (both seeded and merged) read directly from their
-/// vacancy slot without probing `seed` or `cache.packed` a second time, and
-/// non-seeded first misses whose vacancy slot is still empty skip re-probing
-/// `cache.packed` as well.
+/// Waiting duplicates (seeded and merged) read their vacancy slot directly, without probing
+/// `seed` or `cache.packed` again; non-seeded first misses with a still-empty vacancy slot skip
+/// re-probing `cache.packed`.
 #[test]
 fn waiting_duplicates_and_empty_vacancies_skip_reprobing() {
     let (tokenizer, native) = waiting_fixture();
@@ -5234,9 +5138,8 @@ fn waiting_duplicates_and_empty_vacancies_skip_reprobing() {
     }
 }
 
-/// A batch of one waiting piece answers a seeded piece, an unseeded piece,
-/// and a piece whose slot was already filled by an earlier batch without
-/// running a multi-piece prefetch or re-probing `cache.packed`.
+/// A batch of one waiting piece answers a seeded piece, an unseeded piece, and a piece whose slot
+/// an earlier batch filled, without a multi-piece prefetch or re-probing `cache.packed`.
 #[test]
 fn waiting_batch_of_one_answers_seeded_unseeded_and_earlier_cached_piece() {
     let (tokenizer, native) = waiting_fixture();
@@ -5282,9 +5185,8 @@ fn waiting_batch_of_one_answers_seeded_unseeded_and_earlier_cached_piece() {
     assert_eq!(cache.packed.probe_count(), 0);
 }
 
-/// A clear while a displaced vacancy waits forces re-probing in
-/// `answer_waiting`, so the entry lands on its key's probe path instead of
-/// at an off-path slot past an empty home slot.
+/// A clear while a displaced vacancy waits forces re-probing in `answer_waiting`, so the entry
+/// lands on its key's probe path, not at an off-path slot past an empty home slot.
 #[test]
 fn clear_while_waiting_forces_reprobe_of_displaced_vacancy() {
     let (tokenizer, native) = waiting_fixture();
@@ -5337,9 +5239,9 @@ fn clear_while_waiting_forces_reprobe_of_displaced_vacancy() {
     assert_eq!(kept, expected);
 }
 
-/// Two distinct waiting pieces whose home slot (and, where found, 7-bit tag)
-/// collide in `cache.packed` take `VacancyState::Other` on the colliding
-/// entry and re-probe instead of returning the wrong cached entry.
+/// Two distinct waiting pieces whose home slot (and, where found, 7-bit tag) collide in
+/// `cache.packed` take `VacancyState::Other` on the colliding entry and re-probe instead of
+/// returning the wrong cached entry.
 #[test]
 fn waiting_slot_collision_reprobes_instead_of_returning_wrong_entry() {
     let (tokenizer, native) = waiting_fixture();
@@ -5348,9 +5250,8 @@ fn waiting_slot_collision_reprobes_instead_of_returning_wrong_entry() {
     let mut cache = native.thread_piece_cache().borrow_mut();
     let mask = cache.packed.slots() - 1;
 
-    // Find two distinct non-seeded pieces with the exact same home slot AND
-    // the exact same 7-bit tag in the 64-slot table (so even a tag-only check
-    // without key equality would return the wrong entry!).
+    // Two distinct non-seeded pieces with the same home slot and the same 7-bit tag in the
+    // 64-slot table (so a tag-only check without key equality would return the wrong entry).
     let mut by_slot_tag = FxHashMap::<(usize, u8), Vec<u8>>::default();
     let mut pair = None;
     for i in 0u32..50_000 {
@@ -5394,9 +5295,8 @@ fn waiting_slot_collision_reprobes_instead_of_returning_wrong_entry() {
     );
 }
 
-/// When `cache.packed` grows mid-batch (changing `mask`), earlier waiting
-/// pieces carry stale vacancies from the smaller table and must fall back
-/// through `VacancyState::Other` to re-probe the grown table accurately.
+/// When `cache.packed` grows mid-batch (changing `mask`), earlier waiting pieces carry stale
+/// vacancies from the smaller table and must fall back through `VacancyState::Other` to re-probe.
 #[test]
 fn waiting_batch_across_table_growth_reprobes_after_mask_change() {
     let (tokenizer, native) = waiting_fixture();
@@ -5451,9 +5351,8 @@ fn waiting_batch_across_table_growth_reprobes_after_mask_change() {
     );
 }
 
-/// [`run_fits`] must require an empty slot within eight slots on BOTH sides
-/// for its fast path: a run of [`PROBE_SLOTS`] - 1 taken slots on one side
-/// alone (with the opposite neighbor empty) must still be refused.
+/// [`run_fits`] must require an empty slot within eight slots on BOTH sides for its fast path: a
+/// run of [`PROBE_SLOTS`] - 1 taken slots on one side alone (opposite neighbor empty) is refused.
 #[test]
 fn run_fits_refuses_one_sided_full_run_when_other_side_is_empty() {
     let slots = 4_096;
@@ -5485,9 +5384,8 @@ fn run_fits_refuses_one_sided_full_run_when_other_side_is_empty() {
     assert!(run_fits(&left_full, mask, slot, PROBE_SLOTS));
 }
 
-/// The answers of one group that are not one id wait in the scratch list
-/// for the one pass, each with its own ids: a piece merged after the seed
-/// gave the two ids of a later hole is placed and learned with its own.
+/// Answers of one group that are not one id wait in the scratch list for the one pass, each with
+/// its own ids: a piece merged after the seed gave a later hole two ids is placed and learned.
 #[test]
 fn answers_of_several_ids_in_one_group_keep_their_own_ids() {
     let (tokenizer, native) = waiting_fixture();
@@ -5515,9 +5413,8 @@ fn answers_of_several_ids_in_one_group_keep_their_own_ids() {
     }
 }
 
-/// An answer of no id closes its hole, and the other pieces take their ids
-/// where they belong. No encoder that waits gives such an answer (its table
-/// has a token for every byte): here the merge table is taken away.
+/// An answer of no id closes its hole, and the other pieces take their own ids. No encoder that
+/// waits gives one (its table has a token for every byte), so the merge table is removed here.
 #[test]
 fn a_waiting_piece_with_no_id_has_its_hole_closed() {
     let (tokenizer, mut native) = waiting_fixture();
@@ -5536,9 +5433,8 @@ fn a_waiting_piece_with_no_id_has_its_hole_closed() {
     assert_eq!(ids, [7, id("a"), id("b"), 8, id("xy")]);
 }
 
-/// A thread at its share clears its table when it learns a piece. The
-/// pieces that still wait are answered all the same: each asks the table as
-/// it is at its own answer.
+/// A thread at its share clears its table when it learns a piece. The pieces that still wait are
+/// answered all the same: each asks the table as it is at its own answer.
 #[test]
 fn a_table_cleared_while_pieces_wait_answers_every_one_of_them() {
     let (tokenizer, native) = waiting_fixture();
@@ -5563,9 +5459,8 @@ fn a_table_cleared_while_pieces_wait_answers_every_one_of_them() {
     );
 }
 
-/// A miss far behind the last one stands alone: the seed answers it where
-/// it is met and nothing waits; a piece the seed does not hold is left to
-/// the slow call, with no hole. The miss close behind it waits.
+/// A miss far behind the last one stands alone: the seed answers it where met, nothing waits, and
+/// a piece the seed lacks is left to the slow call, with no hole. A miss close behind it waits.
 #[test]
 fn a_miss_that_stands_alone_is_answered_where_it_is_met() {
     let (tokenizer, native) = waiting_fixture();
@@ -5642,10 +5537,9 @@ fn as_many_pieces_as_are_answered_together_are_answered_at_the_last() {
     assert_eq!(ids, expected);
 }
 
-/// The waiting pieces are answered with no model at hand, so a miss waits
-/// only where the table merges every short piece. Where it lacks a byte's
-/// token, and where `ignore_merges` keeps the whole-piece lookup (a
-/// vocabulary with gaps in its ids), a miss close behind another takes no
+/// The waiting pieces are answered with no model at hand, so a miss waits only where the table
+/// merges every short piece. Where it lacks a byte's token, and where `ignore_merges` keeps the
+/// whole-piece lookup (a vocabulary with gaps in its ids), a miss close behind another takes no
 /// hole: it is left to the slow call, which has the model.
 #[test]
 fn a_miss_does_not_wait_where_a_short_piece_may_need_the_model() {
@@ -5680,9 +5574,8 @@ fn a_miss_does_not_wait_where_a_short_piece_may_need_the_model() {
     }
 }
 
-/// A young thread's close miss waits. A thread whose table has outgrown its
-/// reservation has its misses answered where they are met, however close
-/// together they come.
+/// A young thread's close miss waits. A thread whose table has outgrown its reservation has its
+/// misses answered where they are met, however close together they come.
 #[test]
 fn a_thread_whose_table_outgrew_its_reservation_does_not_wait() {
     let (tokenizer, native) = waiting_fixture();
@@ -5716,10 +5609,9 @@ fn a_thread_whose_table_outgrew_its_reservation_does_not_wait() {
     assert!(cache.waiting.is_empty());
 }
 
-/// A thread whose table is past [`ASK_AHEAD_SLOTS`] holds the pieces of a
-/// unit cut by blocks and answers them [`ASK_AHEAD`] at a time, in the
-/// order they were cut, also where the lean scan hands the rest of a unit
-/// over: new text and the same text read again take the library's ids.
+/// A thread whose table is past [`ASK_AHEAD_SLOTS`] holds the pieces of a unit cut by blocks and
+/// answers them [`ASK_AHEAD`] at a time, in the order they were cut, also where the lean scan
+/// hands the rest of a unit over: new text and the same text read again take the library's ids.
 #[test]
 fn a_table_past_the_near_caches_answers_held_pieces_in_the_order_cut() {
     let mut state = 0x4153_4B5F_4148_4541u64;
@@ -5774,10 +5666,9 @@ fn callers_join(native: &NativeEncoder, callers: usize) {
     native.callers.store(callers, Ordering::Relaxed);
 }
 
-/// A thread that has cleared its table asks what the threads have merged
-/// before it merges a piece: its miss waits however far behind the last
-/// one it falls, takes the learned ids and keeps the piece in its own
-/// table. A thread that has not cleared merges the piece and asks nothing.
+/// A thread that has cleared its table asks what the threads have merged before it merges a
+/// piece: its miss waits however far behind the last one, takes the learned ids and keeps the
+/// piece in its own table. A thread that has not cleared merges the piece and asks nothing.
 #[test]
 fn a_thread_that_has_cleared_takes_what_the_threads_have_merged() {
     let (tokenizer, native) = waiting_fixture();
@@ -5818,9 +5709,8 @@ fn a_thread_that_has_cleared_takes_what_the_threads_have_merged() {
     assert_eq!(cache.asked, 1);
     assert_eq!(cache.of_use, 1);
 
-    // Next batch after the clear (`answered_clears == clears`): reaches the
-    // learned table through `VacancyState::Empty` -> seed miss -> `fresh_vacancy`
-    // without re-probing `cache.packed`.
+    // Next batch after the clear (`answered_clears == clears`): reaches the learned table through
+    // `VacancyState::Empty` -> seed miss -> `fresh_vacancy`, without re-probing `cache.packed`.
     let hit_key = ShortPieceKey::of(b"xqz").expect("hit key");
     let miss_key = ShortPieceKey::of(b"ba").expect("miss key");
     native.learned_pieces().learn(hit_key, &[8, 9]);
@@ -5889,12 +5779,10 @@ fn a_thread_that_has_cleared_tells_what_it_merges() {
     assert_eq!(told(b"xy"), None);
 }
 
-/// A thread keeps its whole share while fewer than `LEARNED_FROM_THREADS`
-/// threads call and a quarter of it from then on, whether it has cleared
-/// or not; only a thread that has cleared shares what it merges.
-/// The learned table is made at the first ask, for twice what the threads
-/// that have encoded by then keep themselves, and threads that join later
-/// share it as it was made.
+/// A thread keeps its whole share while fewer than `LEARNED_FROM_THREADS` threads call and a
+/// quarter of it from then on, whether it has cleared or not; only a thread that has cleared
+/// shares what it merges. The learned table is made at the first ask, for twice what the threads
+/// that have encoded by then keep themselves; threads that join later share it as it was made.
 #[test]
 fn a_thread_keeps_a_quarter_of_its_share_once_enough_threads_call() {
     let (_, native) = waiting_fixture();
@@ -5936,12 +5824,10 @@ fn a_thread_keeps_a_quarter_of_its_share_once_enough_threads_call() {
     );
 }
 
-/// Only a miss that waits asks the learned table. The sentencepiece path
-/// waits by its own rule on a far seed with `misses_wait` off, so its threads
-/// do not share; a byte-level table that lacks a byte's token does not wait.
-/// However many threads call, each keeps its whole share, one that has
-/// cleared merges for itself and encodes as it did, and no learned table is
-/// made.
+/// Only a miss that waits asks the learned table. The sentencepiece path waits by its own rule on
+/// a far seed with `misses_wait` off, so its threads do not share; a byte-level table that lacks
+/// a byte's token does not wait. However many threads call, each keeps its whole share, one that
+/// has cleared merges for itself and encodes as it did, and no learned table is made.
 #[test]
 fn a_thread_keeps_its_whole_share_where_no_miss_asks_the_learned_table() {
     let mut state = 0x5EED_5EED_5EED_5EEDu64;
@@ -5985,12 +5871,10 @@ fn a_thread_keeps_its_whole_share_where_no_miss_asks_the_learned_table() {
     }
 }
 
-/// A long text has the thread's table read back only when the one before
-/// it started longer ago than that one is given to encode, and within the
-/// band: not the first, not one that follows at once, not one after a rest.
-/// A long text is noted for the next one only while more threads are
-/// inside a long text than there are processors, and it leaves the count
-/// when it returns.
+/// A long text has the thread's table read back only when the one before it started longer ago
+/// than that one is given to encode, and within the band: not the first, not one that follows at
+/// once, not one after a rest. A long text is noted for the next one only while more threads are
+/// inside a long text than there are processors, and it leaves the count when it returns.
 #[test]
 fn a_long_text_reads_the_table_back_after_a_lost_processor() {
     let mut cache = PieceCache::with_share(1);
@@ -6019,12 +5903,11 @@ fn a_long_text_reads_the_table_back_after_a_lost_processor() {
     }
 }
 
-/// Threads that share at one time encode as a young thread does: sixteen
-/// threads encode the same texts of many distinct pieces through a learned
-/// table small enough that every part of it fills and is set down while
-/// they read it and write to it. Each clears before every text, and a text
-/// holds fewer pieces than the asks a thread judges (`ASKS_JUDGED`), so no
-/// thread rests and each tells the table all it merges.
+/// Threads that share at one time encode as a young thread does: sixteen threads encode the same
+/// texts of many distinct pieces through a learned table small enough that every part of it fills
+/// and is set down while they read and write it. Each clears before every text, and a text holds
+/// fewer pieces than the asks a thread judges (`ASKS_JUDGED`), so no thread rests and each tells
+/// the table all it merges.
 #[test]
 fn threads_that_share_at_one_time_encode_as_a_young_thread_does() {
     let mut state = 0xDEAD_BEEF_CAFE_F00Du64;
@@ -6080,9 +5963,8 @@ fn threads_that_share_at_one_time_encode_as_a_young_thread_does() {
     assert!((0..2_000).all(set_down), "every part was set down");
 }
 
-/// The ids of a text do not depend on who merged its pieces: a thread that
-/// has cleared encodes it as it did before, the first time, when it tells
-/// the learned table what it merges, and the second, when it is told.
+/// The ids of a text do not depend on who merged its pieces: a thread that has cleared encodes it
+/// as before, the first time (telling the learned table what it merges), the second (told).
 #[test]
 fn a_thread_that_has_cleared_encodes_as_it_did_before() {
     let mut state = 0xDEAD_BEEF_CAFE_F00Du64;
@@ -6113,10 +5995,9 @@ fn a_thread_that_has_cleared_encodes_as_it_did_before() {
     }
 }
 
-/// A thread the learned table does not answer rests, though the table takes
-/// what the thread tells it: after the asks it judges it shares no more and
-/// encodes as a young thread does; it asks again once it has merged
-/// `ASKS_RESTED` pieces by itself, and at once after a clear.
+/// A thread the learned table does not answer rests, though the table takes what the thread tells
+/// it: after the asks it judges it shares no more and encodes as a young thread does; it asks
+/// again once it has merged `ASKS_RESTED` pieces by itself, and at once after a clear.
 #[test]
 fn a_thread_the_learned_table_does_not_answer_rests_and_asks_again() {
     let mut state = 0xDEAD_BEEF_CAFE_F00Du64;
@@ -6157,9 +6038,8 @@ fn a_thread_the_learned_table_does_not_answer_rests_and_asks_again() {
     assert!(native.piece_cache_for_call().shares, "a clear ends a rest");
 }
 
-/// A thread rests where the learned table answers under one ask in two, and
-/// not where it answers more: of words the table holds and words nobody has
-/// merged, one held in three rests the thread and two in three do not.
+/// A thread rests where the learned table answers under one ask in two, not where it answers
+/// more: of held words and new ones, one held in three rests it, two in three do not.
 #[test]
 fn a_thread_rests_where_the_learned_table_answers_under_one_ask_in_two() {
     let mut state = 0xDEAD_BEEF_CAFE_F00Du64;
@@ -6188,9 +6068,8 @@ fn a_thread_rests_where_the_learned_table_answers_under_one_ask_in_two() {
         let share = cache.share;
         cache.clear_short(share);
     };
-    // The table holds the words from 20,000 on: a thread that clears before
-    // it has asked `ASKS_JUDGED` times judges nothing and tells all it
-    // merges.
+    // The table holds the words from 20,000 on: a thread that clears before it has asked
+    // `ASKS_JUDGED` times judges nothing and tells all it merges.
     for from in (20_000..20_000 + 3 * ASKS_JUDGED).step_by(ASKS_JUDGED as usize / 2) {
         clear();
         encode(
@@ -6207,11 +6086,9 @@ fn a_thread_rests_where_the_learned_table_answers_under_one_ask_in_two() {
     assert!(!native.piece_cache_for_call().shares, "one ask in three");
 }
 
-/// The threads of a pool, which encode the cuts of a caller's long text, do
-/// not count toward `LEARNED_FROM_THREADS`: behind one caller a pool of any
-/// width leaves the encoder as it was, the whole share and nothing shared.
-/// The eighth thread that calls turns the rule on, for the threads of the
-/// pool too.
+/// Pool threads encoding a caller's cuts are not counted toward `LEARNED_FROM_THREADS`: behind one
+/// caller any pool width leaves the encoder as it was, the whole share and nothing shared. The
+/// eighth calling thread turns the rule on, for the pool's threads too.
 #[test]
 fn the_threads_of_a_pool_do_not_count_as_callers() {
     let (tokenizer, native) = waiting_fixture();
@@ -6270,11 +6147,8 @@ fn the_threads_of_a_pool_do_not_count_as_callers() {
         .all(|share| *share == quarter));
 }
 
-/// Nor is a caller counted whose every text is long enough to be cut for
-/// the pool: the pool's threads take the piece caches and the caller takes
-/// none. Eight such callers at one time leave the encoder as it was: no
-/// caller is counted, no learned table is made, and each of them gets the
-/// ids one thread gets.
+/// Nor is a caller counted whose every text is cut for the pool (the pool's threads take the piece
+/// caches): eight at once leave the encoder as it was, each getting one thread's ids.
 #[test]
 fn callers_of_long_texts_alone_are_not_counted() {
     let (tokenizer, native) = waiting_fixture();
@@ -6354,9 +6228,9 @@ fn piece_caches_stay_within_their_bound_across_threads() {
     let mut native = seeded(&tokenizer);
     let model = tokenizer.get_model();
     let threads = 24u32;
-    // The encoder counts 4,096 threads already, as a gateway with many
-    // runtime and blocking threads would: each thread's share is a thousand
-    // pieces, which its 15,000 distinct words exceed many times over.
+    // The encoder counts 4,096 threads already, as a gateway with many runtime and blocking threads
+    // would: each share is a thousand pieces, which the 15,000 distinct words exceed many times
+    // over.
     let counted = 4_096;
     native.threads.store(counted, Ordering::Relaxed);
     let barrier = std::sync::Barrier::new(threads as usize);
@@ -6414,10 +6288,8 @@ fn piece_caches_stay_within_their_bound_across_threads() {
     );
 }
 
-/// A thread's packed table starts with the fewest slots, grows with the
-/// distinct pieces the thread meets up to its share, and is cut back to the
-/// slots of a smaller share (threads joined since it grew) when it is
-/// cleared.
+/// A packed table starts with the fewest slots, grows with the distinct pieces met up to its share,
+/// and is cut back to the slots of a smaller share (threads joined since it grew) when cleared.
 #[test]
 fn a_threads_packed_table_grows_with_use_and_follows_a_fallen_share() {
     let mut state = 0xDEAD_BEEF_CAFE_F00Du64;
@@ -6443,9 +6315,8 @@ fn a_threads_packed_table_grows_with_use_and_follows_a_fallen_share() {
     let (slots, len) = packed(&mut native);
     assert_eq!(slots, MIN_SLOTS, "a short prompt grows nothing");
     assert!(len <= 4, "{len}");
-    // More distinct pieces than the bound of 16,384 the cache had (a text of
-    // 32k tokens cleared it on every pass), fewer than the share: the table
-    // grows to the slots they take and keeps every one of them.
+    // More distinct pieces than 16,384 (the cache's old bound, which a 32k-token text cleared on
+    // every pass), fewer than the share: the table grows to the slots they take and keeps them all.
     let text: String = (0..20_000).map(|i| format!(" {}", word(i))).collect();
     native
         .encode_with(Some(model), &text, false, false)
@@ -6471,11 +6342,9 @@ fn a_threads_packed_table_grows_with_use_and_follows_a_fallen_share() {
     assert_eq!(native.encode(Some(model), "a few words", false), Ok(short));
 }
 
-/// At the full share a thread counts its packed table by its slots, apart
-/// from its wide table and its map: it keeps a share of packed pieces and
-/// one more, at the start of a call and when it learns the next. Under a
-/// share cut for more threads the one count over the three tiers clears
-/// them, as it did.
+/// At the full share a thread counts its packed table by its slots, apart from its wide table and
+/// its map: it keeps a share of packed pieces and one more, at a call's start and when it learns
+/// the next. Under a smaller share one count over the three tiers clears them.
 #[test]
 fn a_thread_at_the_full_share_counts_its_packed_table_by_its_slots() {
     let mut state = 0xDEAD_BEEF_CAFE_F00Du64;
@@ -6524,10 +6393,8 @@ fn a_thread_reads_the_merge_table_at_its_second_call_or_before_a_long_first_text
     assert_eq!(on_a_new_thread, 0, "a long first text has the read first");
 }
 
-/// A load's rehearsal encodes on a cache of its own (the loading thread,
-/// which may never encode, counts toward no thread's share), and its read
-/// of the merge table stands in for the loading thread's own while it is
-/// fresh, and for no other thread's.
+/// A load's rehearsal uses its own cache (the loading thread may never encode, so counts toward no
+/// share); its merge-table read stands in for the loading thread's while fresh, for no other's.
 #[test]
 fn a_rehearsal_reads_for_the_loading_thread_and_makes_no_cache_of_it() {
     let mut state = 0xDEAD_BEEF_CAFE_F00Du64;
@@ -6664,11 +6531,9 @@ fn a_thread_whose_packed_table_outgrew_its_share_cuts_it_back_at_its_next_encode
     );
 }
 
-/// A thread's map of the 16-to-64-byte pieces grown for an earlier share
-/// keeps its buckets through a clear at the bound (the map's own clear
-/// keeps the allocation); once the share fell below half its capacity
-/// (threads joined) the thread's next encode call makes the map anew for
-/// the share, entries within it or not.
+/// A map of 16-to-64-byte pieces grown for an earlier share keeps its buckets through a clear at
+/// the bound (the map's own clear keeps the allocation); once the share fell below half its
+/// capacity (threads joined) the next encode makes it anew, entries within it or not.
 #[test]
 fn a_thread_whose_map_outgrew_its_share_remakes_it_at_its_next_encode() {
     let mut state = 0xCAFE_F00D_BEEF_DEADu64;
@@ -6733,9 +6598,9 @@ fn a_thread_whose_map_outgrew_its_share_remakes_it_at_its_next_encode() {
     assert!(kept <= 2 * share, "{kept} for a share of {share}");
 }
 
-/// `len` letters, distinct for distinct `i`: one piece of `len` bytes
-/// under the byte-level split (letters only, no space). The padding is
-/// a letter `word` never uses, so no two differ only in where it starts.
+/// `len` letters, distinct for distinct `i`: one piece of `len` bytes under the byte-level split
+/// (letters only, no space). The padding is a letter `word` never uses, so no two differ only in
+/// where it starts.
 fn letters(len: usize, i: u32) -> String {
     let mut text = word(i);
     while text.len() < len {
@@ -6763,9 +6628,8 @@ fn long_lines(pieces: u32) -> String {
         .collect()
 }
 
-/// A piece of 16 to 32 bytes is kept in the wide table when its ids fit an
-/// entry and in the map when they do not: every first sight stores the piece
-/// in one of the two, and a second encode reads the same ids.
+/// A piece of 16 to 32 bytes is stored in the wide table when its ids fit an entry, else in the
+/// map; every first sight stores it in one of the two, and a second encode reads the same ids.
 #[test]
 fn pieces_of_sixteen_to_thirty_two_bytes_are_kept_by_their_id_count() {
     // A model whose merges build `abcdefgh` whole: a piece of that word
@@ -6818,10 +6682,8 @@ fn pieces_of_sixteen_to_thirty_two_bytes_are_kept_by_their_id_count() {
     );
 }
 
-/// A thread's wide table grown for an earlier share keeps its slots through
-/// the clear of a share they still serve and gives them back at the
-/// thread's next encode once the share takes fewer (threads joined), as its
-/// packed table is cut back and its map made anew.
+/// A wide table keeps its slots through the clear of a share they still serve; once the share takes
+/// fewer (threads joined) the next encode gives them back, as the packed table and the map do.
 #[test]
 fn a_thread_whose_wide_table_outgrew_its_share_gives_it_back_at_its_next_encode() {
     let mut state = 0xFACE_B00C_0DD5_EED5u64;
@@ -6888,10 +6750,9 @@ fn a_thread_whose_wide_table_outgrew_its_share_gives_it_back_at_its_next_encode(
     assert_eq!(slots(&mut native), 0);
 }
 
-/// A thread at a steady share keeps its pieces from one encode to the next
-/// while its wide table grows: the table stops at the share's slots, so the
-/// next call finds nothing to cut back (a table grown by four past them had
-/// every count-bounded tier cleared at each call).
+/// A thread at a steady share keeps its pieces between encodes while its wide table grows: the
+/// table stops at the share's slots, so the next call has nothing to cut back (growth by four past
+/// them cleared every count-bounded tier each call).
 #[test]
 fn a_wide_table_grows_within_the_share_and_keeps_the_threads_pieces() {
     let mut state = 0x5EED_0F5E_A7ED_CAFEu64;
@@ -7015,12 +6876,10 @@ fn long_pieces_stay_within_their_byte_share() {
     assert!(!cache.long.is_empty());
 }
 
-/// A thread's long tier holds a text whose long pieces take more than
-/// 2 MiB, the bound before `LONG_PIECE_BYTES_CAPACITY` grew, and less than
-/// the 8 MiB it is now: one pass keeps every piece, and a second pass
-/// finds each in the cache, so it adds nothing (a long piece that misses
-/// is added to `long_bytes` when it is kept). The sizes are written out
-/// here, where the other tests of the tier take theirs from the constants.
+/// A text of long pieces over 2 MiB (the tier's bound before `LONG_PIECE_BYTES_CAPACITY` grew) and
+/// under that capacity, 8 MiB, is cached whole: one pass keeps every piece, a second finds each and
+/// adds nothing to `long_bytes` (a missed piece is added when kept). Sizes are written out here,
+/// not taken from the constants as in the other tier tests.
 #[test]
 fn a_text_of_two_to_eight_mebibytes_of_long_pieces_is_cached_whole() {
     let mut state = 0x6B6B_8A8A_A9A9_C8C8u64;
@@ -7055,10 +6914,9 @@ fn a_text_of_two_to_eight_mebibytes_of_long_pieces_is_cached_whole() {
     assert_eq!(long(&native), (entries, bytes), "a long piece missed");
 }
 
-/// The two bounds of the long tier, by their constants: a thread's share is
-/// `LONG_PIECE_BYTES_CAPACITY` while the total holds that for every thread
-/// that encodes, and more threads share `LONG_PIECE_BYTES_TOTAL`, all of it
-/// and never more among them.
+/// The long tier's bounds: a thread's share is `LONG_PIECE_BYTES_CAPACITY` while the total covers
+/// it for every encoding thread; more threads share `LONG_PIECE_BYTES_TOTAL`, all of it, never
+/// more.
 #[test]
 fn the_long_share_is_a_threads_bound_until_the_threads_share_the_total() {
     let mut state = 0x4F4F_6E6E_8D8D_ACACu64;
@@ -7178,11 +7036,10 @@ fn a_thread_whose_long_tier_outgrew_its_share_makes_it_anew_at_its_next_encode()
     );
 }
 
-/// A long tier made anew for a smaller share keeps what the calls after
-/// it add: the check at a call's start counts the entries and the empty
-/// slots, and a clear in place would have kept a map grown under the wider
-/// share to just under the bound, over it again with its first entries
-/// back and emptied at every call.
+/// A long tier made anew for a smaller share keeps what later calls add: the check at a call's
+/// start counts the entries and the empty slots, since a clear in place would leave a map grown
+/// under the wider share just under the bound, over it again with its first entries back, and
+/// emptied at every call.
 #[test]
 fn a_long_tier_made_anew_for_a_smaller_share_keeps_what_the_next_calls_add() {
     let mut state = 0x2E2E_4D4D_6C6C_8B8Bu64;
@@ -7612,14 +7469,11 @@ fn the_ideograph_run_is_exact_at_its_utf8_edges() {
 
 #[test]
 fn the_ideograph_range_is_settled_by_the_crates_own_tables() {
-    // Every code point of U+4000..=U+9FFF, read from the tables the native
-    // path normalizes with: combining class 0, no canonical and no
-    // compatibility decomposition, the quick check's Yes (so not the second
-    // element of any composition: those are the quick check's Maybe, by its
-    // definition), and no composition with any possible second element
-    // after it. The candidate second elements are every code point the
-    // quick check calls Maybe; three known compositions outside the range
-    // show the walk sees them; the counts are asserted at the end.
+    // Every code point of U+4000..=U+9FFF, read from the tables the native path normalizes with:
+    // combining class 0, no canonical or compatibility decomposition, the quick check's Yes (so not
+    // the second element of any composition, which is Maybe), and no composition with any possible
+    // second element after it. Second-element candidates are every code point the quick check calls
+    // Maybe; three known compositions outside the range show the walk sees them.
     use unicode_normalization_alignments::char::{
         canonical_combining_class, compose, decompose_canonical, decompose_compatible,
     };
@@ -7696,10 +7550,9 @@ fn an_ascii_free_line_splits_into_its_pieces_in_one_pass() {
     assert_eq!(checked_run("x".as_bytes()), 0);
 }
 
-/// A tiktoken vocabulary over the pool: the 256 bytes and `merges` tokens
-/// learnt from a corpus by the byte-pair rule (the most frequent adjacent
-/// pair inside a word becomes the next token), the byte tokens ranked
-/// first or, as in a file whose byte tokens are not its first lines, last.
+/// A tiktoken vocabulary over the pool: the 256 bytes and `merges` tokens learnt from a corpus by
+/// the byte-pair rule (the most frequent adjacent pair inside a word becomes the next token), the
+/// byte tokens ranked first or, as in a file whose byte tokens are not its first lines, last.
 fn tiktoken_ranks(state: &mut u64, merges: usize, bytes_last: bool) -> FxHashMap<Vec<u8>, u32> {
     tiktoken_ranks_of(&random_text(state, 6000, &[]), merges, bytes_last)
 }
@@ -7757,12 +7610,8 @@ fn tiktoken_ranks_of(corpus: &str, merges: usize, bytes_last: bool) -> FxHashMap
     ranks
 }
 
-/// A tiktoken vocabulary rides the direct path as the file's own encoder
-/// encodes it: the Kimi template with the byte tokens first and last, and
-/// the cl100k template; special tokens cut out of the raw text (`encode`)
-/// or read as text (`encode_plain`); random text of every pool character
-/// with the specials sprinkled in, short, and long enough for the thread
-/// pool; against `tiktoken_rs::CoreBPE` over the same ranks.
+/// Matches `tiktoken_rs::CoreBPE` on the same ranks: Kimi (bytes first or last) and cl100k;
+/// specials cut out (`encode`) or as text (`encode_plain`); random pool text, short and pool-sized.
 #[test]
 fn a_tiktoken_vocabulary_encodes_on_the_direct_path_as_its_own_encoder_does() {
     const SPECIALS: [&str; 4] = ["[BOS]", "[EOS]", "<|open|>", "<|reserved_token_1|>"];
@@ -7810,21 +7659,15 @@ fn a_tiktoken_vocabulary_encodes_on_the_direct_path_as_its_own_encoder_does() {
     }
 }
 
-/// The Kimi template on the direct path cuts shaped text as the file's own
-/// encoder does. The direct path reads the template's matches by the scanner
-/// of the cased template behind its opening run; the file's encoder runs the
-/// pattern itself. The vocabulary is learnt from text of the same parts, so
-/// tokens span the edges the template cuts at (an ideograph and the letter,
-/// the digit or the mark beside it, a radical and the punctuation beside
-/// it): a piece cut elsewhere merges to other ids. The parts are every class
-/// the template tells apart: ideographs of the plane and above it, the Han
-/// characters that are no letters (iteration marks, numerals, radicals),
-/// kana and CJK punctuation, letter runs of every case structure with
-/// marks, digits, white space and line ends, punctuation, the clitics in
-/// both cases, and those side by side, with the special tokens among them,
-/// whole and cut. One text in sixteen is encoded again cut at every
-/// character, from the start and to the end, and one is long enough for
-/// the thread pool.
+/// The Kimi template on the direct path cuts shaped text as the file's own encoder does: the direct
+/// path reads the template's matches by the cased-template scanner behind its opening run; the
+/// file's encoder runs the pattern itself. The vocabulary is learnt from text of the same parts, so
+/// tokens span the edges the template cuts at: a piece cut elsewhere merges to other ids. Parts:
+/// every class the template tells apart (ideographs of the plane and above, Han characters that are
+/// no letters, kana and CJK punctuation, letter runs of every case structure with marks, digits,
+/// white space and line ends, punctuation, clitics in both cases, side by side), with special
+/// tokens among them, whole and cut. One text in sixteen is encoded again cut at every character,
+/// from the start and to the end; one is long enough for the thread pool.
 #[test]
 fn the_kimi_template_encodes_shaped_text_as_the_files_own_encoder_does() {
     const SPECIALS: [&str; 4] = ["[BOS]", "[EOS]", "<|im_end|>", "<|reserved_token_1|>"];
@@ -7914,13 +7757,11 @@ const BYTE_FALLBACK_CHARS: &[char] = &['😀', '👍', '\u{1F3FD}', 'Ω', 'ǅ', 
 /// one after normalization.
 const SENTENCEPIECE_ADDED: &[(&str, bool)] = &[("<think>", false), ("[note]", true)];
 
-/// A sentencepiece-style BPE with byte fallback: `<unk>`, the sentinels,
-/// the 256 byte tokens, the word marker, one token per other character of
-/// the pool but [`BYTE_FALLBACK_CHARS`], and merges for the pairs of a
-/// corpus of pool text with its spaces as markers (as a trainer leaves
-/// them), so pieces merge and the marker merges with the words it starts;
-/// one merge joins a word to the marker after it, so a token spans a word
-/// boundary.
+/// A sentencepiece-style BPE with byte fallback: `<unk>`, the sentinels, the 256 byte tokens,
+/// the word marker, one token per other pool character but [`BYTE_FALLBACK_CHARS`], and merges
+/// for the pairs of a pool-text corpus with its spaces as markers (as a trainer leaves them), so
+/// the marker merges with the words it starts. One merge joins a word to the marker after it, so
+/// a token spans a word boundary.
 fn sentencepiece_model(state: &mut u64) -> BPE {
     sentencepiece_model_with(state, true)
 }
@@ -8086,9 +7927,8 @@ fn sentencepiece_shapes() -> Vec<SentencepieceShape> {
             bos: true,
             tab_byte_token: true,
         },
-        // The `Replace` shape over a vocabulary without the tab's byte
-        // token: the tab is a token of its own, so the fallback never
-        // spells its byte.
+        // The `Replace` shape over a vocabulary without the tab's byte token: the tab is a token of
+        // its own, so the fallback never spells its byte.
         SentencepieceShape {
             name: "replace-without-the-tab-byte-token",
             replace: true,
@@ -8157,9 +7997,8 @@ fn sentencepiece_tokenizer(shape: &SentencepieceShape, state: &mut u64) -> HfTok
         .add_special_tokens([
             AddedToken::from("<s>", true),
             AddedToken::from("</s>", true),
-            // A sentinel that takes the whitespace on both sides, raw (so
-            // it stays native on every shape): the sweeps match it after a
-            // space and before one, and place the marker after it.
+            // A sentinel that takes the whitespace on both sides, raw (so it stays native on every
+            // shape): the sweeps match it after and before a space, and place the marker after it.
             AddedToken::from("<|strip|>", true)
                 .lstrip(true)
                 .rstrip(true),
@@ -8288,9 +8127,9 @@ fn ids_match_tokenizers_on_random_text_for_every_sentencepiece_shape() {
     }
 }
 
-/// A sentencepiece miss of a young thread close behind another waits only on
-/// a far seed (`NEAR_SEED_SLOTS`): there it takes a hole and is answered from
-/// its character symbols; on the near seed it is answered where it is met.
+/// A young thread's sentencepiece miss close behind another waits only on a far seed
+/// (`NEAR_SEED_SLOTS`): it takes a hole and is answered from its character symbols; on the near
+/// seed it is answered where it is met.
 #[test]
 fn a_sentencepiece_miss_waits_only_on_a_far_seed() {
     let mut state = 0x5EA7_ED0F_A125_EED5u64;
@@ -8419,9 +8258,8 @@ fn plain_segments_match_tokenizers_without_its_added_vocabulary_for_every_senten
     }
 }
 
-/// A long text of a sentencepiece shape encodes the same on the pool as in
-/// one piece: the chunks after the first get no word marker under any
-/// scheme, and the cuts between them cross no merge.
+/// A long text of a sentencepiece shape encodes the same on the pool as in one piece: the chunks
+/// after the first get no word marker under any scheme, and the cuts between them cross no merge.
 #[test]
 fn a_long_sentencepiece_text_encodes_the_same_on_the_pool_as_in_one_piece() {
     let mut state = 0x1017_5EED_C0FF_EE00u64;
@@ -8455,9 +8293,8 @@ fn a_long_sentencepiece_text_encodes_the_same_on_the_pool_as_in_one_piece() {
     }
 }
 
-/// The walk tests the pairs of a text 64 at a time: under every alignment
-/// of the text to those blocks the pieces end at its cuts, the cut between
-/// the last pair of a block and the first of the next too.
+/// The walk tests the pairs of a text 64 at a time: under every alignment of the text to those
+/// blocks the pieces end at its cuts, the cut between a block's last pair and the next's first too.
 #[test]
 fn the_sentencepiece_pieces_end_at_every_cut_under_each_alignment_to_a_block() {
     let mut state = 0x0B10_C5EA_4064_5EEDu64;
@@ -8499,14 +8336,10 @@ fn assert_the_raw_merge_is_the_models(model: &ModelWrapper, chars: &CharSymbols,
     assert_eq!(formed_ids, expected, "formed {formed:?}");
 }
 
-/// A piece the sentencepiece path merges is read from its raw text, a space
-/// as the word marker: its ids are those the model gives its text in the
-/// vocabulary's form, and those `CharSymbols::merge` gives that text, over
-/// fixed pieces (an empty one, spaces alone, a marker of its own, a tab and
-/// a newline beside a space, and four spaces that are not U+0020, which stay
-/// themselves) and random pieces, every third led by a marker. The random
-/// pieces are checked to hold spaces, tabs, newlines and characters that
-/// fall back to their bytes.
+/// A piece the sentencepiece path merges is read from its raw text, a space as the word marker:
+/// its ids are those the model gives its text in the vocabulary's form, and those
+/// `CharSymbols::merge` gives, over fixed pieces (four spaces that are not U+0020 stay themselves)
+/// and random ones.
 #[test]
 fn a_raw_piece_merges_to_the_ids_of_its_text_in_the_vocabularys_form() {
     let mut state = 0x5EED_0FA5_FACE_0001u64;
@@ -8548,13 +8381,11 @@ fn a_raw_piece_merges_to_the_ids_of_its_text_in_the_vocabularys_form() {
     );
 }
 
-/// The raw merge agrees with the model on byte-fallback vocabularies a file
-/// may hold though no trainer writes them, each built in memory: one with no
-/// token for the bare marker (the marker falls back to its bytes), one with
-/// a space token and tokens that hold a space (no space reaches the merge),
-/// one with holes in its ids and an id past its length, and one whose
-/// character `q` shares its id with `\u{e9}`. The alias is on a token no
-/// merge takes; an alias on a merge's token is not covered here.
+/// The raw merge agrees with the model on byte-fallback vocabularies a file may hold though no
+/// trainer writes them: no token for the bare marker (it falls back to its bytes); a space token
+/// and tokens holding a space (no space reaches the merge); holes in the ids and an id past the
+/// length; `q` sharing the id of `\u{e9}`. The alias is on a token no merge takes; an alias on a
+/// merge's token is not covered here.
 #[test]
 fn a_raw_piece_merges_as_the_model_does_over_hostile_vocabularies() {
     let hostile = |marker: bool, spaced: bool, stride: u32, aliases: bool| {
@@ -8709,13 +8540,11 @@ fn a_tiktoken_vocabulary_outside_the_path_declines() {
     assert!(NativeEncoder::from_ranks(&ranks, KIMI_K2_PATTERN, &[]).is_ok());
 }
 
-/// The texts of the fixture tree the repository's fixture tests read, when
-/// `BELLWETHER_FIXTURES` names an unpacked one: the reference text of every
-/// render and parse case (`<model>/render/*.jsonl`, `<model>/parse/*.jsonl`).
-/// Empty without the variable, so the tests that read them hold the scanners
-/// against the fuzz inputs alone; with it, a tree that cannot be read, a line
-/// that is not a JSON case or a tree without texts fails the test instead of
-/// passing it on the fuzz inputs alone.
+/// The texts of the fixture tree, when `BELLWETHER_FIXTURES` names an unpacked one: the reference
+/// text of every render and parse case (`<model>/render/*.jsonl`, `<model>/parse/*.jsonl`). Empty
+/// without the variable, so the scanners are held against the fuzz inputs alone; with it, a tree
+/// that cannot be read, a line that is not a JSON case or a tree without texts fails the test
+/// instead of passing it on the fuzz inputs alone.
 fn fixture_texts() -> Vec<String> {
     let Ok(root) = std::env::var("BELLWETHER_FIXTURES") else {
         return Vec::new();
@@ -8817,8 +8646,7 @@ fn fuzz_text(state: &mut u64, fixtures: &[String]) -> String {
     }
 }
 
-/// The pieces of `stages` applied in turn by their match ranges, as byte
-/// ranges: the walk the encoder made before the scanners.
+/// The pieces of `stages` applied in turn by their match ranges, as byte ranges.
 pub(super) fn staged(stages: &[Stage], text: &str) -> Vec<(usize, usize)> {
     fn walk(stages: &[Stage], text: &str, offset: usize, out: &mut Vec<(usize, usize)>) {
         if text.is_empty() {
@@ -8917,11 +8745,10 @@ fn scanner_differential(patterns: &[&str]) {
         for _ in 0..rounds {
             let text = fuzz_text(&mut state, &fixtures);
             check(&text);
-            // Nearly every fuzz text holds a character beyond ASCII, so the
-            // all-ASCII walk gets texts of its own: the text's ASCII
-            // characters, and those with each one repeated up to twelve
-            // times, which makes letter runs and space runs longer than the
-            // eight bytes the lean scan tests in line.
+            // Nearly every fuzz text holds a character beyond ASCII, so the all-ASCII walk gets
+            // texts of its own: the text's ASCII characters, and those with each one repeated up to
+            // twelve times, which makes letter runs and space runs longer than the eight bytes the
+            // lean scan tests in line.
             let ascii: String = text.chars().filter(char::is_ascii).collect();
             check(&ascii);
             let runs: String = ascii
@@ -8973,13 +8800,11 @@ fn the_byte_level_scanner_cuts_the_fixture_and_fuzz_texts_as_its_program_does() 
     }
 }
 
-/// The walk cuts a pipeline that holds the byte-level split, which it
-/// matches by the scanner, as the same stages cut it by their programs: the
-/// same final pieces on every fixture text and fuzz input, and the same
-/// pieces over the image where stages follow the map. Two pipelines hold a
-/// split of the same form whose classes leave characters to no alternative,
-/// its matches kept and removed: there the walk owes the text between two
-/// matches and after the last.
+/// The walk cuts a pipeline that holds the byte-level split, which it matches by the scanner, as
+/// the same stages cut it by their programs: the same final pieces on every fixture text and fuzz
+/// input, and over the image where stages follow the map. Two pipelines hold a split of the same
+/// form whose classes leave characters to no alternative, its matches kept and removed: there the
+/// walk owes the text between two matches and after the last.
 #[test]
 fn the_walk_with_the_byte_level_scanner_cuts_as_the_stage_programs_do() {
     const HOLES: &str = "ab|ac|[ab]?[bc]+|[cd]?[de]+|[ef]?[fg]+|[gh]+(?![hi])|[hi]+";
@@ -9101,11 +8926,9 @@ fn the_chain_scanner_cuts_the_fixture_and_fuzz_texts_as_its_stage_programs_do() 
 
 #[test]
 fn a_tab_without_its_byte_token_encodes_as_the_library_does() {
-    // The byte-fallback shape whose vocabulary lacks the tab's byte token:
-    // the tab is a token of its own, so a tab anywhere (alone, in runs,
-    // beside words, spaces, characters that fall back to their bytes and
-    // added tokens) encodes to the same ids, serial and pooled, and a long
-    // text as one unit.
+    // The byte-fallback shape whose vocabulary lacks the tab's byte token (the tab is a token of
+    // its own): a tab anywhere, among words, spaces, characters that fall back to bytes and added
+    // tokens, encodes to the reference's ids serial and pooled, a long text too.
     let mut state = 0x7AB0_09B1_0000_0007u64;
     let shape = sentencepiece_shapes()
         .into_iter()
@@ -9168,9 +8991,8 @@ fn sentencepiece_shapes_outside_the_path_are_declined() {
         "a byte-fallback vocabulary with a normalizer other than Replace(space, marker), alone \
          or after Prepend(marker), or none"
     );
-    // The Replace in a Sequence with another step: the one-step sequence and
-    // the Prepend of the marker before the Replace are the sequences the
-    // path takes; another step, another prepended text or the two steps in
+    // The Replace in a Sequence with another step: the one-step sequence and the Prepend of the
+    // marker before the Replace are taken; another step, another prepended text or the two steps in
     // the other order are not.
     let replace =
         || NormalizerWrapper::from(Replace::new(" ", "\u{2581}").expect("a Replace normalizer"));
@@ -9391,10 +9213,9 @@ fn sentencepiece_shapes_outside_the_path_are_declined() {
     }
 }
 
-/// A piece no vocabulary token cuts can be the whole text: the thread's
-/// scratch list of initial symbols grows to it for the merge and is handed
-/// back afterwards, so a thread keeps `MERGE_SCRATCH_SYMBOLS` of scratch,
-/// not the longest piece it ever met.
+/// A piece no vocabulary token cuts can be the whole text: the thread's scratch list of initial
+/// symbols grows to it for the merge and is handed back, so a thread keeps `MERGE_SCRATCH_SYMBOLS`
+/// of scratch, not the longest piece it ever met.
 #[test]
 fn a_long_uncut_piece_leaves_the_thread_a_bounded_scratch() {
     let mut vocab = Vocab::default();
@@ -9457,10 +9278,8 @@ fn a_long_uncut_piece_leaves_the_thread_a_bounded_scratch() {
     );
 }
 
-/// Every SentencePiece raw-merge road that can grow the scratch vector past
-/// `MERGE_SCRATCH_SYMBOLS` shrinks it back when the vocabulary carries the
-/// word marker (`merge_raw_non_ascii`, `merge_raw_ascii_or_mixed_vec`,
-/// `merge_raw_bytes` on long ASCII, and `merge` / `merge_chars`).
+/// Every SentencePiece raw-merge road that can grow the scratch vector past `MERGE_SCRATCH_SYMBOLS`
+/// shrinks it back when the vocabulary carries the word marker (the roads are numbered below).
 #[test]
 fn long_uncut_pieces_bound_scratch_on_every_raw_merge_road() {
     let mut vocab = Vocab::default();
@@ -9531,9 +9350,9 @@ fn long_uncut_pieces_bound_scratch_on_every_raw_merge_road() {
         "merge_raw_non_ascii kept {cap_non_ascii} symbols"
     );
 
-    // 2. `merge_raw_ascii_or_mixed_vec`: uncut ASCII piece (> 2 * PARALLEL_CHUNK_BYTES)
-    //    with marker in vocab so `units` actually runs the cut search and every
-    //    interior byte pair is proven bridged.
+    // 2. `merge_raw_ascii_or_mixed_vec`: uncut ASCII piece (> 2 * PARALLEL_CHUNK_BYTES) with the
+    //    marker in vocab, so `units` runs the cut search and every interior byte pair is proven
+    //    bridged.
     let long_ascii = "ab".repeat(10 * MERGE_SCRATCH_SYMBOLS);
     assert!(long_ascii.len() > 2 * PARALLEL_CHUNK_BYTES);
     assert!(
@@ -9576,12 +9395,9 @@ fn long_uncut_pieces_bound_scratch_on_every_raw_merge_road() {
     );
 }
 
-/// A greedy class run before a character that never comes used to cost half
-/// the square of the run's length: each start inside the run scanned to its
-/// end and failed, and the search moved on by one character. Over the
-/// byte-level image a space maps to a letter, so an ordinary text is one run
-/// of letters to `\p{L}+!`, and 128 KiB took minutes where the reference
-/// takes milliseconds. The search now leaves a failed run behind.
+/// A greedy class run before a character that never comes is skipped once it fails, not rescanned
+/// from every start; over the byte-level image a space maps to a letter, so an ordinary text is
+/// one such run.
 #[test]
 fn a_failed_run_before_a_character_that_never_comes_is_left_behind() {
     use std::time::{Duration, Instant};
@@ -9645,8 +9461,8 @@ fn a_failed_run_before_a_character_that_never_comes_is_left_behind() {
                 text.len(),
                 &text[..8]
             );
-            // Minutes before the skip at this size; milliseconds with it. The
-            // bound leaves room for a loaded machine and a debug build.
+            // Without the skip this size takes minutes; with it, milliseconds. The bound leaves
+            // room for a loaded machine and a debug build.
             assert!(
                 took < Duration::from_secs(2),
                 "{} bytes of {:?} took {took:?} to cut",
@@ -9657,13 +9473,10 @@ fn a_failed_run_before_a_character_that_never_comes_is_left_behind() {
     }
 }
 
-/// The skip changes no result: class-run patterns before a character the run
-/// may or may not reach, bounded and unbounded, as the first stage over the
-/// raw text and as a stage after the map over the image, on fixed and random
-/// short texts, pieces and ids against the reference. The table says where
-/// each pattern loads and every row asserts it, so a row that stops loading
-/// fails instead of running nothing; after the map an optional prefix before
-/// the run would rescan the run from every start and is declined at load.
+/// The skip changes no result: class-run patterns before a character the run may or may not reach,
+/// bounded and unbounded, as a first stage over the raw text and after the map over the image,
+/// pieces and ids against the reference. Each row asserts where it loads, so a row that stops
+/// loading fails instead of running nothing; after the map an optional prefix is declined.
 #[test]
 fn the_search_past_a_failed_run_cuts_as_the_reference_does() {
     // (pattern, loads as a first stage, loads after the map)
@@ -9777,12 +9590,11 @@ fn the_search_past_a_failed_run_cuts_as_the_reference_does() {
     assert_eq!(ran, 15, "the rows that ran");
 }
 
-/// A stage over the image whose program holds an unbounded run anywhere but
-/// first would rescan an ordinary text's run of letters from every start
-/// (the search passes over a failed run only when the program opens with
-/// it), so it is declined at load; the same shapes before the map load, as
-/// does a leading run after it. The byte-level split as such a stage answers
-/// by its program, whatever matches it, and is declined with them.
+/// A stage over the image whose program holds an unbounded run anywhere but first would rescan an
+/// ordinary text's run of letters from every start (the search passes over a failed run only when
+/// the program opens with it), so it is declined at load; the same shapes before the map load, as
+/// does a leading run after it. The byte-level split as such a stage answers by its program,
+/// whatever matches it, and is declined with them.
 #[test]
 fn image_stages_whose_pattern_rescans_a_run_are_declined() {
     let mut state = 0x5245_5343_414E_0001u64;
@@ -9911,14 +9723,10 @@ fn a_unit_opens_as_ascii_up_to_one_byte_in_eight_of_its_head() {
     assert!(!NativeEncoder::opens_as_ascii("abcdefgh\u{e9}"));
 }
 
-/// A piece that holds no byte whose image a stage over the image can begin
-/// a match with is final before its image is built (`image_opens`). Its
-/// pieces are the full walk's and the reference's: on the two listed shapes
-/// with digit stages over the image and on one with two opening classes
-/// there (digit runs, then runs of `!`, the whole unit one piece). The
-/// texts: words without an opening byte, with one at either end and inside,
-/// with the bytes beyond ASCII whose image is numeric, and random ones over
-/// such an alphabet.
+/// A piece that holds no byte whose image a stage over the image can begin a match with is final
+/// before its image is built (`image_opens`). Its pieces are the full walk's and the reference's:
+/// on the two listed shapes with digit stages over the image and on one with two opening classes
+/// there (digit runs, then runs of `!`, the whole unit one piece).
 #[test]
 fn a_piece_without_an_opening_byte_is_final_before_its_image() {
     let mut state = 0x494D_4147_4546_494Cu64;
@@ -10147,18 +9955,17 @@ fn the_run_bound_refuses_the_stores_a_walk_slot_by_slot_refuses() {
     }
 }
 
-/// Which byte-level walks in [`shapes()`] ask by the folded key read and
-/// compare, counted where they run (`ShortPieceKey::at_folded`,
-/// `ShortPieceKey::in_window`, `Entry::holds`): over every byte-level shape,
-/// on an all-ASCII text and on one whose units go by blocks, each encoded
-/// twice, with the thread's table as it grows and again past
-/// [`ASK_AHEAD_SLOTS`]. `encode_single_stage`, the uncased block walk, and the
-/// chain walk read by the folded form and, on a text they have encoded before,
-/// compare by `Entry::holds`; the uncased walk that asks ahead reads by the
-/// folded form and compares by the masked compare; the cased block walk, the
-/// cased walk that asks ahead, and every untagged byte-level walk do neither
-/// (SentencePiece units are not in `shapes()`, and their untagged
-/// `tokenize_raw_piece` loop reads by `in_window` and compares by `lookup`).
+/// Which byte-level walks in [`shapes()`] ask by the folded key read and compare, counted where
+/// they run (`ShortPieceKey::at_folded`, `ShortPieceKey::in_window`, `Entry::holds`): over every
+/// byte-level shape, on an all-ASCII text and on one whose units go by blocks, each encoded twice,
+/// with the thread's table as it grows and again past [`ASK_AHEAD_SLOTS`].
+/// - `encode_single_stage`, the uncased block walk and the chain walk read by the folded form and,
+///   on a text they have encoded before, compare by `Entry::holds`;
+/// - the uncased walk that asks ahead reads by the folded form and compares by the masked compare;
+/// - the cased block walk, the cased walk that asks ahead and every untagged byte-level walk do
+///   neither (SentencePiece units are not in `shapes()`; their untagged `tokenize_raw_piece` loop
+///   reads by `in_window` and compares by `lookup`).
+///
 /// Every tagged walk is reached.
 #[test]
 fn which_walks_ask_by_the_folded_forms() {
@@ -10261,11 +10068,9 @@ fn which_walks_ask_by_the_folded_forms() {
     }
 }
 
-/// Pins all four `chain::Scanner` loop entries (`pieces_by_blocks::<true>`,
-/// `pieces_by_blocks::<false>`, `pieces_as::<true>`, and `pieces_as::<false>`),
-/// their reader choice (`in_window` vs `in_window_split`), every `WindowKey`
-/// arm (`Hit`, `Long` `>= 16` bytes, `Edge`), and reference ID parity against
-/// `tokenizers`.
+/// Pins all four `chain::Scanner` loop entries (cases 1-4 below), their reader choice
+/// (`in_window` vs `in_window_split`), every `WindowKey` arm (`Hit`, `Long` `>= 16` bytes, `Edge`),
+/// and reference ID parity against `tokenizers`.
 #[test]
 fn chain_walk_splits_window_long_and_edge_keys() {
     let mut state = 0x5C0F_E000_0000_1257u64;
