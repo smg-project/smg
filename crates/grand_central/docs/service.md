@@ -1155,11 +1155,11 @@ The controller also records it on the served worker's circuit breaker, under a l
 - The side must be live when the frame arrives.
   A second completion of a side records nothing, and neither does one behind its release.
 
-- Five failures in a row open the breaker for 30 seconds.
-  Each must come within 60 seconds of the one before, and any gateway's success starts the count again.
+- Ten failures in a row open the breaker for 60 seconds.
+  Each must come within 120 seconds of the one before, and any gateway's success starts the count again.
 
-- After the 30 seconds every request passes.
-  Two successes in a row close the breaker, and one failure opens it again.
+- After the 60 seconds every request passes.
+  Three successes in a row close the breaker, and one failure opens it again.
 
 - A failure is a status the worker's rule retries: 408, 500, 502, 503 or 504 by default.
   A 429 records nothing.
@@ -1176,7 +1176,7 @@ The controller also records it on the served worker's circuit breaker, under a l
   A frame that fails either records nothing and is not refused.
   The encode side records nothing, as under a lease.
 
-- One session's failed ends under own ids are recorded one short of what opens the worker's breaker: four in a row under the default of five.
+- One session's failed ends under own ids are recorded one short of what opens the worker's breaker: nine in a row under the default of ten.
   Its next is recorded nowhere, until its own good end for that worker starts the count again.
 
 - So one session's own ends alone open no breaker.
@@ -1185,7 +1185,7 @@ The controller also records it on the served worker's circuit breaker, under a l
   A frame sent twice is counted twice, inside the bound.
 
 - The count is of what the session recorded.
-  A good end under a lease does not start it again, and it keeps no 60-second window.
+  A good end under a lease does not start it again, and it keeps no 120-second window.
   Both err to recording less.
 
 - An end under an own id moves no breaker that is not closed.
@@ -1208,7 +1208,7 @@ The controller also records it on the served worker's circuit breaker, under a l
 - An open breaker holds a worker back only under a filter that reads it, such as `healthy`.
 
 - A standby's breakers start closed when it takes the lead.
-  A worker the old leader held back is tried again, and five failed ends in a row hold it back again.
+  A worker the old leader held back is tried again, and ten failed ends in a row hold it back again.
 
 - A leader doubts a worker by the worker crate's liveness check, on the worker's own object, and every decision reads it.
   A replica runs that check while it leads, so a new leader doubts a worker again once its own check sees it.
@@ -1222,8 +1222,8 @@ The controller also records it on the served worker's circuit breaker, under a l
 
 - The service refuses `with_needs`.
 
-- A replica whose first take of the lead finds no row in its store leads an unproven worker list.
-  A controller that starts again is one, and so is a standby that followed no row.
+- A replica whose first take finds no row leads an unproven worker list.
+  An unsynced standby does too, even over rows it already holds.
   Its registrations are still to come, and a row may wait for its probes.
 
 - That leader holds a watch that resumes from a position of another run, one its log never held.
@@ -1251,8 +1251,8 @@ The controller also records it on the served worker's circuit breaker, under a l
 
 - A watch that asks for a snapshot is never held: it gets the list as it stands, proven or not.
 
-- A replica whose first take of the lead is over a row leads a proven list and holds no watch.
-  A standby that holds its leader's rows is one, and it tells a row that still waits for its probes as pending.
+- A synced standby that takes the lead over a row leads a proven list and holds no watch.
+  It tells a row that still waits for its probes as pending.
 
 - A leader that gives its lead up and takes it again keeps what its first take found.
   A gateway's term floor above the leader's term makes a leader do so.

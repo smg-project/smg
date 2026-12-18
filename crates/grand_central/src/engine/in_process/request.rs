@@ -629,8 +629,8 @@ impl PlaceRequest<'_> {
 /// are needed for that size.
 ///
 /// [`super::made::Made::matched`] adds view headers and, for uncached-token estimates,
-/// inputs from the hashed prompt. Early draws and picks relying on these facts
-/// alone require a view without headers and a spec without estimate matches.
+/// inputs from the hashed prompt. Early draws and picks require a spec without estimate
+/// matches; models whose bindings read view headers attach them on demand.
 /// When priorities apply and no call made a band, substitute [`PlaceRequest::stated_band`].
 /// Binding lookup applies the tenant cap.
 #[inline]

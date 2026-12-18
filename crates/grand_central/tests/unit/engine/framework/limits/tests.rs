@@ -3,7 +3,7 @@ use std::{
     ptr, thread,
 };
 
-use super::{charged::Again, *};
+use super::{charged::Again, tenants::SHARDS, *};
 
 mod amounts;
 mod at_default;
@@ -95,8 +95,7 @@ impl<const N: usize> Counters<N> {
         let Self::Tenants(tenants) = self else {
             return 0;
         };
-        let slots = |shard: &Shard<N>| slots_of(shard.0.lock().counters.capacity());
-        tenants.shards.iter().map(slots).sum()
+        tenants.capacities().map(slots_of).sum()
     }
 }
 
@@ -378,9 +377,7 @@ fn a_charged_request_writes_one_cache_line_of_its_lock() {
         written.iter().all(|&end| end <= 64),
         "the lock's byte, the counter and the pass count lie on the first line: {written:?}"
     );
-    let shard = Shard::<2>::default();
-    let counted = shard.0.lock();
-    let passed = begins_in(&shard, &counted.judged.passed) + size_of_val(&counted.judged.passed);
+    let passed = Tenants::<2>::pass_count_ends();
     assert!(
         passed <= 64,
         "a shard's pass count lies on its first line: {passed}"

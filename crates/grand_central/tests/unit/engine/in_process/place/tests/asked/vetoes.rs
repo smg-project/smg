@@ -4,6 +4,8 @@
 //! ready by status, reachable by this gateway and free of link vetoes of any kind. It must support
 //! every wire the refused worker supports.
 
+use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
+
 use super::*;
 use crate::engine::LiftedVeto;
 
@@ -100,9 +102,14 @@ async fn veto_said(peer: &mut Peer, row: WorkerId) -> u32 {
     said.for_micros
 }
 
-/// What is left of a breaker's open window of 30 seconds, read within a
-/// second of its opening, in the microseconds a veto of it states.
-const WINDOW_LEFT: std::ops::RangeInclusive<u32> = 29_000_001..=30_000_000;
+/// What is left of the default breaker's open window, read within a second of
+/// its opening, in the microseconds a veto of it states.
+const WINDOW_MICROS: u32 = {
+    let micros = CircuitBreakerConfig::DEFAULT.timeout_duration.as_micros();
+    assert!(micros <= u32::MAX as u128 && micros >= 1_000_000);
+    micros as u32
+};
+const WINDOW_LEFT: std::ops::RangeInclusive<u32> = (WINDOW_MICROS - 999_999)..=WINDOW_MICROS;
 
 #[tokio::test(start_paused = true)]
 async fn a_target_its_breaker_refuses_says_the_hosts_veto_once_a_window() {

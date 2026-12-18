@@ -17,7 +17,7 @@ Once every request has ended, the gateway and controller hold no booking, ticket
 
 | Gauge | What it counts | Must be shown |
 | --- | --- | --- |
-| `smg_worker_requests_active{worker}` | The requests the gateway placed on a worker that have not ended. | A row for each listed worker that has counted a request of the gateway, read just before the page. A removed worker's series is retired on removal. |
+| `smg_worker_requests_active{worker}` | The requests the gateway placed on a worker that have not ended. | A row for each listed worker that has counted a request of the gateway under its current registration, read just before the page. Removal (`leave` or `replace`) retires the earlier registration's series. |
 | `smg_policy_admission_held{admission}` | The tickets an admission holds now. | A row for each admission that a binding in the cell's last applied spec names and whose scheduler is `enforce`, on the gateway and on the controller where one runs. An admission no binding names is off and shows none. |
 | `smg_admission_inflight`, `smg_admission_queue_depth` | Legacy gateway concurrency permits and waiters. | Every row shown must read 0. |
 | `smg_scheduler_inflight`, `smg_scheduler_queue_depth` | Priority-scheduler slots and waiters, sampled every 5 s. | When `--priority-scheduler-enabled` is set, a row for each class (`bulk`, `default`, `interactive`, `system`) must be shown and every row must read 0 after waiting 6 s past live drain (one sampler tick plus margin), with a 5 s settle margin. |
@@ -61,6 +61,20 @@ The unit tests `answers_that_sum_to_one_less_than_the_sends_are_one_finding`, `a
 
 The `smg_policy_admission_requests_total` family counts only the requests of a held band.
 So it cannot sum to every request, and this rule does not read it.
+
+## Decisions under a controller
+
+A cell that declares `controller` expects its controller, not a gateway's own engine, to decide every request unless the cell explicitly expects a positive `smg_policy_placed_without_controller_total` on that gateway (the first gateway when `of` is omitted, every gateway under `of: each`, or the named gateway).
+An exempt gateway is held to none of the three signals below, though its explain records are still read and an error reading them still fails the cell.
+After the gateways come to rest, the harness checks the three signals on every other gateway of the bed:
+
+- `smg_policy_placed_without_controller_total` must be zero across every `reason`.
+- `smg_policy_sheds_total` on each gateway's own page must be zero (refusals decided by the controller count on the controller's page alone).
+- When `spec.yaml` sets `explain.sample`, `GET /policy/explain/{id}` on each gateway must not hold a local decision for any request sent to that gateway.
+  A hit on an ID that several requests to that gateway share fails too, since one record cannot be pinned to one request.
+  `DECISION_NOT_KEPT` leaves a request unclassified, and any other refusal, such as `EXPLAIN_SAMPLE_OFF`, fails the cell.
+
+The summary is written into `trace` in `seen.json`: `explained_locally` names the requests with a local decision, and `explained_ambiguous` names the shared IDs (prefixed with `<gateway>:` when the bed has more than one gateway).
 
 ## No rule reads a worker's peak
 

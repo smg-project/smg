@@ -1,5 +1,6 @@
 mod engine_connection;
 mod no_client;
+mod published_routing;
 mod running_window_label;
 
 use std::{thread, time::Duration};
@@ -13,6 +14,7 @@ use crate::{
         overload::OverloadThresholds,
     },
     identity::metadata::DecodingLabels,
+    runtime::CIRCUIT_OPEN_CODE,
     test_support::{no_health_check, BasicWorkerBuilder, RefusedAddress},
     worker::{HealthCheckConfig, WorkerSpec},
 };
@@ -359,6 +361,179 @@ fn test_pd_admission_queue_is_arrival_ordered_and_closes_over_departures() {
         worker.pd_may_claim(worker.pd_enqueue(1)),
         "with nobody waiting a newcomer is next at once"
     );
+}
+
+#[test]
+fn test_pd_immediate_claim_skips_queue_and_respects_older_waiters() {
+    use crate::test_support::BasicWorkerBuilder;
+    let worker = BasicWorkerBuilder::new("grpc://w:30001").build();
+
+    assert!(matches!(
+        worker.pd_try_admit_or_enqueue(1, 2),
+        PdTry::Claimed
+    ));
+    assert_eq!(worker.pd_admitted(), 1);
+    assert_eq!(worker.pd_waiting_rooms(), 0);
+
+    // A wider waiter does not block a narrower immediate claim when room exists.
+    let wide = worker.pd_enqueue(2);
+    assert!(worker.pd_try_claim_immediate(1, 2));
+    assert_eq!(worker.pd_admitted(), 2);
+
+    // When full, try_admit_or_enqueue atomically enqueues behind existing waiters.
+    let PdTry::Queued {
+        place: queued,
+        wake,
+    } = worker.pd_try_admit_or_enqueue(1, 2)
+    else {
+        panic!("full window enqueues");
+    };
+    assert!(wake.is_some());
+    assert_eq!(worker.pd_waiting_rooms(), 3);
+
+    // Freeing a room still blocks a newcomer of equal size while `queued` waits.
+    worker.release_pd(1);
+    assert!(!worker.pd_try_claim_immediate(1, 2));
+    worker.pd_dequeue(queued);
+    worker.pd_dequeue(wide);
+    assert_eq!(worker.pd_waiting_rooms(), 0);
+    assert!(worker.pd_try_claim_immediate(1, 2));
+}
+
+#[test]
+fn test_pd_worker_defaults_preserve_queue_order_for_custom_implementors() {
+    use crate::test_support::BasicWorkerBuilder;
+
+    /// Delegates only the original PD admission and queue hooks, leaving the
+    /// newer `pd_try_claim_immediate` and `pd_try_admit_or_enqueue` defaults.
+    #[derive(Debug)]
+    struct QueueHooksOnly(BasicWorker);
+
+    #[async_trait]
+    impl Worker for QueueHooksOnly {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn url(&self) -> &str {
+            self.0.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.0.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.0.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.0.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.0.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.0.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.0.load()
+        }
+        fn increment_load(&self) {
+            self.0.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.0.decrement_load();
+        }
+        fn try_admit_pd(&self, count: usize, window: usize) -> bool {
+            self.0.try_admit_pd(count, window)
+        }
+        fn release_pd(&self, count: usize) {
+            self.0.release_pd(count);
+        }
+        fn pd_admitted(&self) -> usize {
+            self.0.pd_admitted()
+        }
+        fn pd_waiting_rooms(&self) -> usize {
+            self.0.pd_waiting_rooms()
+        }
+        fn pd_enqueue(&self, rooms: usize) -> u64 {
+            self.0.pd_enqueue(rooms)
+        }
+        fn pd_may_claim(&self, place: u64) -> bool {
+            self.0.pd_may_claim(place)
+        }
+        fn pd_dequeue(&self, place: u64) {
+            self.0.pd_dequeue(place);
+        }
+        fn pd_wake(&self, place: u64) -> Option<Arc<Notify>> {
+            self.0.pd_wake(place)
+        }
+        fn routing_key_load(&self) -> usize {
+            self.0.routing_key_load()
+        }
+        fn routing_key_inflight(&self, routing_key: &str) -> usize {
+            self.0.routing_key_inflight(routing_key)
+        }
+        fn increment_routing_key_load(&self, routing_key: &str) {
+            self.0.increment_routing_key_load(routing_key);
+        }
+        fn decrement_routing_key_load(&self, routing_key: &str) {
+            self.0.decrement_routing_key_load(routing_key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.0.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.0.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.0.metadata()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.0.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.0.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.0.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.0.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.0.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.0.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.0.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.0.engine_connection().await
+        }
+    }
+
+    let worker = QueueHooksOnly(BasicWorkerBuilder::new("grpc://w:30002").build());
+    assert!(worker.try_admit_pd(1, 2));
+    let older = worker.pd_enqueue(1);
+
+    // A room is free (1 of 2 admitted), yet an equal-sized newcomer must yield to `older`.
+    assert!(
+        !worker.pd_try_claim_immediate(1, 2),
+        "default pd_try_claim_immediate must not bypass an older waiter"
+    );
+    let PdTry::Queued { place: queued, .. } = worker.pd_try_admit_or_enqueue(1, 2) else {
+        panic!("default pd_try_admit_or_enqueue must queue behind an older waiter");
+    };
+    assert_eq!(worker.pd_admitted(), 1);
+    worker.pd_dequeue(queued);
+    worker.pd_dequeue(older);
+
+    // Once no older waiter blocks it, the default claims immediately.
+    assert!(matches!(
+        worker.pd_try_admit_or_enqueue(1, 2),
+        PdTry::Claimed
+    ));
+    assert_eq!(worker.pd_admitted(), 2);
 }
 
 #[test]
@@ -929,13 +1104,13 @@ fn test_worker_circuit_breaker() {
     assert!(worker.is_available());
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
 
-    worker.record_outcome(503);
-    worker.record_outcome(503);
+    let threshold = CircuitBreakerConfig::DEFAULT.failure_threshold;
+    for _ in 1..threshold {
+        worker.record_outcome(503);
+    }
 
     assert!(worker.is_available());
 
-    worker.record_outcome(503);
-    worker.record_outcome(503);
     worker.record_outcome(503);
 
     assert!(!worker.is_available());
@@ -958,7 +1133,7 @@ fn test_capacity_pushback_never_trips_circuit_breaker() {
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
 
     // ...while genuine failures still do.
-    for _ in 0..5 {
+    for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
         worker.record_outcome(500);
     }
     assert!(!worker.is_available());
@@ -1102,7 +1277,7 @@ fn test_dp_aware_worker_circuit_breaker() {
 
     assert!(dp_worker.is_available());
 
-    for _ in 0..5 {
+    for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
         dp_worker.record_outcome(503);
     }
 
@@ -1520,6 +1695,16 @@ fn a_workers_routing_state_is_one_series_with_the_reason_it_is_out_for() {
         assert_eq!(current_state(&handle.render()), "available/none");
         worker.record_circuit_breaker_outcome(true);
         assert_eq!(current_state(&handle.render()), "available/none");
+
+        worker.record_circuit_breaker_outcome(false);
+        assert_eq!(current_state(&handle.render()), "excluded/circuit_open");
+        worker.reset_circuit_breaker();
+        assert_eq!(current_state(&handle.render()), "available/none");
+
+        worker.record_circuit_breaker_outcome(false);
+        assert_eq!(current_state(&handle.render()), "excluded/circuit_open");
+        assert!(worker.readmit_circuit_breaker());
+        assert_eq!(current_state(&handle.render()), "available/none");
         // Every series the worker was on is still there, at 0: one per
         // reason of the table.
         assert_eq!(
@@ -1729,6 +1914,10 @@ fn every_write_of_a_published_state_moves_the_process_word() {
         false,
     );
     moves(&|| assert!(worker.set_stall(None)), true);
+    moves(&|| worker.record_circuit_breaker_outcome(false), false);
+    moves(&|| worker.reset_circuit_breaker(), true);
+    moves(&|| worker.record_circuit_breaker_outcome(false), false);
+    moves(&|| assert!(worker.readmit_circuit_breaker()), true);
     moves(&|| worker.record_circuit_breaker_outcome(false), false);
     // Past the breaker's timeout the routing read makes the step to
     // half-open and publishes it.

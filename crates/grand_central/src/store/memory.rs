@@ -1182,6 +1182,8 @@ struct Workers {
     gone: HashMap<String, Gone>,
     epoch: u64,
     list_epoch: u64,
+    #[cfg(feature = "controller")]
+    unsynced_term: u64,
     /// The store's journal: every membership write goes through [`Writing::tell`], and every
     /// status write through [`Writing::write_status`].
     journal: Option<Arc<dyn Journal>>,
@@ -3039,6 +3041,10 @@ impl Leases {
         let kept = self.remembered.take(key)?;
         let mut record = found.record;
         record.dispatch_deadline = at + DISPATCH_TTL;
+        #[cfg(feature = "controller")]
+        {
+            record.picked = record.picked.counting_issue(false);
+        }
         let pair = found.decode.map(|side| (side, counts.of_side(&side)));
         let booked = counts.of(record.target);
         let said = (kept.canary, kept.prefill_row);

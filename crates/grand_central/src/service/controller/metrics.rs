@@ -44,7 +44,9 @@ use smg_worker::{
 use tokio::task::{self, JoinHandle};
 
 use super::{
-    decision_slots::{DecideCounter, DecideStats, ANSWER_TIME_BOUNDS},
+    decision_slots::{
+        DecideCounter, DecideStats, ANSWER_TIME_BOUNDS, MATCH_RATIO_BUCKETS, MATCH_RATIO_SCALE,
+    },
     policy::generations::Generations,
     readiness::{Sample, State},
     settings::Mismatches,
@@ -172,6 +174,10 @@ pub(crate) const DECIDE_BUDGET_OUTLASTED_TOTAL: &str =
 /// last clock read before the answer, by `outcome` (`decision`, `busy`). A
 /// request answered before it reaches a decider is not in it.
 pub(crate) const DECIDE_SECONDS: &str = "smg_grand_central_decide_seconds";
+/// A histogram of the chosen worker's cached prefix overlap ratio (`0..1`) for
+/// decisions that state one, matching the gateway's series. Absent until the
+/// first decision states an overlap.
+pub(crate) const CACHE_AWARE_MATCH_RATIO: &str = "smg_cache_aware_match_ratio";
 /// Members whose engine family or zone the standing generation's list does
 /// not name, by `list` (`engines`, `zones`). Such a member is admitted and
 /// reads position 0 in that field. A generation with no list counts none.
@@ -230,6 +236,12 @@ pub(crate) const WORKER_HEALTH_CHECKS_TOTAL: &str = "smg_worker_health_checks_to
 pub(crate) const ENGINE_RUNNING_REQUESTS: &str = "smg_engine_running_requests";
 /// Waiting requests, as [`ENGINE_RUNNING_REQUESTS`] renders running ones.
 pub(crate) const ENGINE_WAITING_REQUESTS: &str = "smg_engine_waiting_requests";
+/// KV token usage ratio by rank from the registered worker's own report.
+pub(crate) const ENGINE_TOKEN_USAGE: &str = "smg_engine_token_usage";
+/// Prefix cache hit rate by rank from the registered worker's own report.
+pub(crate) const ENGINE_CACHE_HIT_RATE: &str = "smg_engine_cache_hit_rate";
+/// KV cache capacity in tokens by rank when reported positive.
+pub(crate) const ENGINE_KV_CAPACITY_TOKENS: &str = "smg_engine_kv_capacity_tokens";
 /// Overloaded workers per model label, including zero, even without a load report.
 pub(crate) const WORKERS_OVERLOADED: &str = "smg_workers_overloaded";
 /// Blocks the controller's KV index holds for each indexed worker.
@@ -302,6 +314,18 @@ struct HeldLoads {
     loads: LoadReceiver,
 }
 
+#[derive(Default)]
+struct RankAggregate {
+    running: f64,
+    waiting: f64,
+    token_usage: f64,
+    weighted_usage: f64,
+    cache_hit_rate: f64,
+    kv_capacity_tokens: i64,
+    sized_rows: u32,
+    rows: u32,
+}
+
 impl HeldLoads {
     fn render(&self, page: &mut String) {
         let recorder = PrometheusBuilder::new().build_recorder();
@@ -313,6 +337,18 @@ impl HeldLoads {
             (
                 ENGINE_WAITING_REQUESTS,
                 "Engine-reported waiting requests by worker, model, dp_rank, role",
+            ),
+            (
+                ENGINE_TOKEN_USAGE,
+                "Engine-reported KV token usage ratio (0.0-1.0) by worker, model, dp_rank, role",
+            ),
+            (
+                ENGINE_CACHE_HIT_RATE,
+                "Engine-reported prefix cache hit rate (0.0-1.0) by worker, model, dp_rank, role",
+            ),
+            (
+                ENGINE_KV_CAPACITY_TOKENS,
+                "Engine-reported KV cache capacity in tokens by worker, model, dp_rank, role: the denominator of smg_engine_token_usage; absent while the engine has not reported it (a record that carries only the core figures keeps the last reported value); divided by smg_kv_block_size_tokens it is the engine's total KV blocks",
             ),
             (
                 WORKERS_OVERLOADED,
@@ -329,7 +365,7 @@ impl HeldLoads {
         page.push_str(&recorder.handle().render());
     }
 
-    /// Count each worker once per model label. Sum backends that share a gateway rank.
+    /// Count each worker once per model label. Aggregate backends sharing a gateway rank.
     fn for_each_sample(&self, mut sample: impl FnMut(Key, f64)) {
         let workers = self.registry.get_all_with_ids();
         let loads = Arc::clone(&self.loads.borrow());
@@ -343,24 +379,61 @@ impl HeldLoads {
             let Some(report) = loads.report_or_kept_for(&worker) else {
                 continue;
             };
-            let mut ranks = BTreeMap::<_, (f64, f64)>::new();
-            for row in &report.loads {
-                let (running, waiting) = ranks.entry(row.dp_rank).or_default();
-                *running += f64::from(row.num_running_reqs);
-                *waiting += f64::from(row.num_waiting_reqs);
+            let mut ranks = BTreeMap::<_, RankAggregate>::new();
+            for row in report.current_ranks() {
+                let agg = ranks.entry(row.dp_rank).or_default();
+                agg.running += f64::from(row.num_running_reqs);
+                agg.waiting += f64::from(row.num_waiting_reqs);
+                agg.token_usage += row.token_usage;
+                agg.cache_hit_rate += row.cache_hit_rate;
+                if row.max_total_num_tokens > 0 {
+                    agg.kv_capacity_tokens += i64::from(row.max_total_num_tokens);
+                    agg.weighted_usage += row.token_usage * f64::from(row.max_total_num_tokens);
+                    agg.sized_rows += 1;
+                }
+                agg.rows += 1;
             }
             let address = worker_label(&id, worker.as_ref());
             let role =
                 Label::from_static_parts("role", registered_engine_role(*worker.worker_type()));
-            for (rank, (running, waiting)) in ranks {
+            for (rank, agg) in ranks {
                 let rank = Label::new("dp_rank", Arc::<str>::from(rank.to_string()));
+                let all_sized = agg.sized_rows == agg.rows;
+                let (token_usage, cache_hit_rate) = if agg.rows == 1 {
+                    (agg.token_usage, agg.cache_hit_rate)
+                } else {
+                    let rows = f64::from(agg.rows);
+                    let usage = if all_sized {
+                        agg.weighted_usage / agg.kv_capacity_tokens as f64
+                    } else {
+                        agg.token_usage / rows
+                    };
+                    (usage, agg.cache_hit_rate / rows)
+                };
                 for model in &models {
                     let labels = vec![address.clone(), model.clone(), rank.clone(), role.clone()];
                     sample(
                         Key::from_parts(ENGINE_RUNNING_REQUESTS, labels.clone()),
-                        running,
+                        agg.running,
                     );
-                    sample(Key::from_parts(ENGINE_WAITING_REQUESTS, labels), waiting);
+                    sample(
+                        Key::from_parts(ENGINE_WAITING_REQUESTS, labels.clone()),
+                        agg.waiting,
+                    );
+                    sample(
+                        Key::from_parts(ENGINE_TOKEN_USAGE, labels.clone()),
+                        token_usage,
+                    );
+                    sample(
+                        Key::from_parts(ENGINE_CACHE_HIT_RATE, labels.clone()),
+                        cache_hit_rate,
+                    );
+                    if all_sized {
+                        sample(
+                            Key::from_parts(ENGINE_KV_CAPACITY_TOKENS, labels),
+                            agg.kv_capacity_tokens as f64,
+                        );
+                    }
                 }
             }
         }
@@ -1054,6 +1127,7 @@ impl Metrics {
         self.observe_store(store().into(), &mut one);
         let mut page = self.handle.render();
         write_decide_seconds(decides, &mut page);
+        write_match_ratio(decides, &mut page);
         if let Some(held) = self.held_loads.get() {
             held.render(&mut page);
         }
@@ -1231,6 +1305,33 @@ fn write_decide_seconds(counts: &DecideStats, page: &mut String) {
         let _ = writeln!(page, "{name}_sum{{outcome=\"{outcome}\"}} {seconds}");
         let _ = writeln!(page, "{name}_count{{outcome=\"{outcome}\"}} {under}");
     }
+}
+
+const MATCH_RATIO_BOUNDS: [&str; MATCH_RATIO_BUCKETS - 1] = [
+    "0", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1",
+];
+
+/// Emits `smg_cache_aware_match_ratio` once at least one decision states an overlap.
+fn write_match_ratio(counts: &DecideStats, page: &mut String) {
+    let (buckets, scaled) = counts.match_ratios();
+    if buckets.iter().sum::<u64>() == 0 {
+        return;
+    }
+    let name = CACHE_AWARE_MATCH_RATIO;
+    let help = "Share of the request's blocks that the policy engine's pick states the chosen worker holds (0..1), one observation per decision that states a share, under selection=\"engine\"";
+    let _ = writeln!(page, "\n# HELP {name} {help}\n# TYPE {name} histogram");
+    let bounds = MATCH_RATIO_BOUNDS.iter().copied().chain(["+Inf"]);
+    let mut under = 0_u64;
+    for (bound, count) in bounds.zip(buckets) {
+        under += count;
+        let _ = writeln!(
+            page,
+            "{name}_bucket{{selection=\"engine\",le=\"{bound}\"}} {under}"
+        );
+    }
+    let sum = scaled as f64 / MATCH_RATIO_SCALE as f64;
+    let _ = writeln!(page, "{name}_sum{{selection=\"engine\"}} {sum}");
+    let _ = writeln!(page, "{name}_count{{selection=\"engine\"}} {under}");
 }
 
 #[cfg(test)]

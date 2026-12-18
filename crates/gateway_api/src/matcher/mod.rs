@@ -36,19 +36,15 @@ use regex::Regex;
 
 use crate::{compiler::CompiledClientValidation, ObjectKey};
 
-/// The protocol of a listener.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ListenerProtocol {
-    /// Cleartext HTTP.
     Http,
     /// HTTP over TLS terminated at the gateway.
     Https,
 }
 
-/// What a request's path is compared with.
 #[derive(Clone, Debug)]
 pub enum PathMatcher {
-    /// The path equals the value.
     Exact(String),
     /// The path starts with the value, element by element. A trailing `/`
     /// on the value is ignored, as the Gateway API asks: `PathPrefix: /v2/`
@@ -75,9 +71,8 @@ impl PathMatcher {
         }
     }
 
-    /// The precedence of the path match: its kind, then its length for Exact
-    /// and PathPrefix. RegularExpression ties are broken by method, headers
-    /// and query parameters.
+    /// The precedence of the path match: its kind, then its length for `Exact`
+    /// and `Prefix`. `Regex` ties fall to method, headers and query parameters.
     fn rank(&self) -> (u8, usize) {
         match self {
             Self::Exact(value) => (2, value.len()),
@@ -92,10 +87,8 @@ fn trim_prefix(prefix: &str) -> &str {
     prefix.trim_end_matches('/')
 }
 
-/// What a header or query parameter value is compared with.
 #[derive(Clone, Debug)]
 pub enum ValueMatcher {
-    /// The value equals the given value.
     Exact(String),
     /// The whole value matches the regular expression.
     Regex(Regex),
@@ -113,14 +106,12 @@ impl ValueMatcher {
 /// The conditions of one match of a rule; all must hold.
 #[derive(Clone, Debug)]
 pub struct RequestMatcher {
-    /// The path condition.
     pub path: PathMatcher,
     /// Header conditions; a header that appears more than once matches when
     /// any of its values does.
     pub headers: Vec<(HeaderName, ValueMatcher)>,
     /// Query parameter conditions, on the first value of each parameter.
     pub query_params: Vec<(String, ValueMatcher)>,
-    /// The method condition.
     pub method: Option<Method>,
 }
 
@@ -195,21 +186,16 @@ pub struct RouteRetry {
 /// One rule of a route, shared by the matches it lists.
 #[derive(Clone, Debug)]
 pub struct CompiledRule {
-    /// The route the rule belongs to.
     pub route: ObjectKey,
     /// The route's creation time, the first tie-break between routes.
     pub route_created: Option<Time>,
     /// The rule's place in its route.
     pub rule_index: usize,
-    /// The rule's name, when it has one.
     pub rule_name: Option<String>,
     /// The filters of the rule, applied in order.
     pub filters: Vec<RouteFilter>,
-    /// The backends of the rule.
     pub backends: WeightedBackends,
-    /// The timeouts of the rule.
     pub timeouts: RouteTimeouts,
-    /// The retry policy of the rule (GEP-1731), when configured.
     pub retry: Option<RouteRetry>,
 }
 
@@ -236,18 +222,12 @@ impl CompiledRule {
 /// route serves there.
 #[derive(Clone, Debug)]
 pub struct RouteEntry {
-    /// The rule.
     pub rule: Arc<CompiledRule>,
     /// The match's place in its rule.
     pub match_index: usize,
-    /// The conditions of the match.
     pub matcher: RequestMatcher,
-    /// The hostnames the entry is indexed under, lowercased: the route's own
-    /// hostnames that intersect the listener's, as written, not narrowed to
-    /// the listener's ([`effective_hostnames`]); empty for a route without
-    /// hostnames. They order precedence: the hosts the route serves are
-    /// these as further narrowed by the listener's hostname, since a request
-    /// only reaches a listener whose hostname matches its host.
+    /// The hostnames the entry is indexed under ([`effective_hostnames`]);
+    /// empty for a route without hostnames. They order precedence.
     pub hostnames: Vec<String>,
 }
 
@@ -281,10 +261,9 @@ impl RouteEntry {
 /// Entries sharing one hostname specificity bucket, split so `Exact` path
 /// matches resolve in O(1) before falling back to `Prefix`/`Regex` entries.
 ///
-/// Gateway API precedence always ranks every `Exact` path match above every
-/// `PathPrefix` and `RegularExpression` match within the same hostname bucket,
-/// so checking `exact_paths.get(path)` before scanning `other` preserves exact
-/// Gateway API precedence.
+/// Within one hostname bucket Gateway API precedence ranks every `Exact` path
+/// match above every `Prefix` and `Regex` match, so looking in `exact_paths`
+/// first keeps that order.
 #[derive(Clone, Debug, Default)]
 struct RouteBucket {
     exact_paths: HashMap<String, Vec<Arc<RouteEntry>>>,
@@ -422,8 +401,7 @@ pub struct ListenerTls {
     /// The certificate Secrets, in the Gateway's namespace or permitted by a
     /// `ReferenceGrant`.
     pub certificate_refs: Vec<ObjectKey>,
-    /// Optional frontend client-certificate validation configuration
-    /// (`Gateway.spec.tls.frontend`, GEP-91).
+    /// Frontend client-certificate validation (`Gateway.spec.tls.frontend`, GEP-91).
     pub client_validation: Option<CompiledClientValidation>,
 }
 
@@ -431,17 +409,12 @@ pub struct ListenerTls {
 /// it.
 #[derive(Clone, Debug)]
 pub struct CompiledListener {
-    /// The Gateway the listener belongs to.
     pub gateway: ObjectKey,
-    /// The listener's name.
     pub name: String,
-    /// The port.
     pub port: u16,
-    /// The protocol.
     pub protocol: ListenerProtocol,
     /// The hostname the listener serves, lowercased; every host when unset.
     pub hostname: Option<String>,
-    /// The TLS settings, for an `HTTPS` listener.
     pub tls: Option<ListenerTls>,
     routes: HostIndex,
 }
@@ -495,9 +468,7 @@ impl CompiledListener {
 /// The rule a request matched.
 #[derive(Clone, Copy, Debug)]
 pub struct RouteMatch<'a> {
-    /// The listener the request was matched on.
     pub listener: &'a CompiledListener,
-    /// The rule: its filters, backends and timeouts.
     pub rule: &'a CompiledRule,
     /// The match of the rule the request took.
     pub entry: &'a RouteEntry,
@@ -530,7 +501,6 @@ impl RouteTable {
         Self { listeners }
     }
 
-    /// The listeners, in the order given.
     pub fn listeners(&self) -> &[CompiledListener] {
         &self.listeners
     }
@@ -581,7 +551,7 @@ impl RouteTable {
 
 /// The parameters of a query string, percent-decoded, in order.
 ///
-/// Borrows slices directly whenever no `%` escape is present.
+/// Borrows slices when no `%` escape is present.
 fn parse_query(query: &str) -> Vec<(Cow<'_, str>, Cow<'_, str>)> {
     query
         .split('&')

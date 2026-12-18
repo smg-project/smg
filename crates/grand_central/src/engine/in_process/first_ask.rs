@@ -12,10 +12,7 @@
 //! - A built request with admission keeps its lease.
 
 use super::document::SingleFirst;
-use crate::{
-    document::{spec::AppliedSpec, KeySources},
-    tracking::lease::EventSet,
-};
+use crate::{document::spec::AppliedSpec, tracking::lease::EventSet};
 
 /// The flags describe what the spec permits. The request and list still have to qualify.
 /// Lease events here exclude token-limit settlement ([`crate::engine::Engine::hears_untrued`]).
@@ -91,14 +88,26 @@ impl FirstAsk {
             && !estimates
             && engine.singles_alone_by_request()
             && !spec.names_key_source();
-        let every_single_target = if spec.names_target() {
-            engine.every_single_target(|at| {
+        let every_single_target = spec
+            .names_target()
+            .then(|| engine.every_single_target())
+            .flatten();
+        #[cfg(debug_assertions)]
+        if let Some(first) = every_single_target {
+            let target_of = |at| {
                 spec.key_sources_at(at)
-                    .is_some_and(KeySources::names_target)
-            })
-        } else {
-            None
-        };
+                    .and_then(crate::document::KeySources::target_name)
+            };
+            let expected = target_of(first);
+            debug_assert!(expected.is_some(), "target spec must name a target header");
+            for at in (0_u32..).take_while(|&at| engine.binding_at(at).is_some()) {
+                debug_assert_eq!(
+                    target_of(at),
+                    expected,
+                    "every_single_target requires all bindings to share the target header"
+                );
+            }
+        }
         let single_first = if spec.names_target() {
             SingleFirst::Target
         } else if picked_by_request || (!leases_or_samples && engine.singles_alone()) {

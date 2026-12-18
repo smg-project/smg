@@ -5,7 +5,6 @@ use serde_json::Value;
 use crate::{
     encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs},
     media::FrameSampling,
-    minimax_resize::SGLANG_RESIZE_KEY,
     registry::{
         layouts::grid_patch_layouts_for, MediaItemInfo, ModelMetadata, ModelProcessorSpec,
         ModelRegistryError, RegistryResult,
@@ -449,14 +448,9 @@ impl ModelProcessorSpec for MiniMaxM3VisionSpec {
         }
     }
 
-    /// A clip is stamped only where its preprocessor config carries
-    /// [`SGLANG_RESIZE_KEY`]: the worker that sets it follows a processor that
-    /// stamps every clip it decodes. Everywhere else the frame blocks stand
-    /// bare, as an engine that runs the reference processor lays them out when
-    /// started with its defaults: the reference stamps only a clip whose frame
-    /// rate and sampled frame indices it is handed, and with that engine's
-    /// processor cache on, its default, neither reaches the reference. With
-    /// the cache off both do, and the stamps are written.
+    /// A clip is stamped wherever its frame rate and sampled frame indices
+    /// are known, as the reference processor stamps every clip it is handed
+    /// both of; a clip without them keeps the bare frame blocks.
     fn prompt_replacements_with_media(
         &self,
         metadata: &ModelMetadata,
@@ -466,11 +460,7 @@ impl ModelProcessorSpec for MiniMaxM3VisionSpec {
         preprocessor_config: &PreProcessorConfig,
     ) -> RegistryResult<Vec<PromptReplacement>> {
         match modality {
-            Modality::Video
-                if preprocessor_config
-                    .get_extra::<bool>(SGLANG_RESIZE_KEY)
-                    .unwrap_or(false) =>
-            {
+            Modality::Video => {
                 let placeholder_token = self.placeholder_token_for(metadata, Modality::Video)?;
                 let temporal_patch_size =
                     MiniMaxM3VisionProcessor::temporal_patch_size_from(preprocessor_config)
@@ -520,6 +510,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        minimax_resize::SGLANG_RESIZE_KEY,
         registry::{test_helpers::TestTokenizer, ModelMetadata, Tokenizer},
         types::FieldLayout,
     };
@@ -815,15 +806,7 @@ mod tests {
         PlaceholderRange { offset, length }
     }
 
-    /// `config` as the worker whose clips are stamped hands it to the spec.
-    fn stamping(mut config: PreProcessorConfig) -> PreProcessorConfig {
-        config
-            .extra
-            .insert(SGLANG_RESIZE_KEY.to_string(), true.into());
-        config
-    }
-
-    /// The video replacements for `counts` clips where clips are stamped, given their media info and the preprocessor config.
+    /// The video replacements for `counts` clips, given their media info and the preprocessor config.
     fn video_replacements_with(
         meta: &ModelMetadata,
         counts: Vec<usize>,
@@ -837,12 +820,12 @@ mod tests {
                 &preprocessed_video(counts, grid_t),
                 Modality::Video,
                 media,
-                &stamping(config.clone()),
+                config,
             )
             .unwrap()
     }
 
-    /// The stamped video replacement for the request's one clip under the default preprocessor config.
+    /// The video replacement for the request's one clip under the default preprocessor config.
     fn video_replacement(
         meta: &ModelMetadata,
         counts: Vec<usize>,
@@ -876,41 +859,32 @@ mod tests {
     }
 
     #[test]
-    fn sampled_video_without_the_mark_carries_no_time_stamp() {
-        // The road without the mark, every worker but the one that sets
-        // `SGLANG_RESIZE_KEY`: the default preprocessor config is handed as it
-        // stands. An engine that runs the reference processor with its
-        // defaults hands it neither a clip's frame rate nor its sampled frame
-        // indices, so the prompt it builds holds the frame blocks alone. The
-        // test tokenizer encodes any text, so a stamp laid between the blocks
-        // would show in the sequence.
-        //
-        // Five sampled frames pair into three temporal frames; a lone frame stays one block.
-        for (frame_indices, frames, grid_t) in [(vec![0, 15, 30, 45, 60], 3, 3), (vec![7], 1, 1)] {
-            let replacements = MiniMaxM3VisionSpec
-                .prompt_replacements_with_media(
-                    &metadata(),
-                    &preprocessed_video(vec![4 * frames], grid_t),
-                    Modality::Video,
-                    &[sampled(&frame_indices, 30.0)],
-                    &PreProcessorConfig::default(),
-                )
-                .unwrap();
+    fn stamps_do_not_depend_on_the_resize_mark() {
+        // The mark picks the resize rule, not the prompt: a clip is stamped
+        // the same with and without it.
+        let media = [sampled(&[0, 15, 30, 45, 60], 30.0)];
+        let mut marked = PreProcessorConfig::default();
+        marked
+            .extra
+            .insert(SGLANG_RESIZE_KEY.to_string(), true.into());
 
-            assert_eq!(
-                replacements[0].tokens,
-                frame_block(4).repeat(frames),
-                "{frames} temporal frames"
-            );
-        }
+        let bare = video_replacements_with(
+            &metadata(),
+            vec![12],
+            3,
+            &media,
+            &PreProcessorConfig::default(),
+        );
+        let under_mark = video_replacements_with(&metadata(), vec![12], 3, &media, &marked);
+
+        assert_eq!(stamps(&bare[0]).len(), 3);
+        assert_eq!(bare[0].tokens, under_mark[0].tokens);
+        assert_eq!(bare[0].feature_ranges, under_mark[0].feature_ranges);
     }
 
     #[test]
-    fn sampled_video_under_the_mark_stamps_each_frame_with_its_source_time() {
-        // The road under the mark, the worker whose processor stamps every
-        // clip (`video_replacement` lays the mark on the config by `stamping`):
-        // five frames at 30 fps pair into three temporal frames, each stamped
-        // with its first frame's time.
+    fn sampled_video_stamps_each_frame_with_its_source_time() {
+        // Five frames at 30 fps pair into three temporal frames, each stamped with its first frame's time.
         let replacement = video_replacement(
             &metadata(),
             vec![12],
@@ -1121,7 +1095,7 @@ mod tests {
                 &preprocessed_video(vec![12], 3),
                 Modality::Video,
                 &[sampled(&[0, 15, 30, 45, 60], 30.0)],
-                &stamping(PreProcessorConfig::default()),
+                &PreProcessorConfig::default(),
             )
             .unwrap_err();
 
@@ -1140,7 +1114,7 @@ mod tests {
         // the stamp path reports the same configuration error instead of
         // pairing the frames by the default.
         let meta = metadata();
-        let mut config = stamping(PreProcessorConfig::default());
+        let mut config = PreProcessorConfig::default();
         config.extra.insert(
             "img_token_compression_config".to_string(),
             json!({ "temporal_patch_size": "two" }),
