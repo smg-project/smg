@@ -1106,6 +1106,12 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         as one gRPC stream (see ``smg_grpc_servicer.kv_relay``), or stream load
         records alone when ``request.loads_only`` is set."""
         if request.loads_only:
+            if getattr(self.request_manager, "load_snapshot_reader", None) is None:
+                await context.abort(
+                    grpc.StatusCode.UNIMPLEMENTED,
+                    "Load records unavailable: no load_snapshot_reader on request manager",
+                )
+                return
             async for batch in stream_load_records(
                 self._load_record,
                 context,

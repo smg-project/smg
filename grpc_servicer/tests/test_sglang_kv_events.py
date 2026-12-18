@@ -161,7 +161,10 @@ async def test_servicer_serves_loads_only_without_kv_events(has_kv_config):
 
     config = SimpleNamespace(endpoint="tcp://*:5557", topic="kv") if has_kv_config else None
     servicer = SimpleNamespace(
-        _kv_events_config=config, server_args=SimpleNamespace(dp_size=2), _load_record=load_record
+        _kv_events_config=config,
+        server_args=SimpleNamespace(dp_size=2),
+        request_manager=SimpleNamespace(load_snapshot_reader=object()),
+        _load_record=load_record,
     )
     request = common_pb2.SubscribeKvEventsRequest(loads_only=True)
     batches = []
@@ -194,3 +197,69 @@ async def test_servicer_without_a_publisher_is_unimplemented():
             pass
     assert aborted[0][0] == grpc.StatusCode.UNIMPLEMENTED
     assert "--kv-events-config" in aborted[0][1]
+
+
+@pytest.mark.asyncio
+async def test_servicer_rejects_loads_only_without_snapshot_reader():
+    from smg_grpc_servicer import load_record as load_record_mod
+
+    aborted = []
+    metadata_sent = []
+
+    class Context:
+        def cancelled(self):
+            return True
+
+        async def send_initial_metadata(self, metadata):
+            metadata_sent.append(metadata)
+
+        async def abort(self, code, message):
+            aborted.append((code, message))
+            raise asyncio.CancelledError
+
+    method = _subscribe_method(
+        {
+            "resolved_server_args": lambda args: args,
+            "dp_rank_count": transport.dp_rank_count,
+            "stream_load_records": load_record_mod.stream_load_records,
+        }
+    )
+    servicer = SimpleNamespace(
+        _kv_events_config=None,
+        server_args=SimpleNamespace(dp_size=2),
+        request_manager=SimpleNamespace(),
+        _load_record=lambda dp_rank: None,
+    )
+    with pytest.raises(asyncio.CancelledError):
+        async for _ in method(
+            servicer, common_pb2.SubscribeKvEventsRequest(loads_only=True), Context()
+        ):
+            pass
+
+    assert metadata_sent == []
+    assert aborted and aborted[0][0] == grpc.StatusCode.UNIMPLEMENTED
+
+
+@pytest.mark.asyncio
+async def test_subscribe_kv_events_forwards_load_records_before_first_batch(monkeypatch):
+    seen = []
+
+    async def fake_relay(sources, engine, start, context, **options):
+        seen.append((sources, engine, start, context, options))
+        yield common_pb2.KvEventBatch(sequence_number=1)
+
+    monkeypatch.setattr(transport, "relay", fake_relay)
+    config = SimpleNamespace(endpoint="tcp://*:5557", topic="kv")
+    context = SimpleNamespace()
+    batches = [
+        batch
+        async for batch in transport.subscribe_kv_events(
+            config,
+            SimpleNamespace(dp_size=1),
+            3,
+            context,
+            load_records_before_first_batch=True,
+        )
+    ]
+    assert [b.sequence_number for b in batches] == [1]
+    assert seen[0][4]["load_records_before_first_batch"] is True

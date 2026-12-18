@@ -175,6 +175,10 @@ def test_core_only_clears_the_telemetry_and_keeps_the_core():
         (_record(waiting_requests=0), _record(waiting_requests=1), True),
         (_record(max_running_requests=8), _record(max_running_requests=9), True),
         (_record(), _record(waiting_uncached_tokens=0), True),
+        (_record(), _record(num_resident_tokens=0), True),
+        (_record(num_resident_tokens=0), _record(), True),
+        (_record(num_resident_tokens=0), _record(num_resident_tokens=100), True),
+        (_record(num_resident_tokens=100), _record(num_resident_tokens=100), False),
         (_record(token_usage=0.500), _record(token_usage=0.504), False),
         (_record(token_usage=0.500), _record(token_usage=0.506), True),
         (_record(token_usage=0.5), _record(token_usage=0.5, active_token_usage=0.497), False),
@@ -509,3 +513,36 @@ async def test_stream_load_records_streams_load_only_batches_with_no_events():
     assert all(b.load.load_only and b.load.cache_hit_rate == 0.5 for b in batches)
     assert [b.load.sample for b in batches] == [1, 2, 3, 4]
     assert [b.load.running_requests for b in batches[2:]] == [4, 4]
+
+
+def test_resident_token_change_during_backoff_emits_immediately():
+    source, clock = Source(), Clock()
+    recorder = load_record.LoadRecorder(
+        source,
+        load_tick=0.1,
+        heartbeat_interval=1.0,
+        heartbeat_backoff=5.0,
+        records_before_first_batch=True,
+        ranks=(0,),
+        clock=clock,
+    )
+    assert len(recorder.heartbeats()) == 1
+    # Two unchanged heartbeats put the rank into 5 s backoff.
+    clock.now += 1.0
+    assert len(recorder.heartbeats()) == 1
+    clock.now += 1.0
+    assert len(recorder.heartbeats()) == 1
+    clock.now += 1.0
+    assert recorder.heartbeats() == []
+    # Absent -> 0 and 0 -> 256 both emit within one tick during backoff.
+    source.record.num_resident_tokens = 0
+    clock.now += 0.1
+    present = recorder.heartbeats()
+    assert len(present) == 1
+    assert present[0].load.HasField("num_resident_tokens")
+    assert present[0].load.num_resident_tokens == 0
+    source.record.num_resident_tokens = 256
+    clock.now += 0.1
+    grown = recorder.heartbeats()
+    assert len(grown) == 1
+    assert grown[0].load.num_resident_tokens == 256

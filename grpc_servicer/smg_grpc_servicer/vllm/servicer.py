@@ -95,7 +95,11 @@ from smg_grpc_servicer.vllm.model_info import (
     model_facts,
     server_facts,
 )
-from smg_grpc_servicer.vllm.scheduler_loads import build_loads_response, managed_ranks
+from smg_grpc_servicer.vllm.scheduler_loads import (
+    build_loads_response,
+    managed_ranks,
+    supports_load_records,
+)
 from smg_grpc_servicer.vllm.warmup import WARMUP_ENV, start_engine_warmup
 
 from .mm_keys import (
@@ -1845,6 +1849,13 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
         gRPC stream (see ``smg_grpc_servicer.kv_relay``), or stream load
         records alone when ``request.loads_only`` is set."""
         if request.loads_only:
+            if not supports_load_records(self.engine):
+                await context.abort(
+                    grpc.StatusCode.UNIMPLEMENTED,
+                    "Load records unavailable: vLLM scheduler statistics are disabled "
+                    "or incompatible",
+                )
+                return
             async for proto_batch in stream_load_records(
                 self._load_record,
                 context,

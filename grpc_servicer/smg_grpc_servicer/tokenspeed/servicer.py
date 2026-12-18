@@ -955,6 +955,18 @@ class TokenSpeedSchedulerServicer(tokenspeed_scheduler_pb2_grpc.TokenSpeedSchedu
         :mod:`smg_grpc_servicer.kv_relay`), or stream load records alone when
         ``request.loads_only`` is set."""
         if request.loads_only:
+            if EngineConfigView(self.server_args).server_args.disaggregation_mode == "encode":
+                await context.abort(
+                    grpc.StatusCode.UNIMPLEMENTED,
+                    "Load records are unavailable on TokenSpeed encode workers",
+                )
+                return
+            if getattr(self.async_llm, "load_snapshot_store", None) is None:
+                await context.abort(
+                    grpc.StatusCode.UNIMPLEMENTED,
+                    "Load records require TokenSpeed's load_snapshot_store",
+                )
+                return
             async for batch in stream_load_records(
                 self._load_record,
                 context,

@@ -137,6 +137,14 @@ def _queued(record: common_pb2.EngineLoad) -> int | None:
     return None
 
 
+def _resident(record: common_pb2.EngineLoad) -> int | None:
+    if "num_resident_tokens" in record.DESCRIPTOR.fields_by_name and record.HasField(
+        "num_resident_tokens"
+    ):
+        return record.num_resident_tokens
+    return None
+
+
 def _active(record: common_pb2.EngineLoad) -> float:
     if record.HasField("active_token_usage"):
         return record.active_token_usage
@@ -151,12 +159,13 @@ def _dp_rank_count(record: common_pb2.EngineLoad) -> int | None:
 
 def load_changed(last: common_pb2.EngineLoad, current: common_pb2.EngineLoad) -> bool:
     """Whether the record moved enough from ``last`` to be worth a
-    ``load_only`` batch: any queue, running or window change, KV usage by
-    half a percent, the rate by 5 % or 50 tokens per second."""
+    ``load_only`` batch: any queue, running, resident-token or window change,
+    KV usage by half a percent, the rate by 5 % or 50 tokens per second."""
     if (
         last.running_requests != current.running_requests
         or last.waiting_requests != current.waiting_requests
         or _queued(last) != _queued(current)
+        or _resident(last) != _resident(current)
         or last.max_running_requests != current.max_running_requests
         or _dp_rank_count(last) != _dp_rank_count(current)
         or abs(last.token_usage - current.token_usage) > 0.005
