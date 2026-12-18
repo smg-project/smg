@@ -1084,6 +1084,9 @@ fn gemma4_refused_clip_returns_pooled_output_buffer_for_next_valid_clip() {
         Ok(()),
         "the pins count the calling thread alone: this test must own the process's mode"
     );
+    // Empty the process-wide float shelf and byte pool before warm-up so earlier pins cannot
+    // mask a dropped warm buffer.
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
     let good: Vec<u8> = (0..48 * 48 * 3)
         .map(|i| ((i * 19 + 7) % 251) as u8)
         .collect();
@@ -1180,6 +1183,9 @@ fn gemma4_larger_refused_clips_do_not_evict_warm_pooled_output_buffer() {
         Ok(()),
         "the pins count the calling thread alone: this test must own the process's mode"
     );
+    // The refused 3- and 4-frame clips miss this thread's pool and read the process's shelf
+    // before they reserve: empty it so they reserve fresh storage as the pin assumes.
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
     let good: Vec<u8> = (0..48 * 48 * 3)
         .map(|i| ((i * 19 + 7) % 251) as u8)
         .collect();
