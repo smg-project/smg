@@ -186,9 +186,9 @@ impl DiscoveredWorker {
     /// registered (`h:p` dual-probes HTTP and gRPC; `grpc://h:p` does not); spellings that
     /// parse to the same endpoint hash identically.
     ///
-    /// The reconciler stamps it on every worker it registers. A stamp on the same instance
-    /// that no longer matches the published record is re-registered with an Upsert, in place:
-    /// no removal and no drain, unlike a new `discovery_id`.
+    /// The reconciler stamps it on every worker it registers. When the stamp on the same instance
+    /// no longer matches the published record, the reconciler re-registers the record with an
+    /// Upsert, in place: no removal and no drain, unlike a new `discovery_id`.
     ///
     /// Never log this next to the endpoint: the rendered form can carry credentials, and
     /// the pair would let a reader test guesses offline.

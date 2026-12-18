@@ -16,9 +16,10 @@
 //! }
 //! ```
 //!
-//! The manifest is strict: an unknown field, worker type or version rejects the whole file.
-//! `{"version": 1, "workers": []}` is a valid, intentionally empty fleet. Writers should write a
-//! temporary file in the same directory and rename it over the manifest.
+//! The manifest is strict: an unknown field, worker type or version rejects the whole file, so
+//! a misspelled field fails visibly. `{"version": 1, "workers": []}` is a valid, intentionally
+//! empty fleet. Writers should write a temporary file in the same directory and rename it over
+//! the manifest.
 //!
 //! Editing a record in place, such as correcting its bootstrap port, updates its worker in
 //! place. A new `id` at a reused address signals a new instance there: its worker is removed and
@@ -52,6 +53,7 @@ use crate::fs_watch::{settle, DirectoryWatch};
 
 const MANIFEST_VERSION: u64 = 1;
 
+/// File discovery as the running host needs it.
 #[derive(Debug, Clone)]
 pub struct FileProviderConfig {
     /// The manifest. An absent file is a retryable error, not an empty fleet.
