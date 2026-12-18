@@ -318,7 +318,7 @@ def _publish_pending_kv_events(engine_core: Any, batch_cls: Any) -> None:
     manager_events: list[Any] = []
     manager_drained = False
     try:
-        # Drain the connector first so a connector error leaves block_pool untouched.
+        # Drain connector first so block_pool stays undrained; partial yields append on error.
         if take_connector_events is not None:
             raw_connector_events: Any = take_connector_events()
             if raw_connector_events:

@@ -212,8 +212,20 @@ def _clean_flush_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     if hasattr(plugin, "_flush_fallback_logged"):
         monkeypatch.setattr(plugin, "_flush_fallback_logged", set())
     before = list(sys.meta_path)
-    yield
-    sys.meta_path[:] = before
+    loggers = (logging.getLogger("vllm"), logging.getLogger("smg_grpc_servicer"))
+    saved = [(lg, list(lg.handlers), lg.level, lg.propagate) for lg in loggers]
+    for lg in loggers:
+        lg.handlers = []
+        lg.setLevel(logging.NOTSET)
+        lg.propagate = True
+    try:
+        yield
+    finally:
+        sys.meta_path[:] = before
+        for lg, handlers, level, propagate in saved:
+            lg.handlers = handlers
+            lg.setLevel(level)
+            lg.propagate = propagate
 
 
 def test_reset_prefix_cache_publishes_all_blocks_cleared_in_sequence(
@@ -680,12 +692,45 @@ def test_manager_failure_with_rollback_queue_appends_connector_events_in_order(
     ]
 
 
+def test_generator_connector_failure_requeues_events_it_already_yielded(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A generator connector (like vLLM's MultiConnector) that raises midway has
+    already handed over earlier events; those events are appended to the rollback queue."""
+    _, engine_core_cls = _install_fake_vllm(monkeypatch)
+    assert engine_core_cls is not None
+    plugin.register()
+
+    yielded = _BlockStored(block_hashes=[999])
+
+    class _MultiLikeConnector(_FakeConnector):
+        def take_events(self) -> Iterator[_KVCacheEvent]:  # type: ignore[override]
+            yield yielded
+            raise RuntimeError("second child failed")
+
+    scheduler = _FakeScheduler(connector=_MultiLikeConnector())
+    with caplog.at_level(logging.WARNING, logger="smg_grpc_servicer"):
+        assert engine_core_cls(scheduler).reset_prefix_cache(False, False) is True
+
+    assert any(
+        r.levelno == logging.WARNING and "restored 1 pending event(s)" in r.getMessage()
+        for r in caplog.records
+    )
+    assert scheduler.kv_event_publisher.published == []
+    assert scheduler.kv_cache_manager.block_pool.kv_event_queue == [
+        _AllBlocksCleared(),
+        yielded,
+    ]
+
+
 def test_hook_binds_the_installed_vllm(monkeypatch: pytest.MonkeyPatch) -> None:
     """Engine-gated check: the hook binds real vLLM's EngineCore and KV event internals."""
     pytest.importorskip("vllm")
     core = importlib.import_module("vllm.v1.engine.core")
     kv_events = importlib.import_module("vllm.distributed.kv_events")
     kv_mgr = importlib.import_module("vllm.v1.core.kv_cache_manager")
+    kv_cfg = importlib.import_module("vllm.v1.kv_cache_interface")
 
     original = getattr(
         core.EngineCore.reset_prefix_cache,
@@ -700,6 +745,38 @@ def test_hook_binds_the_installed_vllm(monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(batch.events) == 1
     assert plugin._accepts_call(kv_mgr.KVCacheManager.take_events, None)
     assert plugin._accepts_call(kv_events.ZmqEventPublisher.publish, None, batch)
+
+    # Exercise the hooked reset_prefix_cache with a real event-enabled manager
+    # so a renamed block_pool or non-list kv_event_queue fails this test.
+    manager = kv_mgr.KVCacheManager(
+        kv_cache_config=kv_cfg.KVCacheConfig(num_blocks=2, kv_cache_tensors=[], kv_cache_groups=[]),
+        max_model_len=16,
+        scheduler_block_size=16,
+        hash_block_size=16,
+        enable_caching=False,
+        enable_kv_cache_events=True,
+    )
+    assert isinstance(manager.block_pool.kv_event_queue, list)
+
+    published: list[Any] = []
+
+    class _RecordingPublisher:
+        def publish(self, events: Any) -> None:
+            published.append(events)
+
+    scheduler = types.SimpleNamespace(
+        kv_cache_manager=manager,
+        kv_event_publisher=_RecordingPublisher(),
+        connector=None,
+        reset_prefix_cache=lambda *_args, **_kwargs: manager.block_pool.reset_prefix_cache(),
+    )
+    engine = object.__new__(core.EngineCore)
+    engine.scheduler = scheduler
+    assert engine.reset_prefix_cache(False, False) is True
+    assert len(published) == 1
+    assert isinstance(published[0], kv_events.KVEventBatch)
+    assert [type(event) for event in published[0].events] == [kv_events.AllBlocksCleared]
+    assert manager.block_pool.kv_event_queue == []
 
 
 @pytest.mark.parametrize(
