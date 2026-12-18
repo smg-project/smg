@@ -5100,24 +5100,32 @@ pub(crate) mod tests {
         let lead4 = add(&[0xF0, 0x9F, 0x98], false); // U+1F600 (F0 9F 98 80)
         let cont4 = add(&[0x80], false);
         let p1_lead3 = add(&[b' ', 0xE4, 0xB8], false); // 1-byte ASCII prefix
+        let p1_lead4 = add(&[b' ', 0xF0, 0x9F, 0x98], false); // 1-byte ASCII prefix + 4-byte lead
         let p_utf8_lead3 = add(&[0xE4, 0xB8, 0xAD, 0xE6, 0x96], false); // "中" + lead of '文' (E6 96 87)
         let cont_wen = add(&[0x87], false);
-        let p_long_lead2 = add(&[b'h', b'e', b'l', b'l', b'o', b' ', 0xC3], false);
+        let p8_lead2 = add(b"12345678\xC3", false); // 8-byte prefix crossing 8 B min alloc
+        let p8_lead3 = add(b"12345678\xE4\xB8", false);
+        let p8_lead4 = add(b"12345678\xF0\x9F\x98", false);
+        let cont2_with_rest = add(&[0xA9, b'!', b'x'], false);
         let cont3_with_rest = add(&[0xAD, b'!', b'x'], false);
         let sp_skip = add(b"<sp>", true);
         let table = b.finish();
 
         for skip in [false, true] {
-            for &(t1, t2, want, rest_len, want_min_cap) in &[
-                (lead2, cont2, "\u{00E9}", 0usize, 8usize),
-                (lead3, cont3, "\u{4E2D}", 0, 8),
-                (lead3_dup, cont3_dup, "\u{4E2D}", 0, 8),
-                (lead4, cont4, "\u{1F600}", 0, 8),
-                (p1_lead3, cont3, " \u{4E2D}", 0, 8),
-                (p_utf8_lead3, cont_wen, "\u{4E2D}\u{6587}", 0, 8),
-                (p_long_lead2, cont2, "hello \u{00E9}", 0, 8),
-                (lead3, cont3_with_rest, "\u{4E2D}!x", 2, 8),
-                (p1_lead3, cont3_with_rest, " \u{4E2D}!x", 2, 8),
+            for &(t1, t2, want, rest_len) in &[
+                (lead2, cont2, "\u{00E9}", 0usize),
+                (lead3, cont3, "\u{4E2D}", 0),
+                (lead3_dup, cont3_dup, "\u{4E2D}", 0),
+                (lead4, cont4, "\u{1F600}", 0),
+                (p1_lead3, cont3, " \u{4E2D}", 0),
+                (p_utf8_lead3, cont_wen, "\u{4E2D}\u{6587}", 0),
+                (p8_lead2, cont2, "12345678\u{00E9}", 0),
+                (p8_lead3, cont3, "12345678\u{4E2D}", 0),
+                (p8_lead4, cont4, "12345678\u{1F600}", 0),
+                (lead3, cont3_with_rest, "\u{4E2D}!x", 2),
+                (p1_lead3, cont3_with_rest, " \u{4E2D}!x", 2),
+                (p8_lead2, cont2_with_rest, "12345678\u{00E9}!x", 2),
+                (p8_lead3, cont3_with_rest, "12345678\u{4E2D}!x", 2),
             ] {
                 let mut dec = ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Drop);
                 let mut out1 = String::new();
@@ -5152,13 +5160,35 @@ pub(crate) mod tests {
                     ref_buf.reserve(want.len());
                     ref_buf.capacity()
                 };
-                assert!(out2.capacity() >= want_min_cap);
                 assert_eq!(
                     out2.capacity(),
                     expected_cap,
                     "fresh buffer cap for {want:?}"
                 );
             }
+
+            // Pin `out.reserve(1 + N)` on the 1-byte ASCII prefix road: a full 4 B buffer
+            // grows once `4 -> 9` with `reserve(5)`, vs `4 -> 8 -> 16` without it (or 10 if +1).
+            let mut dec = ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Drop);
+            let mut out = String::with_capacity(4);
+            out.push_str("abcd");
+            assert_eq!(out.capacity(), 4);
+            let v0 = validated_bytes();
+            assert!(!dec.step_into(p1_lead4, &mut out).expect("p1 t1"));
+            assert_ne!(dec.deferred_len, 0);
+            assert_eq!(dec.pending.bytes.capacity(), 0);
+            assert!(dec.step_into(cont4, &mut out).expect("p1 t2"));
+            assert_eq!(out, "abcd \u{1F600}");
+            assert_eq!(dec.pending.bytes.capacity(), 0);
+            assert_eq!(validated_bytes() - v0, 0);
+            let expected_p1_cap = {
+                let mut ref_buf = String::with_capacity(4);
+                ref_buf.push_str("abcd");
+                ref_buf.reserve(5);
+                ref_buf.capacity()
+            };
+            assert_eq!(expected_p1_cap, 9);
+            assert_eq!(out.capacity(), expected_p1_cap, "p1_lead4 reserve(1 + 4)");
         }
 
         // Pair interrupted by finish, then stream reused: subsequent pair still takes fast path.
