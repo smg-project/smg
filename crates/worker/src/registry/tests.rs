@@ -5332,3 +5332,155 @@ fn worker_id_index_swap_remove_updates_moved_entry_and_handles_retype() {
         .is_empty());
     assert_eq!(registry.get_worker_distribution(), (0, 0));
 }
+
+#[test]
+fn load_group_summary_tracks_membership_overrides_replaces_and_refreshes() {
+    let registry = WorkerRegistry::new();
+    let key =
+        |model: &str, worker_type: WorkerType, connection_mode: ConnectionMode| WorkerGroupKey {
+            model_id: model.to_string(),
+            worker_type,
+            connection_mode,
+        };
+    let make = |url: &str,
+                models: &[&str],
+                worker_type: WorkerType,
+                connection_mode: ConnectionMode,
+                interval: Option<u64>|
+     -> Arc<dyn Worker> {
+        let mut spec = crate::worker::WorkerSpec::new(url);
+        spec.load_monitor_interval_secs = interval;
+        Arc::new(
+            BasicWorkerBuilder::from_spec(spec)
+                .worker_type(worker_type)
+                .connection_mode(connection_mode)
+                .models(
+                    models
+                        .iter()
+                        .map(|m| ModelCard::new(*m))
+                        .collect::<Vec<_>>(),
+                )
+                .build(),
+        )
+    };
+
+    let m1_http = key("m1", WorkerType::Regular, ConnectionMode::Http);
+    let m2_http = key("m2", WorkerType::Regular, ConnectionMode::Http);
+    let m1_prefill_grpc = key("m1", WorkerType::Prefill, ConnectionMode::Grpc);
+    assert_eq!(
+        registry.load_group_summary(&m1_http),
+        WorkerGroupSummary::default()
+    );
+
+    let w1 = make(
+        "http://g1:8000",
+        &["m1", "m2"],
+        WorkerType::Regular,
+        ConnectionMode::Http,
+        Some(5),
+    );
+    let w2 = make(
+        "http://g2:8000",
+        &["m1"],
+        WorkerType::Regular,
+        ConnectionMode::Http,
+        Some(2),
+    );
+    let w3 = make(
+        "http://g3:8000",
+        &["m1"],
+        WorkerType::Regular,
+        ConnectionMode::Http,
+        Some(2),
+    );
+    let id1 = registry.register(Arc::clone(&w1)).unwrap();
+    let id2 = registry.register(Arc::clone(&w2)).unwrap();
+    let id3 = registry.register(Arc::clone(&w3)).unwrap();
+
+    assert_eq!(
+        registry.load_group_summary(&m1_http),
+        WorkerGroupSummary {
+            member_count: 3,
+            min_load_monitor_interval_secs: Some(2),
+        }
+    );
+    assert_eq!(
+        registry.load_group_summary(&m2_http),
+        WorkerGroupSummary {
+            member_count: 1,
+            min_load_monitor_interval_secs: Some(5),
+        }
+    );
+    assert_eq!(registry.indexed_group_keys(&w1).len(), 2);
+
+    // Duplicate min override survives removing one holder and lifts when both leave.
+    registry.remove(&id2).unwrap();
+    assert_eq!(
+        registry.load_group_summary(&m1_http),
+        WorkerGroupSummary {
+            member_count: 2,
+            min_load_monitor_interval_secs: Some(2),
+        }
+    );
+    registry.remove(&id3).unwrap();
+    assert_eq!(
+        registry.load_group_summary(&m1_http),
+        WorkerGroupSummary {
+            member_count: 1,
+            min_load_monitor_interval_secs: Some(5),
+        }
+    );
+
+    // Refreshing cards leaves model_index summaries and indexed keys unchanged.
+    assert!(registry.refresh_models(&w1, vec![ModelCard::new("m-refreshed")]));
+    assert_eq!(registry.load_group_summary(&m1_http).member_count, 1);
+    assert_eq!(
+        registry
+            .load_group_summary(&key(
+                "m-refreshed",
+                WorkerType::Regular,
+                ConnectionMode::Http
+            ))
+            .member_count,
+        0
+    );
+    let indexed = registry.indexed_group_keys(&w1);
+    assert!(indexed.contains(&m1_http));
+    assert!(indexed.contains(&m2_http));
+
+    // Replacing w1 with a different type, connection mode, model set, and override moves summaries cleanly.
+    let w1_next = make(
+        "http://g1:8000",
+        &["m1"],
+        WorkerType::Prefill,
+        ConnectionMode::Grpc,
+        None,
+    );
+    assert!(registry.replace(&id1, Arc::clone(&w1_next)));
+    assert_eq!(
+        registry.load_group_summary(&m1_http),
+        WorkerGroupSummary::default()
+    );
+    assert_eq!(
+        registry.load_group_summary(&m2_http),
+        WorkerGroupSummary::default()
+    );
+    assert_eq!(
+        registry.load_group_summary(&m1_prefill_grpc),
+        WorkerGroupSummary {
+            member_count: 1,
+            min_load_monitor_interval_secs: None,
+        }
+    );
+    assert!(registry.indexed_group_keys(&w1).is_empty());
+    assert_eq!(
+        registry.indexed_group_keys(&w1_next),
+        vec![m1_prefill_grpc.clone()]
+    );
+    assert_eq!(registry.load_group_keys(), vec![m1_prefill_grpc.clone()]);
+
+    registry.remove(&id1).unwrap();
+    assert!(registry.load_group_keys().is_empty());
+    assert!(registry.model_group_summaries.is_empty());
+    assert!(registry.worker_indexed_models.is_empty());
+}
