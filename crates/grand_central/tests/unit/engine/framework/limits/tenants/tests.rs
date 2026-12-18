@@ -42,6 +42,18 @@ impl<const N: usize> Tenants<N> {
         self.shard(tenant).0.lock().told
     }
 
+    /// Where a shard's pass count ends, in bytes from the shard's start.
+    pub(in crate::engine::framework::limits) fn pass_count_ends() -> usize {
+        let shard = Shard::<N>::default();
+        let counted = shard.0.lock();
+        let passed = &counted.judged.passed;
+        ptr::from_ref(passed) as usize - ptr::from_ref(&shard) as usize + size_of_val(passed)
+    }
+}
+
+/// The readings of the save and take-over tests, which run only under `controller`.
+#[cfg(feature = "controller")]
+impl<const N: usize> Tenants<N> {
     /// The places the table's counters hold.
     pub(in crate::engine::framework::limits) fn places(&self) -> usize {
         self.held.load(Relaxed)
@@ -58,14 +70,6 @@ impl<const N: usize> Tenants<N> {
 
     pub(in crate::engine::framework::limits) fn shard_is_locked(&self, index: usize) -> bool {
         self.shards[index].0.is_locked()
-    }
-
-    /// Where a shard's pass count ends, in bytes from the shard's start.
-    pub(in crate::engine::framework::limits) fn pass_count_ends() -> usize {
-        let shard = Shard::<N>::default();
-        let counted = shard.0.lock();
-        let passed = &counted.judged.passed;
-        ptr::from_ref(passed) as usize - ptr::from_ref(&shard) as usize + size_of_val(passed)
     }
 }
 

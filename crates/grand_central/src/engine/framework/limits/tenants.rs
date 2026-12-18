@@ -302,6 +302,7 @@ impl<const N: usize> Tenants<N> {
             }
         }
     }
+
     /// Runs `turn` with every shard's lock held.
     pub(super) fn locked<R>(&self, turn: impl FnOnce() -> R) -> R {
         let _held = self.shards.each_ref().map(|shard| shard.0.lock());
@@ -384,5 +385,5 @@ impl<const N: usize> Tenants<N> {
 }
 
 #[cfg(test)]
-#[path = "../../../../tests/unit/engine/framework/limits/tenants.rs"]
+#[path = "../../../../tests/unit/engine/framework/limits/tenants/tests.rs"]
 mod tests;
