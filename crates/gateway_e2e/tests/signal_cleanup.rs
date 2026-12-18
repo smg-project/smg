@@ -891,7 +891,10 @@ fn documents_report_write_error_names_kept_folder() -> Result<()> {
     let root = tempfile::tempdir()?;
     let out = root.path().join("out");
     let stand_in = root.path().join("stand-in");
-    fs::write(&stand_in, "#!/bin/sh\nexit 1\n")?;
+    fs::write(
+        &stand_in,
+        "#!/bin/sh\necho 'profiles.main.filters: unknown field `filters`' >&2\nexit 1\n",
+    )?;
     fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755))?;
     let stdout = fs::OpenOptions::new().write(true).open(dev_full)?;
     let output = Command::new(env!("CARGO_BIN_EXE_gateway-e2e"))

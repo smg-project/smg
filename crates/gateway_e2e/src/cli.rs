@@ -255,19 +255,10 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
             Ok(result) => finish_run(result, &report_out, &mut io::stdout(), &mut io::stderr()),
             Err(error) => {
                 let _ = writeln!(io::stderr(), "gateway-e2e: {error:#}");
-                FinishOutcome::keep(NO_RUN)
+                FinishOutcome::Keep(NO_RUN)
             }
         },
-        |outcome| {
-            if outcome.remove_folder {
-                let _ = close_folder(
-                    suite::close_run_folder(&out, made, &[]),
-                    &mut io::stdout(),
-                    &mut io::stderr(),
-                );
-            }
-            outcome.code
-        },
+        |outcome| close_after_report(outcome, &out, made, &mut io::stdout(), &mut io::stderr()),
     ))
 }
 
@@ -327,17 +318,24 @@ fn close_folder(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FinishOutcome {
-    code: u8,
-    remove_folder: bool,
+enum FinishOutcome {
+    RemoveIfMade,
+    Keep(u8),
 }
 
-impl FinishOutcome {
-    const fn keep(code: u8) -> Self {
-        Self {
-            code,
-            remove_folder: false,
+fn close_after_report(
+    outcome: FinishOutcome,
+    out: &Path,
+    made: Option<RunFolder>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> u8 {
+    match outcome {
+        FinishOutcome::RemoveIfMade => {
+            let _ = close_folder(suite::close_run_folder(out, made, &[]), stdout, stderr);
+            suite::ALL_PASSED
         }
+        FinishOutcome::Keep(code) => code,
     }
 }
 
@@ -393,19 +391,16 @@ fn finish_run(
                 Ok(code) => {
                     if cleanup_errors.is_empty() {
                         if code == suite::ALL_PASSED {
-                            return FinishOutcome {
-                                code,
-                                remove_folder: true,
-                            };
+                            return FinishOutcome::RemoveIfMade;
                         }
                         if !close_folder(
                             suite::close_run_folder(out, None, &outcomes),
                             stdout,
                             stderr,
                         ) {
-                            return FinishOutcome::keep(NO_RUN);
+                            return FinishOutcome::Keep(NO_RUN);
                         }
-                        return FinishOutcome::keep(code);
+                        return FinishOutcome::Keep(code);
                     }
                     None
                 }
@@ -427,11 +422,11 @@ fn finish_run(
                 } else {
                     let _ = close_folder(Ok(Some(kept)), stdout, stderr);
                 }
-                return FinishOutcome::keep(suite::CLEANUP_FAILED);
+                return FinishOutcome::Keep(suite::CLEANUP_FAILED);
             }
             // Keep the run folder when the report could not be written so logs are not lost.
             let _ = writeln!(stderr, "the run folder is kept: {}", out.display());
-            FinishOutcome::keep(NO_RUN)
+            FinishOutcome::Keep(NO_RUN)
         }
         Run::Stopped {
             signal,
@@ -448,7 +443,7 @@ fn finish_run(
                 );
             }
             let _ = writeln!(stdout, "the run folder is kept: {}", out.display());
-            FinishOutcome::keep(signal.exit_code())
+            FinishOutcome::Keep(signal.exit_code())
         }
     }
 }

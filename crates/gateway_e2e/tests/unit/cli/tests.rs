@@ -98,7 +98,7 @@ fn finish_run_prints_report_keeps_folder_and_fails_on_cleanup_errors() {
 
     let stdout = String::from_utf8(stdout).unwrap();
     let stderr = String::from_utf8(stderr).unwrap();
-    assert_eq!(finished, FinishOutcome::keep(suite::CLEANUP_FAILED));
+    assert_eq!(finished, FinishOutcome::Keep(suite::CLEANUP_FAILED));
     assert!(kept, "run folder was removed despite cleanup errors");
     assert!(stdout.contains("ok   plans/one"), "stdout:\n{stdout}");
     assert!(
@@ -140,7 +140,7 @@ fn finish_run_preserves_signal_and_reports_cleanup_errors() {
     let stderr = String::from_utf8(stderr).unwrap();
     assert_eq!(
         finished,
-        FinishOutcome::keep(StopSignal::Terminate.exit_code())
+        FinishOutcome::Keep(StopSignal::Terminate.exit_code())
     );
     assert!(kept, "run folder was removed on signal stop");
     assert!(
@@ -197,7 +197,7 @@ fn finish_run_fails_and_keeps_folder_on_report_write_error() {
     let _ = fs::remove_dir_all(&out);
 
     let stderr = String::from_utf8(stderr).unwrap();
-    assert_eq!(finished, FinishOutcome::keep(NO_RUN));
+    assert_eq!(finished, FinishOutcome::Keep(NO_RUN));
     assert!(kept, "run folder was removed despite report write error");
     assert!(
         stderr.contains("simulated write failure"),
@@ -228,7 +228,7 @@ fn finish_run_preserves_cleanup_exit_code_on_report_write_error() {
     let _ = fs::remove_dir_all(&out);
 
     let stderr = String::from_utf8(stderr).unwrap();
-    assert_eq!(finished, FinishOutcome::keep(suite::CLEANUP_FAILED));
+    assert_eq!(finished, FinishOutcome::Keep(suite::CLEANUP_FAILED));
     assert!(kept, "run folder was removed despite cleanup errors");
     assert!(
         stderr.contains("simulated write failure"),
@@ -258,13 +258,7 @@ fn finish_run_ignores_broken_pipe() {
         &mut stdout,
         &mut stderr,
     );
-    assert_eq!(
-        passed,
-        FinishOutcome {
-            code: suite::ALL_PASSED,
-            remove_folder: true,
-        }
-    );
+    assert_eq!(passed, FinishOutcome::RemoveIfMade);
     assert!(
         stderr.is_empty(),
         "stderr:\n{}",
@@ -281,7 +275,7 @@ fn finish_run_ignores_broken_pipe() {
         &mut stderr,
     );
     let _ = fs::remove_dir_all(&out);
-    assert_eq!(failed, FinishOutcome::keep(suite::A_CELL_FAILED));
+    assert_eq!(failed, FinishOutcome::Keep(suite::A_CELL_FAILED));
     assert!(
         stderr.is_empty(),
         "stderr:\n{}",
@@ -306,7 +300,7 @@ fn finish_run_prints_failed_cell_and_keeps_folder() {
     let _ = fs::remove_dir_all(&out);
 
     let stdout = String::from_utf8(stdout).unwrap();
-    assert_eq!(finished, FinishOutcome::keep(suite::A_CELL_FAILED));
+    assert_eq!(finished, FinishOutcome::Keep(suite::A_CELL_FAILED));
     assert!(
         stderr.is_empty(),
         "stderr:\n{}",
@@ -422,7 +416,7 @@ fn finish_run_exits_no_run_when_kept_folder_write_fails() {
     let _ = fs::remove_dir_all(&out);
 
     let stderr = String::from_utf8(stderr).unwrap();
-    assert_eq!(finished, FinishOutcome::keep(NO_RUN));
+    assert_eq!(finished, FinishOutcome::Keep(NO_RUN));
     assert!(kept, "run folder was removed after failed cell");
     assert!(
         stderr.contains("the run folder is kept:"),
@@ -489,7 +483,7 @@ fn finish_run_cleanup_error_falls_back_to_stderr_when_kept_folder_write_fails() 
     let _ = fs::remove_dir_all(&out);
 
     let stderr = String::from_utf8(stderr).unwrap();
-    assert_eq!(finished, FinishOutcome::keep(suite::CLEANUP_FAILED));
+    assert_eq!(finished, FinishOutcome::Keep(suite::CLEANUP_FAILED));
     assert!(kept, "run folder was removed despite cleanup errors");
     assert!(
         stderr.contains("the run folder is kept:"),
@@ -515,18 +509,18 @@ fn finish_interruptibly_skips_folder_removal_when_interrupted() {
             // SAFETY: SIGTERM is handled by the installed Tokio signal listener.
             let rc = unsafe { libc::raise(libc::SIGTERM) };
             assert_eq!(rc, 0, "raise(SIGTERM) failed");
-            let _ = release_rx.recv();
-            FinishOutcome {
-                code: suite::ALL_PASSED,
-                remove_folder: true,
-            }
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            FinishOutcome::RemoveIfMade
         },
         |outcome| {
             after_ran = true;
-            if outcome.remove_folder {
-                let _ = suite::close_run_folder(&out, Some(folder), &[]);
-            }
-            outcome.code
+            close_after_report(
+                outcome,
+                &out,
+                Some(folder),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            )
         },
     );
     drop(release_tx);
@@ -536,6 +530,51 @@ fn finish_interruptibly_skips_folder_removal_when_interrupted() {
     assert_eq!(code, ExitCode::from(StopSignal::Terminate.exit_code()));
     assert!(!after_ran, "folder removal ran despite signal interrupt");
     assert!(kept, "run folder must not be removed once interrupted");
+}
+
+#[test]
+fn close_after_report_removes_passing_folder_and_keeps_failed_folder() {
+    let (passed_out, passed_folder) = suite::new_run_folder().unwrap();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let passed_code = close_after_report(
+        FinishOutcome::RemoveIfMade,
+        &passed_out,
+        Some(passed_folder),
+        &mut stdout,
+        &mut stderr,
+    );
+    let passed_removed = !passed_out.exists();
+    let _ = fs::remove_dir_all(&passed_out);
+
+    assert_eq!(passed_code, suite::ALL_PASSED);
+    assert!(passed_removed, "passing run folder was not removed");
+    assert!(
+        stderr.is_empty(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&stderr)
+    );
+
+    let (failed_out, failed_folder) = suite::new_run_folder().unwrap();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let failed_code = close_after_report(
+        FinishOutcome::Keep(suite::A_CELL_FAILED),
+        &failed_out,
+        Some(failed_folder),
+        &mut stdout,
+        &mut stderr,
+    );
+    let failed_kept = failed_out.exists();
+    let _ = fs::remove_dir_all(&failed_out);
+
+    assert_eq!(failed_code, suite::A_CELL_FAILED);
+    assert!(failed_kept, "failed run folder was removed");
+    assert!(
+        stderr.is_empty(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&stderr)
+    );
 }
 
 #[test]
@@ -568,14 +607,13 @@ fn finish_interruptibly_does_not_delete_folder_when_signaled_during_report() {
             )
         },
         |finished| {
-            if finished.remove_folder {
-                let _ = close_folder(
-                    suite::close_run_folder(&out, Some(folder), &[]),
-                    &mut Vec::new(),
-                    &mut Vec::new(),
-                );
-            }
-            finished.code
+            close_after_report(
+                finished,
+                &out,
+                Some(folder),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            )
         },
     );
     let exists = out.exists();
