@@ -432,21 +432,30 @@ const PATCH_STACK_BYTES: usize = DEFAULT_PATCH_SIZE * DEFAULT_PATCH_SIZE * CHANN
 struct BatchEncoder<'a> {
     params: Params,
     pixels: &'a Pixels,
-    writer: Option<WireWriter>,
+    writer: Option<Option<WireWriter>>,
     shared: Option<ClipBicubic>,
 }
 
 impl<'a> BatchEncoder<'a> {
     fn new(params: Params, pixels: &'a Pixels) -> Self {
-        let writer = (cfg!(target_endian = "little") && pixels.one_table())
-            .then(|| WireWriter::new(&pixels.norm, EncoderDtype::Float32))
-            .flatten();
         Self {
             params,
             pixels,
-            writer,
+            writer: None,
             shared: None,
         }
+    }
+
+    /// Lazily build the `f32` writer once the first frame passes validation.
+    fn writer(&mut self) -> Option<&WireWriter> {
+        let pixels = self.pixels;
+        self.writer
+            .get_or_insert_with(|| {
+                (cfg!(target_endian = "little") && pixels.one_table())
+                    .then(|| WireWriter::new(&pixels.norm, EncoderDtype::Float32))
+                    .flatten()
+            })
+            .as_ref()
     }
 
     /// Reuse the cached clip kernel for `source`, or build one when more frames remain.
@@ -490,13 +499,16 @@ impl<'a> BatchEncoder<'a> {
         let (src_w, src_h) = frame.dimensions();
         let (source_w, source_h) = (src_w as usize, src_h as usize);
         let layout = Layout::new(source_w, source_h, self.params, self.pixels)?;
+        // Validate frame bytes before building resize kernels or writer tables, matching `main`.
+        let raw = frame.rgb()?;
         let filter = self.pixels.filter;
         let shared = self.shared_resize(remaining, (src_w, src_h), &layout);
-        let data = layout.pixels_shared(frame.rgb()?, source_w, source_h, filter, shared)?;
-        let written = if let Some(writer) = self.writer.as_ref() {
-            write_patches_with_writer(writer, &data, &layout, self.params, band)
+        let data = layout.pixels_shared(raw, source_w, source_h, filter, shared)?;
+        let params = self.params;
+        let written = if let Some(writer) = self.writer() {
+            write_patches_with_writer(writer, &data, &layout, params, band)
         } else {
-            write_patches_with_lut(&self.pixels.lut, &data, &layout, self.params, band)
+            write_patches_with_lut(&self.pixels.lut, &data, &layout, params, band)
         };
         band[written..].fill(0.0);
         Ok(layout)
@@ -1592,6 +1604,68 @@ mod tests {
                 two_pass.encoder_input.write_as(EncoderDtype::Float32),
                 one_pass.encoder_input.write_as(EncoderDtype::Float32),
                 "patch_size={patch_size} wire parity"
+            );
+        }
+    }
+
+    /// Malformed borrowed frames fail with `ShapeError` before any kernel work.
+    #[test]
+    fn malformed_video_frames_return_shape_errors_before_kernel_work() {
+        let processor = Gemma4Processor::from_config_for(&video_config(), Modality::Video).unwrap();
+        let clip = VideoClipOptions::sampled_at(2.0);
+        let good_data = vec![12_u8; 64 * 64 * 3];
+        let good = RgbFrameRef {
+            width: 64,
+            height: 64,
+            data: &good_data,
+        };
+        let short = RgbFrameRef {
+            width: 64,
+            height: 64,
+            data: &[0_u8; 10],
+        };
+        let empty = RgbFrameRef {
+            width: 64,
+            height: 64,
+            data: &[],
+        };
+        let long_data = vec![0_u8; 64 * 64 * 3 + 1];
+        let long = RgbFrameRef {
+            width: 64,
+            height: 64,
+            data: &long_data,
+        };
+        let huge = RgbFrameRef {
+            width: 200_000,
+            height: 1,
+            data: &[0_u8; 3],
+        };
+        for frames in [
+            vec![short, short],
+            vec![empty, empty],
+            vec![long, long],
+            vec![good, short],
+            vec![good, empty],
+            vec![huge, huge],
+        ] {
+            let err = processor.preprocess_video_rgb(&frames, &clip).unwrap_err();
+            assert!(
+                matches!(err, TransformError::ShapeError(ref msg) if msg.contains("Gemma 4 RGB frame has")),
+                "{err:?}"
+            );
+        }
+        for (w, h) in [(0_u32, 10_u32), (10, 0), (0, 0)] {
+            let zero = RgbFrameRef {
+                width: w,
+                height: h,
+                data: &[],
+            };
+            let err = processor
+                .preprocess_video_rgb(&[zero, zero], &clip)
+                .unwrap_err();
+            assert!(
+                matches!(err, TransformError::ShapeError(ref msg) if msg.contains("cannot resize an empty")),
+                "{w}x{h}: {err:?}"
             );
         }
     }

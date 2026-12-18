@@ -993,6 +993,34 @@ fn a_gemma4_clip_writes_its_frames_into_one_tensor() {
     );
 }
 
+/// A malformed first Gemma 4 video frame fails with `ShapeError` before building resize kernels.
+#[test]
+fn a_malformed_gemma4_video_frame_builds_no_resize_kernels() {
+    let _window = window();
+    let _ = buffer_pool::trim_if_quiet();
+    let _ = buffer_pool::trim_if_quiet();
+    let processor =
+        Gemma4Processor::from_config_for(&PreProcessorConfig::default(), Modality::Video)
+            .expect("video processor");
+    let clip = VideoClipOptions::sampled_at(2.0);
+    // 200_000 x 1 -> 3360 x 48 would allocate ~8 MiB of kernel weights if built before `rgb()`.
+    let bad = RgbFrameRef {
+        width: 200_000,
+        height: 1,
+        data: &[0_u8; 3],
+    };
+    let batch_tensor_bytes = 2 * 630 * 768 * size_of::<f32>();
+    let (result, count) = counted(|| processor.preprocess_video_rgb(&[bad, bad], &clip));
+    assert!(
+        matches!(result, Err(TransformError::ShapeError(ref msg)) if msg.contains("has 3 bytes")),
+        "{result:?}"
+    );
+    assert!(
+        count.large <= 1 && count.bytes < batch_tensor_bytes + LARGE,
+        "malformed frame must allocate no resize kernels: {count:?}"
+    );
+}
+
 /// The Inkling processor's rescaled path walks the resized image where the resize left it:
 /// it allocates what the resize and the plain preprocess of the resized image allocate,
 /// less the one copy the plain path takes of an RGB8 image, three bytes a pixel.
