@@ -10,6 +10,7 @@ from smg_grpc_servicer.load_record import engine_load_from
 from smg_grpc_servicer.vllm.loads import scheduler_load_fields
 
 _MAX_INT32 = 2**31 - 1
+_MISSING = object()
 
 
 def managed_ranks(engine):
@@ -82,16 +83,16 @@ def _stats_for_rank(stat_loggers, ranks, rank):
         per_engine = getattr(logger, "per_engine_stat_loggers", None)
         if isinstance(per_engine, Mapping):
             nested = per_engine.get(rank)
-            if nested is not None and hasattr(nested, "last_scheduler_stats"):
-                stats = getattr(nested, "last_scheduler_stats", None)
-                if stats is not None:
-                    return stats
-                continue
+            if nested is not None:
+                stats = getattr(nested, "last_scheduler_stats", _MISSING)
+                if stats is not _MISSING:
+                    if stats is not None:
+                        return stats
+                    continue
         if (
             len(ranks) == 1
             and not getattr(logger, "aggregated", False)
             and getattr(logger, "engine_index", ranks[0]) == ranks[0]
-            and hasattr(logger, "last_scheduler_stats")
         ):
             stats = getattr(logger, "last_scheduler_stats", None)
             if stats is not None:

@@ -376,20 +376,32 @@ def test_single_rank_get_loads_reads_only_the_requested_rank(shape):
         def __len__(self):
             return len(self._data)
 
+    stats_reads = 0
+
+    class CountingStatsLogger:
+        def __init__(self, value):
+            self._value = value
+
+        @property
+        def last_scheduler_stats(self):
+            nonlocal stats_reads
+            stats_reads += 1
+            return self._value
+
     ranks = tuple(range(8))
     raw = {rank: stats(rank + 1, rank, (rank + 1) / 10.0) for rank in ranks}
     if shape == "aggregated_logger":
         counted = CountingMapping(raw)
         logger = NS(last_scheduler_stats_dict=counted)
     else:
-        counted = CountingMapping(
-            {rank: NS(last_scheduler_stats=value) for rank, value in raw.items()}
-        )
+        counted = CountingMapping({rank: CountingStatsLogger(value) for rank, value in raw.items()})
         logger = NS(per_engine_stat_loggers=counted)
 
     result = loads.build_loads_response(engine([logger], ranks), pb.GetLoadsRequest(dp_rank=3))
     assert [(item.dp_rank, item.num_running_reqs) for item in result.loads] == [(3, 4)]
     assert counted.lookups == 1
+    if shape == "per_engine_loggers":
+        assert stats_reads == 1
 
 
 @pytest.mark.parametrize(
@@ -445,6 +457,28 @@ def test_single_rank_get_loads_reads_only_the_requested_rank(shape):
             (5,),
             {},
             id="scalar_mismatched_engine_index_rejected",
+        ),
+        pytest.param(
+            [
+                NS(
+                    per_engine_stat_loggers={0: NS(last_scheduler_stats=None)},
+                    last_scheduler_stats=stats(9, 0, 0.1),
+                )
+            ],
+            (0,),
+            {},
+            id="per_engine_none_blocks_scalar_fallback",
+        ),
+        pytest.param(
+            [
+                NS(
+                    per_engine_stat_loggers={0: NS()},
+                    last_scheduler_stats=stats(9, 0, 0.1),
+                )
+            ],
+            (0,),
+            {0: 9},
+            id="per_engine_missing_attr_falls_through_to_scalar",
         ),
     ],
 )

@@ -775,12 +775,24 @@ async def test_load_tick_collects_vllm_stats_once_across_all_ranks(shape):
     raw_stats[6] = _stats(1, 0, float("nan"))  # invalid stats must still be omitted
     valid_ranks = [r for r in managed if r != 6]
 
+    stats_reads = 0
+
+    class CountingStatsLogger:
+        def __init__(self, value):
+            self._value = value
+
+        @property
+        def last_scheduler_stats(self):
+            nonlocal stats_reads
+            stats_reads += 1
+            return self._value
+
     if shape == "aggregated_logger":
         counted = CountingMapping(raw_stats)
         stat_logger = SimpleNamespace(last_scheduler_stats_dict=counted)
     else:
         counted = CountingMapping(
-            {rank: SimpleNamespace(last_scheduler_stats=val) for rank, val in raw_stats.items()}
+            {rank: CountingStatsLogger(val) for rank, val in raw_stats.items()}
         )
         stat_logger = SimpleNamespace(per_engine_stat_loggers=counted)
 
@@ -812,14 +824,19 @@ async def test_load_tick_collects_vllm_stats_once_across_all_ranks(shape):
 
     first_tick = recorder.heartbeats()
     tick1_lookups = counted.lookups
+    tick1_stats_reads = stats_reads
     now += 0.1
     idle_tick = recorder.heartbeats()
     tick2_lookups = counted.lookups - tick1_lookups
+    tick2_stats_reads = stats_reads - tick1_stats_reads
 
     assert [b.dp_rank for b in first_tick] == valid_ranks
     assert idle_tick == []
     assert tick1_lookups <= len(managed)
     assert tick2_lookups <= len(managed)
+    if shape == "per_engine_loggers":
+        assert tick1_stats_reads == len(managed)
+        assert tick2_stats_reads == len(managed)
 
     # Record equivalence against single-rank _load_record() outside the sweep.
     for batch in first_tick:
@@ -841,7 +858,9 @@ async def test_load_tick_collects_vllm_stats_once_across_all_ranks(shape):
             return delivered >= len(valid_ranks)
 
         async def send_initial_metadata(self, metadata):
+            nonlocal stats_reads
             counted.lookups = 0
+            stats_reads = 0
 
         async def abort(self, code, message):
             raise AssertionError(f"unexpected abort: {code} {message}")
@@ -854,10 +873,13 @@ async def test_load_tick_collects_vllm_stats_once_across_all_ranks(shape):
         streamed.append(batch)
     assert [b.dp_rank for b in streamed] == valid_ranks
     assert counted.lookups <= len(managed)
+    if shape == "per_engine_loggers":
+        assert stats_reads == len(managed)
 
 
 def test_vllm_snapshot_conversion_failure_on_one_rank_preserves_siblings_and_avoids_flapping(
     caplog,
+    monkeypatch,
 ):
     """One vLLM rank failing protobuf conversion during a tick must not drop
     healthy sibling ranks or make stamped relay ranks flap warning/recovery logs."""
@@ -905,9 +927,16 @@ def test_vllm_snapshot_conversion_failure_on_one_rank_preserves_siblings_and_avo
             scheduler_config=SimpleNamespace(max_num_seqs=32),
         ),
     )
-    tracker = LoadTracker()
-    # Rank 1's queued prompt tokens overflow the int32 field in pb.SchedulerLoad.
-    tracker.submitted("huge-req", 2**31 + 100, rank=1)
+
+    class RankOneEstimateFails(LoadTracker):
+        """Rank 1's load cannot be converted; ranks 0 and 2 can."""
+
+        def estimate(self, num_waiting_reqs, *, rank, now=None):
+            if rank == 1:
+                raise ValueError("rank 1 load cannot be converted")
+            return super().estimate(num_waiting_reqs, rank=rank, now=now)
+
+    tracker = RankOneEstimateFails()
 
     servicer = SimpleNamespace(engine=engine, _loads=tracker)
     for name in wanted:
@@ -924,6 +953,7 @@ def test_vllm_snapshot_conversion_failure_on_one_rank_preserves_siblings_and_avo
         clock=lambda: now,
     )
 
+    monkeypatch.setattr(logging.getLogger("smg_grpc_servicer"), "propagate", True)
     with caplog.at_level(logging.INFO, logger=load_record_mod.logger.name):
         first_tick = recorder.heartbeats()
         stamped = recorder.stamp(common_pb2.KvEventBatch(sequence_number=1, dp_rank=0))
