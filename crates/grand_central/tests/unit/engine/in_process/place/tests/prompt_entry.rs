@@ -1200,11 +1200,21 @@ fn nested_placement_at_issue_preserves_outer_selection_class() {
         "outer cache-aware class must survive nested cache-aware placement at issue"
     );
 
-    // Case 3: a failed placement whose picked worker is rejected by `admits` leaves no class.
-    let reject = |_: &dyn Worker| false;
+    // Case 3: admit the four pre-decision checks so one decision sets the slot, then reject all.
+    let calls = Cell::new(0);
+    let turns = |_: &dyn Worker| {
+        calls.set(calls.get() + 1);
+        calls.get() <= 4
+    };
+    let asked_before = seeded_entry.asked.get();
     assert!(engine
-        .place(&stating(members, &seeded_entry, Some(&reject)))
+        .place(&stating(members, &seeded_entry, Some(&turns)))
         .is_err());
+    assert_eq!(
+        seeded_entry.asked.get(),
+        asked_before + 1,
+        "must run one decision before shedding"
+    );
     assert_eq!(
         take_selection(),
         None,

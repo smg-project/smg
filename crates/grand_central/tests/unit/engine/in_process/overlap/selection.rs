@@ -16,6 +16,28 @@ fn with_threshold(mut profile: ProfileSpec, threshold: f32) -> ProfileSpec {
     profile
 }
 
+fn run_decide(
+    bed: &Bed,
+    toks: Option<&[u32]>,
+    hashes: &PromptHashes,
+    seed: u64,
+    run: impl FnMut(&mut RequestFacts<'_>) -> Decision,
+) -> Decision {
+    decide(
+        &bed.affinity,
+        &bed.pool,
+        &bed.spec,
+        &bed.workers,
+        &bed.ids,
+        &mut request(hashes, seed, NOW),
+        None,
+        |_| toks.map(|t| TokenKey::of(Cow::Borrowed(t), 0)),
+        || None,
+        |_| true,
+        run,
+    )
+}
+
 fn decide_real(
     bed: &Bed,
     rows: &[Candidate],
@@ -30,19 +52,26 @@ fn decide_real(
         excluded,
         ..Constraints::default()
     };
-    decide(
-        &bed.affinity,
-        &bed.pool,
-        &bed.spec,
-        &bed.workers,
-        &bed.ids,
-        &mut request(hashes, seed, NOW),
-        None,
-        |_| toks.map(|t| TokenKey::of(Cow::Borrowed(t), 0)),
-        || None,
-        |_| true,
-        |req| bed.spec.engine().decide(req, pool, rows, &cx, &mut scratch),
-    )
+    run_decide(bed, toks, hashes, seed, |req| {
+        bed.spec.engine().decide(req, pool, rows, &cx, &mut scratch)
+    })
+}
+
+fn decide_canary(
+    bed: &Bed,
+    rows: &[Candidate],
+    pool: &PoolFacts<'_>,
+    toks: Option<&[u32]>,
+    hashes: &PromptHashes,
+    seed: u64,
+) -> Decision {
+    let mut scratch = Scratch::new();
+    let cx = Constraints::default();
+    run_decide(bed, toks, hashes, seed, |req| {
+        bed.spec
+            .engine()
+            .decide_by_canary(req, pool, rows, &cx, &mut scratch)
+    })
 }
 
 /// Two profiles sharing one holder table use their own deciding threshold.
@@ -238,7 +267,7 @@ fn selection_class_classifies_affinity_profile_past_index_63() {
         Some(SelectionClass::new(B::TreeMatch, O::DeepestHolder))
     );
 
-    // Mirror: 64 affinity profiles (0..63) + 1 non-affinity profile at index 64 ("z_plain").
+    // Mirror: 64 affinity profiles (0..63) + non-affinity canary "z_plain" (index 64) on "a00".
     let mut mirror = PolicySpec::preset("cache_aware").expect("preset");
     mirror.generation = 1;
     mirror.profiles.clear();
@@ -254,22 +283,34 @@ fn selection_class_classifies_affinity_profile_past_index_63() {
     mirror.profiles.insert("z_plain".to_owned(), plain);
     let mut b = tmpl;
     b.matcher.model = "*".to_owned();
-    b.profile = Some("z_plain".into());
+    b.profile = Some("a00".into());
+    b.canary =
+        serde_json::from_value(serde_json::json!({ "profile": "z_plain", "percent": 100 })).ok();
+    assert!(b.canary.is_some());
     mirror.bindings.push(b);
     let mspec = AppliedSpec::validate(&mirror).expect("mirror 65-profile spec validates");
     let (maffinity, _mindex, _mtree) = lending_whenever();
     let mbed = Bed::new(maffinity, mspec, 3);
     let mrows = records(&mbed.ids);
     let _ = decide_real(&bed, &rows, &pool, Some(&toks), &hashes, 3, &[]);
-    let _ = decide_real(&mbed, &mrows, &pool, Some(&toks), &hashes, 4, &[]);
+    let d_tree = decide_canary(&mbed, &mrows, &pool, Some(&toks), &hashes, 4);
+    assert_eq!(
+        d_tree.pick().expect("canary pick").trace.made_under(),
+        Some(64),
+        "canary must decide under profile index 64"
+    );
     assert_eq!(
         take_selection(),
         None,
         "non-affinity profile at index 64 must not be treated as affinity"
     );
-    // Also exercise `state_miss_inline` (`None` token key, empty holders) for non-affinity at 64.
     let _ = decide_real(&bed, &rows, &pool, Some(&toks), &hashes, 5, &[]);
-    let _ = decide_real(&mbed, &mrows, &pool, None, &miss_hashes, 6, &[]);
+    let d_miss = decide_canary(&mbed, &mrows, &pool, None, &miss_hashes, 6);
+    assert_eq!(
+        d_miss.pick().expect("canary pick").trace.made_under(),
+        Some(64),
+        "canary must decide under profile index 64 on inline-miss path"
+    );
     assert_eq!(
         take_selection(),
         None,
