@@ -559,16 +559,19 @@ fn a_busy_warming_worker_takes_no_miss_while_an_idle_or_lighter_peer_stands_kept
     }
     let lighter = [sized(0, 1, 0, 64), sized(1, 4, 0, 64), sized(2, 3, 0, 0)];
     assert_eq!(scores(&slice, &facts(16), &lighter), vec![1.0, 1.0, 1.0]);
-    let (row, held) = sized(2, 2, 0, 2);
-    let busy_young = (
-        row,
-        AffinityFacts {
-            admitted_age_ms: 1_000,
-            indexed_growth: 2,
-            ..held
-        },
-    );
-    let young_pool = [sized(0, 1, 0, 64), sized(1, 3, 0, 64), busy_young];
+    // 40 of the level's 64 is not thin: this row warms by the young rule alone.
+    let young = |in_flight: u32| {
+        let (row, held) = sized(2, in_flight, 0, 40);
+        (
+            row,
+            AffinityFacts {
+                admitted_age_ms: 1_000,
+                indexed_growth: 2,
+                ..held
+            },
+        )
+    };
+    let young_pool = [sized(0, 1, 0, 64), sized(1, 3, 0, 64), young(2)];
     assert_eq!(scores(&slice, &facts(16), &young_pool), vec![1.0, 1.0, 1.0]);
     let shallow_on_idle = [sized(0, 0, 3, 64), sized(1, 1, 0, 64), sized(2, 1, 0, 0)];
     assert_eq!(
@@ -580,12 +583,14 @@ fn a_busy_warming_worker_takes_no_miss_while_an_idle_or_lighter_peer_stands_kept
     assert_eq!(scores(&slice, &facts(16), &tied_idle), vec![0.0, 0.0, 1.0]);
     let tied_busy = [sized(0, 2, 0, 64), sized(1, 4, 0, 64), sized(2, 2, 0, 0)];
     assert_eq!(scores(&slice, &facts(16), &tied_busy), vec![0.0, 0.0, 1.0]);
+    let tied_young = [sized(0, 1, 0, 64), sized(1, 3, 0, 64), young(1)];
+    assert_eq!(scores(&slice, &facts(16), &tied_young), vec![0.0, 0.0, 1.0]);
     let lighter_thin = [sized(0, 3, 0, 64), sized(1, 4, 0, 64), sized(2, 0, 0, 0)];
     assert_eq!(
         scores(&slice, &facts(16), &lighter_thin),
         vec![0.0, 0.0, 1.0]
     );
-    assert_eq!(slice.misses.load(Ordering::Relaxed), 3);
+    assert_eq!(slice.misses.load(Ordering::Relaxed), 4);
 }
 
 /// Warming workers tied at the pool's minimum load share misses uniformly while busier ones take none.
@@ -651,7 +656,7 @@ fn cache_aware_preset_skips_busy_thin_worker_for_idle_peers_and_warms_when_idle(
         sized(1, 0, 0, 2048),
         sized(2, 1, 0, 0),
     ];
-    for seed in 0..16u64 {
+    for seed in 0..17u64 {
         let picked = decide(&engine, &mut scratch, &busy_thin, seed);
         assert_ne!(picked, 2, "seed {seed} piled onto busy thin worker");
     }
@@ -660,13 +665,15 @@ fn cache_aware_preset_skips_busy_thin_worker_for_idle_peers_and_warms_when_idle(
         sized(1, 0, 0, 2048),
         sized(2, 0, 0, 0),
     ];
-    let warm_picks = (0..16u64)
-        .filter(|&seed| decide(&engine, &mut scratch, &idle_thin, seed) == 2)
-        .count();
-    assert!(
-        warm_picks >= 4,
-        "expected at least 4 warm picks, got {warm_picks}"
-    );
+    let picks: Vec<u32> = (0..16u64)
+        .map(|seed| decide(&engine, &mut scratch, &idle_thin, seed))
+        .collect();
+    for due in (0..16).step_by(4) {
+        assert_eq!(
+            picks[due], 2,
+            "due turn {due} missed idle thin worker: {picks:?}"
+        );
+    }
     let hit_on_idle = [
         sized(0, 0, 12, 2048),
         sized(1, 0, 0, 2048),

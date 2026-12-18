@@ -87,7 +87,11 @@ script:
         messages:
           - role: user
             content: "w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111"
-  # Wait for the one-second warming-table refresh to observe the stored blocks.
+  # Wait for both seeds' ten blocks to be indexed, then for the one-second warming-table refresh.
+  - until:
+      metric: { name: smg_kv_index_blocks, labels: { worker: "${a}" }, min: 10 }
+  - until:
+      metric: { name: smg_kv_index_blocks, labels: { worker: "${b}" }, min: 10 }
   - wait: { ms: 1300 }
   # Idle `thin` takes the first miss (one block, keeping it thin) and holds it open.
   - send:

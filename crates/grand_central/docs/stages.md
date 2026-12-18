@@ -396,13 +396,12 @@ The classic policy draws from a generator of its thread, so its picks do not rep
 - It can divert shallow hits to refill a thin cache.
 
 - It favors a warming worker on a miss only while no eligible peer has fewer requests in flight.
-
-- Beside a `warmup-slice`, every `prefix-affinity` entry in the profile writes the same `spill.rel` and `spill.abs` limits, or the document is refused.
+  The classic policy holds a warming worker to the spill gate instead.
 
 | Parameter | Default | Meaning |
 |---|---|---|
 | `secs` | 60 | The age rule. Zero switches it off. |
-| `share` | 0.25 | The share of the misses, 0 to 1. |
+| `share` | 0.25 | The share of eligible misses, 0 to 1. |
 | `blocks` | 1024 | The growth rule. |
 | `thin_ratio` | 0.5 | A share of the median index size, 0 to 1. Zero switches the thin-cache rule off. |
 | `divert_every` | 8 | At most one hit in this many is diverted to a thin worker. Zero switches the diversion off. |

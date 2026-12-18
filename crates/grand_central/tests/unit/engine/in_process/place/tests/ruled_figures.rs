@@ -133,7 +133,7 @@ fn miss_sent_to(loads: [u32; 3], ruled: bool) -> usize {
 
 /// For this miss, the least loaded warming worker gets the request when no admitted peer has less in flight.
 #[test]
-fn a_warming_worker_is_held_to_the_spill_gate_over_the_workers_a_routes_rule_takes() {
+fn a_warming_worker_is_held_to_the_fewest_in_flight_over_the_workers_a_routes_rule_takes() {
     let mut read = Vec::new();
     for loads in [[20, 0, 200], [28, 28, 0]] {
         let alone = miss_sent_to(loads, false);

@@ -7,9 +7,9 @@
 //!   load.
 //!
 //! The three read one [`Gates`], so a profile's KV-pressure and block-size parameters configure
-//! all of them; the slice holds a warming worker to the pool's minimum requests in flight. What
-//! they read of a candidate beyond its row (blocks held, age in the pool, index size) is the
-//! affinity column ([`RequestFacts::affinity`]) or the rows the host names in its place
+//! all of them; the slice holds a warming worker to the fewest requests in flight among the kept
+//! rows. What they read of a candidate beyond its row (blocks held, age in the pool, index size)
+//! is the affinity column ([`RequestFacts::affinity`]) or the rows the host names in its place
 //! ([`AffinityRows`]), never the row. A stateful part (the slice's period, the diversion's
 //! window per worker) keeps its state behind the lifecycle alone, and no stage allocates per
 //! decision.
@@ -1588,14 +1588,14 @@ impl Scorer for KvPressure {
 
 // ---------------------------------------------------------------- warm-up slice
 
-/// The warm-up slice. One miss in `1 / share` goes to the least-loaded warming worker (thin
-/// against the fleet's index level, or young and short of its first blocks), so a returned, new or
-/// emptied worker builds a cache; one hit in `divert_every` goes to the least-loaded thin worker
-/// though another holds its prefix (shallow hits first, a deep hit only away from a holder with
-/// more in flight), each thin worker at most once a window while it has anything in flight. The
-/// worker taken scores `1.0`, every other `0.0`; otherwise every row alike. A fleet with no
-/// warming worker returns before any counter moves. It warms where the classic policy does: a
-/// request with token ids (`score_with`) over a model whose index holds a block, but see `ruled`.
+/// The warm-up slice. One eligible miss in `1 / share` goes to a warming worker (thin against
+/// the fleet's index level, or young and short of its first blocks) tied for the fewest in
+/// flight among the kept rows; a miss with no such row moves no counter. One hit in
+/// `divert_every` goes to the least-loaded thin worker though another holds its prefix (shallow
+/// hits first, a deep hit only away from a holder with more in flight), each thin worker at most
+/// once a window while it has anything in flight. The worker taken scores `1.0`, every other
+/// `0.0`; otherwise every row alike. It warms where the classic policy does: a request with
+/// token ids (`score_with`) over a model whose index holds a block, but see `ruled`.
 #[derive(Debug)]
 pub struct WarmupSlice {
     secs_micros: u64,
@@ -1605,7 +1605,7 @@ pub struct WarmupSlice {
     divert_every: u64,
     miss_share: f32,
     gates: Gates,
-    /// Misses the slice saw; every `period`th goes to a warming worker.
+    /// Eligible misses the slice saw; every `period`th goes to a warming worker.
     misses: AtomicU64,
     /// Hits since the last diversion, and whether a shallow one was among
     /// them.
@@ -1826,7 +1826,9 @@ impl WarmupSlice {
         }
     }
 
-    /// The slot of the kept row the slice sends this miss to, if it is due.
+    /// The slot of the kept row the slice sends this miss to, if it is due: a warming row tied
+    /// for the fewest requests in flight among the kept rows, equal ones drawn uniformly. A miss
+    /// with no such row moves no counter, so the period counts the misses a warming row can take.
     fn slice<const DRAWN: bool>(&self, pass: &mut Pass<'_>) -> Option<usize> {
         let mut warming = self.warming::<DRAWN>(pass.warm, pass.feed);
         let (mut min_load, mut pick, mut tied) = (u32::MAX, None, 0usize);
