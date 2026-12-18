@@ -21,12 +21,12 @@
 //! Polling is keyed by `WorkerGroupKey = (model_id, worker_type,
 //! connection_mode)`. The event loop reacts to:
 //!
-//! - `Registered` / `Replaced`: reconcile every group the worker
-//!   participates in. New groups start a polling loop; existing groups
-//!   restart with a new interval if the per-worker override changed. A
-//!   group whose loop stands asks the worker at once (see Polling).
-//! - `Removed`: reconcile every group the removed worker participated
-//!   in. Empty groups stop their loops and evict cached state.
+//! - `Registered` / `Replaced`: update each group's membership delta. New
+//!   groups start a polling loop; existing groups restart with a new
+//!   interval if the per-worker override changed. A group whose loop stands
+//!   asks the worker at once (see Polling).
+//! - `Removed`: remove the worker from the groups it joined. Empty groups
+//!   stop their loops and evict cached state.
 //! - `StatusChanged`: workers leaving `Ready` are evicted from the
 //!   watch-channel snapshot and the DP cache (the group loop is left
 //!   alone and will skip non-Ready workers on its next tick). A worker
@@ -335,13 +335,18 @@ fn dp_rank_token_loads(report: &WorkerLoadResponse) -> HashMap<isize, isize> {
 /// from registry deltas.
 #[derive(Default)]
 struct GroupMembership {
-    members: FxHashMap<crate::registry::WorkerId, Option<u64>>,
+    members: FxHashMap<crate::registry::WorkerId, (Weak<dyn Worker>, Option<u64>)>,
     override_counts: BTreeMap<u64, usize>,
 }
 
 impl GroupMembership {
-    fn upsert(&mut self, worker_id: crate::registry::WorkerId, override_secs: Option<u64>) {
-        if let Some(previous) = self.members.insert(worker_id, override_secs) {
+    fn upsert(
+        &mut self,
+        worker_id: crate::registry::WorkerId,
+        worker: Weak<dyn Worker>,
+        override_secs: Option<u64>,
+    ) {
+        if let Some((_, previous)) = self.members.insert(worker_id, (worker, override_secs)) {
             if previous == override_secs {
                 return;
             }
@@ -354,14 +359,26 @@ impl GroupMembership {
         }
     }
 
-    fn remove(&mut self, worker_id: &crate::registry::WorkerId) -> bool {
-        let Some(previous) = self.members.remove(worker_id) else {
+    fn remove(&mut self, worker_id: &crate::registry::WorkerId, worker: &Arc<dyn Worker>) -> bool {
+        let matches = self
+            .members
+            .get(worker_id)
+            .is_some_and(|(stored, _)| same_worker_weak(stored, worker));
+        if !matches {
+            return false;
+        }
+        let Some((_, previous)) = self.members.remove(worker_id) else {
             return false;
         };
         if let Some(prev) = previous {
             Self::dec_override(&mut self.override_counts, prev);
         }
         true
+    }
+
+    #[cfg(test)]
+    fn contains(&self, worker_id: &crate::registry::WorkerId) -> bool {
+        self.members.contains_key(worker_id)
     }
 
     fn is_empty(&self) -> bool {
@@ -386,6 +403,31 @@ impl GroupMembership {
                 entry.remove();
             }
         }
+    }
+}
+
+/// Active polling loops and each registered handle's joined group keys.
+#[derive(Default)]
+struct GroupHandles {
+    groups: HashMap<WorkerGroupKey, GroupState>,
+    member_groups: FxHashMap<usize, (Weak<dyn Worker>, Vec<WorkerGroupKey>)>,
+}
+
+impl GroupHandles {
+    fn has_member(&self, ptr: usize, worker: &Arc<dyn Worker>) -> bool {
+        self.member_groups
+            .get(&ptr)
+            .is_some_and(|(stored, _)| same_worker_weak(stored, worker))
+    }
+
+    fn take_member_groups(
+        &mut self,
+        ptr: usize,
+        worker: &Arc<dyn Worker>,
+    ) -> Option<Vec<WorkerGroupKey>> {
+        self.has_member(ptr, worker)
+            .then(|| self.member_groups.remove(&ptr).map(|(_, keys)| keys))
+            .flatten()
     }
 }
 
@@ -1134,7 +1176,7 @@ pub struct WorkerMonitor<G> {
     /// now at the URL, and an older round of that worker itself, leave its
     /// memo as it is, whenever they begin and end.
     native_loads_memo: Arc<DashMap<String, NativeLoadsFile>>,
-    group_handles: Mutex<HashMap<WorkerGroupKey, GroupState>>,
+    group_handles: Mutex<GroupHandles>,
     polls: Mutex<PollOrder>,
     delivered: Condvar,
     /// The workers with a fetch open in a loop, with its run ([`FetchClaims`]).
@@ -1312,7 +1354,7 @@ impl<G: Generation> WorkerMonitor<G> {
             conditional_polling,
             load_state,
             native_loads_memo: Arc::new(DashMap::new()),
-            group_handles: Mutex::new(HashMap::new()),
+            group_handles: Mutex::new(GroupHandles::default()),
             polls: Mutex::new(PollOrder::default()),
             delivered: Condvar::new(),
             fetching: Arc::new(Mutex::new(FxHashMap::default())),
@@ -2433,7 +2475,8 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         {
             let mut handles = self.group_handles.lock();
-            ending.extend(handles.drain().map(|(_, state)| state.handle));
+            handles.member_groups.clear();
+            ending.extend(handles.groups.drain().map(|(_, state)| state.handle));
         }
         // Each is told to end ahead of the first wait: a stop dropped there
         // drops handles of tasks that are ending.
@@ -2478,7 +2521,8 @@ impl<G: Generation> WorkerMonitor<G> {
     fn reset_groups(&self, ready: Option<Vec<Arc<dyn Worker>>>) {
         let drained: Vec<(WorkerGroupKey, GroupState)> = {
             let mut handles = self.group_handles.lock();
-            handles.drain().collect()
+            handles.member_groups.clear();
+            handles.groups.drain().collect()
         };
 
         if !drained.is_empty() {
@@ -2535,84 +2579,176 @@ impl<G: Generation> WorkerMonitor<G> {
     /// seeds new registrations, then starts fresh loops for each group.
     fn reconcile_from_registry(self: &Arc<Self>) {
         let entries = self.worker_registry.get_all_with_ids();
-        let mut groups: FxHashMap<WorkerGroupKey, GroupMembership> = FxHashMap::default();
+        let mut by_ptr: FxHashMap<usize, (&crate::registry::WorkerId, &Arc<dyn Worker>)> =
+            FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
         let mut ready = Vec::new();
-        for (worker_id, worker) in entries {
-            let override_secs = worker.metadata().spec.load_monitor_interval_secs;
-            for key in group_keys_for_worker(&worker) {
-                groups
-                    .entry(key)
-                    .or_default()
-                    .upsert(worker_id.clone(), override_secs);
-            }
+        for (worker_id, worker) in &entries {
+            by_ptr.insert(Arc::as_ptr(worker).addr(), (worker_id, worker));
             if worker.status() == WorkerStatus::Ready
-                && self.loads_wanted(std::slice::from_ref(&worker))
+                && self.loads_wanted(std::slice::from_ref(worker))
             {
-                ready.push(worker);
+                ready.push(Arc::clone(worker));
             }
         }
+
+        // Seed membership from the registry's model index so in-place
+        // `refresh_models` updates cannot drift from `poll_group` lookups.
+        let mut groups: FxHashMap<WorkerGroupKey, GroupMembership> = FxHashMap::default();
+        let mut member_groups: FxHashMap<usize, (Weak<dyn Worker>, Vec<WorkerGroupKey>)> =
+            FxHashMap::default();
+        for model_id in self.worker_registry.get_models() {
+            for worker in self.worker_registry.get_by_model(&model_id).iter() {
+                let ptr = Arc::as_ptr(worker).addr();
+                let Some(&(worker_id, registered)) = by_ptr.get(&ptr) else {
+                    continue;
+                };
+                if !Arc::ptr_eq(worker, registered) {
+                    continue;
+                }
+                let key = WorkerGroupKey {
+                    model_id: model_id.clone(),
+                    worker_type: *worker.worker_type(),
+                    connection_mode: *worker.connection_mode(),
+                };
+                let override_secs = worker.metadata().spec.load_monitor_interval_secs;
+                groups.entry(key.clone()).or_default().upsert(
+                    worker_id.clone(),
+                    Arc::downgrade(worker),
+                    override_secs,
+                );
+                member_groups
+                    .entry(ptr)
+                    .or_insert_with(|| (Arc::downgrade(worker), Vec::new()))
+                    .1
+                    .push(key);
+            }
+        }
+
         self.reset_groups(Some(ready));
         let mut handles = self.group_handles.lock();
+        handles.member_groups = member_groups;
         for (key, membership) in groups {
             let desired_interval = membership.interval(self.default_interval);
             let state = self.start_group_state(key.clone(), desired_interval, membership);
-            if let Some(replaced) = handles.insert(key, state) {
+            if let Some(replaced) = handles.groups.insert(key, state) {
                 replaced.handle.abort();
             }
         }
     }
 
-    /// Record a worker joining or changing its override in `key`, starting or
-    /// restarting the group's polling loop only if needed.
-    fn apply_group_join(
+    /// Record `worker` joining its groups, starting or restarting loops only
+    /// when membership or the minimum override changes.
+    fn apply_worker_join(
         self: &Arc<Self>,
-        key: WorkerGroupKey,
-        worker_id: crate::registry::WorkerId,
-        override_secs: Option<u64>,
+        worker_id: &crate::registry::WorkerId,
+        worker: &Arc<dyn Worker>,
     ) {
+        let keys = group_keys_for_worker(worker);
+        let override_secs = worker.metadata().spec.load_monitor_interval_secs;
         let mut handles = self.group_handles.lock();
-        if let Some(state) = handles.get_mut(&key) {
-            state.membership.upsert(worker_id, override_secs);
-            self.restart_group_if_interval_changed(&mut handles, &key);
-        } else {
-            let mut membership = GroupMembership::default();
-            membership.upsert(worker_id, override_secs);
-            let desired = membership.interval(self.default_interval);
-            let next = self.start_group_state(key.clone(), desired, membership);
-            handles.insert(key, next);
+        self.join_worker_locked(&mut handles, worker_id, worker, keys, override_secs);
+    }
+
+    /// Remove `worker` from the groups it joined, stopping any loop that
+    /// empties or restarting it when the minimum override changes.
+    fn apply_worker_leave(
+        self: &Arc<Self>,
+        worker_id: &crate::registry::WorkerId,
+        worker: &Arc<dyn Worker>,
+    ) {
+        let ptr = Arc::as_ptr(worker).addr();
+        let mut handles = self.group_handles.lock();
+        let Some(keys) = handles.take_member_groups(ptr, worker) else {
+            return;
+        };
+        for key in &keys {
+            self.leave_group_locked(&mut handles.groups, key, worker_id, worker);
         }
     }
 
-    /// Remove `worker_id` from `key`, stopping the loop when the group empties
-    /// or restarting it if the minimum interval override changed.
-    fn apply_group_leave(
+    /// Replace `old` with `new` across their groups under one lock, leaving
+    /// only the recorded groups `old` no longer shares with `new`.
+    fn apply_worker_replace(
         self: &Arc<Self>,
+        worker_id: &crate::registry::WorkerId,
+        old: &Arc<dyn Worker>,
+        new: &Arc<dyn Worker>,
+    ) {
+        let new_keys: FxHashSet<WorkerGroupKey> = group_keys_for_worker(new).into_iter().collect();
+        let new_override = new.metadata().spec.load_monitor_interval_secs;
+        let old_ptr = Arc::as_ptr(old).addr();
+        let mut handles = self.group_handles.lock();
+        if let Some(old_keys) = handles.take_member_groups(old_ptr, old) {
+            for key in &old_keys {
+                if !new_keys.contains(key) {
+                    self.leave_group_locked(&mut handles.groups, key, worker_id, old);
+                }
+            }
+        }
+        let recorded: Vec<WorkerGroupKey> = new_keys.into_iter().collect();
+        self.join_worker_locked(&mut handles, worker_id, new, recorded, new_override);
+    }
+
+    fn join_worker_locked(
+        self: &Arc<Self>,
+        handles: &mut GroupHandles,
+        worker_id: &crate::registry::WorkerId,
+        worker: &Arc<dyn Worker>,
+        keys: Vec<WorkerGroupKey>,
+        override_secs: Option<u64>,
+    ) {
+        let ptr = Arc::as_ptr(worker).addr();
+        if handles.has_member(ptr, worker) {
+            return;
+        }
+        for key in &keys {
+            if let Some(state) = handles.groups.get_mut(key) {
+                state
+                    .membership
+                    .upsert(worker_id.clone(), Arc::downgrade(worker), override_secs);
+                self.restart_group_if_interval_changed(&mut handles.groups, key);
+            } else {
+                let mut membership = GroupMembership::default();
+                membership.upsert(worker_id.clone(), Arc::downgrade(worker), override_secs);
+                let desired = membership.interval(self.default_interval);
+                let next = self.start_group_state(key.clone(), desired, membership);
+                handles.groups.insert(key.clone(), next);
+            }
+        }
+        handles
+            .member_groups
+            .insert(ptr, (Arc::downgrade(worker), keys));
+    }
+
+    fn leave_group_locked(
+        self: &Arc<Self>,
+        groups: &mut HashMap<WorkerGroupKey, GroupState>,
         key: &WorkerGroupKey,
         worker_id: &crate::registry::WorkerId,
+        worker: &Arc<dyn Worker>,
     ) {
-        let mut handles = self.group_handles.lock();
-        let Some(state) = handles.get_mut(key) else {
+        let Some(state) = groups.get_mut(key) else {
             return;
         };
-        if !state.membership.remove(worker_id) {
+        if !state.membership.remove(worker_id, worker) {
             return;
         }
         if state.membership.is_empty() {
-            if let Some(removed) = handles.remove(key) {
+            if let Some(removed) = groups.remove(key) {
                 info!("Stopping load monitor for empty group {key}");
                 removed.handle.abort();
             }
             return;
         }
-        self.restart_group_if_interval_changed(&mut handles, key);
+        self.restart_group_if_interval_changed(groups, key);
     }
 
     fn restart_group_if_interval_changed(
         self: &Arc<Self>,
-        handles: &mut HashMap<WorkerGroupKey, GroupState>,
+        groups: &mut HashMap<WorkerGroupKey, GroupState>,
         key: &WorkerGroupKey,
     ) {
-        let Some(state) = handles.get_mut(key) else {
+        let Some(state) = groups.get_mut(key) else {
             return;
         };
         let desired = state.membership.interval(self.default_interval);
@@ -2620,12 +2756,12 @@ impl<G: Generation> WorkerMonitor<G> {
             return;
         }
         let membership = std::mem::take(&mut state.membership);
-        if let Some(old) = handles.remove(key) {
+        if let Some(old) = groups.remove(key) {
             debug!("Restarting load monitor group {key} with new interval {desired:?}");
             old.handle.abort();
         }
         let next = self.start_group_state(key.clone(), desired, membership);
-        handles.insert(key.clone(), next);
+        groups.insert(key.clone(), next);
     }
 
     /// Apply evictions lost with registry events. The stream survives a
@@ -2848,14 +2984,6 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
-    #[cfg(test)]
-    fn spawn_group_loop(self: &Arc<Self>, key: WorkerGroupKey, interval: Duration) {
-        let state = self.start_group_state(key.clone(), interval, GroupMembership::default());
-        if let Some(replaced) = self.group_handles.lock().insert(key, state) {
-            replaced.handle.abort();
-        }
-    }
-
     /// A registration, replacement or turn from `Pending` can come between
     /// ticks. Publish its queued push or start before waking existing loops.
     /// A new loop asks its workers at its first tick.
@@ -2868,7 +2996,7 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         let handles = self.group_handles.lock();
         for key in group_keys_for_worker(worker) {
-            if let Some(state) = handles.get(&key) {
+            if let Some(state) = handles.groups.get(&key) {
                 state
                     .joins
                     .workers
@@ -2885,7 +3013,7 @@ impl<G: Generation> WorkerMonitor<G> {
     fn forget_joined(&self, worker: &Arc<dyn Worker>) {
         let handles = self.group_handles.lock();
         for key in group_keys_for_worker(worker) {
-            if let Some(state) = handles.get(&key) {
+            if let Some(state) = handles.groups.get(&key) {
                 let mut joined = state.joins.workers.lock();
                 if joined
                     .get(worker.url())
@@ -3603,7 +3731,9 @@ impl<G> Drop for WorkerMonitor<G> {
         if let Some(handle) = self.liveness_sweep_task.get_mut().take() {
             handle.abort();
         }
-        for (_, state) in self.group_handles.get_mut().drain() {
+        let handles = self.group_handles.get_mut();
+        handles.member_groups.clear();
+        for (_, state) in handles.groups.drain() {
             state.handle.abort();
         }
     }
@@ -3757,22 +3887,17 @@ async fn run_event_loop<G: Generation>(
                 // delta update: a loop started here asks the worker at its own
                 // first beat.
                 monitor.ask_joined(&worker);
-                let override_secs = worker.metadata().spec.load_monitor_interval_secs;
-                for key in group_keys_for_worker(&worker) {
-                    monitor.apply_group_join(key, worker_id.clone(), override_secs);
-                }
+                monitor.apply_worker_join(&worker_id, &worker);
             }
             Ok(WorkerEvent::Removed { worker_id, worker }) => {
                 // Evict the worker from both caches BEFORE updating the group.
-                // If this was the last worker in its group, `apply_group_leave`
+                // If this was the last worker in its group, `apply_worker_leave`
                 // will stop the polling loop, and a stopped loop cannot prune
                 // the stale entry on a later tick — it would persist forever
                 // otherwise.
                 monitor.evict_worker_loads(&worker);
                 monitor.forget_joined(&worker);
-                for key in group_keys_for_worker(&worker) {
-                    monitor.apply_group_leave(&key, &worker_id);
-                }
+                monitor.apply_worker_leave(&worker_id, &worker);
             }
             Ok(WorkerEvent::Replaced {
                 worker_id,
@@ -3789,17 +3914,7 @@ async fn run_event_loop<G: Generation>(
                 monitor.evict_worker_loads(&old);
                 monitor.forget_joined(&old);
                 monitor.ask_joined(&new);
-                let old_keys = group_keys_for_worker(&old);
-                let new_keys = group_keys_for_worker(&new);
-                let new_override = new.metadata().spec.load_monitor_interval_secs;
-                for key in &old_keys {
-                    if !new_keys.contains(key) {
-                        monitor.apply_group_leave(key, &worker_id);
-                    }
-                }
-                for key in new_keys {
-                    monitor.apply_group_join(key, worker_id.clone(), new_override);
-                }
+                monitor.apply_worker_replace(&worker_id, &old, &new);
             }
             Ok(WorkerEvent::StatusChanged {
                 worker,
@@ -4839,8 +4954,8 @@ mod native_loads_tests {
         worker.set_status(WorkerStatus::Ready);
         registry.register(worker).unwrap();
         let yet_to_ask = || -> Vec<String> {
-            let groups = monitor.group_handles.lock();
-            let group = groups.values().next().unwrap();
+            let handles = monitor.group_handles.lock();
+            let group = handles.groups.values().next().unwrap();
             let mut urls: Vec<String> = group.joins.workers.lock().keys().cloned().collect();
             urls.sort();
             urls
@@ -5925,7 +6040,7 @@ mod native_loads_tests {
         {
             let stop = monitor.stop();
             tokio::pin!(stop);
-            while !monitor.group_handles.lock().is_empty() {
+            while !monitor.group_handles.lock().groups.is_empty() {
                 let ended = tokio::select! {
                     biased;
                     () = &mut stop => true,

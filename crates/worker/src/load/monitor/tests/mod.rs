@@ -430,8 +430,8 @@ async fn bootstrap_reconcile_starts_loops_for_existing_workers() {
 
     // Two model groups should now have polling loops.
     let handles = monitor.group_handles.lock();
-    assert_eq!(handles.len(), 2);
-    let keys: Vec<&WorkerGroupKey> = handles.keys().collect();
+    assert_eq!(handles.groups.len(), 2);
+    let keys: Vec<&WorkerGroupKey> = handles.groups.keys().collect();
     assert!(keys.iter().any(|k| k.model_id == "llama-3"));
     assert!(keys.iter().any(|k| k.model_id == "gpt-4"));
 }
@@ -442,7 +442,7 @@ async fn registered_event_starts_a_new_group() {
     monitor.start_event_loop();
 
     // Registry was empty at bootstrap, so no groups yet.
-    assert!(monitor.group_handles.lock().is_empty());
+    assert!(monitor.group_handles.lock().groups.is_empty());
 
     registry
         .register(ready_worker("http://w:8080", "llama-3"))
@@ -453,8 +453,9 @@ async fn registered_event_starts_a_new_group() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let handles = monitor.group_handles.lock();
-    assert_eq!(handles.len(), 1);
+    assert_eq!(handles.groups.len(), 1);
     assert!(handles
+        .groups
         .keys()
         .any(|k| k.model_id == "llama-3" && k.worker_type == WorkerType::Regular));
 }
@@ -466,13 +467,13 @@ async fn removed_event_stops_empty_group() {
         .register(ready_worker("http://w:8080", "llama-3"))
         .unwrap();
     monitor.start_event_loop();
-    assert_eq!(monitor.group_handles.lock().len(), 1);
+    assert_eq!(monitor.group_handles.lock().groups.len(), 1);
 
     registry.remove(&id);
     tokio::task::yield_now().await;
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    assert!(monitor.group_handles.lock().is_empty());
+    assert!(monitor.group_handles.lock().groups.is_empty());
 }
 
 #[tokio::test]
@@ -627,7 +628,7 @@ async fn spawned_tasks_use_weak_references() {
 
     // Bootstrap should have started a polling loop for the
     // worker's group, on top of the event task itself.
-    assert_eq!(monitor.group_handles.lock().len(), 1);
+    assert_eq!(monitor.group_handles.lock().groups.len(), 1);
 
     // After spawning, only the test's `Arc` should be strong:
     // both the event task and the group loop downgraded to
@@ -657,7 +658,7 @@ async fn a_stopped_monitor_ends_its_tasks_and_starts_again_over_the_registry() {
     registry.register(Arc::clone(&worker)).unwrap();
     let reports = monitor.subscribe();
     monitor.start_event_loop();
-    assert_eq!(monitor.group_handles.lock().len(), 1);
+    assert_eq!(monitor.group_handles.lock().groups.len(), 1);
 
     // A pushed record starts the publisher of pushed reports, the one task
     // of the monitor that its start does not make.
@@ -674,7 +675,7 @@ async fn a_stopped_monitor_ends_its_tasks_and_starts_again_over_the_registry() {
 
     monitor.stop().await;
 
-    assert!(monitor.group_handles.lock().is_empty());
+    assert!(monitor.group_handles.lock().groups.is_empty());
     for task in [
         &monitor.event_task,
         &monitor.eviction_flush_task,
@@ -702,10 +703,10 @@ async fn a_stopped_monitor_ends_its_tasks_and_starts_again_over_the_registry() {
         .register(ready_worker("http://w2:8080", "gpt-4"))
         .unwrap();
     tokio::task::yield_now().await;
-    assert!(monitor.group_handles.lock().is_empty());
+    assert!(monitor.group_handles.lock().groups.is_empty());
 
     monitor.start_event_loop();
-    assert_eq!(monitor.group_handles.lock().len(), 2);
+    assert_eq!(monitor.group_handles.lock().groups.len(), 2);
     assert!(monitor.event_task.lock().is_some());
 }
 
@@ -761,30 +762,6 @@ async fn a_start_keeps_the_eviction_flusher_that_stands() {
         "the start replaced a flusher that stood"
     );
     monitor.stop().await;
-}
-
-/// A group's loop that another is spawned over is told to end. Two
-/// reconciles of one group can each find no loop and each spawn one, and
-/// the second handle goes over the first: a loop with no handle would
-/// poll on behind every stop. Here the stop ends the loop that holds the
-/// handle, and no loop holds the monitor.
-#[tokio::test]
-async fn a_group_loop_another_is_spawned_over_is_told_to_end() {
-    let (_registry, monitor) = build_monitor();
-    let key = WorkerGroupKey {
-        model_id: "llama-3".to_string(),
-        worker_type: WorkerType::Regular,
-        connection_mode: ConnectionMode::Http,
-    };
-    monitor.spawn_group_loop(key.clone(), Duration::from_secs(10));
-    monitor.spawn_group_loop(key, Duration::from_secs(10));
-
-    monitor.stop().await;
-    assert_eq!(
-        Arc::weak_count(&monitor),
-        0,
-        "the loop written over outlived the stop"
-    );
 }
 
 /// A start behind a stop that was dropped at its first wait ends what it
@@ -875,7 +852,7 @@ async fn a_stop_behind_one_dropped_at_its_first_wait_waits_for_the_event_task() 
     ));
     let id = registry.register(serving(&["a"])).unwrap();
     monitor.start_event_loop();
-    let groups = || monitor.group_handles.lock().len();
+    let groups = || monitor.group_handles.lock().groups.len();
     assert_eq!(groups(), 1);
 
     // The event task's poll of the replacement stands inside the sink.
@@ -4844,7 +4821,7 @@ mod counting_worker {
     #[derive(Debug)]
     pub(super) struct CountingWorker {
         pub(super) inner: BasicWorker,
-        pub(super) metadata_reads: Arc<AtomicUsize>,
+        pub(super) member_reads: Arc<AtomicUsize>,
     }
 
     #[async_trait::async_trait]
@@ -4859,9 +4836,11 @@ mod counting_worker {
             self.inner.api_key()
         }
         fn worker_type(&self) -> &WorkerType {
+            self.member_reads.fetch_add(1, Ordering::Relaxed);
             self.inner.worker_type()
         }
         fn connection_mode(&self) -> &ConnectionMode {
+            self.member_reads.fetch_add(1, Ordering::Relaxed);
             self.inner.connection_mode()
         }
         fn status(&self) -> WorkerStatus {
@@ -4898,7 +4877,7 @@ mod counting_worker {
             self.inner.increment_processed();
         }
         fn metadata(&self) -> &WorkerMetadata {
-            self.metadata_reads.fetch_add(1, Ordering::Relaxed);
+            self.member_reads.fetch_add(1, Ordering::Relaxed);
             self.inner.metadata()
         }
         fn circuit_breaker_state(&self) -> CircuitState {
@@ -4934,9 +4913,6 @@ async fn join_and_leave_do_not_walk_existing_group_members() {
 
     use counting_worker::CountingWorker;
 
-    let mut join_512 = 0;
-    let mut leave_512 = 0;
-
     for fleet_size in [8usize, 64, 512] {
         let registry = Arc::new(WorkerRegistry::new());
         let monitor = Arc::new(WorkerMonitor::new(
@@ -4955,7 +4931,7 @@ async fn join_and_leave_do_not_walk_existing_group_members() {
                 .build();
             let worker: Arc<dyn Worker> = Arc::new(CountingWorker {
                 inner,
-                metadata_reads: Arc::clone(&reads),
+                member_reads: Arc::clone(&reads),
             });
             registry.register(worker).expect("worker registers");
         }
@@ -4972,18 +4948,15 @@ async fn join_and_leave_do_not_walk_existing_group_members() {
             connection_mode: ConnectionMode::Http,
         };
         assert_eq!(
-            monitor.group_handles.lock()[&shared_key].interval,
+            monitor.group_handles.lock().groups[&shared_key].interval,
             Duration::from_secs(3600)
         );
 
-        // Measure one join into the shared group. The shorter override lets us
-        // wait deterministically for the event loop to process the event without
-        // registering a sentinel.
-        let mut extra_spec =
-            crate::worker::WorkerSpec::new(format!("http://127.0.0.1:{}", 55_000 + fleet_size));
-        extra_spec.load_monitor_interval_secs = Some(10);
+        // Keep the group interval unchanged so no restarted polling loop runs
+        // a tick; count metadata, worker_type, and connection_mode reads to
+        // catch any full group scan via get_workers_filtered.
         let extra: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::from_spec(extra_spec)
+            BasicWorkerBuilder::new(format!("http://127.0.0.1:{}", 55_000 + fleet_size))
                 .worker_type(WorkerType::Regular)
                 .model(ModelCard::new("shared-model"))
                 .build(),
@@ -4991,14 +4964,18 @@ async fn join_and_leave_do_not_walk_existing_group_members() {
         let extra_id = registry.register(extra).expect("extra registers");
         reads.store(0, Ordering::Relaxed);
         for _ in 0..1024 {
-            if monitor.group_handles.lock()[&shared_key].interval == Duration::from_secs(10) {
+            if monitor.group_handles.lock().groups[&shared_key]
+                .membership
+                .contains(&extra_id)
+            {
                 break;
             }
             tokio::task::yield_now().await;
         }
-        assert_eq!(
-            monitor.group_handles.lock()[&shared_key].interval,
-            Duration::from_secs(10),
+        assert!(
+            monitor.group_handles.lock().groups[&shared_key]
+                .membership
+                .contains(&extra_id),
             "event loop processed join"
         );
         let join_reads = reads.load(Ordering::Relaxed);
@@ -5007,35 +4984,32 @@ async fn join_and_leave_do_not_walk_existing_group_members() {
         registry.remove(&extra_id).expect("extra removes");
         reads.store(0, Ordering::Relaxed);
         for _ in 0..1024 {
-            if monitor.group_handles.lock()[&shared_key].interval == Duration::from_secs(3600) {
+            if !monitor.group_handles.lock().groups[&shared_key]
+                .membership
+                .contains(&extra_id)
+            {
                 break;
             }
             tokio::task::yield_now().await;
         }
-        assert_eq!(
-            monitor.group_handles.lock()[&shared_key].interval,
-            Duration::from_secs(3600),
+        assert!(
+            !monitor.group_handles.lock().groups[&shared_key]
+                .membership
+                .contains(&extra_id),
             "event loop processed leave"
         );
         let leave_reads = reads.load(Ordering::Relaxed);
 
-        assert_eq!(join_reads, 0, "join at fleet={fleet_size}");
-        assert_eq!(leave_reads, 0, "leave at fleet={fleet_size}");
-        if fleet_size == 512 {
-            join_512 = join_reads;
-            leave_512 = leave_reads;
-        }
+        assert_eq!(
+            join_reads, 0,
+            "joining a {fleet_size}-worker group performed {join_reads} existing-member reads"
+        );
+        assert_eq!(
+            leave_reads, 0,
+            "leaving a {fleet_size}-worker group performed {leave_reads} existing-member reads"
+        );
         monitor.stop().await;
     }
-
-    assert_eq!(
-        join_512, 0,
-        "joining a 512-worker group walked {join_512} existing members"
-    );
-    assert_eq!(
-        leave_512, 0,
-        "leaving a 512-worker group walked {leave_512} existing members"
-    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -5067,13 +5041,25 @@ async fn group_membership_delta_tracks_overrides_replacements_and_replays() {
         let monitor = Arc::clone(&monitor);
         async move {
             for _ in 0..1024 {
-                if monitor.group_handles.lock().get(&k).map(|s| s.interval) == expected {
+                if monitor
+                    .group_handles
+                    .lock()
+                    .groups
+                    .get(&k)
+                    .map(|s| s.interval)
+                    == expected
+                {
                     return;
                 }
                 tokio::task::yield_now().await;
             }
             assert_eq!(
-                monitor.group_handles.lock().get(&k).map(|s| s.interval),
+                monitor
+                    .group_handles
+                    .lock()
+                    .groups
+                    .get(&k)
+                    .map(|s| s.interval),
                 expected
             );
         }
@@ -5091,13 +5077,12 @@ async fn group_membership_delta_tracks_overrides_replacements_and_replays() {
         .unwrap();
     wait_interval(key("m1"), Some(Duration::from_secs(5))).await;
 
-    let id_c = registry
-        .register(make("http://w-c:8000", "m1", Some(2)))
-        .unwrap();
+    let worker_c = make("http://w-c:8000", "m1", Some(2));
+    let id_c = registry.register(Arc::clone(&worker_c)).unwrap();
     wait_interval(key("m1"), Some(Duration::from_secs(2))).await;
 
     // Idempotent replay of an already-present member must not double-count its override.
-    monitor.apply_group_join(key("m1"), id_c.clone(), Some(2));
+    monitor.apply_worker_join(&id_c, &worker_c);
     registry.remove(&id_c).unwrap();
     wait_interval(key("m1"), Some(Duration::from_secs(5))).await;
 
@@ -5115,6 +5100,303 @@ async fn group_membership_delta_tracks_overrides_replacements_and_replays() {
     wait_interval(key("m1"), None).await;
     registry.remove(&id_b).unwrap();
     wait_interval(key("m2"), None).await;
+
+    monitor.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn refresh_models_then_remove_and_replace_leave_original_group() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        30,
+        true,
+        false,
+    ));
+    let key = |model: &str| WorkerGroupKey {
+        model_id: model.to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
+    let make = |url: &str, model: &str, interval: Option<u64>| -> Arc<dyn Worker> {
+        let mut spec = crate::worker::WorkerSpec::new(url);
+        spec.load_monitor_interval_secs = interval;
+        Arc::new(
+            BasicWorkerBuilder::from_spec(spec)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new(model))
+                .build(),
+        )
+    };
+
+    monitor.start_event_loop();
+
+    let w1 = make("http://refresh-rm:8000", "m-old", Some(1));
+    let id1 = registry.register(Arc::clone(&w1)).unwrap();
+    for _ in 0..1024 {
+        if monitor
+            .group_handles
+            .lock()
+            .groups
+            .get(&key("m-old"))
+            .is_some_and(|s| s.interval == Duration::from_secs(1))
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(monitor
+        .group_handles
+        .lock()
+        .groups
+        .contains_key(&key("m-old")));
+
+    assert!(registry.refresh_models(&w1, vec![ModelCard::new("m-new")]));
+    registry.remove(&id1).unwrap();
+    for _ in 0..1024 {
+        if !monitor
+            .group_handles
+            .lock()
+            .groups
+            .contains_key(&key("m-old"))
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !monitor
+            .group_handles
+            .lock()
+            .groups
+            .contains_key(&key("m-old")),
+        "m-old handle must stop after refresh_models + remove"
+    );
+
+    let w2 = make("http://refresh-rep:8000", "m-old", Some(1));
+    let id2 = registry.register(Arc::clone(&w2)).unwrap();
+    for _ in 0..1024 {
+        if monitor
+            .group_handles
+            .lock()
+            .groups
+            .contains_key(&key("m-old"))
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(registry.refresh_models(&w2, vec![ModelCard::new("m-new")]));
+    assert!(registry.replace(&id2, make("http://refresh-rep:8000", "m-next", Some(5))));
+    for _ in 0..1024 {
+        if monitor
+            .group_handles
+            .lock()
+            .groups
+            .contains_key(&key("m-next"))
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !monitor
+            .group_handles
+            .lock()
+            .groups
+            .contains_key(&key("m-old")),
+        "m-old handle must stop after refresh_models + replace"
+    );
+    assert!(monitor
+        .group_handles
+        .lock()
+        .groups
+        .contains_key(&key("m-next")));
+
+    monitor.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rebuild_after_refresh_models_keeps_indexed_group_alive_when_peer_leaves() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        30,
+        true,
+        false,
+    ));
+    let key = |model: &str| WorkerGroupKey {
+        model_id: model.to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
+    let make = |url: &str, model: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new(model))
+                .build(),
+        )
+    };
+
+    let worker_a = make("http://rebuild-a:8000", "m-orig");
+    let worker_b = make("http://rebuild-b:8000", "m-orig");
+    let id_a = registry.register(Arc::clone(&worker_a)).unwrap();
+    let id_b = registry.register(Arc::clone(&worker_b)).unwrap();
+    assert!(registry.refresh_models(&worker_a, vec![ModelCard::new("m-refreshed")]));
+
+    monitor.start_event_loop();
+    assert!(monitor
+        .group_handles
+        .lock()
+        .groups
+        .contains_key(&key("m-orig")));
+    assert!(
+        !monitor
+            .group_handles
+            .lock()
+            .groups
+            .contains_key(&key("m-refreshed")),
+        "rebuild must seed from model_index, not refreshed cards"
+    );
+
+    registry.remove(&id_b).unwrap();
+    // Sentinel join on another model confirms the event loop processed B's removal.
+    let sentinel = make("http://rebuild-sentinel:8000", "m-sentinel");
+    registry.register(sentinel).unwrap();
+    for _ in 0..1024 {
+        if monitor
+            .group_handles
+            .lock()
+            .groups
+            .contains_key(&key("m-sentinel"))
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        monitor
+            .group_handles
+            .lock()
+            .groups
+            .contains_key(&key("m-orig")),
+        "m-orig loop must stay alive for indexed worker A after B leaves"
+    );
+
+    registry.remove(&id_a).unwrap();
+    for _ in 0..1024 {
+        if !monitor
+            .group_handles
+            .lock()
+            .groups
+            .contains_key(&key("m-orig"))
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !monitor
+            .group_handles
+            .lock()
+            .groups
+            .contains_key(&key("m-orig")),
+        "m-orig loop must stop once indexed worker A also leaves"
+    );
+
+    monitor.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_remove_for_reused_worker_id_does_not_drop_successor() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        30,
+        true,
+        false,
+    ));
+    let key = |model: &str| WorkerGroupKey {
+        model_id: model.to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
+    let make = |url: &str, model: &str, interval: Option<u64>| -> Arc<dyn Worker> {
+        let mut spec = crate::worker::WorkerSpec::new(url);
+        spec.load_monitor_interval_secs = interval;
+        Arc::new(
+            BasicWorkerBuilder::from_spec(spec)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new(model))
+                .build(),
+        )
+    };
+
+    let (tx, rx) = broadcast::channel(16);
+
+    let shared_id = crate::registry::WorkerId::from_string("mesh-reused-id".to_string());
+    let w1 = make("http://mesh-w:8000", "m1", Some(5));
+    let w2 = make("http://mesh-w:8000", "m1", Some(5));
+
+    tx.send(WorkerEvent::Registered {
+        worker_id: shared_id.clone(),
+        worker: Arc::clone(&w1),
+    })
+    .unwrap();
+    // Concurrent mesh reimport reuses the publisher ID with the same override
+    // and announces Registered before the old removal arrives.
+    tx.send(WorkerEvent::Registered {
+        worker_id: shared_id.clone(),
+        worker: Arc::clone(&w2),
+    })
+    .unwrap();
+    tx.send(WorkerEvent::Removed {
+        worker_id: shared_id.clone(),
+        worker: Arc::clone(&w1),
+    })
+    .unwrap();
+
+    // Also cover a reimport on a different model: old group stops, new stays.
+    let split_id = crate::registry::WorkerId::from_string("mesh-split-id".to_string());
+    let old_split = make("http://mesh-split:8000", "m-a", Some(5));
+    let new_split = make("http://mesh-split:8000", "m-b", Some(5));
+    tx.send(WorkerEvent::Registered {
+        worker_id: split_id.clone(),
+        worker: Arc::clone(&old_split),
+    })
+    .unwrap();
+    tx.send(WorkerEvent::Registered {
+        worker_id: split_id.clone(),
+        worker: Arc::clone(&new_split),
+    })
+    .unwrap();
+    tx.send(WorkerEvent::Removed {
+        worker_id: split_id,
+        worker: old_split,
+    })
+    .unwrap();
+
+    drop(tx);
+    run_event_loop(Arc::downgrade(&monitor), rx).await;
+
+    assert!(
+        monitor.group_handles.lock().groups.contains_key(&key("m1")),
+        "delayed Removed of old handle must not drop successor sharing WorkerId"
+    );
+    assert!(!monitor
+        .group_handles
+        .lock()
+        .groups
+        .contains_key(&key("m-a")));
+    assert!(monitor
+        .group_handles
+        .lock()
+        .groups
+        .contains_key(&key("m-b")));
 
     monitor.stop().await;
 }
