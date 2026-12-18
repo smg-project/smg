@@ -114,6 +114,10 @@ pub(crate) async fn reconcile_kv_streams(
     loop {
         let generation = policies.spec_generation();
         let snapshot = workers.get_all();
+        monitor.retire_unheld().await;
+        if policies.spec_generation() != generation {
+            continue;
+        }
         let mut opens_events = Vec::new();
         for worker in &snapshot {
             if policies.spec_generation() != generation {

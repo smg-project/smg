@@ -666,7 +666,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         replaced,
                     )
                 }
-                Some(Slot::Removing(reserved)) if end_own_stream => (
+                Some(Slot::Removing(reserved)) => (
                     Some(Removal::Wait(reserved.id, reserved.done.clone())),
                     false,
                 ),
@@ -676,7 +676,6 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     }
                     return;
                 }
-                _ => return,
             }
         };
         if matches!(removal, Some(Removal::Stop(_))) {
@@ -687,10 +686,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
             }
         }
         self.complete_removal(url, removal).await;
-        // Clear engine_stalled only when load streaming stays deliberately off
-        // (same-worker kind switches go through `ensure_stream` and preserve it).
+        // Clear engine_stalled when streaming stays deliberately off (`end_own_stream`
+        // covers replacements sharing this runtime; kind switches stay in `ensure_stream`).
         let handles = self.worker_handles.lock().await;
-        if !handles.contains_key(url) && self.still_held(worker) {
+        if !handles.contains_key(url) && (end_own_stream || self.still_held(worker)) {
             if let Some(state) = worker.runtime_state() {
                 state.note_engine_stall(false);
             }
@@ -2597,6 +2596,167 @@ mod tests {
             Duration::from_secs(15),
         );
         assert_eq!(worker.stall_reason(), None);
+        collector.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replacement_without_stream_during_reload_removal_clears_engine_stalled() {
+        use crate::{health::liveness, runtime::StallReason};
+
+        let url = "grpc://127.0.0.1:34";
+        let first = unconnected_grpc_worker_at(url);
+        let second = unconnected_grpc_worker_at(url);
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(Arc::clone(&first)).expect("register");
+        let host = Arc::new(RecordingHost::default());
+        let collector = Arc::new(KvEventCollector::new(Arc::clone(&host)));
+        collector.set_worker_registry(&registry);
+
+        collector
+            .reconcile_worker(&first, Some(SubscriptionKind::Events))
+            .await;
+        wait_until("the task opens its place", || host.calls().len() == 2).await;
+
+        let runtime = first.runtime_state().expect("worker runtime");
+        liveness::on_load_report(
+            &first,
+            Some(&runtime),
+            1,
+            Some(Duration::from_secs(120)),
+            true,
+            None,
+        );
+        assert!(runtime.engine_stalled());
+        assert_eq!(first.stall_reason(), Some(StallReason::Wedged));
+
+        // Pause the reload's retirement in `Slot::Removing`, then replace `first`
+        // with `second` (which inherits `first`'s runtime and needs no stream).
+        let permits = SINK_REMOVAL_PERMITS
+            .acquire_many(MAX_CONCURRENT_SINK_REMOVALS as u32)
+            .await
+            .expect("the removal semaphore is open");
+        let reload_collector = Arc::clone(&collector);
+        let reload_worker = Arc::clone(&first);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test joins this task before returning"
+        )]
+        let reload = tokio::spawn(async move {
+            reload_collector
+                .reconcile_worker(&reload_worker, None)
+                .await;
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while collector.slot_ids(url).await.1.is_none() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            collector.slot_ids(url).await.1.is_some(),
+            "reload retirement must hold Slot::Removing"
+        );
+
+        registry.register_or_replace(Arc::clone(&second));
+        let second_runtime = second.runtime_state().expect("replacement runtime");
+        assert!(
+            Arc::ptr_eq(&runtime, &second_runtime),
+            "replacement inherits the old worker's runtime"
+        );
+
+        let add = collector.on_worker_added_without_stream(&second);
+        tokio::pin!(add);
+        let returned_early = tokio::time::timeout(Duration::from_millis(50), &mut add)
+            .await
+            .is_ok();
+
+        drop(permits);
+        reload.await.expect("reload task completes");
+        if !returned_early {
+            tokio::time::timeout(Duration::from_secs(2), &mut add)
+                .await
+                .expect("waiting replacement wakes once removal finishes");
+        }
+
+        assert!(
+            !second_runtime.engine_stalled(),
+            "replacement without a stream must clear inherited engine_stalled after in-flight reload removal"
+        );
+        liveness::sweep_with(
+            &second,
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            Duration::from_secs(15),
+        );
+        assert_eq!(
+            second.stall_reason(),
+            None,
+            "idle replacement must not keep a permanent Wedged veto"
+        );
+        assert!(
+            !returned_early,
+            "on_worker_added_without_stream must wait for the in-flight removal to finish"
+        );
+
+        // Even if the replacement's own stop times out and never completes, the
+        // reload's deliberate stop still clears the inherited stall flag once
+        // the slot empties.
+        let calls_before = host.calls().len();
+        collector
+            .reconcile_worker(&second, Some(SubscriptionKind::Events))
+            .await;
+        wait_until("second task opens its place", || {
+            host.calls().len() >= calls_before + 2
+        })
+        .await;
+        liveness::on_load_report(
+            &second,
+            Some(&second_runtime),
+            1,
+            Some(Duration::from_secs(120)),
+            true,
+            None,
+        );
+        assert!(second_runtime.engine_stalled());
+        assert_eq!(second.stall_reason(), Some(StallReason::Wedged));
+
+        let permits = SINK_REMOVAL_PERMITS
+            .acquire_many(MAX_CONCURRENT_SINK_REMOVALS as u32)
+            .await
+            .expect("the removal semaphore is open");
+        let reload_collector = Arc::clone(&collector);
+        let reload_worker = Arc::clone(&second);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test joins this task before returning"
+        )]
+        let reload = tokio::spawn(async move {
+            reload_collector
+                .reconcile_worker(&reload_worker, None)
+                .await;
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while collector.slot_ids(url).await.1.is_none() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(collector.slot_ids(url).await.1.is_some());
+
+        let third = unconnected_grpc_worker_at(url);
+        registry.register_or_replace(Arc::clone(&third));
+        let third_runtime = third.runtime_state().expect("third runtime");
+        assert!(Arc::ptr_eq(&second_runtime, &third_runtime));
+
+        drop(permits);
+        reload.await.expect("second reload task completes");
+        assert!(
+            !third_runtime.engine_stalled(),
+            "reload stop clears inherited engine_stalled even if replacement stop did not finish"
+        );
+        liveness::sweep_with(
+            &third,
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            Duration::from_secs(15),
+        );
+        assert_eq!(third.stall_reason(), None);
         collector.stop().await;
     }
 

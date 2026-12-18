@@ -1714,3 +1714,161 @@ async fn recovery_retires_a_mesh_worker_removed_during_retire_unheld() {
     );
     monitor.stop().await;
 }
+
+#[tokio::test]
+async fn recovery_at_index_cap_enrolls_newcomer_after_spared_victim_is_removed() {
+    use std::time::Duration;
+
+    use smg_worker::registry::{RemoteWorkerState, WorkerId};
+
+    use crate::{config::PolicyConfig, workflow::worker_events::spawn_worker_event_reactions};
+
+    const MODEL: &str = "qwen3";
+    // `retire_unheld` walks sorted URLs, so `KEEPER_URL` and `VICTIM_URL` are
+    // spared before `BLOCKER_URL` pauses on `SINK_REMOVAL_PERMITS`. `KEEPER_URL`
+    // keeps the model's indexer (and its filler slots) alive across removals.
+    const KEEPER_URL: &str = "grpc://127.0.0.1:4009";
+    const VICTIM_URL: &str = "grpc://127.0.0.1:4010";
+    const BLOCKER_URL: &str = "grpc://127.0.0.1:4011";
+    const NEWCOMER_A_URL: &str = "grpc://127.0.0.1:4012";
+    const NEWCOMER_B_URL: &str = "grpc://127.0.0.1:4013";
+    let config = RouterConfig::builder()
+        .policy(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096))
+        .disable_tokenizer_autoload(true)
+        .build_unchecked();
+    let mut context = AppContext::clone(&app_context_for_tests(
+        config,
+        Arc::new(WorkerRegistry::new()),
+    ));
+    let monitor = Arc::new(KvEventMonitor::new());
+    context
+        .policy_registry
+        .set_kv_event_monitor(Some(Arc::clone(&monitor)));
+    context.kv_event_monitor = Some(Arc::clone(&monitor));
+    monitor.set_worker_registry(&context.worker_registry);
+    let app_context = Arc::new(context);
+
+    let import = |id: &str, url: &str| {
+        let worker = BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(MODEL))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build();
+        app_context
+            .worker_registry
+            .on_remote_worker_state(&RemoteWorkerState {
+                worker_id: id.to_string(),
+                model_id: MODEL.to_string(),
+                url: url.to_string(),
+                health: true,
+                version: 1,
+                spec: serde_json::to_vec(&worker.metadata().spec).expect("serializable spec"),
+            });
+    };
+
+    for (id, url) in [
+        ("peer-keeper", KEEPER_URL),
+        ("peer-victim", VICTIM_URL),
+        ("peer-blocker", BLOCKER_URL),
+    ] {
+        import(id, url);
+        let worker = app_context
+            .worker_registry
+            .get_by_url(url)
+            .expect("imported worker");
+        monitor
+            .on_worker_added(&worker, SubscriptionKind::Events)
+            .await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !monitor.get_indexer(MODEL).is_some_and(|idx| {
+        idx.worker_id(KEEPER_URL).is_some()
+            && idx.worker_id(VICTIM_URL).is_some()
+            && idx.worker_id(BLOCKER_URL).is_some()
+    }) && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let indexer = monitor.get_indexer(MODEL).expect("model indexer exists");
+    assert!(indexer.worker_id(KEEPER_URL).is_some());
+    assert!(indexer.worker_id(VICTIM_URL).is_some());
+    assert!(indexer.worker_id(BLOCKER_URL).is_some());
+
+    // Fill the remaining 1,021 slots up to CHAIN_INDEX_MAX_WORKERS (1,024).
+    for i in 0..1021 {
+        indexer
+            .intern_worker(&format!("filler-{i}"))
+            .expect("filler fits");
+    }
+    assert!(indexer.intern_worker("overflow").is_err());
+
+    let permits = SINK_REMOVAL_PERMITS
+        .acquire_many(MAX_CONCURRENT_SINK_REMOVALS as u32)
+        .await
+        .expect("sink-removal semaphore open");
+    app_context
+        .worker_registry
+        .remove_remote(&WorkerId::from_string("peer-blocker".to_string()))
+        .expect("blocker worker removed");
+
+    spawn_worker_event_reactions(&app_context);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while monitor.slot_ids(BLOCKER_URL).await.1.is_none() && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        monitor.slot_ids(BLOCKER_URL).await.1.is_some(),
+        "retire_unheld must pause on blocker after sparing victim"
+    );
+    assert!(
+        monitor.slot_ids(VICTIM_URL).await.0.is_some(),
+        "victim stream must still be active after retire_unheld spared it"
+    );
+
+    // While paused on blocker, remove the spared victim and import two newcomers
+    // (total fleet stays at 1,024: 1,021 fillers + keeper + 2 newcomers).
+    app_context
+        .worker_registry
+        .remove_remote(&WorkerId::from_string("peer-victim".to_string()))
+        .expect("victim worker removed");
+    import("peer-newcomer-a", NEWCOMER_A_URL);
+    import("peer-newcomer-b", NEWCOMER_B_URL);
+    drop(permits);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while (monitor.slot_ids(BLOCKER_URL).await != (None, None)
+        || monitor.slot_ids(VICTIM_URL).await != (None, None)
+        || (indexer.worker_id(NEWCOMER_A_URL).is_none()
+            && !monitor.task_ended(NEWCOMER_A_URL).await)
+        || (indexer.worker_id(NEWCOMER_B_URL).is_none()
+            && !monitor.task_ended(NEWCOMER_B_URL).await))
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(monitor.slot_ids(BLOCKER_URL).await, (None, None));
+    assert_eq!(monitor.slot_ids(VICTIM_URL).await, (None, None));
+    for url in [NEWCOMER_A_URL, NEWCOMER_B_URL] {
+        assert_eq!(
+            monitor.subscription_kind(url).await,
+            Some(SubscriptionKind::Events),
+            "{url} must hold an Events stream after recovery"
+        );
+        assert!(
+            !monitor.task_ended(url).await,
+            "{url} must not fail enrollment with WorkerIdExhausted"
+        );
+        assert!(
+            indexer.worker_id(url).is_some(),
+            "{url} must be interned in the model's KV index"
+        );
+    }
+    monitor.stop().await;
+}

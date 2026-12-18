@@ -119,9 +119,8 @@ async fn reconcile_worker_stream_event(
                     mesh_ids.insert(id);
                 }
             }
-            // After the snapshot: a mesh worker removed before it is unheld here, and one
-            // removed after it is in `mesh_ids` when its `Removed` event arrives.
-            monitor.retire_unheld().await;
+            // After `mesh_ids`: `reconcile_kv_streams` sweeps unheld streams after each
+            // registry snapshot, and removals after `mesh_ids` retire on `Removed`.
             reconcile_kv_streams(
                 &context.policy_registry,
                 &context.worker_registry,
