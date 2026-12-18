@@ -2196,6 +2196,7 @@ fn decided_holding<'p, 'h>(
         }
         Step::Booked(booked) => Some(booked),
     };
+    let own = booking.as_ref().map_or(own, |booking| booking.loaded(own));
     let shadowed = own.document.any_shadow;
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));
@@ -2248,6 +2249,22 @@ fn decided_sizing<'p, 'h>(
     word: Option<Charged>,
     answer: &mut DecideOutcome,
 ) {
+    let own = match hold::prepare_ticket(
+        own,
+        load_limits,
+        &request.facts,
+        hold::PAIR,
+        late,
+        None,
+        now,
+    ) {
+        Ok(own) => own,
+        Err(decision) => {
+            answer.decision = decision;
+            issued(own, request, answer, None, now, false);
+            return;
+        }
+    };
     let shadowed = own.document.any_shadow;
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));
@@ -2338,6 +2355,7 @@ fn decided_settling<'p, 'h>(
         }
         Step::Booked(booked) => Some(booked),
     };
+    let own = booking.as_ref().map_or(own, |booking| booking.loaded(own));
     let shadowed = own.document.any_shadow;
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));
