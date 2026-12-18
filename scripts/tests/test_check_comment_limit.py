@@ -205,14 +205,10 @@ def test_blank_lines_do_not_end_a_block_and_another_kind_does(tree) -> None:
     assert [(b.line, b.style, b.length) for b in result.blocks] == [(1, "//", 6)]
 
 
-def test_a_long_block_left_alone_shortened_or_reworded_is_not_reported(tree) -> None:
+def test_a_long_block_left_alone_or_shortened_is_not_reported(tree) -> None:
     assert tree.measure({"src/long.rs": LONG_DOC + "fn more() {}\n"}).blocks == []
     shorter = LONG_DOC.replace("/// Line 3.\n", "").replace("/// Line 4.\n", "")
     assert tree.measure({"src/long.rs": shorter}).blocks == []
-    reworded = LONG_DOC.replace("/// Line", "/// Row")
-    result = tree.measure({"src/long.rs": reworded})
-    assert result.blocks == []
-    assert (result.comments_added, result.comments_removed) == (30, 30)
 
 
 def test_a_long_block_made_longer_is_reported(tree) -> None:
@@ -259,6 +255,7 @@ def test_a_doc_fence_ends_only_at_a_fence_of_its_character_at_least_as_long(tree
 
 
 DOC = block("///", 15).splitlines(keepends=True)
+INDENTED = [f"    {line}" for line in DOC]
 SEVEN = block("//", 7).splitlines(keepends=True)
 ADDED = "/// Added.\n"
 FN = "pub fn a() {}\n"
@@ -266,73 +263,22 @@ EXAMPLE = "".join(f"/// let x{i} = {i};\n" for i in range(21))
 SIX = [f"// b {i}\n" for i in range(6)]
 NEW_SIX = [f"// n {i}\n" for i in range(6)]
 TWELVE = [f"// t {i}\n" for i in range(12)]
-STARRED = ["/*\n", " * one\n", " * two\n", " * three\n", " */\n"]
-TESTS_MODULE = "".join(f"    // step {i}\n" for i in range(7)) + "    #[test]\n    fn t() {}\n"
-OUT_OF_LINE = "".join(f"// step {i}\n" for i in range(7)) + "#[test]\nfn t() {}\n"
+STARRED = [f" * line {i}\n" for i in range(14)]
 
 
 def joined(*parts: list[str] | str) -> str:
     return "".join(part if isinstance(part, str) else "".join(part) for part in parts)
 
 
-def letters(said: str) -> str:
-    """A `//` block of one line per letter."""
-    return "".join(f"// {letter}\n" for letter in said)
-
-
 # Each row: the files before, the files after, and the blocks reported as (path, line, length,
-# was). A block is compared with what it continues of one old block, by the rule of `Continued`.
-CONTINUED = {
+# was). A block is compared with the longest old block of its kind it keeps a line of, else 0.
+BLOCK_RULE = {
     "left alone": ({"src/a.rs": joined(DOC, FN)}, {"src/a.rs": joined(DOC, FN, "fn b() {}\n")}, []),
-    "made longer inside": (
+    "shortened": ({"src/a.rs": joined(DOC, FN)}, {"src/a.rs": joined(DOC[:7], DOC[9:], FN)}, []),
+    "made longer by a line": (
         {"src/a.rs": joined(DOC, FN)},
         {"src/a.rs": joined(DOC[:7], ADDED, DOC[7:], FN)},
         [("src/a.rs", 1, 16, 15)],
-    ),
-    "first two cut, one appended": (
-        {"src/a.rs": joined(SEVEN, FN)},
-        {"src/a.rs": joined(SEVEN[2:], "// Added.\n", FN)},
-        [],
-    ),
-    "last two cut, one added inside": (
-        {"src/a.rs": joined(DOC, FN)},
-        {"src/a.rs": joined(DOC[:7], ADDED, DOC[7:13], FN)},
-        [],
-    ),
-    "first two cut, one added inside": (
-        {"src/a.rs": joined(DOC, FN)},
-        {"src/a.rs": joined(DOC[2:7], ADDED, DOC[7:], FN)},
-        [],
-    ),
-    "last two made an attribute, one added inside": (
-        {"src/a.rs": joined(DOC, FN)},
-        {"src/a.rs": joined(DOC[:7], ADDED, DOC[7:13], "#[must_use]\n", FN)},
-        [],
-    ),
-    "rewritten whole, one line shorter": (
-        {"src/a.rs": joined(DOC, FN)},
-        {"src/a.rs": joined([line.replace("Line", "Row") for line in DOC[:14]], FN)},
-        [],
-    ),
-    "rewritten whole, one line longer": (
-        {"src/a.rs": joined(DOC, FN)},
-        {"src/a.rs": joined(block("/// Row", 16), FN)},
-        [("src/a.rs", 1, 16, 15)],
-    ),
-    "the fences at its edges removed": (
-        {"src/a.rs": joined("/// ```\n", EXAMPLE, "/// ```\n", FN)},
-        {"src/a.rs": joined(EXAMPLE, FN)},
-        [("src/a.rs", 1, 21, 0)],
-    ),
-    "made longer where a longer block was removed": (
-        {"src/a.rs": joined(block("//", 8), "fn a() {}\n", SIX, "fn b() {}\n")},
-        {"src/a.rs": joined("// b new\n", SIX, "fn b() {}\n")},
-        [("src/a.rs", 1, 7, 6)],
-    ),
-    "two blocks joined": (
-        {"src/a.rs": joined(block("//", 4), "fn a() {}\n", SIX[:4], "fn b() {}\n")},
-        {"src/a.rs": joined(block("//", 4), SIX[:4], "fn b() {}\n")},
-        [("src/a.rs", 1, 8, 4)],
     ),
     "split in two by a code line": (
         {"src/a.rs": joined(TWELVE, FN)},
@@ -342,698 +288,65 @@ CONTINUED = {
     "split in two, the second half made longer": (
         {"src/a.rs": joined(TWELVE, FN)},
         {"src/a.rs": joined(TWELVE[:6], "fn m() {}\n", TWELVE[6:], "// Added.\n", FN)},
-        [("src/a.rs", 8, 7, 6)],
+        [],
+    ),
+    "new": ({}, {"src/b.rs": joined(SIX, FN)}, [("src/b.rs", 1, 6, 0)]),
+    "rewritten whole": (
+        {"src/a.rs": joined(DOC, FN)},
+        {"src/a.rs": joined([line.replace("Line", "Row") for line in DOC[:14]], FN)},
+        [("src/a.rs", 1, 14, 0)],
     ),
     "moved unchanged to a new file": (
         {"src/a.rs": joined("fn keep() {}\n", DOC, FN)},
         {"src/a.rs": "fn keep() {}\n", "src/b.rs": joined(DOC, FN)},
+        [("src/b.rs", 1, 15, 0)],
+    ),
+    "two blocks joined": (
+        {"src/a.rs": joined(SEVEN, "fn a() {}\n", SIX[:3], "fn b() {}\n")},
+        {"src/a.rs": joined(SEVEN, SIX[:3], "fn b() {}\n")},
+        [("src/a.rs", 1, 10, 7)],
+    ),
+    "two blocks joined, as long as the longer": (
+        {"src/a.rs": joined(SEVEN, "fn a() {}\n", SIX[:3], "fn b() {}\n")},
+        {"src/a.rs": joined(SEVEN[:4], SIX[:3], "fn b() {}\n")},
         [],
     ),
-    "moved over a removed block of another kind": (
-        {"src/a.rs": joined("fn keep() {}\n", DOC, FN), "src/c.rs": joined(SEVEN, "fn c() {}\n")},
-        {"src/a.rs": "fn keep() {}\n", "src/c.rs": joined(DOC, FN)},
+    "reindented": (
+        {"src/a.rs": joined(DOC, FN)},
+        {"src/a.rs": joined("mod m {\n", INDENTED, "    ", FN, "}\n")},
         [],
     ),
-    "a test module moved out of line": (
-        {"src/x.rs": joined("pub fn x() {}\n\n#[cfg(test)]\nmod tests {\n", TESTS_MODULE, "}\n")},
-        {"src/x.rs": "pub fn x() {}\n\n#[cfg(test)]\nmod tests;\n", "src/x/tests.rs": OUT_OF_LINE},
-        [],
+    "reindented and made longer by a line": (
+        {"src/a.rs": joined(DOC, FN)},
+        {"src/a.rs": joined("mod m {\n", INDENTED, "    ", ADDED, FN, "}\n")},
+        [("src/a.rs", 2, 16, 15)],
     ),
-    "moved and made longer": (
-        {"src/a.rs": joined("fn keep() {}\n", DOC, FN)},
-        {"src/a.rs": "fn keep() {}\n", "src/b.rs": joined(DOC, ADDED, FN)},
-        [("src/b.rs", 1, 16, 15)],
+    "its lines kept, its kind changed": (
+        {"src/a.rs": joined("/*\n", STARRED, " */\n", FN)},
+        {"src/a.rs": joined("/**\n", STARRED, " */\n", FN)},
+        [("src/a.rs", 1, 16, 0)],
     ),
-    "moved to a new file, a line edited there": (
-        {"src/a.rs": joined("fn keep() {}\n", DOC, FN)},
-        {"src/a.rs": "fn keep() {}\n", "src/b.rs": joined(DOC[:-1], "/// Edited.\n", FN)},
-        [],
-    ),
-    "written in a new file with half its lines from a block another file lost": (
-        {"src/a.rs": joined("fn keep() {}\n", SIX, FN)},
-        {"src/a.rs": joined("fn keep() {}\n", FN), "src/b.rs": joined(SIX[:3], NEW_SIX[3:], FN)},
-        [("src/b.rs", 1, 6, 0)],
-    ),
-    "moved to two files": (
-        {"src/a.rs": joined("fn keep() {}\n", SIX, "fn b() {}\n")},
-        {
-            "src/a.rs": "fn keep() {}\n",
-            "src/b.rs": joined(SIX, "fn b() {}\n"),
-            "src/c.rs": joined(SIX, "fn c() {}\n"),
-        },
-        [("src/c.rs", 1, 6, 0)],
-    ),
-    "written where a kept block lost its first line": (
-        {"src/a.rs": joined(SIX, "fn b() {}\n")},
-        {"src/a.rs": joined(NEW_SIX, "fn n() {}\n", "// b 0, reworded\n", SIX[1:], "fn b() {}\n")},
-        [("src/a.rs", 1, 6, 0)],
-    ),
-    "moved, the blank inside it kept at the old place": (
-        {"src/a.rs": joined("fn keep() {}\n", SIX[:3], "\n", SIX[3:], "fn b() {}\n")},
-        {"src/a.rs": "fn keep() {}\n\nfn c() {}\n", "src/b.rs": joined(SIX[:3], "\n", SIX[3:], FN)},
-        [],
-    ),
-    "moved around a kept blank line": (
-        {"src/a.rs": joined("fn a() {}\n\n", functions(8), SIX, "fn z() {}\n")},
-        {"src/a.rs": joined("fn a() {}\n", SIX[:3], "\n", SIX[3:], functions(8), "fn z() {}\n")},
-        [],
-    ),
-    "moved, a longer block written in its place": (
-        {"src/a.rs": joined("fn keep() {}\n", SIX, "fn b() {}\n")},
-        {
-            "src/a.rs": joined("fn keep() {}\n", block("// y", 10), "fn y() {}\n"),
-            "src/b.rs": joined(SIX, "fn b() {}\n"),
-        },
-        [("src/a.rs", 2, 10, 0)],
-    ),
-    "a longer block moved, a shorter one rewritten in the same hunk": (
-        {
-            "src/a.rs": joined(
-                "fn keep() {}\n", block("// x", 10), "fn x() {}\n", SIX, "fn b() {}\n"
-            )
-        },
-        {
-            "src/a.rs": joined("fn keep() {}\n", NEW_SIX, "fn b() {}\n"),
-            "src/b.rs": joined(block("// x", 10), "fn x() {}\n"),
-        },
-        [],
-    ),
-    "swapped between two files": (
-        {"src/a.rs": joined(SEVEN, "fn a() {}\n"), "src/b.rs": joined(SIX, "fn b() {}\n")},
-        {"src/a.rs": joined(SIX, "fn a() {}\n"), "src/b.rs": joined(SEVEN, "fn b() {}\n")},
-        [],
-    ),
-    "a shorter and a longer block reworded in one hunk": (
-        {"src/a.rs": joined(SIX, "fn a() {}\n", SEVEN, FN)},
-        {"src/a.rs": joined(NEW_SIX, "fn c() {}\n", block("// n", 7), FN)},
-        [],
-    ),
-    "a module unwrapped, its blocks traded lengths": (
-        {
-            "src/a.rs": joined(
-                "mod m {\n",
-                block("    // a", 8),
-                "    fn a() {}\n",
-                block("    // b", 6),
-                "    fn b() {}\n}\n",
-            )
-        },
-        {"src/a.rs": joined(block("// a", 6), "fn a() {}\n", block("// b", 8), "fn b() {}\n")},
-        [("src/a.rs", 8, 8, 6)],
-    ),
-    "moved over a block as long, a new one as long written in its place": (
-        {
-            "src/a.rs": joined(SIX, "fn a() {}\n", SEVEN, "fn b() {}\n"),
-            "src/b.rs": joined(block("// c", 7), "fn c() {}\n"),
-        },
-        {
-            "src/a.rs": joined(NEW_SIX, "fn a() {}\n", block("// n", 7), "fn b() {}\n"),
-            "src/b.rs": joined(SEVEN, "fn c() {}\n"),
-        },
-        [("src/a.rs", 8, 7, 0)],
-    ),
-    "one block rewritten as two longer ones": (
-        {"src/a.rs": joined(SIX, "fn b() {}\n")},
-        {"src/a.rs": joined(block("// x", 7), "fn x() {}\n", block("// y", 8), "fn b() {}\n")},
-        [("src/a.rs", 1, 7, 0), ("src/a.rs", 9, 8, 6)],
-    ),
-    "copied to two files, the first over a longer block": (
-        {
-            "src/a.rs": joined("fn keep() {}\n", SIX, "fn a() {}\n"),
-            "src/b.rs": joined(block("// o", 8), "fn b() {}\n"),
-        },
-        {
-            "src/a.rs": "fn keep() {}\nfn a() {}\n",
-            "src/b.rs": joined(SIX, "fn b() {}\n"),
-            "src/c.rs": joined(SIX, "fn c() {}\n"),
-        },
-        [],
-    ),
-    "moved from one of two copies, the other rewritten in place": (
-        {
-            "src/b.rs": joined("fn keep() {}\n", SIX, "fn b() {}\n"),
-            "src/c.rs": joined("fn keep() {}\n", SIX, "fn c() {}\n"),
-        },
-        {
-            "src/a.rs": joined(SIX, "fn a() {}\n"),
-            "src/b.rs": joined("fn keep() {}\n", NEW_SIX, "fn b() {}\n"),
-            "src/c.rs": "fn keep() {}\nfn c() {}\n",
-        },
-        [],
-    ),
-    "a module unwrapped, a block shortened and the next made longer": (
-        {
-            "src/a.rs": joined(
-                "mod m {\n    // a 0\n    fn a() {}\n",
-                block("    // b", 7),
-                "    fn b() {}\n",
-                block("    // c", 2),
-                "    fn c() {}\n}\n",
-            )
-        },
-        {
-            "src/a.rs": joined(
-                "// a 0\nfn a() {}\n", block("// b", 6), "fn b() {}\n", block("// c", 6), FN
-            )
-        },
-        [("src/a.rs", 10, 6, 2)],
-    ),
-    "the head of a block cut off at a kept blank line, the rest reworded": (
-        {"src/a.rs": joined("fn keep() {}\n", block("// h", 2), "\n", SIX, FN)},
-        {"src/a.rs": joined("fn keep() {}\n\n", NEW_SIX, FN)},
-        [],
-    ),
-    "reworded to a copy in a.rs, the copy reindented": (
-        {
-            "src/a.rs": joined("mod m {\n", block("    // y", 6), "    fn y() {}\n}\n"),
-            "src/b.rs": joined(SIX, "fn b() {}\n"),
-        },
-        {
-            "src/a.rs": joined(block("// y", 6), "fn y() {}\n"),
-            "src/b.rs": joined(block("// y", 6), "fn b() {}\n"),
-        },
-        [],
-    ),
-    "reworded to a copy in b.rs, the copy reindented": (
-        {
-            "src/a.rs": joined(SIX, "fn a() {}\n"),
-            "src/b.rs": joined("mod m {\n", block("    // y", 6), "    fn y() {}\n}\n"),
-        },
-        {
-            "src/a.rs": joined(block("// y", 6), "fn a() {}\n"),
-            "src/b.rs": joined(block("// y", 6), "fn y() {}\n"),
-        },
-        [],
-    ),
-    "an if unwrapped, its first block removed and its second shortened": (
-        {
-            "src/a.rs": joined(
-                "fn f() {\n    if x {\n",
-                block("        // s", 6),
-                "        a();\n",
-                block("        // t", 8),
-                "        b();\n    }\n}\n",
-            )
-        },
-        {"src/a.rs": joined("fn f() {\n", block("    // t", 7), "    b();\n}\n")},
-        [],
-    ),
-    "a block of each length rewritten in the other's place": (
-        {"src/a.rs": joined(SIX, "fn a() {}\n", SEVEN, FN)},
-        {"src/a.rs": joined(block("// n", 7), "fn a() {}\n", NEW_SIX, FN)},
-        [],
-    ),
-    "reworded after a shorter block the same hunk removes": (
-        {"src/a.rs": joined(block("// s", 2), "fn s() {}\n", SEVEN, FN)},
-        {"src/a.rs": joined(block("// n", 7), FN)},
-        [],
-    ),
-    "reworded after a shorter block the same hunk rewrites under its cap": (
-        {"src/a.rs": joined(block("// s", 2), "fn s() {}\n", SEVEN, FN)},
-        {"src/a.rs": joined(block("// t", 3), "fn t() {}\n", block("// n", 7), FN)},
-        [],
+    "the fences at its edges removed": (
+        {"src/a.rs": joined("/// ```\n", EXAMPLE, "/// ```\n", FN)},
+        {"src/a.rs": joined(EXAMPLE, FN)},
+        [("src/a.rs", 1, 21, 0)],
     ),
     "its fences unmade by a change of whitespace alone": (
         {"src/a.rs": joined("/// ~~~\n", block("/// x", 19), "/// ~~~\n", FN)},
         {"src/a.rs": joined("/// ~ ~ ~\n", block("/// x", 19), "/// ~ ~ ~\n", FN)},
         [("src/a.rs", 1, 21, 0)],
     ),
-    "moved over a raw string holding its first line reindented": (
-        {
-            "src/a.rs": joined("fn keep() {}\n", SIX, "fn b() {}\n"),
-            "src/b.rs": joined('const S: &str = r"\n', "    ", SIX[0], '";\n', FN),
-        },
-        {"src/a.rs": "fn keep() {}\nfn b() {}\n", "src/b.rs": joined(SIX, FN)},
-        [],
-    ),
-    "written before a kept block, its first line the kept one's respaced": (
-        {"src/a.rs": joined("// Setup\n", SIX[1:], FN)},
-        {"src/a.rs": joined("// Set up\n", NEW_SIX[1:], "fn new() {}\n// Setup\n", SIX[1:], FN)},
-        [("src/a.rs", 1, 6, 0)],
-    ),
-    "written in a new file where another file lost a block": (
-        {"src/a.rs": joined("fn keep() {}\n", SIX, FN)},
-        {"src/a.rs": joined("fn keep() {}\n", FN), "src/b.rs": joined(NEW_SIX, FN)},
-        [("src/b.rs", 1, 6, 0)],
-    ),
-    "split in two, the first half made longer": (
-        {"src/a.rs": joined(TWELVE, FN)},
-        {"src/a.rs": joined(TWELVE[:6], "// Added.\n", "fn m() {}\n", TWELVE[6:], FN)},
-        [("src/a.rs", 1, 7, 6)],
-    ),
-    "moved and edited, a repeated line kept each time": (
-        {"src/a.rs": joined("fn keep() {}\n", letters("ababcd"), FN)},
-        {"src/a.rs": "fn keep() {}\n", "src/b.rs": joined(letters("ababxy"), FN)},
-        [],
-    ),
-    "moved unchanged, an example appended": (
-        {"src/a.rs": joined("fn keep() {}\n", block("///", 13), FN)},
-        {
-            "src/a.rs": "fn keep() {}\n",
-            "src/b.rs": joined(block("///", 13), "/// ```\n", EXAMPLE, "/// ```\n", FN),
-        },
-        [],
-    ),
-    "moved and edited, as near to a shorter and a longer removed block": (
-        {
-            "src/a.rs": joined("fn keep() {}\n", letters("abcd"), "fn a() {}\n"),
-            "src/b.rs": joined("fn keep() {}\n", letters("cdefgh"), "fn b() {}\n"),
-        },
-        {
-            "src/a.rs": "fn keep() {}\nfn a() {}\n",
-            "src/b.rs": "fn keep() {}\nfn b() {}\n",
-            "src/c.rs": joined(letters("abcdef"), FN),
-        },
-        [],
-    ),
-    "moved and edited to two files, both from the same four lines": (
-        {"src/a.rs": joined("fn keep() {}\n", letters("abcdefghijkl"), FN)},
-        {
-            "src/a.rs": "fn keep() {}\n",
-            "src/b.rs": joined(letters("abcdxy"), FN),
-            "src/c.rs": joined(letters("abcduv"), FN),
-        },
-        [("src/c.rs", 1, 6, 0)],
-    ),
-    "split by moves and edits to two files": (
-        {"src/a.rs": joined("fn keep() {}\n", letters("abcdefghijkl"), FN)},
-        {
-            "src/a.rs": "fn keep() {}\n",
-            "src/b.rs": joined(letters("abcdxy"), FN),
-            "src/c.rs": joined(letters("efghuv"), FN),
-        },
-        [],
-    ),
-    "moved and edited to two files, the second nearer a block the first left whole": (
-        {
-            "src/a.rs": joined("fn keep() {}\n", letters("abcdefghi"), FN),
-            "src/b.rs": joined("fn keep() {}\n", letters("fghiyj"), "fn b() {}\n"),
-        },
-        {
-            "src/a.rs": "fn keep() {}\n",
-            "src/b.rs": "fn keep() {}\n",
-            "src/c.rs": joined(letters("abcdex"), FN),
-            "src/d.rs": joined(letters("efghiy"), "fn d() {}\n"),
-        },
-        [],
-    ),
-    "rewritten in place, one of its lines repeated by a new note elsewhere": (
-        {
-            "src/a.rs": joined("fn keep() {}\n", SIX[:5], "// See the docs.\n", FN),
-            "src/b.rs": "fn b() {}\n",
-        },
-        {
-            "src/a.rs": joined("fn keep() {}\n", NEW_SIX, FN),
-            "src/b.rs": joined("// See the docs.\n", "fn b() {}\n"),
-        },
-        [],
-    ),
-    "split, its tail moved to a new file": (
-        {"src/a.rs": joined(TWELVE, FN)},
-        {"src/a.rs": joined(TWELVE[:3], FN), "src/b.rs": joined(TWELVE[3:], "fn b() {}\n")},
-        [],
-    ),
-    "split, its tail moved to a new file and made longer": (
-        {"src/a.rs": joined(TWELVE, FN)},
-        {
-            "src/a.rs": joined(TWELVE[:3], FN),
-            "src/b.rs": joined(TWELVE[3:], "// Added.\n", "fn b() {}\n"),
-        },
-        [("src/b.rs", 1, 10, 9)],
-    ),
-    "its example moved to the next doc, which keeps its prose": (
-        {
-            "src/a.rs": joined(
-                "/// One.\n/// Two.\n/// ```\n", EXAMPLE, "/// ```\nfn a() {}\n", DOC, FN
-            )
-        },
-        {
-            "src/a.rs": joined(
-                "/// One.\n/// Two, reworded.\nfn a() {}\n/// ```\n", EXAMPLE, "/// ```\n", DOC, FN
-            )
-        },
-        [],
-    ),
-    "split by moves to two files, the half over its cap made longer": (
-        {"src/a.rs": joined("fn keep() {}\n", letters("abcdefghij"), FN)},
-        {
-            "src/a.rs": "fn keep() {}\n",
-            "src/b.rs": joined(letters("abcde"), FN),
-            "src/c.rs": joined(letters("fghijk"), FN),
-        },
-        [("src/c.rs", 1, 6, 5)],
-    ),
-    "moved and edited, its blank lines kept": (
-        {"src/a.rs": joined("fn keep() {}\n", "// a\n// b\n//\n// c\n// d\n//\n// e\n// f\n", FN)},
-        {
-            "src/a.rs": "fn keep() {}\n",
-            "src/b.rs": joined("// a\n// b\n//\n// c\n// d\n//\n// x\n// y\n", FN),
-        },
-        [],
-    ),
-    "two blocks joined, a new block added below": (
-        {
-            "src/a.rs": joined(
-                letters("abcdef"), "fn x() {}\n", letters("ghijkl"), FN, "fn z() {}\n"
-            )
-        },
-        {
-            "src/a.rs": joined(
-                letters("abcdef"), letters("ghijkl"), FN, letters("mnopqr"), "fn z() {}\n"
-            )
-        },
-        [("src/a.rs", 1, 12, 6), ("src/a.rs", 14, 6, 0)],
-    ),
-    "moved and edited, its words as many in a block shortened in place": (
-        {
-            "src/a.rs": joined(letters("abcdefghij"), FN),
-            "src/b.rs": joined("fn keep() {}\n", letters("ghijkl"), "fn b() {}\n"),
-        },
-        {
-            "src/a.rs": joined(letters("abcdef"), FN),
-            "src/b.rs": "fn keep() {}\n",
-            "src/c.rs": joined(letters("ghijxy"), "fn b() {}\n"),
-        },
-        [],
-    ),
-    "a block comment moved past a removed block as long, a body line added": (
-        {"src/a.rs": joined(STARRED, "fn a() {}\n", SIX, "fn b() {}\n", functions(10))},
-        {
-            "src/a.rs": joined(
-                "fn a() {}\nfn b() {}\n", functions(10), STARRED[:-1], " * four\n */\n", FN
-            )
-        },
-        [("src/a.rs", 13, 6, 5)],
-    ),
-    "its lines respelled as the next block's, which moves unchanged": (
-        {
-            "src/a.rs": joined(
-                "// a\n/* b */\n/* c */\n", "fn a() {}\n", letters("bcdefg"), "fn b() {}\n"
-            ),
-            "src/b.rs": "fn keep() {}\n",
-        },
-        {
-            "src/a.rs": joined(letters("abc"), "fn a() {}\n"),
-            "src/b.rs": joined("fn keep() {}\n", letters("bcdefg"), "fn b() {}\n"),
-        },
-        [],
-    ),
-    "moved and edited to two files, each shorter than the block it left": (
-        {
-            "src/a.rs": joined("fn keep() {}\n", letters("abcdefghi"), FN),
-            "src/b.rs": joined("fn keep() {}\n", letters("def"), "//\n", letters("ghij"), FN),
-        },
-        {
-            "src/a.rs": "fn keep() {}\n",
-            "src/b.rs": "fn keep() {}\n",
-            "src/c.rs": joined(letters("def"), "//\n", letters("ghi"), FN),
-            "src/d.rs": joined(letters("abcdef"), FN),
-        },
-        [],
-    ),
-    "its lines reordered, one of them repeated by a new note elsewhere": (
-        {"src/a.rs": joined(letters("abcdef"), FN), "src/b.rs": "fn b() {}\n"},
-        {"src/a.rs": joined(letters("bcdefa"), FN), "src/b.rs": joined("// a\n", "fn b() {}\n")},
-        [],
-    ),
-    "reworded at its length, a removed line repeated by a new note elsewhere": (
-        {
-            "src/a.rs": joined("fn keep() {}\n", SIX[:5], "// See the docs.\n", FN),
-            "src/b.rs": "fn b() {}\n",
-        },
-        {
-            "src/a.rs": joined("fn keep() {}\n", SIX[:4], NEW_SIX[:2], FN),
-            "src/b.rs": joined("// See the docs.\n", "fn b() {}\n"),
-        },
-        [],
-    ),
-    "made longer, a removed line repeated by a new note elsewhere": (
-        {
-            "src/a.rs": joined("fn keep() {}\n", SIX[:5], "// See the docs.\n", FN),
-            "src/b.rs": "fn b() {}\n",
-        },
-        {
-            "src/a.rs": joined("fn keep() {}\n", SIX[:4], NEW_SIX[:3], FN),
-            "src/b.rs": joined("// See the docs.\n", "fn b() {}\n"),
-        },
-        [("src/a.rs", 2, 7, 6)],
-    ),
-    "copied whole next to the pieces Git keeps of it, a new block written below": (
-        {"src/a.rs": joined(letters("abcdefa"), "fn x() {}\n", letters("bcdefa"), "fn y() {}\n")},
-        {
-            "src/a.rs": joined(
-                letters("abc"),
-                "fn p() {}\n",
-                letters("def"),
-                "fn q() {}\n",
-                letters("abcdefa"),
-                "fn y() {}\n",
-                letters("uvwxyz"),
-                "fn z() {}\n",
-            )
-        },
-        [("src/a.rs", 17, 6, 0)],
-    ),
-    "moved and edited to two files, the shorter one nearer a block the longer one left whole": (
-        {
-            "src/a.rs": joined("fn keep() {}\n", letters("abcdef"), FN),
-            "src/b.rs": joined("fn keep() {}\n", letters("defg"), "fn b() {}\n"),
-        },
-        {
-            "src/a.rs": "fn keep() {}\n",
-            "src/b.rs": "fn keep() {}\n",
-            "src/c.rs": joined(letters("abcdxy"), FN),
-            "src/d.rs": joined(letters("def"), "fn d() {}\n"),
-        },
-        [],
-    ),
-    "split, its head moved to a new file and its tail made longer in place": (
-        {"src/a.rs": joined("fn keep() {}\n", letters("abcdefghij"), FN)},
-        {
-            "src/a.rs": joined("fn keep() {}\n", letters("fghijk"), FN),
-            "src/b.rs": joined(letters("abcde"), FN),
-        },
-        [("src/a.rs", 2, 6, 5)],
-    ),
-    "moved and edited to two files, each shorter, one fitting only the longer block": (
-        {
-            "src/a.rs": joined(
-                "fn keep() {}\n", letters("ab"), "//\n", letters("cde"), "//\n", letters("fg"), FN
-            ),
-            "src/b.rs": joined("fn keep() {}\n", letters("bcdefgh"), "fn b() {}\n"),
-        },
-        {
-            "src/a.rs": "fn keep() {}\n",
-            "src/b.rs": "fn keep() {}\n",
-            "src/c.rs": joined(letters("bcdefg"), FN),
-            "src/d.rs": joined(letters("ab"), "//\n", letters("cde"), "//\n", letters("f"), FN),
-        },
-        [],
-    ),
-    "moved and edited to two files, one as near to both blocks, the other to one": (
-        {
-            "src/a.rs": joined("fn keep() {}\n", letters("abcdefghij"), FN),
-            "src/b.rs": joined("fn keep() {}\n", letters("defghijk"), FN),
-        },
-        {
-            "src/a.rs": "fn keep() {}\n",
-            "src/b.rs": "fn keep() {}\n",
-            "src/c.rs": joined(letters("abcdef"), FN),
-            "src/d.rs": joined(letters("defghij"), FN),
-        },
-        [],
-    ),
-    "moved and edited to two files, one as near to both blocks as long, the other to one": (
-        {
-            "src/a.rs": joined("fn keep() {}\n", letters("abcdefghij"), FN),
-            "src/b.rs": joined("fn keep() {}\n", letters("defghijklm"), FN),
-        },
-        {
-            "src/a.rs": "fn keep() {}\n",
-            "src/b.rs": "fn keep() {}\n",
-            "src/c.rs": joined(letters("abcdef"), FN),
-            "src/d.rs": joined(letters("defghij"), FN),
-        },
-        [],
-    ),
-    "its lines respelled as the next block's, which moves unchanged, its first line kept alone": (
-        {
-            "src/a.rs": joined(
-                "// h\n// a\n/* b */\n/* c */\n", "fn a() {}\n", letters("bcdefg"), "fn b() {}\n"
-            ),
-            "src/b.rs": "fn keep() {}\n",
-        },
-        {
-            "src/a.rs": joined("// h\nfn x() {}\n", letters("habc"), "fn a() {}\n"),
-            "src/b.rs": joined("fn keep() {}\n", letters("bcdefg"), "fn b() {}\n"),
-        },
-        [],
-    ),
-    "split by moves to two files, a line in both, the half over its cap made longer": (
-        {"src/a.rs": joined("fn keep() {}\n", letters("abcdeafghi"), FN)},
-        {
-            "src/a.rs": "fn keep() {}\n",
-            "src/b.rs": joined(letters("abcde"), FN),
-            "src/c.rs": joined(letters("afghij"), FN),
-        },
-        [("src/c.rs", 1, 6, 5)],
-    ),
-    "split by moves to two files, the half over its cap made longer and given a safety note": (
-        {"src/a.rs": joined("fn keep() {}\n", letters("abcdefghij"), FN)},
-        {
-            "src/a.rs": "fn keep() {}\n",
-            "src/b.rs": joined(letters("abcde"), FN),
-            "src/c.rs": joined(letters("fghijk"), "// SAFETY:\n", letters("abc"), FN),
-        },
-        [("src/c.rs", 1, 6, 5)],
-    ),
-    "split by moves to three files, the third over its cap made longer": (
-        {"src/a.rs": joined("fn keep() {}\n", letters("abcdefghij"), FN)},
-        {
-            "src/a.rs": "fn keep() {}\n",
-            "src/b.rs": joined(letters("abc"), FN),
-            "src/c.rs": joined(letters("de"), FN),
-            "src/d.rs": joined(letters("fghijk"), FN),
-        },
-        [("src/d.rs", 1, 6, 5)],
-    ),
-    "two blocks moved and edited to three files, the last of which fits only the shorter": (
-        {
-            "src/a.rs": joined("fn keep() {}\n", letters("abcdefghijkl"), FN),
-            "src/b.rs": joined("fn keep() {}\n", letters("abcdefghx"), "fn b() {}\n"),
-        },
-        {
-            "src/a.rs": "fn keep() {}\n",
-            "src/b.rs": "fn keep() {}\n",
-            "src/c.rs": joined(letters("abcdef"), FN),
-            "src/d.rs": joined(letters("ghijkl"), FN),
-            "src/e.rs": joined(letters("defghx"), FN),
-        },
-        [],
-    ),
-    "reworded at its length but for one line, which a new note elsewhere repeats": (
-        {
-            "src/a.rs": joined("fn keep() {}\n", SIX[:5], "// See the docs.\n", FN),
-            "src/b.rs": "fn b() {}\n",
-        },
-        {
-            "src/a.rs": joined("fn keep() {}\n", SIX[:5], NEW_SIX[:1], FN),
-            "src/b.rs": joined("// See the docs.\n", "fn b() {}\n"),
-        },
-        [],
-    ),
-    "over its cap, reworded at its length but for one line, which a new doc elsewhere repeats": (
-        {
-            "src/a.rs": joined("fn keep() {}\n", DOC[:12], "/// See the docs.\n", FN),
-            "src/b.rs": "fn b() {}\n",
-        },
-        {
-            "src/a.rs": joined("fn keep() {}\n", DOC[:12], ADDED, FN),
-            "src/b.rs": joined("/// See the docs.\n", "fn b() {}\n"),
-        },
-        [],
-    ),
-    "its lines respelled as the next block's, which moves unchanged, one only respaced": (
-        {
-            "src/a.rs": joined(
-                "// a\n/* Set up */\n/* c */\n", "fn a() {}\n", "// Setup\n", letters("cdefg"), FN
-            ),
-            "src/b.rs": "fn keep() {}\n",
-        },
-        {
-            "src/a.rs": joined("// a\n// Set up\n// c\n", "fn a() {}\n"),
-            "src/b.rs": joined("fn keep() {}\n", "// Setup\n", letters("cdefg"), FN),
-        },
-        [],
-    ),
-    "two blocks moved and edited to three files, the longest new one fitting only the longer": (
-        {
-            "src/a.rs": joined("fn keep() {}\n", letters("a_b_c_defghijkl").replace(" _", ""), FN),
-            "src/b.rs": joined("fn keep() {}\n", letters("abcdefg"), "fn b() {}\n"),
-        },
-        {
-            "src/a.rs": "fn keep() {}\n",
-            "src/b.rs": "fn keep() {}\n",
-            "src/c.rs": joined(letters("abcdef"), FN),
-            "src/d.rs": joined(letters("ghijkl"), FN),
-            "src/e.rs": joined(letters("a_b_c_de").replace(" _", ""), FN),
-        },
-        [],
-    ),
-    "a block under its cap reordered, its moved lines copied from a longer block made longer": (
-        {
-            "src/a.rs": joined(letters("abcde"), FN),
-            "src/b.rs": joined("fn keep() {}\n", letters("abfghij"), "fn b() {}\n"),
-        },
-        {
-            "src/a.rs": joined(letters("cdeab"), FN),
-            "src/b.rs": joined("fn keep() {}\n", letters("fghijk"), "fn b() {}\n"),
-            "src/c.rs": joined(letters("ab"), "fn c() {}\n"),
-        },
-        [("src/b.rs", 2, 6, 5)],
-    ),
-    "a short block moved from a removed block, its words also in one reworded at its length": (
-        {
-            "src/a.rs": joined(letters("abcdef"), FN),
-            "src/b.rs": joined("fn keep() {}\n", letters("efg"), "fn b() {}\n"),
-        },
-        {
-            "src/a.rs": joined(letters("abcdxy"), FN),
-            "src/b.rs": "fn keep() {}\n",
-            "src/c.rs": joined(letters("ef"), "fn b() {}\n"),
-        },
-        [],
-    ),
-    "two short blocks copied from the spare of two blocks made longer, the first fits one only": (
-        {
-            "src/a.rs": joined(letters("abcdefghij"), FN),
-            "src/b.rs": joined("fn keep() {}\n", letters("abklmno"), "fn b() {}\n"),
-        },
-        {
-            "src/a.rs": joined(letters("efghij"), FN),
-            "src/b.rs": joined("fn keep() {}\n", letters("klmnop"), "fn b() {}\n"),
-            "src/c.rs": joined(letters("abcd"), "fn c() {}\n"),
-            "src/d.rs": joined(letters("abc"), "fn d() {}\n"),
-        },
-        [("src/b.rs", 2, 6, 5)],
-    ),
 }
 
 
-@pytest.mark.parametrize("before,after,reported", CONTINUED.values(), ids=CONTINUED.keys())
-def test_a_block_is_compared_with_the_old_block_it_continues(tree, before, after, reported) -> None:
+@pytest.mark.parametrize("before,after,reported", BLOCK_RULE.values(), ids=BLOCK_RULE.keys())
+def test_a_block_is_compared_with_the_longest_old_block_it_keeps_a_line_of(
+    tree, before, after, reported
+) -> None:
     tree.write(before)
     tree.base = tree.commit("before")
     result = tree.measure(after)
     assert [(b.path, b.line, b.length, b.was) for b in result.blocks] == reported
-
-
-ACROSS_FILES = {name: case for name, case in CONTINUED.items() if len({*case[0], *case[1]}) > 1}
-
-
-@pytest.mark.parametrize("before,after,reported", ACROSS_FILES.values(), ids=ACROSS_FILES.keys())
-def test_the_order_of_the_file_names_changes_no_reported_length(
-    tree, before, after, reported
-) -> None:
-    """A tie may give a reported block to another file, never another length or count."""
-    paths = sorted({*before, *after})
-    renamed = dict(zip(paths, reversed(paths)))
-    tree.write({renamed[path]: text for path, text in before.items()})
-    tree.base = tree.commit("before")
-    result = tree.measure({renamed[path]: text for path, text in after.items()})
-    found = sorted((b.line, b.length, b.was) for b in result.blocks)
-    assert found == sorted((line, length, was) for _, line, length, was in reported)
-
-
-@pytest.mark.parametrize("seed", ["0", "3"])
-def test_a_tie_between_removed_blocks_is_broken_alike_under_any_hash_seed(tree, seed) -> None:
-    before, after, _ = CONTINUED[
-        "moved and edited, as near to a shorter and a longer removed block"
-    ]
-    tree.write(before)
-    tree.base = tree.commit("before")
-    done = run(tree, tree.base, tree.head(after), PYTHONHASHSEED=seed)
-    assert done.stdout.startswith("comment limit within the limits"), done.stdout
 
 
 def test_two_paths_that_print_alike_are_two_files(tree, tmp_path: Path) -> None:
@@ -1051,9 +364,9 @@ def test_two_paths_that_print_alike_are_two_files(tree, tmp_path: Path) -> None:
     first, second = os.fsdecode(b"src/\xfe.rs"), os.fsdecode(b"src/\xff.rs")
     code = "".join(f"fn f{i}() {{}}\n" for i in range(6))
     base = commit({first: joined(code, FN), second: joined(SIX, "fn b() {}\n")}, tree.base)
-    head = commit({first: joined(NEW_SIX, FN), second: joined(NEW_SIX, "fn b() {}\n")}, base)
+    head = commit({first: joined(NEW_SIX, FN), second: joined(SIX, "// b 6\nfn b() {}\n")}, base)
     result = limit.measure(tree.root, base, head)
-    assert [(b.line, b.length, b.was) for b in result.blocks] == [(1, 6, 0)]
+    assert sorted((b.length, b.was) for b in result.blocks) == [(6, 0), (7, 6)]
 
 
 # --- files ---------------------------------------------------------------------------------
