@@ -2435,7 +2435,7 @@ mod tests {
         // 5. Unchanged conversations (ordinary turns, `name`-only in-order
         //    tool runs, unresolved out-of-order runs) take the no-clone road and
         //    match the cloning normalizer segment for segment.
-        let unchanged_cases = vec![
+        let unchanged_cases = [
             vec![
                 json!({"role": "system", "content": "s"}),
                 json!({"role": "user", "content": "u"}),
@@ -2576,7 +2576,7 @@ mod tests {
                     msgs[0]["tool_calls"][pick]
                         .get("id")
                         .cloned()
-                        .unwrap_or(json!("miss"))
+                        .unwrap_or_else(|| json!("miss"))
                 } else {
                     json!("unknown")
                 };
