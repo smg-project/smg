@@ -3685,27 +3685,59 @@ fn muse_spark_reuses_resized_frame_buffers_for_clips_and_batches() {
 /// Invalid Muse Spark clips refuse before allocating strip or output buffers.
 #[test]
 fn muse_spark_invalid_clips_refuse_without_large_allocations() {
+    use std::process::Command;
+
     use llm_multimodal::audio::{DecodedAudio, MuseSparkAudioProcessor};
 
-    let _window = window();
+    const CHILD: &str = "SMG_MUSE_SPARK_ALLOC_PIN_CHILD";
+    const PINNED_CAP_BYTES: usize = 1024 * 1024;
+    let Some(completed) = std::env::var_os(CHILD) else {
+        // Pin SMG_AUDIO_MAX_DECODED_BYTES in a child process so host env values
+        // neither allow the over-cap clip nor preempt the kernel-size refusals.
+        let dir = tempfile::tempdir().expect("completion directory");
+        let completed = dir.path().join("completed");
+        let output = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "muse_spark_invalid_clips_refuse_without_large_allocations",
+                "--nocapture",
+            ])
+            .env(CHILD, &completed)
+            .env("SMG_AUDIO_MAX_DECODED_BYTES", PINNED_CAP_BYTES.to_string())
+            .output()
+            .expect("run muse_spark refusal pin child");
+        assert!(
+            output.status.success(),
+            "muse_spark refusal child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            completed.is_file(),
+            "muse_spark refusal child did not run the pinned test"
+        );
+        return;
+    };
+
     let processor = MuseSparkAudioProcessor::default();
-    // 1,610 samples at 161 Hz resample to 240,000 f32s (960 KB >= LARGE = 256 KiB)
-    // while staying well below smaller runner caps such as 128 MiB.
+    // 1,610 samples at 161 Hz resample to 240,000 f32s (960,000 B: >= LARGE, < 1 MiB cap)
+    // and reach resample_kernel_size (kernel_len 175, 4,200,000 table values).
     let impractical_161 = DecodedAudio {
         samples: vec![0.0_f32; 1_610],
         sample_rate: 161,
     };
-    // 48,000 samples at 23,999 Hz reach resample_kernel_size inside
-    // bandlimited_resample_exact with 3 blocks (72,011-i64 strip = 576,088 B >= LARGE).
+    // 48,000 samples at 23,999 Hz resample to 48,003 f32s (192,012 B < 1 MiB cap) and reach
+    // resample_kernel_size with 3 blocks (72,011-i64 strip = 576,088 B >= LARGE).
     let impractical_23999 = DecodedAudio {
         samples: vec![0.0_f32; 48_000],
         sample_rate: 23_999,
     };
-    // 40,000 samples at 1 Hz reach ensure_resampled_within_cap with a 32,783-i64
-    // strip (262,264 B >= LARGE) and 960M outputs.
+    // 40,000 samples at 1 kHz (1:24, 15 taps) reach ensure_resampled_within_cap with a
+    // 32,782-i64 strip (262,256 B >= LARGE) and 960,000 outputs (3,840,000 B > 1 MiB cap).
     let over_cap = DecodedAudio {
         samples: vec![0.0_f32; 40_000],
-        sample_rate: 1,
+        sample_rate: 1_000,
     };
     // 65,536 samples at 16 kHz (rejected by preprocess_decoded before resampling;
     // would also require a 32,782-i64 = 262,256 B strip and 393,216 B output).
@@ -3746,8 +3778,11 @@ fn muse_spark_invalid_clips_refuse_without_large_allocations() {
         let err = result.expect_err("invalid clip must refuse");
         match want_needle {
             "decoded" => assert!(
-                matches!(err, TransformError::DecodedTooLarge { .. }),
-                "{label}: expected DecodedTooLarge, got {err}"
+                matches!(
+                    err,
+                    TransformError::DecodedTooLarge { limit, .. } if limit == PINNED_CAP_BYTES
+                ),
+                "{label}: expected DecodedTooLarge with limit {PINNED_CAP_BYTES}, got {err}"
             ),
             needle => assert!(
                 matches!(&err, TransformError::ShapeError(msg) if msg.contains(needle)),
@@ -3763,4 +3798,6 @@ fn muse_spark_invalid_clips_refuse_without_large_allocations() {
             "{label}: expected <= 4 KiB allocated before refusal, got {count:?}"
         );
     }
+
+    std::fs::write(&completed, b"ok").expect("record child completion");
 }
