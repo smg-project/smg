@@ -38,10 +38,10 @@ pub struct PairPools<'a> {
     /// [`Engine::decide_pair`] then skips the whole-list saturation check on a shed.
     pub(crate) part: bool,
     /// Id-to-row index for `prefills` (`map[&id] == i` iff `prefills[i].id == id`;
-    /// empty when duplicate ids exist).
+    /// `None` when duplicate ids exist).
     pub(crate) prefill_places: Option<&'a FxHashMap<WorkerId, u32>>,
     /// Id-to-row index for `decodes` (`map[&id] == i` iff `decodes[i].id == id`;
-    /// empty when duplicate ids exist).
+    /// `None` when duplicate ids exist).
     pub(crate) decode_places: Option<&'a FxHashMap<WorkerId, u32>>,
 }
 

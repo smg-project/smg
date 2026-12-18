@@ -3730,9 +3730,10 @@ fn only(classes: &[u32]) -> Option<u32> {
 /// A set opens with the places the request is held to, where its host holds
 /// it to any, and with no other row ([`places`]): what a class or a filter
 /// then keeps is among them, under any profile. A single request's set
-/// held to places is asked the fold a whole pass handed with it first, of
-/// the rows at the places ([`open_held`]): where that keeps a row, the rows
-/// kept are the rows the stages leave, and no stage is asked. A pair's
+/// held to places is asked the fold a whole pass or a sessions rule's run
+/// handed with it first, of the rows at the places ([`open_held`]): where
+/// that keeps a row, the rows kept are the rows the stages leave, and no
+/// stage is asked. A pair's
 /// decode side that states a number beside its places opens with the one
 /// row the number reaches among those its classes keep
 /// ([`Constraints::target_worker`]), here and so in every pass that asks
@@ -3798,9 +3799,9 @@ fn filter(
             }
         }
         // A single request held to places opens out of line: by the fold a
-        // whole pass handed with the set, where one came. Where that keeps
-        // a row, the rows kept are the rows the stages leave, and none is
-        // asked ([`open_held`]).
+        // whole pass or a sessions rule's run handed with the set, where one
+        // came. Where that keeps a row, the rows kept are the rows the stages
+        // leave, and none is asked ([`open_held`]).
         None if places::stated(cx) => {
             if open_held(facts, cx, buf, &set) {
                 return None;
@@ -4187,9 +4188,12 @@ impl<'a> Set<'a> {
     /// narrows it and no rule of the `epd` plan reads its rows, so the
     /// profile's filters alone decide which rows stand. The fold's pass
     /// over a whole pool is asked about such a set alone ([`keep_folded`]):
-    /// by a whole pass ([`run_whole`]) and by the pass of a request an
-    /// assignment places ([`Engine::assign`]). A pair's side has a pass of
-    /// its own ([`fold_side`]).
+    /// by a whole pass ([`run_whole`]), by the pass of a request an
+    /// assignment places ([`Engine::assign`]), by a sessions rule's folded
+    /// pass ([`fold_survivors`]), by the all-vetoed rule's pass with the
+    /// overload veto lifted (inside [`vetoed::emptied`]), and by the pass
+    /// behind a draw over a pool's engines ([`engines::run_engines`]). A
+    /// pair's side has a pass of its own ([`fold_side`]).
     const fn plain(&self) -> bool {
         self.class.is_none() && self.partnered.is_none() && !self.encode
     }
@@ -5720,15 +5724,16 @@ fn keep_held_masked(
 /// to places ([`filter`]): the rows the stages are to read, or the rows
 /// they would leave. `true` says the second, and no stage is asked.
 ///
-/// Where a whole pass handed its fold with the set ([`Set::fold`]) and the
-/// set is the plan's whole pool ([`Set::plain`]), the fold is asked of the
-/// rows at the places in one pass ([`keep_held`]). Where that pass keeps a
-/// row, the rows kept are the rows the stages leave, in their order. Where
-/// it keeps none, or no fold came with the set, the set opens with the
-/// places and the stages run ([`places::open`]). The all-vetoed rule's own
-/// passes over such a request open the same way: their sets hold the fold
-/// too ([`vetoed::emptied`]). The pass of a request an assignment places
-/// is handed none, and stays staged.
+/// Where a whole pass or a sessions rule's run
+/// ([`Engine::decide_with_session`]) handed its fold with the set
+/// ([`Set::fold`]) and the set is the plan's whole pool ([`Set::plain`]),
+/// the fold is asked of the rows at the places in one pass ([`keep_held`]).
+/// Where that pass keeps a row, the rows kept are the rows the stages
+/// leave, in their order. Where it keeps none, or no fold came with the
+/// set, the set opens with the places and the stages run ([`places::open`]).
+/// The all-vetoed rule's own passes over such a request open the same way:
+/// their sets hold the fold too ([`vetoed::emptied`]). The pass of a
+/// request an assignment places is handed none, and stays staged.
 ///
 /// Cold and out of line: a set opened over every row keeps the code it
 /// had, as it does beside the places' own opening ([`places::open`]). The

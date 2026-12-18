@@ -2028,7 +2028,7 @@ pub struct PoolFacts<'a> {
     pub word: Option<&'a AtomicU64>,
     /// Id-to-row index borrowed from the list's prebuilt map. When present with
     /// length equal to the candidates slice handed beside it, `map[&id] == i`
-    /// iff `candidates[i].id == id`; empty when duplicate ids exist.
+    /// iff `candidates[i].id == id`; `None` when duplicate ids exist.
     pub(crate) places: Option<&'a FxHashMap<WorkerId, u32>>,
 }
 
