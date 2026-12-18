@@ -1003,6 +1003,88 @@ def test_a_contradictory_test_gate_with_trailing_comma_or_inner_cfg_is_a_fault(t
     ]
 
 
+def test_file_level_not_test_guard_contradicts_test_gated_item(tmp_path):
+    for name, gate in [("plain", "#[cfg(test)]"), ("trailing-comma", "#[cfg(test,)]")]:
+        files = {
+            "src/lib.rs": (
+                f'#![cfg(not(test))]\n{gate}\n#[path = "../tests/unit/cases.rs"]\nmod cases;\n'
+            ),
+            "tests/unit/cases.rs": "#[test]\nfn holds() {}\n",
+        }
+        assert faults(tmp_path / name, files) == [
+            f"src/lib.rs:1: {DISABLED_LOAD} tests/unit/cases.rs"
+        ]
+    file_dead = {
+        "tests/suite/main.rs": "#![cfg(any())]\n#[cfg(test)]\nmod cases;\n",
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "file-dead", file_dead) == [f"tests/suite/main.rs:1: {DISABLED_FILE}"]
+    file_contradictory = {
+        "tests/suite/main.rs": "#![cfg(test)]\n#![cfg(not(test))]\n#[cfg(test)]\nmod cases;\n",
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "file-contradictory", file_contradictory) == [
+        f"tests/suite/main.rs:2: {DISABLED_FILE}"
+    ]
+
+
+def test_inferred_test_context_propagates_to_cfg_attr_path_resolution(tmp_path):
+    repro = {
+        "tests/suite/main.rs": (
+            '#![cfg(test)]\n#[cfg_attr(test, path = "missing.rs", cfg(any()))]\n'
+            'mod cases;\ninclude!("cases.rs");\n'
+        ),
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "repro", repro) == []
+    without_include = {
+        "tests/suite/main.rs": (
+            '#![cfg(test)]\n#[cfg_attr(test, path = "missing.rs", cfg(any()))]\nmod cases;\n'
+        ),
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "without-include", without_include) == [
+        f"tests/suite/cases.rs: {UNBUILT}"
+    ]
+    wrong_target = {
+        "tests/suite/main.rs": (
+            '#![cfg(test)]\n#[cfg_attr(test, path = "real.rs")]\n'
+            '#[cfg(not(test))]\nmod cases;\ninclude!("cases.rs");\n'
+        ),
+        "tests/suite/real.rs": "",
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "wrong-target", wrong_target) == [
+        f"tests/suite/main.rs:3: {DISABLED_LOAD} tests/suite/real.rs"
+    ]
+    nested_cfg_attr = {
+        "tests/suite/main.rs": (
+            '#![cfg(test)]\n#[cfg_attr(test, cfg_attr(test, path = "missing.rs"), cfg(any()))]\n'
+            'mod cases;\ninclude!("cases.rs");\n'
+        ),
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "nested-cfg-attr", nested_cfg_attr) == []
+    inline_path = {
+        "tests/suite/main.rs": (
+            '#![cfg(test)]\n#[cfg_attr(test, path = "missing")]\n'
+            'mod sub {\n    #[cfg(any())]\n    mod cases;\n}\ninclude!("sub/cases.rs");\n'
+        ),
+        "tests/suite/sub/cases.rs": "",
+    }
+    assert faults(tmp_path / "inline-path", inline_path) == []
+    sibling_not_test = {
+        "tests/suite/main.rs": (
+            '#![cfg(test)]\n#[cfg_attr(unix, cfg(not(test)), path = "off.rs")]\nmod real;\n'
+        ),
+        "tests/suite/real.rs": "",
+        "tests/suite/off.rs": "",
+    }
+    assert faults(tmp_path / "sibling-not-test", sibling_not_test) == [
+        f"tests/suite/off.rs: {UNBUILT}"
+    ]
+
+
 def test_a_never_true_cfg_is_flagged_locally_even_when_another_load_reaches_the_file(tmp_path):
     files = dict(VIEW)
     files["tests/unit/view/tests.rs"] = "mod a;\nmod b;\n"

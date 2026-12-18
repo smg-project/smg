@@ -368,7 +368,7 @@ def quoted(code):
     return [(found.start(), closing(code, found.end() - 1)) for found in QUOTING.finditer(code)]
 
 
-def attribute_paths(text, code):
+def attribute_paths(text, code, in_test=False):
     """Each path that an attribute's content (`text`, and `code`, the same
     blanked) gives its module, with whether it gives it under every cfg. A
     `path` attribute gives its own. A `cfg_attr` gives, under its predicate,
@@ -383,25 +383,27 @@ def attribute_paths(text, code):
     if not items or len(items) < 2:
         return []
     start, stop = items[0]
-    value = cfg_value("".join(code[start:stop].split()))
+    value = cfg_value("".join(code[start:stop].split()), in_test)
     if value is False:
         return []
-    if value is None and any(never_holds_code(code[begin:finish]) for begin, finish in items[1:]):
+    if value is None and any(
+        never_holds_code(code[begin:finish], in_test) for begin, finish in items[1:]
+    ):
         return []
     return [
         (path, value is True and always)
         for begin, finish in items[1:]
-        for path, always in attribute_paths(text[begin:finish], code[begin:finish])
+        for path, always in attribute_paths(text[begin:finish], code[begin:finish], in_test)
     ]
 
 
-def module_paths(attributes):
+def module_paths(attributes, in_test=False):
     """Each path that `attributes` give their module, with whether it holds
     under every cfg (see `attribute_paths`)."""
     return [
         found
         for attribute in attributes
-        for found in attribute_paths(attribute[2:-1], blanked(attribute)[2:-1])
+        for found in attribute_paths(attribute[2:-1], blanked(attribute)[2:-1], in_test)
     ]
 
 
@@ -410,10 +412,10 @@ def path_of(attributes):
     return next((path for path, always in module_paths(attributes) if always), None)
 
 
-def paths_of(attributes):
+def paths_of(attributes, in_test=False):
     """Each path the attributes may give their module, whatever cfg a `cfg_attr`
     holds it under, and whether a path attribute gives one under every cfg."""
-    found = module_paths(attributes)
+    found = module_paths(attributes, in_test)
     return [path for path, _ in found], any(always for _, always in found)
 
 
@@ -480,7 +482,7 @@ class Source:
             if not any(start <= found.start() < end for start, end in macros)
         ]
 
-    def children(self, at, own, folder):
+    def children(self, at, own, folder, in_test=False):
         """Each folder where a child of the `mod` line at `at` may stand: `own`,
         the folder of the file's first-level children, and each inline module
         the line stands in adds its name. An inline module's path names that
@@ -491,7 +493,7 @@ class Source:
         for head, start, end, name in self.inline:
             if not start < at < end:
                 continue
-            paths, always = paths_of(self.attributes(head)[0])
+            paths, always = paths_of(self.attributes(head)[0], in_test)
             inner = [
                 posixpath.normpath(posixpath.join(base, path))
                 for base, _ in places
@@ -580,18 +582,33 @@ class Source:
         in_test = any(gates_to_tests(text) for _, text in spans)
         return next(((at, text) for at, text in spans if never_holds(text, in_test)), None)
 
-    def disabled_gate(self, at):
-        """The outermost never-true cfg covering the item at `at` (on an
-        enclosing inline module or on the item itself), as (place, text), or None."""
+    def item_gate(self, at):
+        """The outermost never-true cfg covering the item at `at` (from the
+        file's inner attributes when the item gates to tests, an enclosing
+        inline module, or the item itself), as (place, text) or None, and
+        whether the item is gated to tests."""
         spans = []
         for head, start, end, _ in self.inline:
             if start < at < end:
                 spans += self.attribute_spans(head) + self.inner_attributes(start + 1)
         spans += self.attribute_spans(at)
-        in_test = any(gates_to_tests(text) for _, text in spans) or any(
-            gates_to_tests(text) for _, text in self.inner_attributes(0)
-        )
-        return next(((place, text) for place, text in spans if never_holds(text, in_test)), None)
+        file_inner = self.inner_attributes(0)
+        file_in_test = any(gates_to_tests(text) for _, text in file_inner)
+        item_in_test = any(gates_to_tests(text) for _, text in spans)
+        in_test = item_in_test or file_in_test
+        if (
+            file_inner
+            and item_in_test
+            and not file_in_test
+            and not any(never_holds(text) for _, text in file_inner)
+        ):
+            spans = file_inner + spans
+        dead = next(((place, text) for place, text in spans if never_holds(text, in_test)), None)
+        return dead, in_test
+
+    def disabled_gate(self, at):
+        """The outermost never-true cfg covering the item at `at`, as (place, text), or None."""
+        return self.item_gate(at)[0]
 
 
 def named_by_path(path):
@@ -659,11 +676,11 @@ def loaded(package, roots, sources, includes=True, watch=None, disabled=None):
         for at, name, body, chain in source.mods:
             if body:
                 continue
-            dead = source.disabled_gate(at)
+            dead, in_test = source.item_gate(at)
             if dead is not None and disabled is None:
                 continue
-            paths, always = paths_of(source.attributes(at)[0])
-            for place in source.children(at, children, folder):
+            paths, always = paths_of(source.attributes(at)[0], in_test)
+            for place in source.children(at, children, folder, in_test):
                 targets = [
                     named_by_path(posixpath.join(place if chain else folder, path))
                     for path in paths
