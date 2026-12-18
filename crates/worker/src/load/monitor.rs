@@ -901,9 +901,11 @@ impl PushedFile {
 }
 
 /// Width verification of one rank on the current load stream: `Unattested`
-/// until a positive-width push (or after reconnect), `Downgraded` after an
-/// unverified, partial, omitting, or stale-version poll, and `Verified(w)`
-/// once attested at width `w` (restorable from `Downgraded` by a verified poll).
+/// until a push states a positive width, and again after a reconnect or a
+/// push stating none (no poll lifts it); `Verified(w)` once attested at
+/// width `w`; `Downgraded` when an unverified, partial, or stale-version poll
+/// replaces a `Verified` rank's row or a poll omits it (a verified poll
+/// restores it).
 #[derive(Clone, Copy, Default)]
 enum RankVerification {
     #[default]
