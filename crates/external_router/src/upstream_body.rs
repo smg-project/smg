@@ -4,8 +4,7 @@
 //!
 //! [`answer_error`] (or [`read_error`] where the answer is built later, then
 //! [`error_response`]) is the one answer every relay gives a provider's
-//! refusal: the chat relay, the realtime REST relay, the WebRTC setup. The
-//! bound keeps a large or endless body from being buffered without limit.
+//! refusal: the chat relay, the realtime REST relay, the WebRTC setup.
 
 use axum::{
     body::Body,
@@ -26,18 +25,15 @@ pub(crate) const ERROR_BODY_TOO_LARGE: &str = "Upstream error response too large
 
 /// Result of reading a response body with size limit
 pub enum ReadBodyResult {
-    /// Successfully read the full body
     Ok(String),
-    /// Body exceeded max size
     TooLarge,
-    /// Error reading body
     Error(String),
 }
 
 /// Read a response body incrementally with a size limit.
 ///
-/// SECURITY: This prevents DoS by avoiding unbounded buffering when
-/// content-length is unknown (e.g., chunked transfer encoding).
+/// Bounds buffering (a DoS guard) when content-length is unknown, e.g. chunked transfer
+/// encoding.
 pub async fn read_response_body_limited(
     response: reqwest::Response,
     max_size: usize,
@@ -87,7 +83,7 @@ pub(crate) async fn error_body_text(resp: reqwest::Response) -> String {
 /// there is none to show.
 #[derive(Debug)]
 pub struct UpstreamError {
-    /// The upstream's status: the provider's verdict, kept on the answer.
+    /// The provider's verdict, kept on the answer.
     pub status: StatusCode,
     content_type: Option<HeaderValue>,
     body: Result<String, Unread>,
