@@ -552,6 +552,11 @@ struct PushedFile {
     next_completion: u64,
     /// The worker's declared width and evidence from polls and pushes.
     coverage: RankCoverage,
+    /// Ranks from an earlier frontend superseded by a disjoint same-width push
+    /// set and still awaiting a confirming poll.
+    superseded: u64,
+    /// Monotonic count of load-stream connections on this worker handle.
+    stream_epoch: u64,
     /// The term, generation and token count times travel with each rank.
     samples: Vec<RankSample>,
     /// One queue entry per pusher, even across multiple ranks.
@@ -735,6 +740,8 @@ impl PushedFile {
                 ..WorkerLoadResponse::default()
             },
             coverage,
+            superseded: 0,
+            stream_epoch: 0,
             pusher: Arc::clone(pusher),
             next_completion: 0,
             samples: Vec::new(),
@@ -786,7 +793,7 @@ impl PushedFile {
     /// whose width was positively attested on every rank's current sample.
     fn has_verified_rank_set(&self, count: usize) -> bool {
         let rows = self.report.loads.len();
-        if rows == 0 || rows != count {
+        if rows == 0 || rows != count || self.samples.len() != rows || self.superseded != 0 {
             return false;
         }
         let pinned = self.pusher.dp_rank().is_some();
@@ -800,6 +807,175 @@ impl PushedFile {
                     && !sample.verdict_excluded
                     && if pinned { width > 0 } else { width == count }
             })
+    }
+
+    /// Retire retained rows superseded by an incoming rank outside the active
+    /// set at the same width; returns whether any row left the file.
+    fn supersede_for_push(
+        &mut self,
+        dp_rank: i32,
+        width: usize,
+        version: Option<(u64, u64)>,
+    ) -> bool {
+        if self.report.loads.len() != width
+            || self.coverage.expected > width
+            || self.advertised_pushed_dp_ranks() > width
+            || self.samples.iter().any(|sample| sample.version > version)
+        {
+            return false;
+        }
+        let epoch = self.stream_epoch;
+        let keep_current_stream = self
+            .samples
+            .iter()
+            .any(|sample| sample.stream_epoch != epoch)
+            && self
+                .samples
+                .iter()
+                .any(|sample| sample.stream_epoch == epoch);
+        let mut dropped = 0u64;
+        self.retain_rows(|row, sample| {
+            let stay = keep_current_stream && sample.stream_epoch == epoch;
+            if !stay {
+                dropped |= rank_bit(row.dp_rank);
+            }
+            stay
+        });
+        if dropped == 0 {
+            return false;
+        }
+        let active = rank_mask(&self.report);
+        self.superseded |= dropped | (self.coverage.observed & !active);
+        self.superseded &= !rank_bit(dp_rank);
+        self.coverage.observed = active;
+        true
+    }
+
+    /// Move disjoint historical observed rank IDs into `superseded` once pushed
+    /// rows cover the same width on file.
+    fn reconcile_observed_for_push(&mut self, width: usize, version: Option<(u64, u64)>) {
+        if self.report.loads.len() != width
+            || self.coverage.expected > width
+            || self.advertised_pushed_dp_ranks() > width
+            || self.samples.iter().any(|sample| sample.version > version)
+        {
+            return;
+        }
+        let complete = self
+            .report
+            .loads
+            .iter()
+            .zip(&self.samples)
+            .all(|(row, sample)| {
+                !row.is_placeholder && !sample.verdict_excluded && sample.pushed_width == width
+            });
+        if !complete {
+            return;
+        }
+        let active = rank_mask(&self.report);
+        let stale = self.coverage.observed & !active;
+        if stale != 0 {
+            self.superseded |= stale;
+            self.coverage.observed = active;
+        }
+    }
+
+    /// Whether newer pushed rows (with attested same-width siblings on the
+    /// current stream) conflict with a racing fallback poll at the same width.
+    fn supersedes_poll(
+        &self,
+        poll: &PolledWidth,
+        version: Option<(u64, u64)>,
+        rank_fate: impl Fn(&i32, &RankSample) -> (bool, bool),
+    ) -> bool {
+        let mut kept_mask = 0u64;
+        let mut kept_width = None;
+        for (row, sample) in self.report.loads.iter().zip(&self.samples) {
+            let (newer, _) = rank_fate(&row.dp_rank, sample);
+            if !sample.keeps_rank(version, newer) {
+                continue;
+            }
+            if row.is_placeholder || sample.verdict_excluded || sample.pushed_width == 0 {
+                return false;
+            }
+            match kept_width {
+                Some(w) if w != sample.pushed_width => return false,
+                None => kept_width = Some(sample.pushed_width),
+                Some(_) => {}
+            }
+            kept_mask |= rank_bit(row.dp_rank);
+        }
+        let Some(width) = kept_width else {
+            return false;
+        };
+        if kept_mask == 0 || self.coverage.expected > width || poll.polled > width {
+            return false;
+        }
+        let mut active_mask = kept_mask;
+        for (row, sample) in self.report.loads.iter().zip(&self.samples) {
+            let bit = rank_bit(row.dp_rank);
+            if active_mask & bit == 0
+                && poll.ranks & bit == 0
+                && sample.stream_epoch == self.stream_epoch
+                && !row.is_placeholder
+                && !sample.verdict_excluded
+                && !sample.verification.is_unattested()
+                && (sample.pushed_width == width || sample.verification.verified_width() == width)
+            {
+                active_mask |= bit;
+            }
+        }
+        let stray = poll.ranks & !active_mask;
+        stray != 0
+            && (kept_mask & poll.ranks == 0 || stray & !self.superseded == 0)
+            && (active_mask | poll.ranks).count_ones() as usize > width
+    }
+
+    /// Replace a superseded racing poll's rows with the file's active ranks;
+    /// returns whether any stale row left the file.
+    fn apply_superseded_poll(
+        &mut self,
+        poll_ranks: u64,
+        load: &mut WorkerLoadResponse,
+        received: Instant,
+        version: Option<(u64, u64)>,
+        rank_fate: impl Fn(&i32, &RankSample) -> (bool, bool),
+    ) -> bool {
+        let mut dropped = 0u64;
+        let epoch = self.stream_epoch;
+        load.loads.clear();
+        self.retain_rows(|row, sample| {
+            let (newer, _) = rank_fate(&row.dp_rank, sample);
+            let keeps = sample.keeps_rank(version, newer);
+            let stay = keeps
+                || (poll_ranks & rank_bit(row.dp_rank) == 0
+                    && sample.stream_epoch == epoch
+                    && !sample.verification.is_unattested());
+            if !stay {
+                dropped |= rank_bit(row.dp_rank);
+                return false;
+            }
+            sample.unpublished = false;
+            row.verdict_excluded = sample.verdict_excluded;
+            load.loads.push(row.clone());
+            true
+        });
+        let active = rank_mask(&self.report);
+        self.superseded |= dropped | poll_ranks;
+        self.superseded &= !active;
+        self.coverage.observed = active;
+        self.sync_rank_count();
+        load.dp_rank_count = self.report.dp_rank_count;
+        load.dp_rank_count_unverified = true;
+        load.sampled_at = Some(
+            self.report
+                .sampled_at
+                .map_or(received, |at| at.min(received)),
+        );
+        for row in &mut load.loads {
+            row.sampled_at.get_or_insert(received);
+        }
+        dropped != 0
     }
 
     fn sync_rank_count(&mut self) {
@@ -939,6 +1115,10 @@ impl RankVerification {
         }
     }
 
+    fn is_unattested(self) -> bool {
+        matches!(self, Self::Unattested)
+    }
+
     fn verified_width(self) -> usize {
         match self {
             Self::Verified(width) => width,
@@ -964,6 +1144,7 @@ struct RankSample {
     /// unpinned worker (`0` for pinned, legacy, or confirmed poll-laid rows).
     pushed_width: usize,
     verification: RankVerification,
+    stream_epoch: u64,
 }
 
 impl RankSample {
@@ -986,6 +1167,7 @@ impl RankSample {
         version: Option<(u64, u64)>,
         pushed_width: usize,
         verification: RankVerification,
+        stream_epoch: u64,
     ) -> Self {
         Self {
             version,
@@ -996,6 +1178,7 @@ impl RankSample {
             verdict_excluded: false,
             pushed_width,
             verification,
+            stream_epoch,
         }
     }
 
@@ -1369,7 +1552,6 @@ impl<G: Generation> WorkerMonitor<G> {
         let Some(file) = on_file else {
             return;
         };
-        let report = &mut file.report;
         // A partial push keeps omitted telemetry from the last report that
         // supplied it. The push always replaces the full list of named values.
         let mut fresh = record.snapshot();
@@ -1383,35 +1565,63 @@ impl<G: Generation> WorkerMonitor<G> {
         if dropped != 0 {
             Metrics::record_engine_load_values_dropped(url, dropped);
         }
-        let at = match report
+        let advertised = record.dp_rank_count();
+        let positive_width = advertised.filter(|&width| width > 0).map(|w| w as usize);
+        let at = match file
+            .report
             .loads
             .binary_search_by_key(&dp_rank, |load| load.dp_rank)
         {
             Ok(at) if file.samples[at].keeps_rank(version, false) => return,
             Ok(at) => {
-                let previous = std::mem::replace(&mut report.loads[at], fresh);
-                keep_telemetry(&mut report.loads[at], previous, record.telemetry());
+                let previous = std::mem::replace(&mut file.report.loads[at], fresh);
+                keep_telemetry(&mut file.report.loads[at], previous, record.telemetry());
                 at
             }
-            Err(at) => {
-                report.loads.insert(at, fresh);
+            Err(mut at) => {
+                if file.pusher.dp_rank().is_none() {
+                    if let Some(width) = positive_width {
+                        if file.supersede_for_push(dp_rank, width, version) {
+                            if let Some(classic) = &self.classic {
+                                classic.retain_receipts(url, &file.report);
+                            }
+                            at = file
+                                .report
+                                .loads
+                                .partition_point(|load| load.dp_rank < dp_rank);
+                        }
+                    }
+                }
+                file.report.loads.insert(at, fresh);
                 // A row that is new on the file has had nothing stated.
                 file.samples.insert(at, RankSample::default());
                 at
             }
         };
+        let report = &mut file.report;
         if let Some(stated) = file.samples.get_mut(at) {
             stated.date(&mut report.loads[at], (sampled_at, received_at), version);
-            let advertised = record.dp_rank_count();
             if let Some(width) = advertised {
                 report.loads[at].is_placeholder = width == 0;
             }
             stated.verification = RankVerification::from_push(advertised);
+            stated.stream_epoch = file.stream_epoch;
             if file.pusher.dp_rank().is_none() {
-                file.coverage.observed |= rank_bit(dp_rank);
-                if let Some(width) = advertised.filter(|&width| width > 0) {
-                    stated.pushed_width = width as usize;
+                let bit = rank_bit(dp_rank);
+                file.coverage.observed |= bit;
+                if file.superseded & !bit != 0 {
+                    file.superseded &= !bit;
                 }
+                if let Some(width) = positive_width {
+                    stated.pushed_width = width;
+                }
+            }
+        }
+        if file.pusher.dp_rank().is_none()
+            && file.coverage.observed.count_ones() as usize > file.report.loads.len()
+        {
+            if let Some(width) = positive_width {
+                file.reconcile_observed_for_push(width, version);
             }
         }
         file.sync_rank_count();
@@ -1465,6 +1675,7 @@ impl<G: Generation> WorkerMonitor<G> {
             .get_mut(worker.url())
             .filter(|file| file.pushed_by(worker))
         {
+            file.stream_epoch = file.stream_epoch.wrapping_add(1);
             file.samples
                 .iter_mut()
                 .for_each(|s| s.verification = RankVerification::Unattested);
@@ -1517,9 +1728,10 @@ impl<G: Generation> WorkerMonitor<G> {
         // Fresh pushes can name an entirely different frontend. Ask for
         // membership until a poll reconciles the historical rank IDs.
         let advertised = file.advertised_pushed_dp_ranks();
-        if advertised > 0
-            && file.report.loads.len() >= advertised
-            && file.coverage.observed.count_ones() as usize > advertised
+        if file.superseded != 0
+            || (advertised > 0
+                && file.report.loads.len() >= advertised
+                && file.coverage.observed.count_ones() as usize > advertised)
         {
             return PollMode::Fallback;
         }
@@ -1646,9 +1858,9 @@ impl<G: Generation> WorkerMonitor<G> {
 
     /// Merge each rank once for both the file and the poll. An omitted row is
     /// published with the poll only if its push is newer than the poll, or
-    /// is unpublished and its rank does not leave. The poll takes the place
-    /// of the queued flush. The file's expected rank width shrinks only on a
-    /// confirmed membership change.
+    /// is unpublished on a partial poll and its rank does not leave. The poll
+    /// takes the place of the queued flush. The file's expected rank width
+    /// shrinks only on a confirmed membership change.
     fn lay_polled(
         &self,
         file: &mut PushedFile,
@@ -1670,13 +1882,8 @@ impl<G: Generation> WorkerMonitor<G> {
         } else {
             0
         };
-        let on_file = file.report.loads.len();
-        let listed = load.loads.len();
-        let mut pushed = 0;
-        let mut excluded = false;
-        file.retain_rows(|row, sample| {
-            let rank = &row.dp_rank;
-            let (newer, leaving) = match host {
+        let rank_fate = |rank: &i32, sample: &RankSample| -> (bool, bool) {
+            match host {
                 Some(host) => {
                     let leaves = host.leaving.contains(rank);
                     let newer = host.newer.as_ref().map_or_else(
@@ -1686,7 +1893,34 @@ impl<G: Generation> WorkerMonitor<G> {
                     (newer, leaves)
                 }
                 None => (local.newer.contains(rank), local.leaving.contains(rank)),
+            }
+        };
+        if file.pusher.dp_rank().is_none()
+            && width.ranks != 0
+            && file.supersedes_poll(&width, version, rank_fate)
+        {
+            let departed =
+                file.apply_superseded_poll(width.ranks, load, received, version, rank_fate);
+            self.unqueue(file);
+            file.queued = false;
+            if departed {
+                if let Some(classic) = &self.classic {
+                    classic.retain_receipts(file.pusher.url(), &file.report);
+                }
+            }
+            return MergedPoll {
+                pushed: load.loads.len(),
+                dropped_from_verdict: departed,
             };
+        }
+        let on_file = file.report.loads.len();
+        let listed = load.loads.len();
+        let poll_covers_width =
+            file.pusher.dp_rank().is_none() && width.ranks != 0 && load.lists_every_rank();
+        let mut pushed = 0;
+        let mut excluded = false;
+        file.retain_rows(|row, sample| {
+            let (newer, leaving) = rank_fate(&row.dp_rank, sample);
             let slot = load.loads.iter().position(|r| r.dp_rank == row.dp_rank);
             if !sample.keeps_rank(version, newer) {
                 if let Some(i) = slot {
@@ -1699,7 +1933,13 @@ impl<G: Generation> WorkerMonitor<G> {
                         sample.pushed_width
                     };
                     let verification = sample.verification.on_poll(polled_verified_width);
-                    *sample = RankSample::polled(at, version, pushed_width, verification);
+                    *sample = RankSample::polled(
+                        at,
+                        version,
+                        pushed_width,
+                        verification,
+                        sample.stream_epoch,
+                    );
                     return true;
                 }
                 if !newer && !leaving {
@@ -1712,7 +1952,8 @@ impl<G: Generation> WorkerMonitor<G> {
                     excluded |= !sample.verdict_excluded;
                     sample.verdict_excluded = true;
                 }
-                if !newer && (leaving || !sample.unpublished) {
+                if !newer && (leaving || !sample.unpublished || poll_covers_width) {
+                    sample.unpublished = false;
                     return !leaving;
                 }
             }
@@ -1761,6 +2002,9 @@ impl<G: Generation> WorkerMonitor<G> {
             };
             let reset_width = !stale_version && (width.complete || departed);
             file.coverage.observe(&width, ranks, reset_width, remapped);
+            if !stale_version && same_members && (width.complete || remapped) {
+                file.superseded = 0;
+            }
         }
         file.sync_rank_count();
         let report = &mut file.report;
@@ -9716,7 +9960,8 @@ mod native_loads_tests {
             &pushed_record(Some(2)),
             at + Duration::from_secs(1),
         );
-        assert_eq!(remapped_pub.loads.len(), 4);
+        assert_eq!(remapped_pub.loads.len(), 2);
+        assert_eq!(remapped_pub.dp_rank_count, 2);
         assert!(remapped_pub.dp_rank_count_unverified);
         assert_eq!(remapped_pub.verified_dp_rank_count(), None);
 
@@ -10151,6 +10396,388 @@ mod native_loads_tests {
         let after = mon.load_state.snapshot().get(w2.url()).unwrap().clone();
         assert!(after.dp_rank_count_unverified);
         assert_eq!(after.verified_dp_rank_count(), None);
+    }
+
+    #[tokio::test]
+    async fn disjoint_same_width_pushed_remap_supersedes_retained_ranks() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let t0 = Instant::now();
+        let vllm = |b: BasicWorkerBuilder| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+        };
+        let pushed_record = |running, max_running, width| crate::common_proto::EngineLoad {
+            running_requests: running,
+            max_running_requests: max_running,
+            dp_rank_count: Some(width),
+            ..Default::default()
+        };
+        let rank_ids = |r: &WorkerLoadResponse| -> Vec<i32> {
+            r.loads.iter().map(|row| row.dp_rank).collect()
+        };
+
+        // Bulk disjoint remap [2,3] -> [0,1] at width 2 must not publish 4/4 or double the window.
+        let bulk = reg_worker(&reg, "grpc://remap-bulk.invalid:50051", vllm);
+        let rec = pushed_record(40, 64, 2);
+        for rank in [2, 3] {
+            mon.apply_pushed_load(&bulk, rank, &rec, t0);
+        }
+        mon.flush_pushed();
+        let before = mon.load_state.snapshot().get(bulk.url()).unwrap().clone();
+        assert_eq!(shape(&before), (2, 2, true));
+        assert_eq!(before.total_running_reqs(), 80);
+        assert_eq!(bulk.max_running_requests(), Some(128));
+
+        for rank in [0, 1] {
+            mon.apply_pushed_load(&bulk, rank, &rec, t0 + Duration::from_secs(1));
+        }
+        mon.flush_pushed();
+        let after = mon.load_state.snapshot().get(bulk.url()).unwrap().clone();
+        assert_eq!(rank_ids(&after), [0, 1]);
+        assert_eq!(shape(&after), (2, 2, true));
+        assert_eq!(after.total_running_reqs(), 80);
+        assert_eq!(bulk.max_running_requests(), Some(128));
+        assert!(after.dp_rank_count_unverified);
+        assert_eq!(after.verified_dp_rank_count(), None);
+        assert_eq!(
+            mon.poll_mode_for(&bulk, t0 + Duration::from_secs(2), Duration::from_secs(10)),
+            PollMode::Fallback
+        );
+        let mut confirm = [(Arc::clone(&bulk), Some(dp_poll(2, &[0, 1], 1000)))];
+        mon.reconcile_engine(&mut confirm, t0 + Duration::from_secs(2));
+        let confirmed = confirm[0].1.as_ref().unwrap();
+        assert_eq!(shape(confirmed), (2, 2, true));
+        assert_eq!(confirmed.verified_dp_rank_count(), Some(2));
+        assert_eq!(
+            mon.poll_mode_for(&bulk, t0 + Duration::from_secs(3), Duration::from_secs(10)),
+            PollMode::Suppressed
+        );
+
+        // Staged arrival [2,3] -> [0] -> [1] with a different per-rank window keeps 128 on [0]
+        // and updates directly to 96 on [0,1] without ever publishing 3/3 or 4/4.
+        let staged = reg_worker(&reg, "grpc://remap-staged.invalid:50051", vllm);
+        for rank in [2, 3] {
+            mon.apply_pushed_load(&staged, rank, &pushed_record(40, 64, 2), t0);
+        }
+        mon.flush_pushed();
+        assert_eq!(staged.max_running_requests(), Some(128));
+
+        mon.apply_pushed_load(
+            &staged,
+            0,
+            &pushed_record(30, 48, 2),
+            t0 + Duration::from_secs(1),
+        );
+        mon.flush_pushed();
+        let half = mon.load_state.snapshot().get(staged.url()).unwrap().clone();
+        assert_eq!(rank_ids(&half), [0]);
+        assert_eq!(shape(&half), (1, 2, false));
+        assert_eq!(half.total_running_reqs(), 30);
+        assert_eq!(staged.max_running_requests(), Some(128));
+
+        mon.apply_pushed_load(
+            &staged,
+            1,
+            &pushed_record(30, 48, 2),
+            t0 + Duration::from_secs(2),
+        );
+        mon.flush_pushed();
+        let whole = mon.load_state.snapshot().get(staged.url()).unwrap().clone();
+        assert_eq!(rank_ids(&whole), [0, 1]);
+        assert_eq!(shape(&whole), (2, 2, true));
+        assert_eq!(whole.total_running_reqs(), 60);
+        assert_eq!(staged.max_running_requests(), Some(96));
+
+        // Across reconnect, a partial old stream [2] then [0] then [1] drops only prior-stream [2].
+        let partial_old = reg_worker(&reg, "grpc://remap-partial-old.invalid:50051", vllm);
+        mon.apply_pushed_load(&partial_old, 2, &rec, t0);
+        mon.flush_pushed();
+        mon.reset_pushed_verification(&partial_old);
+        mon.apply_pushed_load(&partial_old, 0, &rec, t0 + Duration::from_secs(1));
+        mon.flush_pushed();
+        mon.apply_pushed_load(&partial_old, 1, &rec, t0 + Duration::from_secs(2));
+        mon.flush_pushed();
+        let replaced = mon
+            .load_state
+            .snapshot()
+            .get(partial_old.url())
+            .unwrap()
+            .clone();
+        assert_eq!(rank_ids(&replaced), [0, 1]);
+        assert_eq!(shape(&replaced), (2, 2, true));
+        assert_eq!(replaced.total_running_reqs(), 80);
+        assert_eq!(partial_old.max_running_requests(), Some(128));
+
+        // Placeholder on the old frontend without reconnect drops both old ranks on remap.
+        let with_ph = reg_worker(&reg, "grpc://remap-old-ph.invalid:50051", vllm);
+        mon.apply_pushed_load(&with_ph, 0, &pushed_record(0, 0, 0), t0);
+        mon.apply_pushed_load(&with_ph, 1, &pushed_record(40, 64, 2), t0);
+        mon.flush_pushed();
+        mon.apply_pushed_load(
+            &with_ph,
+            2,
+            &pushed_record(30, 48, 2),
+            t0 + Duration::from_secs(1),
+        );
+        mon.flush_pushed();
+        let after_ph_2 = mon
+            .load_state
+            .snapshot()
+            .get(with_ph.url())
+            .unwrap()
+            .clone();
+        assert_eq!(rank_ids(&after_ph_2), [2]);
+        assert_eq!(shape(&after_ph_2), (1, 2, false));
+        mon.apply_pushed_load(
+            &with_ph,
+            3,
+            &pushed_record(30, 48, 2),
+            t0 + Duration::from_secs(2),
+        );
+        mon.flush_pushed();
+        let after_ph_3 = mon
+            .load_state
+            .snapshot()
+            .get(with_ph.url())
+            .unwrap()
+            .clone();
+        assert_eq!(rank_ids(&after_ph_3), [2, 3]);
+        assert_eq!(shape(&after_ph_3), (2, 2, true));
+        assert_eq!(with_ph.max_running_requests(), Some(96));
+    }
+
+    #[tokio::test]
+    async fn racing_fallback_poll_for_old_ranks_cannot_merge_into_remap_union() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let t0 = Instant::now();
+        let vllm = |b: BasicWorkerBuilder| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+        };
+        let pushed_record = |running, max_running| crate::common_proto::EngineLoad {
+            running_requests: running,
+            max_running_requests: max_running,
+            dp_rank_count: Some(2),
+            ..Default::default()
+        };
+        let polled_with = |dp_rank_count, ranks: &[i32], running, max_running| {
+            let mut poll = dp_poll(dp_rank_count, ranks, 1000);
+            for row in &mut poll.loads {
+                row.num_running_reqs = running;
+                row.max_running_requests = max_running;
+            }
+            poll
+        };
+        let rank_ids = |r: &WorkerLoadResponse| -> Vec<i32> {
+            r.loads.iter().map(|row| row.dp_rank).collect()
+        };
+        let publish_poll = |w: &Arc<dyn Worker>, asked, poll| {
+            let run = mon.polls.lock().run;
+            assert!(mon.publish_polled(
+                run,
+                w.model_id(),
+                std::slice::from_ref(w),
+                vec![PollAnswer::new(
+                    asked,
+                    None,
+                    vec![(Arc::clone(w), Some(poll))]
+                )],
+            ));
+            mon.load_state.snapshot().get(w.url()).unwrap().clone()
+        };
+
+        // Full [2,3] fallback poll racing newer [0,1] pushes (both flushed and unflushed).
+        for (name, flush_before_poll) in [
+            ("grpc://race-flushed.invalid:50051", true),
+            ("grpc://race-unflushed.invalid:50051", false),
+        ] {
+            let w = reg_worker(&reg, name, vllm);
+            for rank in [2, 3] {
+                mon.apply_pushed_load(&w, rank, &pushed_record(40, 64), t0);
+            }
+            mon.flush_pushed();
+            assert_eq!(w.max_running_requests(), Some(128));
+
+            let asked = t0 + Duration::from_secs(1);
+            for rank in [0, 1] {
+                mon.apply_pushed_load(
+                    &w,
+                    rank,
+                    &pushed_record(35, 48),
+                    asked + Duration::from_millis(5),
+                );
+            }
+            if flush_before_poll {
+                mon.flush_pushed();
+            }
+            let merged = publish_poll(&w, asked, polled_with(2, &[2, 3], 40, 64));
+            assert_eq!(rank_ids(&merged), [0, 1], "{name}");
+            assert_eq!(shape(&merged), (2, 2, true), "{name}");
+            assert_eq!(merged.total_running_reqs(), 70, "{name}");
+            assert_eq!(w.max_running_requests(), Some(96), "{name}");
+            assert!(merged.dp_rank_count_unverified, "{name}");
+            assert_eq!(
+                mon.poll_mode_for(&w, asked + Duration::from_secs(1), Duration::from_secs(10)),
+                PollMode::Fallback,
+                "{name}"
+            );
+        }
+
+        // Partial [2] racing poll must not merge with newer [0,1] pushes into a 3-row report.
+        let partial_race = reg_worker(&reg, "grpc://race-partial-poll.invalid:50051", vllm);
+        for rank in [2, 3] {
+            mon.apply_pushed_load(&partial_race, rank, &pushed_record(50, 64), t0);
+        }
+        mon.flush_pushed();
+        let asked = t0 + Duration::from_secs(1);
+        for rank in [0, 1] {
+            mon.apply_pushed_load(
+                &partial_race,
+                rank,
+                &pushed_record(50, 64),
+                asked + Duration::from_millis(5),
+            );
+        }
+        mon.flush_pushed();
+        let merged = publish_poll(&partial_race, asked, polled_with(2, &[2], 50, 64));
+        assert_eq!(rank_ids(&merged), [0, 1]);
+        assert_eq!(shape(&merged), (2, 2, true));
+        assert_eq!(merged.total_running_reqs(), 100);
+        assert_eq!(partial_race.max_running_requests(), Some(128));
+
+        // Racing [2,3] or partial [2] poll while only rank 0 pushed keeps quiet sibling rank 1.
+        let quiet = reg_worker(&reg, "grpc://race-quiet-sibling.invalid:50051", vllm);
+        for rank in [2, 3] {
+            mon.apply_pushed_load(&quiet, rank, &pushed_record(40, 64), t0);
+        }
+        mon.flush_pushed();
+        for rank in [0, 1] {
+            mon.apply_pushed_load(
+                &quiet,
+                rank,
+                &pushed_record(40, 64),
+                t0 + Duration::from_secs(1),
+            );
+        }
+        mon.flush_pushed();
+        let asked2 = t0 + Duration::from_secs(2);
+        mon.apply_pushed_load(
+            &quiet,
+            0,
+            &pushed_record(45, 64),
+            asked2 + Duration::from_millis(5),
+        );
+        let merged = publish_poll(&quiet, asked2, polled_with(2, &[2, 3], 40, 64));
+        assert_eq!(rank_ids(&merged), [0, 1]);
+        assert_eq!(shape(&merged), (2, 2, true));
+        assert_eq!(merged.total_running_reqs(), 85);
+        assert_eq!(quiet.max_running_requests(), Some(128));
+        let asked2_partial = t0 + Duration::from_secs(3);
+        mon.apply_pushed_load(
+            &quiet,
+            0,
+            &pushed_record(46, 64),
+            asked2_partial + Duration::from_millis(5),
+        );
+        let merged_partial = publish_poll(&quiet, asked2_partial, polled_with(2, &[2], 40, 64));
+        assert_eq!(rank_ids(&merged_partial), [0, 1]);
+        assert_eq!(shape(&merged_partial), (2, 2, true));
+        assert_eq!(merged_partial.total_running_reqs(), 86);
+        assert_eq!(quiet.max_running_requests(), Some(128));
+
+        // Racing [2,3] poll after only rank 0 of [0,1] pushed stays partial 1/2 instead of 3/3.
+        let half_race = reg_worker(&reg, "grpc://race-half-new.invalid:50051", vllm);
+        for rank in [2, 3] {
+            mon.apply_pushed_load(&half_race, rank, &pushed_record(40, 64), t0);
+        }
+        mon.flush_pushed();
+        let asked3 = t0 + Duration::from_secs(1);
+        mon.apply_pushed_load(
+            &half_race,
+            0,
+            &pushed_record(40, 64),
+            asked3 + Duration::from_millis(5),
+        );
+        let merged = publish_poll(&half_race, asked3, polled_with(2, &[2, 3], 40, 64));
+        assert_eq!(rank_ids(&merged), [0]);
+        assert_eq!(shape(&merged), (1, 2, false));
+        assert_eq!(merged.total_running_reqs(), 40);
+        assert_eq!(half_race.max_running_requests(), Some(128));
+
+        // A later confirming [0,1] poll reconciles membership and restores verification.
+        mon.apply_pushed_load(
+            &half_race,
+            1,
+            &pushed_record(40, 64),
+            asked3 + Duration::from_secs(1),
+        );
+        let confirmed = publish_poll(
+            &half_race,
+            asked3 + Duration::from_secs(2),
+            polled_with(2, &[0, 1], 40, 64),
+        );
+        assert_eq!(rank_ids(&confirmed), [0, 1]);
+        assert_eq!(shape(&confirmed), (2, 2, true));
+        assert_eq!(confirmed.verified_dp_rank_count(), Some(2));
+        assert_eq!(
+            mon.poll_mode_for(
+                &half_race,
+                asked3 + Duration::from_secs(3),
+                Duration::from_secs(10)
+            ),
+            PollMode::Suppressed
+        );
+
+        // Overlapping remap [2,3] -> [1,2] racing a [2,3] poll must not publish [1,2,3] 3/3.
+        for (name, flush_before_poll) in [
+            ("grpc://race-overlap-flushed.invalid:50051", true),
+            ("grpc://race-overlap-unflushed.invalid:50051", false),
+        ] {
+            let w = reg_worker(&reg, name, vllm);
+            for rank in [2, 3] {
+                mon.apply_pushed_load(&w, rank, &pushed_record(40, 64), t0);
+            }
+            mon.flush_pushed();
+            assert_eq!(w.max_running_requests(), Some(128));
+
+            let asked_ov = t0 + Duration::from_secs(1);
+            for rank in [1, 2] {
+                mon.apply_pushed_load(
+                    &w,
+                    rank,
+                    &pushed_record(35, 48),
+                    asked_ov + Duration::from_millis(5),
+                );
+            }
+            if flush_before_poll {
+                mon.flush_pushed();
+            }
+            let merged = publish_poll(&w, asked_ov, polled_with(2, &[2, 3], 40, 64));
+            assert_eq!(rank_ids(&merged), [1, 2], "{name}");
+            assert_eq!(shape(&merged), (2, 2, true), "{name}");
+            assert_eq!(merged.total_running_reqs(), 70, "{name}");
+            assert_eq!(w.max_running_requests(), Some(96), "{name}");
+            assert!(merged.dp_rank_count_unverified, "{name}");
+        }
+
+        // Newer [1,2] poll racing a push on shared rank 1 retires stale rank 0 and confirms [1,2].
+        let ov_confirm = reg_worker(&reg, "grpc://race-overlap-confirm.invalid:50051", vllm);
+        for rank in [0, 1] {
+            mon.apply_pushed_load(&ov_confirm, rank, &pushed_record(40, 64), t0);
+        }
+        mon.flush_pushed();
+        let asked_new = t0 + Duration::from_secs(1);
+        mon.apply_pushed_load(
+            &ov_confirm,
+            1,
+            &pushed_record(35, 48),
+            asked_new + Duration::from_millis(5),
+        );
+        let confirmed = publish_poll(&ov_confirm, asked_new, polled_with(2, &[1, 2], 35, 48));
+        assert_eq!(rank_ids(&confirmed), [1, 2]);
+        assert_eq!(shape(&confirmed), (2, 2, true));
+        assert_eq!(confirmed.total_running_reqs(), 70);
+        assert_eq!(ov_confirm.max_running_requests(), Some(96));
     }
 }
 
