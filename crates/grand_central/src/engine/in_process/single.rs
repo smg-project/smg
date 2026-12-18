@@ -995,6 +995,89 @@ pub(super) fn decide_lent(
     decision
 }
 
+/// Try only the indexed sticky-pin path for a made single request, never falling through
+/// to a full scan or `whole.decide`.
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a made request, its list, its maker and call request, loads, instant and holder rows"
+)]
+pub(super) fn decide_pin(
+    own: Loaded<'_, '_>,
+    request: &mut Request<'_>,
+    members: &PoolMembers,
+    maker: &(impl RequestMaker + ?Sized),
+    late: Option<&Made<'_, '_>>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    rows: u16,
+) -> Option<Decision> {
+    let cx = &request.constraints;
+    if cx.subset_hint.is_some()
+        || cx.places.is_some()
+        || (!cx.wire_modes.is_empty() && !cx.wire_modes.contains(members.wires()))
+        || request.facts.session_key.is_none()
+    {
+        return None;
+    }
+    let spec = &own.document.spec;
+    let records = members.records(spec, &own.clock);
+    let demands = cx.demands.held_by(request.facts.phase.role());
+    if !demands.is_none() && !records.all_meet(demands) {
+        return None;
+    }
+    let facts = &mut request.facts;
+    let mut name = [0; Session::TEXT_LEN];
+    let key = if spec.engine().needs().session_in_flight {
+        maker.session_counted_under().name(facts, &mut name)
+    } else {
+        None
+    };
+    let unread = late.is_some() && !own.document.reads_best_rows();
+    let live = records::Live::of_front(spec.engine(), &own.clock, now, loads, key)
+        .turning(&members.rotation.0)
+        .unread(unread);
+    let leaves = own.affinity.leaves();
+    let (engine, workers) = (spec.engine(), members.workers());
+    let keyed = if !facts.tried.is_empty() && records.has_ranks() {
+        let tried = PoolRecords::tried_engines([records], facts.tried, || TRIED.take());
+        let mut widened = RequestFacts {
+            tried: tried.as_deref().unwrap_or(facts.tried),
+            ..*facts
+        };
+        let _lending = engine.lend_on(facts, &widened);
+        let keyed = keys::decide_pin(engine, records, workers, &live, &mut widened, cx);
+        facts.now_micros = widened.now_micros;
+        if let Some(tried) = tried {
+            TRIED.set(tried);
+        }
+        keyed
+    } else {
+        keys::decide_pin(engine, records, workers, &live, facts, cx)
+    }?;
+    Some(
+        if rows == 0 || !lease_events::stages_hear(&keyed, Side::Single) {
+            keyed
+        } else {
+            overlap::decide_behind(
+                &own.affinity,
+                members.affinity().of_rows(rows, spec),
+                spec,
+                workers,
+                records.ids(),
+                facts,
+                |page| maker.token_key(page),
+                || maker.text_key(),
+                |target| maker.sends_to(target),
+                || late?.hashed_whole(spec),
+                || now,
+                leaves,
+                keyed,
+            )
+        },
+    )
+}
+
 /// [`decide`]'s decision by the facts handed, the request's own or a retry's ([`retried`]): by the
 /// rows the key names where they answer, else `whole`'s decision. A pin its rule keeps from the
 /// profile ([`lease_events::stages_hear`]), and any answer made ahead for a request named no

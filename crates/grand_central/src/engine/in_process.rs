@@ -2850,6 +2850,91 @@ impl Loaded<'_, '_> {
         sample::whole(self, maker, &request, now, whole.as_ref(), None);
         Ok(None)
     }
+
+    /// Try only the indexed sticky-pin path ahead of `hold_ahead` for a ruled single request.
+    fn decide_pin_into(
+        self,
+        made: &Made<'_, '_>,
+        list: LentList<'_>,
+        whole: &mut Option<(DecideOutcome, bool)>,
+    ) -> Result<Option<Instant>, DecisionRefused> {
+        self.caught(|| Ok(self.placed_pin(made, list, whole)))
+    }
+
+    #[inline(never)]
+    fn placed_pin(
+        self,
+        made: &Made<'_, '_>,
+        list: LentList<'_>,
+        whole: &mut Option<(DecideOutcome, bool)>,
+    ) -> Option<Instant> {
+        let members = self.members_of(list);
+        let spec = &self.document.spec;
+        let (model, phase) = (made.request.model, made.request.phase());
+        // Admissions mutate rate/load state before `follow_pin`; keep `hold_ahead` first there.
+        if (self.document.admits && members.admits_ahead(spec, model, phase))
+            || !self.stands_alone(model, phase)
+        {
+            return None;
+        }
+        let held;
+        let mut request = self.made(made, true, true);
+        if request.facts.session_key.is_none() {
+            return None;
+        }
+        let mut lending = None;
+        if self.document.holds_labels && members.asks_ahead(spec, model, phase) {
+            let (mask, at) = spec.engine().labels_lent(&request.facts);
+            if mask != 0 {
+                return None;
+            }
+            lending = at.map(|at| self.lend_made(at, &request));
+        }
+        let rows = if self.document.any_second {
+            match members.second(spec, model, phase) {
+                Second::Canary(canary, _) if canary.takes(&request.facts) => return None,
+                Second::Shadow(Some(b)) | Second::Canary(_, Some(b))
+                    if b.0 == Engine::BY_REQUEST.0 =>
+                {
+                    spec.engine().reads_holders_itself(&request.facts)
+                }
+                Second::Shadow(Some(_)) | Second::Canary(_, Some(_)) => return None,
+                Second::Shadow(None) | Second::Canary(_, None) => 1,
+            }
+        } else {
+            1
+        };
+        let read = self.loads_read(made);
+        let loads = read.snapshot();
+        let now = Instant::now();
+        held = (self.document.signals && members.reads_signal(spec, model, phase))
+            .then(|| {
+                let live =
+                    super::records::Live::of_front(spec.engine(), &self.clock, now, loads, None);
+                members
+                    .records(spec, &self.clock)
+                    .cells(members.workers(), &live)
+            })
+            .flatten();
+        request.facts.signal_cells = held.as_ref().and_then(super::records::HeldCells::cells);
+        let decision = single::decide_pin(
+            self,
+            &mut request,
+            members,
+            made,
+            Some(made),
+            loads,
+            now,
+            rows,
+        );
+        request.facts.signal_cells = None;
+        drop(lending);
+        let decision = decision?;
+        let kept = single::kept_in(decision, request.constraints.decode_later, whole);
+        single::issued_where_kept(self, &request, now, Some(made), kept);
+        sample::whole(self, made, &request, now, whole.as_ref(), None);
+        Some(now)
+    }
 }
 
 /// Issue on the calling thread. The guard ends even an undispatched lease on drop. Decisions don't
