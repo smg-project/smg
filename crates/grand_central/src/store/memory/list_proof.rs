@@ -3,7 +3,8 @@
 //! A replica that takes its first lead over a store with no row leads a list nobody has proven:
 //! its registrations are still to come, and a row may wait for its verdict. A gateway that followed
 //! the run before holds a list that was proven then, and is better served by it until the new one
-//! is proven. One word says where the list stands, and it goes one way:
+//! is proven. One word says where the list stands; an unsynced takeover is the one way back from
+//! proven to unproven:
 //!
 //! - **Unproven**, from that take ([`MemoryStore::lead_taken`]), and for [`UNPROVEN_FOR`] at most
 //!   from where the replica's lead first opens ([`MemoryStore::lead_opened`]): no row is written
@@ -18,9 +19,10 @@
 //!   ([`MemoryStore::holds_watch`]): its watcher resumed from a place of another history, so it
 //!   holds a list. From there the leader decides nothing ([`MemoryStore::decides_nothing`]) until
 //!   the list is proven: a held watch that is cut and opened again finds the word as it left it.
-//! - **Proven**, for good: by the proof ([`MemoryStore::list_proof`], which the watch's feed
-//!   reads), by a leader's history followed over a row ([`MemoryStore::leader_followed`]), or by
-//!   the bound. Every reader holds the word to the bound itself, so none waits on a task.
+//! - **Proven**, until an unsynced takeover: by the proof ([`MemoryStore::list_proof`], which the
+//!   watch's feed reads), by a leader's history followed over a row
+//!   ([`MemoryStore::leader_followed`]), or by the bound. Every reader holds the word to the bound
+//!   itself, so none waits on a task.
 //!
 //! One atomic holds the word. Where the list is proven a reader pays one load of it.
 
@@ -44,7 +46,7 @@ const UNPROVEN_FOR: Duration = Duration::from_secs(120);
 /// No take yet: the word's default.
 const UNBORN: u64 = 0;
 
-/// The list is proven, for good.
+/// The list is proven until an unsynced takeover resets the word.
 const PROVEN: u64 = 1;
 
 /// The low bit of an unproven word: the leader holds a watch for it. The bits above it are the
@@ -76,6 +78,7 @@ impl MemoryStore {
                 return;
             }
             workers.unsynced_term = workers.unsynced_term.max(term);
+            workers.list_epoch += 1;
             self.list_word.store(UNDATED << 1, Relaxed);
             return;
         }
@@ -143,10 +146,10 @@ impl MemoryStore {
     /// reconciling stale rows. Once open with a row standing and none pending, only membership and
     /// status changes restart the wait. Load alone says nothing about list stability.
     pub(crate) fn list_proof(&self) -> Option<u64> {
+        let workers = self.workers.lock();
         if self.list_word.load(Relaxed) >> 1 == UNDATED {
             return None;
         }
-        let workers = self.workers.lock();
         let mut rows = workers.rows.values();
         let proven =
             !workers.rows.is_empty() && rows.all(|row| row.status() != WorkerStatus::Pending);
@@ -155,6 +158,27 @@ impl MemoryStore {
 
     pub(crate) fn list_proven(&self) {
         self.list_word.store(PROVEN, Relaxed);
+    }
+
+    /// Marks the list proven only if `list_epoch` still matches `epoch` and the lead is dated.
+    pub(crate) fn list_proven_at(&self, epoch: u64) -> bool {
+        let workers = self.workers.lock();
+        let word = self.list_word.load(Relaxed);
+        if workers.list_epoch != epoch || word <= PROVEN || word >> 1 == UNDATED {
+            return false;
+        }
+        self.list_word.store(PROVEN, Relaxed);
+        true
+    }
+
+    /// Marks the list proven only if its unproven bound has passed at `now`.
+    pub(crate) fn list_bound_passed(&self, now: Instant) -> bool {
+        let now = self.micros(now);
+        self.list_word
+            .try_update(Relaxed, Relaxed, |word| {
+                (word > PROVEN && now >= word >> 1).then_some(PROVEN)
+            })
+            .is_ok()
     }
 
     /// The store followed a leader's event of `term`: a restore, a followed membership change that

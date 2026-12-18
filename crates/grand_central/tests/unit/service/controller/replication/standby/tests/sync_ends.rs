@@ -16,7 +16,7 @@ use super::{
 };
 use crate::service::{
     controller::replication::{election::taken, MESSAGE_BYTES},
-    elector::MemoryLease,
+    elector::{ConditionalWriteOutcome, ElectError, LeaseBackend, LeaseRecord, MemoryLease},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -704,6 +704,88 @@ async fn a_standby_halted_on_an_unread_event_takes_the_lead_with_an_unproven_lis
         let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
         assert_eq!(ended.next, Next::Wait);
     }
+}
+
+#[test]
+fn a_standby_that_forgets_sync_during_the_lease_write_takes_with_an_unproven_list() {
+    struct ForgetsOnWrite {
+        lease: MemoryLease,
+        writer: LagWriter,
+    }
+    impl LeaseBackend for ForgetsOnWrite {
+        fn read(&mut self) -> Result<Option<LeaseRecord>, ElectError> {
+            self.lease.read()
+        }
+        fn write(
+            &mut self,
+            expected: Option<&LeaseRecord>,
+            record: &LeaseRecord,
+        ) -> Result<ConditionalWriteOutcome, ElectError> {
+            self.writer.forget();
+            self.lease.write(expected, record)
+        }
+        fn place(&self) -> String {
+            self.lease.place()
+        }
+    }
+
+    let settings = ElectionSettings::default();
+    let lease = MemoryLease::new();
+    let (writer, lag) = Lag::new(3 * FIVE);
+    writer.follow();
+    let mut a =
+        Elector::new(Box::new(lease.clone()), "a@127.0.0.1:1", settings).expect("valid settings");
+    let t0 = lag.origin;
+    assert_eq!(
+        a.tick(t0).expect("leader takes"),
+        TickOutcome::Acquired { term: 1 }
+    );
+    let opened = t0 + settings.renew_deadline;
+    assert_eq!(
+        a.tick(opened).expect("leader opens"),
+        TickOutcome::Renewed { term: 1 }
+    );
+    let (term, held) = take_of(&lease);
+    writer.follow_take(&held, term);
+    writer.applied(opened);
+
+    let store = MemoryStore::new();
+    store.upsert(facts("http://w0:8000", 1));
+    let backend = ForgetsOnWrite {
+        lease: lease.clone(),
+        writer,
+    };
+    let mut b = Elector::new(Box::new(backend), "b@127.0.0.1:2", settings).expect("valid settings");
+    elect_synced_first(&mut b, &lag);
+
+    // Observe the leader holding the lease so lag records its take, then the leader releases.
+    assert!(matches!(
+        b.tick(opened).expect("follow leader"),
+        TickOutcome::Following { term: 1, .. }
+    ));
+    assert!(lag.synced(opened));
+    assert!(a.release().expect("leader releases"));
+
+    // First look observes the leader's release while the standby is still synced.
+    let saw = opened + Duration::from_secs(1);
+    let first = b
+        .tick_taking(saw, |term, synced| taken(&store, term, synced))
+        .expect("first look");
+    assert!(!matches!(first, TickOutcome::Acquired { .. }));
+    assert!(lag.synced(saw));
+
+    // During the lease write, ForgetsOnWrite clears the frame as a concurrent resync/halt would.
+    let took = b
+        .tick_taking(saw + settings.duration, |term, synced| {
+            taken(&store, term, synced)
+        })
+        .expect("take after release wait");
+    assert_eq!(took, TickOutcome::Acquired { term: 2 });
+    assert_eq!(b.took_over(), Some(false));
+    assert!(
+        store.list_unproven(Instant::now()),
+        "frame withdrawal during lease write still proved the list"
+    );
 }
 
 #[test]

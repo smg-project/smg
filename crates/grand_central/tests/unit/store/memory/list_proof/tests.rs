@@ -203,7 +203,7 @@ fn an_unsynced_take_leaves_existing_rows_unproven_and_unprovable_before_opening(
     assert_eq!(read(&standby, taken), [true, false, true]);
     let opened = taken + 5 * SECOND;
     standby.lead_opened(opened);
-    assert_eq!(standby.list_proof(), Some(standby.epoch()));
+    assert_eq!(standby.list_proof(), Some(standby.list_epoch()));
     assert_eq!(read(&standby, opened + UNPROVEN_FOR - MICRO), [true; 3]);
     assert_eq!(read(&standby, opened + UNPROVEN_FOR), [false; 3]);
 
@@ -217,4 +217,30 @@ fn an_unsynced_take_leaves_existing_rows_unproven_and_unprovable_before_opening(
     standby.lead_opened(reopened);
     assert_eq!(read(&standby, reopened + UNPROVEN_FOR - MICRO), [true; 3]);
     assert_eq!(read(&standby, reopened + UNPROVEN_FOR), [false; 3]);
+}
+
+#[test]
+fn stale_proof_or_bound_cannot_overwrite_a_new_unsynced_takeover() {
+    let store = MemoryStore::new();
+    let id = store.upsert(member("http://w0:8000")).id();
+    told(&store, id, WorkerStatus::Ready);
+    let first_open = Instant::now();
+    store.lead_taken(2, false);
+    store.lead_opened(first_open);
+    let first_epoch = store.list_proof().expect("first lead is dated");
+
+    // A concurrent unsynced takeover resets the word and bumps list_epoch.
+    store.lead_taken(4, false);
+    assert!(!store.list_proven_at(first_epoch));
+    assert!(!store.list_bound_passed(first_open + UNPROVEN_FOR));
+    assert!(store.list_unproven(first_open + UNPROVEN_FOR));
+
+    let second_open = first_open + UNPROVEN_FOR;
+    store.lead_opened(second_open);
+    assert!(!store.list_proven_at(first_epoch));
+    assert!(!store.list_bound_passed(second_open));
+    let second_epoch = store.list_proof().expect("second lead is dated");
+    assert_ne!(second_epoch, first_epoch);
+    assert!(store.list_proven_at(second_epoch));
+    assert!(!store.list_unproven(second_open));
 }

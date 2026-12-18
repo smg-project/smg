@@ -403,6 +403,44 @@ async fn an_unsynced_standby_holds_a_resumed_watch_over_its_rows_until_settled()
     assert!(!standby.store.decides_nothing(clock()));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_later_unsynced_takeover_cannot_inherit_an_earlier_leads_settle_time() {
+    let leader = leader();
+    let id = leader.register(0, 1, "model-a");
+    stand(&leader.objects, &leader.store, id, WorkerStatus::Ready);
+    let mut standby = standby();
+    standby.follows(&leader);
+    assert_eq!(
+        standby.elector.tick(Instant::now()).expect("a tick"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    standby.store.lead_taken(2, false);
+    standby.store.set_term(2);
+    standby.store.lead_opened(clock());
+    standby.lag.forget();
+    standby.role.send_replace(Some(2));
+    standby
+        .feed
+        .start(standby.role.subscribe(), Arc::clone(&standby.store));
+    // Let Looks record the first lead's proof epoch (first tick at LOOK) and stop just before settlement.
+    time::sleep(SETTLE + QUARTER).await;
+    assert!(standby.store.list_unproven(clock()));
+
+    // A later unsynced takeover opens while the role channel coalesces None into Some(4).
+    standby.store.lead_taken(4, false);
+    standby.store.set_term(4);
+    standby.store.lead_opened(clock());
+    standby.role.send_replace(None);
+    standby.role.send_replace(Some(4));
+    time::sleep(LOOK + QUARTER).await;
+    assert!(
+        standby.store.list_unproven(clock()),
+        "the new unsynced takeover inherited the earlier settle timestamp"
+    );
+    time::sleep(SETTLE + LOOK).await;
+    assert!(!standby.store.list_unproven(clock()));
+}
+
 /// A membership or status change resets the settle time, as does a look without proof.
 #[test]
 fn the_rows_are_settled_once_they_read_proven_at_one_epoch_for_the_settle_time() {

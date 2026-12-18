@@ -118,7 +118,7 @@ pub(crate) struct Take {
 }
 
 /// A release can raise the term. Tell the term of the acquisition it ended.
-type Teller = Box<dyn Fn(Option<(&Take, u64)>) + Send>;
+type Teller = Box<dyn Fn(Option<(&Take, u64)>, Option<Instant>) -> Option<bool> + Send>;
 
 impl Take {
     /// Within a matching term, older leaders omit the stamp, leaving only the holder to check.
@@ -613,7 +613,10 @@ impl Elector {
     /// A take lost between reads can leave no trace. Closing our fence on release or
     /// loss leaves the lag's take for the next read to update, favoring a wait.
     #[cfg(feature = "controller")]
-    pub(crate) fn tells_take(&mut self, tell: impl Fn(Option<(&Take, u64)>) + Send + 'static) {
+    pub(crate) fn tells_take(
+        &mut self,
+        tell: impl Fn(Option<(&Take, u64)>, Option<Instant>) -> Option<bool> + Send + 'static,
+    ) {
         self.tell = Some(Box::new(tell));
     }
 
@@ -628,12 +631,21 @@ impl Elector {
             .then_some((take, term))
     }
 
-    fn hold_take(&mut self, take: Take, term: u64, alone: bool, now: Instant) {
+    fn hold_take(
+        &mut self,
+        take: Take,
+        term: u64,
+        alone: bool,
+        now: Instant,
+        synced_at: Option<Instant>,
+    ) -> Option<bool> {
         self.take_in_doubt = term < self.highest_term();
-        if let Some(tell) = &self.tell {
-            tell((!self.take_in_doubt).then_some((&take, term)));
-        }
+        let synced = self
+            .tell
+            .as_ref()
+            .and_then(|tell| tell((!self.take_in_doubt).then_some((&take, term)), synced_at));
         self.held_take = Some((take, alone, now));
+        synced
     }
 
     fn read_lease(&mut self) -> Result<Option<LeaseRecord>, ElectError> {
@@ -647,7 +659,7 @@ impl Elector {
     fn doubt_take(&mut self) {
         self.take_in_doubt = true;
         if let Some(tell) = &self.tell {
-            tell(None);
+            tell(None, None);
         }
     }
 
@@ -1092,12 +1104,12 @@ impl Elector {
                 self.named = None;
                 record.term > self.highest_term()
             };
-            self.hold_take(take, record.term, alone, now);
+            self.hold_take(take, record.term, alone, now, None);
             self.last_held = Some((record.term, record.duration()));
         } else if let Some(tell) = &self.tell {
             let told = self.lease_take(current);
             let doubtful = current.is_some() && told.is_none();
-            tell(told);
+            tell(told, None);
             self.take_in_doubt |= doubtful;
         }
         // An initial take with a lost reply can still land after an absent read.
@@ -1249,17 +1261,21 @@ impl Elector {
         }
     }
 
-    fn unsynced_since(&self, current: Option<&LeaseRecord>) -> Option<bool> {
-        let since = if self.gone(current).is_some() {
+    fn sync_since(&self, current: Option<&LeaseRecord>) -> Option<Instant> {
+        if self.gone(current).is_some() {
             self.gone_since.filter(|_| self.held_take.is_some())
         } else {
             self.observed
                 .as_ref()
                 .filter(|seen| seen.record.term > 0 && !seen.pending)
                 .map(|seen| seen.since)
-        };
+        }
+    }
+
+    fn unsynced_since(&self, current: Option<&LeaseRecord>) -> Option<bool> {
+        let since = self.sync_since(current)?;
         let unsynced = self.unsynced.as_ref()?;
-        unsynced(since?)
+        unsynced(since)
     }
 
     /// A run that cannot read the saved term, or saw a lower take held last, tells no take.
@@ -1448,9 +1464,25 @@ impl Elector {
         }
         let written = self.write(current.as_ref(), &record, Some(&last));
         // A refused write cannot land, so an earlier attempt that still may keeps its judgement.
+        let carry_unsynced = !self.started && self.took_over == Some(false);
+        let check_at = (!landed && self.read_other_record && sync == Some(false))
+            .then(|| self.sync_since(current.as_ref()))
+            .flatten();
+        let post_sync = check_at.and_then(|at| self.unsynced.as_ref().and_then(|f| f(at)));
+        let still_synced = match &written {
+            Ok(ConditionalWriteOutcome::Done) => {
+                // Invalidate the old leader's frames before updating the store and fence.
+                self.hold_take(record.take(), term, true, now, check_at)
+            }
+            _ => None,
+        };
         if !landed && !matches!(written, Ok(ConditionalWriteOutcome::Moved)) {
             self.took_unsynced = unsynced;
-            self.took_over = self.read_other_record.then_some(sync == Some(false));
+            self.took_over = if self.read_other_record {
+                Some(still_synced.unwrap_or_else(|| post_sync == Some(false)))
+            } else {
+                carry_unsynced.then_some(false)
+            };
         }
         let written = written.inspect_err(|_| self.attempted = Some(record.clone()))?;
         match written {
@@ -1461,8 +1493,6 @@ impl Elector {
                 self.took();
                 // Wait out our own take too if it disappears before the next read.
                 self.last_held = Some((term, record.duration()));
-                // Invalidate the old leader's frames before updating the store and fence.
-                self.hold_take(record.take(), term, true, now);
                 self.gone_since = None;
                 self.read_other_record = false;
                 self.observed = Some(Observation {
