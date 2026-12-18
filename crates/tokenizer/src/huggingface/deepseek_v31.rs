@@ -1,15 +1,13 @@
-//! Checkpoint-specific DeepSeek V3.1 behavior: the tools block its template
-//! lacks. The V3.1 release (the `DeepseekV3ForCausalLM` architecture with the
-//! hybrid-thinking template, which reads a `thinking` switch that is off by
-//! default) ships a chat template that renders every turn but never reads
-//! the request's `tools`, so a request with tools renders the prompt of the
-//! request without them and the model is never told what it may call. The
-//! model card documents the format instead, `{system prompt}\n\n{tool
-//! description}` before the first user turn, and the engines' tool chat
-//! templates for the family write that block into the system prompt. This
-//! module renders the block as those templates do, byte for byte, and hands
-//! it to the checkpoint's own template as a system message, so the template
-//! keeps rendering the turns, the history and the thinking switch itself.
+//! Checkpoint-specific DeepSeek V3.1 behavior: the tools block its template lacks. The V3.1 release
+//! (the `DeepseekV3ForCausalLM` architecture with the hybrid-thinking template, which reads a
+//! `thinking` switch that is off by default) ships a chat template that renders every turn but
+//! never reads the request's `tools`, so a request with tools renders the prompt of the request
+//! without them and the model is never told what it may call. The model card documents the format
+//! instead, `{system prompt}\n\n{tool description}` before the first user turn, and the engines'
+//! tool chat templates for the family write that block into the system prompt. This module renders
+//! the block as those templates do, byte for byte, and hands it to the checkpoint's own template
+//! as a system message, so the template keeps rendering the turns, the history and the thinking
+//! switch itself.
 
 use std::path::Path;
 
@@ -20,11 +18,10 @@ use crate::{
     json_dumps,
 };
 
-/// Presence identifies a checkpoint of the V3 architecture family. Whether
-/// the tools block applies is the active template's question
-/// ([`Checkpoint::renders_tools_block`]): the family's other releases share
-/// the architecture with formats of their own, and a replacement template
-/// may render the tools itself.
+/// Presence identifies a checkpoint of the V3 architecture family. Whether the tools block applies
+/// is the active template's question ([`Checkpoint::renders_tools_block`]): the family's other
+/// releases share the architecture with formats of their own, and a replacement template may
+/// render the tools itself.
 pub(super) struct Checkpoint;
 
 impl Checkpoint {
@@ -40,12 +37,11 @@ impl Checkpoint {
             .then_some(Self)
     }
 
-    /// Whether the gateway writes the tools block for the active template:
-    /// the V3.1 hybrid-thinking template (a `thinking` switch, off by
-    /// default; the family's earlier templates have no switch) when it
-    /// renders a request with a tool as it renders the request without one.
-    /// A template that reads `tools`, such as an engine's tool template set
-    /// in place of the checkpoint's, keeps its own rendering.
+    /// Whether the gateway writes the tools block for the active template: the V3.1
+    /// hybrid-thinking template (a `thinking` switch, off by default; the family's earlier
+    /// templates have no switch) when it renders a request with a tool as it renders the request
+    /// without one. A template that reads `tools`, such as an engine's tool template set in place
+    /// of the checkpoint's, keeps its own rendering.
     pub(super) fn renders_tools_block(template: &ChatTemplateState) -> bool {
         template.thinking_key_name() == Some(ThinkingKeyName::Thinking)
             && template.thinking_toggle() == ThinkingToggle::DefaultOff
@@ -53,9 +49,8 @@ impl Checkpoint {
     }
 }
 
-/// Compare two renders of one turn, with and without a tool, instead of
-/// matching the template source: what counts is whether the active template
-/// writes anything for the request's tools.
+/// Compares two renders of one turn, with and without a tool, instead of matching the template
+/// source: what counts is whether the active template writes anything for the request's tools.
 fn ignores_tools(template: &ChatTemplateState) -> bool {
     let messages = [json!({"role": "user", "content": "probe"})];
     let tools = [json!({"type": "function", "function": {
@@ -72,15 +67,13 @@ fn ignores_tools(template: &ChatTemplateState) -> bool {
     matches!((without, with), (Ok(without), Ok(with)) if without == with)
 }
 
-/// The messages with the tools block as a system message right after the
-/// last system message, so the template's system prompt (the system texts
-/// joined by a blank line) ends with `\n\n{tool description}` as the model
-/// card shows; a developer or root message counts, since the template has no
-/// branch for either role and the renderer hands both on as system messages
-/// (merged into the leading one, in their order). Without a system message
-/// the block comes first, behind the blank line the engines' templates write
-/// before it unconditionally. `None` when the request has no tools, so the
-/// caller keeps its slice.
+/// The messages with the tools block as a system message right after the last system message, so
+/// the template's system prompt (the system texts joined by a blank line) ends with
+/// `\n\n{tool description}` as the model card shows; a developer or root message counts, since the
+/// template has no branch for either role and the renderer hands both on as system messages
+/// (merged into the leading one, in their order). Without a system message the block comes first,
+/// behind the blank line the engines' templates write before it unconditionally. `None` when the
+/// request has no tools, so the caller keeps its slice.
 pub(super) fn messages_with_tools_block(
     messages: &[Value],
     tools: Option<&[Value]>,
@@ -105,21 +98,19 @@ pub(super) fn messages_with_tools_block(
     Some(owned)
 }
 
-/// The roles the block stands behind: a system message, and a developer or
-/// root message, which the renderer hands on as one.
+/// The roles the block stands behind: a system message, and a developer or root message, which
+/// the renderer hands on as one.
 fn system_role(role: Option<&str>) -> bool {
     matches!(role, Some("system" | "developer" | "root"))
 }
 
-/// [`ChatTemplateState::rendered_message_order`] for a request whose tools
-/// list holds a tool under a template that gets the block: the block is one
-/// more system message, at the place [`messages_with_tools_block`] gives it,
-/// the merge it brings is played with it, and the answer names the request
-/// messages alone. The block moves no message of a template handed strings.
-/// Under a parts list it merges a leading developer or root message that no
-/// other message would merge, and the merge keeps the text of that message
-/// alone: the answer leaves its place out. A request that declares an empty
-/// tools list gets no block, and the caller does not ask this answer for it.
+/// [`ChatTemplateState::rendered_message_order`] for a request whose tools list holds a tool under
+/// a template that gets the block: the block is one more system message, at the place
+/// [`messages_with_tools_block`] gives it, the merge it brings is played with it, and the answer
+/// names the request messages alone. The block moves no message of a template handed strings. Under
+/// a parts list it merges a leading developer or root message that no other message would merge,
+/// and the merge keeps the text of that message alone: the answer leaves its place out. A request
+/// that declares an empty tools list gets no block, and the caller does not ask this answer for it.
 pub(super) fn rendered_message_order(
     template: &ChatTemplateState,
     roles: &[&str],
@@ -141,10 +132,9 @@ pub(super) fn rendered_message_order(
     (!order.iter().copied().eq(0..roles.len())).then_some(order)
 }
 
-/// The call format the block ends with, as the engines' tool templates spell
-/// it (the model card's prose differs in a blank line, the braces around
-/// `additional_tool_calls` and the final newline; the engines' servers are
-/// what the gateway's prompt is compared with).
+/// The call format the block ends with, as the engines' tool templates spell it (the model card's
+/// prose differs in a blank line, the braces around `additional_tool_calls` and the final
+/// newline; the gateway's prompt is compared with the engines' servers).
 const CALL_FORMAT: &str = "\nIMPORTANT: ALWAYS adhere to this exact format for tool use:\n\
 <｜tool▁calls▁begin｜><｜tool▁call▁begin｜>tool_call_name<｜tool▁sep｜>tool_call_arguments<｜tool▁call▁end｜>\
 {{additional_tool_calls}}<｜tool▁calls▁end｜>\n\nWhere:\n\n\
@@ -152,11 +142,10 @@ const CALL_FORMAT: &str = "\nIMPORTANT: ALWAYS adhere to this exact format for t
 - `tool_call_arguments` must be valid JSON that strictly follows the tool's Parameters Schema\n\
 - For multiple tool calls, chain them directly without separators or spaces\n";
 
-/// The block the engines' tool templates for the family write into the
-/// system prompt: the heading, each tool's name, its description when it has
-/// one and its parameters as Python's `json.dumps` spells them, then the call
-/// format. A tool without a function object renders nothing, as the
-/// templates' `tool.function` reads would.
+/// The block the engines' tool templates for the family write into the system prompt: the
+/// heading, each tool's name, its description when it has one and its parameters as Python's
+/// `json.dumps` spells them, then the call format. A tool without a function object renders
+/// nothing, as the templates' `tool.function` reads would.
 fn tools_block(tools: &[Value]) -> String {
     let mut block = String::from("## Tools\nYou have access to the following tools:\n");
     for function in tools.iter().filter_map(|tool| tool.get("function")) {
@@ -180,10 +169,9 @@ fn tools_block(tools: &[Value]) -> String {
 mod tests {
     use super::*;
 
-    /// The block the engines' tool chat template for the family renders for
-    /// this tool (jinja2 under transformers' settings, the `tojson` filter as
-    /// transformers defines it), read back between the system prompt and the
-    /// first user turn.
+    /// The block the engines' tool chat template for the family renders for this tool (jinja2
+    /// under transformers' settings, the `tojson` filter as transformers defines it), read back
+    /// between the system prompt and the first user turn.
     const WEATHER_BLOCK: &str = "## Tools\nYou have access to the following tools:\n\n\
 ### get_weather\nDescription: Get the current weather for a city\n\n\
 Parameters: {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \
@@ -303,13 +291,9 @@ Parameters: {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"strin
         assert_eq!(rewritten[4], messages[3]);
     }
 
-    /// Under a parts list the block merges a message the roles of the request
-    /// alone leave at its place: a leading developer or root message no other
-    /// message merges. The merge keeps the text of that message, so the answer
-    /// for a request with the block leaves its place out. For every
-    /// conversation of up to four system, user, developer and root messages,
-    /// on a template with and without the two branches, the prompt holds the
-    /// media of exactly the places that answer names, in its order.
+    /// Under a parts list, for every conversation of up to four system, user, developer and root
+    /// messages, the prompt holds the media of exactly the places `rendered_message_order` names
+    /// for a request with the block, in its order.
     #[test]
     fn the_answer_with_the_block_names_the_media_a_parts_template_holds() {
         const ROLES: [&str; 4] = ["system", "user", "developer", "root"];
@@ -377,17 +361,12 @@ Parameters: {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"strin
                 }
             }
         }
-        // The walk met the shape the roles alone do not show.
+        // The walk met a merge the roles alone do not show.
         assert!(left_out_by_the_block > 0);
     }
 
-    /// The block moves no message of a template handed one string a message:
-    /// it stands right behind the last system, developer or root message, so
-    /// a merge it brings keeps the order the roles of the request give. For
-    /// every conversation of up to four system, user, developer and root
-    /// messages, on a template with and without the two branches, the prompt
-    /// names the places in the order `rendered_message_order` answers for the
-    /// roles of the request alone.
+    /// Under string content, for every conversation of up to four system, user, developer and root
+    /// messages, the prompt names the places in the order the roles of the request alone give.
     #[test]
     fn the_block_moves_no_message_of_a_template_handed_strings() {
         const ROLES: [&str; 4] = ["system", "user", "developer", "root"];
@@ -428,8 +407,8 @@ Parameters: {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"strin
                         .filter_map(|rest| rest.split('#').next()?.parse().ok())
                         .collect();
                     let answered = state.rendered_message_order(&roles, true);
-                    // A merge the roles alone do not show: the front turn
-                    // holds a request message and the block.
+                    // A merge the roles alone do not show: the front turn holds a request
+                    // message and the block.
                     let front = prompt.split("</sys>").next().unwrap_or_default();
                     merged_with_the_block += usize::from(
                         answered.is_none()

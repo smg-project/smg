@@ -1,7 +1,6 @@
-//! A checkpoint whose template builds its control spellings: the source
-//! never spells a control token whole, it binds each to a name out of a
-//! constant of its own and writes the names. The tokens the template writes
-//! are controls; the same spellings typed into a request stay text.
+//! A checkpoint whose template builds its control spellings: the source never spells a control
+//! token whole, it binds each to a name out of a constant of its own and writes the names. The
+//! tokens the template writes are controls; the same spellings typed into a request stay text.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -85,8 +84,7 @@ fn checkpoint(dir: &Path, template: &str) -> HuggingFaceTokenizer {
     checkpoint_of(dir, TOKENIZER_JSON, template)
 }
 
-/// [`TOKENIZER_JSON`] with one more added token, `content`, that is not
-/// special.
+/// [`TOKENIZER_JSON`] with one more added token, `content`, that is not special.
 fn with_added_token(content: &str) -> String {
     let flags = r#""single_word": false, "lstrip": false, "rstrip": false, "normalized": false"#;
     let conversion = TOKENIZER_JSON
@@ -146,8 +144,7 @@ fn render_under(
     prompt(tok, &messages, params)
 }
 
-/// The prompt of `messages` under `params`, its ids, and whether it is
-/// encoded from its text.
+/// The prompt of `messages` under `params`, its ids, and whether it is encoded from its text.
 fn prompt(
     tok: &HuggingFaceTokenizer,
     messages: &[Value],
@@ -208,10 +205,9 @@ fn a_control_spelling_typed_in_two_parts_stays_text() {
     assert_eq!(ids, TYPED_AS_TEXT);
 }
 
-/// A typed added token that is not special and that the template writes
-/// nowhere as a control keeps its id, as the flat encode reads it: a request
-/// that types it alone is encoded from its text, and one that types a
-/// control spelling beside it by segments, the spelling as its characters.
+/// A typed added token that is not special and that the template writes nowhere as a control keeps
+/// its id, as the flat encode reads it: a request that types it alone is encoded from its text, one
+/// that types a control spelling beside it by segments, the spelling as its characters.
 #[test]
 fn a_typed_added_token_that_is_no_control_keeps_its_id() {
     let temp = TempDir::new().unwrap();
@@ -239,11 +235,10 @@ fn a_typed_added_token_that_is_no_control_keeps_its_id() {
     assert_eq!(ids, [2, 13, 19, 14, 3, 13, 14, 1]);
 }
 
-/// What keeps no id where a request types it: a token the vocabulary flags
-/// special, though the template never writes it; a token whose entry
-/// carries a flag, which the flat encode reads otherwise than alone and as
-/// it stands; and a control the template writes, though the vocabulary does
-/// not flag it special. Each is read by its characters.
+/// What keeps no id where a request types it: a token the vocabulary flags special, though the
+/// template never writes it; a token whose entry carries a flag, which the flat encode reads
+/// otherwise than alone and as it stands; and a control the template writes, though the vocabulary
+/// does not flag it special. Each is read by its characters.
 #[test]
 fn a_typed_added_token_that_is_special_flagged_or_written_stays_text() {
     let plain = with_added_token("<a>");
@@ -300,14 +295,12 @@ fn a_typed_added_token_is_text_under_a_renderer_with_its_own_encoder() {
     }
 }
 
-/// A pipeline that matches an added token after normalization reads as
-/// that token a text its normalizer turns into the spelling. Under it the
-/// template is left as it was: a prompt is encoded from its text, and such
-/// a text is the entry's token there, alone and beside a typed token, as
-/// the flat encode reads it. With no normalizer, or an empty sequence of
-/// them, the entry matches as it is spelled, and the template is marked;
-/// so is the template of a vocabulary whose entries all match as they are
-/// spelled, under any normalizer.
+/// A pipeline that matches an added token after normalization reads as that token a text its
+/// normalizer turns into the spelling. Under it the template is left as it was: a prompt is encoded
+/// from its text, and such a text is the entry's token there, alone and beside a typed token, as
+/// the flat encode reads it. With no normalizer, or an empty sequence of them, the entry matches as
+/// it is spelled, and the template is marked; so is the template of a vocabulary whose entries all
+/// match as they are spelled, under any normalizer.
 #[test]
 fn a_pipeline_that_matches_an_added_token_after_normalization_leaves_the_template_as_it_was() {
     let conversion = with_added_token("<a>")
@@ -354,10 +347,9 @@ fn a_pipeline_that_matches_an_added_token_after_normalization_leaves_the_templat
     assert_eq!(ids, [2, 13, 19, 14, 3, 13, 14, 1]);
 }
 
-/// Under a pipeline that lowercases, an added token matched after
-/// normalization and only as a whole word stands in the second of two
-/// pieces side by side (`TAG`) and not in the run (`xTAG`). The template is
-/// left as it is whatever it writes: that piece alone, the run, or neither.
+/// Under a pipeline that lowercases, an added token matched after normalization and only as a whole
+/// word stands in the second of two pieces side by side (`TAG`) and not in the run (`xTAG`). The
+/// template is left as it is whatever it writes: that piece alone, the run, or neither.
 #[test]
 fn a_whole_word_token_in_one_of_two_joined_pieces_leaves_the_template_as_it_was() {
     let conversion = with_added_token("<a>")
@@ -384,10 +376,9 @@ fn a_whole_word_token_in_one_of_two_joined_pieces_leaves_the_template_as_it_was(
     assert!(!marked("{{ ('x' ~ 'TAG')[1:] }}"));
 }
 
-/// An added token matched after normalization and only as a whole word
-/// ends a piece: the template is left as it is, whether that piece is the
-/// last, a run of two pieces stands before it, or a piece follows it. So
-/// is, under that pipeline, a template that writes no such piece.
+/// An added token matched after normalization and only as a whole word ends a piece: the template
+/// is left as it is, whether that piece is the last, a run of two pieces stands before it, or a
+/// piece follows it. So is, under that pipeline, a template that writes no such piece.
 #[test]
 fn a_whole_word_token_at_the_end_of_a_piece_leaves_the_template_as_it_was() {
     let conversion = with_a_whole_word_entry();
@@ -405,9 +396,8 @@ fn a_whole_word_token_at_the_end_of_a_piece_leaves_the_template_as_it_was() {
     assert!(!marked("", &[last, "{{ 'x' }}"].concat()));
 }
 
-/// [`TOKENIZER_JSON`] with `<a>` and one more added token, `tag`, special,
-/// matched after normalization and only as a whole word, under a
-/// normalizer that lowercases.
+/// [`TOKENIZER_JSON`] with `<a>` and one more added token, `tag`, special, matched after
+/// normalization and only as a whole word, under a normalizer that lowercases.
 fn with_a_whole_word_entry() -> String {
     let conversion = with_added_token("<a>")
         .replace(
@@ -424,11 +414,10 @@ fn with_a_whole_word_entry() -> String {
     conversion
 }
 
-/// Whether the loader marks [`builds`] with `written` behind it under the
-/// argument `tagged`, which no probe conversation passes, over
-/// `conversion`. A template that is left as it is reads what it writes
-/// there as the flat encode does: with the argument its prompt ends with
-/// `text`, is encoded from its text and holds the added token `id`.
+/// Whether the loader marks [`builds`] with `written` behind it under the argument `tagged`, which
+/// no probe conversation passes, over `conversion`. A template that is left as it is reads what it
+/// writes there as the flat encode does: with the argument its prompt ends with `text`, is encoded
+/// from its text and holds the added token `id`.
 fn marked_with_a_tagged_write(conversion: &str, written: &str, text: &str, id: u32) -> bool {
     let template = format!("{}{{% if tagged %}}{written}{{% endif %}}", builds());
     let temp = TempDir::new().unwrap();
@@ -448,13 +437,11 @@ fn marked_with_a_tagged_write(conversion: &str, written: &str, text: &str, id: u
     marked
 }
 
-/// Every piece a template writes is asked once more glued to the others,
-/// in the order of the source with nothing between. Two pieces, each in
-/// parentheses of its own, are no run, and they spell together a text an
-/// added token matches: the template is left as it is, and one whose
-/// pieces spell no token there is marked. Under a pipeline that matches
-/// the token after normalization the template is left as it is too, and
-/// the text its pieces spell is the entry's token.
+/// Every piece a template writes is asked once more glued to the others, in the order of the source
+/// with nothing between. Two pieces, each in parentheses of its own, are no run: if together they
+/// spell a text an added token matches, the template is left as it is; if they spell no token
+/// there, it is marked. Under a pipeline that matches the token after normalization it is left as
+/// it is too, and the text its pieces spell is the entry's token.
 #[test]
 fn a_token_two_pieces_spell_across_parentheses_leaves_the_template_as_it_was() {
     let as_spelled = with_added_token("<a>");
@@ -468,11 +455,9 @@ fn a_token_two_pieces_spell_across_parentheses_leaves_the_template_as_it_was() {
     assert!(!marked("{{ (' T') ~ ('AG ') }}", " TAG "));
 }
 
-/// A block tag stands between two pieces, and a render that takes the
-/// block writes the second right after the first: glued, they hold the
-/// token they spell together, and the template is left as it is. Under a
-/// pipeline that matches the token after normalization the template is
-/// left as it is too, and the text its pieces spell is the entry's token.
+/// A block tag stands between two pieces, and a render that takes the block writes the second right
+/// after the first: glued, they hold the token they spell together, and the template is left as it
+/// is, under a normalizing pipeline too.
 #[test]
 fn a_token_two_pieces_spell_across_a_block_tag_leaves_the_template_as_it_was() {
     let conversion = with_a_whole_word_entry();
@@ -486,11 +471,9 @@ fn a_token_two_pieces_spell_across_a_block_tag_leaves_the_template_as_it_was() {
     assert!(!marked("<{% if tagged %}a>{% endif %}", "<a>"));
 }
 
-/// An expression that comes out empty stands between two pieces, and the
-/// render writes the second right after the first: glued, they hold the
-/// token they spell together, and the template is left as it is. Under a
-/// pipeline that matches the token after normalization the template is
-/// left as it is too, and the text its pieces spell is the entry's token.
+/// An expression that comes out empty stands between two pieces, and the render writes the second
+/// right after the first: glued, they hold the token they spell together, and the template is left
+/// as it is, under a normalizing pipeline too.
 #[test]
 fn a_token_two_pieces_spell_around_an_empty_expression_leaves_the_template_as_it_was() {
     let as_spelled = with_added_token("<a>");
@@ -504,13 +487,11 @@ fn a_token_two_pieces_spell_around_an_empty_expression_leaves_the_template_as_it
     assert!(!marked(" T{{ note }}AG ", " TAG "));
 }
 
-/// A render writes the pieces of a template in an order of its own: it
-/// leaves a piece out, takes one arm of a branch and not the other, writes
-/// the body of a loop again, or writes a macro's text where the macro is
-/// called. Two pieces that stand apart in the source then spell together,
-/// with whole pieces between them or none, a text an added token matches,
-/// and the template is left as it is: the token it writes there is read as
-/// the flat encode reads it, whether its entry is special or not. A
+/// A render writes the pieces of a template in an order of its own: it leaves a piece out, takes
+/// one arm of a branch and not the other, writes the body of a loop again, or writes a macro's text
+/// where the macro is called. Two pieces that stand apart in the source then spell together, with
+/// whole pieces between them or none, a text an added token matches, and the template is left as it
+/// is: the token it writes there is read as the flat encode reads it, special entry or not. A
 /// template whose pieces spell no token in any order is marked.
 #[test]
 fn a_token_pieces_spell_in_an_order_of_the_render_leaves_the_template_as_it_was() {
@@ -526,8 +507,7 @@ fn a_token_pieces_spell_in_an_order_of_the_render_leaves_the_template_as_it_was(
         // A piece between the two is left out.
         assert!(marked("<{% if extra %}x{% endif %}b>", "<b>"));
         assert!(!marked("<{% if extra %}x{% endif %}a>", "<a>"));
-        // One arm of a branch is taken, and the piece of the other is not
-        // written.
+        // One arm of a branch is taken, and the piece of the other is not written.
         assert!(!marked(
             "{% if not extra %}<{% else %}x{% endif %}a>",
             "<a>"
@@ -548,11 +528,10 @@ fn a_token_pieces_spell_in_an_order_of_the_render_leaves_the_template_as_it_was(
     }
 }
 
-/// Under a normalizer that lowercases, an added token is matched after
-/// normalization. A template that writes two pieces around a branch a
-/// request leaves out is left as it is: with the argument its prompt is
-/// encoded from its text, and the text the pieces write there, which the
-/// normalizer turns into the entry's spelling, is the entry's token.
+/// Under a normalizer that lowercases, an added token is matched after normalization. A template
+/// that writes two pieces around a branch a request leaves out is left as it is: with the argument
+/// its prompt is encoded from its text, and the text the pieces write there, which the normalizer
+/// turns into the entry's spelling, is the entry's token.
 #[test]
 fn pieces_around_a_branch_under_a_normalizer_that_lowercases_leave_the_template_as_it_was() {
     let conversion = with_a_normalized_entry().replace(
@@ -568,10 +547,9 @@ fn pieces_around_a_branch_under_a_normalizer_that_lowercases_leave_the_template_
     ));
 }
 
-/// The same under a pipeline that matches the added token after
-/// normalization and only as a whole word: the pieces stand around a
-/// branch a request leaves out, the template is left as it is, and the
-/// word they write there is the entry's token.
+/// The same under a pipeline that matches the added token after normalization and only as a whole
+/// word: the pieces stand around a branch a request leaves out, the template is left as it is, and
+/// the word they write there is the entry's token.
 #[test]
 fn pieces_of_a_whole_word_around_a_branch_leave_the_template_as_it_was() {
     let conversion = with_a_whole_word_entry();
@@ -583,12 +561,11 @@ fn pieces_of_a_whole_word_around_a_branch_leave_the_template_as_it_was() {
     ));
 }
 
-/// Under a normalizer that strips the edges of a text, an added token
-/// whose spelling begins with a blank is matched after normalization. A
-/// template is left as it is under it, whether it writes such a text or
-/// not. One that writes, behind a block tag, a text the normalizer turns
-/// into that spelling: with the argument its prompt is encoded from its
-/// text, and the text is the entry's token.
+/// Under a normalizer that strips the edges of a text, an added token whose spelling begins with a
+/// blank is matched after normalization. A template is left as it is under it, whether it writes
+/// such a text or not. One that writes, behind a block tag, a text the normalizer turns into that
+/// spelling: with the argument its prompt is encoded from its text, and the text is the entry's
+/// token.
 #[test]
 fn a_token_with_a_blank_edge_under_a_normalizer_that_strips_leaves_the_template_as_it_was() {
     let conversion = with_added_token("<a>")
@@ -642,12 +619,10 @@ fn a_replaced_template_that_writes_a_kept_token_reads_the_typed_one_as_text() {
     assert_eq!(ids, [2, 13, 16, 13, 10, 11, 18, 14, 3, 13, 14, 1, 19]);
 }
 
-/// The rule on a pipeline that matches an added token after normalization
-/// stands above the choice of encoder. On a byte-level file that the direct
-/// encoder takes, under NFC, the template is left as it was: a prompt is
-/// encoded from its text, and a text that only the normalizer makes an
-/// entry's spelling is the entry's token there, typed into a message or
-/// written by the template itself.
+/// The rule on a pipeline that matches an added token after normalization stands above the choice
+/// of encoder: on a byte-level file that the direct encoder takes, under NFC, the template is left
+/// as it was, a prompt is encoded from its text, and a text that only the normalizer makes an
+/// entry's spelling is the entry's token, typed or written by the template.
 #[cfg(not(feature = "tokenizers-v1"))]
 #[test]
 fn a_normalizing_pipeline_leaves_the_template_as_it_was_on_the_direct_encoder() {
@@ -698,12 +673,10 @@ fn a_normalizing_pipeline_leaves_the_template_as_it_was_on_the_direct_encoder() 
     // `e` and a combining acute: NFC makes the two the entry's letter.
     let (_, ids, from_text) = render(&tok, json!("a<e\u{301}>b"));
     assert!(from_text);
-    // The opening control, `a`, the entry, `b`, the closing control, `ab`
-    // and the end token.
+    // The opening control, `a`, the entry, `b`, the closing control, `ab` and the end token.
     assert_eq!(ids.len(), 8);
     assert_eq!(ids[2], entry);
-    // The same text written by the template itself: the flat encode reads
-    // the entry there too.
+    // The same text written by the template itself: the flat encode reads the entry there too.
     let writes_it = template(
         CONSTANTS,
         "{{ open }}",
@@ -770,17 +743,15 @@ fn a_template_that_spells_a_control_whole_is_left_as_it_was() {
     }
 }
 
-/// [`CONSTANTS`] with the closing token spelled whole in a statement of its
-/// own.
+/// [`CONSTANTS`] with the closing token spelled whole in a statement of its own.
 const CLOSE_SPELLED: &str = "{% set suffix = ':x' %}{% set open = '[INST{}]'.format(suffix) %}\
     {% set close = '[/INST:x]' %}{% set end = '</s{}>'.format(suffix) %}";
 
 #[test]
 fn a_control_spelled_whole_in_its_own_statement_is_bound_beside_built_ones() {
-    // One statement spells its control whole in a literal of its own, the
-    // others build theirs, and the template writes each by its name, alone
-    // or in a join. The template writes that literal only as the value of
-    // its statement: the spelled control is bound like the built ones.
+    // One statement spells its control whole in a literal of its own, the others build theirs, and
+    // the template writes each by its name, alone or in a join. The template writes that literal
+    // only as the value of its statement: the spelled control is bound like the built ones.
     let named = template(CLOSE_SPELLED, "{{ open }}", "{{ close }}", "{{ end }}");
     let joined = shaped(
         "{% set shut = '[/INST:x]' %}",
@@ -804,13 +775,11 @@ fn a_control_spelled_whole_in_its_own_statement_is_bound_beside_built_ones() {
 
 #[test]
 fn a_spelled_control_is_bound_where_its_name_is_only_written() {
-    // The name of a statement that spells its control whole is watched like
-    // the name of a built value: a search, a comparison, a filter, a
-    // subscript or a loop over it, wherever it stands, leaves the template
-    // as it was. So does the same spelling written whole anywhere else, in
-    // another literal or in the template's text, and so does its name
-    // written where a built value is also made from it: the first read of
-    // the syntax takes it for a part of that value.
+    // The name of a statement that spells its control whole is watched like the name of a built
+    // value: a search, a comparison, a filter, a subscript or a loop over it, wherever it stands,
+    // leaves the template as it was. So does the same spelling written whole anywhere else, in
+    // another literal or in the template's text, and so does its name written where a built value
+    // is also made from it: the first read of the syntax takes it for a part of that value.
     let spelled = "{% set shut = '[/INST:x]' %}";
     let on = switched_on(&[
         (
@@ -857,9 +826,8 @@ fn a_spelled_control_is_bound_where_its_name_is_only_written() {
 
 #[test]
 fn a_spelled_control_is_bound_in_a_template_that_builds_a_value() {
-    // Every control spelled whole in a statement of its own and written by
-    // its name: no statement builds a value, so the load reads no statement
-    // of this template, and it is left as it was.
+    // Every control spelled whole in a statement of its own and written by its name: no statement
+    // builds a value, so the load reads no statement of this template, and it is left as it was.
     let constants =
         "{% set open = '[INST:x]' %}{% set close = '[/INST:x]' %}{% set end = '</s:x>' %}";
     let temp = TempDir::new().unwrap();
@@ -874,14 +842,12 @@ fn a_spelled_control_is_bound_in_a_template_that_builds_a_value() {
 
 #[test]
 fn a_control_that_a_longer_added_token_holds_leaves_the_template_as_it_was() {
-    // The flat encode takes the added tokens leftmost and longest. Where the
-    // text beside a control the template writes completes a longer added
-    // token, that token is read; between marks the control would be. So a
-    // token that begins with one of the template's controls and goes on,
-    // that ends with one, that holds one, or that ends inside one leaves the
-    // template as it was, and no matcher is built to tell: the prompt reads
-    // as the flat encode reads it, the longer token (19) where the text
-    // completes it.
+    // The flat encode takes the added tokens leftmost and longest. Where the text beside a control
+    // the template writes completes a longer added token, that token is read; between marks the
+    // control would be. So a token that begins with one of the template's controls and goes on,
+    // that ends with one, that holds one, or that ends inside one leaves the template as it was,
+    // and no matcher is built to tell: the prompt reads as the flat encode reads it, the longer
+    // token (19) where the text completes it.
     for (content, flat) in [
         ("[/INST:x]a", vec![2, 13, 3, 14, 19, 14, 1]),
         ("b[/INST:x]", vec![2, 13, 3, 19, 13, 14, 1]),
@@ -897,9 +863,8 @@ fn a_control_that_a_longer_added_token_holds_leaves_the_template_as_it_was() {
         assert!(from_text, "{content}");
         assert_eq!(ids, flat, "{content}");
     }
-    // A token that stands inside a control, that is its beginning, or that
-    // begins inside it never takes its place: the control starts first, or
-    // is the longer. Those templates are marked.
+    // A token that stands inside a control, that is its beginning, or that begins inside it never
+    // takes its place: the control starts first, or is the longer. Those templates are marked.
     for content in ["T:x", "[/INST:", ":x]a"] {
         let temp = TempDir::new().unwrap();
         let tok = checkpoint_of(temp.path(), &with_added_token(content), &builds());
@@ -926,11 +891,10 @@ fn a_control_that_a_longer_added_token_holds_leaves_the_template_as_it_was() {
 
 #[test]
 fn a_control_whose_entry_carries_a_flag_leaves_the_template_as_it_was() {
-    // The closing token takes the whitespace behind it or before it, matches
-    // only as a whole word, or is matched after normalization: the flat
-    // encode reads more than its characters there, or none of them, or
-    // reads it in a later pass, and between marks it would be read as
-    // itself. The template is left as it was.
+    // The closing token takes the whitespace behind it or before it, matches only as a whole word,
+    // or is matched after normalization: the flat encode reads more than its characters there, or
+    // none of them, or reads it in a later pass, and between marks it would be read as itself. The
+    // template is left as it was.
     for flag in ["rstrip", "lstrip", "single_word", "normalized"] {
         let temp = TempDir::new().unwrap();
         let conversion = with_flag(TOKENIZER_JSON, "[/INST:x]", flag);
@@ -946,11 +910,10 @@ fn a_control_whose_entry_carries_a_flag_leaves_the_template_as_it_was() {
 
 #[test]
 fn a_control_matched_after_a_lowering_normalizer_leaves_the_template_as_it_was() {
-    // The file lowers the text, and the opening token is matched after
-    // normalization: the flat encode reads it wherever the lowered text
-    // holds its lowered spelling, and between marks only the spelling as it
-    // stands would be read. The template is left as it was, and the prompt
-    // reads as the flat encode reads it.
+    // The file lowers the text, and the opening token is matched after normalization: the flat
+    // encode reads it wherever the lowered text holds its lowered spelling, and between marks only
+    // the spelling as it stands would be read. The template is left as it was, and the prompt reads
+    // as the flat encode reads it.
     let lowers = TOKENIZER_JSON.replace(
         r#""normalizer": null"#,
         r#""normalizer": {"type": "Lowercase"}"#,
@@ -969,12 +932,11 @@ fn a_control_matched_after_a_lowering_normalizer_leaves_the_template_as_it_was()
 
 #[test]
 fn a_token_that_begins_inside_a_normalized_control_leaves_the_template_as_it_was() {
-    // The closing token is matched after normalization, and an added token
-    // that is matched as it stands begins inside it. The flat encode takes
-    // the tokens matched as they stand first, so where the text behind the
-    // closing token completes that one (19), it is read; between marks the
-    // closing token would be. The template is left as it was, and what it
-    // writes reads the same whatever the request holds.
+    // The closing token is matched after normalization, and an added token that is matched as it
+    // stands begins inside it. The flat encode takes the tokens matched as they stand first, so
+    // where the text behind the closing token completes that one (19), it is read; between marks
+    // the closing token would be. The template is left as it was, and what it writes reads the same
+    // whatever the request holds.
     let conversion = with_flag(&with_added_token("x]b"), "[/INST:x]", "normalized");
     let source = format!(
         "{}{{% if flat %}}{{{{ close ~ 'b' }}}}{{% endif %}}",
@@ -998,10 +960,9 @@ fn a_token_that_begins_inside_a_normalized_control_leaves_the_template_as_it_was
 
 #[test]
 fn a_control_spelled_in_a_comment_is_nothing_the_template_writes() {
-    // A comment names a control: at the top, in the loop's body, beside a
-    // second name for that control. Or the pattern of a value that is built
-    // holds one whole. The template writes none of these, so it is marked
-    // all the same. A string literal outside the statements that build is a
+    // A comment names a control: at the top, in the loop's body, beside a second name for that
+    // control. Or the pattern of a value that is built holds one whole. The template writes none of
+    // these, so it is marked all the same. A string literal outside the statements that build is a
     // write, whatever reads it: such a template is left as it was.
     for (at_top, in_loop, marked) in [
         ("{# the closing token is [/INST:x] #}", "", true),
@@ -1032,10 +993,9 @@ fn a_control_spelled_in_a_comment_is_nothing_the_template_writes() {
 
 #[test]
 fn a_control_that_begins_with_another_added_token_is_marked() {
-    // Of two added tokens that begin at one place the flat encode takes the
-    // longer, so a token that is the beginning of a control the template
-    // writes never takes its place. The template is marked, and the control
-    // reads as itself from the text of a request that types no spelling and
+    // Of two added tokens that begin at one place the flat encode takes the longer, so a token that
+    // is the beginning of a control the template writes never takes its place. The template is
+    // marked, and the control reads as itself from the text of a request that types no spelling and
     // between the marks of one that does, on every load of the same files.
     for content in ["[/INST:", "</s:"] {
         let temp = TempDir::new().unwrap();
@@ -1055,10 +1015,9 @@ fn a_control_that_begins_with_another_added_token_is_marked() {
 
 #[test]
 fn an_added_token_in_the_pattern_of_a_built_control_is_nothing_the_template_writes() {
-    // `/INST` is an added token of its own, and the pattern the closing
-    // token is built from holds it whole. The template writes the closing
-    // token there and never that one: it is marked, and a prompt reads as
-    // the flat encode reads it, which takes the token that starts first.
+    // `/INST` is an added token of its own, and the pattern the closing token is built from holds
+    // it whole. The template writes the closing token there and never that one: it is marked, and a
+    // prompt reads as the flat encode reads it, which takes the token that starts first.
     let conversion = with_added_token("/INST");
     let temp = TempDir::new().unwrap();
     let tok = checkpoint_of(temp.path(), &conversion, &builds());
@@ -1148,10 +1107,9 @@ fn a_named_pair_of_templates_is_marked_together_or_not_at_all() {
     );
 }
 
-/// A control that only the second template of a named pair builds is read
-/// against the vocabulary with the default template's: where a longer added
-/// token begins with it, neither template is marked and no matcher is
-/// built; without that token both are marked.
+/// A control that only the second template of a named pair builds is read against the vocabulary
+/// with the default template's: where a longer added token begins with it, neither template is
+/// marked and no matcher is built; without that token both are marked.
 #[test]
 fn a_control_of_a_second_named_template_is_read_against_the_vocabulary() {
     let tool_use =
@@ -1201,8 +1159,7 @@ fn a_control_built_in_place_without_the_generation_prompt_leaves_the_template_as
 #[test]
 fn a_control_built_in_place_under_the_thinking_switch_leaves_the_template_as_it_was() {
     let temp = TempDir::new().unwrap();
-    // Written only with thinking switched off, a value the gateway passes
-    // by itself.
+    // Written only with thinking switched off, a value the gateway passes by itself.
     let in_place = builds()
         + &CLOSE_IN_PLACE.replace(
             "CONDITION",
@@ -1221,10 +1178,9 @@ fn a_control_built_in_place_under_the_thinking_switch_leaves_the_template_as_it_
 
 #[test]
 fn a_template_that_searches_request_text_for_a_constant_is_left_as_it_was() {
-    // What a template does with a message that replays its own markup: cut
-    // it at a spelling, drop the spelling, test for it. Between marks the
-    // constant would no longer be found in the text a request sends, and the
-    // prompt would keep what the template drops. Each search with what it
+    // What a template does with a message that replays its own markup: cut it at a spelling, drop
+    // the spelling, test for it. Between marks the constant would no longer be found in the text a
+    // request sends, and the prompt would keep what the template drops. Each search with what it
     // leaves of a history message `a[/INST:x]b`.
     for (search, left) in [
         ("message['content'].split(close)[-1]", "b"),
@@ -1289,8 +1245,7 @@ fn a_processor_s_template_is_marked_with_the_default_one_or_not_at_all() {
                 PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
             }
         };
-        // Without tools the processor's template renders, with tools the
-        // default one.
+        // Without tools the processor's template renders, with tools the default one.
         (ids(ChatTemplateParams::default()), ids(with_tools))
     };
     // `[INST:x]a[/INST:x]b[/INST:x]`, through either template.
@@ -1311,10 +1266,9 @@ fn a_processor_s_template_is_marked_with_the_default_one_or_not_at_all() {
 #[test]
 fn a_constant_that_holds_another_control_under_a_request_argument_is_marked() {
     let temp = TempDir::new().unwrap();
-    // `close` is bound to the end token when a request passes `flat`, an
-    // argument the load never passes, and no other name holds that token:
-    // the template writes a value the load never saw as a control too. Both
-    // values are built from the template's own text.
+    // `close` is bound to the end token when a request passes `flat`, an argument the load never
+    // passes, and no other name holds that token: the template writes a value the load never saw as
+    // a control too. Both values are built from the template's own text.
     let constants = "{% set suffix = ':x' %}{% set open = '[INST{}]'.format(suffix) %}\
         {% if flat %}{% set close = '</s{}>'.format(suffix) %}{% else %}\
         {% set close = '[/INST{}]'.format(suffix) %}{% endif %}";
@@ -1334,14 +1288,12 @@ fn a_constant_that_holds_another_control_under_a_request_argument_is_marked() {
 
 #[test]
 fn a_constant_bound_from_a_request_argument_leaves_the_template_as_it_was() {
-    // A spelling a request supplies must not become a control token through
-    // the marks, and the template that takes one keeps writing it as it did:
-    // a name that may take a request argument is no constant. The argument
-    // may be read in the binding itself, through another name, through a
-    // name that is bound only when the request left it out, through a name a
-    // block, a `set` of several names or a `set` inside a `filter` block
-    // binds again, through a name bound again inside the body of a block
-    // `set` or in the `else` of a loop, or by a second binding of the
+    // A spelling a request supplies must not become a control token through the marks, and the
+    // template that takes one keeps writing it as it did: a name that may take a request argument
+    // is no constant. The argument may be read in the binding itself, through another name, through
+    // a name that is bound only when the request left it out, through a name a block, a `set` of
+    // several names or a `set` inside a `filter` block binds again, through a name bound again
+    // inside the body of a block `set` or in the `else` of a loop, or by a second binding of the
     // constant's own name: a `set` under a request argument, a macro.
     let direct = "{% set suffix = ':x' %}{% set open = '[INST{}]'.format(suffix) %}\
         {% set close = custom if custom is defined else '[/INST{}]'.format(suffix) %}";
@@ -1379,9 +1331,8 @@ fn a_constant_bound_from_a_request_argument_leaves_the_template_as_it_was() {
         assert_eq!(ids, [2, 13, 3, 14, 3, 13, 14, 3], "{constants}");
     }
 
-    // The body of a block `set` and the `else` of a loop without an item
-    // share the top level's names: the suffix a request passes there is the
-    // one the constants are built from.
+    // The body of a block `set` and the `else` of a loop without an item share the top level's
+    // names: the suffix a request passes there is the one the constants are built from.
     for constants in [nested, unlooped] {
         let temp = TempDir::new().unwrap();
         let takes = template(constants, "{{ open }}", "{{ close }}", "{{ close }}");
@@ -1414,9 +1365,8 @@ fn a_constant_bound_from_a_request_argument_leaves_the_template_as_it_was() {
 
 #[test]
 fn a_constant_passed_to_a_format_leaves_the_template_as_it_was() {
-    // A `format` may write its arguments or build a text the template
-    // compares, and nothing tells the two apart: compared, a marked constant
-    // would no longer equal the text a request sends.
+    // A `format` may write its arguments or build a text the template compares, and nothing tells
+    // the two apart: compared, a marked constant would no longer equal the text a request sends.
     let compares = "'' if message['content'] == '{}'.format(close) else message['content']";
     let temp = TempDir::new().unwrap();
     let searches = format!("{CONSTANTS}{}", SEARCHES.replace("SEARCH", compares));
@@ -1467,9 +1417,8 @@ fn a_template_that_refuses_a_typed_spelling_is_left_as_it_was() {
 #[test]
 fn a_name_bound_inside_a_block_is_the_block_s_own() {
     let temp = TempDir::new().unwrap();
-    // A `block` runs among names of its own, as a loop's body does: the
-    // `set` inside binds nothing the statements after it read, so the
-    // constant of the same name keeps its one value.
+    // A `block` runs among names of its own, as a loop's body does: the `set` inside binds nothing
+    // the statements after it read, so the constant of the same name keeps its one value.
     let scoped = format!(
         "{CONSTANTS}{{% block note %}}{{% set close = custom %}}{{% endblock %}}{}",
         SEARCHES.replace("SEARCH", "message['content']")
@@ -1489,9 +1438,8 @@ fn a_name_bound_inside_a_block_is_the_block_s_own() {
 #[test]
 fn a_template_that_takes_a_history_only_with_a_spelling_in_it_is_left_as_it_was() {
     let temp = TempDir::new().unwrap();
-    // Any message but the user's is refused unless it holds the closing
-    // spelling: the refusal looks for a constant in request text. Marked,
-    // the template would refuse the history it takes.
+    // Any message but the user's is refused unless it holds the closing spelling: the refusal looks
+    // for a constant in request text. Marked, the template would refuse the history it takes.
     let requires = "{% for message in messages %}{% if message['role'] != 'user' \
         and close not in message['content'] %}{{ raise_exception('no closing spelling') }}\
         {% endif %}{% endfor %}";
@@ -1513,9 +1461,8 @@ fn a_template_that_takes_a_history_only_with_a_spelling_in_it_is_left_as_it_was(
 #[test]
 fn a_template_whose_refusal_the_marks_would_lift_is_left_as_it_was() {
     let temp = TempDir::new().unwrap();
-    // A second message is refused while the opening constant has its own
-    // length: between marks it is longer, and the marked template would
-    // render the conversations this one refuses.
+    // A second message is refused while the opening constant has its own length: between marks it
+    // is longer, and the marked template would render the conversations this one refuses.
     let one_turn = "{% if messages | length > 1 and open | length == 8 %}\
         {{ raise_exception('one turn only') }}{% endif %}";
     let guarded = format!(
@@ -1551,9 +1498,8 @@ fn a_constant_drawn_by_a_filter_leaves_the_template_as_it_was() {
     let (_, ids, from_text) = render(&tok, json!("a[/INST:x]b"));
     assert!(from_text);
     assert_eq!(ids, [2, 13, 3, 14, 3, 13, 14, 3]);
-    // Each render draws by the seed its request passes: both tokens come.
-    // The seeds are spread over the whole range (the generator draws the
-    // first item from a small one).
+    // Each render draws by the seed its request passes: both tokens come. The seeds are spread over
+    // the whole range (the generator draws the first item from a small one).
     let drawn: HashSet<String> = (1..=32u64)
         .map(|seed| {
             let kwargs = HashMap::from([
@@ -1576,13 +1522,11 @@ fn a_constant_drawn_by_a_filter_leaves_the_template_as_it_was() {
 
 #[test]
 fn a_control_the_load_cannot_write_as_a_literal_leaves_the_template_as_it_was() {
-    // A statement may bind a control spelling in a way the load computes
-    // and cannot keep: a filter takes part in it, it reads a name bound
-    // under a condition, or a request argument may bind its name again.
-    // Written only under `flat`, an argument no probe conversation passes,
-    // that control would leave the marked template without marks and be
-    // read as text. The template stays as it was instead, and the control
-    // it writes under `flat` is the token it always was.
+    // A statement may bind a control spelling in a way the load computes and cannot keep: a filter
+    // takes part in it, it reads a name bound under a condition, or a request argument may bind its
+    // name again. Written only under `flat`, an argument no probe conversation passes, that control
+    // would leave the marked template without marks and be read as text. The template stays as it
+    // was instead, and the control it writes under `flat` is the token it always was.
     let filtered = "{% if flat %}{% set extra = ('[/INST' ~ suffix ~ ']') | trim %}\
         {{ extra }}{% endif %}";
     let chained = "{% if flat %}{% set part = '[/INST' %}{% set extra = part ~ suffix ~ ']' %}\
@@ -1606,10 +1550,9 @@ fn a_control_the_load_cannot_write_as_a_literal_leaves_the_template_as_it_was() 
         assert_eq!(ids, [2, 13, 14, 3, 13, 14, 1, 3], "{tail}");
     }
 
-    // A filter over the template's own constants gives a value the load
-    // reads once, and nothing in the syntax says that every render gives
-    // the same: the statement leaves the template as it was, whatever the
-    // one value is.
+    // A filter over the template's own constants gives a value the load reads once, and nothing in
+    // the syntax says that every render gives the same: the statement leaves the template as it
+    // was, whatever the one value is.
     let temp = TempDir::new().unwrap();
     let counts = format!("{}{{% set width = suffix | length %}}", builds());
     let tok = checkpoint(temp.path(), &counts);
@@ -1649,9 +1592,8 @@ fn a_conversation_the_template_refuses_is_not_judged_but_the_bare_turn_is() {
     let tok = checkpoint(temp.path(), &(no_system.to_owned() + &builds()));
     assert_eq!(render(&tok, json!("a[/INST:x]b")).1, TYPED_AS_TEXT);
 
-    // Refuses a conversation that does not open with a system message, the
-    // bare turn among them: nothing says what the template writes, and it
-    // stays as it was.
+    // Refuses a conversation that does not open with a system message, the bare turn among them:
+    // nothing says what the template writes, and it stays as it was.
     let temp = TempDir::new().unwrap();
     let system_first = "{% if messages[0]['role'] != 'system' %}\
         {{ raise_exception('a system message first') }}{% endif %}";
@@ -1673,8 +1615,7 @@ const SHAPED: &str = "AT_TOP{% for message in messages %}IN_LOOP\
     {% if message['role'] == 'user' %}USER{% else %}{{ message['content'] }}{{ end }}\
     {% endif %}{% endfor %}";
 
-/// A user message between the opening and the closing token, each written by
-/// its name alone.
+/// A user message between the opening and the closing token, each written by its name alone.
 const WRITTEN: &str = "{{ open }}{{ message['content'] }}{{ close }}";
 
 /// [`CONSTANTS`] and [`SHAPED`] with its three places filled.
@@ -1686,14 +1627,12 @@ fn shaped(at_top: &str, in_loop: &str, user: &str) -> String {
     format!("{CONSTANTS}{body}")
 }
 
-/// The names of those `shapes` whose template is switched on. A shape is its
-/// name and three pieces of a template that writes its constants by their
-/// names ([`shaped`], [`WRITTEN`]): one behind the constants, one in the
-/// loop's body, and one behind the messages that runs only under `flat`. No
-/// conversation of the load's check passes `flat`, so only the syntax tells
-/// what the template does under it. A template left as it was encodes its
-/// prompt from its text, a typed spelling as the control, with the argument
-/// and without.
+/// The names of those `shapes` whose template is switched on. A shape is its name and three pieces
+/// of a template that writes its constants by their names ([`shaped`], [`WRITTEN`]): one behind the
+/// constants, one in the loop's body, and one behind the messages that runs only under `flat`. No
+/// conversation of the load's check passes `flat`, so only the syntax tells what the template does
+/// under it. A template left as it was encodes its prompt from its text, a typed spelling as the
+/// control, with the argument and without.
 fn switched_on<'a>(shapes: &[(&'a str, &str, &str, &str)]) -> Vec<&'a str> {
     let kwargs = HashMap::from([("flat".to_owned(), json!(true))]);
     let mut on = Vec::new();
@@ -1991,11 +1930,10 @@ fn a_search_only_another_spelling_opens_leaves_the_template_as_it_was() {
 
 #[test]
 fn a_part_of_a_constant_read_elsewhere_leaves_the_template_as_it_was() {
-    // `suffix` is what the constants are built from. Read anywhere but in
-    // the top-level statements the load computes, it may build a control
-    // the load never saw: in a statement that also reads a request
-    // argument, where a value is written, in a loop's body, beside literal
-    // text, under another name.
+    // `suffix` is what the constants are built from. Read anywhere but in the top-level statements
+    // the load computes, it may build a control the load never saw: in a statement that also reads
+    // a request argument, where a value is written, in a loop's body, beside literal text, under
+    // another name.
     let on = switched_on(&[
         (
             "a statement that reads a request argument",
@@ -2063,11 +2001,10 @@ fn a_value_the_load_cannot_know_leaves_the_template_as_it_was() {
 
 #[test]
 fn a_built_piece_of_a_control_leaves_the_template_as_it_was() {
-    // A top-level statement builds a value that is only a piece of the
-    // closing token. No mark stands around a piece, and the template
-    // completes the token where it writes the piece: behind the messages,
-    // under `flat`. Each shape with the token's head as the piece, then
-    // turned, with its tail.
+    // A top-level statement builds a value that is only a piece of the closing token. No mark
+    // stands around a piece, and the template completes the token where it writes the piece: behind
+    // the messages, under `flat`. Each shape with the token's head as the piece, then turned, with
+    // its tail.
     let shapes = [
         (
             "a piece and a literal joined",
@@ -2157,14 +2094,12 @@ fn a_built_piece_of_a_control_leaves_the_template_as_it_was() {
 
 #[test]
 fn a_built_value_that_is_no_control_leaves_the_template_as_it_was() {
-    // The load does not ask what a built value could be a piece of: a
-    // top-level statement that builds anything but the empty string, one
-    // control, or a string with a control at each end leaves the template
-    // as it was. Text that no control holds, blanks, a control built in two
-    // steps, also under one name. A value that is no string, which a join
-    // would still write: a sum, a negative number, a truth value, none, a
-    // list and a map, even an empty one. And a literal whose escape the
-    // source does not hold as a character, which the load takes for built.
+    // The load does not ask what a built value could be a piece of: a top-level statement that
+    // builds anything but the empty string, one control, or a string with a control at each end
+    // leaves the template as it was. Text that no control holds, blanks, a control built in two
+    // steps, also under one name. A value that is no string, which a join would still write: a sum,
+    // a negative number, a truth value, none, a list and a map, even an empty one. And a literal
+    // whose escape the source does not hold as a character, which the load takes for built.
     let on = switched_on(&[
         (
             "text no control holds",
@@ -2204,11 +2139,10 @@ fn a_built_value_that_is_no_control_leaves_the_template_as_it_was() {
 
 #[test]
 fn a_built_value_that_holds_several_controls_is_marked_around_each() {
-    // One name for several controls, side by side or with text between
-    // them. The value begins with a control and ends with one, so nothing
-    // written beside it completes a control, and the marks stand around
-    // each: the typed spelling stays text, and what stands between two
-    // controls is encoded as the text it is.
+    // One name for several controls, side by side or with text between them. The value begins with
+    // a control and ends with one, so nothing written beside it completes a control, and the marks
+    // stand around each: the typed spelling stays text, and what stands between two controls is
+    // encoded as the text it is.
     for (name, at_top, value, ids) in [
         (
             "two controls side by side",
@@ -2262,12 +2196,10 @@ fn a_built_value_that_holds_several_controls_is_marked_around_each() {
 
 #[test]
 fn a_built_value_is_bound_from_its_first_control_to_its_last() {
-    // A built value takes the marks only when it begins with a control and
-    // ends with one. Text at an edge may be a piece of a control, which the
-    // template would complete where it writes the value: text behind one
-    // control or before it, behind two or before two, the head of a control
-    // behind a whole one. And a line break between two controls, which no
-    // plain literal holds.
+    // A built value takes the marks only when it begins with a control and ends with one. Text at
+    // an edge may be a piece of a control, which the template would complete where it writes the
+    // value: text behind one control or before it, behind two or before two, the head of a control
+    // behind a whole one. And a line break between two controls, which no plain literal holds.
     let on = switched_on(&[
         (
             "text behind a control",
@@ -2311,11 +2243,9 @@ fn a_built_value_is_bound_from_its_first_control_to_its_last() {
 
 #[test]
 fn the_matcher_is_made_for_a_built_value_a_literal_holds() {
-    // A default prompt with a line break in it is a value the load takes
-    // for built, and it is no control. No plain literal holds it, so it
-    // could take no marks: the template is left as it was before the
-    // matcher over the added tokens is asked for. So is a value that is no
-    // string.
+    // A default prompt with a line break in it is a value the load takes for built, and it is no
+    // control. No plain literal holds it, so it could take no marks: the template is left as it was
+    // before the matcher over the added tokens is asked for. So is a value that is no string.
     for at_top in ["{% set note = 'ab\\nab' %}", "{% set held = ['a'] %}"] {
         let temp = TempDir::new().unwrap();
         let tok = checkpoint(temp.path(), &shaped(at_top, "", WRITTEN));
@@ -2326,10 +2256,9 @@ fn the_matcher_is_made_for_a_built_value_a_literal_holds() {
 
 #[test]
 fn every_control_of_a_built_value_is_read_against_the_vocabulary() {
-    // A value of two controls, the second an added token that no other
-    // statement binds. The marks stand around both. Where that token's
-    // entry takes the whitespace behind it, the flat encode may read it
-    // otherwise than as it stands, and the template is left as it was.
+    // A value of two controls, the second an added token that no other statement binds. The marks
+    // stand around both. Where that token's entry takes the whitespace behind it, the flat encode
+    // may read it otherwise than as it stands, and the template is left as it was.
     let user = "{{ open }}{{ message['content'] }}{{ both }}";
     let template = shaped("{% set both = close ~ '<' ~ 'x>' %}", "", user);
     let plain = with_added_token("<x>");
@@ -2359,8 +2288,7 @@ fn every_control_of_a_built_value_is_read_against_the_vocabulary() {
     }
 }
 
-/// [`TOKENIZER_JSON`] with one more added token, `<b>`, special and matched
-/// after normalization.
+/// [`TOKENIZER_JSON`] with one more added token, `<b>`, special and matched after normalization.
 fn with_a_normalized_entry() -> String {
     let conversion = TOKENIZER_JSON
         .replace(
@@ -2373,13 +2301,10 @@ fn with_a_normalized_entry() -> String {
     conversion
 }
 
-/// A built value of several controls holds text between them, and a bound
-/// value's text is read by its characters. The flat encode reads it so
-/// where it matches every added token as it is spelled: there the value is
-/// bound. Under a pipeline that matches an added token after normalization
-/// the value stays unbound: its template reads as before, a prompt is
-/// encoded from its text, and a text of the template that the normalizer
-/// turns into an entry's spelling is that entry's token.
+/// A built value of several controls holds text between them, and a bound value's text is read by
+/// its characters. Where the flat encode matches every added token as it is spelled the value is
+/// bound; under a pipeline that matches an added token after normalization it stays unbound, and a
+/// text of the template that the normalizer turns into an entry's spelling is that entry's token.
 #[test]
 fn a_built_value_of_several_controls_is_bound_where_added_tokens_match_as_spelled() {
     let conversion = with_a_normalized_entry();
@@ -2411,15 +2336,12 @@ fn a_built_value_of_several_controls_is_bound_where_added_tokens_match_as_spelle
     assert_eq!(ids, [2, 13, 3, 19, 1, 13, 14, 1]);
 }
 
-/// Under a pipeline that matches an added token after normalization the
-/// flat encode reads as that token a text the normalizer turns into its
-/// spelling, a text of the template as well. A marked prompt would read
-/// that text by its characters, so a template that writes it stays as it
-/// is: a prompt is encoded from its text, and the text is the entry's
-/// token. The template may write the text whole, in two pieces side by
-/// side, or only under an argument no probe conversation passes. Where the
-/// entry matches as it is spelled the same text is no added token: the
-/// template is marked.
+/// Under a pipeline that matches an added token after normalization the flat encode reads as that
+/// token a text the normalizer turns into its spelling, a text of the template as well. A marked
+/// prompt would read that text by its characters, so a template that writes it stays as it is, and
+/// the text is the entry's token. The template may write the text whole, in two pieces side by
+/// side, or only under an argument no probe conversation passes. Where the entry matches as it is
+/// spelled the same text is no added token: the template is marked.
 #[test]
 fn a_template_text_the_normalizer_turns_into_an_added_token_leaves_the_template_as_it_was() {
     let conversion = with_a_normalized_entry();
@@ -2454,9 +2376,8 @@ fn a_template_text_the_normalizer_turns_into_an_added_token_leaves_the_template_
 
 #[test]
 fn a_join_of_constants_is_marked() {
-    // A constant is written as a whole operand of a join, and a name a
-    // plain `set` binds from such a join is written: the marks go with the
-    // value, in a loop's body, through a macro.
+    // A constant is written as a whole operand of a join, and a name a plain `set` binds from such
+    // a join is written: the marks go with the value, in a loop's body, through a macro.
     let joined = "{{ open ~ message['content'] ~ close }}";
     let bound = "{% set whole = open ~ message['content'] ~ close %}";
     let wraps = "{% macro wrap(text) %}{{ open ~ text ~ close }}{% endmacro %}";
@@ -2512,12 +2433,10 @@ fn a_join_by_plus_fails_with_the_marks_as_without_them() {
 #[test]
 fn a_carrying_name_under_a_truth_test_is_marked() {
     let temp = TempDir::new().unwrap();
-    // `content` is bound from a join of two constants in one branch of the
-    // loop's body, and from a macro's text in the other, where an `if` asks
-    // whether it is empty before it is written. Two macros have a name of
-    // the same spelling, a parameter and a `set` of their own, and read it
-    // by a test word, a loop, a method and a subscript: those are the
-    // macros' names.
+    // `content` is bound from a join of two constants in one branch of the loop's body, and from a
+    // macro's text in the other, where an `if` asks whether it is empty before it is written. Two
+    // macros have a name of the same spelling, a parameter and a `set` of their own, and read it by
+    // a test word, a loop, a method and a subscript: those are the macros' names.
     let template = format!(
         "{CONSTANTS}{}",
         "{% macro text(content) %}{% if content is string %}{{ content }}{% else %}\
@@ -2570,8 +2489,7 @@ fn marking_never_changes_whether_a_value_is_empty() {
 #[test]
 fn a_special_token_written_by_its_name_is_marked() {
     let temp = TempDir::new().unwrap();
-    // The end token by the name a render gives it, alone, in a join and
-    // under a test for emptiness.
+    // The end token by the name a render gives it, alone, in a join and under a test for emptiness.
     let template = format!(
         "{CONSTANTS}{}",
         "{% for message in messages %}{% if message['role'] == 'user' %}\
@@ -2589,17 +2507,15 @@ fn a_special_token_written_by_its_name_is_marked() {
     );
 }
 
-/// A control kept in an attribute of a namespace: the top level makes the
-/// namespace once and binds the attribute from a join that holds a control
-/// the template builds.
+/// A control kept in an attribute of a namespace: the top level makes the namespace once and binds
+/// the attribute from a join that holds a control the template builds.
 mod holder {
     use super::*;
 
-    /// A namespace one of whose attributes a top-level statement binds from
-    /// a join that holds a control is a holder: the attribute is written,
-    /// bound again inside the message loop and asked whether it is empty,
-    /// and the template is marked. The control it holds is the control
-    /// token, and a spelling a message brought into it stays text.
+    /// A namespace one of whose attributes a top-level statement binds from a join that holds a
+    /// control is a holder: the attribute is written, bound again inside the message loop and asked
+    /// whether it is empty, and the template is marked. The control it holds is the control token,
+    /// and a spelling a message brought into it stays text.
     #[test]
     fn a_control_kept_in_an_attribute_of_a_namespace_is_marked() {
         let temp = TempDir::new().unwrap();
@@ -2624,9 +2540,8 @@ mod holder {
             text,
             "[INST:x]a[/INST:x]b[/INST:x]ab</s:x>[/INST:x]ba[/INST:x]bab"
         );
-        // The closing token the template put into the attribute is the
-        // control; the one the message brought is its characters, there as
-        // in the turn.
+        // The closing token the template put into the attribute is the control; the one the message
+        // brought is its characters, there as in the turn.
         assert_eq!(
             ids,
             [
@@ -2640,9 +2555,8 @@ mod holder {
         assert_eq!(ids, [2, 13, 14, 3, 13, 14, 1, 3, 14, 13, 14, 13, 14]);
     }
 
-    /// A control that one statement spells whole in a literal of its own is
-    /// kept in an attribute the same way: the second read of the syntax
-    /// takes the namespace as the first does.
+    /// A control that one statement spells whole in a literal of its own is kept in an attribute
+    /// the same way: the second read of the syntax takes the namespace as the first does.
     #[test]
     fn a_spelled_control_kept_in_an_attribute_of_a_namespace_is_marked() {
         let temp = TempDir::new().unwrap();
@@ -2662,14 +2576,12 @@ mod holder {
         assert_eq!(ids, TYPED_AS_TEXT);
     }
 
-    /// Where a namespace holds a control: the top level binds its name once
-    /// and always, by a call of `namespace` that reads no control; a
-    /// top-level statement binds the attribute from the control; every read
-    /// of the namespace is one of its attributes in the place of a name
-    /// that carries a control; and its name bound again names a new
-    /// namespace. Each shape below steps outside one of these, wherever the
-    /// statement that makes the holder stands, and its template reads as
-    /// before.
+    /// Where a namespace holds a control: the top level binds its name once and always, by a call
+    /// of `namespace` that reads no control; a top-level statement binds the attribute from the
+    /// control; every read of the namespace is one of its attributes in the place of a name that
+    /// carries a control; and its name bound again names a new namespace. Each shape below steps
+    /// outside one of these, wherever the statement that makes the holder stands, and its template
+    /// reads as before.
     #[test]
     fn a_namespace_holds_a_control_where_its_attributes_are_only_written() {
         const NS: &str = "{% set ns = namespace(held='') %}";
@@ -2802,11 +2714,10 @@ mod holder {
         assert!(on.is_empty(), "switched on: {on:?}");
     }
 
-    /// A loop's target or a macro's parameter with a holder's name is the
-    /// loop's or the macro's own inside, as the engine's scopes have it:
-    /// read there as a template likes, while the holder outside is read by
-    /// its attributes. A new namespace bound to the name inside the loop is
-    /// read by its attributes as well.
+    /// A loop's target or a macro's parameter with a holder's name is the loop's or the macro's own
+    /// inside, as the engine's scopes have it: read there as a template likes, while the holder
+    /// outside is read by its attributes. A new namespace bound to the name inside the loop is read
+    /// by its attributes as well.
     #[test]
     fn a_name_that_shadows_a_holder_in_a_loop_or_a_macro_is_its_own_there() {
         let on = switched_on(&[
@@ -2841,10 +2752,9 @@ mod holder {
         );
     }
 
-    /// A namespace that holds no control is read as the template likes: a
-    /// counter under a filter, request text kept and searched, the
-    /// namespace written whole, under another name or as an argument, and
-    /// so beside a namespace that holds a control. Each template is marked.
+    /// A namespace that holds no control is read as the template likes: a counter under a filter,
+    /// request text kept and searched, the namespace written whole, under another name or as an
+    /// argument, and so beside a namespace that holds a control. Each template is marked.
     #[test]
     fn a_namespace_that_holds_no_control_is_read_as_the_template_likes() {
         const COUNTS: &str = "{% set ns = namespace(count=0) %}";
