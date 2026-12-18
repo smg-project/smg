@@ -381,6 +381,21 @@ async fn unsupported_prompt_options_are_refused_before_tokenization() {
 }
 
 #[tokio::test]
+async fn null_prompt_options_are_served_as_absent_ones() {
+    let bed = Bed::new(Endpoint::Chat).await;
+    for option in ["token_ids_logprob_rows", "return_prompt_token_ids"] {
+        let mut request = ids_request(false);
+        request[option] = Value::Null;
+
+        let (status, body) = bed.generate(request).await;
+
+        answered_ok(status, &body);
+        assert!(json_body(&body).get("prompt_token_ids").is_none());
+    }
+    assert_eq!(bed.seen_ids(), vec![IDS.to_vec(); 2]);
+}
+
+#[tokio::test]
 async fn a_batch_of_id_lists_is_refused_before_any_worker_call() {
     let bed = Bed::new(Endpoint::Chat).await;
 

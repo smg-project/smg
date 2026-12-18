@@ -44,7 +44,12 @@ impl GeneratePreparationStage {
         ctx: &mut RequestContext,
         request: &GenerateRequest,
     ) -> Result<(), Response> {
-        if request.other.contains_key("token_ids_logprob_rows") {
+        // A null is no request for the rows, as an absent key is none.
+        if request
+            .other
+            .get("token_ids_logprob_rows")
+            .is_some_and(|rows| !rows.is_null())
+        {
             return Err(error::bad_request(
                 "invalid_request",
                 "token_ids_logprob_rows is not supported yet.",

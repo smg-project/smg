@@ -90,7 +90,11 @@ pub struct GenerateRequest {
     pub return_text_in_logprobs: bool,
 
     /// Return the full prompt token ids with each non-streaming response.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_as_false",
+        skip_serializing_if = "is_false"
+    )]
     pub return_prompt_token_ids: bool,
 
     /// Whether to stream the response
@@ -483,6 +487,21 @@ mod tests {
         let back: GenerateRequest = serde_json::from_value(v).expect("roundtrip");
         assert!(!back.return_hidden_states);
         assert!(!back.return_prompt_token_ids);
+    }
+
+    /// A client that writes the unset flag as `null` gets the request an
+    /// absent key gives; a wrong type is still refused.
+    #[test]
+    fn return_prompt_token_ids_null_reads_as_an_absent_flag_does() {
+        let body = |flag: Value| serde_json::json!({"model": "m", "return_prompt_token_ids": flag});
+        let nulled: GenerateRequest = serde_json::from_value(body(Value::Null)).expect("null");
+        assert!(!nulled.return_prompt_token_ids);
+        assert!(!nulled.other.contains_key("return_prompt_token_ids"));
+        assert_eq!(
+            serde_json::to_value(&nulled).expect("serialize"),
+            serde_json::to_value(req()).expect("serialize")
+        );
+        assert!(serde_json::from_value::<GenerateRequest>(body("yes".into())).is_err());
     }
 
     #[test]
