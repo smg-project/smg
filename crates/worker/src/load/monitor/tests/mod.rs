@@ -494,6 +494,12 @@ async fn a_grpc_replay_cannot_raise_a_ranks_running_window() {
     );
 
     // A real zero makes the limit unknown. A replay cannot supply it.
+    monitor.apply_pushed_load(
+        &worker,
+        0,
+        &window_record(3, 4, 0),
+        start + Duration::from_millis(55),
+    );
     push(0, 60, 0, 0, 1);
     push(0, 70, 20, 16, 2);
     check_window(&monitor, &worker, 10);
@@ -636,7 +642,64 @@ async fn a_grpc_replay_of_a_tied_redistribution_is_repeatable() {
             push_window(&monitor, &worker, at, 100, &[16, 4]);
             check_window(&monitor, &worker, 20);
         }
+        if flush {
+            monitor.apply_pushed_load(&worker, 1, &window_record(2, 16, 50), at);
+            check_window(&monitor, &worker, 20);
+        }
     }
+}
+
+#[tokio::test]
+async fn a_grpc_replay_at_a_narrow_width_does_not_cap_a_wider_set() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 16, 50), at);
+    monitor.apply_pushed_load(&worker, 0, &window_record(1, 4, 100), at);
+    check_window(&monitor, &worker, 4);
+    push_window(&monitor, &worker, at, 50, &[16, 4]);
+    check_window(&monitor, &worker, 20);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_after_an_empty_poll_keeps_the_pre_placeholder_limit() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() + Duration::from_secs(1);
+    push_window(&monitor, &worker, at, 0, &[4]);
+    check_window(&monitor, &worker, 4);
+    monitor.apply_pushed_load(&worker, 0, &window_record(0, 0, 100), at);
+    poll_window(&monitor, &worker, 1, &[]);
+    push_window(&monitor, &worker, at, 50, &[16]);
+    check_window(&monitor, &worker, 4);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_during_a_partial_poll_does_not_confirm_an_increase() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() - Duration::from_secs(1);
+    push_window(&monitor, &worker, at, 0, &[16, 4]);
+    push_window(&monitor, &worker, at, 50, &[4, 4]);
+    check_window(&monitor, &worker, 8);
+    monitor.apply_pushed_load(
+        &worker,
+        0,
+        &window_record(2, 12, 2200),
+        at + Duration::from_secs(2),
+    );
+    poll_window(&monitor, &worker, 2, &[(0, 4)]);
+    push_window(&monitor, &worker, at, 50, &[4, 4]);
+    check_window(&monitor, &worker, 8);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_carried_by_a_poll_keeps_a_tied_redistribution() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() + Duration::from_secs(1);
+    push_window(&monitor, &worker, at, 50, &[4, 16]);
+    check_window(&monitor, &worker, 20);
+    push_window(&monitor, &worker, at, 100, &[16, 4]);
+    poll_window(&monitor, &worker, 2, &[(0, 4), (1, 16)]);
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 4, 0), at);
+    check_window(&monitor, &worker, 20);
 }
 
 #[tokio::test]
