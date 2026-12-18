@@ -1,9 +1,9 @@
 //! LongCat: reasoning between `<longcat_think>` and `</longcat_think>`, each call between
 //! `<longcat_tool_call>` and `</longcat_tool_call>` as its name and keyed arguments
 //! (`<longcat_arg_key>`, `<longcat_arg_value>`), typed by the request's tools. Everything else
-//! is content. The template writes a newline after the name, after each `</longcat_arg_key>`,
-//! after each `</longcat_arg_value>` and after each call's close, as GLM 4.5 and 4.6 write
-//! theirs under the plain tags ([`glm4()`](super::glm4()); `keyed::Tags::LONGCAT`).
+//! is content. The template writes a newline after the name, after each `</longcat_arg_key>` and
+//! after each `</longcat_arg_value>`, as GLM 4.5 and 4.6 write theirs under the plain tags
+//! ([`glm4()`](super::glm4()); `keyed::Tags::LONGCAT`), and one after each call's close.
 //!
 //! The template writes the thinking switch into the user turn (`/think_on` when the request's
 //! `enable_thinking` is true, `/think_off` otherwise, its default; `reasoning_effort` moves

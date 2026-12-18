@@ -22,7 +22,8 @@ pub struct TokenSpan {
 impl TokenSpan {
     /// Whether `spans` partition `text`: in order, contiguous, starting at zero and ending at
     /// `text.len()`, with every boundary on a character boundary. Zero-width spans are allowed
-    /// anywhere. This checks the layout, not the `continued` flags.
+    /// anywhere. An empty `spans` covers only empty text. This checks the layout, not the
+    /// `continued` flags.
     pub fn partitions(text: &str, spans: &[TokenSpan]) -> bool {
         let mut at = 0;
         for span in spans {
