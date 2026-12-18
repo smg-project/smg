@@ -90,6 +90,8 @@ pub struct GenerateRequest {
     pub return_text_in_logprobs: bool,
 
     /// Return the full prompt token ids with each non-streaming response.
+    /// The gateway's gRPC path returns them and refuses the flag on a
+    /// stream; an HTTP router forwards the flag to the worker.
     #[serde(
         default,
         deserialize_with = "deserialize_null_as_false",
@@ -421,7 +423,9 @@ impl GenerationRequest for GenerateRequest {
 pub struct GenerateResponse {
     pub text: String,
     pub output_ids: Vec<u32>,
-    /// The prompt token ids sent to the engine, when requested.
+    /// The prompt token ids sent to the engine, when requested. The
+    /// gateway's gRPC path fills them; through an HTTP router the answer
+    /// carries them only if the worker returns them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_token_ids: Option<Vec<u32>>,
     pub meta_info: GenerateMetaInfo,
