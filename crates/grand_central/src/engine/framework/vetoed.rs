@@ -24,6 +24,8 @@
 //!
 //! [`Scorer::balances_load_against_affinity`]: super::Scorer::balances_load_against_affinity
 
+use std::cell::Cell;
+
 use super::{
     classed, engines::run_owned, filter, fold_survivors, leads, places, reason_of, run_single,
     score_and_pick, score_survivors, shed, single_emptied, trace_of, Assignment, Binding, Buffers,
@@ -32,7 +34,7 @@ use super::{
 };
 use crate::{
     engine::{
-        decision::{Decision, LiftedVeto, Pick, Survivors, Targets, Trace, PARTNERS},
+        decision::{Decision, LiftedVeto, Pick, ShedReason, Survivors, Targets, Trace, PARTNERS},
         masks::AscendingMask,
         sticky_sessions::SessionVerdict,
         view::{Candidate, Constraints, Health, PoolFacts, RequestFacts, Role, WorkerId},
@@ -43,6 +45,32 @@ use crate::{
         scorers::LeastRequests,
     },
 };
+
+thread_local! {
+    static HOLD_OVERLOAD: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(feature = "in-process")]
+pub(crate) struct HoldOverloadGuard(bool);
+
+#[cfg(feature = "in-process")]
+impl Drop for HoldOverloadGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        HOLD_OVERLOAD.set(self.0);
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[inline(always)]
+pub(crate) fn hold_overload(on: bool) -> HoldOverloadGuard {
+    HoldOverloadGuard(HOLD_OVERLOAD.replace(on))
+}
+
+#[inline(always)]
+pub(super) fn holding_overload() -> bool {
+    HOLD_OVERLOAD.get()
+}
 
 /// What a binding does when the overload veto refuses every usable worker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -181,9 +209,14 @@ impl Engine {
             None => run_single(profile, index, facts, pool, set, &lifted, buf),
         };
         if let Decision::Pick(pick) = &mut decision {
+            let hold = holding_overload();
             // A pick of the rule's own carries its mark already, read from
             // `buf`: read through the pick, it would have the decision built aside and copied.
-            if buf.lifted == LiftedVeto::None && all_vetoed(profile, facts, set, cx, buf) {
+            if (hold || buf.lifted == LiftedVeto::None) && all_vetoed(profile, facts, set, cx, buf)
+            {
+                if hold {
+                    return shed(ShedReason::Saturated, NotOverloaded.name(), pick.trace);
+                }
                 pick.trace.lifted = LiftedVeto::Overload;
             }
         }

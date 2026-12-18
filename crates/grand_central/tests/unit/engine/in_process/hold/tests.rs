@@ -2,7 +2,7 @@
 //! carries the booking until the send counts or the request is released. With workers but
 //! no room, a ticket can hold the request until room opens.
 
-use std::{sync::Arc, time::Instant};
+use std::{cell::RefCell, sync::Arc, time::Instant};
 
 use serde_json::{json, Value};
 use smg_worker::{
@@ -61,6 +61,20 @@ mod refusal_block;
 mod signals;
 mod sized;
 mod smallest_first;
+
+thread_local! {
+    static AFTER_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn run_after_step() {
+    if let Some(step) = AFTER_STEP.with(RefCell::take) {
+        step();
+    }
+}
+
+fn after_step(step: impl FnOnce() + 'static) {
+    AFTER_STEP.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
 
 /// The first binding enforces `batch` for all negative priorities.
 fn holding(

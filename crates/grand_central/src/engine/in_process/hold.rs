@@ -50,6 +50,7 @@ use crate::{
                 booked::Key, put_out::Carried, Admitted, Judged, LoadLimits, Part, DECODES,
                 ENCODERS, FIRST,
             },
+            hold_overload,
             limits::Charged,
         },
         lease_events,
@@ -151,6 +152,9 @@ pub(super) struct Booking<'m> {
     turn: bool,
     /// Whether the ticket's turn booked starved on `load_limits`.
     aged: bool,
+    /// Bit 0: active (uncommitted); bit 1: `Judged::Passed` owed.
+    pending: u8,
+    priority: i32,
 }
 
 impl Booking<'_> {
@@ -169,10 +173,31 @@ impl Booking<'_> {
             self.load_limits.unbook(self.pools);
         }
     }
+
+    #[inline(always)]
+    fn enforces_hold(&self, priority: i32) -> bool {
+        let l = self.load_limits;
+        l.hold().enforce && l.holds(priority) && !l.unstaffed()
+    }
+
+    #[inline(always)]
+    fn commit(&mut self) {
+        let pending = std::mem::replace(&mut self.pending, 0);
+        if pending != 0 {
+            if pending & 2 != 0 {
+                self.load_limits.count(self.priority, Judged::Passed);
+            }
+            self.load_limits.took_first_turn();
+        }
+    }
 }
 
 impl Drop for Booking<'_> {
+    #[inline(always)]
     fn drop(&mut self) {
+        if self.pending != 0 {
+            self.commit();
+        }
         if self.turn {
             self.turn = false;
             let held = self.load_limits.begin_unbook_hold();
@@ -247,6 +272,7 @@ impl Booking<'_> {
     /// Return the turn before waking the next ticket.
     #[inline(always)]
     fn end(mut self, own: Loaded<'_, '_>) {
+        self.commit();
         let turn = self.turn;
         let load_limits = self.load_limits;
         let reads_in_flight = load_limits.reads_in_flight();
@@ -817,7 +843,14 @@ fn step_as<'m>(
     if ticket.is_none() && road & ENCODERS != 0 && load_limits.unstaffed_on(ENCODERS) {
         return passed(load_limits, facts, true, None, false);
     }
-    filed(own, load_limits, facts, (part, booked_on), late, asker, now)
+    filed(
+        own,
+        load_limits,
+        facts,
+        (part, booked_on),
+        (late, asker, now),
+        None,
+    )
 }
 
 /// Test the latch at the band's own level. Preemption also offers a passing
@@ -897,21 +930,21 @@ fn passed<'m>(
     booked: Option<(Part, u8)>,
     turn: bool,
 ) -> Step<'m> {
-    if counted {
-        load_limits.count(facts.priority, Judged::Passed);
-    }
     let Some((part, pools)) = booked else {
+        if counted {
+            load_limits.count(facts.priority, Judged::Passed);
+        }
+        load_limits.took_first_turn();
         return Step::Go;
     };
-    if turn {
-        load_limits.took_first_turn();
-    }
     let booking = Booking {
         load_limits,
         part,
         pools,
         turn,
         aged: false,
+        pending: 1 | (u8::from(counted) << 1),
+        priority: facts.priority,
     };
     if load_limits.prices_sends() {
         return Step::Booked(booking);
@@ -985,9 +1018,8 @@ fn filed<'m>(
     load_limits: &'m Arc<LoadLimits>,
     facts: &RequestFacts<'_>,
     (part, booked_on): (Part, u8),
-    late: Option<&Made<'_, '_>>,
-    asker: Option<&Asker>,
-    now: Instant,
+    (late, asker, now): (Option<&Made<'_, '_>>, Option<&Asker>, Instant),
+    rehold: Option<tickets::TakenTurn>,
 ) -> Step<'m> {
     // A host's own word of the step, where no controller states one.
     let asker = asker
@@ -1035,7 +1067,10 @@ fn filed<'m>(
     // Under an entry that says an order other than `fifo` the order may
     // choose a ticket at its filing: the ask's own pass, out of line.
     let room = &**load_limits;
-    let (admitted, aged) = own.tickets.admit_with_aged(&asked, room, own.document, now);
+    let (admitted, aged) = match rehold {
+        Some(taken) => own.tickets.rehold_turn(taken, room, own.document, now),
+        None => own.tickets.admit_with_aged(&asked, room, own.document, now),
+    };
     match admitted {
         // A new arrival's pass is counted, whatever ticket it stated but
         // one its host minted itself.
@@ -1153,6 +1188,78 @@ fn offered(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn refile_overloaded<'m>(
+    own: Loaded<'_, '_>,
+    mut booking: Booking<'m>,
+    defer: Option<&tickets::DeferTurn<'m>>,
+    facts: &RequestFacts<'_>,
+    ctx: (Option<&Made<'_, '_>>, Option<&Asker>, Instant),
+) -> Step<'m> {
+    let (load_limits, part) = (booking.load_limits, booking.part);
+    booking.pending = 0;
+    let taken = defer.and_then(tickets::DeferTurn::pop);
+    if taken.is_some() {
+        booking.turn = false;
+    } else {
+        load_limits.return_first_pass();
+        booking.end(own);
+    }
+    filed(own, load_limits, facts, (part, FIRST), ctx, taken)
+}
+
+#[inline(always)]
+fn decide_held<'a, 'm>(
+    own: Loaded<'_, '_>,
+    mut booking: Option<Booking<'m>>,
+    defer: Option<&tickets::DeferTurn<'m>>,
+    request: &mut Request<'a>,
+    env: (
+        &'a PoolMembers,
+        &dyn RequestMaker,
+        Option<&Arc<LoadSnapshot>>,
+    ),
+    ctx: (Option<&Made<'_, '_>>, Option<&Asker>, Instant),
+    said: &mut Option<Beside>,
+) -> (Decision, Option<Booking<'m>>) {
+    let priority = request.facts.priority;
+    let mut hold_next = booking.as_ref().is_some_and(|b| b.enforces_hold(priority));
+    let mut rebooks = 0_u8;
+    loop {
+        let decide_own = booking.as_ref().map_or(own, |b| b.loaded(own));
+        let decision = {
+            let _guard = hold_overload(hold_next);
+            let unstepped = single::Unstepped;
+            binding_labels::decide(
+                decide_own, request, env.0, env.1, ctx.0, env.2, ctx.2, said, unstepped,
+            )
+        };
+        let sat = hold_next
+            && matches!(decision, Decision::Shed(ref s) if s.reason == ShedReason::Saturated);
+        let prev = match booking {
+            Some(prev) if sat => prev,
+            other => return (decision, other),
+        };
+        *said = None;
+        match refile_overloaded(own, prev, defer, &request.facts, ctx) {
+            Step::Go => (booking, hold_next) = (None, false),
+            Step::Answer(answer) => return (answer, None),
+            Step::Booked(next) => {
+                rebooks += 1;
+                let c = &request.constraints;
+                let restricted = !c.demands.is_none()
+                    || !c.excluded.is_empty()
+                    || !request.facts.tried.is_empty()
+                    || c.places.is_some();
+                hold_next =
+                    rebooks <= if restricted { 1 } else { 4 } && next.enforces_hold(priority);
+                booking = Some(next);
+            }
+        }
+    }
+}
+
 /// The decision of a made single request under `load_limits`, those of an admission that keeps a
 /// booking ([`admitted::judge`]): its admission step, then behind a pass the decision every request
 /// of such a document takes ([`binding_labels::decide`]). The request is decided here so that its
@@ -1197,6 +1304,7 @@ pub(super) fn single<'a>(
             said,
         );
     }
+    let defer = stated(late, asker, true).map(|_| tickets::DeferTurn::enter(load_limits));
     let booking = match step(
         own,
         load_limits,
@@ -1211,11 +1319,12 @@ pub(super) fn single<'a>(
         Step::Answer(decision) => return decision,
         Step::Booked(booking) => Some(booking),
     };
-    let own = booking.as_ref().map_or(own, |booking| booking.loaded(own));
-    let unstepped = single::Unstepped;
-    let mut decision = binding_labels::decide(
-        own, request, members, maker, late, loads, now, said, unstepped,
-    );
+    #[cfg(test)]
+    tests::run_after_step();
+    let (env, ctx) = ((members, maker, loads), (late, asker, now));
+    let (mut decision, booking) =
+        decide_held(own, booking, defer.as_ref(), request, env, ctx, said);
+    drop(defer);
     if let Some(booking) = booking {
         let key = Key::Seed(decision.trace().seed);
         booking.keep(own, FIRST, key, &mut decision);
@@ -1592,6 +1701,7 @@ pub(super) fn single_charged<'a>(
         untrue_guard.word = None;
         return decision;
     }
+    let defer = stated(late, asker, true).map(|_| tickets::DeferTurn::enter(load_limits));
     let booking = match step(
         own,
         load_limits,
@@ -1609,11 +1719,10 @@ pub(super) fn single_charged<'a>(
         }
         Step::Booked(booking) => Some(booking),
     };
-    let own = booking.as_ref().map_or(own, |booking| booking.loaded(own));
-    let unstepped = single::Unstepped;
-    let mut decision = binding_labels::decide(
-        own, request, members, maker, late, loads, now, said, unstepped,
-    );
+    let (env, ctx) = ((members, maker, loads), (late, asker, now));
+    let (mut decision, booking) =
+        decide_held(own, booking, defer.as_ref(), request, env, ctx, said);
+    drop(defer);
     let key = Key::Seed(decision.trace().seed);
     match booking {
         Some(booking) => {
@@ -1621,6 +1730,9 @@ pub(super) fn single_charged<'a>(
             booking.keep_charged(own, FIRST, key, &mut decision, word);
         }
         None => {
+            if let (Decision::Queue(q), c @ 1..) = (&decision, word.cached()) {
+                own.tickets.charged_cached(q.ticket, c);
+            }
             charged(own, &decision, key, word);
             untrue_guard.word = None;
         }

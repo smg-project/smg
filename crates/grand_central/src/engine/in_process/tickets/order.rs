@@ -160,6 +160,10 @@ impl Order {
         self.arrivals.insert(key);
     }
 
+    pub(super) fn rejoin(&mut self, key: Key) {
+        self.arrivals.insert(key);
+    }
+
     /// The waiting ticket of `key` joins the line of `tenant` in its
     /// band's ring: the order keeps rings from here. No way into the
     /// order: the ticket stands in the arrivals already, and a ticket

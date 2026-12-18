@@ -99,7 +99,7 @@ impl LoadLimits {
     fn passes(&self, mask: u64) -> bool {
         match self.latch.load(Relaxed) & mask {
             0 => true,
-            BEFORE_COUNT => self.first.take(FirstPass::USED),
+            BEFORE_COUNT => self.first.take(self.number),
             _ => false,
         }
     }
@@ -113,13 +113,20 @@ impl LoadLimits {
     }
 
     pub(crate) fn pass_first(&self) -> bool {
-        !self.before_count() || self.first.take(FirstPass::USED)
+        !self.before_count() || self.first.take(self.number)
     }
 
     /// Taking up a turn spends its pass. Giving it up returns the pass instead.
     pub(crate) fn took_first_turn(&self) {
         if self.before_count() {
             self.first.finish(self.number, true);
+        }
+    }
+
+    /// Returns a provisional pre-count pass when a speculative admission is cancelled.
+    pub(crate) fn return_first_pass(&self) {
+        if self.before_count() {
+            self.first.finish(self.number, false);
         }
     }
 
