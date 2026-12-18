@@ -445,7 +445,8 @@ async fn a_flapping_successor_push_stays_queued_and_clears_on_later_failure() {
 }
 
 /// A partial fallback poll that omits a quiet pushed rank clears the omitted rank
-/// from gauges while it is out of scoring, and a subsequent failure clears the rest.
+/// from gauges while it is out of scoring, a sibling push leaves the excluded rank
+/// at `-1`, and a subsequent failure clears the remaining rank.
 #[tokio::test]
 async fn a_partial_fallback_poll_followed_by_failure_clears_every_rank() {
     let (registry, monitor) = build_monitor();
@@ -460,14 +461,138 @@ async fn a_partial_fallback_poll_followed_by_failure_clears_every_rank() {
         let mut partial = answer_of(0, 0);
         partial.dp_rank_count = 2;
         polled(&monitor, &worker, partial);
+
+        // A sibling push for rank 0 alone must not restore excluded rank 1.
+        monitor.apply_pushed_load(&worker, 0, &pushed(2), Instant::now());
+        monitor.flush_pushed();
     });
-    assert!(running_series_of(&after_partial, 0).ends_with(" 0"));
-    assert!(running_series_of(&after_partial, 1).ends_with(" -1"));
+    assert!(
+        running_series_of(&after_partial, 0).ends_with(" 2"),
+        "{after_partial}"
+    );
+    assert!(
+        running_series_of(&after_partial, 1).ends_with(" -1"),
+        "{after_partial}"
+    );
 
     let after_fail = render_with_recorder(|| {
+        monitor
+            .load_state
+            .backdate_sample_for_test("http://w:1", KEPT_REPORT_LIFE);
         failed_poll(&monitor, &worker);
     });
     assert!(running_series_of(&after_fail, 0).ends_with(" -1"));
+    assert!(
+        gauge_line(&after_fail, "smg_engine_running_requests", "http://w:1", 1).is_none(),
+        "excluded rank 1 must not be re-tracked across sibling pushes:\n{after_fail}"
+    );
+}
+
+/// Removing a worker retires its series and removes its interned URL. Once upkeep
+/// forgets the retired address, lag recovery, `clear`, and delayed eviction must
+/// discard gauge tracking without recreating phantom `-1` series or re-interning
+/// the removed URL.
+#[tokio::test]
+async fn lag_recovery_and_clear_do_not_recreate_series_or_reintern_a_removed_worker() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    use crate::metrics::{
+        series::{installed_or_default, WorkerSeriesRecorder},
+        writers::is_interned,
+    };
+
+    let series = installed_or_default();
+    let recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    );
+    let render_series = || {
+        let mut out = String::new();
+        series.render_into(&mut out);
+        out
+    };
+
+    metrics::with_local_recorder(&recorder, || {
+        let (registry, monitor) = build_monitor();
+
+        // 1. Lag recovery after removal + upkeep (lost Removed event).
+        let url_recover = "http://removed-lag-recovery:8080";
+        let worker = ready_worker(url_recover, "m");
+        let id = registry.register(Arc::clone(&worker)).expect("registered");
+        polled(&monitor, &worker, answer_of(0, 4));
+        assert!(gauge_line(
+            &render_series(),
+            "smg_engine_running_requests",
+            url_recover,
+            0
+        )
+        .is_some_and(|l| l.ends_with(" 4")),);
+        assert!(is_interned(url_recover));
+
+        registry.remove(&id);
+        drop(worker);
+        assert!(series.is_retired(url_recover));
+        assert!(!is_interned(url_recover));
+        series.run_upkeep();
+        assert!(!series.is_retired(url_recover));
+
+        monitor.reconcile_from_registry();
+        let after_recover = render_series();
+        assert!(
+            gauge_line(
+                &after_recover,
+                "smg_engine_running_requests",
+                url_recover,
+                0
+            )
+            .is_none(),
+            "lag recovery recreated removed worker series:\n{after_recover}"
+        );
+        assert!(
+            !is_interned(url_recover),
+            "lag recovery re-interned removed worker URL"
+        );
+
+        // 2. clear() after removal + upkeep.
+        let url_clear = "http://removed-clear-all:8080";
+        let worker = ready_worker(url_clear, "m");
+        let id = registry.register(Arc::clone(&worker)).expect("registered");
+        polled(&monitor, &worker, answer_of(0, 5));
+        registry.remove(&id);
+        drop(worker);
+        series.run_upkeep();
+        assert!(!series.is_retired(url_clear));
+
+        monitor.load_state.clear();
+        let after_clear = render_series();
+        assert!(
+            gauge_line(&after_clear, "smg_engine_running_requests", url_clear, 0).is_none(),
+            "clear recreated removed worker series:\n{after_clear}"
+        );
+        assert!(
+            !is_interned(url_clear),
+            "clear re-interned removed worker URL"
+        );
+
+        // 3. Delayed eviction after removal must not re-intern the URL.
+        let url_evict = "http://removed-evict:8080";
+        let worker = ready_worker(url_evict, "m");
+        let id = registry.register(Arc::clone(&worker)).expect("registered");
+        polled(&monitor, &worker, answer_of(0, 6));
+        registry.remove(&id);
+        assert!(!is_interned(url_evict));
+        monitor.evict_worker_loads(&worker);
+        monitor.flush_pending_evictions();
+        let after_evict = render_series();
+        assert!(
+            gauge_line(&after_evict, "smg_engine_running_requests", url_evict, 0).is_none(),
+            "eviction recreated removed worker series:\n{after_evict}"
+        );
+        assert!(
+            !is_interned(url_evict),
+            "eviction re-interned removed worker URL"
+        );
+    });
 }
 
 /// A retired answer delivered behind a failure keeps gauges when busy and recent,

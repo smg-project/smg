@@ -1610,7 +1610,7 @@ impl Metrics {
     // ========================================================================
 
     /// Re-export a worker's `GetLoads` snapshot as `smg_engine_*` gauges:
-    /// every rank the report carries, as a poll's does. A pushed record
+    /// every current rank the report carries, as a poll's does. A pushed record
     /// names one rank and goes through [`Self::record_engine_rank_load`].
     ///
     /// Core gauges are per DP rank (`dp_rank` bounded by dp_size) and carry
@@ -1625,7 +1625,7 @@ impl Metrics {
         role: &'static str,
         response: &crate::worker::WorkerLoadResponse,
     ) {
-        for load in &response.loads {
+        for load in response.current_ranks() {
             Self::record_engine_rank_load(worker, model_id, role, load);
         }
     }
@@ -1819,17 +1819,16 @@ impl Metrics {
 
     /// Set one rank's core `smg_engine_*` gauges (and `smg_engine_kv_capacity_tokens`
     /// when `capacity` is true) to `-1.0` under the interned `model` label and
-    /// registered `role`. For a removed worker, `WorkerSeries::retire` has
-    /// already dropped its series and turns these writes into no-ops.
+    /// registered `role`. Callers pass an existing `Arc<str>` URL label so
+    /// clearing never re-interns a removed worker's URL.
     pub(crate) fn clear_engine_rank_gauges(
-        worker_url: &str,
+        worker_url: &Arc<str>,
         model: &Arc<str>,
         dp_rank: i32,
         role: &'static str,
         core: bool,
         capacity: bool,
     ) {
-        let worker = intern_string(worker_url);
         let dp_rank = rank_label(dp_rank);
         if core {
             for name in [
@@ -1841,7 +1840,7 @@ impl Metrics {
             ] {
                 gauge!(
                     name,
-                    "worker" => Arc::clone(&worker),
+                    "worker" => Arc::clone(worker_url),
                     "model" => Arc::clone(model),
                     "dp_rank" => Arc::clone(&dp_rank),
                     "role" => role,
@@ -1852,7 +1851,7 @@ impl Metrics {
         if capacity {
             gauge!(
                 "smg_engine_kv_capacity_tokens",
-                "worker" => worker,
+                "worker" => Arc::clone(worker_url),
                 "model" => Arc::clone(model),
                 "dp_rank" => dp_rank,
                 "role" => role,
@@ -1864,12 +1863,11 @@ impl Metrics {
     /// Set the `smg_engine_pd_*` gauges selected by `mask` ([`engine_pd_mask`])
     /// to `-1.0` under `(worker_url, role, dp_rank)`.
     pub(crate) fn clear_engine_pd_gauges(
-        worker_url: &str,
+        worker_url: &Arc<str>,
         role: &Arc<str>,
         dp_rank: i32,
         mask: u8,
     ) {
-        let worker = intern_string(worker_url);
         let dp_rank = rank_label(dp_rank);
         for (bit, name) in [
             "smg_engine_pd_kv_transfer_latency_ms",
@@ -1883,7 +1881,7 @@ impl Metrics {
             if mask & (1 << bit) != 0 {
                 gauge!(
                     name,
-                    "worker" => Arc::clone(&worker),
+                    "worker" => Arc::clone(worker_url),
                     "role" => Arc::clone(role),
                     "dp_rank" => Arc::clone(&dp_rank),
                 )

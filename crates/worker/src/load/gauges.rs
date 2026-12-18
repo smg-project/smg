@@ -10,7 +10,7 @@ use crate::{
         intern_model_label,
         writers::{engine_pd_mask, intern_string, registered_engine_role, Metrics},
     },
-    registry::worker_model_ids,
+    registry::{worker_model_ids, Generation, WorkerRegistry},
     worker::WorkerLoadResponse,
 };
 
@@ -36,26 +36,34 @@ pub(super) struct EngineGauges {
 }
 
 impl EngineGauges {
-    pub(super) fn sync(&mut self, updates: Vec<GaugeUpdate>) {
+    pub(super) fn sync<G: Generation>(
+        &mut self,
+        registry: &WorkerRegistry<G>,
+        updates: Vec<GaugeUpdate>,
+    ) {
         for (url, next) in updates {
             match next {
-                Some((worker, load)) if !load.loads.is_empty() => {
+                Some((worker, load)) if load.current_ranks().next().is_some() => {
                     self.write_and_diff(url, &worker, &load);
                 }
-                _ => self.clear_url(&url),
+                _ => self.clear_url(registry, &url),
             }
         }
     }
 
-    pub(super) fn clear_url(&mut self, url: &str) {
-        if let Some(prev) = self.written.remove(url) {
-            clear_written(url, &prev);
+    pub(super) fn clear_url<G: Generation>(&mut self, registry: &WorkerRegistry<G>, url: &str) {
+        if let Some((url, prev)) = self.written.remove_entry(url) {
+            if let Some(_live) = live_worker(registry, &url) {
+                clear_written(&url, &prev);
+            }
         }
     }
 
-    pub(super) fn clear_all(&mut self) {
+    pub(super) fn clear_all<G: Generation>(&mut self, registry: &WorkerRegistry<G>) {
         for (url, prev) in self.written.drain() {
-            clear_written(&url, &prev);
+            if let Some(_live) = live_worker(registry, &url) {
+                clear_written(&url, &prev);
+            }
         }
     }
 
@@ -113,7 +121,7 @@ impl EngineGauges {
 
         entry.generation += 1;
         let next_gen = entry.generation;
-        for row in &load.loads {
+        for row in load.current_ranks() {
             let (seen, cap) = entry.ranks.entry(row.dp_rank).or_insert((0, 0));
             *seen = next_gen;
             if row.max_total_num_tokens > 0 {
@@ -166,7 +174,11 @@ impl EngineGauges {
     }
 }
 
-fn clear_written(url: &str, written: &WrittenGauges) {
+fn live_worker<G: Generation>(registry: &WorkerRegistry<G>, url: &str) -> Option<Arc<dyn Worker>> {
+    registry.get_by_url(url).filter(|w| w.url() == url)
+}
+
+fn clear_written(url: &Arc<str>, written: &WrittenGauges) {
     for model in &written.models {
         clear_model_ranks(url, model, written.role, &written.ranks, written.generation);
     }
@@ -176,7 +188,7 @@ fn clear_written(url: &str, written: &WrittenGauges) {
 }
 
 fn clear_model_ranks(
-    url: &str,
+    url: &Arc<str>,
     model: &Arc<str>,
     role: &'static str,
     ranks: &FxHashMap<i32, (u64, u64)>,

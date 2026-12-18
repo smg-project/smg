@@ -591,14 +591,14 @@ impl<G: Generation> LoadState<G> {
         }
         Self::read_baselines(&mut outcomes);
         let mut gauges = self.gauges.lock();
-        let mut updates = Vec::new();
-        self.rebuild(|snapshot| {
-            let mut touched = Vec::new();
-            let changed = self.apply(snapshot, outcomes, &mut touched);
-            collect_gauge_updates(snapshot, touched, &mut updates);
-            changed
-        });
-        gauges.sync(updates);
+        let mut touched = Vec::new();
+        self.rebuild(|snapshot| self.apply(snapshot, outcomes, &mut touched));
+        if !touched.is_empty() {
+            // Every writer holds `gauges` across its rebuild: this is the snapshot it published.
+            let mut updates = Vec::new();
+            collect_gauge_updates(&self.snapshot(), touched, &mut updates);
+            gauges.sync(&self.registry, updates);
+        }
     }
 
     /// Read each report's local in-flight baseline at its sample, outside
@@ -744,7 +744,7 @@ impl<G: Generation> LoadState<G> {
             changed
         });
         for url in &cleared {
-            gauges.clear_url(url);
+            gauges.clear_url(&self.registry, url);
         }
     }
 
@@ -753,10 +753,9 @@ impl<G: Generation> LoadState<G> {
     pub(super) fn recover(&self, mut starts: Vec<(Arc<dyn Worker>, LoadOutcome)>) {
         Self::read_baselines(&mut starts);
         let mut gauges = self.gauges.lock();
-        let mut updates = Vec::new();
+        let mut touched = Vec::new();
         self.rebuild(|snapshot| {
             let mut changed = false;
-            let mut touched = Vec::new();
             snapshot.entries.retain(|url, entry| {
                 let current = entry
                     .source
@@ -777,10 +776,13 @@ impl<G: Generation> LoadState<G> {
                 current
             });
             changed |= self.apply(snapshot, starts, &mut touched);
-            collect_gauge_updates(snapshot, touched, &mut updates);
             changed
         });
-        gauges.sync(updates);
+        if !touched.is_empty() {
+            let mut updates = Vec::new();
+            collect_gauge_updates(&self.snapshot(), touched, &mut updates);
+            gauges.sync(&self.registry, updates);
+        }
     }
 
     pub(super) fn clear(&self) {
@@ -791,7 +793,7 @@ impl<G: Generation> LoadState<G> {
             *snapshot = LoadSnapshot::default();
             changed
         });
-        gauges.clear_all();
+        gauges.clear_all(&self.registry);
     }
 
     /// Backdate a stored sample's timestamp for deterministic expiry tests.
@@ -1113,18 +1115,20 @@ mod tests {
                 let case = format!("{then:?}, predecessor: {history:?}");
                 let (registry, state) = setup();
                 let (old, worker) = (ready_worker(url, "m"), ready_worker(url, "m"));
-                if history.is_empty() {
-                    registry.register(Arc::clone(&worker)).expect("registered");
-                } else {
-                    let id = registry.register(Arc::clone(&old)).expect("registered");
-                    for outcome in &history {
-                        state.publish(vec![(Arc::clone(&old), outcome.clone())]);
+                let rendered = render_with_recorder(|| {
+                    if history.is_empty() {
+                        registry.register(Arc::clone(&worker)).expect("registered");
+                    } else {
+                        let id = registry.register(Arc::clone(&old)).expect("registered");
+                        for outcome in &history {
+                            state.publish(vec![(Arc::clone(&old), outcome.clone())]);
+                        }
+                        assert!(state.snapshot().update_for(&old).is_some(), "{case}");
+                        assert!(registry.replace(&id, Arc::clone(&worker)));
+                        state.enqueue_eviction(Arc::clone(&old));
                     }
-                    assert!(state.snapshot().update_for(&old).is_some(), "{case}");
-                    assert!(registry.replace(&id, Arc::clone(&worker)));
-                    state.enqueue_eviction(Arc::clone(&old));
-                }
-                state.publish(vec![(Arc::clone(&worker), Start)]);
+                    state.publish(vec![(Arc::clone(&worker), Start)]);
+                });
                 let joined = state.snapshot();
                 let start = joined.sample_for(&worker).expect(&case);
                 assert!(starts_idle(&start), "{case}");
@@ -1132,7 +1136,17 @@ mod tests {
                 assert!(joined.report(url).is_none(), "{case}");
                 assert!(joined.report_or_kept(url).is_none(), "{case}");
                 assert!(joined.update_for(&old).is_none(), "{case}");
-                let _ = had_report;
+                let line = rendered
+                    .lines()
+                    .find(|l| l.starts_with("smg_engine_running_requests{") && l.contains(url));
+                if had_report {
+                    assert!(
+                        line.is_some_and(|l| l.ends_with(" -1")),
+                        "{case}:\n{rendered}"
+                    );
+                } else {
+                    assert!(line.is_none(), "{case}:\n{rendered}");
+                }
 
                 let leaves = matches!(then, Then::Leaves);
                 match then {
