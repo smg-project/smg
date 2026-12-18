@@ -99,8 +99,10 @@ struct File<'a> {
     vocab: Vec<Token<'a>>,
     #[serde(default)]
     special_tokens: Option<Vec<SpecialToken>>,
+    /// Read as written and checked only where the native v15 renderer is
+    /// selected ([`model_settings_builder`]): no other render or encode reads it.
     #[serde(default)]
-    model_settings_builder: Option<ModelSettingsBuilder>,
+    model_settings_builder: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -224,8 +226,9 @@ pub(crate) struct Vocabulary {
     pub(crate) specials: HashMap<String, TokenIdType>,
     /// The `config.version` field (e.g. `"v13"`, `"v15"`), when present.
     pub(crate) version: Option<String>,
-    /// The `model_settings_builder` block (v15+), when present.
-    pub(crate) model_settings_builder: Option<ModelSettingsBuilder>,
+    /// The `model_settings_builder` block as written, when present and not
+    /// null; [`model_settings_builder`] reads it.
+    pub(crate) model_settings_builder: Option<serde_json::Value>,
 }
 
 impl Vocabulary {
@@ -489,25 +492,6 @@ fn vocabulary(file: File<'_>) -> Result<Vocabulary> {
         special_tokens,
         model_settings_builder,
     } = file;
-    match &model_settings_builder {
-        Some(builder) => {
-            if !is_v15(config.version.as_deref()) {
-                bail!(
-                    "model_settings_builder is not supported for version {:?}",
-                    config.version
-                );
-            }
-            builder.validate()?;
-        }
-        // The v15 renderer writes `[MODEL_SETTINGS]` from the block. Stricter
-        // than the reference, which loads such a file and refuses every chat
-        // render: refused here, the fault shows at startup and not on each
-        // request.
-        None if is_v15(config.version.as_deref()) => {
-            bail!("a v15 file needs a model_settings_builder block")
-        }
-        None => {}
-    }
     let num_special = config.default_num_special_tokens;
     let Some(inner) = config.default_vocab_size.checked_sub(num_special) else {
         bail!(
@@ -614,6 +598,22 @@ fn vocabulary(file: File<'_>) -> Result<Vocabulary> {
     })
 }
 
+/// The `model_settings_builder` block of a file whose chat prompts the native
+/// v15 renderer writes, checked as `mistral_common`'s models check it. The
+/// renderer writes `[MODEL_SETTINGS]` from it, so a missing block is refused.
+/// Stricter than the reference, which loads such a file and refuses every
+/// chat render: refused at load, the fault shows at startup and not on each
+/// request.
+pub(crate) fn model_settings_builder(
+    raw: Option<&serde_json::Value>,
+) -> Result<ModelSettingsBuilder> {
+    let raw = raw.context("a v15 file needs a model_settings_builder block")?;
+    let builder = ModelSettingsBuilder::deserialize(raw)
+        .context("model_settings_builder is not a builder the reference reads")?;
+    builder.validate()?;
+    Ok(builder)
+}
+
 /// Whether `version` is the v15 tekken format (`"v15"`), which renders chat
 /// prompts through the native Mistral v15 encoder and supports
 /// `model_settings_builder`.
@@ -710,7 +710,7 @@ mod tests {
 
     use super::{testing, *};
     use crate::{
-        chat_template::ChatTemplateParams,
+        chat_template::{ChatTemplateParams, TemplateFailure},
         sequence::Sequence,
         tiktoken::TiktokenTokenizer,
         traits::{Decoder, Encoder, PromptEncoding, Tokenizer},
@@ -1234,9 +1234,7 @@ mod tests {
         let dir = testing::dir_with(&text);
         let vocab = read(&dir.path().join(FILE_NAME)).unwrap();
         assert_eq!(vocab.version.as_deref(), Some("v15"));
-        let builder = vocab
-            .model_settings_builder
-            .as_ref()
+        let builder = model_settings_builder(vocab.model_settings_builder.as_ref())
             .expect("model_settings_builder");
         let re = builder.reasoning_effort.as_ref().expect("reasoning_effort");
         assert!(re.accepts_none);
@@ -1254,32 +1252,10 @@ mod tests {
     }
 
     #[test]
-    fn model_settings_builder_validation_refuses_pre_v15_and_invalid_configs() {
-        let mut pre_v15: serde_json::Value = serde_json::from_str(&testing::minimal()).unwrap();
-        pre_v15["model_settings_builder"] = json!({
-            "reasoning_effort": {
-                "type": "enum",
-                "accepts_none": true,
-                "default": "high",
-                "values": ["low", "high", "max"]
-            }
-        });
-        let err = read(
-            &testing::dir_with(&pre_v15.to_string())
-                .path()
-                .join(FILE_NAME),
-        )
-        .err()
-        .expect("pre-v15 with model_settings_builder must fail");
-        assert!(format!("{err:#}").contains("not supported"), "{err:#}");
-
+    fn model_settings_builder_refuses_what_the_reference_refuses() {
         let make_v15 = |builder: serde_json::Value| {
-            let mut v: serde_json::Value = serde_json::from_str(&testing::minimal()).unwrap();
-            v["config"]["version"] = "v15".into();
-            v["model_settings_builder"] = builder;
-            read(&testing::dir_with(&v.to_string()).path().join(FILE_NAME))
-                .err()
-                .expect("invalid model_settings_builder must fail")
+            model_settings_builder(Some(&builder))
+                .expect_err("invalid model_settings_builder must fail")
         };
 
         let bad_default = make_v15(json!({
@@ -1337,8 +1313,8 @@ mod tests {
         }
     }
 
-    /// A v15 file without a `model_settings_builder` block, or with a null
-    /// one, is refused: the v15 renderer could write no prompt from it.
+    /// A v15 file the native renderer would render, without a
+    /// `model_settings_builder` block or with a null one, is refused at load.
     #[test]
     fn a_v15_file_without_a_model_settings_builder_is_refused() {
         for builder in [None, Some(serde_json::Value::Null)] {
@@ -1347,7 +1323,8 @@ mod tests {
             if let Some(builder) = builder {
                 v["model_settings_builder"] = builder;
             }
-            let err = read(&testing::dir_with(&v.to_string()).path().join(FILE_NAME))
+            let dir = testing::dir_with(&v.to_string());
+            let err = TiktokenTokenizer::from_tekken_file(&dir.path().join(FILE_NAME))
                 .err()
                 .expect("a v15 file without model_settings_builder must fail");
             assert!(
@@ -1361,15 +1338,10 @@ mod tests {
     /// reference's default is.
     #[test]
     fn reasoning_effort_accepts_none_when_the_key_is_left_out() {
-        let mut v: serde_json::Value = serde_json::from_str(&testing::minimal()).unwrap();
-        v["config"]["version"] = "v15".into();
-        v["model_settings_builder"] = json!({
+        let builder = model_settings_builder(Some(&json!({
             "reasoning_effort": {"type": "enum", "default": "high", "values": ["high"]}
-        });
-        let vocab = read(&testing::dir_with(&v.to_string()).path().join(FILE_NAME)).unwrap();
-        let builder = vocab
-            .model_settings_builder
-            .expect("model_settings_builder");
+        })))
+        .unwrap();
         assert!(
             builder
                 .reasoning_effort
@@ -1378,20 +1350,41 @@ mod tests {
         );
     }
 
-    /// A v15 file beside a chat template renders through the template: the
-    /// native renderer is for the checkpoints that ship none.
+    /// A v15 file beside a chat template renders through the template, and
+    /// loads without a `model_settings_builder` block, which only the native
+    /// renderer reads.
     #[test]
     fn a_v15_file_beside_a_chat_template_renders_through_the_template() {
         let mut value: serde_json::Value = serde_json::from_str(&instruct()).unwrap();
         value["config"]["version"] = "v15".into();
-        value["model_settings_builder"] = json!({
-            "reasoning_effort": {"type": "enum", "default": "high", "values": ["high"]}
-        });
         let dir = testing::dir_with(&value.to_string());
         std::fs::write(dir.path().join("chat_template.jinja"), TEMPLATE).unwrap();
         let tokenizer = load(dir.path());
         let (text, _, _) = render(&tokenizer, "hi");
         assert_eq!(text, "<s>[INST]hi[/INST]hello</s>");
+    }
+
+    /// A template set on a v15 checkpoint loaded without one renders as the
+    /// same template given at load does, not through the native renderer.
+    #[test]
+    fn a_template_set_on_a_v15_checkpoint_replaces_the_native_renderer() {
+        let mut value: serde_json::Value = serde_json::from_str(&instruct()).unwrap();
+        value["config"]["version"] = "v15".into();
+        value["model_settings_builder"] = json!({});
+        let dir = testing::dir_with(&value.to_string());
+        let mut tokenizer = load(dir.path());
+        let messages = [json!({"role": "user", "content": "hi"})];
+        // Native: the vocabulary names no [SYSTEM_PROMPT] and the like.
+        assert!(tokenizer
+            .apply_chat_template_with_encoding(&messages, ChatTemplateParams::default(), None)
+            .is_err());
+        tokenizer.set_chat_template(TEMPLATE.to_string()).unwrap();
+
+        let beside = testing::dir_with(&value.to_string());
+        std::fs::write(beside.path().join("chat_template.jinja"), TEMPLATE).unwrap();
+        let at_load = load(beside.path());
+        assert_eq!(render(&tokenizer, "hi"), render(&at_load, "hi"));
+        assert_eq!(render(&tokenizer, "hi").0, "<s>[INST]hi[/INST]hello</s>");
     }
 
     /// A v15 file that names none of a control the renderer writes loads, and
@@ -1418,5 +1411,6 @@ mod tests {
             format!("{err:#}").contains("names no [INST] special token"),
             "{err:#}"
         );
+        assert!(TemplateFailure::is(&err), "{err:#}");
     }
 }

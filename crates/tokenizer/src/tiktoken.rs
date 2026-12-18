@@ -24,8 +24,8 @@ use crate::{
     },
     chat_template::{
         load_chat_template_from_file, python_isspace, ChatTemplateContentFormat,
-        ChatTemplateParams, ChatTemplateState, ConfigChatTemplates, PreparedTools, ThinkingKeyName,
-        ThinkingToggle,
+        ChatTemplateParams, ChatTemplateState, ConfigChatTemplates, PreparedTools, TemplateFailure,
+        ThinkingKeyName, ThinkingToggle,
     },
     encode_path::{self, EncodePath},
     encoders::{
@@ -468,8 +468,8 @@ struct FileVocabulary<K> {
     structural_controls: bool,
     /// `tekken.json`'s `config.version`, when present (e.g. `"v15"`).
     tekken_version: Option<String>,
-    /// `tekken.json`'s `model_settings_builder` block (v15+), when present.
-    model_settings_builder: Option<tekken::ModelSettingsBuilder>,
+    /// `tekken.json`'s `model_settings_builder` block as written, when present.
+    model_settings_builder: Option<serde_json::Value>,
 }
 
 /// Supported Tiktoken models
@@ -921,6 +921,14 @@ impl TiktokenTokenizer {
         } else {
             detect_renderer_from_config(dir)
         };
+        // Only the native renderer reads the builder: checked here, so a v15
+        // checkpoint that renders through its template loads whatever it holds.
+        let model_settings_builder = match renderer {
+            Renderer::MistralV15 => Some(tekken::model_settings_builder(
+                model_settings_builder.as_ref(),
+            )?),
+            Renderer::Jinja | Renderer::KimiK25Tools | Renderer::KimiXtml(_) => None,
+        };
         let missing_control = match renderer {
             Renderer::MistralV15 => mistral_v15::CONTROLS
                 .into_iter()
@@ -1211,10 +1219,13 @@ impl TiktokenTokenizer {
                 false,
             )),
             Renderer::MistralV15 => {
+                // The checkpoint's fault, whatever the request: a template
+                // failure, as a template that cannot render is.
                 if let Some(control) = self.missing_control {
-                    return Err(anyhow::anyhow!(
+                    return Err(TemplateFailure::new(format!(
                         "tekken.json names no {control} special token, which the Mistral v15 renderer writes"
-                    ));
+                    ))
+                    .into());
                 }
                 mistral_v15::render_marked(&messages, &params, self.model_settings_builder.as_ref())
             }
@@ -2157,6 +2168,14 @@ impl TokenizerTrait for TiktokenTokenizer {
         let controls = self.controls.as_ref().filter(|_| self.structural_controls);
         self.chat_template.replace_marked(template, controls)?;
         self.mark_built_controls();
+        // A template given to a v15 checkpoint renders as one given at load
+        // does: through the template, not the native renderer.
+        if matches!(self.renderer, Renderer::MistralV15) {
+            self.renderer = Renderer::Jinja;
+            self.profile = self.renderer.profile();
+            self.tools_key_sorted = self.checkpoint_pieces;
+            self.missing_control = None;
+        }
         Ok(())
     }
 }
