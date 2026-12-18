@@ -1,19 +1,19 @@
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 const BLOCK_BITS: u32 = 9;
 const BLOCK: usize = 1 << BLOCK_BITS;
 
-/// Lock-free atomic bitmap of refused positions in one ordered worker list,
-/// with a 512-place Fenwick index for bounded-time open-rank lookup.
+/// Lock-free atomic bitmap of refused positions with a 512-place Fenwick index.
+/// Concurrent flips on one place can make counts briefly lag; reads clamp to bounds.
 #[derive(Debug)]
 pub struct RefusedSet {
     words: Box<[AtomicU64]>,
     places: u32,
-    count: AtomicU32,
+    count: AtomicI64,
 }
 
 impl RefusedSet {
-    /// Starts open. Panics if the list is too long for its `u32` count.
+    /// Starts open. Panics if `places` exceeds `u32::MAX`.
     #[must_use]
     pub fn new(places: usize) -> Self {
         assert!(u32::try_from(places).is_ok(), "place count exceeds u32");
@@ -21,7 +21,7 @@ impl RefusedSet {
         Self {
             words: (0..words).map(|_| AtomicU64::new(0)).collect(),
             places: places as u32,
-            count: AtomicU32::new(0),
+            count: AtomicI64::new(0),
         }
     }
 
@@ -40,7 +40,7 @@ impl RefusedSet {
             return false;
         }
         let (word, bit) = (&self.words[place / 64], 1 << (place % 64));
-        // AcqRel orders this flip against prior transitions on the word and caller state.
+        // AcqRel pairs caller writes before this flip with later Acquire/AcqRel reads of this word.
         let previous = if refused {
             word.fetch_or(bit, Ordering::AcqRel)
         } else {
@@ -49,18 +49,18 @@ impl RefusedSet {
         if (previous & bit != 0) == refused {
             return false;
         }
-        let delta = if refused { 1 } else { u64::MAX };
+        let delta: i64 = if refused { 1 } else { -1 };
         if self.places as usize > BLOCK {
             let counts = &self.words[(self.places as usize).div_ceil(64)..];
             let mut block = place / BLOCK;
-            // Fenwick counts for complete 512-place blocks follow the bit words.
+            // Fenwick counts for complete 512-place blocks follow the bit words as signed i64 values.
             // Release publishes the bit flip before readers observe the updated counts.
             while let Some(count) = counts.get(block) {
-                count.fetch_add(delta, Ordering::Release);
+                count.fetch_add(delta.cast_unsigned(), Ordering::Release);
                 block |= block + 1;
             }
         }
-        self.count.fetch_add(delta as u32, Ordering::Release);
+        self.count.fetch_add(delta, Ordering::Release);
         true
     }
 }
@@ -71,7 +71,9 @@ impl super::RefusedPlaces for RefusedSet {
     }
 
     fn refused_count(&self) -> usize {
-        self.count.load(Ordering::Acquire) as usize
+        self.count
+            .load(Ordering::Acquire)
+            .clamp(0, i64::from(self.places)) as usize
     }
 
     fn open_at(&self, except: Option<usize>, mut rank: usize) -> Result<usize, usize> {
@@ -89,7 +91,10 @@ impl super::RefusedPlaces for RefusedSet {
                 let middle = first + width;
                 if let Some(count) = counts.get(middle / BLOCK - 1) {
                     let omitted = skip.is_some_and(|p| (first..middle).contains(&p));
-                    let refused = count.load(Ordering::Acquire) as usize;
+                    let refused = count
+                        .load(Ordering::Acquire)
+                        .cast_signed()
+                        .clamp(0, 1i64 << bit) as usize;
                     let open = (width - usize::from(omitted)).saturating_sub(refused);
                     if rank >= open {
                         rank -= open;

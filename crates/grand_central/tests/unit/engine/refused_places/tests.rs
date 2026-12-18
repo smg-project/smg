@@ -141,7 +141,7 @@ fn concurrent_updates_converge_across_block_boundaries() {
                 start.wait();
                 let mut reads = 0usize;
                 while !done.load(Ordering::Acquire) {
-                    let _ = set.refused_count();
+                    assert!(set.refused_count() <= PLACES);
                     let rank = reads % (PLACES + 1);
                     if let Ok(place) = set.open_at(Some(512), rank) {
                         assert!(place < PLACES);
@@ -178,11 +178,15 @@ fn concurrent_updates_converge_across_block_boundaries() {
             }));
         }
 
-        for writer in writers {
-            writer.join().unwrap();
-        }
+        let joined: Vec<_> = writers
+            .into_iter()
+            .map(thread::ScopedJoinHandle::join)
+            .collect();
         done.store(true, Ordering::Release);
         reader.join().unwrap();
+        for result in joined {
+            result.unwrap();
+        }
     });
 
     // Re-apply the final state on the contended boundary places in case writers raced on them.
@@ -200,4 +204,74 @@ fn concurrent_updates_converge_across_block_boundaries() {
     }
     assert_eq!(set.open_at(None, PLACES / 2), Err(PLACES / 2));
     assert_eq!(set.open_at(Some(513), 256), Ok(515));
+}
+
+#[test]
+fn paused_refuse_behind_open_does_not_wrap_count_or_skip_open_blocks() {
+    let set = RefusedSet::new(513);
+    // Pause refuse(0) after flipping bit 0 and complete open(0) before its increments land.
+    set.words[0].fetch_or(1, Ordering::AcqRel);
+    assert!(set.open(0));
+    assert_eq!(
+        (
+            set.refused_count(),
+            set.open_at(None, 0),
+            set.open_at(None, 1),
+            set.open_at(None, 512),
+        ),
+        (0, Ok(0), Ok(1), Ok(512))
+    );
+    set.words[513usize.div_ceil(64)].fetch_add(1, Ordering::Release);
+    set.count.fetch_add(1, Ordering::Release);
+    assert!(set.refuse(0));
+    assert_eq!(set.refused_count(), 1);
+    assert_eq!(set.open_at(None, 0), Ok(1));
+
+    let wide = RefusedSet::new(1025);
+    wide.words[0].fetch_or(1, Ordering::AcqRel);
+    assert!(wide.open(0));
+    assert_eq!(
+        (
+            wide.refused_count(),
+            wide.open_at(None, 0),
+            wide.open_at(None, 512),
+            wide.open_at(None, 1024),
+        ),
+        (0, Ok(0), Ok(512), Ok(1024))
+    );
+    let counts_start = 1025usize.div_ceil(64);
+    wide.words[counts_start].fetch_add(1, Ordering::Release);
+    wide.words[counts_start + 1].fetch_add(1, Ordering::Release);
+    wide.count.fetch_add(1, Ordering::Release);
+    assert!(wide.refuse(0));
+    assert_eq!(wide.refused_count(), 1);
+    assert_eq!(wide.open_at(None, 0), Ok(1));
+}
+
+#[test]
+fn paused_open_behind_refuse_does_not_exceed_list_size() {
+    let single = RefusedSet::new(1);
+    assert!(single.refuse(0));
+    // Pause open(0) after clearing bit 0 and complete refuse(0) before its decrement lands.
+    single.words[0].fetch_and(!1, Ordering::AcqRel);
+    assert!(single.refuse(0));
+    assert_eq!(single.refused_count(), 1);
+    assert_eq!(single.open_at(None, 0), Err(0));
+    single.count.fetch_sub(1, Ordering::Release);
+    assert!(single.open(0));
+    assert_eq!(single.refused_count(), 0);
+    assert_eq!(single.open_at(None, 0), Ok(0));
+
+    let full = refused_set(513, |at| at < 512);
+    full.words[0].fetch_and(!1, Ordering::AcqRel);
+    assert!(full.refuse(0));
+    assert_eq!(full.open_at(None, 0), Ok(512));
+    assert!(full.refuse(512));
+    assert_eq!(full.refused_count(), 513);
+    assert_eq!(full.open_at(None, 0), Err(0));
+    full.words[513usize.div_ceil(64)].fetch_sub(1, Ordering::Release);
+    full.count.fetch_sub(1, Ordering::Release);
+    assert!(full.open(0));
+    assert_eq!(full.refused_count(), 512);
+    assert_eq!(full.open_at(None, 0), Ok(0));
 }
