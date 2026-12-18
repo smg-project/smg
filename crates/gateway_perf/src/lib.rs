@@ -5,7 +5,7 @@
 //! fixed number of requests, and the gateway's own counters over the window, read from outside:
 //!
 //! - `cpu`: instructions per request (user, and user+kernel) and cycles from `perf stat` on
-//!   the gateway pid when hardware counters exist; CPU time per request (/proc utime+stime) always.
+//!   the gateway pid when `perf` can count them; CPU time per request (/proc utime+stime) always.
 //! - `alloc`: allocation calls and KiB requested per request, exact, from jemalloc's exit
 //!   statistics (`_RJEM_MALLOC_CONF=stats_print:true`, printed at a clean shutdown; no special
 //!   build).

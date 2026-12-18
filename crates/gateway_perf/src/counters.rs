@@ -117,8 +117,8 @@ pub struct Snapshot {
 }
 
 /// Wait between a settled snapshot's scrape and its memory read: the scrape, the first
-/// allocating work after an idle second, starts a purge that steps the anonymous set down
-/// for up to half a second.
+/// allocating work after an idle second, starts the allocator's purge, which steps the
+/// anonymous set down for up to half a second.
 pub const STATUS_SETTLE: Duration = Duration::from_secs(1);
 
 /// The gateway's state now: the scrape, then the clock, the CPU time and the memory.

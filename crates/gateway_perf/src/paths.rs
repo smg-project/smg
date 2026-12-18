@@ -387,7 +387,7 @@ pub fn answers(spec: &PathSpec, count: usize, wire: &str) -> Vec<Value> {
     });
     if spec.client.contains(&"--logprobs") {
         answer["logprobs"] = if wire == "http" {
-            // The text wire has no ids, so one scripted value per piece stands in for them.
+            // The text wire makes up no logprobs (it has no ids): one scripted value per piece.
             let pieces = answer["output_text"].as_array().map_or(0, Vec::len);
             json!((0..pieces)
                 .map(|i| -0.125 * ((i % 8) as f64 + 1.0))
