@@ -98,7 +98,7 @@ fn filed_pair(
     store.deciding(|world| {
         let decided = decide_pair(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
-        issue_pair(store, world, &taken, term, &decision, booked)
+        issue_pair(store, world, objects, &taken, term, &decision, booked)
     })
 }
 
