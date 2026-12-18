@@ -9,7 +9,7 @@
 //! The recorder is this binary's, installed once for all its tests (see
 //! `recorder()` in the group's `mod.rs`).
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 
 use smg::{
     observability::{
@@ -56,6 +56,9 @@ async fn every_smg_family_has_help_text() {
     Metrics::record_worker_consistent_hashing_policy_branch("routing_key_hit");
     Metrics::record_worker_prefix_hash_policy_branch("ring_hit");
     WorkerMetrics::set_worker_routing_keys_active(&WorkerHandles::new(worker), 1);
+    Metrics::record_pd_admission_queue_entered();
+    Metrics::record_pd_admission_queue_exited();
+    Metrics::record_pd_admission_wait_duration(Duration::from_millis(5));
     Metrics::record_pd_admission_wait();
     Metrics::record_pd_admission_shed();
     Metrics::record_worker_overload_shed("selection");

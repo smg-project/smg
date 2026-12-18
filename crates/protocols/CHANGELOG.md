@@ -46,6 +46,13 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Added
 
+- Set `GenerateRequest.return_prompt_token_ids` to `true` to receive the full prompt sent to
+  the worker in `GenerateResponse.prompt_token_ids` on each collected answer. The flag defaults
+  to `false` and is serialized only when true. The response omits the ids unless requested.
+  The gateway's gRPC path fills the ids and rejects the flag on a stream with HTTP 400
+  (`return_prompt_token_ids_not_supported_with_stream`). The HTTP routers forward the flag and
+  do not fill the ids: through them an answer carries the ids only if the worker returns them.
+  Callers that use a full Rust struct literal for either type must add the new field.
 - `ChatCompletionRequest.return_prompt_text` (a boolean, `false` unless sent, serialized only
   when `true`), `ChatCompletionResponse.prompt_text` and
   `ChatCompletionStreamResponse.prompt_text` (an optional string each, absent unless set): a chat
