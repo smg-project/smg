@@ -782,6 +782,14 @@ impl Cell {
                         "{}: `took_ms` holds of every time",
                         at()
                     );
+                    ensure!(
+                        !answers.attempts.is_some_and(|bound| bound.holds_of_all()),
+                        "{}: `attempts` holds of every count",
+                        at()
+                    );
+                    if answers.attempts.is_some() {
+                        self.check_attempts_ids(of, &at)?;
+                    }
                     for (word, order) in [
                         ("ended_before", &answers.ended_before),
                         ("ended_after", &answers.ended_after),
@@ -914,6 +922,429 @@ impl Cell {
         }
         Ok(())
     }
+
+    /// The HTTP headers the gateway checks for a request ID, in order, matching
+    /// `model_gateway`'s `--request-id-headers` flag and default list.
+    pub(crate) fn request_id_headers(&self) -> Vec<String> {
+        request_id_headers(&self.gateway.args)
+    }
+
+    fn check_attempts_ids(&self, of: &str, at: &impl Fn() -> String) -> Result<()> {
+        let has_grpc = self.workers.iter().any(Worker::speaks_grpc);
+        let id_headers = self.request_id_headers();
+        let mut ids = Vec::new();
+        for step in &self.script {
+            let Step::Send(send) = step else {
+                continue;
+            };
+            for (name, value) in &send.headers {
+                if name.eq_ignore_ascii_case(crate::receipts::REQUEST_ID_HEADER) {
+                    ids.push(IdTemplate {
+                        send: &send.name,
+                        template: value,
+                        count: send.count,
+                        kind: "`x-request-id`",
+                    });
+                }
+            }
+            if send.to.is_none() {
+                match selected_request_id_header(send, &id_headers) {
+                    Some(SelectedRequestId::Known { name, value })
+                        if !name.eq_ignore_ascii_case(crate::receipts::REQUEST_ID_HEADER) =>
+                    {
+                        ids.push(IdTemplate {
+                            send: &send.name,
+                            template: value,
+                            count: send.count,
+                            kind: "configured request-id header",
+                        });
+                    }
+                    Some(SelectedRequestId::Transport(name)) => {
+                        bail!(
+                            "{}: the gateway selects HTTP transport header `{name}` as its \
+                             request ID for send `{}`, so `attempts` cannot guarantee unique IDs \
+                             across requests",
+                            at(),
+                            send.name
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            if has_grpc {
+                if let Some(rid) = send.body.as_ref().and_then(|body| body.get("rid")) {
+                    match rid {
+                        Value::Null => {}
+                        Value::String(text) if text.is_empty() => {
+                            ensure!(
+                                send.name != of,
+                                "{}: the send `{of}` carries an empty `body.rid`, and gRPC \
+                                 requests carry `body.rid` instead of `x-request-id`, so \
+                                 `attempts` cannot match its receipts",
+                                at()
+                            );
+                        }
+                        Value::String(text) => ids.push(IdTemplate {
+                            send: &send.name,
+                            template: text,
+                            count: send.count,
+                            kind: "gRPC `body.rid`",
+                        }),
+                        _ => {
+                            ensure!(
+                                send.name != of,
+                                "{}: the send `{of}` carries a non-string `body.rid`, and gRPC \
+                                 requests carry `body.rid` instead of `x-request-id`, so \
+                                 `attempts` cannot match its receipts",
+                                at()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for (i, left) in ids.iter().enumerate() {
+            if left.send == of
+                && left.count > 1
+                && !placeholders(left.template).contains(&REQUEST_NUMBER)
+            {
+                let note = if left.kind == "gRPC `body.rid`" {
+                    " (gRPC requests carry `body.rid` instead of `x-request-id`)"
+                } else {
+                    ""
+                };
+                bail!(
+                    "{}: the send `{of}` sends one literal {} on every request, so `attempts` \
+                     cannot tell its requests apart{note}",
+                    at(),
+                    left.kind
+                );
+            }
+            for right in &ids[i + 1..] {
+                if left.send != of && right.send != of {
+                    continue;
+                }
+                if left.send == right.send {
+                    if left.kind != right.kind && left.template != right.template {
+                        if let Some(shared) =
+                            cross_index_collision(left, right, has_grpc).with_context(at)?
+                        {
+                            bail!(
+                                "{}: the send `{of}` reuses `{shared}` across {} and {}, so \
+                                 `attempts` cannot tell its requests apart",
+                                at(),
+                                left.kind,
+                                right.kind
+                            );
+                        }
+                    }
+                    continue;
+                }
+                if let Some(shared) = templates_collide(left, right, has_grpc).with_context(at)? {
+                    let (own, other) = if left.send == of {
+                        (left, right)
+                    } else {
+                        (right, left)
+                    };
+                    bail!(
+                        "{}: the send `{of}` shares `{shared}` ({}) with send `{}` ({}), so \
+                         `attempts` cannot tell their requests apart",
+                        at(),
+                        own.kind,
+                        other.send,
+                        other.kind
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+const DEFAULT_REQUEST_ID_HEADERS: [&str; 4] = [
+    crate::receipts::REQUEST_ID_HEADER,
+    "x-correlation-id",
+    "x-trace-id",
+    "request-id",
+];
+
+/// The HTTP headers the gateway checks for a request ID, in order, matching
+/// `model_gateway`'s `--request-id-headers` flag and default list.
+pub(crate) fn request_id_headers(args: &[String]) -> Vec<String> {
+    let mut headers = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--request-id-headers" {
+            i += 1;
+            while i < args.len() && !args[i].starts_with('-') {
+                headers.push(args[i].to_ascii_lowercase());
+                i += 1;
+            }
+        } else if let Some(value) = args[i].strip_prefix("--request-id-headers=") {
+            if !value.is_empty() {
+                headers.push(value.to_ascii_lowercase());
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if headers.is_empty() {
+        DEFAULT_REQUEST_ID_HEADERS
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect()
+    } else {
+        headers
+    }
+}
+
+/// Header selected by the gateway's `--request-id-headers` precedence for a send.
+pub(crate) enum SelectedRequestId<'a> {
+    /// A header with a known template/value (explicit in `send.headers` or
+    /// injected by the harness such as `content-type: application/json`).
+    Known { name: &'a str, value: &'a str },
+    /// An HTTP transport header injected by the client (`host`, `content-length`)
+    /// whose value is chosen at send time, overriding any later configured header.
+    Transport(&'a str),
+}
+
+/// The first header in `id_headers` that the request will carry on the wire
+/// (including harness-injected `x-request-id`, `content-type`, `accept`, and
+/// client transport headers), returning `None` when the harness's generated
+/// `x-request-id` wins or no configured header is present.
+pub(crate) fn selected_request_id_header<'a>(
+    send: &'a SendStep,
+    id_headers: &'a [String],
+) -> Option<SelectedRequestId<'a>> {
+    for configured in id_headers {
+        if let Some((name, value)) = send
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(configured))
+        {
+            return Some(SelectedRequestId::Known {
+                name: name.as_str(),
+                value: value.as_str(),
+            });
+        }
+        if configured.eq_ignore_ascii_case(crate::receipts::REQUEST_ID_HEADER) {
+            return None;
+        }
+        if configured.eq_ignore_ascii_case("content-type") {
+            return Some(SelectedRequestId::Known {
+                name: "content-type",
+                value: "application/json",
+            });
+        }
+        if configured.eq_ignore_ascii_case("accept") {
+            return Some(SelectedRequestId::Known {
+                name: "accept",
+                value: "*/*",
+            });
+        }
+        if configured.eq_ignore_ascii_case("host")
+            || configured.eq_ignore_ascii_case("content-length")
+        {
+            return Some(SelectedRequestId::Transport(configured.as_str()));
+        }
+    }
+    None
+}
+
+struct IdTemplate<'a> {
+    send: &'a str,
+    template: &'a str,
+    count: u32,
+    kind: &'static str,
+}
+
+const MAX_EXPAND_CHECK: u32 = 4096;
+
+fn fill_number(template: &str, number: u32) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some((before, after)) = rest.split_once("${") {
+        let Some((name, behind)) = after.split_once('}') else {
+            break;
+        };
+        out.push_str(before);
+        if name == REQUEST_NUMBER {
+            out.push_str(&number.to_string());
+        } else {
+            out.push_str("${");
+            out.push_str(name);
+            out.push('}');
+        }
+        rest = behind;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn matches_template(literal: &str, template: &str, count: u32) -> Option<u32> {
+    if !placeholders(template).contains(&REQUEST_NUMBER) {
+        return (literal == template).then_some(0);
+    }
+    let (prefix, _) = template.split_once("${n}")?;
+    let after = literal.strip_prefix(prefix)?;
+    let max_digits = after.bytes().take_while(u8::is_ascii_digit).count().min(10);
+    (1..=max_digits).find_map(|len| {
+        let n = after[..len].parse::<u32>().ok()?;
+        (n < count && fill_number(template, n) == literal).then_some(n)
+    })
+}
+
+fn match_exact_or_derived(
+    candidate: &str,
+    other: &IdTemplate<'_>,
+    has_grpc: bool,
+    exclude_index: Option<u32>,
+) -> Option<String> {
+    if matches_template(candidate, other.template, other.count)
+        .is_some_and(|index| exclude_index != Some(index))
+    {
+        return Some(candidate.to_string());
+    }
+    if has_grpc {
+        for base in crate::receipts::derived_bases(candidate) {
+            if matches_template(base, other.template, other.count)
+                .is_some_and(|index| exclude_index != Some(index))
+            {
+                return Some(format!("{candidate} (derived from `{base}`)"));
+            }
+        }
+    }
+    None
+}
+
+fn literal_vs_template_collide(
+    literal: &IdTemplate<'_>,
+    templated: &IdTemplate<'_>,
+    has_grpc: bool,
+) -> Result<Option<String>> {
+    if let Some(found) = match_exact_or_derived(literal.template, templated, has_grpc, None) {
+        return Ok(Some(found));
+    }
+    if !has_grpc {
+        return Ok(None);
+    }
+    if let Some(found) = (0..templated.count.min(MAX_EXPAND_CHECK)).find_map(|n| {
+        let candidate = fill_number(templated.template, n);
+        match_exact_or_derived(&candidate, literal, true, None)
+    }) {
+        return Ok(Some(found));
+    }
+    ensure!(
+        templated.count <= MAX_EXPAND_CHECK,
+        "cannot verify that `{}` (count {}) does not overlap gRPC wire IDs derived from `{}` \
+         above {MAX_EXPAND_CHECK} requests",
+        templated.template,
+        templated.count,
+        literal.template
+    );
+    Ok(None)
+}
+
+fn templates_collide(
+    left: &IdTemplate<'_>,
+    right: &IdTemplate<'_>,
+    has_grpc: bool,
+) -> Result<Option<String>> {
+    if left.template == right.template {
+        return Ok(Some(fill_number(left.template, 0)));
+    }
+    let left_has_n = placeholders(left.template).contains(&REQUEST_NUMBER);
+    let right_has_n = placeholders(right.template).contains(&REQUEST_NUMBER);
+    match (left_has_n, right_has_n) {
+        (false, false) => Ok(match_exact_or_derived(left.template, right, has_grpc, None)
+            .or_else(|| match_exact_or_derived(right.template, left, has_grpc, None))),
+        (false, true) => literal_vs_template_collide(left, right, has_grpc),
+        (true, false) => literal_vs_template_collide(right, left, has_grpc),
+        (true, true) if !has_grpc => {
+            let (smaller, larger) = if left.count <= right.count {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            if let Some(found) = (0..smaller.count.min(MAX_EXPAND_CHECK)).find_map(|n| {
+                let candidate = fill_number(smaller.template, n);
+                matches_template(&candidate, larger.template, larger.count).map(|_| candidate)
+            }) {
+                return Ok(Some(found));
+            }
+            ensure!(
+                smaller.count <= MAX_EXPAND_CHECK,
+                "cannot verify that templated IDs `{}` (count {}) and `{}` (count {}) do not \
+                 collide above {MAX_EXPAND_CHECK} requests",
+                left.template,
+                left.count,
+                right.template,
+                right.count
+            );
+            Ok(None)
+        }
+        (true, true) => {
+            if let Some(found) = (0..left.count.min(MAX_EXPAND_CHECK))
+                .find_map(|n| {
+                    let candidate = fill_number(left.template, n);
+                    match_exact_or_derived(&candidate, right, true, None)
+                })
+                .or_else(|| {
+                    (0..right.count.min(MAX_EXPAND_CHECK)).find_map(|n| {
+                        let candidate = fill_number(right.template, n);
+                        match_exact_or_derived(&candidate, left, true, None)
+                    })
+                })
+            {
+                return Ok(Some(found));
+            }
+            ensure!(
+                left.count <= MAX_EXPAND_CHECK && right.count <= MAX_EXPAND_CHECK,
+                "cannot verify that templated IDs `{}` (count {}) and `{}` (count {}) do not \
+                 overlap above {MAX_EXPAND_CHECK} requests",
+                left.template,
+                left.count,
+                right.template,
+                right.count
+            );
+            Ok(None)
+        }
+    }
+}
+
+fn cross_index_collision(
+    left: &IdTemplate<'_>,
+    right: &IdTemplate<'_>,
+    has_grpc: bool,
+) -> Result<Option<String>> {
+    if left.count <= 1 {
+        return Ok(None);
+    }
+    if let Some(found) = (0..left.count.min(MAX_EXPAND_CHECK))
+        .find_map(|n| {
+            let candidate = fill_number(left.template, n);
+            match_exact_or_derived(&candidate, right, has_grpc, Some(n))
+        })
+        .or_else(|| {
+            has_grpc.then(|| {
+                (0..right.count.min(MAX_EXPAND_CHECK)).find_map(|n| {
+                    let candidate = fill_number(right.template, n);
+                    match_exact_or_derived(&candidate, left, true, Some(n))
+                })
+            })?
+        })
+    {
+        return Ok(Some(found));
+    }
+    ensure!(
+        left.count <= MAX_EXPAND_CHECK,
+        "cannot verify that `{}` and `{}` do not collide across indices above \
+         {MAX_EXPAND_CHECK} requests",
+        left.template,
+        right.template
+    );
+    Ok(None)
 }
 
 /// Calls `read` with every text of a JSON value, at any depth.
