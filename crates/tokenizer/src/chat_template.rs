@@ -9,7 +9,7 @@ use std::{
     fs, io, iter,
     ops::Range,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU8, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock, PoisonError,
     },
 };
@@ -1121,7 +1121,7 @@ impl PreparedTools {
             min_compact_len: AtomicUsize::new(0),
             limit: OnceLock::new(),
             used: AtomicUsize::new(0),
-            render_stage: std::sync::atomic::AtomicU8::new(0),
+            render_stage: AtomicU8::new(0),
         });
         let mut min_len = 2usize.saturating_add(budget.tools.len().saturating_sub(1));
         let items = budget
@@ -1239,7 +1239,7 @@ struct TojsonBudget {
     /// keys (never exceeds `limit`); top-level tool texts sit outside this cap.
     used: AtomicUsize,
     /// Saturated render count (`0` unrendered, `1` first render, `2` reused).
-    render_stage: std::sync::atomic::AtomicU8,
+    render_stage: AtomicU8,
 }
 
 /// Which cache node owns a [`TojsonCache`], deciding what bytes reserve budget.
@@ -1367,13 +1367,15 @@ fn is_default_tojson_args(
         && separators.key.as_ref() == b": "
 }
 
+type TojsonEntries = Mutex<Vec<(TojsonArgs, Value)>>;
+
 /// Per-node `tojson` text cache sharing one lazily sized byte budget.
 /// Default-argument renders use the lock-free inline slot with zero allocations.
 struct TojsonCache {
     default_text: OnceLock<Value>,
-    other: OnceLock<Box<Mutex<Vec<(TojsonArgs, Value)>>>>,
+    other: OnceLock<Box<TojsonEntries>>,
     budget: Arc<TojsonBudget>,
-    slots: std::sync::atomic::AtomicU8,
+    slots: AtomicU8,
     kind: CacheKind,
 }
 
@@ -1580,7 +1582,7 @@ impl TojsonCache {
             default_text: OnceLock::new(),
             other: OnceLock::new(),
             budget: Arc::clone(budget),
-            slots: std::sync::atomic::AtomicU8::new(0),
+            slots: AtomicU8::new(0),
             kind,
         }
     }
