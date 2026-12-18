@@ -797,6 +797,9 @@ impl Since {
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     if was != next {
                         self.load_limits.moved(self.pool, was, next);
+                        if next & !was != 0 {
+                            self.load_limits.close(self.pool);
+                        }
                         if cleared {
                             // A send may have seen a mark that the restate just cleared.
                             self.judged();

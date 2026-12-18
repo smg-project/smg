@@ -210,3 +210,139 @@ async fn the_signals_of_a_load_limit_add_up_in_the_order_of_their_names() {
     assert_eq!(held(engine), (vec![0.0, 1.6], 0));
     task.abort();
 }
+
+/// One report per worker of the list, sampled now, stating `load.running`.
+fn running(counts: &[i32]) -> HashMap<String, WorkerLoadResponse> {
+    let sampled_at = Some(tokio::time::Instant::now().into_std());
+    counts
+        .iter()
+        .enumerate()
+        .map(|(at, &reqs)| {
+            let mut report = WorkerLoadResponse {
+                sampled_at,
+                ..one_rank_load_reqs_only(0, 0.0, 0.0)
+            };
+            report.loads[0].num_running_reqs = reqs;
+            (url(at), report)
+        })
+        .collect()
+}
+
+/// A granted turn whose capacity closes before the caller returns must wait
+/// again at the head of its queue instead of lifting overload onto a full
+/// worker.
+#[tokio::test(start_paused = true)]
+async fn a_returning_turn_waits_again_when_capacity_closes_before_it_returns() {
+    let load_limits = json!({
+        "single": [
+            { "limit": 2, "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }] },
+        ],
+    });
+    let document = holding(stock("round_robin"), 1, load_limits, 2);
+    let engine = hosted(&document);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (feed, channel) = monitor(&running(&[2, 2]));
+    engine.set_loads(channel);
+    let task = spawned(engine.run()).await;
+    let place = |ticket: Option<Ticket>| {
+        let request = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let Err(Unplaced::Held(first)) = place(None).map(|_| ()) else {
+        panic!("both workers are at limit");
+    };
+    let Err(Unplaced::Held(second)) = place(None).map(|_| ()) else {
+        panic!("second ticket should queue behind first");
+    };
+    assert_eq!(counted(engine, AdmissionResult::Held), 2);
+
+    // Worker 0 opens for one turn; first ticket receives its turn.
+    tokio::time::advance(Duration::from_millis(10)).await;
+    feed.publish(&running(&[1, 2]));
+    settle().await;
+    assert_eq!(engine.turn(first).await, Turn::Now);
+    assert_eq!(stood(engine).1, 1, "one turn is out");
+
+    // Before first returns, a report closes worker 0 again.
+    tokio::time::advance(Duration::from_millis(10)).await;
+    feed.publish(&running(&[2, 2]));
+    settle().await;
+    let again = place(Some(first)).map(|_| ());
+    let Err(Unplaced::Held(reheld)) = again else {
+        panic!("capacity closed before turn returned; must not over-admit: {again:?}");
+    };
+    assert_eq!(reheld.id, first.id, "keeps original ticket number");
+    assert_eq!(stood(engine).1, 0, "stale turn released");
+    assert_eq!(
+        counted(engine, AdmissionResult::Held),
+        2,
+        "re-holding must not count Held twice"
+    );
+    assert!(
+        !engine.tickets.turned_for(reheld.id, MODEL, FIRST),
+        "re-held ticket is waiting, not turned"
+    );
+
+    // When capacity reopens, first wakes ahead of second and places on worker 0.
+    tokio::time::advance(Duration::from_millis(10)).await;
+    feed.publish(&running(&[1, 2]));
+    settle().await;
+    assert_eq!(engine.turn(reheld).await, Turn::Now);
+    assert!(!engine.tickets.turned_for(second.id, MODEL, FIRST));
+    let placed = place(Some(reheld)).expect("room reopened for first");
+    assert!(Arc::ptr_eq(&placed.worker, &list[0]));
+    drop(placed);
+    task.abort();
+}
+
+/// An arrival that passed the open latch must wait rather than lift overload
+/// when a load report closes every worker before placement runs.
+#[tokio::test(start_paused = true)]
+async fn an_open_gate_arrival_waits_when_capacity_closes_before_placement() {
+    let load_limits = json!({
+        "single": [
+            { "limit": 2, "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }] },
+        ],
+    });
+    let document = holding(stock("round_robin"), 1, load_limits, 2);
+    let engine = hosted(&document);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    publish_reports(engine, &running(&[1, 2]));
+    // Register the list on the load limits first so the latch is open.
+    let warm = request(-100, 0, None, WorkerLists::Single(members.lent()));
+    drop(engine.place(&warm).expect("worker 0 has room"));
+    assert_eq!(counted(engine, AdmissionResult::Passed), 1);
+
+    // Close both workers right after `step()` sees the open latch and before
+    // `binding_labels::decide()` reads worker verdicts.
+    tokio::time::advance(Duration::from_millis(10)).await;
+    let closed = running(&[2, 2]);
+    after_step(move || publish_reports(engine, &closed));
+    let arrival = request(-100, 0, None, WorkerLists::Single(members.lent()));
+    let Err(Unplaced::Held(ticket)) = engine.place(&arrival).map(|_| ()) else {
+        panic!("workers closed behind open gate; must hold instead of lifting overload");
+    };
+    assert_eq!(
+        counted(engine, AdmissionResult::Passed),
+        1,
+        "cancelled open-gate pass must not increment Passed"
+    );
+    assert_eq!(counted(engine, AdmissionResult::Held), 1);
+
+    // When room reopens, the held request gets its turn and places on worker 0.
+    tokio::time::advance(Duration::from_millis(10)).await;
+    publish_reports(engine, &running(&[1, 2]));
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let placed = engine
+        .place(&request(
+            -100,
+            0,
+            Some(ticket),
+            WorkerLists::Single(members.lent()),
+        ))
+        .expect("room reopened");
+    assert!(Arc::ptr_eq(&placed.worker, &list[0]));
+    drop(placed);
+}

@@ -294,6 +294,23 @@ impl LoadLimits {
         })
     }
 
+    /// Whether each enforced pool still has at least one worker with room at
+    /// `part`'s level, without comparing against `turns_out`.
+    pub(crate) fn has_room(&self, part: impl Booked, pools: u8) -> bool {
+        if self.unbooking_closed() {
+            return false;
+        }
+        let level = part.level();
+        let enforced = self.enforced_queue_pools();
+        if pools & enforced & (FIRST | DECODES) == 0 {
+            return true;
+        }
+        self.pools.iter().enumerate().all(|(pool, room)| {
+            enforced & (1 << pool) == 0
+                || room.free.get(level).map_or(0, |free| free.load(SeqCst)) > 0
+        })
+    }
+
     /// Ends a turn on the pools of `pools`: the request's placing call
     /// picked its workers, or gave the request up. Where a level stands
     /// closed the latch is set by the counts again ([`Self::latched`]),
@@ -525,6 +542,16 @@ impl LoadLimits {
     pub(crate) fn fits(&self, part: impl Booked, pools: u8) -> bool {
         let on = pools & self.enforced_queue_pools();
         self.candidate(part)
+            && (0..self.pools.len())
+                .filter(|pool| on & (1 << pool) != 0)
+                .all(|pool| self.taken_on(pool, (part.level(), part.whole()), false))
+    }
+
+    /// [`Self::fits`] for a returning turn whose slot is already counted in `turns_out`.
+    #[inline(never)]
+    pub(crate) fn fits_open(&self, part: impl Booked, pools: u8) -> bool {
+        let on = pools & self.enforced_queue_pools();
+        self.has_room(part, pools)
             && (0..self.pools.len())
                 .filter(|pool| on & (1 << pool) != 0)
                 .all(|pool| self.taken_on(pool, (part.level(), part.whole()), false))

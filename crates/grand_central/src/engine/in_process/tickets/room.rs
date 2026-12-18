@@ -23,6 +23,22 @@ impl Room for LoadLimits {
         (!entries.sizes(band) || self.fits(part, pools)) && Self::book(self, part, pools)
     }
 
+    fn has_room(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+        let Some(band) = band else {
+            return Self::has_room(self, part, pools);
+        };
+        let entries = self.entries();
+        let part = Under {
+            part,
+            level: entries.level_of(band),
+        };
+        if entries.sizes(band) {
+            self.fits_open(part, pools)
+        } else {
+            Self::has_room(self, part, pools)
+        }
+    }
+
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
         let entries = self.entries();
         let part = Under {
