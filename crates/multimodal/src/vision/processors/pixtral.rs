@@ -27,7 +27,7 @@ use crate::{
         scratch,
         transforms::{
             plain_buffer, resize_bicubic_torch_aa_rgb, resize_inter_area_f32_rgb_into_chw,
-            rgb_bytes, TransformError,
+            rgb_bytes, InterAreaPixelNorm, InterAreaRescale, TransformError,
         },
     },
 };
@@ -123,6 +123,10 @@ pub struct PixtralProcessor {
     /// the reference's fused arithmetic; its channel block is one image plane
     /// of the batch, set per call.
     norm: PixelNorm,
+    /// Post-resize rescaling and normalization for `PixtralBackend::MistralCommon`:
+    /// honors `do_rescale`, `rescale_factor`, and `do_normalize` while keeping
+    /// the default `((px / 255.0) - mean) / std` arithmetic bit-for-bit.
+    mistral_common_norm: InterAreaPixelNorm,
     /// Precomputed AVX2 `bfloat16` interleaved-RGB plane formula where it
     /// reproduces `PixelNorm::table_f32` bit-for-bit.
     bf16_formula: Option<PatchFormula>,
@@ -187,6 +191,30 @@ impl PixtralProcessor {
         };
 
         let norm = pixel_norm(config, DEFAULT_IMAGE_MEAN, DEFAULT_IMAGE_STD, 1);
+        let do_rescale = config.do_rescale.unwrap_or(true);
+        let rescale_factor = config.get_rescale_factor();
+        let rescale = if !do_rescale {
+            InterAreaRescale::None
+        } else if rescale_factor == 1.0 / 255.0 {
+            InterAreaRescale::Div255
+        } else {
+            InterAreaRescale::Mul(rescale_factor as f32)
+        };
+        let normalize = config.do_normalize.unwrap_or(true).then(|| {
+            (
+                [
+                    image_mean[0] as f32,
+                    image_mean[1] as f32,
+                    image_mean[2] as f32,
+                ],
+                [
+                    image_std[0] as f32,
+                    image_std[1] as f32,
+                    image_std[2] as f32,
+                ],
+            )
+        });
+        let mistral_common_norm = InterAreaPixelNorm { rescale, normalize };
         let table_f32 = norm.table_f32();
         let bf16_formula = PatchFormula::of_table(&table_f32, &norm);
         let bf16_writer = WireWriter::new(&norm, EncoderDtype::BFloat16).map(Arc::new);
@@ -199,6 +227,7 @@ impl PixtralProcessor {
             image_mean,
             image_std,
             norm,
+            mistral_common_norm,
             bf16_formula,
             bf16_writer,
             f32_writer,
@@ -599,28 +628,21 @@ impl PixtralProcessor {
             .collect();
         let max_height = sizes.iter().map(|(h, _)| *h).max().unwrap_or(0);
         let max_width = sizes.iter().map(|(_, w)| *w).max().unwrap_or(0);
-        let plane = max_height * max_width;
         let batch_size = images.len();
+        let (plane, image_len, total) = validated_f32_layout(batch_size, max_height, max_width)?;
+        let mut batch = scratch::try_take_f32_cap(total).map_err(|e| {
+            TransformError::ReserveRefused(format!("cannot reserve pixtral f32 output: {e}"))
+        })?;
+        batch.resize(total, 0.0);
         let original_sizes = images
             .iter()
             .map(|image| (image.height(), image.width()))
             .collect();
         let mut feature_token_counts = Vec::with_capacity(batch_size);
-        let mean = [
-            self.image_mean[0] as f32,
-            self.image_mean[1] as f32,
-            self.image_mean[2] as f32,
-        ];
-        let std = [
-            self.image_std[0] as f32,
-            self.image_std[1] as f32,
-            self.image_std[2] as f32,
-        ];
-        let mut batch = scratch::take_f32(batch_size * 3 * plane);
         for ((image, &(target_h, target_w)), dst_slot) in images
             .iter()
             .zip(&sizes)
-            .zip(batch.chunks_exact_mut(3 * plane))
+            .zip(batch.chunks_exact_mut(image_len))
         {
             feature_token_counts.push(self.calculate_num_tokens(image.width(), image.height())?);
             if image.color().has_alpha() {
@@ -632,8 +654,7 @@ impl PixtralProcessor {
                     src_h,
                     target_w as u32,
                     target_h as u32,
-                    mean,
-                    std,
+                    self.mistral_common_norm,
                     dst_slot,
                     plane,
                     max_width,
@@ -646,8 +667,7 @@ impl PixtralProcessor {
                     src_h as u32,
                     target_w as u32,
                     target_h as u32,
-                    mean,
-                    std,
+                    self.mistral_common_norm,
                     dst_slot,
                     plane,
                     max_width,
@@ -715,6 +735,31 @@ fn validated_wire_layout(
         )));
     }
     Ok((plane, image_bytes, total))
+}
+
+/// Validates the element arithmetic and allocation layout of a
+/// `[batch_size, 3, height, width]` F32 tensor buffer, returning
+/// `(plane, image_len, total)` or `TransformError::ReserveRefused`.
+fn validated_f32_layout(
+    batch_size: usize,
+    height: usize,
+    width: usize,
+) -> Result<(usize, usize, usize), TransformError> {
+    let plane = height
+        .checked_mul(width)
+        .ok_or_else(|| TransformError::ReserveRefused("pixtral f32 plane overflow".to_string()))?;
+    let image_len = plane.checked_mul(3).ok_or_else(|| {
+        TransformError::ReserveRefused("pixtral f32 image size overflow".to_string())
+    })?;
+    let total = batch_size
+        .checked_mul(image_len)
+        .ok_or_else(|| TransformError::ReserveRefused("pixtral f32 length overflow".to_string()))?;
+    if Layout::array::<f32>(total).is_err() {
+        return Err(TransformError::ReserveRefused(format!(
+            "pixtral f32 layout overflow ({total} elements)"
+        )));
+    }
+    Ok((plane, image_len, total))
 }
 
 /// Returns `true` when `images.len() >= 2` and any trailing image
@@ -844,7 +889,9 @@ impl VisionPreProcessor for PixtralProcessor {
             .collect();
         let max_height = sizes.iter().map(|(h, _)| *h).max().unwrap_or(0);
         let max_width = sizes.iter().map(|(_, w)| *w).max().unwrap_or(0);
-        let plane = max_height * max_width;
+        let plane = max_height
+            .checked_mul(max_width)
+            .ok_or_else(|| TransformError::ReserveRefused("pixtral plane overflow".to_string()))?;
         let batch_size = images.len();
         let original_sizes = images
             .iter()
@@ -882,6 +929,12 @@ impl VisionPreProcessor for PixtralProcessor {
             // padding is 0.0, a value no byte maps to. The batch is the
             // floats: every byte through the table a float destination would
             // apply, 0.0 beyond each image's own grid.
+            let (_plane, image_len, total) =
+                validated_f32_layout(batch_size, max_height, max_width)?;
+            let mut batch = scratch::try_take_f32_cap(total).map_err(|e| {
+                TransformError::ReserveRefused(format!("cannot reserve pixtral f32 output: {e}"))
+            })?;
+            batch.resize(total, 0.0);
             let mut planes = Vec::with_capacity(batch_size);
             for image in images {
                 planes.push(self.planes_of(image)?);
@@ -889,9 +942,8 @@ impl VisionPreProcessor for PixtralProcessor {
                     .push(self.calculate_num_tokens(image.width(), image.height())?);
             }
             let table = norm.table_f32();
-            let mut batch = scratch::take_f32(batch_size * 3 * plane);
             for ((image_planes, (height, width)), image) in
-                planes.iter().zip(batch.chunks_exact_mut(3 * plane))
+                planes.iter().zip(batch.chunks_exact_mut(image_len))
             {
                 let channels = image_planes
                     .chunks_exact(height * width)
@@ -2007,5 +2059,199 @@ mod tests {
             &table,
         );
         assert_eq!(got, want, "non-reproducing norm keeps scalar f16 bytes");
+    }
+
+    /// Unrepresentable and unallocatable F32 tensor layouts in the
+    /// `MistralCommonImageProcessor` path (such as a Tekken config with
+    /// `image_patch_size = max_image_size = 1 << 30`, requesting 12 EiB for a
+    /// 1x1 image, or `1 << 29`, hitting the fallible allocator reserve) return
+    /// `TransformError::ReserveRefused` instead of panicking, while empty images
+    /// still fail with `ShapeError`.
+    #[test]
+    fn mistral_common_refuses_unrepresentable_f32_layout_before_resize() {
+        let img = DynamicImage::ImageRgb8(RgbImage::new(1, 1));
+        let empty = DynamicImage::ImageRgb8(RgbImage::new(16, 0));
+
+        for (label, dim) in [
+            ("1 << 30 exceeds isize::MAX (12 EiB)", 1u32 << 30),
+            ("1 << 29 exceeds physical RAM (3 EiB)", 1u32 << 29),
+        ] {
+            let tekken = format!(
+                r#"{{"image": {{"image_patch_size": {dim}, "max_image_size": {dim}, "spatial_merge_size": 1}}}}"#
+            );
+            let (_config, pp) = crate::mistral3_config_from_tekken_json(&tekken)
+                .expect("tekken parses")
+                .expect("image block present");
+            let proc = PixtralProcessor::from_preprocessor_config(&pp)
+                .with_patch_merge(1)
+                .expect("patch fits max_size");
+            proc.validate().expect("positive patch size");
+
+            for batch in [vec![&img], vec![&img, &img]] {
+                let err = proc
+                    .preprocess(&batch)
+                    .expect_err("unallocatable f32 tensor must be refused");
+                assert!(
+                    matches!(err, TransformError::ReserveRefused(_)),
+                    "{label} (batch {}): expected ReserveRefused, got {err:?}",
+                    batch.len()
+                );
+            }
+
+            let empty_err = proc
+                .preprocess(&[&empty])
+                .expect_err("empty image must be refused");
+            assert!(
+                matches!(empty_err, TransformError::ShapeError(_)),
+                "{label}: empty image keeps ShapeError ahead of layout check, got {empty_err:?}"
+            );
+        }
+    }
+
+    /// `MistralCommonImageProcessor` honors `do_normalize`, `do_rescale`, and
+    /// `rescale_factor` overrides (such as worker `mm_processor_kwargs`) across
+    /// identity, exact integer downscale, and general/zoom resize paths, while
+    /// keeping the default `((px / 255.0) - mean) / std` arithmetic bit-for-bit.
+    #[test]
+    fn mistral_common_honors_rescale_and_normalize_overrides_while_keeping_default_bit_exact() {
+        let base_config =
+            |do_rescale: Option<bool>, rescale_factor: Option<f64>, do_normalize: Option<bool>| {
+                PreProcessorConfig {
+                    image_processor_type: Some(MISTRAL_COMMON_IMAGE_PROCESSOR_TYPE.to_string()),
+                    do_rescale,
+                    rescale_factor,
+                    do_normalize,
+                    image_mean: Some(DEFAULT_IMAGE_MEAN.to_vec()),
+                    image_std: Some(DEFAULT_IMAGE_STD.to_vec()),
+                    size: Some(HashMap::from([("longest_edge".to_string(), 112)])),
+                    patch_size: Some(PatchSize {
+                        height: Some(14),
+                        width: Some(14),
+                    }),
+                    ..Default::default()
+                }
+            };
+
+        let mean = [
+            DEFAULT_IMAGE_MEAN[0] as f32,
+            DEFAULT_IMAGE_MEAN[1] as f32,
+            DEFAULT_IMAGE_MEAN[2] as f32,
+        ];
+        let std = [
+            DEFAULT_IMAGE_STD[0] as f32,
+            DEFAULT_IMAGE_STD[1] as f32,
+            DEFAULT_IMAGE_STD[2] as f32,
+        ];
+
+        // Identity (28x28 -> 28x28), exact 2x downscale (224x224 -> 112x112), and zoom (20x20 -> 28x28).
+        let images = [
+            ("identity", lcg_rgb_image(28, 28, 5)),
+            ("area_fast", lcg_rgb_image(224, 224, 11)),
+            ("zoom", lcg_rgb_image(20, 20, 17)),
+        ];
+
+        let raw_proc = PixtralProcessor::from_preprocessor_config(&base_config(
+            Some(false),
+            None,
+            Some(false),
+        ));
+        let div255_only =
+            PixtralProcessor::from_preprocessor_config(&base_config(Some(true), None, Some(false)));
+        let no_rescale_norm =
+            PixtralProcessor::from_preprocessor_config(&base_config(Some(false), None, Some(true)));
+        let custom_rescale_only = PixtralProcessor::from_preprocessor_config(&base_config(
+            Some(true),
+            Some(0.5),
+            Some(false),
+        ));
+        let custom_rescale_norm = PixtralProcessor::from_preprocessor_config(&base_config(
+            Some(true),
+            Some(0.5),
+            Some(true),
+        ));
+        let default_implicit =
+            PixtralProcessor::from_preprocessor_config(&base_config(None, None, None));
+        let default_explicit = PixtralProcessor::from_preprocessor_config(&base_config(
+            Some(true),
+            Some(1.0 / 255.0),
+            Some(true),
+        ));
+
+        for (label, image) in &images {
+            let raw = raw_proc.preprocess(&[image]).unwrap();
+            let raw_vals = raw.encoder_input.as_f32();
+            let (h, w) = (raw_vals.shape()[2], raw_vals.shape()[3]);
+
+            // Identity path preserves exact u8 byte values as f32 when both are off.
+            if *label == "identity" {
+                let rgb = image.to_rgb8();
+                for y in 0..h {
+                    for x in 0..w {
+                        let px = rgb.get_pixel(x as u32, y as u32).0;
+                        for ch in 0..3 {
+                            assert_eq!(
+                                raw_vals[[0, ch, y, x]].to_bits(),
+                                f32::from(px[ch]).to_bits(),
+                                "identity raw pixel ({x},{y},{ch})"
+                            );
+                        }
+                    }
+                }
+            }
+
+            let div255 = div255_only.preprocess(&[image]).unwrap();
+            let no_rescale = no_rescale_norm.preprocess(&[image]).unwrap();
+            let mul_only = custom_rescale_only.preprocess(&[image]).unwrap();
+            let mul_norm = custom_rescale_norm.preprocess(&[image]).unwrap();
+            let def_imp = default_implicit.preprocess(&[image]).unwrap();
+            let def_exp = default_explicit.preprocess(&[image]).unwrap();
+
+            let div255_vals = div255.encoder_input.as_f32();
+            let no_rescale_vals = no_rescale.encoder_input.as_f32();
+            let mul_only_vals = mul_only.encoder_input.as_f32();
+            let mul_norm_vals = mul_norm.encoder_input.as_f32();
+            let def_imp_vals = def_imp.encoder_input.as_f32();
+            let def_exp_vals = def_exp.encoder_input.as_f32();
+
+            for ch in 0..3 {
+                for y in 0..h {
+                    for x in 0..w {
+                        let idx = [0, ch, y, x];
+                        let px = raw_vals[idx];
+                        assert_eq!(
+                            div255_vals[idx].to_bits(),
+                            (px / 255.0_f32).to_bits(),
+                            "{label}: do_normalize=false keeps exact px / 255.0"
+                        );
+                        assert_eq!(
+                            no_rescale_vals[idx].to_bits(),
+                            ((px - mean[ch]) / std[ch]).to_bits(),
+                            "{label}: do_rescale=false skips /255 before normalize"
+                        );
+                        assert_eq!(
+                            mul_only_vals[idx].to_bits(),
+                            (px * 0.5_f32).to_bits(),
+                            "{label}: custom rescale_factor=0.5 with do_normalize=false"
+                        );
+                        assert_eq!(
+                            mul_norm_vals[idx].to_bits(),
+                            (((px * 0.5_f32) - mean[ch]) / std[ch]).to_bits(),
+                            "{label}: custom rescale_factor=0.5 with do_normalize=true"
+                        );
+                        let expected_default = ((px / 255.0_f32) - mean[ch]) / std[ch];
+                        assert_eq!(
+                            def_imp_vals[idx].to_bits(),
+                            expected_default.to_bits(),
+                            "{label}: implicit default stays bit-exact"
+                        );
+                        assert_eq!(
+                            def_exp_vals[idx].to_bits(),
+                            expected_default.to_bits(),
+                            "{label}: explicit 1/255 default stays bit-exact"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

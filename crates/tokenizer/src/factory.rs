@@ -1,7 +1,7 @@
 use std::{
     fs::{self, File},
     io::{ErrorKind, Read},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -409,6 +409,15 @@ pub fn is_likely_openai_model(name: &str) -> bool {
         || bare.starts_with("code-cushman")
 }
 
+/// A loaded tokenizer paired with the local directory or pinned Hub snapshot
+/// directory its files were read from (when applicable) and whether that
+/// checkpoint ships `config.json`.
+pub struct LoadedTokenizer {
+    pub tokenizer: Arc<dyn traits::Tokenizer>,
+    pub dir: Option<PathBuf>,
+    pub has_config_json: bool,
+}
+
 /// Factory function to create tokenizer with optional chat template (async
 /// version). It loads as the release before the Python chat renderer did (see
 /// `Readings::Released`): its callers run no remote code.
@@ -416,6 +425,17 @@ pub async fn create_tokenizer_async_with_chat_template(
     model_name_or_path: &str,
     chat_template_path: Option<&str>,
 ) -> Result<Arc<dyn traits::Tokenizer>> {
+    create_tokenizer_async_with_chat_template_and_dir(model_name_or_path, chat_template_path)
+        .await
+        .map(|loaded| loaded.tokenizer)
+}
+
+/// [`create_tokenizer_async_with_chat_template`], also returning the resolved
+/// local directory or pinned Hub snapshot directory.
+pub async fn create_tokenizer_async_with_chat_template_and_dir(
+    model_name_or_path: &str,
+    chat_template_path: Option<&str>,
+) -> Result<LoadedTokenizer> {
     load_tokenizer(
         model_name_or_path,
         chat_template_path,
@@ -432,6 +452,18 @@ pub async fn create_registered_tokenizer(
     chat_template_path: Option<&str>,
     trust_remote_code: bool,
 ) -> Result<Arc<dyn traits::Tokenizer>> {
+    create_registered_tokenizer_with_dir(model_name_or_path, chat_template_path, trust_remote_code)
+        .await
+        .map(|loaded| loaded.tokenizer)
+}
+
+/// [`create_registered_tokenizer`], also returning the resolved local directory
+/// or pinned Hub snapshot directory.
+pub async fn create_registered_tokenizer_with_dir(
+    model_name_or_path: &str,
+    chat_template_path: Option<&str>,
+    trust_remote_code: bool,
+) -> Result<LoadedTokenizer> {
     load_tokenizer(
         model_name_or_path,
         chat_template_path,
@@ -446,7 +478,7 @@ async fn load_tokenizer(
     chat_template_path: Option<&str>,
     registration_trust_remote_code: Option<bool>,
     readings: Readings,
-) -> Result<Arc<dyn traits::Tokenizer>> {
+) -> Result<LoadedTokenizer> {
     // Parse off the runtime. Await the download here so it stops when this future is dropped.
     let path = Path::new(model_name_or_path);
     if is_local_tokenizer(model_name_or_path)? {
@@ -458,17 +490,21 @@ async fn load_tokenizer(
             create_tokenizer_reading(&source, chat_template.as_deref(), readings)
         })
         .await?;
+        let dir = if path.is_dir() {
+            path
+        } else {
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+        };
         if let Some(trust_remote_code) = registration_trust_remote_code {
-            let dir = if path.is_dir() {
-                path
-            } else {
-                path.parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."))
-            };
             load_python_fallback(&*tokenizer, dir, None, trust_remote_code).await;
         }
-        return Ok(tokenizer);
+        return Ok(LoadedTokenizer {
+            tokenizer,
+            has_config_json: dir.join("config.json").exists(),
+            dir: Some(dir.to_path_buf()),
+        });
     }
 
     // Check if it's a GPT model name that should use Tiktoken
@@ -476,7 +512,13 @@ async fn load_tokenizer(
         // Try tiktoken first, but fall back to HuggingFace if it fails
         let name = model_name_or_path.to_owned();
         match off_the_runtime(move || TiktokenTokenizer::from_model_name(&name)).await {
-            Ok(tokenizer) => return Ok(Arc::new(tokenizer)),
+            Ok(tokenizer) => {
+                return Ok(LoadedTokenizer {
+                    tokenizer: Arc::new(tokenizer),
+                    dir: None,
+                    has_config_json: false,
+                });
+            }
             Err(e) => {
                 debug!(
                     "Tiktoken failed for '{}': {}, falling back to HuggingFace",
@@ -511,7 +553,12 @@ async fn load_tokenizer(
                 )
                 .await;
             }
-            Ok(tokenizer)
+            let has_config_json = snapshot.ships_config_json();
+            Ok(LoadedTokenizer {
+                tokenizer,
+                dir: Some(snapshot.dir),
+                has_config_json,
+            })
         }
         Err(e) => Err(Error::msg(format!(
             "Failed to download tokenizer from HuggingFace: {e}"

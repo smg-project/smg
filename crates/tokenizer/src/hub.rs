@@ -97,6 +97,13 @@ pub(crate) struct TokenizerSnapshot {
 }
 
 impl TokenizerSnapshot {
+    pub(crate) fn ships_config_json(&self) -> bool {
+        self.files
+            .iter()
+            .any(|file| file.rfilename == "config.json")
+            || self.dir.join("config.json").exists()
+    }
+
     pub(crate) async fn download_python_modules(&self) -> anyhow::Result<()> {
         use anyhow::Context as _;
 

@@ -53,10 +53,12 @@ struct TekkenSpecialToken {
 }
 
 /// Narrow projection of `tekken.json`: serde skips the 260k-entry `vocab`
-/// array without allocating a JSON DOM for it.
+/// array without allocating a JSON DOM for it. Accepts the deprecated
+/// `multimodal` key as an alias for `image`, matching `mistral_common`
+/// (`Tekkenizer.from_file`) for tokenizers up to v11.
 #[derive(Debug, Deserialize)]
 struct TekkenMediaFile {
-    #[serde(default)]
+    #[serde(default, alias = "multimodal")]
     image: Option<TekkenImageConfig>,
     #[serde(default)]
     special_tokens: Option<Vec<TekkenSpecialToken>>,
@@ -65,9 +67,9 @@ struct TekkenMediaFile {
 /// Derive a Mistral3/Pixtral `(model_config, preprocessor_config)` pair from
 /// the contents of a Mistral `tekken.json` file when `config.json` is absent.
 ///
-/// Returns `Ok(None)` when `tekken.json` has no `image` block (a text-only
-/// Tekken checkpoint). Returns an error when the JSON is malformed or any
-/// field of the `image` block is zero.
+/// Returns `Ok(None)` when `tekken.json` has no `image` (or deprecated
+/// `multimodal`) block (a text-only Tekken checkpoint). Returns an error when
+/// the JSON is malformed or any field of the `image` block is zero.
 pub fn mistral3_config_from_tekken_json(
     json: &str,
 ) -> anyhow::Result<Option<(Value, PreProcessorConfig)>> {
@@ -493,6 +495,26 @@ mod tests {
         assert_eq!(no_merge_cfg["spatial_merge_size"], 1);
         assert!(no_merge_cfg.get("image_token_index").is_none());
 
+        // Deprecated `multimodal` key (tokenizers up to v11) derives identically to `image`.
+        let (legacy_cfg, legacy_pp) = mistral3_config_from_tekken_json(
+            r#"{
+                "special_tokens": [{"rank": 10, "token_str": "[IMG]", "is_control": true}],
+                "multimodal": {"image_patch_size": 16, "max_image_size": 1024}
+            }"#,
+        )
+        .expect("valid legacy tekken.json")
+        .expect("multimodal alias yields a config");
+        assert_eq!(legacy_cfg["model_type"], "mistral3");
+        assert_eq!(legacy_cfg["spatial_merge_size"], 1);
+        assert_eq!(legacy_cfg["image_token_index"], 10);
+        assert_eq!(legacy_cfg["vision_config"]["patch_size"], 16);
+        assert_eq!(legacy_cfg["vision_config"]["image_size"], 1024);
+        assert_eq!(
+            legacy_pp.image_processor_type.as_deref(),
+            Some(MISTRAL_COMMON_IMAGE_PROCESSOR_TYPE)
+        );
+        assert_eq!(legacy_pp.get_patch_size(0), 16);
+
         // Text-only tekken.json has no image block.
         assert!(
             mistral3_config_from_tekken_json(r#"{"config": {"version": "v15"}, "vocab": []}"#)
@@ -500,11 +522,12 @@ mod tests {
                 .is_none()
         );
 
-        // Zero values are refused explicitly.
+        // Zero values are refused explicitly (for both `image` and deprecated `multimodal`).
         for bad in [
             r#"{"image": {"image_patch_size": 0, "max_image_size": 1540, "spatial_merge_size": 2}}"#,
             r#"{"image": {"image_patch_size": 14, "max_image_size": 0, "spatial_merge_size": 2}}"#,
             r#"{"image": {"image_patch_size": 14, "max_image_size": 1540, "spatial_merge_size": 0}}"#,
+            r#"{"multimodal": {"image_patch_size": 0, "max_image_size": 1024}}"#,
             "{ not valid json",
         ] {
             assert!(

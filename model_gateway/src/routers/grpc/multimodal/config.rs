@@ -621,12 +621,18 @@ fn load_multimodal_config_from_dir(base_dir: &Path) -> Result<MultimodalModelCon
                     tekken_path.display()
                 ))
             })?;
-        let (config, preprocessor_config) = derived.ok_or_else(|| {
-            DeploymentFault(format!(
-                "tekken.json at {} has no image block",
-                tekken_path.display()
-            ))
-        })?;
+        let Some((config, preprocessor_config)) = derived else {
+            // A text-only Tekken checkpoint has no image block: cache an empty
+            // config that matches no media spec so subsequent image requests
+            // hit the cache and take the same no-spec path as a text-only
+            // config.json (path-free 400 RequestRefusal on the router,
+            // worker_only under worker/auto mode).
+            return Ok(MultimodalModelConfig::new(
+                serde_json::json!({}),
+                PreProcessorConfig::default(),
+                None,
+            ));
+        };
         return Ok(MultimodalModelConfig::new(
             config,
             preprocessor_config,

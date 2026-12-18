@@ -8122,14 +8122,50 @@ impl AreaAxisTaps {
     }
 }
 
+/// Per-pixel rescaling applied after OpenCV `INTER_AREA` `float32` resize.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum InterAreaRescale {
+    /// `do_rescale: false`: leave resized `f32` values unscaled in `[0.0, 255.0]`.
+    None,
+    /// Default `rescale_factor == 1.0 / 255.0`: divide by `255.0_f32` directly so the
+    /// default path stays bit-for-bit identical to `mistral_common`.
+    Div255,
+    /// Explicit non-default `rescale_factor`: multiply by `factor`.
+    Mul(f32),
+}
+
+/// Post-resize rescaling and normalization for [`resize_inter_area_f32_rgb_into_chw`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct InterAreaPixelNorm {
+    pub(crate) rescale: InterAreaRescale,
+    pub(crate) normalize: Option<([f32; 3], [f32; 3])>,
+}
+
+impl InterAreaPixelNorm {
+    #[inline]
+    fn apply(self, px: f32, channel: usize) -> f32 {
+        let scaled = match self.rescale {
+            InterAreaRescale::None => px,
+            InterAreaRescale::Div255 => px / 255.0_f32,
+            InterAreaRescale::Mul(factor) => px * factor,
+        };
+        match self.normalize {
+            Some((mean, std)) => (scaled - mean[channel]) / std[channel],
+            None => scaled,
+        }
+    }
+}
+
 /// Resizes interleaved 8-bit RGB pixels with OpenCV's `cv2.INTER_AREA` on
 /// `float32` (`cv2.resize(np.array(img, dtype=np.float32), (dst_w, dst_h),
-/// interpolation=cv2.INTER_AREA)`) and writes the three-step `f32`
-/// normalization `((px / 255.0) - mean[c]) / std[c]` directly into the three
-/// contiguous CHW planes of `dst_planes` (each `plane_len` floats long, with
-/// row stride `dst_stride`). Matches `mistral_common.tokens.tokenizers.image`
-/// bit-for-bit across identity, exact integer downscale (`resizeAreaFast`),
-/// general area downscale, and zoom (`inv_scale_x > 1 || inv_scale_y > 1`).
+/// interpolation=cv2.INTER_AREA)`) and writes the post-resize rescaled and
+/// normalized `f32` values directly into the three contiguous CHW planes of
+/// `dst_planes` (each `plane_len` floats long, with row stride `dst_stride`).
+/// Under [`InterAreaRescale::Div255`] and `Some((mean, std))` (the default
+/// `((px / 255.0) - mean[c]) / std[c]` path), matches
+/// `mistral_common.tokens.tokenizers.image` bit-for-bit across identity, exact
+/// integer downscale (`resizeAreaFast`), general area downscale, and zoom
+/// (`inv_scale_x > 1 || inv_scale_y > 1`).
 #[expect(
     clippy::too_many_arguments,
     reason = "internal CHW resize-and-normalize kernel carrying source geometry, target geometry, and strided plane output"
@@ -8140,8 +8176,7 @@ pub(crate) fn resize_inter_area_f32_rgb_into_chw(
     src_h: u32,
     dst_w: u32,
     dst_h: u32,
-    mean: [f32; 3],
-    std: [f32; 3],
+    pixel_norm: InterAreaPixelNorm,
     dst_planes: &mut [f32],
     plane_len: usize,
     dst_stride: usize,
@@ -8171,11 +8206,6 @@ pub(crate) fn resize_inter_area_f32_rgb_into_chw(
         )));
     }
 
-    #[inline]
-    fn norm(px: f32, mean: f32, std: f32) -> f32 {
-        ((px / 255.0_f32) - mean) / std
-    }
-
     let (r_plane, rest) = dst_planes.split_at_mut(plane_len);
     let (g_plane, rest) = rest.split_at_mut(plane_len);
     let b_plane = &mut rest[..plane_len];
@@ -8186,9 +8216,9 @@ pub(crate) fn resize_inter_area_f32_rgb_into_chw(
             let dst_off = y * dst_stride;
             for x in 0..dw {
                 let s = x * 3;
-                r_plane[dst_off + x] = norm(f32::from(src_row[s]), mean[0], std[0]);
-                g_plane[dst_off + x] = norm(f32::from(src_row[s + 1]), mean[1], std[1]);
-                b_plane[dst_off + x] = norm(f32::from(src_row[s + 2]), mean[2], std[2]);
+                r_plane[dst_off + x] = pixel_norm.apply(f32::from(src_row[s]), 0);
+                g_plane[dst_off + x] = pixel_norm.apply(f32::from(src_row[s + 1]), 1);
+                b_plane[dst_off + x] = pixel_norm.apply(f32::from(src_row[s + 2]), 2);
             }
         }
         return Ok(());
@@ -8223,9 +8253,9 @@ pub(crate) fn resize_inter_area_f32_rgb_into_chw(
                             sb += f32::from(rgb[s + 2]);
                         }
                     }
-                    r_plane[dst_off + dx] = norm(sr * area_scale, mean[0], std[0]);
-                    g_plane[dst_off + dx] = norm(sg * area_scale, mean[1], std[1]);
-                    b_plane[dst_off + dx] = norm(sb * area_scale, mean[2], std[2]);
+                    r_plane[dst_off + dx] = pixel_norm.apply(sr * area_scale, 0);
+                    g_plane[dst_off + dx] = pixel_norm.apply(sg * area_scale, 1);
+                    b_plane[dst_off + dx] = pixel_norm.apply(sb * area_scale, 2);
                 }
             }
             return Ok(());
@@ -8303,9 +8333,9 @@ pub(crate) fn resize_inter_area_f32_rgb_into_chw(
                 vg += h_row[d + 1] * beta;
                 vb += h_row[d + 2] * beta;
             }
-            r_plane[dst_off + dx] = norm(vr, mean[0], std[0]);
-            g_plane[dst_off + dx] = norm(vg, mean[1], std[1]);
-            b_plane[dst_off + dx] = norm(vb, mean[2], std[2]);
+            r_plane[dst_off + dx] = pixel_norm.apply(vr, 0);
+            g_plane[dst_off + dx] = pixel_norm.apply(vg, 1);
+            b_plane[dst_off + dx] = pixel_norm.apply(vb, 2);
         }
     }
 
