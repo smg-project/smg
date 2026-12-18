@@ -1,6 +1,9 @@
 //! DeepSeek V4 rules calibrated against the official Chat API.
 use openai_protocol::{
-    chat::ChatCompletionRequest, profile::ProviderProfile, validated::Normalizable,
+    chat::ChatCompletionRequest,
+    profile::ProviderProfile,
+    responses::{ReasoningEffort, ResponsesRequest},
+    validated::Normalizable,
 };
 use serde_json::{json, Value};
 use validator::Validate;
@@ -847,6 +850,129 @@ fn deepseek_prompt_lists_only_the_tools_the_choice_lets_the_model_call() {
             names(other.prompt_tools(&tools, Some(&choice(json!("none"))))),
             None,
             "{other:?}"
+        );
+    }
+}
+
+#[test]
+fn responses_for_upstream_aliases_deepseek_efforts_only() {
+    for (input, expected) in [
+        ("none", ReasoningEffort::None),
+        ("minimal", ReasoningEffort::Low),
+        ("low", ReasoningEffort::Low),
+        ("medium", ReasoningEffort::High),
+        ("high", ReasoningEffort::High),
+        ("xhigh", ReasoningEffort::High),
+        ("max", ReasoningEffort::Max),
+        ("ultra", ReasoningEffort::Max),
+    ] {
+        let mut req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "input": "hello",
+            "reasoning": { "effort": input },
+        }))
+        .expect("responses request");
+        ProviderProfile::for_model(&req.model).normalize_responses_for_upstream(&mut req);
+        assert_eq!(
+            req.reasoning.as_ref().and_then(|r| r.effort),
+            Some(expected),
+            "deepseek {input}"
+        );
+    }
+
+    let mut non_deepseek: ResponsesRequest = serde_json::from_value(json!({
+        "model": "gpt-5.4",
+        "input": "hello",
+        "reasoning": { "effort": "ultra" },
+    }))
+    .expect("responses request");
+    ProviderProfile::for_model(&non_deepseek.model)
+        .normalize_responses_for_upstream(&mut non_deepseek);
+    assert_eq!(
+        non_deepseek.reasoning.as_ref().and_then(|r| r.effort),
+        Some(ReasoningEffort::Ultra)
+    );
+}
+
+#[test]
+fn a_served_name_keeps_its_own_profile_beside_a_configured_alias_of_it() {
+    // Names unique to this test: the alias table is process-wide. A
+    // configured alias spelled like an OpenAI model selects DeepSeek as the
+    // requested name, but a worker or provider that serves that name serves
+    // that model; an opaque served model still takes the DeepSeek contract
+    // of its vendor-named alias.
+    const SHADOWING_ALIAS: &str = "gpt-5.4-shadowed-by-a-deepseek-alias";
+    const OPAQUE_SERVED: &str = "/models/served-under-a-deepseek-name";
+    const VENDOR_NAME: &str = "served-test/deepseek-v4-pro";
+    ProviderProfile::register_model_aliases([
+        (SHADOWING_ALIAS, "deepseek-v4-pro"),
+        (VENDOR_NAME, OPAQUE_SERVED),
+    ]);
+    assert_eq!(
+        ProviderProfile::for_model(SHADOWING_ALIAS),
+        ProviderProfile::DeepSeek
+    );
+    assert_eq!(
+        ProviderProfile::for_served_model(SHADOWING_ALIAS),
+        ProviderProfile::OpenAi
+    );
+    assert_eq!(
+        ProviderProfile::for_served_model(OPAQUE_SERVED),
+        ProviderProfile::DeepSeek
+    );
+    assert_eq!(
+        ProviderProfile::for_served_model("deepseek-v4-pro"),
+        ProviderProfile::DeepSeek
+    );
+    assert_eq!(
+        ProviderProfile::for_served_model("/models/unregistered-checkpoint"),
+        ProviderProfile::Generic
+    );
+}
+
+#[test]
+fn a_served_model_that_is_also_an_alias_keeps_its_contract() {
+    // Names unique to this test: the alias table is process-wide. `prod` is
+    // served and takes DeepSeek's contract from its vendor-named alias, and
+    // is also configured as an alias of `backup`: a worker serving `prod`
+    // reads it as the served model, and its vendor-named alias reaches it
+    // with the same contract, in either order of the aliases.
+    for (order, prod, backup, vendor_name) in [
+        (
+            "vendor alias first",
+            "chain-prod-one",
+            "chain-backup-one",
+            "chain-one/deepseek-v4-pro",
+        ),
+        (
+            "prod alias first",
+            "chain-prod-two",
+            "chain-backup-two",
+            "chain-two/deepseek-v4-pro",
+        ),
+    ] {
+        let vendor = (vendor_name, prod);
+        let chain = (prod, backup);
+        let aliases = if order == "vendor alias first" {
+            [vendor, chain]
+        } else {
+            [chain, vendor]
+        };
+        ProviderProfile::register_model_aliases(aliases);
+        assert_eq!(
+            ProviderProfile::for_served_model(prod),
+            ProviderProfile::DeepSeek,
+            "{order}"
+        );
+        assert_eq!(
+            ProviderProfile::for_model(vendor_name),
+            ProviderProfile::DeepSeek,
+            "{order}"
+        );
+        assert_eq!(
+            ProviderProfile::for_model_name(prod),
+            ProviderProfile::Generic,
+            "{order}"
         );
     }
 }

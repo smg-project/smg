@@ -148,7 +148,7 @@ async fn route_responses_streaming(
         .await;
     }
 
-    let chat_request = match conversions::responses_to_chat(&modified_request) {
+    let chat_request = match conversions::responses_to_chat_for(&modified_request, ctx.provider) {
         Ok(req) => Arc::new(req),
         Err(e) => {
             return error::bad_request(e.code(), e.to_string());

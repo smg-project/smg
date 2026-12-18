@@ -266,10 +266,12 @@ pub(crate) struct ProcessingState {
     /// itself.
     pub parser_names: Option<Names>,
 
-    /// The provider profile of the request's model (`ProviderProfile::for_model`), derived once
-    /// by the chat and Messages preparations and read by the later stages in place of a
-    /// derivation of their own (the constraint's tool-call reading, request building, the
-    /// response spec). `None` on the other endpoints; a read then derives it itself.
+    /// The provider profile of the request's model, derived once by the chat
+    /// and Messages preparations (or pre-set by `/v1/responses` from its alias
+    /// resolution) and read by the later stages in place of a derivation of
+    /// their own (the constraint's tool-call reading, request building, the
+    /// response spec). `None` on the other endpoints; a read then derives it
+    /// itself.
     pub provider: Option<ProviderProfile>,
     /// The table's replay of the rendered prompt, as preparation read it for the forced call's
     /// tag (`reading::prepare`): request building's reasoning decision takes it in place of a
@@ -1366,16 +1368,29 @@ impl RequestContext {
     /// not the alias the client sent. That matches how the OpenAI API answers
     /// with the model it actually ran.
     fn new(
+        request_type: RequestType,
+        headers: Option<HeaderMap>,
+        model_id: String,
+        components: Arc<SharedComponents>,
+    ) -> Self {
+        Self::new_with_provider(request_type, headers, model_id, components, None)
+    }
+
+    fn new_with_provider(
         mut request_type: RequestType,
         headers: Option<HeaderMap>,
         mut model_id: String,
         components: Arc<SharedComponents>,
+        provider: Option<ProviderProfile>,
     ) -> Self {
-        if let Some(canonical_model_id) = components.worker_registry.resolve_model_alias(&model_id)
-        {
-            model_id.clear();
-            model_id.push_str(&canonical_model_id);
-            request_type.set_model(&model_id);
+        if provider.is_none() {
+            if let Some(canonical_model_id) =
+                components.worker_registry.resolve_model_alias(&model_id)
+            {
+                model_id.clear();
+                model_id.push_str(&canonical_model_id);
+                request_type.set_model(&model_id);
+            }
         }
         let streaming = match &request_type {
             RequestType::Chat(req) => req.stream,
@@ -1400,7 +1415,10 @@ impl RequestContext {
                 rate_limit_cell: None,
             },
             components,
-            state: ProcessingState::default(),
+            state: ProcessingState {
+                provider,
+                ..ProcessingState::default()
+            },
         }
     }
 
@@ -1509,6 +1527,7 @@ impl RequestContext {
     }
 
     /// Create context for chat completion request
+    #[cfg(test)]
     pub fn for_chat(
         request: Arc<ChatCompletionRequest>,
         headers: Option<HeaderMap>,
@@ -1516,6 +1535,25 @@ impl RequestContext {
         components: Arc<SharedComponents>,
     ) -> Self {
         Self::new(RequestType::Chat(request), headers, model_id, components)
+    }
+
+    /// Create context for a chat request whose model id and provider profile
+    /// were already resolved once by the caller (`/v1/responses`), avoiding a
+    /// second alias lookup when `provider` is `Some`.
+    pub fn for_resolved_chat(
+        request: Arc<ChatCompletionRequest>,
+        headers: Option<HeaderMap>,
+        model_id: String,
+        components: Arc<SharedComponents>,
+        provider: Option<ProviderProfile>,
+    ) -> Self {
+        Self::new_with_provider(
+            RequestType::Chat(request),
+            headers,
+            model_id,
+            components,
+            provider,
+        )
     }
 
     /// Create context for an audio transcription request.

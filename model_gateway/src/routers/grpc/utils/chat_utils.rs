@@ -862,15 +862,17 @@ fn build_chat_template_kwargs(
 
 /// The tier a template that knows `low`, `medium` and `high` alone is handed
 /// for `effort`, `None` where `effort` is one of those three: the outer tiers
-/// clamp inward (`none` and `minimal` to `low`, `xhigh` and `max` to `high`),
-/// and a value outside the tiers is the `medium` default.
+/// clamp inward (`none` and `minimal` to `low`, `xhigh`, `max` and `ultra` to
+/// `high`), and a value outside the tiers is the `medium` default.
 fn clamped_effort(effort: &str) -> Option<&'static str> {
     let tier = match ReasoningEffort::parse(effort) {
         Some(ReasoningEffort::Low | ReasoningEffort::Medium | ReasoningEffort::High) => {
             return None;
         }
         Some(ReasoningEffort::None | ReasoningEffort::Minimal) => ReasoningEffort::Low,
-        Some(ReasoningEffort::Xhigh | ReasoningEffort::Max) => ReasoningEffort::High,
+        Some(ReasoningEffort::Xhigh | ReasoningEffort::Max | ReasoningEffort::Ultra) => {
+            ReasoningEffort::High
+        }
         None => ReasoningEffort::Medium,
     };
     Some(tier.as_str())

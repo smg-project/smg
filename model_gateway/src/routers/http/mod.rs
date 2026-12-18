@@ -14,9 +14,12 @@ pub(crate) mod test_support;
 pub(crate) mod usage;
 
 use axum::response::Response;
-use openai_protocol::{chat::ChatCompletionRequest, profile::ProviderProfile};
+use openai_protocol::{
+    chat::ChatCompletionRequest, profile::ProviderProfile, responses::ResponsesRequest,
+};
 use serde_json::Value;
 
+use super::common::resolved_model_profile as upstream_profile;
 use crate::routers::error;
 
 /// The chat request as the upstream reads it. Both HTTP routers forward the
@@ -30,6 +33,22 @@ use crate::routers::error;
 /// validation selected, from the model the client asked for.
 pub(crate) fn chat_for_upstream(mut body: ChatCompletionRequest) -> ChatCompletionRequest {
     ProviderProfile::for_model(&body.model).normalize_chat_for_upstream(&mut body);
+    body
+}
+
+/// The Responses request as the upstream reads it, mirroring
+/// [`chat_for_upstream`]: DeepSeek's effort aliases go out as their canonical
+/// levels for both HTTP routers. The profile is the forwarded model's
+/// ([`upstream_profile`]), read from the router's one resolution of the
+/// requested name, the same answer its dispatch writes into the body: a
+/// Responses request validates no effort per vendor, so nothing ties it to
+/// the requested name's profile.
+pub(crate) fn responses_for_upstream(
+    mut body: ResponsesRequest,
+    requested: &str,
+    canonical_model: Option<&str>,
+) -> ResponsesRequest {
+    upstream_profile(requested, canonical_model).normalize_responses_for_upstream(&mut body);
     body
 }
 

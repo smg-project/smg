@@ -100,6 +100,16 @@ pub(crate) async fn components_forwarding_media_of(
 /// one worker whose card reports the model type `model_type`, the names of the
 /// model read from its workers as the gateway reads them.
 pub(crate) async fn effort_prompt_of(request: ChatCompletionRequest, model_type: &str) -> String {
+    effort_prompt_of_for(request, model_type, None).await
+}
+
+/// [`effort_prompt_of`] with an already-resolved provider profile, as the
+/// Responses route passes into [`RequestContext::for_resolved_chat`].
+pub(crate) async fn effort_prompt_of_for(
+    request: ChatCompletionRequest,
+    model_type: &str,
+    provider: Option<openai_protocol::profile::ProviderProfile>,
+) -> String {
     let tokenizer = MockTokenizer::new()
         .with_chat_template("{{ reasoning_effort }}")
         .expect("a chat template");
@@ -115,7 +125,8 @@ pub(crate) async fn effort_prompt_of(request: ChatCompletionRequest, model_type:
     Arc::get_mut(&mut components)
         .expect("not shared yet")
         .parser_resolver = ParserResolver::with_flags(workers, None, None);
-    let mut ctx = RequestContext::for_chat(Arc::new(request), None, model, components);
+    let mut ctx =
+        RequestContext::for_resolved_chat(Arc::new(request), None, model, components, provider);
     assert!(
         ChatPreparationStage::new(&[])
             .prepare(&mut ctx)

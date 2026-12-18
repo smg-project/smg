@@ -6,12 +6,15 @@
 //! serde layer surfaces here before it reaches an upstream.
 use openai_protocol::{
     common::{to_value_exact, Detail},
+    profile::ProviderProfile,
     responses::{
-        Annotation, FileDetail, ResponseContentPart, ResponseInput, ResponseInputOutputItem,
-        ResponsesRequest,
+        Annotation, FileDetail, ReasoningEffort, ResponseContentPart, ResponseInput,
+        ResponseInputOutputItem, ResponsesRequest,
     },
 };
 use serde_json::json;
+
+use super::responses_for_upstream;
 
 fn build_request_with_mixed_content() -> ResponsesRequest {
     ResponsesRequest {
@@ -251,4 +254,48 @@ fn router_serialization_preserves_codex_additional_tools_and_agent_message() {
 
     let payload = serialize_like_router(&req);
     assert_eq!(payload["input"], input);
+}
+
+/// A DeepSeek model gets the vendor's level for its effort alias; a name the
+/// configured local aliases tie to DeepSeek, as an alias of a DeepSeek model or
+/// as the served model of a DeepSeek-named alias, goes to the provider
+/// literally, so its effort goes out as sent.
+#[test]
+fn the_outbound_effort_follows_the_literal_model_not_a_local_alias() {
+    // Names unique to this test: the alias table is process-wide.
+    const LOCAL_ALIAS: &str = "gpt-5-locally-aliased-to-deepseek";
+    const LOCAL_TARGET: &str = "gpt-5-served-under-a-deepseek-alias";
+    ProviderProfile::register_model_aliases([
+        (LOCAL_ALIAS, "deepseek-v4-pro"),
+        ("route-test/deepseek-v4-pro", LOCAL_TARGET),
+    ]);
+    let effort_sent = |model: &str, effort: &str| {
+        let mut req: ResponsesRequest = serde_json::from_value(json!({
+            "model": model,
+            "input": "hi",
+            "reasoning": {"effort": effort},
+        }))
+        .expect("responses request");
+        responses_for_upstream(&mut req);
+        req.reasoning.and_then(|reasoning| reasoning.effort)
+    };
+    assert_eq!(
+        effort_sent("deepseek-v4-pro", "ultra"),
+        Some(ReasoningEffort::Max)
+    );
+    assert_eq!(
+        effort_sent("deepseek-v4-pro", "medium"),
+        Some(ReasoningEffort::High)
+    );
+    for model in [LOCAL_ALIAS, LOCAL_TARGET] {
+        assert_eq!(
+            effort_sent(model, "medium"),
+            Some(ReasoningEffort::Medium),
+            "{model}"
+        );
+    }
+    assert_eq!(
+        effort_sent("gpt-5.4", "ultra"),
+        Some(ReasoningEffort::Ultra)
+    );
 }

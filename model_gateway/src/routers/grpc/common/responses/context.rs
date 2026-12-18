@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use openai_protocol::profile::ProviderProfile;
 use smg_data_connector::{
     ConversationItemStorage, ConversationStorage, RequestContext as StorageRequestContext,
     ResponseStorage,
@@ -47,6 +48,11 @@ pub(crate) struct ResponsesContext {
     /// contexts the router stores at start-up, outside any request.
     pub request_context: Option<StorageRequestContext>,
 
+    /// This request's provider profile, derived once from the Responses route's
+    /// alias resolution; `None` in the contexts the router stores at start-up,
+    /// outside any request.
+    pub provider: Option<ProviderProfile>,
+
     /// The background responses in flight (shared by every context of the
     /// router, so one cap and one cancel registry serve all of them).
     pub background: Arc<BackgroundResponses>,
@@ -78,6 +84,7 @@ impl ResponsesContext {
             mcp_orchestrator,
             mcp_format_registry,
             request_context,
+            provider: None,
             background,
         }
     }

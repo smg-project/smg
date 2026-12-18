@@ -56,7 +56,7 @@ use crate::{
     observability::metrics::metrics_labels,
     routers::{
         common::{
-            json_response, placement,
+            json_response, placement, resolved_model_profile,
             snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error,
@@ -354,6 +354,7 @@ impl GrpcRouter {
                         Some(rate_limit_cell),
                         Some(&retry_config),
                         None,
+                        None,
                     )
                     .await
             },
@@ -455,7 +456,7 @@ impl GrpcRouter {
             return error_response;
         }
 
-        let canonical_model_id =
+        let (canonical_model_id, provider) =
             canonicalize_responses_request(&self.worker_registry, &mut body, model_id);
         let model_id = canonical_model_id.as_ref();
 
@@ -468,6 +469,7 @@ impl GrpcRouter {
                 let request_context = smg_data_connector::current_request_context();
                 let ctx = ResponsesContext {
                     request_context,
+                    provider: Some(provider),
                     ..responses_context.clone()
                 };
                 return self
@@ -482,6 +484,7 @@ impl GrpcRouter {
         // task-local is gone.
         let ctx = ResponsesContext {
             request_context: smg_data_connector::current_request_context(),
+            provider: Some(provider),
             ..responses_context.clone()
         };
         responses::route_responses(
@@ -1304,19 +1307,22 @@ impl RouterTrait for GrpcRouter {
 ///
 /// The id is rewritten on the body the router already owns, so neither the
 /// alias nor the canonical case copies the request. Returns the canonical
-/// model ID the workers are selected by; the common path borrows it untouched
-/// and allocates nothing.
+/// model ID the workers are selected by and the resolved [`ProviderProfile`]
+/// derived from that same resolution; the common path borrows the model id
+/// untouched and allocates nothing.
 fn canonicalize_responses_request<'a>(
     worker_registry: &WorkerRegistry,
     body: &mut ResponsesRequest,
     model_id: &'a str,
-) -> Cow<'a, str> {
-    let Some(canonical_model) = worker_registry.resolve_model_alias(model_id) else {
-        return Cow::Borrowed(model_id);
+) -> (Cow<'a, str>, ProviderProfile) {
+    let canonical_model = worker_registry.resolve_model_alias(model_id);
+    let profile = resolved_model_profile(model_id, canonical_model.as_deref());
+    let Some(canonical_model) = canonical_model else {
+        return (Cow::Borrowed(model_id), profile);
     };
     body.model.clear();
     body.model.push_str(&canonical_model);
-    Cow::Owned(canonical_model.to_string())
+    (Cow::Owned(canonical_model.to_string()), profile)
 }
 
 /// Clears the reasoning config's `mode`, `context` and `generate_summary`,

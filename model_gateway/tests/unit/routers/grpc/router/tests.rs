@@ -1396,7 +1396,7 @@ async fn responses_request_is_canonical_before_the_responses_layer_sees_it() {
     register_aliased_pd_workers(&ctx.worker_registry);
 
     let mut request = responses_request("model-alias");
-    let model_id =
+    let (model_id, _) =
         canonicalize_responses_request(&ctx.worker_registry, &mut request, "model-alias");
     assert_eq!(
         request.model, "canonical-model",
@@ -1409,7 +1409,7 @@ async fn responses_request_is_canonical_before_the_responses_layer_sees_it() {
 
     // The canonical ID is left alone, and costs no copy.
     let mut already_canonical = responses_request("canonical-model");
-    let model_id = canonicalize_responses_request(
+    let (model_id, _) = canonicalize_responses_request(
         &ctx.worker_registry,
         &mut already_canonical,
         "canonical-model",
@@ -3140,6 +3140,185 @@ async fn inference_pool_scope_enforced_on_count_tokens_and_max_tokens_zero() {
         assert_eq!(
             error::extract_error_code_from_response(&resp),
             "inference_pool_unsupported_mode"
+        );
+    }
+}
+
+const EFFORT_MARKER_TOKEN: u32 = 100;
+const EFFORT_MAX_TOKEN: u32 = 101;
+const EFFORT_ULTRA_TOKEN: u32 = 102;
+const EFFORT_HIGH_TOKEN: u32 = 103;
+const EFFORT_MEDIUM_TOKEN: u32 = 104;
+
+async fn register_effort_tokenizer(ctx: &AppContext, model: &str) {
+    let tokenizer: Arc<dyn llm_tokenizer::traits::Tokenizer> = Arc::new(
+        llm_tokenizer::mock::MockTokenizer::new()
+            .with_chat_template("effort {{ reasoning_effort }}")
+            .expect("chat template")
+            .with_tokens(&[
+                ("effort", EFFORT_MARKER_TOKEN),
+                ("max", EFFORT_MAX_TOKEN),
+                ("ultra", EFFORT_ULTRA_TOKEN),
+                ("high", EFFORT_HIGH_TOKEN),
+                ("medium", EFFORT_MEDIUM_TOKEN),
+                ("ok", 11),
+            ]),
+    );
+    ctx.tokenizer_registry
+        .load(model, model, "mock", || async move { Ok(tokenizer) })
+        .await
+        .expect("register the tokenizer");
+}
+
+async fn send_responses_effort(
+    router: &GrpcRouter,
+    seen: &Arc<std::sync::Mutex<Option<ts::GenerateRequest>>>,
+    model: &str,
+    effort: &str,
+    stream: bool,
+) -> (Vec<u32>, Option<serde_json::Value>) {
+    let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let body: ResponsesRequest = serde_json::from_value(json!({
+        "model": model,
+        "input": "hi",
+        "stream": stream,
+        "reasoning": { "effort": effort }
+    }))
+    .expect("responses request");
+    let response = router
+        .route_responses(None, &tenant_meta, body, model)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK, "{model} stream={stream}");
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body");
+    let json_body = if stream {
+        let frames = String::from_utf8_lossy(&bytes);
+        assert!(
+            frames.contains("response.completed"),
+            "{model} stream did not complete: {frames}"
+        );
+        None
+    } else {
+        Some(serde_json::from_slice(&bytes).expect("json response"))
+    };
+    let input_ids = seen
+        .lock()
+        .expect("recorded request")
+        .take()
+        .expect("engine received a request")
+        .tokenized
+        .expect("tokenized input")
+        .input_ids;
+    (input_ids, json_body)
+}
+
+/// A DeepSeek alias declared only on a worker's model card for an opaque
+/// checkpoint keeps its vendor effort mapping across alias canonicalization
+/// on both sync and streamed gRPC Responses, while an unserved alias of a
+/// generic backup does not carry its own served contract onto the backup.
+#[tokio::test]
+async fn responses_under_a_card_only_deepseek_alias_renders_canonical_effort() {
+    const OPAQUE: &str = "grpc-effort-test-prod";
+    const UNSERVED_PROD: &str = "grpc-effort-test-unserved-prod";
+    const BACKUP: &str = "grpc-effort-test-backup";
+    ProviderProfile::register_model_aliases([
+        ("grpc-effort-test/deepseek-v4-pro", UNSERVED_PROD),
+        (UNSERVED_PROD, BACKUP),
+    ]);
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    register_effort_tokenizer(&ctx, OPAQUE).await;
+    register_effort_tokenizer(&ctx, BACKUP).await;
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let port1 = spawn_recording_engine(Arc::clone(&seen), None).await;
+    let port2 = spawn_recording_engine(Arc::clone(&seen), None).await;
+    register_worker(
+        &ctx,
+        &format!("grpc://127.0.0.1:{port1}"),
+        WorkerType::Regular,
+        ModelCard::new(OPAQUE)
+            .with_alias("deepseek-v4.1-flash")
+            .with_hf_model_type("deepseek_v41"),
+    );
+    register_worker(
+        &ctx,
+        &format!("grpc://127.0.0.1:{port2}"),
+        WorkerType::Regular,
+        ModelCard::new(BACKUP).with_alias(UNSERVED_PROD),
+    );
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+
+    for stream in [false, true] {
+        let (ids, body) =
+            send_responses_effort(&router, &seen, "deepseek-v4.1-flash", "ultra", stream).await;
+        assert_eq!(
+            ids,
+            vec![EFFORT_MARKER_TOKEN, EFFORT_MAX_TOKEN],
+            "card-only DeepSeek alias stream={stream}"
+        );
+        if let Some(body) = body {
+            assert_eq!(body["model"], OPAQUE);
+            assert_eq!(body["reasoning"]["effort"], "ultra");
+        }
+    }
+
+    let (backup_ids, _) =
+        send_responses_effort(&router, &seen, UNSERVED_PROD, "ultra", false).await;
+    assert_eq!(
+        backup_ids,
+        vec![EFFORT_MARKER_TOKEN, EFFORT_ULTRA_TOKEN],
+        "unserved alias targeting a generic backup must not apply its served contract"
+    );
+}
+
+/// A served GPT-OSS model whose name also appears as a configured MiniMax or
+/// DeepSeek alias keeps its own effort through Responses conversion and prompt
+/// preparation on both sync and streamed gRPC paths.
+#[tokio::test]
+async fn responses_for_a_served_gpt_oss_model_keeps_effort_beside_shadowed_aliases() {
+    const SERVED_MINIMAX: &str = "openai/gpt-oss-20b-grpc-shadowed-minimax";
+    const SERVED_DEEPSEEK: &str = "openai/gpt-oss-20b-grpc-shadowed-deepseek";
+    ProviderProfile::register_model_aliases([
+        (SERVED_MINIMAX, "MiniMax-M3"),
+        (SERVED_DEEPSEEK, "deepseek-v4-pro"),
+    ]);
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    register_effort_tokenizer(&ctx, SERVED_MINIMAX).await;
+    register_effort_tokenizer(&ctx, SERVED_DEEPSEEK).await;
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let port1 = spawn_recording_engine(Arc::clone(&seen), None).await;
+    let port2 = spawn_recording_engine(Arc::clone(&seen), None).await;
+    register_worker(
+        &ctx,
+        &format!("grpc://127.0.0.1:{port1}"),
+        WorkerType::Regular,
+        ModelCard::new(SERVED_MINIMAX).with_hf_model_type("gpt_oss"),
+    );
+    register_worker(
+        &ctx,
+        &format!("grpc://127.0.0.1:{port2}"),
+        WorkerType::Regular,
+        ModelCard::new(SERVED_DEEPSEEK).with_hf_model_type("gpt_oss"),
+    );
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+
+    for stream in [false, true] {
+        let (minimax_ids, _) =
+            send_responses_effort(&router, &seen, SERVED_MINIMAX, "ultra", stream).await;
+        assert_eq!(
+            minimax_ids,
+            vec![EFFORT_MARKER_TOKEN, EFFORT_HIGH_TOKEN],
+            "shadowed MiniMax alias stream={stream}"
+        );
+
+        let (deepseek_ids, _) =
+            send_responses_effort(&router, &seen, SERVED_DEEPSEEK, "medium", stream).await;
+        assert_eq!(
+            deepseek_ids,
+            vec![EFFORT_MARKER_TOKEN, EFFORT_MEDIUM_TOKEN],
+            "shadowed DeepSeek alias stream={stream}"
         );
     }
 }

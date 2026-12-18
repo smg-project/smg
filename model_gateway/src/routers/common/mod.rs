@@ -87,6 +87,31 @@ pub mod stream;
 mod worker_health_tests;
 pub mod worker_selection;
 
+use openai_protocol::profile::ProviderProfile;
+
+/// The profile of the model a request reaches: `canonical_model` is the served
+/// id the router resolved `requested` to, `None` when the name is no alias.
+/// The served model is read under its own name
+/// ([`ProviderProfile::for_served_model`]), so an alias that only a worker's
+/// model card declares reads as the model it serves, and a name a worker
+/// really serves is not read as a configured alias it shadows. An alias of a
+/// served model whose name selects no profile (`deepseek-v4-pro` on
+/// `/models/DeepSeek-V4-Pro-FP8`) is read as its own name.
+pub(crate) fn resolved_model_profile(
+    requested: &str,
+    canonical_model: Option<&str>,
+) -> ProviderProfile {
+    match canonical_model {
+        // When `requested` resolved to another model, fall back to its own
+        // name rather than any served contract recorded under `requested`.
+        Some(served) => match ProviderProfile::for_served_model(served) {
+            ProviderProfile::Generic => ProviderProfile::for_model_name(requested),
+            profile => profile,
+        },
+        None => ProviderProfile::for_served_model(requested),
+    }
+}
+
 /// Threshold above which upstream request bodies are sent as one-shot
 /// streams. A streamed body's `try_clone()` is `None` in every layer that
 /// would otherwise hold a refcount until response headers (the stale-conn
