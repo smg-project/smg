@@ -1683,6 +1683,7 @@ mod tests {
             let size = dtype.element_size();
             let run = tile * size;
             let mut white_rows = 0;
+            let uses_table = path == "float16 wire" && !has_fast_f16_write_floats();
             for (index, (own, with_mark)) in own
                 .chunks_exact(run)
                 .zip(with_mark.chunks_exact(run))
@@ -1691,7 +1692,7 @@ mod tests {
             {
                 let (crop, channel, y) = (index / (3 * tile), index / tile % 3, index % tile);
                 let canvas_row = (crop - 1) / 2 * tile + y;
-                if (147..525).contains(&canvas_row) || path == "float16 wire" {
+                if (147..525).contains(&canvas_row) || uses_table {
                     assert!(
                         own == with_mark,
                         "{path}: crop {crop} channel {channel} row {y}"
@@ -1706,7 +1707,7 @@ mod tests {
                     white_rows += 1;
                 }
             }
-            if path != "float16 wire" {
+            if !uses_table {
                 assert_eq!(white_rows, 3 * 2 * 294, "{path}");
             }
         }
