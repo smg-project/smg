@@ -1840,6 +1840,29 @@ async fn a_deepseek_responses_request_hands_its_template_the_vendors_levels() {
     assert_eq!(effort_prompt_of(chat, "llama").await, "ultra");
 }
 
+/// A served GPT-OSS model whose name also appears as a configured DeepSeek
+/// alias keeps `medium` through `responses_to_chat` and into its template:
+/// `canonicalize_responses_request` leaves the served name on the request,
+/// so effort normalization reads the served model's own profile, not the
+/// shadowed alias.
+#[tokio::test]
+async fn a_served_gpt_oss_model_keeps_medium_beside_a_configured_deepseek_alias() {
+    use openai_protocol::profile::ProviderProfile;
+
+    use crate::routers::grpc::regular::stages::testing::effort_prompt_of;
+
+    // Unique to this test: the profile alias table is process-wide.
+    const SERVED_GPT_OSS: &str = "openai/gpt-oss-20b-conversions-shadowed";
+    ProviderProfile::register_model_aliases([(SERVED_GPT_OSS, "deepseek-v4-pro")]);
+    let request: ResponsesRequest = serde_json::from_value(serde_json::json!({
+        "model": SERVED_GPT_OSS, "input": "weather?", "reasoning": {"effort": "medium"}
+    }))
+    .expect("a responses request");
+    let chat = responses_to_chat(&request).expect("the request converts");
+    assert_eq!(chat.reasoning_effort.as_deref(), Some("medium"));
+    assert_eq!(effort_prompt_of(chat, "gpt_oss").await, "medium");
+}
+
 /// A tool loop over a message with no image whose requests come back behind
 /// each turn folds the items the last turn appended alone: a turn behind the
 /// first copies none of the four texts again, by the allocator's own count of

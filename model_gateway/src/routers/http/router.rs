@@ -11944,10 +11944,16 @@ mod tests {
         // alias and is itself configured as an alias of another model.
         const CHAINED: &str = "effort-test-prod";
         const CHAINED_VENDOR_NAME: &str = "effort-test/deepseek-v4-pro";
+        // The same alias chain with only the backup worker registered: `prod`
+        // resolves to `backup`, so `prod`'s retained contract must not apply.
+        const UNSERVED_PROD: &str = "effort-test-unserved-prod";
+        const UNSERVED_BACKUP: &str = "effort-test-unserved-backup";
         ProviderProfile::register_model_aliases([
             (SHADOWED, DEEPSEEK),
             (CHAINED_VENDOR_NAME, CHAINED),
             (CHAINED, "effort-test-backup"),
+            ("effort-test-unserved/deepseek-v4-pro", UNSERVED_PROD),
+            (UNSERVED_PROD, UNSERVED_BACKUP),
         ]);
         let captured = Arc::new(parking_lot::Mutex::new(None::<Value>));
         let seen = Arc::clone(&captured);
@@ -11994,6 +12000,7 @@ mod tests {
                 ModelCard::new(OPAQUE).with_alias("deepseek-v4-pro"),
                 ModelCard::new(SHADOWED),
                 ModelCard::new(CHAINED).with_alias(CHAINED_VENDOR_NAME),
+                ModelCard::new(UNSERVED_BACKUP).with_alias(UNSERVED_PROD),
                 ModelCard::new("gpt-5.4"),
             ])
             .build();
@@ -12007,6 +12014,8 @@ mod tests {
             (SHADOWED, SHADOWED, "ultra"),
             (CHAINED, CHAINED, "max"),
             (CHAINED_VENDOR_NAME, CHAINED, "max"),
+            (UNSERVED_PROD, UNSERVED_BACKUP, "ultra"),
+            (UNSERVED_BACKUP, UNSERVED_BACKUP, "ultra"),
             ("gpt-5.4", "gpt-5.4", "ultra"),
         ] {
             let req: ResponsesRequest = serde_json::from_value(serde_json::json!({

@@ -60,9 +60,14 @@ pub(crate) fn responses_for_upstream(
 /// served model whose name selects no profile (`deepseek-v4-pro` on
 /// `/models/DeepSeek-V4-Pro-FP8`) is read as its own name.
 fn upstream_profile(requested: &str, canonical_model: Option<&str>) -> ProviderProfile {
-    match canonical_model.map(ProviderProfile::for_served_model) {
-        Some(ProviderProfile::Generic) | None => ProviderProfile::for_served_model(requested),
-        Some(profile) => profile,
+    match canonical_model {
+        // When `requested` resolved to another model, fall back to its own
+        // name rather than any served contract recorded under `requested`.
+        Some(served) => match ProviderProfile::for_served_model(served) {
+            ProviderProfile::Generic => ProviderProfile::for_model_name(requested),
+            profile => profile,
+        },
+        None => ProviderProfile::for_served_model(requested),
     }
 }
 

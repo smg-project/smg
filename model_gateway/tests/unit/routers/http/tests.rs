@@ -38,3 +38,21 @@ fn upstream_profile_reads_the_model_the_request_reaches() {
     assert_eq!(upstream_profile(DEEPSEEK, None), ProviderProfile::DeepSeek);
     assert_eq!(upstream_profile("gpt-5.4", None), ProviderProfile::OpenAi);
 }
+
+#[test]
+fn upstream_profile_reads_an_alias_by_its_name_not_its_served_record() {
+    // Names unique to this test: the profile alias table is process-wide.
+    const PROD: &str = "upstream-profile-test-prod";
+    const BACKUP: &str = "upstream-profile-test-backup";
+    ProviderProfile::register_model_aliases([
+        ("upstream-profile-test/deepseek-v4-pro", PROD),
+        (PROD, BACKUP),
+    ]);
+    // Served itself, `prod` keeps its contract ...
+    assert_eq!(upstream_profile(PROD, None), ProviderProfile::DeepSeek);
+    // ... but a request that reaches `backup` under it reads as `backup`.
+    assert_eq!(
+        upstream_profile(PROD, Some(BACKUP)),
+        ProviderProfile::Generic
+    );
+}
