@@ -2844,7 +2844,7 @@ fn a_glm53_flash_resized_video_clip_builds_shared_kernels_once() {
     let (g1, c1, k1) = measure(proc_1g.as_ref(), &one);
     assert!(
         k1 >= 2,
-        "1-frame baseline must record >= 2 large kernel buffers: seen={k1} count={c1:?}"
+        "1-frame baseline must record >= 2 kernel buffers of >= 1 MiB: k1={k1} count={c1:?}"
     );
 
     let (g2, c2, k2) = measure(proc_1g.as_ref(), &two);
@@ -2879,7 +2879,10 @@ fn a_glm53_flash_resized_video_clip_builds_shared_kernels_once() {
     }; 2];
     let (_, cu, ku) = measure(proc_1g.as_ref(), &unresized);
     let unresized_out_bytes = 2 * 28 * 28 * 3;
-    assert_eq!(ku, 0, "unresized clip built large kernel buffers: {cu:?}");
+    assert_eq!(
+        ku, 0,
+        "unresized clip recorded kernel buffers of >= 1 MiB: ku={ku} count={cu:?}"
+    );
     assert!(
         cu.large == 0 && cu.bytes <= unresized_out_bytes + 8_192,
         "unresized clip allocated beyond output buffer: unresized={cu:?} out={unresized_out_bytes}"
