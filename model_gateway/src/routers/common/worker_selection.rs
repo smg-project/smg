@@ -396,8 +396,7 @@ async fn refresh_worker_models(
                         .get("data")
                         .and_then(serde_json::Value::as_array)
                         .ok_or(())?;
-                    let provider = ProviderType::from_url(&url);
-                    let model_cards = ListModelsResponse::parse_upstream(&json, provider);
+                    let model_cards = ListModelsResponse::parse_upstream(&json, None);
 
                     let complete = data.len() == model_cards.len();
                     if !model_cards.is_empty() {
@@ -444,8 +443,9 @@ async fn refresh_worker_models(
     }
 }
 
-/// Keep each card's provider across a providerless refresh: active or spec card
-/// first, then the worker's declared/URL provider, then external id inference.
+/// Keep each card's provider across a refresh: active or spec card first,
+/// then the worker's declared/URL provider, then external id inference or
+/// the single provider shared by all spec cards.
 fn preserve_card_providers(worker: &dyn Worker, mut cards: Vec<ModelCard>) -> Vec<ModelCard> {
     if cards.iter().all(|card| card.provider.is_some()) {
         return cards;
@@ -463,6 +463,9 @@ fn preserve_card_providers(worker: &dyn Worker, mut cards: Vec<ModelCard>) -> Ve
     }
     let worker_provider = provider_support::provider_of(spec);
     let is_external = spec.runtime_type == RuntimeType::External;
+    let spec_provider = (is_external && worker_provider.is_none())
+        .then(|| single_spec_provider(spec.models.all()))
+        .flatten();
     for card in &mut cards {
         if card.provider.is_none() {
             let known = prior.get(card.id.as_str()).copied();
@@ -472,12 +475,22 @@ fn preserve_card_providers(worker: &dyn Worker, mut cards: Vec<ModelCard>) -> Ve
                 .or_else(|| worker_provider.clone())
                 .or_else(|| {
                     (is_external && known.is_none())
-                        .then(|| infer_provider_from_id(&card.id))
+                        .then(|| {
+                            infer_provider_from_id(&card.id).or_else(|| spec_provider.cloned())
+                        })
                         .flatten()
                 });
         }
     }
     cards
+}
+
+fn single_spec_provider(cards: &[ModelCard]) -> Option<&ProviderType> {
+    let first = cards.first()?.provider.as_ref()?;
+    cards
+        .iter()
+        .all(|card| card.provider.as_ref() == Some(first))
+        .then_some(first)
 }
 
 #[cfg(test)]
@@ -1038,6 +1051,216 @@ mod tests {
         let local = worker("http://127.0.0.1:18100", false);
         let local_cards = preserve_card_providers(local.as_ref(), vec![ModelCard::new("gpt-oss")]);
         assert_eq!(local_cards[0].provider, None);
+    }
+
+    #[tokio::test]
+    async fn refresh_on_recognized_provider_url_preserves_card_and_declared_providers() {
+        use axum::{routing::get, Json, Router};
+
+        let app = Router::new().route(
+            "/v1/models",
+            get(|| async {
+                Json(serde_json::json!({
+                    "data": [
+                        {"id": "claude-on-vertex"},
+                        {"id": "vertex-custom"},
+                        {"id": "gpt-4o"}
+                    ]
+                }))
+            }),
+        );
+        let (addr, server) = spawn_stub_server(app).await;
+        let client = Arc::new(
+            crate::server::worker_client_builder()
+                .no_proxy()
+                .resolve("proxy.googleapis.com", addr)
+                .resolve("proxy.openai.com", addr)
+                .build()
+                .expect("build loopback client"),
+        );
+
+        let vertex: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(format!("http://proxy.googleapis.com:{}", addr.port()))
+                .worker_type(WorkerType::Regular)
+                .runtime_type(RuntimeType::External)
+                .model(ModelCard::new("claude-on-vertex").with_provider(ProviderType::Anthropic))
+                .http_client(Arc::clone(&client))
+                .health_config(no_health_check())
+                .build(),
+        );
+        let declared_spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+            "url": format!("http://proxy.openai.com:{}", addr.port()),
+            "runtime_type": "external",
+            "provider": "anthropic",
+        }))
+        .expect("worker spec");
+        let declared: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(declared_spec)
+                .http_client(client)
+                .health_config(no_health_check())
+                .build(),
+        );
+
+        let registry = WorkerRegistry::new();
+        registry
+            .register(Arc::clone(&vertex))
+            .expect("register vertex");
+        registry
+            .register(Arc::clone(&declared))
+            .expect("register declared");
+
+        refresh_worker_models(&registry, &vertex, None)
+            .await
+            .expect("vertex refresh succeeds");
+        refresh_worker_models(&registry, &declared, None)
+            .await
+            .expect("declared refresh succeeds");
+        server.abort();
+
+        let provider_of = |w: &Arc<dyn Worker>, id: &str| {
+            w.models()
+                .into_iter()
+                .find(|card| card.id == id)
+                .unwrap_or_else(|| panic!("missing refreshed card {id}"))
+                .provider
+        };
+        assert_eq!(
+            provider_of(&vertex, "claude-on-vertex"),
+            Some(ProviderType::Anthropic),
+            "card provider must beat recognized URL"
+        );
+        assert_eq!(
+            provider_of(&vertex, "vertex-custom"),
+            Some(ProviderType::Gemini),
+            "recognized URL applies through worker provider fallback"
+        );
+        assert_eq!(
+            provider_of(&vertex, "gpt-4o"),
+            Some(ProviderType::Gemini),
+            "recognized URL beats id inference"
+        );
+        assert_eq!(
+            provider_of(&declared, "gpt-4o"),
+            Some(ProviderType::Anthropic),
+            "declared worker provider must beat recognized URL and id inference"
+        );
+    }
+
+    #[tokio::test]
+    async fn providerless_refresh_enforces_precedence_and_single_spec_provider_fallback() {
+        use axum::{routing::get, Json, Router};
+
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "data": [
+                            {"id": "claude-x"},
+                            {"id": "claude-y"}
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/scoped/v1/models",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "data": [
+                            {"id": "private-ant"},
+                            {"id": "private-ant-v2"},
+                            {"id": "gpt-4o"}
+                        ]
+                    }))
+                }),
+            );
+        let (addr, server) = spawn_stub_server(app).await;
+
+        let precedence_spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+            "url": format!("http://{addr}"),
+            "runtime_type": "external",
+            "provider": "openai",
+            "models": [{"id": "claude-x", "provider": "anthropic"}],
+        }))
+        .expect("worker spec");
+        let precedence: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(precedence_spec)
+                .health_config(no_health_check())
+                .build(),
+        );
+        let card_scoped: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(format!("http://{addr}/scoped"))
+                .worker_type(WorkerType::Regular)
+                .runtime_type(RuntimeType::External)
+                .model(ModelCard::new("private-ant").with_provider(ProviderType::Anthropic))
+                .health_config(no_health_check())
+                .build(),
+        );
+
+        let registry = WorkerRegistry::new();
+        registry
+            .register(Arc::clone(&precedence))
+            .expect("register precedence worker");
+        registry
+            .register(Arc::clone(&card_scoped))
+            .expect("register card-scoped proxy");
+
+        refresh_worker_models(&registry, &precedence, None)
+            .await
+            .expect("precedence refresh succeeds");
+        refresh_worker_models(&registry, &card_scoped, None)
+            .await
+            .expect("card-scoped refresh succeeds");
+        server.abort();
+
+        let provider_of = |w: &Arc<dyn Worker>, id: &str| {
+            w.models()
+                .into_iter()
+                .find(|card| card.id == id)
+                .unwrap_or_else(|| panic!("missing refreshed card {id}"))
+                .provider
+        };
+        assert_eq!(
+            provider_of(&precedence, "claude-x"),
+            Some(ProviderType::Anthropic),
+            "card provider must beat worker provider"
+        );
+        assert_eq!(
+            provider_of(&precedence, "claude-y"),
+            Some(ProviderType::OpenAI),
+            "worker provider must beat id inference"
+        );
+
+        assert_eq!(
+            provider_of(&card_scoped, "private-ant"),
+            Some(ProviderType::Anthropic)
+        );
+        assert_eq!(
+            provider_of(&card_scoped, "private-ant-v2"),
+            Some(ProviderType::Anthropic),
+            "unknown id on single-provider card-scoped proxy must keep its spec provider"
+        );
+        assert!(!known::OPENAI.takes(provider_of(&card_scoped, "private-ant-v2").as_ref()));
+        assert_eq!(
+            provider_of(&card_scoped, "gpt-4o"),
+            Some(ProviderType::OpenAI),
+            "id inference must beat single-spec-provider fallback for recognized prefixes"
+        );
+
+        let mixed: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://127.0.0.1:18101")
+                .worker_type(WorkerType::Regular)
+                .runtime_type(RuntimeType::External)
+                .models(vec![
+                    ModelCard::new("private-ant").with_provider(ProviderType::Anthropic),
+                    ModelCard::new("private-oai").with_provider(ProviderType::OpenAI),
+                ])
+                .health_config(no_health_check())
+                .build(),
+        );
+        let mixed_cards =
+            preserve_card_providers(mixed.as_ref(), vec![ModelCard::new("private-unknown")]);
+        assert_eq!(mixed_cards[0].provider, None);
     }
 
     #[tokio::test]
