@@ -4741,7 +4741,7 @@ async fn kvcr_all_blocks_cleared_does_not_skip_start_replay() {
 
     let mut requested = None;
     let router = lab.router.as_mut().expect("router");
-    for _ in 0..50 {
+    for _ in 0..250 {
         lab.publisher
             .send(golden::frame(b"kv", 2, &kvcr_clear))
             .await
@@ -4754,7 +4754,13 @@ async fn kvcr_all_blocks_cleared_does_not_skip_start_replay() {
             break;
         }
     }
-    let frames = requested.expect("kvcr AllBlocksCleared must not skip recover_start replay");
+    let frames = match requested {
+        Some(frames) => frames,
+        None if lab.relay.counts().relayed >= 1 => {
+            panic!("kvcr AllBlocksCleared must not skip recover_start replay")
+        }
+        None => panic!("the relay never saw sequence 2"),
+    };
     lab.send_replay(
         &frames,
         &[
@@ -4783,7 +4789,10 @@ async fn lag_refill_rejects_publisher_restart_when_new_incarnation_reaches_sent(
     wait_relayed(&lab.relay, 3).await;
 
     let mut live = lab.subscribe(0).expect("live");
-    assert_eq!(tagged(&mut live, 3).await.len(), 3);
+    assert_eq!(
+        tagged(&mut live, 3).await,
+        vec![(Some(0), 0), (Some(0), 1), (Some(0), 2)]
+    );
 
     // Publisher restarts at 0 and publishes 1..=3, overflowing the 2-slot live
     // channel past Live::Restart and covering the subscriber's old sent=2.
@@ -4799,4 +4808,76 @@ async fn lag_refill_rejects_publisher_restart_when_new_incarnation_reaches_sent(
         tonic::Code::DataLoss,
         "lag refill across publisher restart must return DATA_LOSS"
     );
+    assert_eq!(lab.relay.counts().subscribers_lagged, 1);
+}
+
+/// Leading residency-agent (`ownership: "kvcr"`) events must not mask a
+/// subsequent engine `AllBlocksCleared` when checking for a startup-clear
+/// restart at the cursor's sequence.
+#[tokio::test]
+async fn kvcr_clear_before_engine_clear_at_cursor_still_restarts() {
+    let mut lab = start_lab(100, false).await;
+    lab.prime().await;
+
+    let mut live = lab.subscribe(0).expect("window");
+    assert_eq!(read(&mut live).await.sequence_number, 0);
+
+    let mixed_clear = rmp_serde::to_vec_named(&serde_json::json!([2.0, [
+        {"type": "AllBlocksCleared", "ownership": "kvcr"},
+        {"type": "AllBlocksCleared"},
+        {
+            "type": "BlockStored",
+            "block_hashes": [30],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+    lab.publish(0, &mixed_clear).await;
+    lab.publish(1, &store_payload(3.0, &[31], Some(30))).await;
+
+    let status = read_error(&mut live).await;
+    assert_eq!(status.code(), tonic::Code::DataLoss);
+    wait_relayed(&lab.relay, 3).await;
+    assert_eq!(lab.relay.counts().publisher_restarts, 1);
+
+    let mut fresh = lab.subscribe(0).expect("new incarnation");
+    let first = read(&mut fresh).await;
+    assert_eq!(first.sequence_number, 0);
+    assert!(is_cleared(&first.events[0]));
+    assert_eq!(stored_hashes(&first), vec![(None, vec![30])]);
+    let second = read(&mut fresh).await;
+    assert_eq!(second.sequence_number, 1);
+    assert_eq!(stored_hashes(&second), vec![(Some(30), vec![31])]);
+}
+
+/// A `Live::Restart` broadcast whose generation is at or below the
+/// subscriber's own generation predates the subscription and must be ignored.
+#[tokio::test]
+async fn stale_restart_broadcast_does_not_end_newer_subscriber() {
+    let mut lab = start_lab(100, false).await;
+    lab.prime().await;
+    lab.publish(1, &store_payload(1.0, &[10], None)).await;
+    wait_relayed(&lab.relay, 2).await;
+
+    // Trigger a restart so the relay advances to generation 1.
+    lab.publish(0, &store_payload(2.0, &[20], None)).await;
+    wait_relayed(&lab.relay, 3).await;
+    assert_eq!(lab.relay.counts().publisher_restarts, 1);
+
+    let mut stream = lab.subscribe(0).expect("new incarnation");
+    assert_eq!(read(&mut stream).await.sequence_number, 0);
+
+    // Delayed broadcast from generation 1 (the restart already reflected in
+    // this subscription) must not end the stream.
+    let _ = lab.relay.live.send(Live::Restart { generation: 1 });
+    lab.publish(1, &store_payload(3.0, &[21], Some(20))).await;
+    assert_eq!(read(&mut stream).await.sequence_number, 1);
+
+    // A restart for a newer generation still ends the stream with DATA_LOSS.
+    let _ = lab.relay.live.send(Live::Restart { generation: 2 });
+    assert_eq!(read_error(&mut stream).await.code(), tonic::Code::DataLoss);
 }

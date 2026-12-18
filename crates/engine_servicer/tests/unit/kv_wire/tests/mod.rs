@@ -1272,3 +1272,33 @@ fn a_map_key_that_is_no_text_is_refused_as_a_string_is() {
         "invalid value: byte array, expected a string"
     );
 }
+
+#[test]
+fn only_engine_owned_clears_are_engine_clears() {
+    let clear = |ownership: Option<&str>| WireEvent::AllBlocksCleared {
+        ownership: ownership.map(str::to_string),
+    };
+    assert!(is_engine_clear(&clear(None)));
+    assert!(!is_engine_clear(&clear(Some("kvcr"))));
+    assert!(!is_engine_clear(&clear(Some("KVCR"))));
+    assert!(!is_engine_clear(&WireEvent::Unknown));
+}
+
+#[test]
+fn residency_agent_events_match_kvcr_ownership_only() {
+    let kvcr = batch_from(one(vec![
+        with(store(&[1], None, &[1, 2, 3, 4]), "ownership", json!("kvcr")),
+        with(remove(&[1]), "ownership", json!("KVCR")),
+        json!({"type": "AllBlocksCleared", "ownership": "kvcr"}),
+    ]));
+    assert!(kvcr.events.iter().all(is_residency_agent_event));
+
+    let engine = batch_from(one(vec![
+        store(&[1], None, &[1, 2, 3, 4]),
+        remove(&[1]),
+        json!({"type": "AllBlocksCleared"}),
+    ]));
+    assert!(!engine.events.iter().any(is_residency_agent_event));
+    assert!(!is_residency_agent_event(&WireEvent::Unknown));
+    assert!(!is_residency_agent_event(&WireEvent::Malformed("type")));
+}

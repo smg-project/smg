@@ -176,7 +176,10 @@ use crate::{
     engine_link::EngineLink,
     kv_history::{EncodedBatch, History, Window},
     kv_state::{LiveState, RankCut, SnapshotChunks, SnapshotCopy},
-    kv_wire::{is_engine_clear, low64_big_endian, Counts as WireCounts, Normalizer, WireBatch},
+    kv_wire::{
+        is_engine_clear, is_residency_agent_event, low64_big_endian, Counts as WireCounts,
+        Normalizer, WireBatch,
+    },
     servicer::{KvRelayState, Shared as ServicerShared},
     BoxStream,
 };
@@ -2186,7 +2189,21 @@ enum Waited {
     Tick,
 }
 
+enum RefillRefused {
+    Restarted(u64),
+    Behind,
+}
+
 impl Subscriber {
+    fn restarted(&mut self, generation: u64) -> Result<common::KvEventBatch, Status> {
+        self.done = true;
+        Err(Status::data_loss(format!(
+            "SubscribeKvEvents: a publisher in relay {} restarted (incarnation \
+             {generation}); resubscribe from zero",
+            self.endpoint
+        )))
+    }
+
     /// Attach the load record to a batch about to go out and note it went.
     fn stamped(&mut self, mut batch: common::KvEventBatch) -> common::KvEventBatch {
         let now = tokio::time::Instant::now();
@@ -2390,25 +2407,19 @@ impl Subscriber {
                     self.sent.insert(live.rank, live.sequence);
                     return Some(Ok(self.stamped(batch)));
                 }
-                Ok(Live::Restart { generation }) => {
-                    self.done = true;
-                    return Some(Err(Status::data_loss(format!(
-                        "SubscribeKvEvents: publisher at {} restarted (incarnation \
-                         {generation}); resubscribe from zero",
-                        self.endpoint
-                    ))));
-                }
+                Ok(Live::Restart { generation }) if generation <= self.generation => continue,
+                Ok(Live::Restart { generation }) => return Some(self.restarted(generation)),
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     // Each rank's window after what this stream sent of it.
                     // A rank it sent nothing of yet (one that began publishing
                     // after a subscription from zero: a resumed stream has one
                     // rank, seeded with its cursor) is owed its whole window,
                     // which only a window from the publisher's start can be.
-                    let refill: Result<Vec<EncodedBatch>, Option<u64>> = (|| {
+                    let refill: Result<Vec<EncodedBatch>, RefillRefused> = (|| {
                         let mut shared = lock(&self.shared);
                         shared.counts.subscribers_lagged += 1;
                         if shared.generation != self.generation {
-                            return Err(Some(shared.generation));
+                            return Err(RefillRefused::Restarted(shared.generation));
                         }
                         let mut batches = Vec::new();
                         for (rank, record) in self.ranks.iter().zip(&shared.ranks) {
@@ -2422,7 +2433,7 @@ impl Subscriber {
                             };
                             match owed {
                                 Ok(owed) => batches.extend(owed),
-                                Err(_) => return Err(None),
+                                Err(_) => return Err(RefillRefused::Behind),
                             }
                         }
                         Ok(batches)
@@ -2437,15 +2448,10 @@ impl Subscriber {
                             );
                             self.replay = batches.into();
                         }
-                        Err(Some(generation)) => {
-                            self.done = true;
-                            return Some(Err(Status::data_loss(format!(
-                                "SubscribeKvEvents: publisher at {} restarted (incarnation \
-                                 {generation}); resubscribe from zero",
-                                self.endpoint
-                            ))));
+                        Err(RefillRefused::Restarted(generation)) => {
+                            return Some(self.restarted(generation));
                         }
-                        Err(None) => {
+                        Err(RefillRefused::Behind) => {
                             self.done = true;
                             return Some(Err(Status::data_loss(format!(
                                 "SubscribeKvEvents: subscriber of {} fell {skipped} batches \
@@ -2559,7 +2565,12 @@ async fn run(
         let decoded = decode(payload, sequence);
         let startup_clear = matches!(
             &decoded,
-            Decoded::Batch(batch) if batch.events.first().is_some_and(is_engine_clear)
+            Decoded::Batch(batch)
+                if batch
+                    .events
+                    .iter()
+                    .find(|event| !is_residency_agent_event(event))
+                    .is_some_and(is_engine_clear)
         );
         let (first, mut admission) = {
             let shared = lock(&shared);

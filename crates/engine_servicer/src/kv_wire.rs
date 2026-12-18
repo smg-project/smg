@@ -831,6 +831,15 @@ pub(crate) fn is_engine_clear(event: &WireEvent) -> bool {
     )
 }
 
+pub(crate) fn is_residency_agent_event(event: &WireEvent) -> bool {
+    match event {
+        WireEvent::AllBlocksCleared { ownership } => is_residency_agent(ownership.as_deref()),
+        WireEvent::BlockStored(stored) => is_residency_agent(stored.tail.ownership.as_deref()),
+        WireEvent::BlockRemoved(removed) => is_residency_agent(removed.tail.ownership.as_deref()),
+        WireEvent::Unknown | WireEvent::Malformed(_) => false,
+    }
+}
+
 fn extra_key_proto(key: ExtraKey) -> Option<common::KvBlockExtraKey> {
     let key = match key {
         ExtraKey::Text(text) => kv_block_extra_key::Key::Text(text),
