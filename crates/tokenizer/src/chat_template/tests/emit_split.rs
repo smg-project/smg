@@ -278,7 +278,10 @@ fn ten_thousand_generated_emit_templates_match_interpreter() {
         }
         assert_eq!(head, base, "mismatch on generated template: {tmpl}");
     }
-    assert_eq!(split_count, 10_000);
+    assert!(
+        split_count > 8_000 && split_count < 10_000,
+        "unexpected split count with call-bearing ops: {split_count}"
+    );
 }
 
 /// Pins end-to-end equivalence (marking, control bindings, flags, and `(text, ids, from_text)` on
@@ -328,7 +331,7 @@ fn lowered_templates_preserve_marking_bindings_flags_and_spoof_ids() {
              {% for p in c %}{{ p['text'] }}{% endfor %}{% endif %}{% endmacro %}\
              {% for m in messages %}{% if m['role'] == 'user' %}{{ open ~ body(m['content']) ~ close }}\
              {% else %}{{ body(m['content']) ~ end }}{% endif %}{% endfor %}",
-            true,
+            false,
             true,
         ),
         (
@@ -421,7 +424,11 @@ fn lowered_templates_preserve_marking_bindings_flags_and_spoof_ids() {
             !src_off_before.contains("__smg_cat"),
             "{label}: disabled env must not be lowered"
         );
-        assert_ne!(src_on_before, src_off_before, "{label}: compiled source");
+        assert_eq!(
+            src_on_before != src_off_before,
+            expect_lowered,
+            "{label}: compiled source"
+        );
         assert_eq!(st_on.content_format(), st_off.content_format(), "{label}");
         assert_eq!(st_on.thinking_toggle(), st_off.thinking_toggle(), "{label}");
         assert_eq!(
@@ -474,7 +481,7 @@ fn lowered_templates_preserve_marking_bindings_flags_and_spoof_ids() {
         assert_eq!(st_on.marked(), st_off.marked(), "{label}: marked parity");
         assert_eq!(st_on.marked(), expect_marked, "{label}: marked()");
         assert_eq!(m_on, m_off, "{label}: marked spellings");
-        if expect_marked {
+        if expect_marked && expect_lowered {
             let src_on_after = st_on
                 .env
                 .as_ref()
@@ -779,7 +786,6 @@ fn all_expr_variants_and_negated_tests_lower_with_exact_bounds() {
         "obj.a",
         "obj['a']",
         "s[1:2]",
-        "dict(k=n)",
         "[n, b]",
         "{'k': n}",
         "(n + 1)",
@@ -805,6 +811,18 @@ fn all_expr_variants_and_negated_tests_lower_with_exact_bounds() {
         }
     }
     assert_eq!(checked, operands.len() * 4 * value_sets.len());
+    // Call operands (`Expr::Call`) must decline lowering and match the interpreter verbatim.
+    for tmpl in [
+        "{{ dict(k=n) ~ 'R' }}",
+        "{{ 'L' ~ dict(k=n) }}",
+        "{{ 'L' ~ s.strip() ~ 'R' }}",
+    ] {
+        for ctx in &value_sets {
+            let (base, head, splits) = render_pair(tmpl, ctx.clone());
+            assert_eq!(splits, 0, "call emit must decline lowering: {tmpl}");
+            assert_eq!(head, base, "call parity mismatch on {tmpl}");
+        }
+    }
 }
 
 /// Pins that dynamic filter/test lookups (`map`, `select*`, `reject*`, `is filter`) decline
@@ -854,4 +872,79 @@ fn dynamic_filter_and_test_lookups_decline_lowering_and_match_unlowered() {
             assert_eq!(on.unwrap_err().0, ErrorKind::UnknownFilter, "{tmpl}");
         }
     }
+}
+
+/// Pins that `~` chains containing direct or nested calls (mutating macros, namespace views,
+/// pycompat methods, and loop helpers) decline lowering and match interpreter evaluation order.
+#[test]
+fn effects_and_calls_in_concat_chains_decline_and_match_interpreter() {
+    let reviewer_case = "{% set ns = namespace(x='old') %}\
+        {% macro mutate(n) %}{% set n.x = 'new' %}{% endmacro %}\
+        {{ ns ~ mutate(ns) }}";
+    let (base, head, splits) = render_pair(reviewer_case, json!({}));
+    assert_eq!(splits, 0, "mutating call chain must decline lowering");
+    assert_eq!(head, base);
+    assert_eq!(head.unwrap(), r#"{"x": "new"}"#);
+
+    let preamble = "{% set ns = namespace(x='old', y=1) %}\
+        {% macro m_set(n) %}{% set n.x = 'new' %}{% endmacro %}\
+        {% macro m_block(n) %}{% set n.x %}blk{% endset %}{% endmacro %}\
+        {% macro m_unpack(n) %}{% set a, n.x = 1, 'unp' %}{% endmacro %}\
+        {% macro m_for(n) %}{% for n.x in ['looped'] %}{% endfor %}{% endmacro %}\
+        {% macro m_num(n) %}{% set n.x = 'sliced' %}2{% endmacro %}";
+
+    let observers = ["ns", "ns.values()", "(ns ~ ':')"];
+    let mutators = [
+        "m_set(ns)",
+        "m_block(ns)",
+        "m_unpack(ns)",
+        "m_for(ns)",
+        "(undef | default(m_set(ns)))",
+        "[m_set(ns)]",
+        "{'k': m_set(ns)}",
+        "('y' if m_set(ns) else 'n')",
+        "(m_set(ns) == '')",
+        "s[0:(m_num(ns) | int)]",
+    ];
+    let ctx = json!({"s": " abcd ", "d": {"k": "v"}, "seq": [1, 2, 1]});
+    let mut checked = 0usize;
+    for obs in observers {
+        for mutator in mutators {
+            let bodies = [
+                format!("{{{{ {obs} ~ {mutator} }}}}"),
+                format!("{{{{ {obs} ~ ({mutator} ~ 'z') }}}}"),
+                format!("{{{{ ({obs} ~ 'a') ~ {mutator} }}}}"),
+                format!("{{{{ {obs} ~ 'a' ~ {mutator} ~ ns }}}}"),
+                format!("{{% if true %}}{{{{ {obs} ~ {mutator} }}}}{{% endif %}}"),
+                format!("{{% for i in [1, 2] %}}{{{{ {obs} ~ {mutator} ~ i }}}}{{% endfor %}}"),
+            ];
+            for body in bodies {
+                let tmpl = format!("{preamble}{body}");
+                let (base, head, splits) = render_pair(&tmpl, ctx.clone());
+                assert_eq!(splits, 0, "effect chain must decline: {body}");
+                assert_eq!(head, base, "effect mismatch on {body}");
+                checked += 1;
+            }
+        }
+    }
+    // Also check pycompat method calls, builtins, and loop helpers inside `~` chains.
+    let extra_calls = [
+        "{{ 'p:' ~ s.strip() ~ ':' ~ s.replace('a', 'A') }}",
+        "{{ d.get('k') ~ ':' ~ seq.count(1) }}",
+        "{{ 'r:' ~ range(3) ~ ':' ~ dict(a=1) }}",
+        "{% for i in [1, 1, 2] %}{{ loop.changed(i) ~ ':' ~ loop.cycle('a', 'b') }}{% endfor %}",
+        "{% macro wrap(n) %}{% set n.x = 'm' %}{{ n ~ m_set(n) }}{% endmacro %}\
+         {% set ns = namespace(x='0') %}\
+         {% macro m_set(n) %}{% set n.x = '1' %}{% endmacro %}{{ wrap(ns) }}",
+    ];
+    for tmpl in extra_calls {
+        let (base, head, splits) = render_pair(tmpl, ctx.clone());
+        assert_eq!(splits, 0, "call chain must decline: {tmpl}");
+        assert_eq!(head, base, "call mismatch on {tmpl}");
+        checked += 1;
+    }
+    assert_eq!(
+        checked,
+        observers.len() * mutators.len() * 6 + extra_calls.len()
+    );
 }
