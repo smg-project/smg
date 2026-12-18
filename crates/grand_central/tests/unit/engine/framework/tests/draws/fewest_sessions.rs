@@ -196,7 +196,7 @@ fn a_picker_that_reads_no_score_draws_beside_fewest_sessions_as_the_pass_picks()
     }
 }
 
-/// No stage reads the affinity column. A host following the cap names no rows and gets a full pass.
+/// No stage reads the affinity column, so sampled `best` draws even with no rows named.
 #[test]
 fn a_sampled_best_draws_under_the_fewest_sessions_stage() {
     let engine = engine_of(by_sessions(Box::new(pickers::SampledBest::new(4))));
@@ -223,9 +223,13 @@ fn a_sampled_best_draws_under_the_fewest_sessions_stage() {
         led < 32,
         "the pool's least row led {led} of 64 decisions over a sample of four"
     );
-    let whole = drawn(&engine, &request(1), &pool);
-    assert!(!whole.trace().drew_first(), "no row named: the pool whole");
-    assert_eq!(positions(&whole).first(), Some(&63));
+    let unnamed = drawn(&engine, &request(1), &pool);
+    assert!(
+        unnamed.trace().drew_first(),
+        "no affinity stage: draws without named rows"
+    );
+    let handed = positions(&unnamed);
+    assert_eq!(handed.first(), handed.iter().max());
 }
 
 /// Here `session-affinity` disables sampling and uncaps both the holder and warming lists.
