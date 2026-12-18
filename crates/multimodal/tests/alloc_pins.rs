@@ -50,7 +50,7 @@ use llm_multimodal::{
         processors::{
             nemotron_omni::NemotronGeometry, DeepseekV41Processor, Gemma4Processor,
             Inkling2ImageProcessor, InklingImageProcessor, MiniMaxM3VisionProcessor,
-            NemotronOmniProcessor, Qwen3VLProcessor, Step3VLProcessor,
+            MuseSparkVisionProcessor, NemotronOmniProcessor, Qwen3VLProcessor, Step3VLProcessor,
         },
         transforms::{resize_bicubic_pil, resize_bilinear_pil, resize_lanczos_pil},
         TransformError, VideoClipOptions, VisionPreProcessor,
@@ -3519,4 +3519,165 @@ fn pixtral_batch_of_large_converting_images_stays_within_two_pass_peak() {
             );
         }
     }
+}
+
+/// Ragged Muse Spark clips must refuse before building shared Lanczos kernels or
+/// resizing frame 0, allocating at most the pooled output buffer on this thread.
+#[test]
+fn muse_spark_ragged_video_refuses_without_building_kernels() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = MuseSparkVisionProcessor::new();
+    let clip = VideoClipOptions::sampled_at(2.0);
+    let rgb_a = vec![11u8; 640 * 360 * 3];
+    let rgb_b = vec![22u8; 320 * 240 * 3];
+    let dyn_a = DynamicImage::ImageRgb8(RgbImage::from_raw(640, 360, rgb_a.clone()).unwrap());
+    let dyn_b = DynamicImage::ImageRgb8(RgbImage::from_raw(320, 240, rgb_b.clone()).unwrap());
+    let rgb_frames = [
+        RgbFrameRef {
+            width: 640,
+            height: 360,
+            data: &rgb_a,
+        },
+        RgbFrameRef {
+            width: 320,
+            height: 240,
+            data: &rgb_b,
+        },
+    ];
+    let dyn_frames = [dyn_a, dyn_b];
+
+    // 640x360 resizes under the default video token cap to 448x252
+    // (576 patches x 1,176 B = 677,376 B -> 1 MiB pool class, plus tiny metadata).
+    // Building ClipBicubic::torch_aa_lanczos and resizing frame 0 adds ~980 KiB and ~20+ calls.
+    let bound_bytes = buffer_pool::allocation_capacity(576 * 1_176) + 1_024;
+
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let (res_rgb, count_rgb) = counted(|| processor.preprocess_video_rgb(&rgb_frames, &clip));
+    assert!(matches!(res_rgb, Err(TransformError::InconsistentShapes)));
+    assert!(
+        count_rgb.bytes <= bound_bytes,
+        "preprocess_video_rgb allocated {} B ({} calls), bound {bound_bytes} B",
+        count_rgb.bytes,
+        count_rgb.calls
+    );
+
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let (res_dyn, count_dyn) = counted(|| processor.preprocess_video(&dyn_frames, &clip));
+    assert!(matches!(res_dyn, Err(TransformError::InconsistentShapes)));
+    assert!(
+        count_dyn.bytes <= bound_bytes,
+        "preprocess_video allocated {} B ({} calls), bound {bound_bytes} B",
+        count_dyn.bytes,
+        count_dyn.calls
+    );
+
+    let wrapped_payload = vec![0u8; 509];
+    let wrapped_frames = [
+        RgbFrameRef {
+            width: 3_070_130_189,
+            height: 2_002_818_875,
+            data: &wrapped_payload,
+        },
+        RgbFrameRef {
+            width: 3_070_130_189,
+            height: 2_002_818_875,
+            data: &wrapped_payload,
+        },
+    ];
+    let (res_wrap, count_wrap) = counted(|| processor.preprocess_video_rgb(&wrapped_frames, &clip));
+    assert!(matches!(res_wrap, Err(TransformError::ShapeError(_))));
+    assert_eq!(
+        count_wrap.large, 0,
+        "wrapped size allocated large buffer: {count_wrap:?}"
+    );
+}
+
+/// Default Muse Spark clips reuse at most two frame buffers and picture batches one.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn muse_spark_reuses_resized_frame_buffers_for_clips_and_batches() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = MuseSparkVisionProcessor::new();
+    let clip = VideoClipOptions::sampled_at(2.0);
+    let raw: Vec<Vec<u8>> = (0..4)
+        .map(|i| vec![(i as u8).wrapping_mul(37).wrapping_add(11); 448 * 251 * 3])
+        .collect();
+    let rgb_frames: Vec<RgbFrameRef<'_>> = raw
+        .iter()
+        .map(|data| RgbFrameRef {
+            width: 448,
+            height: 251,
+            data,
+        })
+        .collect();
+    let images: Vec<DynamicImage> = raw
+        .iter()
+        .map(|data| DynamicImage::ImageRgb8(RgbImage::from_raw(448, 251, data.clone()).unwrap()))
+        .collect();
+    let image_refs: Vec<&DynamicImage> = images.iter().collect();
+    let frame_bytes = 448 * 252 * 3;
+    assert!(frame_bytes >= LARGE);
+
+    let count_frame_allocs = |work: &dyn Fn()| -> usize {
+        let recording = common::counting_alloc::record();
+        work();
+        drop(recording);
+        let (sizes, total) = common::counting_alloc::recorded();
+        assert!(
+            total <= sizes.len(),
+            "recorded {total} large allocations, exceeding the {}-entry buffer",
+            sizes.len()
+        );
+        sizes[..total]
+            .iter()
+            .filter(|&&sz| sz == frame_bytes)
+            .count()
+    };
+
+    let clip_allocs = count_frame_allocs(&|| {
+        processor
+            .preprocess_video_rgb(&rgb_frames, &clip)
+            .expect("default 4-frame clip succeeds");
+    });
+    assert!(
+        clip_allocs <= 2,
+        "4-frame clip allocated {clip_allocs} frame-sized buffers, expected at most 2"
+    );
+
+    let batch_allocs = count_frame_allocs(&|| {
+        processor
+            .preprocess(&image_refs)
+            .expect("default 4-image batch succeeds");
+    });
+    assert!(
+        batch_allocs <= 1,
+        "4-image batch allocated {batch_allocs} frame-sized buffers, expected at most 1"
+    );
+
+    // Confirm resized-frame reservation failure names the resized frame, not patch output.
+    let _refuse = common::counting_alloc::refuse(frame_bytes);
+    let clip_err = processor
+        .preprocess_video_rgb(&rgb_frames, &clip)
+        .expect_err("refused resized frame buffer must fail clip");
+    assert!(
+        matches!(clip_err, TransformError::ReserveRefused(ref m) if m.contains("resized frame")),
+        "clip frame OOM must name resized frame, got {clip_err:?}"
+    );
+    let batch_err = processor
+        .preprocess(&image_refs)
+        .expect_err("refused resized frame buffer must fail batch");
+    assert!(
+        matches!(batch_err, TransformError::ReserveRefused(ref m) if m.contains("resized frame")),
+        "batch frame OOM must name resized frame, got {batch_err:?}"
+    );
 }

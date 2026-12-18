@@ -17,7 +17,7 @@ use super::*;
 use crate::bed::{
     controller::Controller,
     gateway::Gateway,
-    tests::{bed_of, gateway_of, serving, with_admin, writing},
+    tests::{bed_of, gateway_of, idle_admin, serving, with_admin, writing},
     topology::WorkerPlace,
     HOST,
 };
@@ -119,8 +119,7 @@ async fn join_starts_posts_and_waits_for_healthy_and_leave_deletes_until_absent(
     let worker_addr = serving(|_| json!({}));
     let worker_port = port_of(&worker_addr);
     let listener = format!("http:{worker_port}");
-    let admin_addr =
-        serving(move |_| json!({ "workers": [{ "worker": listener, "requests": 0 }] }));
+    let admin_addr = idle_admin(&listener, 0);
     let admin_port = port_of(&admin_addr);
 
     let registered = Arc::new(AtomicUsize::new(0));
@@ -405,8 +404,7 @@ async fn multi_gateway_join_and_leave_submit_to_every_gateway_before_polling() {
     let worker_addr = serving(|_| json!({}));
     let worker_port = port_of(&worker_addr);
     let listener = format!("http:{worker_port}");
-    let admin_addr =
-        serving(move |_| json!({ "workers": [{ "worker": listener, "requests": 0 }] }));
+    let admin_addr = idle_admin(&listener, 0);
     let admin_port = port_of(&admin_addr);
     let url = format!("http://{HOST}:{worker_port}");
 
@@ -765,8 +763,7 @@ async fn restart_waits_for_stalled_veto_to_clear_before_declaring_recovery() {
     let root = tempfile::tempdir().unwrap();
     let worker_port = 41055;
     let listener = format!("grpc:{worker_port}");
-    let admin_addr =
-        serving(move |_| json!({ "workers": [{ "worker": listener, "requests": 0 }] }));
+    let admin_addr = idle_admin(&listener, 0);
     let admin_port = port_of(&admin_addr);
     let worker_url = format!("grpc://{HOST}:{worker_port}");
 
@@ -921,12 +918,7 @@ async fn controller_join_leave_and_replace_publish_manifest_and_grpc_waits_for_r
     let root = tempfile::tempdir().unwrap();
     let worker_port = 41001;
     let listener = format!("grpc:{worker_port}");
-    let (admin_addr, _) = mock_server(move |first, _| {
-        if first.starts_with("GET /admin/received/") {
-            return ok(&receipts_page(0));
-        }
-        ok(&json!({ "workers": [{ "worker": listener, "requests": 0 }] }).to_string())
-    });
+    let admin_addr = idle_admin(&listener, 0);
     let admin_port = port_of(&admin_addr);
     let url_a = "grpc://127.0.0.1:41000".to_string();
     let url_b = format!("grpc://{HOST}:{worker_port}");

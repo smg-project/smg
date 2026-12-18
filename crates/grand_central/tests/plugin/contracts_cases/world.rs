@@ -86,7 +86,7 @@ fn wit_mirrors() -> Vec<WitMirror> {
         WitMirror {
             record: "pool",
             crate_record: pool_record(),
-            host_only: &["reach", "reported", "decode_covered", "engines", "word"],
+            host_only: &["reach", "reported", "decode_covered", "engines", "word", "places"],
             before: &[],
             beside: &[],
         },

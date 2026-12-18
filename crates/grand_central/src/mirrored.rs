@@ -295,6 +295,7 @@ pub fn pool_facts() -> &'static [&'static str] {
             decode_covered,
             engines,
             word,
+            places,
         }
     )
 }

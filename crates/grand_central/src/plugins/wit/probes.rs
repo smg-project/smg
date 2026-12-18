@@ -16,6 +16,8 @@
 
 use std::sync::atomic::AtomicU64;
 
+use rustc_hash::FxHashMap;
+
 use crate::{
     engine::{
         decision::{DecodePlacing, Pair, Target},
@@ -97,6 +99,8 @@ wit! {
     // Host-only: the word a host keeps beside its own list of workers
     // counts that list's turns, and a guest is shown rows.
     Option<&AtomicU64> => "host-only",
+    // Host-only: the list's id-to-row map stays in process.
+    Option<&FxHashMap<WorkerId, u32>> => "host-only",
     // Host-only: the engines a host lists beside its rows name the rows by
     // position, and a guest is shown rows.
     Engines<'_> => "host-only",
@@ -233,8 +237,8 @@ pub(crate) fn all() -> Vec<Probe> {
         probe!("zone-capacity", before [], ZoneCapacity { zone, healthy, total } host [], &zone),
         probe!("pool", before [], PoolFacts {
             pool_size, membership_epoch, ring_epoch, regime, generation, zones, reach,
-            reported, decode_covered, engines, word,
-        } host [reach, reported, decode_covered, engines, word], &pool),
+            reported, decode_covered, engines, word, places,
+        } host [reach, reported, decode_covered, engines, word, places], &pool),
         // The lease's session crosses under the name both contracts still
         // spell, `session-key`. A gateway's client reads it under that name.
         // A change that renames the field renames it in both contracts and
