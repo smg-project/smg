@@ -188,12 +188,23 @@ fn streaming_and_holding_large_bundles_keeps_heap_bounded() {
         "peak heap bytes {peak_delta} exceeded {MAX_PEAK_DELTA} for a {zip_len}-byte bundle"
     );
 
+    let extract_baseline = LIVE_BYTES.load(Ordering::SeqCst);
+    PEAK_BYTES.store(extract_baseline, Ordering::SeqCst);
+
     validate_bundle_sha256(&bundle).unwrap();
     let extracted_sha = with_extracted_bundle(&bundle, |dir| {
         let mut extracted = File::open(dir.join("tokenizer.json")).map_err(|e| e.to_string())?;
         Ok(sha256_file(&mut extracted).map_err(|e| e.to_string())?.1)
     })
     .unwrap();
+    let extract_peak_delta = PEAK_BYTES.load(Ordering::SeqCst) - extract_baseline;
+    eprintln!(
+        "single 4 MiB bundle validate+extract: zip_len={zip_len} extract_peak_delta={extract_peak_delta}"
+    );
+    assert!(
+        extract_peak_delta <= MAX_PEAK_DELTA,
+        "validation/extraction peak heap bytes {extract_peak_delta} exceeded {MAX_PEAK_DELTA} for a {zip_len}-byte bundle"
+    );
     assert_eq!(extracted_sha, payload_sha256);
     drop(bundle);
 

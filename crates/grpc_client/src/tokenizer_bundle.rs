@@ -14,7 +14,7 @@ use std::{
 use futures::{Stream, StreamExt};
 use sha2::{Digest, Sha256};
 use tempfile::{SpooledTempFile, TempDir};
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, task::JoinHandle};
 use tracing::{debug, warn};
 use zip::ZipArchive;
 
@@ -87,6 +87,8 @@ impl StreamBundle {
         Ok(LockedSpool(guard))
     }
 
+    /// Reads the whole bundle into memory. Meant for tests and diagnostics; production paths
+    /// should stream it through [`extract_bundle_to_tempdir`] or [`with_extracted_bundle`].
     pub fn read_bytes(&self) -> io::Result<Vec<u8>> {
         let mut reader = self.open_reader()?;
         let mut bytes = Vec::with_capacity(self.len);
@@ -158,6 +160,14 @@ impl ExtractedArchiveDir {
 
 // ── Stream collection ────────────────────────────────────────────────────────
 
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn write_bundle_chunk(
     mut writer: BundleWriter,
     chunk_data: Vec<u8>,
@@ -166,13 +176,11 @@ async fn write_bundle_chunk(
         || writer.len.saturating_add(chunk_data.len()) > SPOOL_MEMORY_THRESHOLD;
     if needs_disk {
         if let Ok(runtime) = Handle::try_current() {
-            return match runtime
-                .spawn_blocking(move || {
-                    writer.write_chunk(&chunk_data)?;
-                    Ok(writer)
-                })
-                .await
-            {
+            let mut handle = AbortOnDrop(runtime.spawn_blocking(move || {
+                writer.write_chunk(&chunk_data)?;
+                Ok(writer)
+            }));
+            return match (&mut handle.0).await {
                 Ok(result) => result,
                 Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
                 Err(err) => Err(format!("Stream bundle write task cancelled: {err}")),
@@ -406,15 +414,19 @@ mod tests {
     use std::{
         collections::VecDeque,
         fs,
+        future::poll_fn,
         io::{Cursor, Write},
         pin::Pin,
-        sync::Arc,
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc, Arc,
+        },
         task::{Context, Poll},
     };
 
     use futures::{executor::block_on, stream};
     use sha2::{Digest, Sha256};
-    use tokio::sync::Notify;
+    use tokio::sync::{mpsc as tokio_mpsc, oneshot, Notify};
     use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
     use super::*;
@@ -465,6 +477,22 @@ mod tests {
             .filter_map(|entry| fs::read_link(entry.path()).ok())
             .filter(|target| target.starts_with(&canonical))
             .count()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_temp_file_in(dir: &Path) -> fs::File {
+        let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let fd_path = fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|entry| {
+                fs::read_link(entry.path())
+                    .map(|target| target.starts_with(&canonical))
+                    .unwrap_or(false)
+            })
+            .expect("expected an open temp fd in spool dir")
+            .path();
+        fs::File::open(fd_path).unwrap()
     }
 
     fn assert_spool_dir_clean(dir: &Path) {
@@ -658,7 +686,7 @@ mod tests {
         let second_len = MAX_STREAM_BUNDLE_SIZE - SPOOL_MEMORY_THRESHOLD;
         let mut s = stream::iter(vec![
             Ok((vec![b'x'; first_len], String::new())) as ChunkResult,
-            Ok((vec![b'y'; second_len], "sha".to_string())),
+            Ok((vec![0u8; second_len], "sha".to_string())),
         ]);
 
         let err = collect_stream_bundle_with_spool(
@@ -735,6 +763,132 @@ mod tests {
 
         drop(collect_fut);
         assert_spool_dir_clean(spool_dir.path());
+    }
+
+    #[test]
+    fn collect_cancellation_aborts_queued_blocking_write() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let spool_dir = tempfile::tempdir().unwrap();
+            let first_len = SPOOL_MEMORY_THRESHOLD + 1024;
+            let second_len = 4096;
+
+            let (chunk_tx, mut chunk_rx) = tokio_mpsc::unbounded_channel::<ChunkResult>();
+            let after_first = Arc::new(Notify::new());
+            let after_first_poll = Arc::clone(&after_first);
+            let yielded = Arc::new(AtomicUsize::new(0));
+            let yielded_poll = Arc::clone(&yielded);
+            let mut s = stream::poll_fn(move |cx| match chunk_rx.poll_recv(cx) {
+                Poll::Ready(item) => {
+                    yielded_poll.fetch_add(1, Ordering::SeqCst);
+                    Poll::Ready(item)
+                }
+                Poll::Pending => {
+                    if yielded_poll.load(Ordering::SeqCst) == 1 {
+                        after_first_poll.notify_one();
+                    }
+                    Poll::Pending
+                }
+            });
+
+            chunk_tx
+                .send(Ok((vec![1u8; first_len], String::new())))
+                .unwrap();
+
+            let mut collect_fut = Box::pin(collect_stream_bundle_with_spool(
+                &mut s,
+                identity,
+                SpooledTempFile::new_in(SPOOL_MEMORY_THRESHOLD, spool_dir.path()),
+            ));
+
+            tokio::select! {
+                biased;
+                () = after_first.notified() => {}
+                result = &mut collect_fut => {
+                    panic!("stream unexpectedly finished after chunk 1: {result:?}")
+                }
+            }
+
+            #[cfg(target_os = "linux")]
+            let spool_file = {
+                let file = open_temp_file_in(spool_dir.path());
+                assert_eq!(file.metadata().unwrap().len(), first_len as u64);
+                file
+            };
+
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            });
+            entered_rx.await.unwrap();
+
+            chunk_tx
+                .send(Ok((vec![2u8; second_len], "sha".to_string())))
+                .unwrap();
+            poll_fn(|cx| {
+                assert!(collect_fut.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+
+            drop(collect_fut);
+            drop(s);
+            assert_eq!(yielded.load(Ordering::SeqCst), 2);
+
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+
+            #[cfg(target_os = "linux")]
+            {
+                assert_eq!(
+                    spool_file.metadata().unwrap().len(),
+                    first_len as u64,
+                    "queued blocking write must not execute after cancellation"
+                );
+                drop(spool_file);
+            }
+            assert_spool_dir_clean(spool_dir.path());
+        });
+    }
+
+    #[test]
+    fn abort_on_drop_cancels_queued_blocking_task() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            });
+            entered_rx.await.unwrap();
+
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_task = Arc::clone(&ran);
+            let queued = AbortOnDrop(tokio::task::spawn_blocking(move || {
+                ran_task.store(true, Ordering::SeqCst);
+            }));
+            drop(queued);
+
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+
+            assert!(!ran.load(Ordering::SeqCst));
+        });
     }
 
     #[tokio::test(start_paused = true)]
