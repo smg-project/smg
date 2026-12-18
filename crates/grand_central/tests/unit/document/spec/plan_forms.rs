@@ -1,7 +1,6 @@
-//! The form of a binding's `profile`, of its canary's and of its shadow,
-//! held to the binding's plan; the phases a plan's binding takes; the
-//! words that left a binding and its `match`; and the tenants a binding
-//! names.
+//! The form of a binding's `profile`, its canary's and its shadow, held to the binding's plan;
+//! the phases a plan's binding takes; the fields refused on a binding and its `match`; and the
+//! tenants a binding names.
 
 use super::*;
 use crate::{engine::view::Phase, stages::StageRegistry};
@@ -20,9 +19,8 @@ fn refused(binding: &str) -> SpecError {
     refused
 }
 
-/// A binding's `profile` is one name under the `single` plan and a map by
-/// side under a plan of several sides. The validator refuses the other
-/// form by the plan, in one sentence, at the key's own path.
+/// A binding's `profile` is one name under `single` and a map by side under a multi-side plan;
+/// the other form is refused by the plan, at the key's own path.
 #[test]
 fn a_bindings_profile_takes_the_form_its_plan_asks() {
     for (plan, sides) in [("pd-pair", PAIR), ("epd", EPD)] {
@@ -57,8 +55,8 @@ fn a_bindings_profile_takes_the_form_its_plan_asks() {
     assert_eq!(single.validate().err(), None);
 }
 
-/// A canary's `profile` takes the form of its binding's own. The other
-/// form is refused in the binding's sentence, behind the canary's path.
+/// A canary's `profile` takes the form of its binding's; the other form is refused in the
+/// binding's sentence, at the canary's path.
 #[test]
 fn a_canarys_profile_takes_the_form_its_bindings_plan_asks() {
     for (plan, sides) in [("pd-pair", PAIR), ("epd", EPD)] {
@@ -81,10 +79,8 @@ fn a_canarys_profile_takes_the_form_its_bindings_plan_asks() {
     assert_eq!(taken.validate().err(), None);
 }
 
-/// A shadow takes the form its binding's plan asks, as `profile` does. A
-/// shadow of one name could never run beside a plan of several sides, and
-/// a map by side names no side of a binding of one profile. Each is
-/// refused by the plan, at the shadow's own path.
+/// A shadow takes the form its plan asks, as `profile` does: one name cannot shadow several
+/// sides, and a map by side names no side of a one-profile binding. Refused at the shadow's path.
 #[test]
 fn a_shadow_takes_the_form_its_bindings_plan_asks() {
     let bad = |value: &str, reason| SpecError::BadField {
@@ -116,10 +112,8 @@ fn a_shadow_takes_the_form_its_bindings_plan_asks() {
     assert_eq!(spec_with_binding(&pair).validate().err(), None);
 }
 
-/// A request passes over a binding whose plan has no profile for its
-/// phase, and takes the next binding that matches it. A pair's binding
-/// takes its two sides, an `epd` binding the encode side too, and a
-/// binding of one profile every phase.
+/// A request passes over a binding whose plan has no profile for its phase and takes the next
+/// match. A pair takes prefill and decode, `epd` adds encode, and a one-profile binding takes all.
 #[test]
 fn a_request_passes_over_a_binding_whose_plan_has_no_profile_for_its_phase() {
     let ahead_of_a_single = |plan: &str, sides: &str| {
@@ -146,7 +140,7 @@ fn a_request_passes_over_a_binding_whose_plan_has_no_profile_for_its_phase() {
     }
     assert_eq!(taken(&epd, Phase::Single), Some(1), "a single request");
 
-    // With no binding behind it, a request that is passed over takes none.
+    // With no binding behind it, a request passed over takes none.
     let pair = alone(&format!(r#"{{"plan":"pd-pair","profile":{PAIR}}}"#));
     assert_eq!(taken(&pair, Phase::Single), None);
     assert_eq!(taken(&pair, Phase::Encode), None);
@@ -158,8 +152,7 @@ fn a_request_passes_over_a_binding_whose_plan_has_no_profile_for_its_phase() {
         assert_eq!(taken(&single, phase), Some(0), "{phase:?}");
     }
 
-    // The spec's rule of what a plan serves and the engine's lookup say
-    // the same of each plan at each phase.
+    // `PlanName::serves` and the engine's lookup agree for each plan and phase.
     let plans = [
         (PlanName::Single, &single),
         (PlanName::PdPair, &pair),
@@ -173,11 +166,8 @@ fn a_request_passes_over_a_binding_whose_plan_has_no_profile_for_its_phase() {
     }
 }
 
-/// The words that left a binding and its `match` are refused where the
-/// document is read, as any unknown field is: `match.phase`,
-/// `match.labels`, a binding's `profiles` and a canary's. The block
-/// `admission: { enabled: false }` is refused there too: a binding's
-/// `admission` is a name.
+/// `match.phase`, `match.labels` and `profiles` (binding and canary) are refused at the read as
+/// unknown fields; `admission: { enabled: false }` is refused too, as `admission` is a name.
 #[test]
 fn the_words_that_left_a_binding_are_refused_at_the_read() {
     let read = |binding: &str| {
@@ -212,14 +202,12 @@ fn the_words_that_left_a_binding_are_refused_at_the_read() {
         let refused = read(binding).expect_err(binding);
         assert!(refused.contains(word), "{binding}: {refused}");
     }
-    // A binding holds its workers to labels by its own key.
+    // A binding's own `labels` key (worker labels) is read.
     assert_eq!(read(r#"{"profile":"q","labels":["a=b"]}"#), Ok(()));
 }
 
-/// A tenant that a binding's `match` or its canary names is a key of
-/// `tenants`. One that is not listed is refused by the path that names
-/// it, and the key `"*"` lists nobody. An entry that states no priority
-/// only lists its tenant: it raises no note, under any host.
+/// A tenant named by a binding's `match` or canary must be a key of `tenants`, else it is refused
+/// at its path; `"*"` lists nobody. An entry with no priority raises no note, on any host.
 #[test]
 fn a_tenant_a_binding_names_is_listed_under_tenants() {
     let written = |tenants: &str, binding: &str| {
@@ -248,16 +236,14 @@ fn a_tenant_a_binding_names_is_listed_under_tenants() {
     assert_eq!(named.field_path(), "bindings[0].canary.tenants[1]");
     assert_eq!(refused, Some(named));
 
-    // A host that states each request's tenant takes the listed ones.
+    // A host that states each request's tenant takes the listed tenants.
     let stating = StageRegistry::builtin().stating_tenants();
     let listed = written(r#"{"acme":{}}"#, matched);
     assert_eq!(listed.validate_in(&stating, &[]).err(), None);
     let listed = written(r#"{"acme":{},"globex":{}}"#, canary);
     assert_eq!(listed.validate_in(&stating, &[]).err(), None);
 
-    // An entry that states no priority is a listing alone; a named one
-    // that states a cap is noted under a host that states no request's
-    // tenant.
+    // An entry with a priority cap is noted under a host that states no request's tenant.
     let plain = r#"{"profile":"q"}"#;
     assert_eq!(written(r#"{"acme":{}}"#, plain).validate().err(), None);
     let capped = written(r#"{"acme":{"max_priority":0}}"#, plain);
