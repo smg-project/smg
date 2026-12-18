@@ -6,6 +6,11 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Changed
 
+- `ResponseReasoningParam.effort` no longer defaults to `medium` during deserialization. An
+  absent or `null` `effort` inside `reasoning` (for example `{"summary": "detailed"}` or `{}`)
+  now stays `None` and is omitted on re-serialization instead of synthesizing
+  `"effort": "medium"`, matching requests that omit `reasoning` altogether and leaving the
+  default effort to the backend or model.
 - A GLM-5.3-Flash chat request's `max_tokens` or `max_completion_tokens` above 131,072 is no
   longer refused under `max_tokens_out_of_range`: 131,072 is z.ai's hosted API maximum, a limit
   of that service rather than of the model, whose window is 1,048,576 tokens. A self-hosted
