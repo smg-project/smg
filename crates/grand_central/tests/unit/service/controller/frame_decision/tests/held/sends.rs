@@ -200,6 +200,231 @@ fn a_rate_limit_only_admission_still_counts_a_single_at_its_issue() {
     assert_eq!(sent_on(lease.booked), 1, "dispatch adds nothing");
 }
 
+/// Reloading to a first load limit between decision and filing defers single counting to dispatch.
+#[test]
+fn a_superseded_single_decided_before_a_load_limit_reload_defers_counting_to_dispatch() {
+    let mut first = PolicySpec::preset("least_load").expect("a preset");
+    first.generation = 1;
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let bed = bed_of(staged(&first, &catalog));
+    let (store, objects) = (&bed.0, &bed.1);
+    let hand = open(store, GATEWAY);
+
+    let loads = Arc::new(LoadSnapshot::default());
+    let now = Instant::now();
+    let req_unsent = Checked::new(frame_of(1, None)).expect("a frame");
+    let req_sent = Checked::new(frame_of(2, None)).expect("a frame");
+    let taken_unsent = taken_at(&req_unsent, GATEWAY, (now, now), None);
+    let taken_sent = taken_at(&req_sent, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+
+    let (unsent, sent) = store.deciding(|world| {
+        let first_pick = decide(
+            store,
+            world,
+            objects,
+            &taken_unsent,
+            &mut frames,
+            &loads,
+            &own,
+        )
+        .expect("generation 1 decides");
+        let second_pick = decide(
+            store,
+            world,
+            objects,
+            &taken_sent,
+            &mut frames,
+            &loads,
+            &own,
+        )
+        .expect("generation 1 decides");
+
+        let mut next = PolicySpec::preset("least_load").expect("a preset");
+        next.generation = 2;
+        let sends = serde_json::json!({
+            "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+        });
+        store
+            .apply(holding_with(next, sends, StageRegistry::builtin()))
+            .expect("generation 2 applies");
+
+        let unsent = issue(
+            store,
+            world,
+            objects,
+            &taken_unsent,
+            1,
+            &first_pick.0,
+            first_pick.1,
+        )
+        .expect("the store files the lease")
+        .expect("a pick");
+        let sent = issue(
+            store,
+            world,
+            objects,
+            &taken_sent,
+            1,
+            &second_pick.0,
+            second_pick.1,
+        )
+        .expect("the store files the lease")
+        .expect("a pick");
+        (unsent, sent)
+    });
+
+    let unsent_record = store.get(GATEWAY, unsent.id).expect("on file");
+    let sent_record = store.get(GATEWAY, sent.id).expect("on file");
+    lifecycle::released(store, &hand, &a_released(unsent.id.0)).expect("the frame reads");
+    lifecycle::dispatched(store, &hand, &a_dispatched(sent.id.0), Instant::now())
+        .expect("the frame reads");
+
+    let probe = filed(&bed, 3, 1)
+        .expect("the store files the lease")
+        .expect("a pick");
+    lifecycle::released(store, &hand, &a_released(probe.id.0)).expect("the frame reads");
+    let after_push = swept(store);
+    let sent_on = |worker| {
+        store.deciding(|world| {
+            let count = &world.spec().engine().sent_credits[0];
+            let row = Candidate {
+                id: worker,
+                ..Candidate::default()
+            };
+            count.read(&RequestFacts::default(), &row).requests
+        })
+    };
+    assert_eq!(
+        (
+            unsent_record.picked.issue_counted(),
+            sent_record.picked.issue_counted(),
+            after_push,
+            sent_on(sent.booked),
+        ),
+        (false, false, (vec![0.0], 0), 1),
+        "a superseded decision defers counting to dispatch and leaves no live slot behind a reload"
+    );
+}
+
+/// A superseded single under a timed count (`sent_ttl_ms`) also defers counting behind a reload.
+#[test]
+fn a_superseded_single_behind_a_timed_load_limit_reload_leaves_no_issue_credit() {
+    let mut first = PolicySpec::preset("least_load").expect("a preset");
+    first.generation = 1;
+    for profile in first.profiles.values_mut() {
+        profile.sent_ttl_ms = Some(60_000);
+    }
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let bed = bed_of(staged(&first, &catalog));
+    let (store, objects) = (&bed.0, &bed.1);
+    let hand = open(store, GATEWAY);
+
+    let loads = Arc::new(LoadSnapshot::default());
+    let now = Instant::now();
+    let req = Checked::new(frame_of(1, None)).expect("a frame");
+    let taken = taken_at(&req, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+
+    let unsent = store.deciding(|world| {
+        let (decision, booked) =
+            decide(store, world, objects, &taken, &mut frames, &loads, &own).expect("gen 1");
+        let mut next = PolicySpec::preset("least_load").expect("a preset");
+        next.generation = 2;
+        for profile in next.profiles.values_mut() {
+            profile.sent_ttl_ms = Some(60_000);
+        }
+        let sends = serde_json::json!({
+            "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+        });
+        store
+            .apply(holding_with(next, sends, StageRegistry::builtin()))
+            .expect("generation 2 applies");
+        issue(store, world, objects, &taken, 1, &decision, booked)
+            .expect("the store files the lease")
+            .expect("a pick")
+    });
+    let record = store.get(GATEWAY, unsent.id).expect("on file");
+    lifecycle::released(store, &hand, &a_released(unsent.id.0)).expect("the frame reads");
+
+    let probe = filed(&bed, 2, 1)
+        .expect("the store files the lease")
+        .expect("a pick");
+    lifecycle::released(store, &hand, &a_released(probe.id.0)).expect("the frame reads");
+    assert_eq!(
+        (record.picked.issue_counted(), swept(store)),
+        (false, (vec![0.0], 0)),
+        "a timed count takes no issue credit from a superseded decision"
+    );
+}
+
+/// A `single_issued` call that races past `ends_from`'s sweep records its send born ended.
+#[test]
+fn a_late_single_issued_call_behind_a_load_limit_sweep_records_born_ended() {
+    let mut first = PolicySpec::preset("least_load").expect("a preset");
+    first.generation = 1;
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let bed = bed_of(staged(&first, &catalog));
+    let (store, objects) = (&bed.0, &bed.1);
+    let hand = open(store, GATEWAY);
+
+    // Seed one worker's credit row ahead of the reload; keep a second worker's row absent.
+    let seeded = filed(&bed, 1, 1)
+        .expect("the store files the lease")
+        .expect("a pick");
+    let fresh = member(store, objects, 2);
+    let old_world = store.snapshot();
+
+    let mut next = PolicySpec::preset("least_load").expect("a preset");
+    next.generation = 2;
+    let sends = serde_json::json!({
+        "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+    });
+    store
+        .apply(holding_with(next, sends, StageRegistry::builtin()))
+        .expect("generation 2 applies");
+
+    let issued_micros = old_world.micros(Instant::now());
+    for worker in [seeded.booked, fresh] {
+        let lease = Lease {
+            generation: 1,
+            issued_micros,
+            tokens: 64,
+            ..Lease::default()
+        };
+        let target = Target {
+            id: worker,
+            ..Target::default()
+        };
+        old_world.spec().engine().single_issued(
+            &lease,
+            &target,
+            || objects.lists_rank(worker, 0),
+            || 0,
+        );
+    }
+
+    let probe = filed(&bed, 2, 1)
+        .expect("the store files the lease")
+        .expect("a pick");
+    lifecycle::released(store, &hand, &a_released(probe.id.0)).expect("the frame reads");
+    let sent_on = |worker| {
+        store.deciding(|world| {
+            let count = &world.spec().engine().sent_credits[0];
+            let row = Candidate {
+                id: worker,
+                ..Candidate::default()
+            };
+            count.read(&RequestFacts::default(), &row).requests
+        })
+    };
+    assert_eq!(
+        (swept(store), sent_on(seeded.booked), sent_on(fresh)),
+        ((vec![0.0], 0), 2, 1),
+        "a late single_issued call behind a load-limit sweep counts for the scorer and born ended for the limit"
+    );
+}
+
 #[test]
 fn a_release_ends_a_send_only_behind_its_dispatch() {
     let bed = two_sends_per_worker();

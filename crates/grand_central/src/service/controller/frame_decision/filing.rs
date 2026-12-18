@@ -95,9 +95,10 @@ fn record_of(
 ///   store refuses counts none.
 /// - A pick the sessions rule keeps from the profile is filed under that word
 ///   ([`LeaseRecord::untold`]): no stage hears its issue, and the store reads it at the dispatch.
-/// - Under a document whose admission states no load limit, the counts of sends take a pick their
-///   stages hear in the hold that files it, ahead of every stage ([`Engine::single_issued`]), and
-///   the record says so ([`PickRecord::issue_counted`]): its dispatch to that target counts nothing.
+/// - Under a document whose admission states no load limit and that still stands, the counts of
+///   sends take a pick their stages hear in the hold that files it, ahead of every stage
+///   ([`Engine::single_issued`]), and the record says so ([`PickRecord::issue_counted`]): its
+///   dispatch to that target counts nothing. A superseded decision falls back to dispatch.
 ///   This covers single requests and standalone prefill or decode frames filed as single leases.
 /// - An admission's booking, and under a limit of tokens the word of the charge (every pick asks
 ///   for one), stand under the lease's number from the filing on ([`refiled`]).
@@ -135,7 +136,7 @@ pub(crate) fn issue(
     let hears = lease_events::stages_hear(decision, Side::Single);
     // The counts of sends take the single at its issue where the document lets them
     // ([`Engine::counts_issued_singles`]), and the record keeps that word for the dispatch.
-    let counted = hears && stages.counts_issued_singles();
+    let counted = hears && stages.counts_issued_singles() && front.still_in_force();
     let filed = record_of(front, taken, term, (pick, first), Side::Single, sized);
     let record = LeaseRecord {
         untold: !hears,

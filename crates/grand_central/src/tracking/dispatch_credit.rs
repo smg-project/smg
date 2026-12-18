@@ -319,6 +319,26 @@ impl DispatchCredit {
         );
     }
 
+    /// Counts one controller single at its issue, marking it born ended under the row's lock if a
+    /// load-limit push moved [`Self::ends_since`] past `lease.generation`.
+    #[cfg(feature = "controller")]
+    #[inline(always)]
+    pub(crate) fn dispatched_issued(
+        &self,
+        lease: &Lease,
+        target: &Target,
+        side: Side,
+        present: impl FnOnce() -> bool,
+        held: u32,
+    ) {
+        self.credits()
+            .dispatched(lease, target, side, 0, present, |row, at_micros, size| {
+                row.record_ahead(at_micros, self.remainder(side, size, held), || {
+                    self.ahead(lease)
+                });
+            });
+    }
+
     /// The size a send counts at where its worker holds `held` tokens of the prompt: its stated
     /// tokens less `held`, never under the count's floor or over those tokens ([`left`]). Whole
     /// under no floor, for a decode's send (a decode worker prefills nothing), for one stating no

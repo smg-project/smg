@@ -608,6 +608,7 @@ async fn a_served_dispatch_and_an_issue_feed_a_registered_scorer_without_lifecyc
                     let (mut asks, mut request_id) = (0, id.to_vec());
                     let (answer, took) = loop {
                         asks += 1;
+                        seen.lock().expect("the scores").clear();
                         let asked = Instant::now();
                         requests
                             .send({
@@ -637,7 +638,9 @@ async fn a_served_dispatch_and_an_issue_feed_a_registered_scorer_without_lifecyc
                             Some(decide_answer::Answer::Busy(told))
                                 if told.reason() == busy::Reason::BudgetGoneOnArrival
                         );
+                        let scored = !seen.lock().expect("the scores").is_empty();
                         if gone
+                            && !scored
                             && took >= Duration::from_micros(u64::from(BUDGET_MICROS))
                             && asks < ASKS
                         {

@@ -249,7 +249,8 @@ impl Engine {
     /// The send's dispatch to that target then tells the counts nothing
     /// ([`lease_events::single`](crate::engine::lease_events::single)); one to another target is
     /// counted there. A single issued and never sent counts until its worker's next report or the
-    /// count's time limit, as a pair's decode does.
+    /// count's time limit, as a pair's decode does. Each count checks its generation cutoff under
+    /// the row's lock so a call racing behind a load-limit push's sweep records born ended.
     #[cfg(feature = "controller")]
     #[inline]
     pub(crate) fn single_issued(
@@ -259,7 +260,38 @@ impl Engine {
         present: impl Fn() -> bool,
         stated: impl Stated,
     ) {
-        self.dispatched_held(lease, first, Side::Single, 0, present, stated);
+        if self.sent_credits.is_empty() {
+            return;
+        }
+        if self.one_whole_count {
+            let count = &self.sent_credits[0];
+            debug_assert!(
+                self.sent_credits.len() == 1 && !count.credits_remainder(),
+                "one count, and it counts every send whole"
+            );
+            count.dispatched_issued(lease, first, Side::Single, present, 0);
+        } else {
+            self.credit_single_issued(lease, first, present, stated);
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    #[inline(never)]
+    fn credit_single_issued(
+        &self,
+        lease: &Lease,
+        first: &Target,
+        present: impl Fn() -> bool,
+        stated: impl Stated,
+    ) {
+        let held = if self.tells == Tells::Holding {
+            stated.holding()
+        } else {
+            0
+        };
+        for credit in &self.sent_credits {
+            credit.dispatched_issued(lease, first, Side::Single, &present, held);
+        }
     }
 
     /// Out of line: a document of several counts, or whose count credits a send's remainder, is
