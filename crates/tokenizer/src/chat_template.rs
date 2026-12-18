@@ -4205,7 +4205,7 @@ fn render_messages<'a>(
     )
 }
 
-/// Maximum key count stored inline in [`OwnedMap`] before falling back to a hashed map.
+/// Maximum key count stored linearly in [`OwnedMap`] and [`OwnedMessage`] before falling back.
 const OWNED_MAP_LINEAR_MAX: usize = 16;
 
 /// Compact JSON object preserving insertion order without hashing.
@@ -4307,12 +4307,13 @@ impl OwnedMessage {
                     values: [const { OnceLock::new() }; OWNED_MESSAGE_INLINE_MAX],
                 })
             }
-            JsonValue::Object(fields) => {
+            JsonValue::Object(fields) if fields.len() <= OWNED_MAP_LINEAR_MAX => {
                 let values = iter::repeat_with(OnceLock::new)
                     .take(fields.len())
                     .collect();
                 Value::from_object(Self { fields, values })
             }
+            JsonValue::Object(fields) => Value::from_serialize(&fields),
             other => json_to_value(&other),
         }
     }

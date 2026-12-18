@@ -554,3 +554,39 @@ fn owned_message_inline_converts_fields_lazily() {
         1
     );
 }
+
+/// Owned messages wider than [`OWNED_MAP_LINEAR_MAX`] fall back to a hashed map so keyed
+/// iteration stays linear and matches borrowed rendering.
+#[test]
+fn owned_message_wide_fields_fall_back_to_hashed_map() {
+    let make_wide = |n: usize| -> serde_json::Value {
+        let map: serde_json::Map<String, serde_json::Value> = (0..n)
+            .map(|i| (format!("f{i}"), serde_json::Value::from(i)))
+            .collect();
+        serde_json::Value::Object(map)
+    };
+
+    let at_cap = OwnedMessage::value(make_wide(OWNED_MAP_LINEAR_MAX));
+    assert!(
+        at_cap.downcast_object_ref::<OwnedMessage>().is_some(),
+        "messages at OWNED_MAP_LINEAR_MAX keep boxed OwnedMessage"
+    );
+    let above_cap = OwnedMessage::value(make_wide(OWNED_MAP_LINEAR_MAX + 1));
+    assert!(
+        above_cap.downcast_object_ref::<OwnedMessage>().is_none()
+            && above_cap
+                .downcast_object_ref::<OwnedMessage<[OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX]>>()
+                .is_none(),
+        "messages wider than OWNED_MAP_LINEAR_MAX fall back to a hashed map"
+    );
+
+    let tpl = "{% for m in messages %}{% for k in m %}{{ k }}={{ m[k] }};{% endfor %}{% endfor %}";
+    let state = ChatTemplateState::new(Some(tpl.to_owned())).unwrap();
+    let messages = vec![make_wide(64)];
+    let borrowed = state
+        .apply(&messages, ChatTemplateParams::default())
+        .unwrap();
+    let owned = apply_owned(&state, &messages, ChatTemplateParams::default()).unwrap();
+    assert_eq!(owned, borrowed);
+    assert!(owned.starts_with("f0=0;f1=1;") && owned.ends_with("f63=63;"));
+}

@@ -4940,4 +4940,28 @@ mod tests {
             assert_eq!(eo.to_string(), eb.to_string());
         }
     }
+
+    /// Wide messages past the linear-scan cap render identically through owned and borrowed
+    /// Tiktoken entries under keyed iteration.
+    #[test]
+    fn tiktoken_owned_wide_message_matches_borrowed() {
+        let vocab = full_byte_tiktoken_model();
+        let tpl =
+            "{% for m in messages %}{% for k in m %}{{ k }}={{ m[k] }};{% endfor %}{% endfor %}";
+        let cfg = serde_json::json!({ "chat_template": tpl }).to_string();
+        let dir = write_tiktoken_dir(&vocab, &cfg, None);
+        let tok = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        let map: serde_json::Map<String, serde_json::Value> = (0..64)
+            .map(|i| (format!("k{i}"), serde_json::Value::from(i)))
+            .collect();
+        let messages = vec![serde_json::Value::Object(map)];
+        let borrowed = tok
+            .apply_chat_template_with_encoding(&messages, ChatTemplateParams::default(), None)
+            .unwrap();
+        let owned = tok
+            .apply_chat_template_with_encoding_owned(messages, ChatTemplateParams::default(), None)
+            .unwrap();
+        assert_eq!(owned.text, borrowed.text);
+        assert!(owned.text.starts_with("k0=0;k1=1;") && owned.text.ends_with("k63=63;"));
+    }
 }
