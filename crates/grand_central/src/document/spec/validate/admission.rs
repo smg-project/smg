@@ -35,7 +35,7 @@ use crate::{
     },
     engine::framework::{Binding, OfOneModel, RequestMatch},
     load::signals::SignalColumn,
-    stages::cost_terms::signal_named,
+    stages::cost_terms::{signal_named, CostTerm},
 };
 
 /// What a build without the engine over worker lists lacks under an admission that a binding
@@ -949,6 +949,35 @@ pub(super) fn check_binding_admission(
 /// `single`, or the side's own in its map by side.
 pub(super) fn profile_of<'a>(binding: &'a BindingSpec, side: &str) -> Option<&'a str> {
     binding.profile.as_ref()?.of(side)
+}
+
+/// Whether a bound admission load limit reads the send tally of `profile` on
+/// any side of its binding's plan (`sent.requests`, `sent.tokens`, or
+/// `sent.uncached_tokens`; `sent.in_flight` reads worker load guards directly,
+/// and `encode` builds no send tally).
+pub(super) fn load_limit_reads_sent(spec: &PolicySpec, profile: &str) -> bool {
+    spec.bindings.iter().any(|binding| {
+        let Some(admission) = binding
+            .admission
+            .as_deref()
+            .and_then(|name| spec.admissions.get(name))
+        else {
+            return false;
+        };
+        let plan = binding.plan.unwrap_or_default();
+        plan.sides().iter().any(|&side| {
+            side != "encode"
+                && profile_of(binding, side) == Some(profile)
+                && admission.load_limits.get(side).is_some_and(|limits| {
+                    limits.iter().any(|limit| {
+                        limit.metrics.iter().any(|metric| {
+                            metric.name == AdmissionLoadLimit::UNCACHED_TOKENS
+                                || CostTerm::named(&metric.name).is_some_and(CostTerm::reads_sent)
+                        })
+                    })
+                })
+        })
+    })
 }
 
 /// Whether the profiles `earlier` and `later` name for one side keep one

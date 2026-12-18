@@ -6491,12 +6491,12 @@ pub fn resize_bicubic_torch_aa_rgb(
     })
 }
 
-/// The kernels a BICUBIC resize of RGB bytes builds for one source and target
-/// size, shared by the frames of a clip: every frame of that size runs the
-/// passes over the one set, the process's kept set of that key where it has
-/// one ([`KEPT_KERNELS`]), where the one-off call may build each axis's taps
-/// again. The same taps through the same passes, so a frame's bytes are the
-/// one-off call's.
+/// The kernels a BICUBIC or LANCZOS resize of RGB bytes builds for one source
+/// and target size, shared by the frames of a clip: every frame of that size
+/// runs the passes over the one set, the process's kept set of that key where
+/// it has one ([`KEPT_KERNELS`]), where the one-off call may build each axis's
+/// taps again. The same taps through the same passes, so a frame's bytes are
+/// the one-off call's.
 pub(crate) struct ClipBicubic {
     source: (usize, usize),
     target: (usize, usize),
@@ -6506,7 +6506,13 @@ pub(crate) struct ClipBicubic {
 impl ClipBicubic {
     /// The kernels of [`resize_bicubic_pil_rgb`] for a clip of `frames` frames.
     pub(crate) fn pil(frames: usize, source: (u32, u32), target: (u32, u32)) -> Option<Self> {
-        Self::new(frames, source, target, KernelQuantization::Pillow)
+        Self::new(
+            frames,
+            source,
+            target,
+            PilResizeFilter::Bicubic,
+            KernelQuantization::Pillow,
+        )
     }
 
     /// The kernels of [`resize_bicubic_torch_aa_rgb`] for a clip of `frames`
@@ -6514,7 +6520,33 @@ impl ClipBicubic {
     /// build their own.
     pub(crate) fn torch_aa(frames: usize, source: (u32, u32), target: (u32, u32)) -> Option<Self> {
         if cfg!(target_arch = "x86_64") {
-            Self::new(frames, source, target, KernelQuantization::TorchUint8)
+            Self::new(
+                frames,
+                source,
+                target,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+            )
+        } else {
+            None
+        }
+    }
+
+    /// The kernels of [`resize_lanczos_torch_aa_rgb_bytes`] for a clip or batch
+    /// of `frames` frames; `None` off x86-64, where `torch_resample` runs.
+    pub(crate) fn torch_aa_lanczos(
+        frames: usize,
+        source: (u32, u32),
+        target: (u32, u32),
+    ) -> Option<Self> {
+        if cfg!(target_arch = "x86_64") {
+            Self::new(
+                frames,
+                source,
+                target,
+                PilResizeFilter::Lanczos,
+                KernelQuantization::TorchUint8,
+            )
         } else {
             None
         }
@@ -6527,9 +6559,10 @@ impl ClipBicubic {
         frames: usize,
         source: (u32, u32),
         target: (u32, u32),
+        filter: PilResizeFilter,
         quantization: KernelQuantization,
     ) -> Option<Self> {
-        let key = KernelKey::of::<3>((source, target), (PilResizeFilter::Bicubic, quantization));
+        let key = KernelKey::of::<3>((source, target), (filter, quantization));
         let (source, target) = key.sides();
         let empty = [source.0, source.1, target.0, target.1].contains(&0);
         (frames > 1 && !empty && source != target).then(|| Self {
@@ -6542,6 +6575,24 @@ impl ClipBicubic {
     /// Whether a `width` x `height` frame is of the size the set was built for.
     pub(crate) fn takes(&self, width: u32, height: u32) -> bool {
         (width as usize, height as usize) == self.source
+    }
+
+    /// Resizes `data` (`width` x `height` RGB) directly into `out` (`target` RGB
+    /// bytes, overwritten whole), returning `false` on a size or length mismatch.
+    pub(crate) fn resize_into(&self, width: u32, height: u32, data: &[u8], out: &mut [u8]) -> bool {
+        let ((in_w, in_h), (out_w, out_h)) = (self.source, self.target);
+        let Some(expected_in) = in_w.checked_mul(in_h).and_then(|p| p.checked_mul(3)) else {
+            return false;
+        };
+        let Some(expected_out) = out_w.checked_mul(out_h).and_then(|p| p.checked_mul(3)) else {
+            return false;
+        };
+        if !self.takes(width, height) || data.len() != expected_in || out.len() != expected_out {
+            return false;
+        }
+        self.kernels
+            .resample_into::<3>(data, self.source, self.target, Buffers::Fresh, out);
+        true
     }
 
     /// `data`, the RGB bytes of a `width` x `height` frame, resized; `None`

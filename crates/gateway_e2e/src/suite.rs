@@ -29,11 +29,11 @@ use crate::{
     trace,
 };
 
-/// How long one run of a cell (its own spec, or one `not_under` spec) may
-/// take, from the start of its bed to its last check.
-const CELL_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long one run of a cell (its own spec, a mutant, or one `not_under`
+/// spec) may take, from the start of its bed to its last check.
+pub(crate) const CELL_TIMEOUT: Duration = Duration::from_secs(120);
 /// The file of a cell's run folder that holds what the run saw.
-const SEEN_FILE: &str = "seen.json";
+pub(crate) const SEEN_FILE: &str = "seen.json";
 /// The file of a `not_under` run folder that holds the expectations that failed.
 const FINDINGS_FILE: &str = "findings.json";
 /// Subfolder of a cell's run folder holding runs of its `not_under` specs.
@@ -165,7 +165,7 @@ fn standing<T>(path: &Path, read: io::Result<T>) -> Result<Option<T>> {
 /// somewhere else: among the cells, the cell's own spec; in the run folder,
 /// another cell's files, once that cell has made its folder. `out` is the
 /// run folder made whole, so that each part beneath it can be read.
-fn inside(name: &str, out: &Path) -> Result<()> {
+pub(crate) fn inside(name: &str, out: &Path) -> Result<()> {
     ensure!(
         cell::plain(Path::new(name)),
         "the cell's name `{name}` is not a path of plain names"
@@ -188,7 +188,7 @@ fn inside(name: &str, out: &Path) -> Result<()> {
 /// name and its run folder, made already: only a folder that stands says
 /// what it is on the file system. Each is read once, and a read that fails
 /// ends the run: a folder that was not read is not taken for the cell's own.
-fn unshared<S: AsRef<str>>(made: &[(S, PathBuf)]) -> Result<()> {
+pub(crate) fn unshared<S: AsRef<str>>(made: &[(S, PathBuf)]) -> Result<()> {
     let mut read = HashMap::new();
     for (name, dir) in made {
         let name = name.as_ref();
@@ -217,7 +217,7 @@ fn not_under_dir(cell_dir: &Path, file: &str) -> PathBuf {
 /// cell's run would remove what another cell's file leads to as well.
 /// `out` is the run folder made whole: a path through a folder that does
 /// not stand yet names nothing to hold a file against.
-fn outside(cells: &[Loaded], out: &Path) -> Result<()> {
+pub(crate) fn outside(cells: &[Loaded], out: &Path) -> Result<()> {
     for cell in cells {
         for file in cell.files() {
             let reading = || format!("reading {}", file.display());
@@ -350,12 +350,12 @@ pub fn known(cells: &[Loaded], names: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// How a cancellable suite run ended.
+/// How a cancellable suite or mutant run ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Run<S> {
-    /// Every named cell ran to its end, alongside any bed teardown errors.
+pub enum Run<S, T = Vec<Outcome>> {
+    /// Every item ran to its end, alongside any bed teardown errors.
     Completed {
-        outcomes: Vec<Outcome>,
+        outcomes: T,
         cleanup_errors: Vec<String>,
     },
     /// The run stopped before finishing, alongside any bed teardown errors.
@@ -437,6 +437,32 @@ where
         }
     }
     unshared(&made)?;
+    let settings = Arc::new(settings);
+    run_parallel_until(
+        cells,
+        settings.jobs,
+        stop,
+        "a cell's task ended on its own",
+        |cell, client, cleanup_errors| {
+            let settings = Arc::clone(&settings);
+            async move { one(&cell, &settings, &client, cleanup_errors).await }
+        },
+    )
+    .await
+}
+
+pub(crate) async fn run_parallel_until<I, T, F, S, Fut>(
+    items: Vec<I>,
+    jobs: usize,
+    stop: F,
+    task_context: &str,
+    run_one: impl Fn(I, Client, Arc<Mutex<Vec<String>>>) -> Fut,
+) -> Result<Run<S, Vec<T>>>
+where
+    T: Send + 'static,
+    F: Future<Output = S>,
+    Fut: Future<Output = T> + Send + 'static,
+{
     let client = http::client()?;
     let mut stop = pin!(stop);
     tokio::select! {
@@ -447,34 +473,46 @@ where
         }),
         () = ready(()) => {}
     }
-    let settings = Arc::new(settings);
-    let slots = Arc::new(Semaphore::new(settings.jobs.clamp(1, cells.len())));
+    let slots = Arc::new(Semaphore::new(jobs.clamp(1, items.len())));
     let cleanup_errors = Arc::new(Mutex::new(Vec::new()));
     let mut running = JoinSet::new();
-    for (index, cell) in cells.into_iter().enumerate() {
-        let (client, settings, slots, cleanup_errors) = (
+    for (index, item) in items.into_iter().enumerate() {
+        let (client, slots, cleanup_errors) = (
             client.clone(),
-            settings.clone(),
-            slots.clone(),
-            cleanup_errors.clone(),
+            Arc::clone(&slots),
+            Arc::clone(&cleanup_errors),
         );
+        let fut = run_one(item, client, cleanup_errors);
         running.spawn(async move {
             // The semaphore is never closed, so a slot always comes.
             let _slot = slots.acquire().await;
-            (index, one(&cell, &settings, &client, cleanup_errors).await)
+            (index, fut.await)
         });
     }
-    join_until(running, stop, cleanup_errors).await
+    join_until_items(running, stop, cleanup_errors, task_context).await
 }
 
-async fn join_until<F, S>(
-    mut running: JoinSet<(usize, Outcome)>,
+#[cfg(test)]
+async fn join_until<F: Future<Output = S>, S>(
+    running: JoinSet<(usize, Outcome)>,
+    stop: Pin<&mut F>,
+    cleanup_errors: Arc<Mutex<Vec<String>>>,
+) -> Result<Run<S>> {
+    join_until_items(
+        running,
+        stop,
+        cleanup_errors,
+        "a cell's task ended on its own",
+    )
+    .await
+}
+
+async fn join_until_items<T: 'static, F: Future<Output = S>, S>(
+    mut running: JoinSet<(usize, T)>,
     mut stop: Pin<&mut F>,
     cleanup_errors: Arc<Mutex<Vec<String>>>,
-) -> Result<Run<S>>
-where
-    F: Future<Output = S>,
-{
+    task_context: &str,
+) -> Result<Run<S, Vec<T>>> {
     let mut outcomes = Vec::new();
     let mut stopped = None;
     let mut join_error = None;
@@ -504,10 +542,10 @@ where
         .clone();
     if let Some(error) = join_error {
         if cleanup_errors.is_empty() {
-            return Err(error).context("a cell's task ended on its own");
+            return Err(error).context(task_context.to_string());
         }
         return Err(error).context(format!(
-            "a cell's task ended on its own; cleanup errors:\n{}",
+            "{task_context}; cleanup errors:\n{}",
             cleanup_errors.join("\n")
         ));
     }
@@ -601,6 +639,7 @@ fn neighbor_cell(cell: &Loaded, file: &str) -> Result<Loaded> {
         .clone();
     let mut neighbor = cell.clone();
     neighbor.cell.not_under = None;
+    neighbor.cell.mutants = None;
     neighbor.spec_text = spec_text;
     neighbor.specs.clear();
     Ok(neighbor)
@@ -695,32 +734,7 @@ async fn run_on_bed(
             write_seen(dir, &seen)?;
             let fill = |text: &str| script::fill(text, None, bed);
             let mut findings = expect::check(&cell.cell.expect, &seen, &fill);
-            let (invariant_findings, at_rest) =
-                invariants::check_with_page(cell, &seen, bed, client).await;
-            findings.extend(invariant_findings);
-            let gateway_names = cell.cell.gateway_names();
-            let first_gateway = gateway_names.first().map_or("gateway", String::as_str);
-            let pages: Vec<(&str, &[crate::metrics::Sample])> = match at_rest.as_deref() {
-                Some(pages) => pages
-                    .iter()
-                    .map(|(name, page)| (name.as_str(), page.as_slice()))
-                    .collect(),
-                None if seen.gateways.is_empty() => {
-                    vec![(first_gateway, seen.metrics.as_slice())]
-                }
-                None => seen
-                    .gateways
-                    .iter()
-                    .filter_map(|name| seen.page(name).map(|page| (name.as_str(), page)))
-                    .collect(),
-            };
-            let (trace, trace_findings) =
-                trace::check(cell, &seen.receipts, bed, client, &pages).await;
-            findings.extend(trace_findings);
-            if trace.is_some() {
-                seen.trace = trace;
-                write_seen(dir, &seen)?;
-            }
+            findings.extend(check_invariants_and_trace(cell, &mut seen, bed, dir, client).await?);
             Ok(findings)
         }
         Err(error) => match write_seen(dir, &seen) {
@@ -732,9 +746,42 @@ async fn run_on_bed(
     }
 }
 
+/// Runs invariants and decision-origin trace checks on an already-ended script,
+/// updating `seen.json` when trace evidence is collected.
+pub(crate) async fn check_invariants_and_trace(
+    cell: &Loaded,
+    seen: &mut Seen,
+    bed: &Bed,
+    dir: &Path,
+    client: &Client,
+) -> Result<Vec<String>> {
+    let (mut findings, at_rest) = invariants::check_with_page(cell, seen, bed, client).await;
+    let gateway_names = cell.cell.gateway_names();
+    let first_gateway = gateway_names.first().map_or("gateway", String::as_str);
+    let pages: Vec<(&str, &[crate::metrics::Sample])> = match at_rest.as_deref() {
+        Some(pages) => pages
+            .iter()
+            .map(|(name, page)| (name.as_str(), page.as_slice()))
+            .collect(),
+        None if seen.gateways.is_empty() => vec![(first_gateway, seen.metrics.as_slice())],
+        None => seen
+            .gateways
+            .iter()
+            .filter_map(|name| seen.page(name).map(|page| (name.as_str(), page)))
+            .collect(),
+    };
+    let (trace, trace_findings) = trace::check(cell, &seen.receipts, bed, client, &pages).await;
+    findings.extend(trace_findings);
+    if trace.is_some() {
+        seen.trace = trace;
+        write_seen(dir, seen)?;
+    }
+    Ok(findings)
+}
+
 /// Writes what the run saw into the cell's run folder, for a reader of a
 /// failed cell.
-fn write_seen(dir: &Path, seen: &Seen) -> Result<()> {
+pub(crate) fn write_seen(dir: &Path, seen: &Seen) -> Result<()> {
     let file = dir.join(SEEN_FILE);
     let text = serde_json::to_string_pretty(seen).map_err(|error| anyhow!(error))?;
     files::publish(&file, text.as_bytes())
