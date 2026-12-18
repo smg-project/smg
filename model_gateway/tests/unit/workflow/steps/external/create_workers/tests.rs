@@ -8,6 +8,7 @@ fn parts<'a>(
 ) -> ExternalWorkerParts<'a> {
     ExternalWorkerParts {
         url: "https://api.example.com",
+        provider: None,
         engine_connector: BackendConnector::shared(),
         model_cards: cards,
         api_key: Some("key"),
@@ -52,5 +53,67 @@ fn the_worker_is_built_the_same_way_with_and_without_model_cards() {
         assert_eq!(worker.cost(), 1.5);
         assert_eq!(spec.labels, labels);
         assert_eq!(worker.metadata().health_endpoint, "/health");
+    }
+}
+
+#[tokio::test]
+async fn create_external_worker_step_matches_provider_of_classification() {
+    use openai_protocol::worker::{ProviderType, WorkerSpec};
+    use smg_worker::jobs::{WorkerJobAsker, WorkerRegistrationMode};
+    use wfaas::WorkflowInstanceId;
+
+    use crate::{
+        app_context::testing::app_context_for_tests, config::RouterConfig,
+        routers::common::snapshot::WorkerRegistry, workflow::create_worker_workflow_data,
+    };
+
+    let app_ctx = app_context_for_tests(RouterConfig::default(), Arc::new(WorkerRegistry::new()));
+    for (url, configured, expected) in [
+        (
+            "https://api.openai.com/?label=anthropic",
+            None,
+            Some(ProviderType::OpenAI),
+        ),
+        (
+            "https://api.anthropic.com",
+            None,
+            Some(ProviderType::Anthropic),
+        ),
+        ("https://api.x.ai", None, Some(ProviderType::XAI)),
+        (
+            "https://generativelanguage.googleapis.com",
+            None,
+            Some(ProviderType::Gemini),
+        ),
+        ("https://proxy.internal/anthropic", None, None),
+        ("https://api.minimax.ai", None, None),
+        (
+            "https://proxy.internal/anthropic",
+            Some(ProviderType::Anthropic),
+            Some(ProviderType::Anthropic),
+        ),
+    ] {
+        let mut spec = WorkerSpec::new(url);
+        spec.runtime_type = RuntimeType::External;
+        spec.provider = configured;
+        let mut data = create_worker_workflow_data(
+            spec,
+            WorkerRegistrationMode::Upsert,
+            Arc::clone(&app_ctx),
+            WorkerJobAsker::Api,
+        );
+        data.worker_kind = Some(WorkerKind::External);
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        CreateExternalWorkersStep
+            .execute(&mut ctx)
+            .await
+            .expect("create external worker");
+        let built = ctx
+            .data
+            .actual_workers
+            .as_ref()
+            .and_then(|workers| workers.first())
+            .expect("worker built");
+        assert_eq!(built.default_provider(), expected.as_ref(), "{url}");
     }
 }

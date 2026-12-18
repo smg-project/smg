@@ -273,7 +273,7 @@ impl StepExecutor<WorkerWorkflowData> for DiscoverModelsStep {
         }
 
         let config = &context.data.config;
-        let provider = ProviderType::from_url(&config.url);
+        let provider = provider_support::provider_of(config);
 
         let discovery_key =
             resolve_discovery_api_key(provider.as_ref(), &config.url, config.api_key.as_deref());

@@ -22,6 +22,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 #[cfg(feature = "axum")]
 use serde_json::json;
+use url::{Host, Url};
 
 use super::{identity::endpoint::Endpoint, model_card::ModelCard, value_bounds};
 
@@ -367,18 +368,29 @@ impl ProviderType {
         }
     }
 
-    /// Detect provider from URL host.
-    /// Returns `None` for URLs that don't match known providers or can't be parsed.
+    /// Detect provider from a parsed HTTP(S) or WebSocket URL's hostname.
+    /// Matches exact vendor domains or dot-separated subdomains case-insensitively,
+    /// ignoring userinfo, path, query, and fragment.
     pub fn from_url(url: &str) -> Option<Self> {
-        let host = url::Url::parse(url).ok()?.host_str()?.to_lowercase();
+        let parsed = Url::parse(url).ok()?;
+        if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") {
+            return None;
+        }
+        let Host::Domain(host) = parsed.host()? else {
+            return None;
+        };
+        let host = host.strip_suffix('.').unwrap_or(host);
+        if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+            return None;
+        }
 
-        if host.ends_with("openai.com") {
+        if host_matches_domain(host, "openai.com") {
             Some(Self::OpenAI)
-        } else if host.ends_with("x.ai") {
+        } else if host_matches_domain(host, "x.ai") {
             Some(Self::XAI)
-        } else if host.ends_with("anthropic.com") {
+        } else if host_matches_domain(host, "anthropic.com") {
             Some(Self::Anthropic)
-        } else if host.ends_with("googleapis.com") {
+        } else if host_matches_domain(host, "googleapis.com") {
             Some(Self::Gemini)
         } else {
             None
@@ -427,6 +439,20 @@ impl std::fmt::Display for ProviderType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.as_str())
     }
+}
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    host.eq_ignore_ascii_case(domain)
+        || host
+            .len()
+            .checked_sub(domain.len() + 1)
+            .and_then(|split| host.split_at_checked(split))
+            .is_some_and(|(prefix, rest)| {
+                !prefix.is_empty()
+                    && rest
+                        .strip_prefix('.')
+                        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(domain))
+            })
 }
 
 // ── Serde default helpers ────────────────────────────────────────────
@@ -2629,6 +2655,97 @@ mod connection_mode_tests {
     fn from_url_returns_none_for_bare_or_unknown() {
         assert_eq!(ConnectionMode::from_url("host:30000"), None);
         assert_eq!(ConnectionMode::from_url("ftp://host"), None);
+    }
+}
+
+#[cfg(test)]
+mod provider_type_tests {
+    use super::ProviderType;
+
+    #[test]
+    fn from_url_matches_real_vendor_hosts_and_subdomains() {
+        for (url, expected) in [
+            ("https://api.openai.com", ProviderType::OpenAI),
+            ("https://openai.com", ProviderType::OpenAI),
+            (
+                "https://us.api.openai.com/v1/chat/completions",
+                ProviderType::OpenAI,
+            ),
+            ("https://API.OPENAI.COM:443/v1", ProviderType::OpenAI),
+            ("https://api.openai.com.", ProviderType::OpenAI),
+            ("wss://api.openai.com/v1/realtime", ProviderType::OpenAI),
+            ("https://api.x.ai", ProviderType::XAI),
+            ("https://x.ai", ProviderType::XAI),
+            ("https://API.X.AI/v1", ProviderType::XAI),
+            ("https://api.anthropic.com", ProviderType::Anthropic),
+            ("https://anthropic.com", ProviderType::Anthropic),
+            (
+                "https://API.ANTHROPIC.COM/v1/messages",
+                ProviderType::Anthropic,
+            ),
+            (
+                "https://generativelanguage.googleapis.com",
+                ProviderType::Gemini,
+            ),
+            (
+                "https://us-central1-aiplatform.googleapis.com/v1",
+                ProviderType::Gemini,
+            ),
+            ("https://googleapis.com", ProviderType::Gemini),
+            (
+                "https://GENERATIVELANGUAGE.GOOGLEAPIS.COM",
+                ProviderType::Gemini,
+            ),
+        ] {
+            assert_eq!(ProviderType::from_url(url), Some(expected), "{url}");
+        }
+    }
+
+    #[test]
+    fn from_url_ignores_userinfo_path_query_and_fragment() {
+        assert_eq!(
+            ProviderType::from_url("https://api.openai.com/?label=ANTHROPIC"),
+            Some(ProviderType::OpenAI)
+        );
+        assert_eq!(
+            ProviderType::from_url(
+                "https://anthropic:secret@api.openai.com/googleapis.com?vendor=x.ai#anthropic"
+            ),
+            Some(ProviderType::OpenAI)
+        );
+        for url in [
+            "https://anthropic:secret@proxy.internal/v1",
+            "https://api.openai.com@evil.example/v1",
+            "https://proxy.internal/anthropic",
+            "https://proxy.internal/?host=api.openai.com#googleapis.com",
+        ] {
+            assert_eq!(ProviderType::from_url(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn from_url_rejects_unanchored_host_substrings_and_non_http_urls() {
+        for url in [
+            "https://api.minimax.ai",
+            "https://fakeopenai.com",
+            "https://fakeanthropic.com",
+            "https://fakegoogleapis.com",
+            "https://llm-sandbox.ai.corp",
+            "https://openai.company.com",
+            "https://anthropic.helicone.ai",
+            "https://api.openai.com.evil.example",
+            "https://.openai.com",
+            "https://a..openai.com",
+            "https://api.openai.com..",
+            "http://127.0.0.1:8080/anthropic",
+            "http://[::1]:8080/openai.com",
+            "grpc://api.openai.com:50051",
+            "file://api.openai.com/v1",
+            "api.openai.com",
+            "",
+        ] {
+            assert_eq!(ProviderType::from_url(url), None, "{url}");
+        }
     }
 }
 
