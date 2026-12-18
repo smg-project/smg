@@ -478,7 +478,8 @@ pub trait Scorer: Lifecycle + Debug {
     /// refuses among them.
     ///
     /// The word holds where the scorer orders a request's rows
-    /// ([`Self::orders_at`]): a single request's, or a prefill's or a
+    /// ([`Self::orders_by_its_rows_at`], by default where [`Self::orders_at`]
+    /// holds): a single request's, or a prefill's or a
     /// decode's in a profile that may decide that side of a pair or an
     /// encode request. Such a pair's rule is asked of both lists ahead of
     /// its first decision, and each list is decided among the workers the
@@ -491,10 +492,20 @@ pub trait Scorer: Lifecycle + Debug {
     /// is drawn among the workers its rule takes, where the document draws
     /// each single place over a list of sixteen rows or more: the draw asks
     /// the rule of the rows it lands on, and of no other. The engine reads
-    /// the word of every profile's scorers once at its build, bound or
-    /// not, so a scorer must answer the same for its life.
+    /// the word of every profile's scorers once at its build through
+    /// [`Self::orders_by_its_rows_at`], bound or not, so a scorer must
+    /// answer the same for its life.
     fn orders_by_its_rows(&self) -> bool {
         false
+    }
+
+    /// Whether this scorer orders `phase`'s rows by a figure over them: the word the
+    /// build reads, once, for each phase it may hold. Defaults to
+    /// [`Self::orders_by_its_rows`] when [`Self::orders_at`] holds. An adapter whose
+    /// `orders_at` answers for another stage than the one that orders by its rows
+    /// overrides it, as a plugin's scorer does for its fallback.
+    fn orders_by_its_rows_at(&self, phase: Phase) -> bool {
+        self.orders_by_its_rows() && self.orders_at(phase)
     }
 
     /// Whether this scorer places a keyed request by itself
@@ -8205,7 +8216,7 @@ pub struct Engine {
     #[cfg(feature = "in-process")]
     some_take_turns: bool,
     /// Per profile, whether a scorer orders a prefill's rows, then a
-    /// decode's, by a figure over them ([`Scorer::orders_by_its_rows`]),
+    /// decode's, by a figure over them ([`Scorer::orders_by_its_rows_at`]),
     /// under a picker that draws no two rows ([`DRAWS_TWO`])
     /// ([`Self::pair_held_for`], [`Self::read_as`]).
     #[cfg(feature = "in-process")]
@@ -8216,11 +8227,11 @@ pub struct Engine {
     some_hold_a_pair: bool,
     /// Per profile, whether one of its scorers orders a single request's
     /// rows by a figure it takes over them
-    /// ([`Scorer::orders_by_its_rows`], [`Scorer::orders_at`]), as the
-    /// build read it of those scorers. A request is answered from this
-    /// table, beside the picker's, and no scorer is asked again
-    /// ([`Self::turns_for`]). A profile kept from the engine before is one
-    /// whose word there was the same ([`Self::read_as`]).
+    /// ([`Scorer::orders_by_its_rows_at`]), as the build read it of those
+    /// scorers. A request is answered from this table, beside the picker's,
+    /// and no scorer is asked again ([`Self::turns_for`]). A profile kept
+    /// from the engine before is one whose word there was the same
+    /// ([`Self::read_as`]).
     #[cfg(feature = "in-process")]
     orders_by_rows: Box<[bool]>,
     /// Whether any profile holds a single request that states a route's
@@ -10106,9 +10117,8 @@ impl Engine {
         let orders_by_rows: Box<[bool]> = profiles
             .iter()
             .map(|profile| {
-                let by_rows = |stage: &WeightedScorer| {
-                    stage.scorer.orders_by_its_rows() && stage.scorer.orders_at(Phase::Single)
-                };
+                let by_rows =
+                    |stage: &WeightedScorer| stage.scorer.orders_by_its_rows_at(Phase::Single);
                 profile.scorers.iter().any(by_rows)
             })
             .collect();
@@ -10125,9 +10135,7 @@ impl Engine {
             .map(|profile| {
                 let draws_two = DRAWS_TWO.contains(&profile.picker.name());
                 [Phase::Prefill, Phase::Decode].map(|side| {
-                    let by_rows = |stage: &WeightedScorer| {
-                        stage.scorer.orders_by_its_rows() && stage.scorer.orders_at(side)
-                    };
+                    let by_rows = |stage: &WeightedScorer| stage.scorer.orders_by_its_rows_at(side);
                     !draws_two && profile.scorers.iter().any(by_rows)
                 })
             })
@@ -11177,7 +11185,7 @@ impl Engine {
     /// ([`Scorer::reads_request`], [`Picker::reads_request`]) is another
     /// than its twin's of the later build is not kept. So is whether one
     /// of its scorers orders a single request's rows by a figure over
-    /// them ([`Scorer::orders_by_its_rows`]), and whether one orders a
+    /// them ([`Scorer::orders_by_its_rows_at`]), and whether one orders a
     /// side of a pair so.
     #[cfg(feature = "in-process")]
     fn read_as(&self, at: usize, standing: &Self, stood: usize) -> bool {
@@ -13320,7 +13328,7 @@ impl Engine {
     ///
     /// A profile holds one too, with no rotation, where its picker keeps
     /// no order and one of its scorers orders a single request's rows by a
-    /// figure it takes over them ([`Scorer::orders_by_its_rows`]), as the
+    /// figure it takes over them ([`Scorer::orders_by_its_rows_at`]), as the
     /// build read it: either word holds a single request that states a
     /// route's rule to the workers the rule takes.
     ///
@@ -13435,7 +13443,7 @@ impl Engine {
     /// answers yes with no rotation by, for a model whose every request
     /// resolves to that profile. Its picker takes no turns, and one of its scorers
     /// orders a single request's rows by a figure it takes over them
-    /// ([`Scorer::orders_by_its_rows`]). Two reads of the build's tables
+    /// ([`Scorer::orders_by_its_rows_at`]). Two reads of the build's tables
     /// and no binding looked up, for a caller that holds the profile of a
     /// list's bare word already ([`Self::alone_for`]).
     #[cfg(feature = "in-process")]

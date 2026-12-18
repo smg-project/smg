@@ -1,10 +1,9 @@
-//! The mechanism the worker's metric writers share with a host's, behind the
-//! `metrics` feature: the bounded label set, the one process-wide set of model
-//! labels, and the handles a record keeps ([`handles`]). `smg-external-router`
-//! re-exports each item at the path it had there.
+//! The mechanism the worker's metric writers share with a host's, behind the `metrics` feature:
+//! the bounded label set, the one process-wide set of model labels, and the handles a record
+//! keeps ([`handles`]). `smg-external-router` re-exports each item at the path it had there.
 //!
-//! The `runtime` feature adds the worker's own writers (`writers`) and the
-//! store that keeps their series (`series`).
+//! The `runtime` feature adds the worker's own writers (`writers`) and the store that keeps
+//! their series (`series`).
 
 #[cfg(feature = "runtime")]
 pub mod series;
@@ -22,14 +21,13 @@ use crate::metrics_labels::MODEL_OTHER;
 
 const BOUNDED_LABEL_SENTINEL: &str = MODEL_OTHER;
 
-/// Max distinct client-supplied model labels retained before collapsing to the
-/// sentinel. A gateway fronts far fewer real models than this; the cap only bites
-/// on adversarial or unvalidated input.
+/// Max distinct client-supplied model labels kept before collapsing to the sentinel. A gateway
+/// fronts far fewer real models, so the cap bites only on adversarial or unvalidated input.
 const MAX_MODEL_LABELS: usize = 1024;
 
-/// The longest value, in bytes, a label set admits. A model id, a tool name or
-/// a tenant key is far shorter; a longer value maps to the sentinel and takes
-/// no slot, so a set holds at most its cap times this many bytes of values.
+/// The longest value, in bytes, a label set admits (a model id, tool name or tenant key is far
+/// shorter). A longer value maps to the sentinel and takes no slot, so a set holds at most its
+/// cap times this many bytes of values.
 const MAX_LABEL_BYTES: usize = 256;
 
 static MODEL_LABELS: LazyLock<BoundedLabels> =
@@ -37,19 +35,14 @@ static MODEL_LABELS: LazyLock<BoundedLabels> =
 static BOUNDED_LABEL_SENTINEL_ARC: LazyLock<Arc<str>> =
     LazyLock::new(|| Arc::from(BOUNDED_LABEL_SENTINEL));
 
-/// A label set that admits at most `cap` distinct values, each at most
-/// `MAX_LABEL_BYTES` long; everything else maps to the sentinel `other`.
-///
-/// Distinct values beyond `cap` collapse to the shared sentinel, so untrusted
-/// input (client-supplied model names, model-generated tool names, tenant
-/// keys) cannot grow the interner, or the metric's Prometheus series set,
-/// without bound. Unlike an LRU, admitted values are never evicted and
-/// re-admitted, which would keep minting new series in the recorder even as
-/// the map churned. Admission reserves a slot before touching the map, so a
-/// burst of distinct labels cannot overshoot the cap. The model and tool
-/// labels are two process-wide sets; a label another part of the gateway
-/// bounds by a setting of its own (the scheduler's tenant label) gets a set
-/// of its own.
+/// A label set that admits at most `cap` distinct values, each at most `MAX_LABEL_BYTES` long;
+/// everything else maps to the shared sentinel `other`, so untrusted input (client-supplied
+/// model names, model-generated tool names, tenant keys) cannot grow the interner or the
+/// metric's Prometheus series set without bound. Unlike an LRU, admitted values are never
+/// evicted and re-admitted, which would keep minting new series in the recorder even as the map
+/// churned. Admission reserves a slot before touching the map, so a burst of distinct labels
+/// cannot overshoot the cap. The model and tool labels are two process-wide sets; a label
+/// bounded by a setting of its own (the scheduler's tenant label) gets a set of its own.
 pub struct BoundedLabels {
     map: DashMap<String, Arc<str>>,
     admitted: AtomicUsize,
@@ -66,9 +59,8 @@ impl BoundedLabels {
         }
     }
 
-    /// `s` as the label value: its own interned copy while the set has room,
-    /// the sentinel `other` once it has none or where `s` is longer than
-    /// `MAX_LABEL_BYTES`.
+    /// `s` as the label value: its own interned copy while the set has room, the sentinel `other`
+    /// once it has none or where `s` is longer than `MAX_LABEL_BYTES`.
     pub fn intern(&self, s: &str) -> Arc<str> {
         if let Some(entry) = self.map.get(s) {
             return Arc::clone(entry.value());
@@ -102,9 +94,8 @@ impl BoundedLabels {
         }
     }
 
-    /// Whether the set admits no value more: `admitted` is at its cap, or
-    /// a test reads the set as full on its own thread. Asked only for a
-    /// value the set does not hold.
+    /// Whether the set admits no value more: `admitted` is at its cap, or a test reads the set
+    /// as full on its own thread. Asked only for a value the set does not hold.
     fn is_full(&self, admitted: usize) -> bool {
         #[cfg(test)]
         if labels_full::on_this_thread() {
@@ -119,10 +110,9 @@ pub fn intern_model_label(model_id: &str) -> Arc<str> {
     MODEL_LABELS.intern(model_id)
 }
 
-/// For this crate's tests: a thread's say that the bounded label sets are
-/// full. A value a set does not hold then gets the sentinel, as it does
-/// past the set's cap, and no process-wide set is filled under the other
-/// tests.
+/// For this crate's tests: a thread's say that the bounded label sets are full. A value a set
+/// does not hold then gets the sentinel, as past the cap, and no process-wide set is filled
+/// under the other tests.
 #[cfg(test)]
 pub(crate) mod labels_full {
     use std::cell::Cell;
@@ -131,8 +121,7 @@ pub(crate) mod labels_full {
         static FULL: Cell<bool> = const { Cell::new(false) };
     }
 
-    /// The say, held: it ends when this drops, so a case that fails leaves
-    /// none behind on its thread.
+    /// The say, held: it ends when this drops, so a failing case leaves none behind.
     #[must_use = "the say ends when the guard drops"]
     pub(crate) struct Full(());
 
@@ -155,20 +144,16 @@ pub(crate) mod labels_full {
 
 /// Per-thread caches of the handles the per-request records go through.
 ///
-/// The `metrics` macros build a key on every call (the labels in a `Vec`,
-/// the hash) and search the recorder's registry for the series under one of
-/// its shard locks, after the dynamic labels were interned through shared
-/// maps. A request records a handful of metrics that way from whichever
-/// runtime worker is polling it, against the same few label sets, so at a
-/// thousand requests per second the interners' and the registry's locks are
-/// taken thousands of times per second from every worker. A handle the
-/// recorder hands out refers to the series' shared value, so each worker
-/// keeps the handles it has used in a map of its own and a record is a local
-/// lookup plus the atomic update of the value. The label sets are bounded
-/// (static values, the route templates, the capped model labels), and so is
-/// every map. Nothing is kept before the process says that its recorder
-/// is installed, or that it installs none. Ahead of a recorder a handle
-/// is the no-op recorder's, a dead end for the series.
+/// The `metrics` macros build a key on every call and search the recorder's registry for the
+/// series under one of its shard locks, after the dynamic labels were interned through shared
+/// maps. A request records a handful of metrics that way against the same few label sets, so at
+/// a thousand requests per second those locks are taken thousands of times per second from
+/// every runtime worker. A handle the recorder hands out refers to the series' shared value, so
+/// each worker keeps the handles it has used in a map of its own: a record is a local lookup
+/// plus the atomic update. The label sets are bounded (static values, route templates, capped
+/// model labels), and so is every map. Nothing is kept before the process says that its
+/// recorder is installed, or that it installs none: ahead of a recorder a handle is the no-op
+/// recorder's, a dead end for the series.
 pub mod handles {
     use std::{
         cell::Cell,
@@ -186,18 +171,13 @@ pub mod handles {
 
     static RECORDER_INSTALLED: AtomicBool = AtomicBool::new(false);
 
-    /// The most handles one map keeps: the model labels the interner admits
-    /// and its sentinel. The other dynamic labels (route templates, status
-    /// codes, worker addresses) are far fewer. Past the cap a record builds
-    /// its handle and uses it without keeping it, so a flood of distinct
-    /// labels, which the interner collapses to its sentinel, cannot grow a
-    /// map.
+    /// The most handles one map keeps: the model labels the interner admits and its sentinel
+    /// (other dynamic labels are far fewer). Past it a record uses its handle without keeping it.
     pub const MAX_KEPT_PER_MAP: usize = MAX_MODEL_LABELS + 1;
 
-    /// The process's word that its Prometheus recorder is installed, or that
-    /// it installs none: records keep their handles from here on. Where it
-    /// installs none, a kept handle is the no-op recorder's and writes
-    /// nowhere, as a key built for each record does there.
+    /// The process's word that its Prometheus recorder is installed, or that it installs none:
+    /// records keep their handles from here on. With none, a kept handle is the no-op
+    /// recorder's and writes nowhere, as a key built for each record does.
     pub fn recorder_installed() {
         RECORDER_INSTALLED.store(true, Ordering::Release);
     }
@@ -209,21 +189,18 @@ pub mod handles {
             .unwrap_or_else(|| RECORDER_INSTALLED.load(Ordering::Acquire))
     }
 
-    /// For tests: have the records of this thread keep their handles (or
-    /// build keys), whatever the installed flag says; `None` gives the flag
-    /// its say back. A handle kept under a test's local recorder belongs to
-    /// that recorder, so a test that forces keeping stays on its own thread
-    /// (the harness gives every test one) and its handles die with it.
+    /// For tests: have the records of this thread keep their handles (or build keys), whatever
+    /// the installed flag says; `None` gives the flag its say back. A handle kept under a test's
+    /// local recorder belongs to that recorder, so a test that forces keeping stays on its own
+    /// thread (the harness gives every test one) and its handles die with it.
     pub fn force_on_this_thread(keep: Option<bool>) {
         FORCED.set(keep);
     }
 
-    /// Handles by a static label set, then by the model label as the
-    /// interner gave it: the key is the interner's own allocation, shared
-    /// with every thread that kept the handle. The static level hashes
-    /// with FxHash: its keys are the gateway's own label constants, hashed
-    /// on every record; the model level keeps SipHash, its key is the
-    /// client's.
+    /// Handles by a static label set, then by the model label as the interner gave it: the key
+    /// is the interner's own allocation, shared with every thread that kept the handle. The
+    /// static level hashes with FxHash (its keys are the gateway's own constants, hashed on every
+    /// record); the model level keeps SipHash, its key is the client's.
     pub type ByLabels<L, H> = FxHashMap<L, HashMap<Arc<str>, H>>;
 
     thread_local! {
@@ -231,9 +208,8 @@ pub mod handles {
         static FORCED: Cell<Option<bool>> = const { Cell::new(None) };
     }
 
-    /// Uses the handle under `key`, building it on first sight and keeping
-    /// it while the map is under [`MAX_KEPT_PER_MAP`]. The key is only
-    /// allocated for a new entry.
+    /// Uses the handle under `key`, building it on first sight and keeping it while the map is
+    /// under [`MAX_KEPT_PER_MAP`]. The key is only allocated for a new entry.
     pub fn with_handle<H, S: BuildHasher>(
         map: &mut HashMap<String, H, S>,
         key: &str,
@@ -251,17 +227,16 @@ pub mod handles {
         }
     }
 
-    /// Whether `label` is the sentinel the interner gives a name past its
-    /// cap (or refused in a race at the cap).
+    /// Whether `label` is the sentinel the interner gives a name past its cap (or refused in a
+    /// race at the cap).
     pub fn is_sentinel(label: &Arc<str>) -> bool {
         Arc::ptr_eq(label, &BOUNDED_LABEL_SENTINEL_ARC)
     }
 
-    /// Whether a handle built under `label` is kept in a map of `len`
-    /// entries: under the cap, and never for the sentinel. A name the
-    /// interner refused is used and dropped, so a flood of distinct names
-    /// grows no map, and a name refused in a race does not pin the
-    /// sentinel's series under its own spelling for the thread's life.
+    /// Whether a handle built under `label` is kept in a map of `len` entries: under the cap, and
+    /// never for the sentinel. A name the interner refused is used and dropped, so a flood of
+    /// distinct names grows no map, and a name refused in a race does not pin the sentinel's
+    /// series under its own spelling for the thread's life.
     pub fn kept(len: usize, label: &Arc<str>) -> bool {
         len < MAX_KEPT_PER_MAP && !is_sentinel(label)
     }
@@ -270,9 +245,9 @@ pub mod handles {
         map: &'a HashMap<Arc<str>, H, S>,
         model_id: &str,
     ) -> Option<&'a H> {
-        // One model is the usual deployment, and comparing its name costs a
-        // fraction of hashing it with SipHash: the hash runs only once this
-        // map keeps a second label, whatever request brought it.
+        // One model is the usual deployment, and comparing its name costs a fraction of hashing
+        // it with SipHash: the hash runs only once this map keeps a second label, whatever
+        // request brought it.
         if map.len() == 1 {
             map.iter()
                 .next()
@@ -283,10 +258,9 @@ pub mod handles {
         }
     }
 
-    /// Uses the handle under the model label of `model_id`, building it on
-    /// first sight with the label the interner gives and keeping it, when
-    /// [`kept`] says so, under that same `Arc<str>`: the map holds the
-    /// interner's allocation, not a copy of a client-controlled name.
+    /// Uses the handle under the model label of `model_id`, building it on first sight with the
+    /// label the interner gives and keeping it, when [`kept`] says so, under that same
+    /// `Arc<str>`: the map holds the interner's allocation, not a copy of a client-controlled name.
     pub fn with_model_handle<H>(
         map: &mut HashMap<Arc<str>, H>,
         model_id: &str,
@@ -437,8 +411,7 @@ pub mod handles {
             let mut map: HashMap<Arc<str>, usize> = HashMap::new();
             let builds = Cell::new(0);
             let mut used = Vec::new();
-            // The two names have one length: only their last byte tells
-            // them apart.
+            // The two names have one length: only their last byte tells them apart.
             for model in ["model-a", "model-a", "model-b", "model-a", "model-b"] {
                 with_model_handle(
                     &mut map,
@@ -491,18 +464,16 @@ mod tests {
         let b = labels.intern("m2");
         assert_eq!(labels.map.len(), 2);
 
-        // Repeats return the same interned Arc without growing the map.
         let a2 = labels.intern("m1");
         assert!(Arc::ptr_eq(&a, &a2));
         assert_eq!(labels.map.len(), 2);
 
-        // A distinct value past the cap collapses to the sentinel and does not
-        // grow the map, so no new Prometheus series is minted for it.
+        // A distinct value past the cap collapses to the sentinel and does not grow the map, so no
+        // new Prometheus series is minted for it.
         let c = labels.intern("m3");
         assert_eq!(&*c, BOUNDED_LABEL_SENTINEL);
         assert_eq!(labels.map.len(), 2);
 
-        // Already-admitted values still resolve normally after the cap is hit.
         let b2 = labels.intern("m2");
         assert!(Arc::ptr_eq(&b, &b2));
         assert_ne!(&*a, BOUNDED_LABEL_SENTINEL);

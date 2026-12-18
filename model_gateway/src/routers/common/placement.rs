@@ -2676,17 +2676,26 @@ fn admitted_pool(
 /// line recognises the 404 by.
 pub(crate) const MODEL_NOT_FOUND_CODE: &str = "model_not_found";
 
-/// The reason a `no_available_workers` refusal names (the role that is down,
-/// the policy that declined), carried on the response for its log line.
+/// The reason a refusal's line names, carried on the response for its log line.
 #[derive(Clone, Debug)]
 struct RefusalReason(String);
+
+/// Carries `reason` on `response` as the reason its refusal line names
+/// ([`report_refusal`]), for a refusal built outside this module (an
+/// overload shed).
+pub(crate) fn attach_refusal_reason(response: &mut Response, reason: impl Into<String>) {
+    response
+        .extensions_mut()
+        .insert(RefusalReason(reason.into()));
+}
 
 /// Lines per second the gateway writes for each refusal it answers on its
 /// own: a model whose workers are all unavailable (`no_available_workers`),
 /// a model nobody serves (`model_not_found`), a model none of whose
 /// workers processes the media references forwarded to it
-/// (`no_media_ref_capable_worker`) and a model the policy spec in force
-/// binds no plan of the request's kind for (`no_policy_plan_for_model`).
+/// (`no_media_ref_capable_worker`), a model the policy spec in force
+/// binds no plan of the request's kind for (`no_policy_plan_for_model`) and
+/// a request shed by overload protection (`worker_overload_protection_shed`).
 /// One line per refusal, with
 /// the request id, the model and the pool's state, shows the condition and
 /// whom it hits; past this rate the lines are counted and the next one
@@ -2724,6 +2733,12 @@ static NO_PLAN_BOUND_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
     REFUSAL_LOG_MODELS,
 );
 
+static OVERLOAD_SHED_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
+    REFUSAL_LINES_PER_SECOND,
+    Duration::from_secs(1),
+    REFUSAL_LOG_MODELS,
+);
+
 /// The router answering a refusal, as its line names it.
 #[derive(Clone, Copy)]
 pub(crate) struct RefusalSite<'a> {
@@ -2750,6 +2765,9 @@ enum Refusal {
     /// model ([`no_plan_bound`]): a verdict that holds until the spec
     /// changes, keyed and capped like the pool's 503.
     NoPlanBound,
+    /// Worker overload protection shed (`worker_overload_protection_shed`):
+    /// keyed and capped like the pool's 503 under its own allowance.
+    OverloadShed,
 }
 
 impl Refusal {
@@ -2759,6 +2777,7 @@ impl Refusal {
             MODEL_NOT_FOUND_CODE => Some(Self::ModelNotFound),
             NO_MEDIA_REF_CAPABLE_WORKER_CODE => Some(Self::NoMediaRefCapableWorker),
             NO_PLAN_BOUND_CODE => Some(Self::NoPlanBound),
+            overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE => Some(Self::OverloadShed),
             _ => None,
         }
     }
@@ -2769,6 +2788,7 @@ impl Refusal {
             Self::ModelNotFound => &MODEL_NOT_FOUND_LOG,
             Self::NoMediaRefCapableWorker => &NO_MEDIA_REF_CAPABLE_WORKER_LOG,
             Self::NoPlanBound => &NO_PLAN_BOUND_LOG,
+            Self::OverloadShed => &OVERLOAD_SHED_LOG,
         }
     }
 
@@ -2778,6 +2798,7 @@ impl Refusal {
             Self::ModelNotFound => "No worker serves model",
             Self::NoMediaRefCapableWorker => "No worker processes media references for model",
             Self::NoPlanBound => "No plan of the policy spec in force for model",
+            Self::OverloadShed => "Overload protection shed request for model",
         }
     }
 
@@ -2793,7 +2814,10 @@ impl Refusal {
     /// shares one allowance with every other such name, for the same reason.
     fn key(self, model_id: &str, registered: bool) -> &str {
         match self {
-            Self::NoAvailableWorkers | Self::NoMediaRefCapableWorker | Self::NoPlanBound
+            Self::NoAvailableWorkers
+            | Self::NoMediaRefCapableWorker
+            | Self::NoPlanBound
+            | Self::OverloadShed
                 if registered =>
             {
                 model_id
@@ -2801,6 +2825,7 @@ impl Refusal {
             Self::NoAvailableWorkers
             | Self::NoMediaRefCapableWorker
             | Self::NoPlanBound
+            | Self::OverloadShed
             | Self::ModelNotFound => "",
         }
     }
@@ -2809,11 +2834,12 @@ impl Refusal {
 /// The log line of a refusal the gateway answers on its own, and its marker.
 ///
 /// A `no_available_workers` 503, a `no_media_ref_capable_worker` 503, a
-/// `no_policy_plan_for_model` 501 or a
-/// `model_not_found` 404 gets one WARN with the request id, the model and
-/// the state of the pools `site` draws from, and the reason the refusal
-/// names when it has one (the role that is down, the policy that declined,
-/// the media references no worker processes), capped at
+/// `worker_overload_protection_shed` 503, a `no_policy_plan_for_model` 501
+/// or a `model_not_found` 404 gets one WARN with the request id, the model
+/// and the pools `site` draws from (O(1) counts for overload sheds, pool
+/// state for the rest), and the reason the refusal names when it has one
+/// (the role that is down, the policy that declined, the overload shed, the
+/// media references no worker processes), capped at
 /// [`REFUSAL_LINES_PER_SECOND`] per model with workers for the 503s and for
 /// all unknown names together
 /// (the 404, and a 503 for a name with no workers at all; see
@@ -2848,6 +2874,34 @@ pub(crate) fn report_refusal(
     }
 }
 
+/// Like [`report_refusal`] for an overload shed whose caller already filtered
+/// its candidate pool, so the log line reports `candidates` directly even for
+/// wildcard workers not indexed under `model_id`.
+pub(crate) fn report_candidate_overload_shed(
+    registry: &WorkerRegistry,
+    site: RefusalSite<'_>,
+    model_id: &str,
+    candidates: usize,
+    refusal: Response,
+) -> Response {
+    match Refusal::of(&refusal) {
+        Some(kind @ Refusal::OverloadShed)
+            if refusal.extensions().get::<ReportedRefusal>().is_none() =>
+        {
+            report_refusal_with_counts(
+                kind.throttle(),
+                registry,
+                site,
+                None,
+                model_id,
+                Some(candidates),
+                refusal,
+            )
+        }
+        _ => refusal,
+    }
+}
+
 /// [`report_refusal`] under an explicit throttle (a test's own, or the
 /// static of the refusal's kind), keyed as [`Refusal::key`] says.
 pub(crate) fn report_refusal_under(
@@ -2856,6 +2910,20 @@ pub(crate) fn report_refusal_under(
     site: RefusalSite<'_>,
     request_id: Option<&str>,
     model_id: &str,
+    refusal: Response,
+) -> Response {
+    report_refusal_with_counts(
+        throttle, registry, site, request_id, model_id, None, refusal,
+    )
+}
+
+fn report_refusal_with_counts(
+    throttle: &KeyedLogThrottle,
+    registry: &WorkerRegistry,
+    site: RefusalSite<'_>,
+    request_id: Option<&str>,
+    model_id: &str,
+    candidate_count: Option<usize>,
     mut refusal: Response,
 ) -> Response {
     let Some(kind) = Refusal::of(&refusal) else {
@@ -2867,33 +2935,97 @@ pub(crate) fn report_refusal_under(
     // pool lookup per role, no walk over the workers; the 404 needs none.
     let registered = matches!(
         kind,
-        Refusal::NoAvailableWorkers | Refusal::NoMediaRefCapableWorker | Refusal::NoPlanBound
+        Refusal::NoAvailableWorkers
+            | Refusal::NoMediaRefCapableWorker
+            | Refusal::NoPlanBound
+            | Refusal::OverloadShed
     ) && site
         .pools
         .iter()
         .any(|(_, pool)| !registry.get_routing_pool(model_id, *pool).is_empty());
     if let Some(admitted) = throttle.admit(kind.key(model_id, registered)) {
-        let pool = PoolState::of(registry, model_id, site.pools);
         let reason = refusal_reason(&refusal);
         // The request's span carries the id too; the field is for a line
         // written outside it (a retry's re-selection) and is omitted when
         // the router has no id of its own to give.
         // The model is the caller's text: as a string field it is written
         // quoted, so a line break in it never starts a line of its own.
-        warn!(
-            function = site.function,
-            request_id = request_id,
-            mode = %site.mode,
-            model_id = model_id,
-            reason = reason,
-            workers = pool.workers(),
-            available = pool.available(),
-            pool = %pool,
-            suppressed = admitted.suppressed,
-            "{message}"
-        );
+        if matches!(kind, Refusal::OverloadShed) {
+            // O(1) slice lengths only; no pool-scoped overload count exists without walking workers.
+            let pool = match candidate_count {
+                Some(candidates) => {
+                    let role = site.pools.first().map_or("regular", |(role, _)| *role);
+                    ShedPoolState {
+                        roles: vec![(role, candidates)],
+                    }
+                }
+                None => ShedPoolState::of(registry, model_id, site.pools),
+            };
+            warn!(
+                function = site.function,
+                request_id = request_id,
+                mode = %site.mode,
+                model_id = model_id,
+                reason = reason,
+                workers = pool.workers(),
+                pool = %pool,
+                suppressed = admitted.suppressed,
+                "{message}"
+            );
+        } else {
+            let pool = PoolState::of(registry, model_id, site.pools);
+            warn!(
+                function = site.function,
+                request_id = request_id,
+                mode = %site.mode,
+                model_id = model_id,
+                reason = reason,
+                workers = pool.workers(),
+                available = pool.available(),
+                pool = %pool,
+                suppressed = admitted.suppressed,
+                "{message}"
+            );
+        }
     }
     refusal
+}
+
+/// O(1) per-role pool counts for an overload shed line, with no walk over the
+/// workers.
+struct ShedPoolState {
+    roles: Vec<(&'static str, usize)>,
+}
+
+impl ShedPoolState {
+    fn of(
+        registry: &WorkerRegistry,
+        model_id: &str,
+        pools: &[(&'static str, RoutingPool)],
+    ) -> Self {
+        Self {
+            roles: pools
+                .iter()
+                .map(|(role, pool)| (*role, registry.get_routing_pool(model_id, *pool).len()))
+                .collect(),
+        }
+    }
+
+    fn workers(&self) -> usize {
+        self.roles.iter().map(|(_, count)| *count).sum()
+    }
+}
+
+impl fmt::Display for ShedPoolState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, (role, count)) in self.roles.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{role} {count}")?;
+        }
+        Ok(())
+    }
 }
 
 /// What a refusal line says about the pools it drew from: per role, the
