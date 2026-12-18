@@ -1071,7 +1071,7 @@ impl PreparedTools {
 
     /// How many `tojson` texts the tools keep between them.
     #[cfg(test)]
-    fn kept_tojson_texts(&self) -> Vec<usize> {
+    pub(crate) fn kept_tojson_texts(&self) -> Vec<usize> {
         self.value
             .try_iter()
             .into_iter()

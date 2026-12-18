@@ -4826,7 +4826,7 @@ mod tests {
         let vocab = full_byte_tiktoken_model();
         let tpl_marked = "{% set open = '[INST{}]'.format(':x') %}\
                           {% set close = '[/INST{}]'.format(':x') %}\
-                          {% if tools %}T={{ tools|length }};{% endif %}\
+                          {% if tools %}T={{ tools|length }}:{{ tools[0]|tojson }};{% endif %}\
                           {% if tag is defined %}K={{ tag }};{% endif %}\
                           {% for m in messages %}\
                           {% if m.role == 'bad' %}{{ raise_exception('bad role') }}{% endif %}\
@@ -4835,7 +4835,7 @@ mod tests {
                           {% for p in m.content %}{{ p.text }}{% endfor %}\
                           {% else %}{{ m.content }}{% endif %}{{ close }}\n{% endfor %}\
                           {% if add_generation_prompt %}{{ open }}assistant\n{% endif %}";
-        let tpl_plain = "{% if tools %}T={{ tools|length }};{% endif %}\
+        let tpl_plain = "{% if tools %}T={{ tools|length }}:{{ tools[0]|tojson }};{% endif %}\
                          {% if tag is defined %}K={{ tag }};{% endif %}\
                          {% for m in messages %}\
                          {% if m.role == 'bad' %}{{ raise_exception('bad role') }}{% endif %}\
@@ -4862,11 +4862,12 @@ mod tests {
         assert!(tok_marked.chat_template.marked());
         assert!(!tok_plain.chat_template.marked());
 
-        let tools = vec![serde_json::json!({
-            "type": "function",
-            "function": { "name": "lookup", "parameters": { "type": "object" } }
-        })];
-        let prepared = PreparedTools::new(tools.clone());
+        let make_prepared = || {
+            PreparedTools::new(vec![serde_json::json!({
+                "type": "function",
+                "function": { "name": "lookup", "parameters": { "type": "object" } }
+            })])
+        };
         let mut kw = HashMap::new();
         kw.insert("tag".to_string(), serde_json::json!("v1"));
         let messages = vec![
@@ -4885,24 +4886,41 @@ mod tests {
             serde_json::json!({ "role": "user", "content": "plain" }),
         ];
 
+        fn mk_params<'a>(
+            add_gen: bool,
+            prepared: Option<&'a PreparedTools>,
+            kw: &'a HashMap<String, serde_json::Value>,
+        ) -> ChatTemplateParams<'a> {
+            ChatTemplateParams {
+                add_generation_prompt: add_gen,
+                tools: prepared.map(PreparedTools::tools),
+                prepared_tools: prepared,
+                template_kwargs: Some(kw),
+                ..ChatTemplateParams::default()
+            }
+        }
+
         for tok in [&tok_marked, &tok_plain] {
+            let prepared_borrowed = make_prepared();
+            let prepared_owned = make_prepared();
+            assert_eq!(prepared_borrowed.kept_tojson_texts(), vec![0]);
+            assert_eq!(prepared_owned.kept_tojson_texts(), vec![0]);
             for add_gen in [false, true] {
                 for use_tools in [false, true] {
                     for prefix in [None, Some("prefill"), Some("[INST:x]raw")] {
-                        let mk_params = || ChatTemplateParams {
-                            add_generation_prompt: add_gen,
-                            tools: use_tools.then_some(tools.as_slice()),
-                            prepared_tools: use_tools.then_some(&prepared),
-                            template_kwargs: Some(&kw),
-                            ..ChatTemplateParams::default()
-                        };
+                        let pb = use_tools.then_some(&prepared_borrowed);
+                        let po = use_tools.then_some(&prepared_owned);
                         let borrowed = tok
-                            .apply_chat_template_with_encoding(&messages, mk_params(), prefix)
+                            .apply_chat_template_with_encoding(
+                                &messages,
+                                mk_params(add_gen, pb, &kw),
+                                prefix,
+                            )
                             .unwrap();
                         let owned = tok
                             .apply_chat_template_with_encoding_owned(
                                 messages.clone(),
-                                mk_params(),
+                                mk_params(add_gen, po, &kw),
                                 prefix,
                             )
                             .unwrap();
@@ -4923,12 +4941,24 @@ mod tests {
                             _ => panic!("encoding variant differed"),
                         }
                         if prefix.is_none() {
-                            let flat = tok.apply_chat_template(&messages, mk_params()).unwrap();
+                            let flat = tok
+                                .apply_chat_template(&messages, mk_params(add_gen, pb, &kw))
+                                .unwrap();
                             assert_eq!(flat, owned.text);
                         }
                     }
                 }
             }
+            assert_eq!(
+                prepared_borrowed.kept_tojson_texts(),
+                vec![1],
+                "borrowed render must hit PreparedTools"
+            );
+            assert_eq!(
+                prepared_owned.kept_tojson_texts(),
+                vec![1],
+                "owned render must hit PreparedTools"
+            );
 
             let bad = vec![serde_json::json!({ "role": "bad", "content": "x" })];
             let eb = tok
