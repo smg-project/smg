@@ -3121,8 +3121,10 @@ fn a_glm53_flash_resized_video_clip_builds_shared_kernels_once() {
     let registry = ModelRegistry::new();
     let spec = registry.lookup(&metadata).expect("the glm53_flash spec");
     // Equal per-group budgets (6,272 for 1 temporal group; 12,544 for 2) keep the resize target
-    // identical across 1-, 2-, and 3-frame clips. Widths near 300,000 push each horizontal kernel
-    // past KEPT_BYTES (4 MiB) even on portable x86-64 while non-kernel buffers stay under LARGE.
+    // identical across 1-, 2-, and 3-frame clips. Widths near 300,000 push every kernel buffer
+    // past 1 MiB (and each kernel set past KEPT_BYTES = 4 MiB) on all three width arms while
+    // keeping per-frame scratch under 1 MiB (Portable 0 B, AVX2 241,081 B, AVX-512 514,880 B).
+    const KERNEL_MIN_BYTES: usize = 1 << 20;
     let budget_1g =
         PreProcessorConfig::from_json(r#"{"do_resize":true,"min_pixels":1,"max_pixels":6272}"#)
             .unwrap();
@@ -3156,8 +3158,14 @@ fn a_glm53_flash_resized_video_clip_builds_shared_kernels_once() {
             "recording overflowed: {seen} > {}",
             sizes.len()
         );
+        // Count only kernel buffers (>= 1 MiB: f64 weights, i32 taps, AVX2 lo/wide, AVX-512
+        // LongTaps) so AVX-512's 514,880 B per-frame h_long_band scratch is excluded.
+        let kernel_buffers = sizes
+            .iter()
+            .filter(|&&size| size >= KERNEL_MIN_BYTES)
+            .count();
         let inputs = res.expect("valid resized clip must succeed");
-        (grid_of(&inputs), count, seen)
+        (grid_of(&inputs), count, kernel_buffers)
     };
 
     let f1_raw = vec![11_u8; 299_993 * 3];
