@@ -2064,10 +2064,14 @@ mod tests {
                 .expect("grow 2->4");
             let _ = check_and_poison(out4_grow, &shape4, &gold4, Some(ptr2_eq), "grow_2_to_4");
 
-            // Over-cap reservation must use `elements` and fail ahead of preflight.
-            let huge_cfg = PreProcessorConfig::from_json(
-                r#"{"patch_size":1000000,"pooling_kernel_size":1,"max_soft_tokens":70,"video_processor_type":"Gemma4VideoProcessor"}"#,
-            )
+            // Over-cap reservation fits `usize` but exceeds `isize::MAX` -> `CapacityOverflow`.
+            #[cfg(target_pointer_width = "64")]
+            const OVERFLOW_PATCH: usize = 1 << 27;
+            #[cfg(target_pointer_width = "32")]
+            const OVERFLOW_PATCH: usize = 1 << 11;
+            let huge_cfg = PreProcessorConfig::from_json(&format!(
+                r#"{{"patch_size":{OVERFLOW_PATCH},"pooling_kernel_size":1,"max_soft_tokens":70,"video_processor_type":"Gemma4VideoProcessor"}}"#
+            ))
             .expect("huge cfg");
             let huge_proc =
                 Gemma4Processor::from_config_for(&huge_cfg, Modality::Video).expect("huge proc");
@@ -2076,10 +2080,15 @@ mod tests {
                 height: 64,
                 data: &[],
             };
-            assert!(matches!(
-                huge_proc.preprocess_video_rgb(&[bad], &clip),
-                Err(TransformError::ReserveRefused(_))
-            ));
+            let over_res = huge_proc.preprocess_video_rgb(&[bad], &clip);
+            assert!(
+                matches!(
+                    over_res,
+                    Err(TransformError::ReserveRefused(ref msg))
+                        if msg.contains("exceeded the collection's maximum")
+                ),
+                "expected CapacityOverflow ReserveRefused, got {over_res:?}"
+            );
         })
         .join()
         .expect("reuse thread");

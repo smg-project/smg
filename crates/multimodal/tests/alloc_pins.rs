@@ -1040,17 +1040,24 @@ fn gemma4_reserve_refusal_precedes_malformed_frame_shape_error() {
         data: &[],
     };
 
-    let huge_cfg = PreProcessorConfig::from_json(
-        r#"{"patch_size":1000000,"pooling_kernel_size":1,"max_soft_tokens":70,"video_processor_type":"Gemma4VideoProcessor"}"#,
-    )
+    // 70 * 3 * patch^2 * 4 fits `usize` and exceeds `isize::MAX`, guaranteeing `CapacityOverflow`.
+    #[cfg(target_pointer_width = "64")]
+    const OVERFLOW_PATCH: usize = 1 << 27;
+    #[cfg(target_pointer_width = "32")]
+    const OVERFLOW_PATCH: usize = 1 << 11;
+    let huge_cfg = PreProcessorConfig::from_json(&format!(
+        r#"{{"patch_size":{OVERFLOW_PATCH},"pooling_kernel_size":1,"max_soft_tokens":70,"video_processor_type":"Gemma4VideoProcessor"}}"#
+    ))
     .expect("huge cfg");
     let huge_proc = Gemma4Processor::from_config_for(&huge_cfg, Modality::Video).expect("proc");
+    let over_res = huge_proc.preprocess_video_rgb(&[bad], &clip);
     assert!(
         matches!(
-            huge_proc.preprocess_video_rgb(&[bad], &clip),
-            Err(TransformError::ReserveRefused(_))
+            over_res,
+            Err(TransformError::ReserveRefused(ref msg))
+                if msg.contains("exceeded the collection's maximum")
         ),
-        "over-cap output reservation must fail ahead of malformed frame bytes"
+        "over-cap reservation must fail with CapacityOverflow ahead of frame bytes, got {over_res:?}"
     );
 
     let processor =
