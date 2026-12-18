@@ -26,7 +26,8 @@ fn shadows_asked(engine: &Engine, key: Option<u64>) -> (ShadowsDeciding, Vec<(us
     let mut scratch = Scratch::new();
     let live = engine.decide_pair(&facts, &pool, pools, &cx, &cx, &mut scratch);
     let pick = live.pick().expect("a pair");
-    let held = pick.targets.first().expect("the pair's first target").id;
+    let first = pick.targets.first().expect("the pair's first target");
+    let held = (first.id, first.position);
     let sides = PairSide::BOTH.map(|side| {
         run.set(side.index());
         let shadow = engine.shadow_side(
@@ -318,7 +319,7 @@ fn a_later_decodes_shadow_starts_from_the_pins_its_call_read() {
             ..PairPools::default()
         };
         let (pool, cx) = (PoolFacts::default(), Constraints::default());
-        let held = prefills[0].id;
+        let held = (prefills[0].id, prefills[0].position);
         let live = engine.decide_decode(&facts, &pool, pools, held, None, &cx, scratch);
         let pair = live.pick().and_then(|pick| pick.targets.first()?.pair);
         let named = pair.map(|pair| (pair.decode_position, pair.decode_verdict));
@@ -482,7 +483,7 @@ fn a_later_decodes_shadow_places_its_key_again_on_the_ring_its_request_lends() {
         ..PairPools::default()
     };
     let (pool, cx) = (PoolFacts::default(), Constraints::default());
-    let held = prefills[0].id;
+    let held = (prefills[0].id, prefills[0].position);
     for (key, first) in [(7, 2usize), (8, 1)] {
         let ring = InOrder([first, 0, 3 - first].map(|at| format!("d{at}")).to_vec());
         let lends = lending(&ring);
