@@ -39,8 +39,11 @@ const DIRECT_F16_MAX_PIXELS: usize = 296;
 /// Pixel strip length split on the stack before vector plane conversion.
 const PLANES_STRIP_PIXELS: usize = 512;
 
-/// Minimum image pixel count for the `float16` and `float32` striped planes road.
-const STRIPED_PLANES_MIN_PIXELS: usize = 16;
+/// Minimum image pixel count for the `float16` striped planes road.
+const F16_STRIPED_PLANES_MIN_PIXELS: usize = 16;
+
+/// Minimum image pixel count for the `float32` striped planes road.
+const F32_STRIPED_PLANES_MIN_PIXELS: usize = 128;
 
 #[cfg(test)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -762,34 +765,32 @@ impl LlavaProcessor {
                 );
             }
         }
-        if image_pixels >= STRIPED_PLANES_MIN_PIXELS {
-            match dtype {
-                EncoderDtype::Float16 => {
-                    if let Some(formula) = self.transforms.f16_formula.formula() {
-                        return self.write_wire_images_striped(
-                            images,
-                            first,
-                            (w, h),
-                            wire,
-                            image_bytes,
-                            &formula,
-                        );
-                    }
+        match dtype {
+            EncoderDtype::Float16 if image_pixels >= F16_STRIPED_PLANES_MIN_PIXELS => {
+                if let Some(formula) = self.transforms.f16_formula.formula() {
+                    return self.write_wire_images_striped(
+                        images,
+                        first,
+                        (w, h),
+                        wire,
+                        image_bytes,
+                        &formula,
+                    );
                 }
-                EncoderDtype::Float32 => {
-                    if let Some(writer) = &self.transforms.f32_writer {
-                        return self.write_wire_images_striped(
-                            images,
-                            first,
-                            (w, h),
-                            wire,
-                            image_bytes,
-                            writer.as_ref(),
-                        );
-                    }
-                }
-                EncoderDtype::BFloat16 | EncoderDtype::Uint8 => {}
             }
+            EncoderDtype::Float32 if image_pixels >= F32_STRIPED_PLANES_MIN_PIXELS => {
+                if let Some(writer) = &self.transforms.f32_writer {
+                    return self.write_wire_images_striped(
+                        images,
+                        first,
+                        (w, h),
+                        wire,
+                        image_bytes,
+                        writer.as_ref(),
+                    );
+                }
+            }
+            _ => {}
         }
         let total_pixels = images.len().saturating_mul(image_pixels);
         let direct = match dtype {
@@ -4603,7 +4604,14 @@ mod tests {
             }
             assert_eq!(c.direct, 0, "{w}x{h} f16: {c:?}");
         }
-        for (w, h) in [(16u32, 1u32), (17, 17), (513, 1), (336, 336), (337, 337)] {
+        for (w, h) in [(16u32, 1u32), (64, 1), (8, 8), (127, 1)] {
+            let img = lcg_rgb_image(w, h, w * 23 + h);
+            let c = run(&passthrough, &[&img], EncoderDtype::Float32);
+            assert_eq!(c.direct, 1, "{w}x{h} f32 below floor: {c:?}");
+            assert_eq!(c.f32_planes, 0, "{w}x{h} f32 below floor: {c:?}");
+            assert_eq!(c.u16_table, 0, "{w}x{h} f32 below floor: {c:?}");
+        }
+        for (w, h) in [(128u32, 1u32), (17, 17), (513, 1), (336, 336), (337, 337)] {
             let img = lcg_rgb_image(w, h, w * 23 + h);
             let c = run(&passthrough, &[&img], EncoderDtype::Float32);
             if has_f32 {
