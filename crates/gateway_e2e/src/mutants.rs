@@ -9,7 +9,7 @@ use std::{
     time::Instant,
 };
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use reqwest::Client;
 use tokio::time::timeout;
 
@@ -316,9 +316,19 @@ async fn eval_mutant_on_bed(
     bed: &mut Bed,
     client: &Client,
 ) -> Result<(Vec<String>, Option<String>)> {
-    let mut seen = script::run(&loaded.cell, bed, client)
-        .await
-        .with_context(|| format!("the cell did not run to its end under mutant `{mutant}`"))?;
+    let (mut seen, ran) = script::run_to_end(&loaded.cell, bed, client).await;
+    if let Err(error) = ran {
+        let error = error.context(format!(
+            "the cell did not run to its end under mutant `{mutant}`"
+        ));
+        return match suite::write_seen(dir, &seen) {
+            Ok(()) => Err(error),
+            Err(why) => Err(anyhow!(
+                "{error:#}; also failed to write {}: {why:#}",
+                suite::SEEN_FILE
+            )),
+        };
+    }
     suite::write_seen(dir, &seen)?;
     for (of, got) in &seen.answers {
         if let Some(answer) = got.iter().find(|answer| !answer.came()) {
@@ -333,8 +343,13 @@ async fn eval_mutant_on_bed(
     let inv_findings =
         suite::check_invariants_and_trace(loaded, &mut seen, bed, dir, client).await?;
     let mut findings = Vec::new();
-    if expect_findings.is_empty() {
-        findings.push(format!("the cell still passed under mutant `{mutant}`"));
+    match expect_findings.first() {
+        None => findings.push(format!("the cell still passed under mutant `{mutant}`")),
+        Some(first) if !inv_findings.is_empty() => findings.push(format!(
+            "an expectation caught mutant `{mutant}` ({first}), but the findings below keep it \
+             from counting as a kill"
+        )),
+        Some(_) => {}
     }
     findings.extend(inv_findings);
     let killed_by = findings

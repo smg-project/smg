@@ -771,13 +771,28 @@ bindings: [{ admission: gate, profile: rr }]
         "\
 smg_worker_requests_active{worker=\"http://127.0.0.1:7001\"} 0\n\
 smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"503\"} 1\n\
-smg_policy_admission_rate_limit_requests_total{admission=\"gate\",result=\"allowed\"} 5\n",
+smg_policy_admission_rate_limit_requests_total{admission=\"gate\",rate_limit=\"0\",result=\"no-tenant\"} 0\n\
+smg_policy_admission_rate_limit_requests_total{admission=\"gate\",rate_limit=\"0\",result=\"past-bound\"} 0\n\
+smg_policy_admission_rate_limit_requests_total{admission=\"gate\",rate_limit=\"0\",result=\"passed\"} 5\n",
         "inv-violation",
     )
     .await
     .unwrap();
     assert!(killed_by.is_none(), "{killed_by:?}");
-    assert!(!findings.is_empty(), "expected invariant finding");
+    assert!(
+        findings[0].contains("an expectation caught mutant `m`") && findings[0].contains("503"),
+        "{findings:?}"
+    );
+    assert!(
+        findings.iter().any(|f| f.contains("rate limit:")
+            && f.contains("passed 5")
+            && f.contains("above the limit's")),
+        "{findings:?}"
+    );
+    assert!(
+        !findings.iter().any(|f| f.contains("no sample")),
+        "{findings:?}"
+    );
 
     // 4. Controller cell: expectation fails, but explain read fails -> fails rather than killing.
     let ctrl_cell = "
@@ -807,6 +822,10 @@ smg_worker_selection_total{policy=\"controller\"} 1\n",
     .unwrap();
     assert!(killed_by.is_none(), "{killed_by:?}");
     assert!(
+        findings[0].contains("an expectation caught mutant `m`") && findings[0].contains("503"),
+        "{findings:?}"
+    );
+    assert!(
         findings
             .iter()
             .any(|f| f.contains("could not read explain records")),
@@ -827,6 +846,10 @@ smg_policy_placed_without_controller_total{reason=\"late\"} 1\n",
     .await
     .unwrap();
     assert!(killed_by.is_none(), "{killed_by:?}");
+    assert!(
+        findings[0].contains("an expectation caught mutant `m`") && findings[0].contains("503"),
+        "{findings:?}"
+    );
     assert!(
         findings
             .iter()
@@ -856,6 +879,79 @@ expect: [{ answers: { of: one, status: 200 } }]
     assert!(
         msg.contains("the cell did not run to its end under mutant `m`"),
         "{msg}"
+    );
+}
+
+#[tokio::test]
+async fn eval_mutant_on_bed_writes_partial_seen_on_script_error_and_reports_write_failure() {
+    use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+
+    let root = tempfile::tempdir().unwrap();
+    let client = http::client().unwrap();
+    let until_cell = "
+shows: Sends one request then times out waiting for a metric.
+workers: [{ name: only }]
+script:
+  - send: { as: one }
+  - until: { metric: { name: never_there, min: 1 }, within_ms: 50 }
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    let clean_metrics = "\
+smg_worker_requests_active{worker=\"http://127.0.0.1:7001\"} 0\n\
+smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 1\n";
+
+    let build_bed = || {
+        let mut bed = bed_of(&[("only", "http://127.0.0.1:7001")]);
+        with_admin(
+            &mut bed,
+            "only",
+            &serving(
+                |_| json!({ "workers": [{ "worker": "http:7001", "requests": 1 }], "records": [], "next": 0 }),
+            ),
+            "http:7001",
+        );
+        *gateway_of(&mut bed) = writing(|_| http_response("200 OK", "application/json", "{}"));
+        *metrics_of(&mut bed) =
+            writing(move |_| http_response("200 OK", "text/plain", clean_metrics));
+        bed
+    };
+
+    let dir = root.path().join("partial-seen");
+    fs::create_dir_all(&dir).unwrap();
+    let loaded = Loaded {
+        name: "plans/partial-seen".to_string(),
+        dir: dir.clone(),
+        cell: cell::parse(until_cell).unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: BTreeMap::new(),
+    };
+    let mut bed = build_bed();
+    let err = eval_mutant_on_bed(&loaded, "m", &dir, &mut bed, &client)
+        .await
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("the cell did not run to its end under mutant `m`"),
+        "{msg}"
+    );
+    let seen_text = fs::read_to_string(dir.join(suite::SEEN_FILE))
+        .expect("seen.json should be written on mutant script failure");
+    let seen_json: serde_json::Value = serde_json::from_str(&seen_text).unwrap();
+    assert_eq!(seen_json["answers"]["one"][0]["status"], 200, "{seen_text}");
+
+    let missing_dir = root.path().join("no-such-folder");
+    let mut bed = build_bed();
+    let err = eval_mutant_on_bed(&loaded, "m", &missing_dir, &mut bed, &client)
+        .await
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("the cell did not run to its end under mutant `m`"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains(suite::SEEN_FILE),
+        "missing write_seen error: {msg}"
     );
 }
 

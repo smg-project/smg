@@ -43,7 +43,7 @@ A mutant is refused before any program starts when:
 
 ## What counts as a kill
 
-For each mutant, the harness writes the patched `spec.yaml` into `<out>/<cell>/<mutant>/` and starts the cell's bed against it, using the same expectation-failure contract as `not_under` in `gateway-e2e run`.
+For each mutant, the harness writes the patched `spec.yaml` into `<out>/<cell>/<mutant>/` and starts the cell's bed against it, using the expectation-failure contract of `not_under` in `gateway-e2e run`, plus its decision-origin trace checks.
 
 - A mutant is **killed** when the bed comes up healthy, the script runs to its end with an answer for every send, every invariant and decision-origin trace check holds, and at least one expectation in `expect` fails.
 - A mutant **fails** the run when every expectation still holds, when the cell times out past 120 s, when the bed fails to come up, when any script step, send, or read fails, or when any invariant or decision-origin check reports a finding or read error.
