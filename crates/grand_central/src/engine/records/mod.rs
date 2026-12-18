@@ -71,7 +71,7 @@ use super::{
     framework::{Engine, Scratch},
     view::{
         Candidate, Engines, FixedFacts, Health, LoadRow, OverloadRegime, PoolFacts, Role,
-        SignalSource, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
+        WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
 use crate::{
@@ -755,7 +755,7 @@ pub(super) fn stated_report(
     role: Role,
     clock: &DecisionClock,
 ) -> (LoadRow, u64) {
-    let (row, oldest) = sampled_row(report, role, sampled_at, SignalSource::Poll);
+    let (row, oldest) = sampled_row(report, role, sampled_at, report.source.into());
     (row, clock.micros(oldest))
 }
 

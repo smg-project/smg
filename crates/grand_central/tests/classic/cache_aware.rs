@@ -11,7 +11,7 @@ use std::time::Instant;
 use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
 use serde::Deserialize;
 use smg_grand_central::{
-    document::PolicySpec,
+    document::{AppliedSpec, BindingSpec, PolicySpec, ProfileNames},
     engine::{
         AffinityFacts, AffinityHolder, AffinityRows, Candidate, Constraints, Decision, Engine,
         HashKind, Health, LoadRow, PoolFacts, RequestFacts, Role, Scratch, ShedReason,
@@ -83,6 +83,7 @@ impl State {
 /// work. Throughput is tokens per second, with zero meaning unknown.
 #[derive(Clone, Copy, Debug, Deserialize)]
 struct Report {
+    dp_rank_count: Option<i32>,
     running: u32,
     queued: u32,
     resident_tokens: Option<u32>,
@@ -258,7 +259,7 @@ fn ids(prompt: &[[u32; 2]]) -> Vec<u32> {
 fn wire(report: Report) -> WorkerLoadResponse {
     let count = |n: u32| i32::try_from(n).expect("a recorded count fits the wire's field");
     WorkerLoadResponse {
-        dp_rank_count: 1,
+        dp_rank_count: report.dp_rank_count.unwrap_or(1),
         loads: vec![SchedulerLoadSnapshot {
             num_running_reqs: count(report.running),
             num_waiting_reqs: count(report.queued),
@@ -550,6 +551,7 @@ fn run(row: &Row, spec: &PolicySpec, draw: u64) -> Result<Vec<usize>, String> {
 /// the clock by the recorded milliseconds in place of sleeping.
 mod accounted {
     use std::{
+        collections::HashMap,
         sync::Arc,
         time::{Duration, Instant},
     };
@@ -568,7 +570,9 @@ mod accounted {
         tracking::{self, DecisionGuard, TransportClass},
     };
     use smg_worker::{
-        identity::basic::Worker, load::state::LoadSnapshot, test_support::ready_worker,
+        identity::basic::Worker,
+        load::state::{LoadSnapshot, TestFeed},
+        test_support::ready_worker,
         worker::WorkerStatus,
     };
 
@@ -597,7 +601,7 @@ mod accounted {
     struct Asks<'a> {
         request: Request<'a>,
         members: LentList<'a>,
-        loads: &'a Arc<LoadSnapshot>,
+        loads: Option<&'a Arc<LoadSnapshot>>,
     }
 
     impl RequestMaker for Asks<'_> {
@@ -610,7 +614,7 @@ mod accounted {
         }
 
         fn loads(&self) -> Option<&Arc<LoadSnapshot>> {
-            Some(self.loads)
+            self.loads
         }
     }
 
@@ -630,6 +634,7 @@ mod accounted {
         /// The index's number of each worker and the map of its blocks.
         stored: Vec<(u32, ChainBlockMap)>,
         loads: Arc<LoadSnapshot>,
+        feed: Option<TestFeed>,
         block_size: u32,
         start: Instant,
         /// Microseconds since `start`.
@@ -639,7 +644,7 @@ mod accounted {
     }
 
     impl<'e> Host<'e> {
-        fn new(engine: &'e InProcess, document: &'e AppliedSpec, row: &Row) -> Self {
+        fn new(engine: &'e InProcess, document: &'e AppliedSpec, row: &Row, watched: bool) -> Self {
             let list: Arc<[Arc<dyn Worker>]> = (0..row.workers.len())
                 .map(|place| ready_worker(&address(place), MODEL))
                 .collect();
@@ -663,6 +668,11 @@ mod accounted {
                 index,
                 stored,
                 loads: LoadSnapshot::from_loads_for_test(Vec::new()),
+                feed: watched.then(|| {
+                    TestFeed::attached_to(|receiver| {
+                        engine.set_loads(receiver.expect("the report receiver"));
+                    })
+                }),
                 block_size,
                 start: Instant::now(),
                 clock: 1_000,
@@ -739,7 +749,11 @@ mod accounted {
                 wire.sampled_at = Some(at);
                 Some((address(place), wire))
             });
-            self.loads = LoadSnapshot::from_loads_for_test(sampled.collect());
+            if let Some(feed) = &self.feed {
+                feed.publish(&sampled.collect::<HashMap<_, _>>());
+            } else {
+                self.loads = LoadSnapshot::from_loads_for_test(sampled.collect());
+            }
         }
 
         /// Use the same placement codes as `Bed::pick`.
@@ -762,7 +776,7 @@ mod accounted {
             let asks = Asks {
                 request: Request::of(b"request", facts),
                 members: LentList::of(&self.list, &self.cell),
-                loads: &self.loads,
+                loads: self.feed.is_none().then_some(&self.loads),
             };
             let decided = DecisionGuard::decide_under(self.engine, GatewayId::LOCAL, &asks, now);
             let count = self.list.len();
@@ -840,10 +854,34 @@ mod accounted {
     }
 
     pub(super) fn run(row: &Row, spec: &PolicySpec, draw: u64) -> Result<Vec<usize>, String> {
+        run_report_source(row, spec, draw, false)
+    }
+
+    pub(super) fn run_report_source(
+        row: &Row,
+        spec: &PolicySpec,
+        draw: u64,
+        watched: bool,
+    ) -> Result<Vec<usize>, String> {
         let applied = || AppliedSpec::validate(spec).map_err(|err| err.to_string());
         let engine = InProcess::new(applied()?);
         let document = applied()?;
-        let mut host = Host::new(&engine, &document, row);
+        let mut host = Host::new(&engine, &document, row, watched);
+        if watched {
+            // The first poll takes the initial report synchronously; stop before it waits
+            // for another report. This fixture uses only the initial watched snapshot.
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .map_err(|err| err.to_string())?
+                .block_on(async {
+                    tokio::select! {
+                        biased;
+                        () = engine.run() => {},
+                        () = std::future::ready(()) => {},
+                    }
+                });
+        }
         let picked = row
             .steps
             .iter()
@@ -1263,4 +1301,167 @@ fn a_request_placed_nowhere_fails_its_row() {
         Replayed::Ran(outcome) => panic!("the draws were counted: {outcome:?}"),
         Replayed::Refused(why) => panic!("{why}"),
     }
+}
+
+#[test]
+fn fresh_backend_queue_spills_a_prefix_hit_without_local_requests() {
+    let idle = Report {
+        dp_rank_count: None,
+        running: 0,
+        queued: 0,
+        resident_tokens: None,
+        waiting_tokens: 0,
+        throughput: 0,
+        kv_usage_permille: 100,
+    };
+    // One queued request cannot trip the count gate. Its uncached work can.
+    let short_queue = Report { queued: 1, ..idle };
+    let long_queue = Report {
+        waiting_tokens: 8 * 1024,
+        ..short_queue
+    };
+    let unmeasured_queue = Report {
+        queued: 100,
+        ..idle
+    };
+    let queue_free_but_running = Report { running: 1, ..idle };
+    let partial_idle = Report {
+        dp_rank_count: Some(2),
+        ..idle
+    };
+    let prompt = vec![[1000, 64]];
+    for (case, reports, expected) in [
+        ("healthy hit", [Some(idle), Some(idle)], 0usize),
+        ("missing reports", [None, None], 0),
+        (
+            "same queue depth, little work",
+            [Some(short_queue), Some(idle)],
+            0,
+        ),
+        (
+            "partial peer is not an idle baseline",
+            [Some(long_queue), Some(partial_idle)],
+            0,
+        ),
+        (
+            "depth without known uncached work",
+            [Some(unmeasured_queue), Some(idle)],
+            0,
+        ),
+        (
+            "existing local-count decision",
+            [Some(long_queue), Some(idle)],
+            0,
+        ),
+        (
+            "queue-free peer still running",
+            [Some(long_queue), Some(queue_free_but_running)],
+            0,
+        ),
+        ("external queue", [Some(long_queue), Some(idle)], 1),
+    ] {
+        let pick = |tried| Step::Pick {
+            prompt: prompt.clone(),
+            tried,
+        };
+        let mut row = Row {
+            name: case.to_owned(),
+            matcher: Matcher::Events,
+            config: Config {
+                selection_accounting_ttl_ms: 1000,
+                ..NAMED
+            },
+            workers: reports
+                .into_iter()
+                .enumerate()
+                .map(|(worker, report)| WorkerState {
+                    in_flight: u32::from(worker == 0 && case == "existing local-count decision"),
+                    state: State::Free,
+                    report,
+                })
+                .collect(),
+            steps: vec![
+                Step::Stored {
+                    worker: 0,
+                    prompt: prompt.clone(),
+                },
+                pick(Vec::new()),
+            ],
+            outcome: Outcome::Sequence(vec![expected]),
+        };
+        let spec = row.spec().expect("valid cache-aware policy");
+        if case == "external queue" {
+            // Under the exact same report, each worker remains selectable when
+            // the other was tried. The preference is not a hard exclusion.
+            for eligible in 0..2 {
+                row.steps[1] = pick(vec![1 - eligible]);
+                assert_eq!(
+                    run(&row, &spec, 0).expect("one placement"),
+                    [eligible],
+                    "worker {eligible} must still be eligible"
+                );
+            }
+            row.steps[1] = pick(Vec::new());
+            check_backlog_load_contract(&row);
+        }
+        assert_eq!(
+            run(&row, &spec, 0).expect("one placement"),
+            [expected],
+            "{case}"
+        );
+    }
+}
+
+/// Compare the same two reports and held prefix with the actual preset and
+/// with the prefix stage paired only with a local counts stage.
+fn check_backlog_load_contract(row: &Row) {
+    let pick = |document: &PolicySpec, watched| {
+        accounted::run_report_source(row, document, 0, watched).expect("one placement")
+    };
+    let stock = PolicySpec::preset(POLICY).expect("the stock preset");
+    assert_eq!(pick(&stock, true), [1], "stock reads its reported backlog");
+    let mut renamed = stock.clone();
+    let profile = renamed.profiles.remove(POLICY).expect("the stock profile");
+    renamed.profiles.insert("renamed".into(), profile);
+    renamed.bindings[0].profile = Some(ProfileNames::One("renamed".into()));
+    let saved = serde_json::to_string(&renamed).expect("save the composition");
+    let reloaded = serde_json::from_str(&saved).expect("reload the composition");
+    assert_eq!(
+        pick(&reloaded, true),
+        [1],
+        "the composition survives rename and reload"
+    );
+
+    let mut cheap = stock;
+    let profile = cheap.profiles.get_mut(POLICY).expect("the profile");
+    profile.score = vec!["prefix-affinity".into(), "least-requests".into()];
+    let needs_loads = |spec: &PolicySpec| {
+        AppliedSpec::validate(spec)
+            .expect("valid document")
+            .needs()
+            .loads
+    };
+    assert!(!needs_loads(&cheap));
+    assert_eq!(
+        pick(&cheap, true),
+        [0],
+        "cheap profile with a watched snapshot"
+    );
+    assert_eq!(
+        pick(&cheap, false),
+        [0],
+        "even when the request supplies the snapshot"
+    );
+
+    let other = PolicySpec::preset("least_load").expect("a report-reading profile");
+    cheap.profiles.extend(other.profiles);
+    let mut binding: BindingSpec = other.bindings[0].clone();
+    binding.matcher.model = "unrelated".into();
+    cheap.bindings.insert(0, binding);
+    assert!(needs_loads(&cheap));
+    assert_eq!(
+        pick(&cheap, true),
+        [0],
+        "another binding reads the reports, not this scorer"
+    );
 }
