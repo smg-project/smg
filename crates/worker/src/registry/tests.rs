@@ -5888,9 +5888,9 @@ fn group_summary_stays_aligned_when_generation_build_panics() {
 
     let registry = super::WorkerRegistry::<PanickingGen>::new();
 
-    // Vacant add unwind (2nd `G::of`, after `publish_global`) must not record a ghost summary.
+    // Vacant add unwind (1st `G::of`, before `publish_global`) must not record a ghost summary.
     let w_vacant = make("http://panic-vacant:8000", "m-vacant", Some(2));
-    PANIC_AFTER.set(Some(1));
+    PANIC_AFTER.set(Some(0));
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         registry.register(Arc::clone(&w_vacant))
     }));
@@ -5911,7 +5911,7 @@ fn group_summary_stays_aligned_when_generation_build_panics() {
     let w_ok = make("http://panic-ok:8000", "m-occ", Some(10));
     let id_ok = registry.register(Arc::clone(&w_ok)).unwrap();
     let w_fail = make("http://panic-fail:8000", "m-occ", Some(2));
-    PANIC_AFTER.set(Some(1));
+    PANIC_AFTER.set(Some(0));
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         registry.register(Arc::clone(&w_fail))
     }));
@@ -5931,7 +5931,7 @@ fn group_summary_stays_aligned_when_generation_build_panics() {
     );
 
     // Remove unwind must not decrement summary while model_index still holds the worker.
-    PANIC_AFTER.set(Some(1));
+    PANIC_AFTER.set(Some(0));
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| registry.remove(&id_ok)));
     assert!(res.is_err(), "remove generation build must unwind");
     assert_eq!(registry.get_by_model("m-occ").len(), 1);
