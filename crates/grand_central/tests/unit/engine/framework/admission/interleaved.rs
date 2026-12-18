@@ -688,7 +688,7 @@ fn restate_defers_free_capacity_across_racing_send_recheck() {
 }
 
 #[test]
-fn restate_flushes_deferred_free_on_unwind_and_reports_initial_room() {
+fn restate_restores_marks_on_recheck_unwind_and_reports_initial_room() {
     // Part A: first restate moving UNCOUNTED|UNREPORTED -> 0 must report restored room.
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let queued = load_limit(
@@ -713,7 +713,7 @@ fn restate_flushes_deferred_free_on_unwind_and_reports_initial_room() {
     );
     assert_eq!(room_a.load_limits.pools[0].free[0].load(SeqCst), 1);
 
-    // Part B: panic during racing-send recheck still flushes deferred +free and restores parity.
+    // Part B: panic during racing-send recheck restores cleared marks and keeps capacity closed.
     let sent = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
     let reported = load_limit(&[(QUEUED, 1.0)], 12.0, None);
     let (room_b, start_b) = leaked(vec![sent, reported]);
@@ -726,10 +726,11 @@ fn restate_flushes_deferred_free_on_unwind_and_reports_initial_room() {
     room_b.end(&tally, 0, 0, start_b);
 
     let mut steps = 0;
+    let tally_in = Arc::clone(&tally);
     between(move || {
         steps += 1;
         if steps == 2 {
-            room_b.send(&tally, 0, 0, start_b + Duration::from_secs(1));
+            room_b.send(&tally_in, 0, 0, start_b + Duration::from_secs(1));
             AT_THE_CROSSING.with(|slot| {
                 *slot.borrow_mut() = Some(Box::new(|| {
                     panic!("simulated panic during restated racing-send recheck");
@@ -749,14 +750,237 @@ fn restate_flushes_deferred_free_on_unwind_and_reports_initial_room() {
         0,
         "restating must return to even after recheck unwind"
     );
+    assert_ne!(
+        member_b.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "interrupted recheck must restore cleared overload mark"
+    );
     assert_eq!(
         room_b.load_limits.pools[0].free[0].load(SeqCst),
-        1,
-        "PendingFree::drop must flush deferred +free matching cleared over bits on unwind"
+        0,
+        "interrupted recheck must not publish provisional +free"
     );
     assert!(
-        room_b.load_limits.open(),
-        "PendingFree::drop must republish the latch after flushing deferred +free"
+        !room_b.load_limits.open(),
+        "interrupted recheck must keep the latch closed"
+    );
+    assert!(
+        !room_b.load_limits.candidate(Part::default()),
+        "interrupted recheck must not expose provisional candidate capacity"
+    );
+    assert!(
+        room_b.overloaded(0),
+        "interrupted recheck must keep the overload verdict true"
+    );
+
+    // Once the racing send ends, a clean restate revalidates and reopens.
+    room_b.end(&tally, 0, 0, start_b + Duration::from_secs(1));
+    room_b
+        .admitted
+        .swept(&room_b.clock, start_b + Duration::from_secs(2));
+    assert_eq!(member_b.load.over.load(SeqCst) & over_bit(0, 0), 0);
+    assert_eq!(room_b.load_limits.pools[0].free[0].load(SeqCst), 1);
+    assert!(room_b.load_limits.open());
+}
+
+#[test]
+fn restate_unwind_before_publish_restores_drained_sends() {
+    for (sent, booked, open) in [(6, 4, false), (4, 6, true)] {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, Some(&tally));
+        let (room, start) = leaked(vec![rule]);
+        let member = room
+            .admitted
+            .member_of(&room.load_limits, 0, (room.ids[0], 0))
+            .expect("pool-0 member");
+        let at = start + Duration::from_secs(1);
+        room.send(&tally, 0, sent, at);
+        let part = Part {
+            tokens: booked,
+            uncached: 0,
+        };
+        assert!(room.pick(1, 0, part));
+        assert!(!room.load_limits.open());
+
+        look::on_the_look_step(move || {
+            room.admitted.unbook(Key::Seed(1), FIRST);
+            panic!("simulated panic between send drain and stated publication");
+        });
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            room.admitted.swept(&room.clock, at);
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(member.load.restating.load(SeqCst) & 1, 0);
+        assert_eq!(
+            member.load.on.read(),
+            (1, i64::from(sent), 0),
+            "drained sends must be restored to on tally on unwind"
+        );
+        assert_eq!(
+            member.load.sent.read(),
+            (1, i64::from(sent), 0),
+            "drained sends must be restored to sent tally on unwind"
+        );
+        assert_eq!(
+            room.load_limits.open(),
+            open,
+            "{sent} sent against the reopen mark of 5 after unwind"
+        );
+        assert_eq!(room.overloaded(0), !open);
+
+        // Follow-up restate drains the restored sends cleanly with no drift.
+        room.admitted.swept(&room.clock, at);
+        assert_eq!(member.load.on.read(), (0, 0, 0));
+        assert_eq!(member.load.sent.read(), (0, 0, 0));
+        assert_eq!(room.load_limits.open(), open);
+    }
+}
+
+#[test]
+fn restate_unwind_after_stated_restores_prior_stated_values() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let reported = load_limit(
+        &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+        2.0,
+        Some(&tally),
+    );
+    let in_flight = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None)
+    };
+    let (room, start) = leaked(vec![reported, in_flight]);
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("pool-0 member");
+    // Fresh report with 2 queued -> rule 0 is overloaded; rule 1 is under cap.
+    let reported_at = start + Duration::from_secs(1);
+    room.admitted.reported(
+        &room.loads(&[(0, 2)], reported_at),
+        &room.clock,
+        reported_at,
+    );
+    assert!(room.overloaded(0));
+    assert!(!room.load_limits.open());
+    // Hold one booking so releasing it during the next restate sets `rejudge`.
+    assert!(room.pick(1, 0, Part::default()));
+
+    // Advance past report expiry so loop 1 marks rule 0 uncounted (`stated[0].cap = INFINITY`),
+    // then panic in loop 2 when reading rule 1's live `in_flight` before `since.restated`.
+    let expired = reported_at + MAX_AGE + Duration::from_secs(1);
+    at_the_in_flight_read(move || {
+        room.admitted.unbook(Key::Seed(1), FIRST);
+        panic!("simulated Worker::load panic after loop 1 updated stated");
+    });
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        room.admitted.swept(&room.clock, expired);
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(member.load.restating.load(SeqCst) & 1, 0);
+    assert_ne!(
+        member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "unwind before restated must restore prior stated.cap so deferred rejudge keeps rule 0 overloaded"
+    );
+    assert!(!room.load_limits.open());
+}
+
+#[test]
+fn stabilize_restores_marks_on_recheck_unwind() {
+    let rule = load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None);
+    let (room, _) = leaked(vec![rule]);
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("pool-0 member");
+    assert!(room.pick(1, 0, Part::default()));
+    assert!(!room.load_limits.open());
+
+    // First `load.in_flight()` runs in `rejudged_step` (sees 0, clears the mark);
+    // second runs in `in_flight_past_near` during the racing-send recheck and panics.
+    at_the_in_flight_read(move || {
+        at_the_in_flight_read(move || {
+            panic!("simulated Worker::load panic during stabilize recheck");
+        });
+    });
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        room.admitted.unbook(Key::Seed(1), FIRST);
+    }));
+    assert!(unwound.is_err());
+    assert_ne!(
+        member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "stabilize unwind during recheck must restore cleared overload mark"
+    );
+    assert_eq!(room.load_limits.pools[0].free[0].load(SeqCst), 0);
+    assert!(!room.load_limits.open());
+}
+
+#[test]
+fn stand_as_skipped_runtime_resolution_does_not_mask_join() {
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let mut admitted = Admitted::new(2, max_age);
+    admitted.admit(
+        "in-flight",
+        (i32::MIN, -1),
+        vec![load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    admitted.admit(
+        "plain",
+        (i32::MIN, -1),
+        vec![load_limit(
+            &[(CostTerm::SentRequests, 1.0)],
+            1.0,
+            Some(&tally),
+        )],
+        COUNT_ONLY,
+        [1],
+    );
+    let limits_if = admitted.load_limits(0, "model-a").expect("model-a");
+    let limits_plain = admitted.load_limits(1, "model-b").expect("model-b");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let url = "http://worker-stand-as-none:8000";
+    let w1 = ready_worker(url, "model-a");
+    let id = worker_id(&*w1);
+    let key = (id, 0);
+    let list1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w1)]);
+    let empty_loads = LoadSnapshot::from_loads_for_test(Default::default());
+    admitted.staffed(
+        &limits_plain,
+        0,
+        (&list1, &[id], None),
+        Some(&empty_loads),
+        &clock,
+        now,
+    );
+
+    let w2 = ready_worker(url, "model-a");
+    assert!(w2.runtime_state().is_some(), "ready_worker has a runtime");
+    let mut kept = admitted.kept.lock();
+    let held = kept.workers.get_mut(&key).expect("worker held");
+    let mut to_sync = Vec::new();
+    let resolved = held.stand_as(&w2, key, None, false, None, &mut to_sync);
+    assert!(
+        resolved.is_none(),
+        "stand_as must return None when runtime resolution was skipped"
+    );
+    held.join(&limits_if, 0, key, None, resolved.as_ref());
+    let member = held
+        .of
+        .iter()
+        .find(|m| m.pool == 0 && Arc::ptr_eq(&m.load_limits, &limits_if))
+        .expect("in-flight member joined");
+    assert!(
+        !member.unobservable,
+        "join must resolve runtime_state when stand_as skipped it"
+    );
+    assert!(
+        !limits_if.needs_unobservable_recheck(),
+        "worker with a runtime must register an observer instead of unobservable"
     );
 }
 

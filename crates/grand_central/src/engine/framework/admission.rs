@@ -1599,13 +1599,36 @@ fn runtime_state_of(worker: &dyn Worker) -> Option<Arc<WorkerRuntime>> {
     worker.runtime_state()
 }
 
-struct RestatingGuard<'a>(Option<&'a Since>);
+/// Balances `WorkerLoad::restating` across [`Held::restate`], restoring drained
+/// sends and prior `stated`/`near` on unwind before [`Since::restated`].
+#[derive(Default)]
+struct RestatingGuard<'a> {
+    since: Option<&'a Since>,
+    taken: (i64, i64, i64),
+    prev_near: Option<(i64, i64, i64)>,
+    prev_stated: [Option<((f64, f64), f64)>; put_out::RULES],
+    committed: bool,
+}
 
 impl Drop for RestatingGuard<'_> {
     fn drop(&mut self) {
-        let Some(since) = self.0.take() else {
+        let Some(since) = self.since.take() else {
             return;
         };
+        if !self.committed {
+            since.load.on.more(self.taken);
+            since.load.sent.more(self.taken);
+            for (stated, prev) in since.load.stated.iter().zip(self.prev_stated) {
+                if let Some(((load, sends), cap)) = prev {
+                    stated.load.store(load.to_bits(), SeqCst);
+                    stated.sends.store(sends.to_bits(), SeqCst);
+                    stated.cap.store(cap.to_bits(), SeqCst);
+                }
+            }
+            if let Some(near) = self.prev_near {
+                since.load.near.state(near);
+            }
+        }
         since.load.restating.fetch_add(1, SeqCst);
         if since.load.rejudge.swap(false, SeqCst) {
             super::contained(|| {
@@ -1716,7 +1739,10 @@ impl Held {
             let was = load.over.load(SeqCst);
             let sized_pool = load_limits.sized_pool(pool);
             load.restating.fetch_add(1, SeqCst);
-            let mut restating = RestatingGuard(Some(since));
+            let mut restating = RestatingGuard {
+                since: Some(since),
+                ..Default::default()
+            };
             let prev_on = load.on.read();
             let prev_in_flight = if sized_pool && load.live_worker.is_some() {
                 member
@@ -1726,7 +1752,8 @@ impl Held {
             } else {
                 0
             };
-            load.on.less(load.sent.take());
+            restating.taken = load.sent.take();
+            load.on.less(restating.taken);
             #[cfg(test)]
             tests::look::run_the_look_step();
             // Read `sent.in_flight` live at judgment when required. It stays out of the part.
@@ -1742,6 +1769,7 @@ impl Held {
                 }
                 if at < prev_parts.len() {
                     prev_parts[at] = part.map(|(u, c, _)| (u, c));
+                    restating.prev_stated[at] = Some(stated.read());
                 }
                 *part = rule.part(
                     id,
@@ -1774,6 +1802,7 @@ impl Held {
                 stated.cap.store(cap.to_bits(), SeqCst);
             }
             // Publish only the minimum over all rules, before rechecking the tally.
+            restating.prev_near = Some(load.near.read());
             load.near.state(near);
             let mut freed_sized_room = false;
             for (at, ((rule, _), part)) in load_limits.readings(load).zip(&member.parts).enumerate()
@@ -1833,9 +1862,10 @@ impl Held {
             if !ready {
                 member.parts.fill(None);
             }
+            restating.committed = true;
             let mut cleared = since.restated(was, is);
             load.restating.fetch_add(1, SeqCst);
-            restating.0 = None;
+            restating.since = None;
             if load.rejudge.swap(false, SeqCst) {
                 cleared |= since.rejudged();
             }
@@ -1857,7 +1887,7 @@ impl Held {
     }
 
     /// Keep pool memberships and surviving refusal links, discarding the previous
-    /// registration's report.
+    /// registration's report. Returns `Some(runtime)` when resolved, or `None` when skipped.
     fn stand_as(
         &mut self,
         worker: &Arc<dyn Worker>,
@@ -1866,19 +1896,25 @@ impl Held {
         also_reads_in_flight: bool,
         skip_sync: Option<&Arc<LoadLimits>>,
         to_sync: &mut Vec<Arc<Since>>,
-    ) -> Option<Arc<WorkerRuntime>> {
+    ) -> Option<Option<Arc<WorkerRuntime>>> {
         let replacement = Self::of(worker);
         let reads_if = also_reads_in_flight
             || self
                 .of
                 .iter()
                 .any(|m| m.pool == 0 && m.load_limits.reads_in_flight());
-        let runtime = reads_if.then(|| runtime_state_of(&**worker)).flatten();
+        let runtime = reads_if.then(|| runtime_state_of(&**worker));
         let old = std::mem::replace(self, replacement);
         for member in old.of {
             let links = (member.pool == 0).then(|| member.since.live_refused());
             member.since.gone();
-            self.join(&member.load_limits, member.pool, key, wake, Some(&runtime));
+            self.join(
+                &member.load_limits,
+                member.pool,
+                key,
+                wake,
+                runtime.as_ref(),
+            );
             if let Some(links) = links {
                 if let Some(since) = self.single_member(&member.load_limits) {
                     since.set_refused(links);
@@ -1891,6 +1927,7 @@ impl Held {
         runtime
     }
 
+    /// Join `(load_limits, pool)`; `resolved` skips `runtime_state` when `Some`.
     fn join(
         &mut self,
         load_limits: &Arc<LoadLimits>,
@@ -2632,9 +2669,11 @@ impl Admitted {
                     // The last list asked wins, even an older registration. While unready it
                     // does not count. After its list drops, a whole pass can restore the current
                     // object. A sweep reads no report, so a later snapshot must supply it.
-                    let runtime = (!held.holds(worker)).then(|| {
-                        held.stand_as(worker, key, wake, needs_runtime, skip_sync, &mut to_sync)
-                    });
+                    let runtime = (!held.holds(worker))
+                        .then(|| {
+                            held.stand_as(worker, key, wake, needs_runtime, skip_sync, &mut to_sync)
+                        })
+                        .flatten();
                     held.join(load_limits, pool, key, wake, runtime.as_ref());
                     held
                 }
