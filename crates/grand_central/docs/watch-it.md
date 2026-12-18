@@ -86,12 +86,15 @@ These are new with Grand Central:
 | `smg_policy_spec_generation` | This gateway's spec number: 1 at start when none or 0 is stated, then the next for each spec taken after, whatever it states. Not compared with a controller's. |
 | `smg_policy_spec_apply_total{result}` | The specs this gateway's engine was handed: `applied` where it took one, its start's spec among them, and `rejected` where it refused one and kept the spec it ran. |
 | `smg_policy_hosts` | The count of hosts that an admission's `share: auto` divides by: the gateways that its mesh or its Ready pods under `--router-selector` count, or its controller's count, and 0 with neither. |
+| `smg_policy_session_table_full_total` | Keyed decisions a full session table turned away at lookup: [the metrics page](metrics.md#the-session-tables-size) has when it counts. |
 
 Most of the gateway's other series keep their names, such as `smg_worker_selection_total{policy}` and `smg_cache_aware_match_ratio`.
 Under a spec of your own, `smg_worker_selection_total` counts a request under its profile's name, or under `controller` where a controller placed it; [the metrics page](metrics.md#the-selections-policy-label) has the other cases.
-`smg_manual_policy_cache_entries` counts the keys in the session table, where `sessions` rules of any kind pin each routing key to a worker.
 The four `smg_*_policy_branch_total` series and `smg_kv_index_lookup_seconds` are not written under Grand Central.
 [Run Grand Central inside the gateway](run-in-the-gateway.md#what-changes-for-your-metrics) lists all eight families that stop.
+
+`smg_manual_policy_cache_entries` counts the keys in the session table, where `sessions` rules of any kind pin each routing key to a worker.
+`smg_policy_session_table_full_total` counts keyed decisions that a full session table turned away at lookup.
 
 To compare a spec with the built-in policies, read the request series, which keep their names: `smg_router_request_errors_total` and `smg_router_request_duration_seconds`.
 The first token has two series: the gRPC routers write `smg_router_ttft_seconds`, for streamed answers alone, and the HTTP pair route writes `smg_pd_ttft_seconds`.
@@ -117,7 +120,7 @@ The series to watch first:
 | `smg_worker_health_checks_total{worker_type,result}` | The controller's health checks of its workers. |
 
 The two spec series appear once the controller has applied its first spec.
-The controller also serves `smg_policy_faults_total`, `smg_policy_shadow_decisions_total`, `smg_policy_sheds_total`, the admission series and `smg_policy_hosts`, the count of gateways that its frames stated last.
+The controller also serves `smg_policy_faults_total`, `smg_policy_shadow_decisions_total`, `smg_policy_sheds_total`, `smg_policy_session_table_full_total`, the admission series and `smg_policy_hosts`, the count of gateways that its frames stated last.
 Only the leader checks its workers' health, so sum `smg_worker_health_checks_total` over every controller.
 [The metrics page](metrics.md#the-services-metrics) has every series of the controller, with its label values.
 

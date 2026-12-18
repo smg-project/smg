@@ -1003,7 +1003,7 @@ fn gateway_token_rate_limit_metric_and_sliding_window_catch_excess() {
 async fn check_reads_controller_metrics_for_rate_limit_and_at_rest_rules() {
     use std::path::PathBuf;
 
-    use crate::bed::tests::{bed_of, metrics_of, serving, with_admin, with_controller, writing};
+    use crate::bed::tests::{bed_of, idle_admin, metrics_of, with_admin, with_controller, writing};
 
     let http_page = |body: &'static str| {
         writing(move |_| {
@@ -1015,7 +1015,7 @@ async fn check_reads_controller_metrics_for_rate_limit_and_at_rest_rules() {
         })
     };
     let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
-    let admin = serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 3 }] }));
+    let admin = idle_admin("http:7001", 3);
     with_admin(&mut bed, "a", &admin, "http:7001");
     let gw_body = concat!(
         "smg_worker_requests_active{worker=\"http://127.0.0.1:7001\"} 0\n",
@@ -1155,7 +1155,7 @@ fn non_finite_rate_limit_samples_are_findings() {
 async fn at_rest_controller_scrape_error_names_the_controller() {
     use std::path::PathBuf;
 
-    use crate::bed::tests::{bed_of, metrics_of, serving, with_admin, with_controller, writing};
+    use crate::bed::tests::{bed_of, idle_admin, metrics_of, with_admin, with_controller, writing};
 
     let http_answer = |status: &'static str, body: &'static str| {
         writing(move |_| {
@@ -1167,7 +1167,7 @@ async fn at_rest_controller_scrape_error_names_the_controller() {
         })
     };
     let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
-    let admin = serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 1 }] }));
+    let admin = idle_admin("http:7001", 1);
     with_admin(&mut bed, "a", &admin, "http:7001");
     let gw_body = concat!(
         "smg_worker_requests_active{worker=\"http://127.0.0.1:7001\"} 0\n",

@@ -627,7 +627,7 @@ It reads its parameters there, and it can ask three things more.
 - A factory of any of the three `_with` calls can call `build.dispatch_credit()`.
   The tally holds the host's sends to each row that still count, as the rules below say.
 
-- A profile may set `sent_ttl_ms` or `sent_report_delay_ms` only where one of its stages asks for the tally.
+- A profile may set `sent_ttl_ms` or `sent_report_delay_ms` only where one of its stages or a bound admission load limit reads the tally.
   Otherwise the validator refuses the field.
 
 - The stage reads a row's `CreditedDispatches { requests, tokens, unsized_requests, estimated_tokens }` with `read`.
