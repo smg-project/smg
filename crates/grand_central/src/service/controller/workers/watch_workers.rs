@@ -29,12 +29,12 @@
 //! held until the applier lands it ([`Log::behind`]). It is told to start
 //! again where the log cannot come to that place.
 //!
-//! A leader holds a watcher too, in one case: its replica took its first
-//! lead over a store with no row, and the list it leads is unproven
-//! ([`MemoryStore::lead_taken`]). A watcher that resumes there from a place
-//! of another history followed another run. It holds a list that was
-//! proven, and keeps it while its stream stands open and silent. It is told
-//! to start again once this list is proven: a row stands, none reads
+//! A leader holds a watcher too, when its list is unproven: its replica took
+//! its first lead over a store with no row, or took over unsynced even over
+//! rows it already holds ([`MemoryStore::lead_taken`]). A watcher that resumes
+//! there from a place of another history followed another run. It holds a list
+//! that was proven, and keeps it while its stream stands open and silent. It is
+//! told to start again once this list is proven: a row stands, none reads
 //! pending, and no row and no status was written for [`SETTLE`]. The leader
 //! looks from its first take, watched or not: a watcher that resumes
 //! behind the proof is told to start again at once. The word's
@@ -283,11 +283,20 @@ impl Feed {
                     if seen.replace(epoch) != Some(epoch) {
                         timer.reset();
                     }
+                } else {
+                    seen = None;
+                    looks = Looks::default();
                 }
                 tokio::select! {
                     biased;
-                    _ = timer.tick(), if unproven => looks.look(&store, now()),
-                    word = role.changed(), if told => told = word.is_ok(),
+                    _ = timer.tick(), if unproven => looks.look(&store, now),
+                    word = role.changed(), if told => {
+                        told = word.is_ok();
+                        if told && role.borrow().is_none() {
+                            seen = None;
+                            looks = Looks::default();
+                        }
+                    }
                     () = landed.notified() => {
                         moved.send_replace(());
                     }
@@ -477,11 +486,14 @@ impl Looks {
         }
     }
 
-    /// One look at the list of `store` at `now`: the word turns to proven
-    /// where the rows are settled.
-    fn look(&mut self, store: &MemoryStore, now: Instant) {
-        if self.settled(store.list_proof(), now) {
-            Self::turn(store, true);
+    /// One look at the list of `store`: the word turns to proven where the rows
+    /// are settled at the same recovery epoch. Samples `now` after reading the
+    /// proof so any lock wait ahead of `lead_opened` is not credited toward [`SETTLE`].
+    fn look(&mut self, store: &MemoryStore, now: impl FnOnce() -> Instant) {
+        let proof = store.list_proof();
+        let at = now();
+        if self.settled(proof, at) && proof.is_some_and(|epoch| store.list_proven_at(epoch)) {
+            Self::log_proven(true);
         }
     }
 
@@ -489,15 +501,13 @@ impl Looks {
     /// makes whatever woke it: an unproven word whose bound has passed
     /// turns to proven.
     fn bound(store: &MemoryStore, now: Instant) {
-        if store.list_owes_a_look() && !store.list_unproven(now) {
-            Self::turn(store, false);
+        if store.list_bound_passed(now) {
+            Self::log_proven(false);
         }
     }
 
-    /// Turns the word of `store` to proven. One line says the turn, and
-    /// which of the two made it: the rows settled, or the bound passed.
-    fn turn(store: &MemoryStore, settled: bool) {
-        store.list_proven();
+    /// Logs the turn, and which of the two made it: the rows settled, or the bound passed.
+    fn log_proven(settled: bool) {
         info!(
             settled,
             "the list of workers is proven: a held watch is told to start again"
