@@ -7,12 +7,14 @@ use crate::document::spec::{
 };
 
 /// The digest copies none of the document: what it hashes is, byte for
-/// byte, the JSON the document itself writes under a zeroed line. Held
-/// for every preset, under a line and under none, for a document that
-/// writes every field the schema names and for one that writes the
-/// least: a field left out where it is the default is left out of both.
-/// None of these lists runtimes: the next case holds the one key that
-/// such a document is hashed under by another name.
+/// byte, the JSON the document itself writes under a zeroed line, except
+/// that `view` is omitted from the digest only at the v1 baseline
+/// (`max_block_hashes: 256` with all other fields default) rather than
+/// at the current default (`4_096`). Held for every preset, under a line
+/// and under none, for a document that writes every field the schema
+/// names and for one that writes the least. None of these lists runtimes:
+/// the next case holds the key that such a document is hashed under by
+/// another name.
 #[test]
 fn a_digest_hashes_what_the_document_itself_writes_under_a_zeroed_line() {
     let base = PolicySpec::preset("least_load").expect("a preset");
@@ -72,13 +74,57 @@ fn a_digest_hashes_what_the_document_itself_writes_under_a_zeroed_line() {
     }
     for document in documents {
         let borrowed = serde_json::to_string(&document.lineless()).expect("serializes");
+        let default_view = document.view == ViewSpec::default();
         let owned = serde_json::to_string(&PolicySpec {
             generation: 0,
             ..document
         })
         .expect("serializes");
-        assert_eq!(borrowed, owned);
+        let expected = if default_view {
+            owned.replacen(
+                r#""generation":0,"#,
+                r#""generation":0,"view":{"headers":[],"boundaries":[],"max_block_hashes":4096},"#,
+                1,
+            )
+        } else {
+            owned
+        };
+        assert_eq!(borrowed, expected);
     }
+}
+
+/// Canonical view omission uses the frozen v1 baseline (`max_block_hashes: 256`
+/// with all other view fields default) so an explicit 256 keeps its pre-upgrade
+/// omitted-view digest while 4,096 hashes explicitly and matches an omitted view.
+#[test]
+fn canonical_view_omission_uses_the_v1_256_baseline() {
+    let omitted = doc(r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"best"}}}"#);
+    let explicit_4096 = doc(
+        r#"{"apiVersion":"smg.policy/v1","view":{"max_block_hashes":4096},"profiles":{"p":{"pick":"best"}}}"#,
+    );
+    let explicit_256 = doc(
+        r#"{"apiVersion":"smg.policy/v1","view":{"max_block_hashes":256},"profiles":{"p":{"pick":"best"}}}"#,
+    );
+    let omitted_json = serde_json::to_string(&omitted.lineless()).expect("serializes");
+    let explicit_4096_json = serde_json::to_string(&explicit_4096.lineless()).expect("serializes");
+    let explicit_256_json = serde_json::to_string(&explicit_256.lineless()).expect("serializes");
+    assert_eq!(omitted_json, explicit_4096_json);
+    assert!(
+        omitted_json.contains(r#""max_block_hashes":4096"#),
+        "{omitted_json}"
+    );
+    assert!(
+        !explicit_256_json.contains(r#""view":"#),
+        "v1 baseline view stays omitted: {explicit_256_json}"
+    );
+    assert_eq!(
+        omitted.digest().expect("a digest"),
+        explicit_4096.digest().expect("a digest")
+    );
+    assert_ne!(
+        explicit_256.digest().expect("a digest"),
+        explicit_4096.digest().expect("a digest")
+    );
 }
 
 /// The priority table is a word of the document: a change of it alone is

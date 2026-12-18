@@ -243,8 +243,8 @@ It reads record A through two small traits that the host implements over its own
 For what it sent itself it keeps a record of its own: a hash table behind one lock for each model (`tracking/prefix_predictor.rs`), not a tree.
 That record has three faults, each seen on a cluster (section 13.3):
 
-1. It holds at most the first 4,096 blocks of a prompt (65,536 tokens by default).
-   A match needs a 0.3 share of the prompt, so past 218,453 tokens a prompt stops matching.
+1. It holds at most the first `view.max_block_hashes` blocks of a prompt: 4,096 by default, 65,536 tokens at 16 tokens a block.
+   A match needs a 0.3 share of the prompt, so past 218,453 tokens a prompt stops matching (the cluster saw this at the earlier default of 256 blocks, past 13,653 tokens).
 
 2. Its write waits for no lock.
    On the cluster a write that met the lock held was lost, so writes were lost when many requests arrived at once.
