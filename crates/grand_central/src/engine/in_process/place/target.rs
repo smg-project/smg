@@ -28,7 +28,7 @@ use std::{cell::Cell, convert::Infallible, iter, slice, sync::Arc};
 
 use smg_worker::identity::basic::Worker;
 
-use super::{admitted, hold_to_rule, Call, Made, PlaceRequest, Unplaced};
+use super::{super::request::shown, admitted, hold_to_rule, Call, Made, PlaceRequest, Unplaced};
 #[cfg(feature = "controller")]
 use crate::engine::decision::{Decision, Shed};
 use crate::{
@@ -358,16 +358,21 @@ fn number_on(
     list: LentList<'_>,
 ) -> Result<Option<Option<u32>>, DecisionRefused> {
     let spec = &engine.document.spec;
-    if let Some(takers) = engine.members_of(list).single_takers(spec, request.model) {
-        let mut absent = 0_u64;
-        let Some((at, ..)) =
-            engine.caught(|| Ok(request.match_single(spec, takers, &mut absent)))?
-        else {
-            return Ok(None);
-        };
-        return named_under(spec, at, request, |c| taken_ahead(engine, request, c));
+    let matched = engine.caught(|| {
+        let takers = engine.members_of(list).single_takers(spec, request.model);
+        Ok(takers.map(|takers| {
+            let headers = takers
+                .reads_headers()
+                .then(|| shown(spec, request.headers, |_| None));
+            let slice = headers.as_ref().map_or(&[][..], |h| h.as_slice());
+            request.match_single(spec, takers, slice).0
+        }))
+    })?;
+    match matched {
+        Some(Some((at, ..))) => named_under(spec, at, request, |c| taken_ahead(engine, request, c)),
+        Some(None) => Ok(None),
+        None => Ok(number(engine, request)?.map(|(named, _)| named)),
     }
-    Ok(number(engine, request)?.map(|(named, _)| named))
 }
 
 /// Whether `canary`, the canary of the binding that takes `request`, takes it

@@ -203,7 +203,7 @@ pub(super) fn alone_by(
 }
 
 /// Short path for a plain single request when bindings match on request facts.
-/// Matches the binding directly from `made` without constructing `ShownHeaders`.
+/// Snapshots view headers into `made.headers` once when bindings read headers.
 #[inline(never)]
 pub(super) fn alone_by_request(
     own: Loaded<'_, '_>,
@@ -218,23 +218,22 @@ pub(super) fn alone_by_request(
     let Some(takers) = members.single_takers(spec, made.model()) else {
         return (None, None);
     };
-    let mut absent = 0_u64;
-    let Some((at, word, sole)) = made.request.match_single(spec, takers, &mut absent) else {
-        return (None, Some(takers.past()));
-    };
-    let lent = Some(at as usize);
-    let Some((profile, asks)) = word else {
-        return (None, lent);
+    let headers = takers.reads_headers().then(|| made.shown_unkeyed(spec));
+    let (matched, lent) = made
+        .request
+        .match_single(spec, takers, headers.unwrap_or(&[]));
+    let Some((at, Some((profile, asks)))) = matched else {
+        return (None, Some(lent));
     };
     let eligible = |state: RoutingState| state.eligible();
     let pos = match asks {
         AloneAsks::Nothing | AloneAsks::SessionKeyByPicker
-            if asks == AloneAsks::Nothing || !made.states_key_at(spec, at, sole, absent, false) =>
+            if asks == AloneAsks::Nothing || !made.states_key_at(spec, at, headers, false) =>
         {
             own.pick_ahead_bounded(profile, members, eligible)
         }
         AloneAsks::SessionKey | AloneAsks::RingKey
-            if !made.states_key_at(spec, at, sole, absent, asks == AloneAsks::RingKey) =>
+            if !made.states_key_at(spec, at, headers, asks == AloneAsks::RingKey) =>
         {
             own.pick_assigned(members, eligible)
         }
@@ -247,7 +246,7 @@ pub(super) fn alone_by_request(
             profile: profile.0,
             generation: spec.generation(),
         });
-    (pick, lent)
+    (pick, Some(lent))
 }
 
 impl PoolMembers {

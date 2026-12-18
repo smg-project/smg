@@ -740,14 +740,6 @@ impl AppliedSpec {
         self.view_headers.iter().map(|(name, kept)| (&**name, kept))
     }
 
-    #[cfg(feature = "in-process")]
-    #[inline]
-    pub(crate) fn view_header_at(&self, at: u8) -> Option<(&str, &KeptName)> {
-        self.view_headers
-            .get(usize::from(at))
-            .map(|(name, kept)| (&**name, kept))
-    }
-
     /// True if no binding's sources strip a lineage suffix ([`KeySources::derive`]).
     /// A plain header key then gives the full header text, so placement can reuse it
     /// for a stage without reading the header twice.

@@ -357,15 +357,6 @@ impl KeySources {
         named.filter(|name| !is_issued(name))
     }
 
-    /// The single non-client header source when no other session source exists.
-    #[cfg(feature = "in-process")]
-    pub(crate) fn sole_session_header(&self) -> Option<&str> {
-        let mut session = self.sources.iter().filter(|source| !source.client);
-        let first = session.next()?;
-        session.next().is_none().then_some(first)?;
-        first.header.filter(|name| !is_issued(name))
-    }
-
     /// If true, the host must keep the body readable for the request ID.
     pub fn reads_rid(&self) -> bool {
         self.sources.iter().any(|source| source.header.is_none())

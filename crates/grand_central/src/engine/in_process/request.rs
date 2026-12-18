@@ -97,6 +97,36 @@ impl<'a> SourceRead<'a> for ByKeptName<'a> {
     }
 }
 
+/// Reads view headers from a `ShownHeaders` snapshot, falling back to `ByKeptName` for others.
+pub(super) struct ShownRead<'r, 'a>(
+    pub(super) &'r AppliedSpec,
+    pub(super) Option<&'r [Header<'a>]>,
+    pub(super) ByKeptName<'a>,
+);
+
+impl<'a> ShownRead<'_, 'a> {
+    #[inline]
+    fn shown(&self, name: &str) -> Option<Option<&'a [u8]>> {
+        let shown = self.1?;
+        let at = self.0.view_headers().position(|n| n == name)?;
+        let found = shown.iter().find(|h| usize::from(h.name) == at);
+        Some(found.map(|h| h.value.as_bytes()))
+    }
+}
+
+impl<'a> SourceRead<'a> for ShownRead<'_, 'a> {
+    #[inline]
+    fn by_name(&self, name: &str) -> Option<&'a [u8]> {
+        self.shown(name).unwrap_or_else(|| self.2.by_name(name))
+    }
+
+    #[inline]
+    fn by_parsed(&self, name: &http::HeaderName) -> Option<&'a [u8]> {
+        self.shown(name.as_str())
+            .unwrap_or_else(|| self.2.by_parsed(name))
+    }
+}
+
 /// A view lists real headers only, so it needs no issued-id lookup.
 impl<'a> SourceRead<'a> for &'a dyn HeaderRead {
     fn by_name(&self, name: &str) -> Option<&'a [u8]> {
@@ -606,24 +636,15 @@ impl PlaceRequest<'_> {
         &self,
         spec: &AppliedSpec,
         takers: &SingleTakers,
-        absent: &mut u64,
-    ) -> Option<MatchedTaker> {
-        takers.find(
-            || {
-                tokens_or_text(
-                    prompt_tokens_of(self.prompt.tokens),
-                    prompt_bytes_of(self.prompt.tokens, self.prompt.text),
-                )
-            },
-            || {
-                spec.engine()
-                    .cut_band(tenant_of(self), self.stated_band(spec))
-            },
-            || tenant_of(self),
-            |at| spec.view_header_at(at),
-            &self.headers,
-            absent,
-        )
+        headers: &[Header<'_>],
+    ) -> (Option<MatchedTaker>, usize) {
+        let (tokens, text) = (self.prompt.tokens, self.prompt.text);
+        let size = || tokens_or_text(prompt_tokens_of(tokens), prompt_bytes_of(tokens, text));
+        let band = || {
+            spec.engine()
+                .cut_band(tenant_of(self), self.stated_band(spec))
+        };
+        takers.find(size, band, || tenant_of(self), headers)
     }
 }
 

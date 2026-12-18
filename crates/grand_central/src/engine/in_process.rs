@@ -580,9 +580,11 @@ impl PoolMembers {
 
     #[inline]
     fn single_takers(&self, spec: &AppliedSpec, model: &str) -> Option<&SingleTakers> {
-        self.alone_and_kept(spec, model)
-            .1
-            .and_then(|kept| kept.5.as_ref())
+        let kept = self
+            .alone
+            .get()
+            .unwrap_or_else(|| self.alone_keep(spec, model));
+        (*kept.0 == *model).then_some(kept.5.as_ref()).flatten()
     }
 
     /// When request facts select the binding after a miss, use only the matching model's cached
@@ -663,25 +665,10 @@ impl PoolMembers {
             let takers = engine.takers_of(model, Phase::Single);
             let direct = at
                 .is_none()
-                .then(|| {
-                    engine.single_takers_of(model, |binding| {
-                        let sources = spec.key_sources_at(binding);
-                        let sole = sources
-                            .and_then(|sources| sources.sole_session_header())
-                            .and_then(|h| spec.view_headers().position(|n| n == h))
-                            .and_then(|pos| u8::try_from(pos).ok());
-                        (sources.is_some(), sole)
-                    })
-                })
+                .then(|| engine.single_takers_of(model, |b| spec.key_sources_at(b).is_some()))
                 .flatten();
-            (
-                model.into(),
-                word,
-                at,
-                ModelFingerprint::of(model),
-                takers,
-                direct,
-            )
+            let fp = ModelFingerprint::of(model);
+            (model.into(), word, at, fp, takers, direct)
         })
     }
 
@@ -2693,13 +2680,14 @@ impl Loaded<'_, '_> {
                         }
                         None
                     }
-                    single::Ahead::Made if late.is_some() && self.document.matches_requests => late
-                        .and_then(|made| {
+                    single::Ahead::Made if self.document.matches_requests => {
+                        late.and_then(|made| {
                             let (pick, matched) =
                                 single::alone_by_request(self, made, plain, members);
                             lent_at = matched;
                             pick.map(|pick| (pick, members, plain))
-                        }),
+                        })
+                    }
                     single::Ahead::Made => None,
                 }
             }

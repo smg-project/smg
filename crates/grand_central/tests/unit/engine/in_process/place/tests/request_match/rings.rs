@@ -1160,7 +1160,7 @@ fn header_matched_sampled_sessions_and_mixed_target_specs_use_direct_takers() {
     let sessions_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"headers":["x-tier","x-talk"]},
         "profiles":{
-          "gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"passthrough"},
+          "gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"},
           "base":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
         "sessions":{"sticky":{"sticky_header":"x-talk"}},
         "bindings":[
@@ -1176,15 +1176,26 @@ fn header_matched_sampled_sessions_and_mixed_target_specs_use_direct_takers() {
         ))
         .expect("unkeyed base");
     assert_eq!(unkeyed_base.profile, "base");
-    let unkeyed_gold = sessions_engine
+    let unkeyed_first = sessions_engine
         .place(&PlaceRequest {
             headers: &gold,
             ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
         })
-        .expect("unkeyed gold");
-    assert_eq!(unkeyed_gold.profile, "gold");
+        .expect("unkeyed gold 1");
+    assert_eq!(unkeyed_first.profile, "gold");
+    let unkeyed_rotated = (0..3).any(|_| {
+        let next = sessions_engine
+            .place(&PlaceRequest {
+                headers: &gold,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            })
+            .expect("unkeyed gold rotates");
+        assert_eq!(next.profile, "gold");
+        next.id() != unkeyed_first.id()
+    });
+    assert!(unkeyed_rotated, "unkeyed round-robin gold requests rotate");
     let keyed_gold = [("x-tier", "gold"), ("x-talk", "sess-1")];
-    let pinned = sessions_engine
+    let mut pinned = sessions_engine
         .place(&PlaceRequest {
             headers: &keyed_gold,
             ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
@@ -1194,14 +1205,16 @@ fn header_matched_sampled_sessions_and_mixed_target_specs_use_direct_takers() {
         (pinned.profile, pinned.routing_key),
         ("gold", Some("sess-1"))
     );
+    pinned.sent(Side::Single);
     for _ in 0..4 {
-        let again = sessions_engine
+        let mut again = sessions_engine
             .place(&PlaceRequest {
                 headers: &keyed_gold,
                 ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
             })
             .expect("pinned again");
         assert_eq!(again.id(), pinned.id());
+        again.sent(Side::Single);
     }
 
     let mixed_target = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -1279,4 +1292,284 @@ fn header_matched_sampled_sessions_and_mixed_target_specs_use_direct_takers() {
     });
     assert!(Arc::ptr_eq(&past_bound.worker, &wide[bound]));
     assert!(written > 0);
+}
+
+/// Sampled and unfiltered header-matched fallbacks preserve the initial header snapshot across
+/// matching, key derivation, and whole-decision binding lending.
+#[test]
+fn sampled_header_matched_fallback_keeps_single_header_snapshot() {
+    let sampled_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "explain":{"sample":1},
+        "view":{"headers":["x-tier"]},
+        "profiles":{
+          "gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"passthrough"},
+          "base":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"gold"},
+          {"match":{"model":"*"},"profile":"base"}]}"#;
+    let sampled_doc: PolicySpec = serde_json::from_str(sampled_spec).expect("valid spec");
+    let sampled_engine = hosted(engine_of(&sampled_doc));
+
+    let bound = DRAW_BOUND as usize;
+    let list = pool(16);
+    for w in &list[..bound] {
+        w.set_overloaded(true);
+    }
+    let members = PublishedList::new(Arc::clone(&list));
+    let flip_gold = FlipHeader {
+        first: Some(b"gold"),
+        second: None,
+        reads: Cell::new(0),
+    };
+    let placed = sampled_engine
+        .place(&PlaceRequest {
+            headers: &flip_gold,
+            request_id: Some("flip-gold"),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        })
+        .expect("fallback stays on gold under original header snapshot");
+    assert_eq!(placed.profile, "gold");
+    assert!(Arc::ptr_eq(&placed.worker, &list[bound]));
+    assert_eq!(flip_gold.reads.get(), 1);
+    assert_eq!(
+        sampled_engine
+            .explained(b"flip-gold")
+            .expect("sampled")
+            .binding,
+        Some(0)
+    );
+
+    for w in list.iter() {
+        w.set_overloaded(true);
+    }
+    let flip_base = FlipHeader {
+        first: None,
+        second: Some(b"gold"),
+        reads: Cell::new(0),
+    };
+    let placed_base = sampled_engine
+        .place(&PlaceRequest {
+            headers: &flip_base,
+            request_id: Some("flip-base"),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        })
+        .expect("fallback stays on base under empty snapshot");
+    assert_eq!(placed_base.profile, "base");
+    assert_eq!(flip_base.reads.get(), 1);
+    assert_eq!(
+        sampled_engine
+            .explained(b"flip-base")
+            .expect("sampled")
+            .binding,
+        Some(1)
+    );
+
+    // An unfiltered header-matched ring binding (`word == None`) also reuses the snapshot for keys.
+    let mut ring_doc = PolicySpec::preset("consistent_hashing").expect("preset");
+    ring_doc.generation = 1;
+    ring_doc.view.headers.push(MANUAL_SESSION_HEADER.to_owned());
+    let mut unfiltered = ring_doc.profiles["consistent_hashing"].clone();
+    unfiltered
+        .filter
+        .retain(|name| name.name() != "not-overloaded");
+    ring_doc.profiles.insert("session".to_owned(), unfiltered);
+    let mut keyed = ring_doc.bindings[0].clone();
+    keyed.profile = Some("session".into());
+    keyed.matcher.header =
+        serde_json::from_str(&format!(r#"{{"name":"{MANUAL_SESSION_HEADER}"}}"#))
+            .expect("header match");
+    ring_doc.bindings.insert(0, keyed);
+    let ring_engine = hosted(engine_of(&ring_doc));
+    let healthy = pool(4);
+    let healthy_members = PublishedList::new(Arc::clone(&healthy));
+    struct NamedFlip {
+        name: &'static str,
+        first: Option<&'static [u8]>,
+        second: Option<&'static [u8]>,
+        reads: Cell<u32>,
+    }
+    impl HeaderRead for NamedFlip {
+        fn header(&self, name: &str) -> Option<&[u8]> {
+            if name != self.name {
+                return None;
+            }
+            let n = self.reads.get();
+            self.reads.set(n + 1);
+            if n == 0 {
+                self.first
+            } else {
+                self.second
+            }
+        }
+    }
+    let flip_key = NamedFlip {
+        name: MANUAL_SESSION_HEADER,
+        first: Some(b"conv-1"),
+        second: None,
+        reads: Cell::new(0),
+    };
+    let ring_placed = ring_engine
+        .place(&PlaceRequest {
+            headers: &flip_key,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(healthy_members.lent()))
+        })
+        .expect("unfiltered header binding keeps key from initial snapshot");
+    assert_eq!(
+        (ring_placed.profile, ring_placed.routing_key),
+        ("session", Some("conv-1"))
+    );
+    assert_eq!(flip_key.reads.get(), 1);
+}
+
+/// Under `SingleFirst::Key`, an unmatched header-matched model gets the full first-decision budget
+/// while retries retain `key_ahead`'s start time, and a `Nothing`-word miss does not repick.
+#[test]
+fn header_matched_session_first_decision_keeps_full_budget() {
+    use crate::engine::in_process::lists::ListCell;
+
+    #[derive(Debug)]
+    struct CountingPicker {
+        alone_calls: Arc<AtomicU32>,
+        decisions: Arc<AtomicU32>,
+        fail_after_pick: Option<Arc<[Arc<dyn Worker>]>>,
+    }
+
+    impl Lifecycle for CountingPicker {}
+
+    impl Picker for CountingPicker {
+        fn name(&self) -> &'static str {
+            "counting"
+        }
+
+        fn refuses_by_reports(&self) -> bool {
+            false
+        }
+
+        fn picks_alone(&self) -> bool {
+            true
+        }
+
+        fn pick_alone(
+            &self,
+            pool: &PoolWord<'_>,
+            keep: &mut dyn FnMut(usize) -> bool,
+        ) -> Option<usize> {
+            self.alone_calls.fetch_add(1, atomic::Ordering::Relaxed);
+            (0..pool.rows).find(|&place| keep(place))
+        }
+
+        fn pick(
+            &self,
+            _: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            _: &[f32],
+            _: TieBand,
+            out: &mut Targets,
+        ) {
+            self.decisions.fetch_add(1, atomic::Ordering::Relaxed);
+            push_drawn(candidates, kept, out);
+            if let Some(workers) = &self.fail_after_pick {
+                for worker in workers.iter() {
+                    worker.set_status(WorkerStatus::NotReady);
+                }
+            }
+        }
+    }
+
+    let make_engine = |list: Option<Arc<[Arc<dyn Worker>]>>| {
+        let alone_calls = Arc::new(AtomicU32::new(0));
+        let decisions = Arc::new(AtomicU32::new(0));
+        let alone_ref = Arc::clone(&alone_calls);
+        let dec_ref = Arc::clone(&decisions);
+        let mut catalog = StageRegistry::builtin();
+        catalog
+            .picker("counting", move || {
+                Box::new(CountingPicker {
+                    alone_calls: Arc::clone(&alone_ref),
+                    decisions: Arc::clone(&dec_ref),
+                    fail_after_pick: list.clone(),
+                })
+            })
+            .expect("free picker name");
+        let spec_json = r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{"headers":["x-tier","x-talk"]},
+            "profiles":{
+              "gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"counting"},
+              "base":{"filter":["healthy","not-overloaded","not-tried"],"pick":"counting"}},
+            "sessions":{"sticky":{"sticky_header":"x-talk"}},
+            "bindings":[
+              {"match":{"model":"plain-model"},"profile":"base"},
+              {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"gold","sessions":"sticky"},
+              {"match":{"model":"*"},"profile":"base","sessions":"sticky"}]}"#;
+        let doc: PolicySpec = serde_json::from_str(spec_json).expect("valid spec");
+        let applied = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validates");
+        (hosted(InProcess::new(applied)), alone_calls, decisions)
+    };
+
+    // Fresh 256-worker list fill exceeds a 1 us budget; first decision must still run with full
+    // budget instead of shedding Deadline before the decision.
+    let big = pool(256);
+    let (engine, _, _) = make_engine(None);
+    assert_eq!(engine.in_force().single_first, SingleFirst::Key);
+    let cell = ListCell::default();
+    let lent = LentList {
+        workers: &big,
+        cell: &cell,
+        facts: None,
+    };
+    let placed = engine
+        .place(&PlaceRequest {
+            headers: &[("x-tier", "gold"), ("x-talk", "sess-budget")],
+            budget_micros: 1,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(lent))
+        })
+        .expect("first decision gets full budget despite list fill time");
+    assert_eq!(
+        (placed.profile, placed.routing_key),
+        ("gold", Some("sess-budget"))
+    );
+
+    // Retry after an unsendable first decision still deducts elapsed time from `key_ahead`'s start.
+    let retry_list = pool(256);
+    let (retry_engine, _, retry_decisions) = make_engine(Some(Arc::clone(&retry_list)));
+    let retry_cell = ListCell::default();
+    let retry_lent = LentList {
+        workers: &retry_list,
+        cell: &retry_cell,
+        facts: None,
+    };
+    let err = retry_engine
+        .place(&PlaceRequest {
+            headers: &[("x-tier", "gold"), ("x-talk", "sess-retry")],
+            budget_micros: 1,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(retry_lent))
+        })
+        .expect_err("retry sheds Deadline after first decision misses");
+    assert_eq!(retry_decisions.load(atomic::Ordering::Relaxed), 1);
+    assert_eq!(
+        err,
+        Unplaced::Shed {
+            reason: ShedReason::Deadline,
+            emptied_by: "budget",
+            retry_after_secs: 1,
+            side: None,
+        }
+    );
+
+    // A model whose own binding is `Nothing` (no match) in a `matches_requests` spec does not
+    // run `pick_alone` a second time after a miss in `key_ahead`.
+    let empty_list = pool(4);
+    for w in empty_list.iter() {
+        w.set_overloaded(true);
+    }
+    let (miss_engine, miss_alone, _) = make_engine(None);
+    let miss_members = PublishedList::new(Arc::clone(&empty_list));
+    let _ = miss_engine
+        .place(&PlaceRequest::of(
+            "plain-model",
+            WorkerLists::Single(miss_members.lent()),
+        ))
+        .expect("lifts overload veto");
+    assert_eq!(miss_alone.load(atomic::Ordering::Relaxed), 1);
 }

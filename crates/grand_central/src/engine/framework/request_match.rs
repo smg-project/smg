@@ -42,7 +42,7 @@ use crate::document::spec::{
 };
 use crate::{
     document::spec::Needs,
-    engine::view::{fingerprint, Identity, Phase, RequestFacts},
+    engine::view::{fingerprint, Header, Identity, Phase, RequestFacts},
 };
 
 /// What a binding asks of a request beside its model and its phase: the
@@ -122,8 +122,12 @@ impl HeaderAsked {
     /// among the sorted values: a long list costs a request one search,
     /// wherever the document wrote the value that matches.
     pub(super) fn carried_by(&self, facts: &RequestFacts<'_>) -> bool {
-        let mut carried = facts.headers.iter();
-        let Some(header) = carried.find(|header| header.name == self.at) else {
+        self.carried_in(facts.headers)
+    }
+
+    #[inline]
+    pub(super) fn carried_in(&self, headers: &[Header<'_>]) -> bool {
+        let Some(header) = headers.iter().find(|header| header.name == self.at) else {
             return false;
         };
         let values = &self.values;
@@ -259,53 +263,28 @@ impl RequestMatch {
         Some((sizes, bands))
     }
 
-    /// Evaluates non-estimate fields directly without building `ShownHeaders`,
-    /// recording absent or non-UTF-8 headers as bits in `absent`.
+    /// Evaluates non-estimate fields directly against a view header snapshot and lazy fact readers.
     #[cfg(feature = "in-process")]
     #[inline]
-    pub(super) fn matches_direct<'s, 'r>(
+    pub(super) fn matches_direct<'r>(
         &self,
         prompt_size_of: &impl Fn() -> u32,
         band: &impl Fn() -> i32,
         tenant_of: &impl Fn() -> Identity<'r>,
-        header_at: &impl Fn(u8) -> Option<(&'s str, &'s KeptName)>,
-        read: &impl SourceRead<'r>,
-        absent: &mut u64,
+        headers: &[Header<'_>],
     ) -> bool {
-        let Self {
-            prompt_size,
-            uncached,
-            tenant,
-            priority,
-            header,
-        } = self;
-        debug_assert!(uncached.is_none(), "direct match excludes estimates");
-        if prompt_size.is_some_and(|(lo, hi)| !(lo..=hi).contains(&prompt_size_of()))
-            || priority.is_some_and(|(lo, hi)| !(lo..=hi).contains(&band()))
-            || tenant.as_ref().is_some_and(|t| !t.is(tenant_of()))
+        debug_assert!(self.uncached.is_none(), "direct match excludes estimates");
+        if self
+            .prompt_size
+            .is_some_and(|(lo, hi)| !(lo..=hi).contains(&prompt_size_of()))
+            || self
+                .priority
+                .is_some_and(|(lo, hi)| !(lo..=hi).contains(&band()))
+            || self.tenant.as_ref().is_some_and(|t| !t.is(tenant_of()))
         {
             return false;
         }
-        let Some(header) = header else {
-            return true;
-        };
-        let Some((name, kept)) = header_at(header.at) else {
-            return false;
-        };
-        let Some(value) = kept
-            .read(name, read)
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        else {
-            if header.at < 64 {
-                *absent |= 1_u64 << header.at;
-            }
-            return false;
-        };
-        header.values.is_empty()
-            || header
-                .values
-                .binary_search_by(|candidate| (**candidate).cmp(value))
-                .is_ok()
+        self.header.as_ref().is_none_or(|h| h.carried_in(headers))
     }
 
     /// What a host feeds a request so that the fields can be asked of it:
@@ -806,9 +785,8 @@ impl Engine {
             if asks.uncached.is_some() {
                 return None;
             }
-            let done = asks.asks_nothing();
             takers.push(kept(at, entry, asks));
-            if done {
+            if asks.asks_nothing() {
                 break;
             }
         }
