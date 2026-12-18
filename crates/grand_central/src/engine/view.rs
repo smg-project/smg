@@ -2026,7 +2026,9 @@ pub struct PoolFacts<'a> {
     /// such a picker finds its rotation by the pool's name, with
     /// [`Self::reach`] in it. In-process only.
     pub word: Option<&'a AtomicU64>,
-    /// O(1) id-to-row map borrowed from the list's prebuilt index.
+    /// Id-to-row index borrowed from the list's prebuilt map. When present with
+    /// length equal to the candidates slice handed beside it, `map[&id] == i`
+    /// iff `candidates[i].id == id`; empty when duplicate ids exist.
     pub(crate) places: Option<&'a FxHashMap<WorkerId, u32>>,
 }
 

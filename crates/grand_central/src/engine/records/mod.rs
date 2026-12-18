@@ -1318,6 +1318,7 @@ impl PoolRecords {
         self.places.of_id(id)
     }
 
+    /// Prebuilt id-to-row index for this list; empty where two rows carry one id.
     pub(crate) fn places_by_id(&self) -> &FxHashMap<WorkerId, u32> {
         self.places.by_id()
     }

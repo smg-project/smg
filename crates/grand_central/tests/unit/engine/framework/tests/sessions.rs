@@ -1480,7 +1480,7 @@ fn place_keyed_indexed(
     target
 }
 
-/// Indexed pin lookup stays O(1) across 8 and 512 workers, including partial kept sets and places.
+/// Indexed pin lookup resolves without scanning `kept_where` at 8 and 512 workers, including partial kept sets and places.
 #[test]
 fn a_pin_lookup_with_a_pool_index_does_not_scan_at_8_or_512_workers() {
     for size in [8u32, 512u32] {
@@ -1494,7 +1494,7 @@ fn a_pin_lookup_with_a_pool_index_does_not_scan_at_8_or_512_workers() {
         assert_eq!(pinned.position, size - 1);
         pool[last].in_flight = 9;
 
-        // All rows kept.
+        // All rows kept (O(1) whole-pool membership path).
         let _ = take_kept_where_tested();
         let hit = decide_keyed_indexed(&engine, &pool, &places, 1, 77, 20, &Constraints::default());
         let pick = hit.pick().expect("pinned pick");
@@ -1502,7 +1502,7 @@ fn a_pin_lookup_with_a_pool_index_does_not_scan_at_8_or_512_workers() {
         assert_eq!(pick.targets.first().map(|t| t.position), Some(size - 1));
         assert_eq!(take_kept_where_tested(), 0, "all kept at {size} workers");
 
-        // Subset kept (one unhealthy row exercises kept_bits).
+        // Subset kept (one unhealthy row exercises binary search over ascending kept).
         pool[0].health.healthy = false;
         let _ = take_kept_where_tested();
         let hit = decide_keyed_indexed(&engine, &pool, &places, 1, 77, 30, &Constraints::default());
@@ -1612,7 +1612,7 @@ fn a_pinned_worker_that_left_the_pool_falls_back_in_o1() {
     assert_eq!(take_kept_where_tested(), 0);
 }
 
-/// Unhealthy pinned workers fail the kept-bit check in O(1) and fall back cleanly.
+/// Unhealthy pinned workers fail the binary-search membership check and fall back cleanly.
 #[test]
 fn an_unhealthy_pinned_worker_falls_back_in_o1() {
     let engine = session_engine(SessionRule {
@@ -1698,7 +1698,7 @@ fn a_pinned_worker_in_a_new_list_generation_is_followed_at_its_new_position() {
     assert_eq!(pick.targets.first().map(|t| t.position), Some(17));
     assert_eq!(take_kept_where_tested(), 0);
 
-    // Partial kept set in generation 2 (row 0 unhealthy): kept_bits still finds row 17 in O(1).
+    // Partial kept set in generation 2 (row 0 unhealthy): binary search still finds row 17 without scanning.
     gen2[0].health.healthy = false;
     let _ = take_kept_where_tested();
     let hit = decide_keyed_indexed(&engine, &gen2, &places2, 2, 93, 30, &Constraints::default());
@@ -1714,10 +1714,10 @@ fn a_pinned_worker_in_a_new_list_generation_is_followed_at_its_new_position() {
     assert_eq!(pick.targets.first().map(|t| t.position), Some(17));
 }
 
-/// Both the lifted kept-key cap check and Claim::Standing resolve in O(1) without scanning.
+/// Both the lifted kept-key cap check, Claim::Standing, and indexed respill with a capped alternate resolve without scanning.
 #[test]
 fn claim_standing_and_kept_cap_check_resolve_in_o1() {
-    // 1) Claim::Standing via renamed pin (line 15047).
+    // 1) Claim::Standing via renamed pin.
     let engine = session_engine(SESSIONS);
     let mut pool: Vec<Candidate> = (0..64).map(|i| candidate(i, 5)).collect();
     pool[60].in_flight = 0;
@@ -1743,7 +1743,7 @@ fn claim_standing_and_kept_cap_check_resolve_in_o1() {
     assert_eq!(pick.targets.first().map(|t| t.position), Some(60));
     assert_eq!(take_kept_where_tested(), 0);
 
-    // 2) KEPT && pins.contains(&first) with inflight_cap != 0 (line 14993).
+    // 2) KEPT && pins.contains(&first) with inflight_cap != 0.
     let mut kept_engine = session_engine_of(
         Profile {
             name: "kept".into(),
@@ -1780,6 +1780,37 @@ fn claim_standing_and_kept_cap_check_resolve_in_o1() {
     let pick = handed.pick().expect("respill on kept pin");
     assert_eq!(pick.session_verdict, SessionVerdict::Respill);
     assert_eq!(pick.targets.first().map(|t| t.position), Some(10));
+    assert_eq!(take_kept_where_tested(), 0);
+
+    // 3) Indexed respill drops a capped alternate directly from `candidates[row]`.
+    let respill_engine = session_engine(SESSIONS);
+    let mut pool: Vec<Candidate> = (0..64).map(|i| candidate(i, 5)).collect();
+    pool[60].in_flight = 0;
+    let places = places_of(&pool);
+    let home = place_keyed_indexed(&respill_engine, &pool, &places, 1, 97, 10);
+    assert_eq!(home.position, 60);
+    pool[60].in_flight = 9;
+    pool[60].session_in_flight = SESSIONS.inflight_cap;
+    pool[10].in_flight = 0;
+    pool[11].in_flight = 1;
+    pool[11].session_in_flight = SESSIONS.inflight_cap;
+    pool[12].in_flight = 2;
+    let _ = take_kept_where_tested();
+    let decision = decide_keyed_indexed(
+        &respill_engine,
+        &pool,
+        &places,
+        1,
+        97,
+        20,
+        &Constraints::default(),
+    );
+    let pick = decision.pick().expect("respill with alternates");
+    assert_eq!(pick.session_verdict, SessionVerdict::Respill);
+    let positions: Vec<u32> = pick.targets.iter().map(|t| t.position).collect();
+    assert_eq!(positions[0], 10);
+    assert!(!positions.contains(&11), "capped alternate must be dropped");
+    assert!(positions.contains(&12), "uncapped alternate stays");
     assert_eq!(take_kept_where_tested(), 0);
 }
 
@@ -1895,4 +1926,337 @@ fn a_full_path_session_pin_lookup_does_not_grow_with_pool_size() {
     let at_512 = measure(512);
     assert_eq!(at_8, 0, "expected no kept_where scan at 8 workers");
     assert_eq!(at_512, 0, "expected no kept_where scan at 512 workers");
+}
+
+/// Narrowed pools resolve pinned rows via binary search over ascending `buf.kept` without scanning.
+#[test]
+fn a_narrowed_pool_resolves_pinned_rows_by_binary_search_without_scanning() {
+    let engine = session_engine(SESSIONS);
+    let mut pool: Vec<Candidate> = (0..512).map(|i| candidate(i, 5)).collect();
+    let places = places_of(&pool);
+
+    // Pin workers at the front (0), middle (252), back (511), and an excluded slot (13).
+    for &(key, pos) in &[(101u64, 0usize), (102, 252), (103, 511), (104, 13)] {
+        pool[pos].in_flight = 0;
+        let placed = place_keyed_indexed(&engine, &pool, &places, 1, key, 10);
+        assert_eq!(placed.position, pos as u32);
+        pool[pos].in_flight = 5;
+    }
+
+    // Narrow via health filter to multiples of 7 plus 511 (75 kept rows of 512).
+    for (i, c) in pool.iter_mut().enumerate() {
+        c.health.healthy = i.is_multiple_of(7) || i == 511;
+    }
+    for &(key, expected) in &[(101u64, 0u32), (102, 252), (103, 511)] {
+        let _ = take_kept_where_tested();
+        let hit =
+            decide_keyed_indexed(&engine, &pool, &places, 1, key, 20, &Constraints::default());
+        let pick = hit.pick().expect("narrowed pinned pick");
+        assert_eq!(pick.session_verdict, SessionVerdict::Pinned);
+        assert_eq!(pick.targets.first().map(|t| t.position), Some(expected));
+        assert_eq!(take_kept_where_tested(), 0);
+    }
+
+    // Filtered-out pin (13) misses binary search and claims a healthy row without scanning.
+    pool[7].in_flight = 0;
+    let _ = take_kept_where_tested();
+    let miss = decide_keyed_indexed(&engine, &pool, &places, 1, 104, 20, &Constraints::default());
+    let pick = miss.pick().expect("fallback pick");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(7));
+    assert_eq!(pick.session_verdict, SessionVerdict::Claimed(pool[7].id));
+    assert_eq!(take_kept_where_tested(), 0);
+
+    // Narrow further via `Constraints::places` (`open_held` / `keep_held` path).
+    let subset = [0u32, 252, 511];
+    let held = Constraints {
+        places: Some(&subset),
+        ..Constraints::default()
+    };
+    for &(key, expected) in &[(101u64, 0u32), (102, 252), (103, 511)] {
+        let _ = take_kept_where_tested();
+        let hit = decide_keyed_indexed(&engine, &pool, &places, 1, key, 30, &held);
+        let pick = hit.pick().expect("held narrowed pinned pick");
+        assert_eq!(pick.session_verdict, SessionVerdict::Pinned);
+        assert_eq!(pick.targets.first().map(|t| t.position), Some(expected));
+        assert_eq!(take_kept_where_tested(), 0);
+    }
+}
+
+/// A narrowing picker that permutes `buf.kept` must not break the `Claim::Standing` lookup.
+#[test]
+fn a_narrowing_picker_reordering_kept_preserves_claim_standing() {
+    let engine = session_engine_of(
+        Profile {
+            name: "count-first".into(),
+            filters: vec![Box::new(Healthy)],
+            scorers: vec![WeightedScorer {
+                scorer: Box::new(LeastRequests),
+                weight: 1.0,
+            }],
+            picker: Box::new(CountFirst),
+        },
+        SESSIONS,
+    );
+    let mut pool: Vec<Candidate> = (0..64).map(|i| candidate(i, 5)).collect();
+    pool[60].in_flight = 0;
+    let places = places_of(&pool);
+    let home = place_keyed_indexed(&engine, &pool, &places, 1, 105, 10);
+    assert_eq!(home.position, 60);
+
+    // Rename `home.id` -> `stands` so initial lookup misses, `place` picks `home.id` again, and
+    // `claim` answers `Claim::Standing(home.id, ..)`.
+    let stands = WorkerId(91_000);
+    engine.on_membership(&Membership::Replaced {
+        old: home.id,
+        new: stands,
+    });
+    engine.pins_follow(home.id, stands);
+
+    // Partial kept set (row 0 unhealthy -> 63 < 64) forces the non-full path; `CountFirst::narrow`
+    // swaps row 60 (`in_flight = 0`) to `kept[0]`, leaving `buf.kept` unsorted before `Claim::Standing`.
+    // `home` at cap triggers `hand_on`/`respill` (which collapses targets to 1) only if `Claim::Standing` finds it.
+    pool[0].health.healthy = false;
+    pool[60].session_in_flight = SESSIONS.inflight_cap;
+    let _ = take_kept_where_tested();
+    let decision =
+        decide_keyed_indexed(&engine, &pool, &places, 1, 105, 20, &Constraints::default());
+    let pick = decision.pick().expect("standing claim after narrow");
+    assert_eq!(pick.session_verdict, SessionVerdict::Pinned);
+    assert_eq!(pick.targets.len(), 1);
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(60));
+    assert_eq!(take_kept_where_tested(), 0);
+}
+
+/// Staged (non-folded) filter passes keep `buf.kept` ascending and resolve pins via the pool index.
+#[test]
+fn a_staged_filter_pass_resolves_session_pins_via_pool_index() {
+    #[derive(Debug)]
+    struct KeepEven;
+    impl Lifecycle for KeepEven {}
+    impl Filter for KeepEven {
+        fn name(&self) -> &'static str {
+            "keep-even"
+        }
+        fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+            c.position.is_multiple_of(2)
+        }
+    }
+
+    let engine = session_engine_of(
+        Profile {
+            name: "staged".into(),
+            filters: vec![Box::new(Healthy), Box::new(KeepEven)],
+            scorers: vec![WeightedScorer {
+                scorer: Box::new(LeastRequests),
+                weight: 1.0,
+            }],
+            picker: Box::new(Best),
+        },
+        SESSIONS,
+    );
+    let mut pool: Vec<Candidate> = (0..64).map(|i| candidate(i, 5)).collect();
+    pool[62].in_flight = 0;
+    let places = places_of(&pool);
+    let pinned = place_keyed_indexed(&engine, &pool, &places, 1, 106, 10);
+    assert_eq!(pinned.position, 62);
+    pool[62].in_flight = 9;
+
+    // 32 of 64 kept through the staged filter pass: resolves via index + binary search.
+    let _ = take_kept_where_tested();
+    let hit = decide_keyed_indexed(&engine, &pool, &places, 1, 106, 20, &Constraints::default());
+    let pick = hit.pick().expect("staged pinned pick");
+    assert_eq!(pick.session_verdict, SessionVerdict::Pinned);
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(62));
+    assert_eq!(take_kept_where_tested(), 0);
+
+    // Unhealthy pinned row misses via binary search and claims another even row without scanning.
+    pool[62].health.healthy = false;
+    pool[4].in_flight = 0;
+    let _ = take_kept_where_tested();
+    let miss = decide_keyed_indexed(&engine, &pool, &places, 1, 106, 30, &Constraints::default());
+    let pick = miss.pick().expect("staged fallback pick");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(4));
+    assert_eq!(pick.session_verdict, SessionVerdict::Claimed(pool[4].id));
+    assert_eq!(take_kept_where_tested(), 0);
+}
+
+/// Paired session passes (both folded and staged) resolve pins through `PairPools::{prefill,decode}_places`.
+#[test]
+fn a_paired_session_pass_resolves_pins_through_side_places_maps() {
+    #[derive(Debug)]
+    struct KeepAllCustom;
+    impl Lifecycle for KeepAllCustom {}
+    impl Filter for KeepAllCustom {
+        fn name(&self) -> &'static str {
+            "keep-all-custom"
+        }
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            true
+        }
+    }
+
+    let make_side = |first_id: u64| -> Vec<Candidate> {
+        let mut rows = classed_rows(&vec![1; 64]);
+        for row in &mut rows {
+            row.id = WorkerId(first_id + u64::from(row.position));
+            row.in_flight = 5;
+        }
+        rows
+    };
+
+    for staged in [false, true] {
+        let mut filters: Vec<Box<dyn Filter>> = vec![Box::new(Healthy)];
+        if staged {
+            filters.push(Box::new(KeepAllCustom));
+        }
+        let profile = Profile {
+            name: if staged { "pair-staged" } else { "pair-folded" }.into(),
+            filters,
+            scorers: vec![WeightedScorer {
+                scorer: Box::new(LeastRequests),
+                weight: 1.0,
+            }],
+            picker: Box::new(Best),
+        };
+        let rule = SessionRule {
+            assignment: Assignment::Delegate,
+            inflight_cap: 0,
+            ..SESSIONS
+        };
+        let binding = Binding {
+            decode_profile: Some(0),
+            sessions: Some(rule),
+            ..pair_binding()
+        };
+        let engine = Engine::new(vec![profile], vec![binding], 1, Needs::default());
+
+        let mut prefills = make_side(1_000);
+        let mut decodes = make_side(2_000);
+        prefills[60].in_flight = 0;
+        decodes[58].in_flight = 0;
+        let prefill_places = places_of(&prefills);
+        let decode_places = places_of(&decodes);
+
+        let facts = RequestFacts {
+            session_key: Identity::hashed(107),
+            now_micros: 10,
+            ..request(7)
+        };
+        let mut scratch = Scratch::new();
+        let pools = PairPools {
+            prefills: &prefills,
+            decodes: &decodes,
+            prefill_places: Some(&prefill_places),
+            decode_places: Some(&decode_places),
+            ..PairPools::default()
+        };
+        let first = engine.decide_pair(
+            &facts,
+            &PoolFacts::default(),
+            pools,
+            &Constraints::default(),
+            &Constraints::default(),
+            &mut scratch,
+        );
+        let pick = first.pick().expect("initial pair pick");
+        let target = *pick.targets.first().expect("prefill target");
+        let pair = target.pair.expect("decode target");
+        assert_eq!((target.position, pair.decode_position), (60, 58));
+
+        let prefill_lease = Lease {
+            session: RequestFacts {
+                phase: Phase::Prefill,
+                ..facts
+            }
+            .session(),
+            session_verdict: pick.session_verdict,
+            ..Lease::default()
+        };
+        engine.on_dispatched(
+            &prefill_lease,
+            &Target {
+                pair: None,
+                ..target
+            },
+            Side::Prefill,
+            0,
+        );
+        let decode_lease = Lease {
+            session: RequestFacts {
+                phase: Phase::Decode,
+                ..facts
+            }
+            .session(),
+            session_verdict: pair.decode_verdict.on(pair.decode_id),
+            ..Lease::default()
+        };
+        engine.on_dispatched(
+            &decode_lease,
+            &Target {
+                position: pair.decode_position,
+                id: pair.decode_id,
+                dp_rank: pair.decode_dp_rank,
+                pair: None,
+            },
+            Side::Decode,
+            0,
+        );
+
+        prefills[60].in_flight = 9;
+        decodes[58].in_flight = 9;
+
+        // 1) Full sides: O(1) whole-pool membership.
+        let _ = take_kept_where_tested();
+        let pools = PairPools {
+            prefills: &prefills,
+            decodes: &decodes,
+            prefill_places: Some(&prefill_places),
+            decode_places: Some(&decode_places),
+            ..PairPools::default()
+        };
+        let hit = engine.decide_pair(
+            &facts,
+            &PoolFacts::default(),
+            pools,
+            &Constraints::default(),
+            &Constraints::default(),
+            &mut scratch,
+        );
+        let pick = hit.pick().expect("pinned pair pick");
+        let target = *pick.targets.first().expect("prefill target");
+        let pair = target.pair.expect("decode target");
+        assert_eq!((target.position, pair.decode_position), (60, 58));
+        assert_eq!(pick.session_verdict, SessionVerdict::Pinned);
+        assert_eq!(take_kept_where_tested(), 0, "staged={staged} full sides");
+
+        // 2) Narrowed sides (row 0 unhealthy -> 63 of 64 kept): index + binary search.
+        prefills[0].health.healthy = false;
+        decodes[0].health.healthy = false;
+        let _ = take_kept_where_tested();
+        let pools = PairPools {
+            prefills: &prefills,
+            decodes: &decodes,
+            prefill_places: Some(&prefill_places),
+            decode_places: Some(&decode_places),
+            ..PairPools::default()
+        };
+        let hit = engine.decide_pair(
+            &facts,
+            &PoolFacts::default(),
+            pools,
+            &Constraints::default(),
+            &Constraints::default(),
+            &mut scratch,
+        );
+        let pick = hit.pick().expect("narrowed pinned pair pick");
+        let target = *pick.targets.first().expect("prefill target");
+        let pair = target.pair.expect("decode target");
+        assert_eq!((target.position, pair.decode_position), (60, 58));
+        assert_eq!(pick.session_verdict, SessionVerdict::Pinned);
+        assert_eq!(
+            take_kept_where_tested(),
+            0,
+            "staged={staged} narrowed sides"
+        );
+    }
 }

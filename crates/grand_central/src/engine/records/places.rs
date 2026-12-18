@@ -49,6 +49,7 @@ impl Places {
         &self.ascending
     }
 
+    /// Prebuilt id-to-row index; empty if the list has duplicate ids.
     pub(super) fn by_id(&self) -> &FxHashMap<WorkerId, u32> {
         &self.by_id
     }

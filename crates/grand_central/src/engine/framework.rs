@@ -1747,8 +1747,6 @@ pub struct Scratch {
     /// this scratch shed its request over, where it says one
     /// ([`Self::shed_over`]).
     shed_over: Option<ShedOver>,
-    /// Surviving candidate indices as a bitset for O(1) session-pin checks.
-    kept_bits: KeptBits,
 }
 
 /// The list a decision shed its request over, by the decision's own word
@@ -2210,63 +2208,54 @@ impl Buffers {
         })
     }
 
+    /// Whether `row` is kept among a pool of `rows`: O(1) when empty or
+    /// full, otherwise binary search over strictly ascending `self.kept`
+    /// when `sorted`, or a slice scan after a narrowing picker may have
+    /// permuted it.
     #[inline(always)]
-    fn keeps_row(&self, bits: &KeptBits, row: u32, rows: usize) -> bool {
+    fn keeps_row(&self, row: u32, rows: usize, sorted: bool) -> bool {
         if self.kept.is_empty() {
             return false;
         }
         if self.kept.len() == rows {
             return (row as usize) < rows;
         }
-        bits.has(row)
-    }
-
-    #[inline(always)]
-    fn indexed_row(
-        &self,
-        bits: &KeptBits,
-        candidates: &[Candidate],
-        places: Option<&FxHashMap<WorkerId, u32>>,
-        id: WorkerId,
-    ) -> Option<Option<u32>> {
-        let places = places.filter(|places| places.len() == candidates.len())?;
-        match places.get(&id) {
-            Some(&row) if candidates.get(row as usize).is_some_and(|c| c.id == id) => {
-                Some(self.keeps_row(bits, row, candidates.len()).then_some(row))
-            }
-            Some(_) => None,
-            None => Some(None),
+        if sorted {
+            places::debug_assert_ascending(&self.kept);
+            self.kept.binary_search(&row).is_ok()
+        } else {
+            self.kept.contains(&row)
         }
     }
 
+    /// First kept row with `id`: resolves in O(1) through `places` when it
+    /// indexes `candidates` (membership is O(1) when empty or full, binary
+    /// search when `sorted`, or a slice scan after a narrowing picker), and
+    /// falls back to [`Self::kept_where`] otherwise.
     #[inline]
     fn kept_id(
         &self,
-        bits: &KeptBits,
         candidates: &[Candidate],
         places: Option<&FxHashMap<WorkerId, u32>>,
         id: WorkerId,
+        sorted: bool,
     ) -> Option<u32> {
-        self.indexed_row(bits, candidates, places, id)
-            .unwrap_or_else(|| self.kept_where(|i| candidates[i as usize].id == id))
-    }
-
-    #[inline]
-    fn any_kept_id(
-        &self,
-        bits: Option<&KeptBits>,
-        candidates: &[Candidate],
-        places: Option<&FxHashMap<WorkerId, u32>>,
-        id: WorkerId,
-        mut test: impl FnMut(&Candidate) -> bool,
-    ) -> bool {
-        if let Some(found) = bits.and_then(|bits| self.indexed_row(bits, candidates, places, id)) {
-            return found.is_some_and(|row| test(&candidates[row as usize]));
+        if let Some(places) = places.filter(|places| places.len() == candidates.len()) {
+            match places.get(&id) {
+                Some(&row) if candidates.get(row as usize).is_some_and(|c| c.id == id) => {
+                    return self.keeps_row(row, candidates.len(), sorted).then_some(row);
+                }
+                Some(_) => {}
+                None => {
+                    debug_assert!(
+                        !self.any_kept(|k| candidates[k as usize].id == id),
+                        "places map misses a kept candidate id"
+                    );
+                    return None;
+                }
+            }
         }
-        self.any_kept(|k| {
-            let c = &candidates[k as usize];
-            c.id == id && test(c)
-        })
+        self.kept_where(|i| candidates[i as usize].id == id)
     }
 
     /// What `of` makes of the first row kept that it makes something of,
@@ -2598,6 +2587,7 @@ impl Buffers {
         cx: &Constraints<'_>,
     ) {
         filter.retain(facts, candidates, cx, &mut self.kept);
+        places::debug_assert_ascending(&self.kept);
     }
 
     /// A soft filter's pass over the rows kept: where it would leave none,
@@ -2628,6 +2618,7 @@ impl Buffers {
         if self.kept.is_empty() {
             self.kept.extend_from_slice(&self.before_soft);
         }
+        places::debug_assert_ascending(&self.kept);
     }
 
     /// The one row `number` reaches among the rows kept, left as the set's
@@ -2816,7 +2807,8 @@ impl Buffers {
     /// it allocates nothing the thread's first decision did not. A pass by
     /// the profile's one test of a row asks for it too, behind its lead: a
     /// plain request's whole pass ([`run_whole`]), the pass of a request
-    /// an assignment places ([`Engine::assign`]) and the all-vetoed rule's
+    /// an assignment places ([`Engine::assign`]), a sessions rule's folded
+    /// pass ([`fold_survivors`]) and the all-vetoed rule's
     /// pass with the overload veto lifted ([`vetoed::emptied`]). The pass
     /// over a pair's side leads itself, and asks for the room ahead of its
     /// rows ([`fold_side`]). A decision by rank asks for no more than the
@@ -3110,50 +3102,6 @@ impl ClassBits {
             })
             .map(move |left| at * 64 + left.trailing_zeros())
         })
-    }
-}
-
-/// Surviving candidate indices as a bitset, populated on session-rule filter passes.
-#[derive(Debug, Default)]
-struct KeptBits {
-    words: Vec<u64>,
-}
-
-impl KeptBits {
-    fn clear_all(&mut self, rows: usize) {
-        self.words.clear();
-        self.words.resize(rows.div_ceil(64), 0);
-    }
-
-    fn reserve(&mut self, rows: usize) {
-        let need = rows.div_ceil(64);
-        if self.words.capacity() < need {
-            self.words.reserve(need - self.words.len());
-        }
-    }
-
-    fn mark_from(&mut self, kept: &[u32], rows: usize) {
-        if kept.is_empty() || kept.len() == rows {
-            return;
-        }
-        self.clear_all(rows);
-        for &row in kept {
-            self.set(row);
-        }
-    }
-
-    #[inline(always)]
-    fn set(&mut self, row: u32) {
-        if let Some(word) = self.words.get_mut((row as usize) >> 6) {
-            *word |= 1u64 << (row & 63);
-        }
-    }
-
-    #[inline(always)]
-    fn has(&self, row: u32) -> bool {
-        self.words
-            .get((row as usize) >> 6)
-            .is_some_and(|word| (word >> (row & 63)) & 1 == 1)
     }
 }
 
@@ -3918,112 +3866,28 @@ fn single_survivors(
     ))
 }
 
-fn filter_marking(
-    profile: &Profile,
-    fold: Option<RowTests>,
+/// Runs `set`'s folded filter pass into `buf.kept` where one applies
+/// ([`leads`] + [`keep_folded`] on a plain pool, [`fold_side`] on a pair
+/// side). Returns `true` when at least one row survived; otherwise the
+/// caller falls back to the staged pass (which handles `places`-held plain
+/// pools through [`open_held`]).
+fn fold_survivors(
     facts: &RequestFacts<'_>,
+    set: Set<'_>,
     cx: &Constraints<'_>,
     buf: &mut Buffers,
-    kept_bits: &mut KeptBits,
-    set: Set<'_>,
-) -> Option<&'static str> {
-    if let Some(tests) = fold {
-        if !set.encode && cx.target_worker.is_none() {
-            let candidates = set.candidates;
-            let asked = tests.asked(facts, cx);
-            buf.reserve(candidates.len());
-            kept_bits.reserve(candidates.len());
-            let (kept, masked) = (&mut buf.kept, asked.masked(cx));
-            let folded = match (set.plain(), places::stated(cx), masked) {
-                (true, true, true) => {
-                    keep_held_bits::<true>(asked, facts, candidates, cx, kept, kept_bits)
-                }
-                (true, true, false) => {
-                    keep_held_bits::<false>(asked, facts, candidates, cx, kept, kept_bits)
-                }
-                (true, false, true) => {
-                    keep_folded_bits::<true>(asked, facts, candidates, cx, kept, kept_bits)
-                }
-                (true, false, false) => {
-                    keep_folded_bits::<false>(asked, facts, candidates, cx, kept, kept_bits)
-                }
-                (false, held, _) => match (set.class, set.partnered) {
-                    (Some(classes), None) | (None, Some(classes)) => {
-                        let kept = if held {
-                            buf.keep_side_held(asked, facts, candidates, classes, cx)
-                        } else {
-                            buf.keep_side_folded(asked, facts, candidates, classes, cx)
-                        };
-                        if kept {
-                            kept_bits.mark_from(&buf.kept, candidates.len());
-                        }
-                        kept
-                    }
-                    _ => false,
-                },
-            };
-            if folded {
-                return None;
-            }
-        }
-    }
-    let emptied = filter(profile, facts, cx, buf, set);
-    if emptied.is_none() {
-        kept_bits.mark_from(&buf.kept, set.candidates.len());
-    }
-    emptied
-}
-
-#[inline(never)]
-fn keep_folded_bits<const MASKED: bool>(
-    tests: RowTests,
-    facts: &RequestFacts<'_>,
-    candidates: &[Candidate],
-    cx: &Constraints<'_>,
-    kept: &mut Vec<u32>,
-    bits: &mut KeptBits,
 ) -> bool {
-    kept.clear();
-    bits.words.clear();
-    if MASKED && cx.stalled.len() >= candidates.len() {
+    let Some(tests) = set.fold else {
         return false;
+    };
+    if set.plain() {
+        let Some(asked) = leads(tests, facts, set.candidates, cx) else {
+            return false;
+        };
+        buf.reserve(set.candidates.len());
+        return buf.keep_folded(asked, facts, set.candidates, cx);
     }
-    for (chunk_idx, chunk) in candidates.chunks(64).enumerate() {
-        let base = (chunk_idx * 64) as u32;
-        let mut word = 0u64;
-        for (bit, c) in chunk.iter().enumerate() {
-            let i = base + bit as u32;
-            if tests.keeps(facts, c, cx) && (!MASKED || !cx.masks(i)) {
-                kept.push(i);
-                word |= 1u64 << bit;
-            }
-        }
-        bits.words.push(word);
-    }
-    !kept.is_empty()
-}
-
-#[inline(never)]
-fn keep_held_bits<const MASKED: bool>(
-    tests: RowTests,
-    facts: &RequestFacts<'_>,
-    candidates: &[Candidate],
-    cx: &Constraints<'_>,
-    kept: &mut Vec<u32>,
-    bits: &mut KeptBits,
-) -> bool {
-    kept.clear();
-    bits.clear_all(candidates.len());
-    if MASKED && cx.stalled.len() >= candidates.len() {
-        return false;
-    }
-    for (i, c) in places::held(candidates, cx) {
-        if tests.keeps(facts, c, cx) && (!MASKED || !cx.masks(i)) {
-            kept.push(i);
-            bits.set(i);
-        }
-    }
-    !kept.is_empty()
+    fold_side(facts, set, cx, buf)
 }
 
 /// What the single plan decides over a pool its filter half emptied: the
@@ -5727,9 +5591,10 @@ fn leads(
 
 /// The filter half of a pass over the single plan's whole pool by the
 /// profile's one test of a row, where the build folded its filters into one
-/// ([`RowTests::of`]). Four passes ask it: a plain request's whole pass
+/// ([`RowTests::of`]). Five passes ask it: a plain request's whole pass
 /// ([`run_whole`]), the pass of a request its binding's assignment places
-/// ([`Engine::assign`]), the all-vetoed rule's pass with the overload veto
+/// ([`Engine::assign`]), a sessions rule's folded pass ([`fold_survivors`]),
+/// the all-vetoed rule's pass with the overload veto
 /// lifted (inside [`vetoed::emptied`]), and the pass behind a draw over a
 /// pool's engines that kept a row ([`engines::run_engines`]). The rows the
 /// pass keeps are left in `kept`, in the pool's order. Says whether it
@@ -14352,7 +14217,7 @@ impl Engine {
                             pair: None,
                         });
                     }
-                    Self::drop_alternates_at_cap(rule, rows, None, single, None, &mut pick.targets);
+                    Self::drop_alternates_at_cap(rule, rows, &mut pick.targets);
                 }
             }
         }
@@ -14530,16 +14395,7 @@ impl Engine {
         if let Some(rule) = binding.sessions {
             if binding.plan == Plan::Single && !facts.session_key.is_none() {
                 return self.decide_session::<false, KEEPS>(
-                    profile,
-                    index,
-                    &rule,
-                    *placing,
-                    facts,
-                    pool,
-                    set,
-                    pool.places,
-                    cx,
-                    scratch,
+                    profile, index, &rule, *placing, facts, pool, set, cx, scratch,
                 );
             }
         }
@@ -15079,12 +14935,20 @@ impl Engine {
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
         set: Set<'_>,
-        places: Option<&FxHashMap<WorkerId, u32>>,
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
         self.decide_with_session::<KEPT, true, true, KEEPS>(
-            profile, index, rule, placing, facts, pool, set, places, cx, scratch,
+            profile,
+            index,
+            rule,
+            placing,
+            facts,
+            pool,
+            set,
+            pool.places,
+            cx,
+            scratch,
         )
     }
 
@@ -15153,44 +15017,33 @@ impl Engine {
         scratch: &mut Scratch,
     ) -> Decision {
         let candidates = set.candidates;
-        let fold = self.row_tests[usize::from(index)];
-        let Scratch {
-            single: buf,
-            kept_bits,
-            sessions_found,
-            #[cfg(debug_assertions)]
-            kept_last,
-            ..
-        } = scratch;
+        let set = set.folded(self.row_tests[usize::from(index)]);
+        let buf = &mut scratch.single;
         // Whether the veto as it stands left the pool nobody: the form of a
         // kept key reads it, for the mark of its lifted placement.
         let mut all_vetoed = false;
         if KEPT {
             // A pass that keeps nobody leaves no pin standing, and the
             // lifted pass answers below: this pass is put to no rule.
-            all_vetoed =
-                filter_marking(profile, fold, facts, cx, buf, kept_bits, set.shedding()).is_some();
-        } else if let Some(emptied_by) =
-            filter_marking(profile, fold, facts, cx, buf, kept_bits, set)
-        {
-            if !buf.is_empty() {
-                return vetoed::steered(None, index, facts, pool, candidates, buf, None);
+            let shedding = set.shedding();
+            all_vetoed = !fold_survivors(facts, shedding, cx, buf)
+                && filter(profile, facts, cx, buf, shedding).is_some();
+        } else if !fold_survivors(facts, set, cx, buf) {
+            if let Some(answer) = single_survivors(profile, index, facts, pool, set, cx, buf) {
+                return answer;
             }
-            return single_emptied(
-                profile, index, facts, pool, candidates, emptied_by, buf, None,
-            );
         }
         let key = facts.session();
         // A shadow starts from what the live decision of the same request
         // read of the key, where the scratch is that decision's.
-        let found = *sessions_found;
+        let found = scratch.sessions_found;
         let handed = !WRITE_SESSIONS && found.is_of(key.get(), facts);
         // A host that shadows a request decides it through the keeping
         // entry. Behind a plain decision the scratch can still hold an
         // earlier keeping decision's reading of the same request.
         #[cfg(debug_assertions)]
         debug_assert!(
-            !handed || *kept_last,
+            !handed || scratch.kept_last,
             "the shadow takes a reading behind a plain decision"
         );
         let pins = if WRITE_SESSIONS {
@@ -15205,25 +15058,25 @@ impl Engine {
             // The table's answer to a claim that is not taken is kept
             // where this decision takes it, and the shadow takes it at
             // the same step.
-            sessions_found.key = key.get();
-            sessions_found.now_micros = facts.now_micros;
-            sessions_found.seed = facts.seed;
-            sessions_found.pins = pins;
-            sessions_found.stood = false;
+            let reading = &mut scratch.sessions_found;
+            reading.key = key.get();
+            reading.now_micros = facts.now_micros;
+            reading.seed = facts.seed;
+            reading.pins = pins;
+            reading.stood = false;
         }
         // The first pin the filters kept, by the pins' order.
         let owner = pins
             .iter()
             .filter(|p| **p != WorkerId(0))
-            .find_map(|p| buf.kept_id(kept_bits, candidates, places, *p));
+            .find_map(|p| buf.kept_id(candidates, places, *p, true));
         if let Some(i) = owner {
             let c = &candidates[i as usize];
             if Self::at_cap(rule, c) {
                 // At the cap: the stages place the request again, over every
                 // candidate the filters kept.
                 if let Some(respilled) = self.respill(
-                    profile, index, rule, placing, facts, pool, set, places, cx, buf, kept_bits,
-                    c.id,
+                    profile, index, rule, placing, facts, pool, set, cx, buf, c.id,
                 ) {
                     return self.moved::<WRITE_SESSIONS, MOVES>(key, facts, respilled);
                 }
@@ -15256,9 +15109,7 @@ impl Engine {
             // No pin stands under the veto: the profile places the key with
             // the veto lifted, and the claim's lead below reads that pass's
             // survivors.
-            if let Some(shed) =
-                vetoed::lifted(profile, fold, index, facts, pool, set, cx, buf, kept_bits)
-            {
+            if let Some(shed) = vetoed::lifted(profile, index, facts, pool, set, cx, buf) {
                 // A shed names no worker, and the all-vetoed rule's pick
                 // pins no key ([`vetoed::steered`]): its dispatch writes
                 // nothing. Either way the key gives its room back under
@@ -15287,7 +15138,8 @@ impl Engine {
             // No routable pin (a fresh key, or every pin down): the key is
             // claimed at the decision, so concurrent requests agree on the
             // first claim when its worker is among this decision's survivors.
-            if let Some(first) = pick.targets.first().map(|t| t.id) {
+            if let Some(&first_target) = pick.targets.first() {
+                let first = first_target.id;
                 // A kept key the lifted pass put back on one of its pins is
                 // no claim: the pin stands as it was read. The table
                 // answers the same for a pin its decision read: this test
@@ -15298,25 +15150,18 @@ impl Engine {
                     // A dispatch on an alternate writes that worker among
                     // the key's pins: none at the rule's cap stands behind
                     // the pin.
-                    Self::drop_alternates_at_cap(
-                        rule,
-                        candidates,
-                        places,
-                        buf,
-                        Some(kept_bits),
-                        &mut pick.targets,
-                    );
+                    Self::drop_alternates_at_cap(rule, candidates, &mut pick.targets);
                     // The followed pin is put to the rule's cap as the pin
                     // read first is: the lift is of the overload veto alone.
-                    // A rule with no cap asks no walk for the pin's row.
+                    // A rule with no cap asks no lookup for the pin's row.
                     let capped = rule.inflight_cap != 0
-                        && buf
-                            .kept_id(kept_bits, candidates, places, first)
-                            .is_some_and(|i| Self::at_cap(rule, &candidates[i as usize]));
+                        && candidates
+                            .get(first_target.position as usize)
+                            .is_some_and(|c| c.id == first && Self::at_cap(rule, c));
                     if capped {
                         if let Some(handed) = self.hand_on::<KEPT>(
-                            profile, index, rule, placing, facts, pool, set, places, cx, buf,
-                            kept_bits, all_vetoed, first,
+                            profile, index, rule, placing, facts, pool, set, cx, buf, all_vetoed,
+                            first,
                         ) {
                             return self.moved::<WRITE_SESSIONS, MOVES>(key, facts, handed);
                         }
@@ -15362,10 +15207,12 @@ impl Engine {
                     Claim::Standing(owner, held) => {
                         if WRITE_SESSIONS && KEEPS {
                             // The pins the table held, kept for the shadow.
-                            sessions_found.standing = held;
-                            sessions_found.stood = true;
+                            scratch.sessions_found.standing = held;
+                            scratch.sessions_found.stood = true;
                         }
-                        if let Some(i) = buf.kept_id(kept_bits, candidates, places, owner) {
+                        // `place` under `Delegate` invokes `Picker::narrow`, which may permute `buf.kept`.
+                        let sorted = placing != Assignment::Delegate;
+                        if let Some(i) = buf.kept_id(candidates, places, owner, sorted) {
                             let c = &candidates[i as usize];
                             if owner != first {
                                 pick.targets.lead(Target {
@@ -15379,18 +15226,11 @@ impl Engine {
                             // behind a followed pin: none at the rule's cap.
                             // Read here, ahead of the hand-on's own passes
                             // over the buffers.
-                            Self::drop_alternates_at_cap(
-                                rule,
-                                candidates,
-                                places,
-                                buf,
-                                Some(kept_bits),
-                                &mut pick.targets,
-                            );
+                            Self::drop_alternates_at_cap(rule, candidates, &mut pick.targets);
                             if Self::at_cap(rule, c) {
                                 if let Some(handed) = self.hand_on::<KEPT>(
-                                    profile, index, rule, placing, facts, pool, set, places, cx,
-                                    buf, kept_bits, all_vetoed, owner,
+                                    profile, index, rule, placing, facts, pool, set, cx, buf,
+                                    all_vetoed, owner,
                                 ) {
                                     return self.moved::<WRITE_SESSIONS, MOVES>(key, facts, handed);
                                 }
@@ -15518,14 +15358,7 @@ impl Engine {
     /// may go: an alternate at the cap is not offered. The first target
     /// stays, the worker the decision follows or places. A rule with no cap
     /// asks no walk.
-    fn drop_alternates_at_cap(
-        rule: &SessionRule,
-        candidates: &[Candidate],
-        places: Option<&FxHashMap<WorkerId, u32>>,
-        buf: &Buffers,
-        kept_bits: Option<&KeptBits>,
-        targets: &mut Targets,
-    ) {
+    fn drop_alternates_at_cap(rule: &SessionRule, candidates: &[Candidate], targets: &mut Targets) {
         if rule.inflight_cap == 0 || targets.len() < 2 {
             return;
         }
@@ -15533,9 +15366,9 @@ impl Engine {
         targets.clear();
         for (nth, target) in placed.iter().enumerate() {
             let capped = nth > 0
-                && buf.any_kept_id(kept_bits, candidates, places, target.id, |c| {
-                    Self::at_cap(rule, c)
-                });
+                && candidates
+                    .get(target.position as usize)
+                    .is_some_and(|c| c.id == target.id && Self::at_cap(rule, c));
             if !capped {
                 targets.push(*target);
             }
@@ -15568,10 +15401,8 @@ impl Engine {
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
         set: Set<'_>,
-        places: Option<&FxHashMap<WorkerId, u32>>,
         cx: &Constraints<'_>,
         buf: &mut Buffers,
-        kept_bits: &KeptBits,
         pin: WorkerId,
     ) -> Option<Decision> {
         if buf.is_empty() {
@@ -15584,15 +15415,15 @@ impl Engine {
             if placing != Assignment::Delegate {
                 pick.targets.by_rule(rule.rule_placed);
             }
-            let taken = pick.targets.first().map(|target| target.id);
-            let under_the_cap = |id: WorkerId| {
-                buf.any_kept_id(Some(kept_bits), candidates, places, id, |c| {
-                    !Self::at_cap(rule, c)
-                })
+            let taken = pick.targets.first().copied();
+            let under_the_cap = |target: Target| {
+                candidates
+                    .get(target.position as usize)
+                    .is_some_and(|c| c.id == target.id && !Self::at_cap(rule, c))
             };
             pick.session_verdict = match taken {
-                Some(id) if id == pin => SessionVerdict::Pinned,
-                Some(id) if under_the_cap(id) => SessionVerdict::Respill,
+                Some(target) if target.id == pin => SessionVerdict::Pinned,
+                Some(target) if under_the_cap(target) => SessionVerdict::Respill,
                 _ => SessionVerdict::None,
             };
             // A commit moves the pins by the decision's verdict, whichever of
@@ -15602,14 +15433,7 @@ impl Engine {
             // with no verdict keeps its alternates: its commit moves no pin.
             match pick.session_verdict {
                 SessionVerdict::Respill => {
-                    Self::drop_alternates_at_cap(
-                        rule,
-                        candidates,
-                        places,
-                        buf,
-                        Some(kept_bits),
-                        &mut pick.targets,
-                    );
+                    Self::drop_alternates_at_cap(rule, candidates, &mut pick.targets);
                 }
                 SessionVerdict::Pinned => {
                     let placed = pick.targets;
@@ -15647,35 +15471,34 @@ impl Engine {
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
         set: Set<'_>,
-        places: Option<&FxHashMap<WorkerId, u32>>,
         cx: &Constraints<'_>,
         buf: &mut Buffers,
-        kept_bits: &mut KeptBits,
         all_vetoed: bool,
         pin: WorkerId,
     ) -> Option<Decision> {
         if !KEPT {
             return self.respill(
-                profile, index, rule, placing, facts, pool, set, places, cx, buf, kept_bits, pin,
+                profile, index, rule, placing, facts, pool, set, cx, buf, pin,
             );
         }
-        let fold = self.row_tests[usize::from(index)];
         // The veto as it stands: that pass's survivors decide. The pass is
         // put to no rule.
+        let shedding = set.shedding();
         if !all_vetoed
-            && filter_marking(profile, fold, facts, cx, buf, kept_bits, set.shedding()).is_none()
+            && (fold_survivors(facts, shedding, cx, buf)
+                || filter(profile, facts, cx, buf, shedding).is_none())
         {
             if let Some(respilled) = self.respill(
-                profile, index, rule, placing, facts, pool, set, places, cx, buf, kept_bits, pin,
+                profile, index, rule, placing, facts, pool, set, cx, buf, pin,
             ) {
                 return Some(respilled);
             }
         }
         // It keeps nobody: the lifted pass's survivors decide, and the trace
         // says the lift.
-        if vetoed::lifted(profile, fold, index, facts, pool, set, cx, buf, kept_bits).is_none() {
+        if vetoed::lifted(profile, index, facts, pool, set, cx, buf).is_none() {
             if let Some(mut respilled) = self.respill(
-                profile, index, rule, placing, facts, pool, set, places, cx, buf, kept_bits, pin,
+                profile, index, rule, placing, facts, pool, set, cx, buf, pin,
             ) {
                 if let Decision::Pick(pick) = &mut respilled {
                     pick.trace.lifted = LiftedVeto::Overload;
