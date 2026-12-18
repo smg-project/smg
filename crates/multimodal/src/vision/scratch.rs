@@ -317,7 +317,13 @@ pub(crate) fn try_take_f32_cap(cap: usize) -> Result<Vec<f32>, TryReserveError> 
 /// `len` may hold stale values: whole-write callers truncate/resize and append
 /// callers clear.
 pub(crate) fn try_take_f32_from_shelf(cap: usize) -> Result<Vec<f32>, TryReserveError> {
-    let mut v = F32_SHELF.take(cap).unwrap_or_default();
+    try_take_f32_from(&F32_SHELF, cap)
+}
+
+/// Takes a `Vec<f32>` of at least `cap` capacity from `shelf` without touching
+/// `F32_LOCAL`, or reserves fresh storage without zero-filling reused elements.
+fn try_take_f32_from(shelf: &Shelf<f32>, cap: usize) -> Result<Vec<f32>, TryReserveError> {
+    let mut v = shelf.take(cap).unwrap_or_default();
     if v.capacity() < cap {
         v.try_reserve_exact(cap - v.len())?;
     }
