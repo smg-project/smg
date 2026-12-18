@@ -134,6 +134,14 @@ impl Tally {
         }
     }
 
+    pub(super) fn more(&self, (requests, tokens, left): (i64, i64, i64)) {
+        self.requests.fetch_add(requests, SeqCst);
+        self.tokens.fetch_add(tokens, SeqCst);
+        if left != 0 {
+            self.left.fetch_add(left, SeqCst);
+        }
+    }
+
     pub(super) fn less(&self, (requests, tokens, left): (i64, i64, i64)) {
         self.requests.fetch_sub(requests, SeqCst);
         self.tokens.fetch_sub(tokens, SeqCst);
@@ -326,31 +334,36 @@ impl LoadLimits {
     }
 }
 
-/// Defers `+free` deltas produced by clearing CAS transitions in [`Since::stabilize`]
-/// and [`Since::restated`] until the follow-up re-cross finishes, and absorbs matching
-/// `-free` deltas from re-crosses or subsequent set transitions so `PoolRoom::free` never
-/// transiently exceeds its true count and a self-canceling re-cross does not spuriously
-/// dip `free` or close the latch, while guaranteeing every remaining delta is flushed on
-/// drop.
+/// Defers `+free` deltas from clearing transitions in [`Since::stabilize`] and [`Since::restated`]
+/// until the follow-up re-cross finishes, and absorbs matching `-free` deltas from
+/// re-crosses or subsequent set transitions so `PoolRoom::free` never transiently
+/// exceeds its true count and a self-canceling re-cross does not spuriously dip
+/// `free` or close the latch. On unwind, restores unverified cleared marks before
+/// flushing remaining deltas.
 struct PendingFree<'a> {
     load_limits: &'a LoadLimits,
     pool: usize,
+    over: &'a AtomicU64,
     deltas: [i32; BandEntries::LEVELS],
+    unverified: u64,
     any: bool,
 }
 
 impl<'a> PendingFree<'a> {
     #[inline]
-    fn new(load_limits: &'a LoadLimits, pool: usize) -> Self {
+    fn new(load_limits: &'a LoadLimits, pool: usize, over: &'a AtomicU64) -> Self {
         Self {
             load_limits,
             pool,
+            over,
             deltas: [0; BandEntries::LEVELS],
+            unverified: 0,
             any: false,
         }
     }
 
     fn defer(&mut self, mid: u64, next: u64) {
+        self.unverified |= mid & !next;
         let queue_rules = self.load_limits.queue_rules;
         if self.load_limits.enforced_queue_pools() & (1 << self.pool) == 0
             || (mid ^ next) & queue_rules == 0
@@ -368,11 +381,10 @@ impl<'a> PendingFree<'a> {
         }
     }
 
-    /// Applies one published transition `(was, is)`. A level that lost room first
-    /// cancels a `+free` deferred at that level, then touches `PoolRoom::free`. A
-    /// level that gained room (a restate's exchange can clear some marks and set
-    /// others) is deferred until [`Self::flush`] or drop. Returns whether any level's
-    /// published `free` count actually decreased and needs [`LoadLimits::close`].
+    /// Applies `(was, is)`, deferring `+free` gains and cancelling
+    /// any `-free` delta against a previously deferred `+free` at the same level
+    /// before touching `PoolRoom::free`. Returns whether any level's published
+    /// `free` count actually decreased and needs [`LoadLimits::close`].
     fn apply_closing(&mut self, was: u64, is: u64) -> bool {
         let mut decreased = false;
         let queue_rules = self.load_limits.queue_rules;
@@ -403,6 +415,7 @@ impl<'a> PendingFree<'a> {
     }
 
     fn flush(mut self) -> bool {
+        self.unverified = 0;
         self.apply()
     }
 
@@ -432,6 +445,12 @@ impl<'a> PendingFree<'a> {
 
 impl Drop for PendingFree<'_> {
     fn drop(&mut self) {
+        if self.unverified != 0 {
+            let was = self.over.fetch_or(self.unverified, SeqCst);
+            if self.apply_closing(was, was | self.unverified) {
+                self.load_limits.close(self.pool);
+            }
+        }
         if self.apply() {
             self.load_limits.latched();
             self.load_limits.owe();
@@ -662,7 +681,7 @@ impl Since {
     #[cold]
     #[inline(never)]
     fn stabilize(&self, notify_resized: bool) -> bool {
-        let mut pending = PendingFree::new(&self.load_limits, self.pool);
+        let mut pending = PendingFree::new(&self.load_limits, self.pool, &self.load.over);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
         let live = self.load.live_worker.is_some();
@@ -680,6 +699,7 @@ impl Since {
                 recrossed = self.crossed_with_pending(Some(&mut pending));
                 net_cleared &= !recrossed;
             }
+            pending.unverified = 0;
             if !live || (recrossed == 0 && step.added == 0) {
                 break;
             }
@@ -795,12 +815,15 @@ impl Since {
             let next = (is & !moved) | (was & moved);
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
-                    let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
+                    let cleared_marks = was & !next & !(UNCOUNTED | UNREPORTED);
+                    let mut cleared = cleared_marks != 0;
                     if was != next {
-                        let mut pending = PendingFree::new(&self.load_limits, self.pool);
+                        let mut pending =
+                            PendingFree::new(&self.load_limits, self.pool, &self.load.over);
                         if pending.apply_closing(was, next) {
                             self.load_limits.close(self.pool);
                         }
+                        pending.unverified = cleared_marks;
                         // A send may have seen a mark that the restate just cleared.
                         let recrossed = cleared
                             && (self.load.on.past(&self.load.near)
