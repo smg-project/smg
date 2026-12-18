@@ -629,6 +629,12 @@ async fn restart_fails_without_stopping_worker_when_receipts_do_not_match_receiv
     )
     .await
     .unwrap();
+    let pid_before = bed
+        .programs
+        .iter()
+        .find(|program| program.name == "worker-a")
+        .and_then(|program| program.child.id())
+        .expect("worker-a is registered with a live pid");
 
     let err = bed
         .restart_worker("a")
@@ -639,6 +645,12 @@ async fn restart_fails_without_stopping_worker_when_receipts_do_not_match_receiv
         text.contains("3 received") && text.contains("1 receipt"),
         "{text}"
     );
+    let pid_after = bed
+        .programs
+        .iter()
+        .find(|program| program.name == "worker-a")
+        .and_then(|program| program.child.id());
+    assert_eq!(pid_after, Some(pid_before));
     bed.all_alive().expect("worker stays running on refusal");
     assert_eq!(bed.workers[0].prior_received, 0);
     assert!(bed.workers[0].prior_receipts.is_empty());

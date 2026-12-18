@@ -312,7 +312,10 @@ fn reserve_explicit_ids(cell: &Cell, bed: &Bed, receipts: &mut Receipts) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads script state across steps"
+)]
 async fn run_steps<'a>(
     cell: &'a Cell,
     bed: &mut Bed,

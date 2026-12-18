@@ -926,33 +926,7 @@ impl Cell {
     /// The HTTP headers the gateway checks for a request ID, in order, matching
     /// `model_gateway`'s `--request-id-headers` flag and default list.
     pub(crate) fn request_id_headers(&self) -> Vec<String> {
-        let mut headers = Vec::new();
-        let args = &self.gateway.args;
-        let mut i = 0;
-        while i < args.len() {
-            if args[i] == "--request-id-headers" {
-                i += 1;
-                while i < args.len() && !args[i].starts_with('-') {
-                    headers.push(args[i].to_ascii_lowercase());
-                    i += 1;
-                }
-            } else if let Some(value) = args[i].strip_prefix("--request-id-headers=") {
-                if !value.is_empty() {
-                    headers.push(value.to_ascii_lowercase());
-                }
-                i += 1;
-            } else {
-                i += 1;
-            }
-        }
-        if headers.is_empty() {
-            DEFAULT_REQUEST_ID_HEADERS
-                .iter()
-                .map(|name| (*name).to_string())
-                .collect()
-        } else {
-            headers
-        }
+        request_id_headers(&self.gateway.args)
     }
 
     fn check_attempts_ids(&self, of: &str, at: &impl Fn() -> String) -> Result<()> {
@@ -1093,6 +1067,37 @@ const DEFAULT_REQUEST_ID_HEADERS: [&str; 4] = [
     "x-trace-id",
     "request-id",
 ];
+
+/// The HTTP headers the gateway checks for a request ID, in order, matching
+/// `model_gateway`'s `--request-id-headers` flag and default list.
+pub(crate) fn request_id_headers(args: &[String]) -> Vec<String> {
+    let mut headers = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--request-id-headers" {
+            i += 1;
+            while i < args.len() && !args[i].starts_with('-') {
+                headers.push(args[i].to_ascii_lowercase());
+                i += 1;
+            }
+        } else if let Some(value) = args[i].strip_prefix("--request-id-headers=") {
+            if !value.is_empty() {
+                headers.push(value.to_ascii_lowercase());
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if headers.is_empty() {
+        DEFAULT_REQUEST_ID_HEADERS
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect()
+    } else {
+        headers
+    }
+}
 
 /// Header selected by the gateway's `--request-id-headers` precedence for a send.
 pub(crate) enum SelectedRequestId<'a> {
