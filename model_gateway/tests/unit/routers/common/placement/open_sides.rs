@@ -268,46 +268,83 @@ async fn a_side_with_one_refusing_gate_refuses_only_that_worker() {
         assert_eq!(pair.decode.url(), "grpc://d:2");
     }
 
-    // ClaimedGates in decode_again keeps the claimed full decode while refusing another full one.
+    // ClaimedGates in decode_again keeps the claimed full decode when the alternate is free,
+    // while an unclaimed full decode moves to the free alternate.
     d1.release_pd(1);
-    let first = select_pair(
-        &registry,
-        &policies,
-        MODEL,
-        &pairs,
-        None,
-        None,
-        PlacementInputs::default(),
-        Stated::nothing,
-        None,
-    )
-    .expect("first pick");
-    let chosen = Arc::clone(first.decode.worker());
-    let other = if chosen.url() == "grpc://d:1" {
-        &d2
-    } else {
-        &d1
-    };
-    assert!(chosen.try_admit_pd(1, 1));
-    assert!(other.try_admit_pd(1, 1));
-    drop(first.prefill.guard(None));
-    let ahead = first.decode.ahead(None);
     let pairs_again = || pairs_of(&registry, &policies);
-    let (moved, guard) = decode_again(
-        &registry,
-        &policies,
-        MODEL,
-        &pairs_again,
-        None,
-        PlacementInputs::default(),
-        &first.decode,
-        ahead,
-        true,
-    );
-    assert!(moved.is_none(), "claimed decode stays eligible when full");
-    drop(first.decode.sent(guard));
-    chosen.release_pd(1);
-    other.release_pd(1);
+    {
+        let first = select_pair(
+            &registry,
+            &policies,
+            MODEL,
+            &pairs,
+            None,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing,
+            None,
+        )
+        .expect("first pick (claimed)");
+        let chosen = Arc::clone(first.decode.worker());
+        assert!(chosen.try_admit_pd(1, 1));
+        drop(first.prefill.guard(None));
+        let ahead = first.decode.ahead(None);
+        let (moved, guard) = decode_again(
+            &registry,
+            &policies,
+            MODEL,
+            &pairs_again,
+            None,
+            PlacementInputs::default(),
+            &first.decode,
+            ahead,
+            true,
+        );
+        assert!(
+            moved.is_none(),
+            "claimed full decode stays eligible when alternate is free"
+        );
+        drop(first.decode.sent(guard));
+        chosen.release_pd(1);
+    }
+    {
+        let first = select_pair(
+            &registry,
+            &policies,
+            MODEL,
+            &pairs,
+            None,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing,
+            None,
+        )
+        .expect("first pick (unclaimed)");
+        let chosen = Arc::clone(first.decode.worker());
+        let expected_alt = if chosen.url() == "grpc://d:1" {
+            "grpc://d:2"
+        } else {
+            "grpc://d:1"
+        };
+        assert!(chosen.try_admit_pd(1, 1));
+        drop(first.prefill.guard(None));
+        let ahead = first.decode.ahead(None);
+        let (moved, guard) = decode_again(
+            &registry,
+            &policies,
+            MODEL,
+            &pairs_again,
+            None,
+            PlacementInputs::default(),
+            &first.decode,
+            ahead,
+            false,
+        );
+        let moved = moved.expect("unclaimed full decode moves to free alternate");
+        assert_eq!(moved.url(), expected_alt);
+        drop(moved.sent(guard));
+        chosen.release_pd(1);
+    }
 }
 
 #[tokio::test]
@@ -327,6 +364,17 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
     assert!(d1.try_admit_pd(1, 1));
     {
         let _off = pd_admission::disable_for_thread(true);
+        let ([prefill, decode], _) = pairs.lent();
+        let gates = PairGates {
+            prefills: prefill.workers,
+            decodes: decode.workers,
+            capacity: None,
+        };
+        assert_eq!(gates.open_sides(), (true, true));
+        assert!(
+            (0..decode.workers.len()).all(|at| gates.has_room(at)),
+            "open decode side agrees with every per-worker has_room, full decode included"
+        );
         let mut seen = [0, 1].map(|_| {
             select_pair(
                 &registry,
@@ -374,6 +422,17 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
     p1.increment_load();
     {
         let _off = pd_admission::disable_for_thread(true);
+        let ([prefill, decode], _) = pairs.lent();
+        let gates = PairGates {
+            prefills: prefill.workers,
+            decodes: decode.workers,
+            capacity: None,
+        };
+        assert_eq!(gates.open_sides(), (true, true));
+        assert!(
+            (0..prefill.workers.len()).all(|at| gates.has_capacity(at)),
+            "open prefill side agrees with every per-worker has_capacity, loaded prefill included"
+        );
         let mut seen = [0, 1].map(|_| {
             select_pair(
                 &registry,

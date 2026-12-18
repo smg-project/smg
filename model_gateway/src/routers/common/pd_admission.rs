@@ -97,6 +97,7 @@ thread_local! {
 }
 
 #[cfg(test)]
+#[must_use = "the override ends when the guard drops"]
 pub(crate) struct TestDisableGuard(Option<bool>);
 
 #[cfg(test)]
