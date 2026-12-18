@@ -98,11 +98,11 @@ impl SseEncoder {
     /// Starts a frame: clears what a failed serialization left (a split runs only on success)
     /// and, when the last frame was larger than a block, makes room for the next before its first
     /// byte. A block nothing else holds (every frame cut from it dropped) is taken back whole;
-    /// otherwise the reservation is the last frame's size plus one block, so a large frame is
-    /// written once, not grown by doublings. The extra block covers a frame less than a block
-    /// longer than the last (the frames of a terminal run each wrap the one before): a fresh
-    /// block has exactly the capacity asked for, so one byte more would double it and copy the
-    /// frame so far.
+    /// otherwise the reservation is the last frame's size plus one block, so a large frame after
+    /// a large one is written once, not grown by doublings. The extra block covers a frame less
+    /// than a block longer than the last (the frames of a terminal run each wrap the one before):
+    /// a fresh block has exactly the capacity asked for, so one byte more would double it and
+    /// copy the frame so far.
     fn begin(&mut self) {
         self.buf.clear();
         if self.last_len <= FRAME_BLOCK {

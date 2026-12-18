@@ -41,7 +41,7 @@ pub const REQUEST_TIMEOUT_CODE: &str = "call_upstream_timeout";
 /// below the client (the worker's connection failing): both are routed around.
 ///
 /// A total timeout that expires while connect is still pending reads as the request's own (the
-/// client marks no phase): the budget is per attempt, so a replay could not fit in what is left.
+/// client marks no phase): the budget is per attempt, and a replay could not fit in what is left.
 /// So worker clients and the shared external-provider client keep the connect timeout below the
 /// request timeout (clamped where a configuration would not), and a dark host fails as a connect
 /// timeout. Whole seconds cannot go below one: under a 1 s request timeout the two timers race,
