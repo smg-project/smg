@@ -148,7 +148,7 @@ pub struct Cell {
     /// The gateways' names.
     #[serde(default, deserialize_with = "key_written")]
     pub gateways: Written<Vec<String>>,
-    /// The cases the cell is not run in.
+    /// Neighbouring specs the cell must fail under (or axis cases, not supported yet).
     #[serde(default, deserialize_with = "key_written")]
     pub not_under: Written<Vec<NotUnder>>,
     /// The mock workers the gateway is started with, in order.
@@ -233,7 +233,7 @@ pub struct Loaded {
     pub cell: Cell,
     /// The policy spec's text, which the gateway runs.
     pub spec_text: Vec<u8>,
-    /// Policy specs named by `spec` steps, by file name.
+    /// Policy specs named by `spec` steps or `not_under` entries, by file name.
     pub specs: BTreeMap<String, Vec<u8>>,
 }
 
@@ -244,7 +244,7 @@ impl Loaded {
     }
 
     /// Every file read from the cell's folder: `cell.yaml`, `spec.yaml`, and
-    /// each other file named by a `spec` step.
+    /// each other file named by a `spec` step or `not_under` entry.
     pub fn files(&self) -> Vec<PathBuf> {
         let mut paths = vec![self.dir.join(CELL_FILE), self.spec()];
         for name in self.specs.keys() {
@@ -269,8 +269,8 @@ impl Loaded {
         }
     }
 
-    /// Checks the cell and that every `spec` step names a loaded file that
-    /// differs from the spec in force.
+    /// Checks the cell and that every `spec` step or `not_under` entry names a
+    /// loaded file that differs from the spec in force.
     pub fn check(&self) -> Result<()> {
         self.cell.check()?;
         spec_change::check_loaded(&self.cell, &self.spec_text, &self.specs)
@@ -485,6 +485,16 @@ impl Cell {
         Ok(programs)
     }
 
+    /// The neighbouring spec files named in `not_under`, in written order.
+    pub fn not_under_files(&self) -> impl Iterator<Item = &str> {
+        self.not_under
+            .as_ref()
+            .and_then(Option::as_deref)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.file.as_ref().and_then(Option::as_deref))
+    }
+
     /// The cell held against itself: every name it uses is one it defines.
     pub fn check(&self) -> Result<()> {
         ensure!(!self.shows.trim().is_empty(), "`shows` says nothing");
@@ -498,6 +508,10 @@ impl Cell {
             self.gateways != Some(None),
             "`gateways` is null: name the gateways, or leave the key out"
         );
+        ensure!(
+            self.not_under != Some(None),
+            "`not_under` is null: name neighbouring specs, or leave the key out"
+        );
         let unsupported = first_written([
             (replicas > 1, "`controller.replicas` beyond one"),
             (
@@ -508,10 +522,45 @@ impl Cell {
                 controller.as_ref().is_some_and(|c| c.dial.is_some()),
                 "`controller.dial`",
             ),
-            (self.not_under.is_some(), "`not_under`"),
         ]);
         if let Some(word) = unsupported {
             return Err(not_supported_yet(word));
+        }
+        if let Some(Some(entries)) = &self.not_under {
+            ensure!(!entries.is_empty(), "`not_under` names no spec");
+            let mut seen = BTreeSet::new();
+            for (index, entry) in entries.iter().enumerate() {
+                let at = || format!("entry {} of `not_under`", index + 1);
+                if entry.has_axes() {
+                    ensure!(
+                        entry.file.is_none(),
+                        "{}: cannot combine `file` with axis keys (`mode`, `wire`, `gateways`)",
+                        at()
+                    );
+                    return Err(not_supported_yet("`not_under` with axis keys")).with_context(at);
+                }
+                let file = match &entry.file {
+                    Some(Some(file)) => file.as_str(),
+                    Some(None) => bail!("{}: `file` is null", at()),
+                    None => bail!("{}: `not_under` entry must name `file`", at()),
+                };
+                spec_change::check_not_under_file(file).with_context(at)?;
+                ensure!(
+                    seen.insert(file),
+                    "{}: `{file}` is listed twice in `not_under`",
+                    at()
+                );
+                match &entry.why {
+                    Some(None) => bail!("{}: `why` is null", at()),
+                    Some(Some(why)) => {
+                        ensure!(!why.trim().is_empty(), "{}: `why` says nothing", at());
+                    }
+                    None => {}
+                }
+            }
+            if self.script.iter().any(|step| matches!(step, Step::Spec(_))) {
+                bail!("`not_under` cannot be combined with `spec` steps");
+            }
         }
         ensure!(
             controller.is_none() || replicas == 1,
