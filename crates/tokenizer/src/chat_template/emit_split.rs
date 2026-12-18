@@ -304,11 +304,10 @@ fn format_tag(strip_open: bool, strip_close: bool, pieces: &[Piece<'_>]) -> Stri
                 match (raw_ok, first && strip_open) {
                     (true, true) => write!(out, "{{#- #}}{literal}"),
                     (true, false) => write!(out, "{literal}"),
-                    (false, _) => write!(
-                        out,
-                        "{open}{}{close}",
-                        serde_json::to_string(literal).unwrap_or_default()
-                    ),
+                    (false, _) => {
+                        let escaped = serde_json::to_string(literal).unwrap_or_default();
+                        write!(out, "{open}{escaped}{close}")
+                    }
                 }
             }
             Piece::Expr(raw) => write!(out, "{open}({raw})|{CONCAT_FILTER}{close}"),

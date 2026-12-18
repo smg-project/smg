@@ -331,20 +331,6 @@ impl<'a> Nodes<'a> {
     }
 
     fn stmt(&mut self, stmt: &'a Stmt<'a>, macros: &mut Vec<&'a Macro<'a>>) {
-        if matches!(
-            stmt,
-            Stmt::WithBlock(_)
-                | Stmt::AutoEscape(_)
-                | Stmt::Block(_)
-                | Stmt::Import(_)
-                | Stmt::FromImport(_)
-                | Stmt::Extends(_)
-                | Stmt::Include(_)
-                | Stmt::CallBlock(_)
-                | Stmt::Do(_)
-        ) {
-            self.emit_split_blocked = true;
-        }
         match stmt {
             Stmt::Template(t) => self.stmts(&t.children, macros),
             Stmt::EmitExpr(e) => {
@@ -377,6 +363,7 @@ impl<'a> Nodes<'a> {
                 self.stmts(&ic.false_body, macros);
             }
             Stmt::WithBlock(w) => {
+                self.emit_split_blocked = true;
                 for (target, value) in &w.assignments {
                     self.expr(target);
                     self.expr(value);
@@ -396,6 +383,7 @@ impl<'a> Nodes<'a> {
                 self.stmts(&s.body, macros);
             }
             Stmt::AutoEscape(a) => {
+                self.emit_split_blocked = true;
                 self.expr(&a.enabled);
                 self.stmts(&a.body, macros);
             }
@@ -403,12 +391,17 @@ impl<'a> Nodes<'a> {
                 self.expr(&f.filter);
                 self.stmts(&f.body, macros);
             }
-            Stmt::Block(b) => self.stmts(&b.body, macros),
+            Stmt::Block(b) => {
+                self.emit_split_blocked = true;
+                self.stmts(&b.body, macros);
+            }
             Stmt::Import(i) => {
+                self.emit_split_blocked = true;
                 self.template(&i.expr);
                 self.expr(&i.name);
             }
             Stmt::FromImport(f) => {
+                self.emit_split_blocked = true;
                 self.template(&f.expr);
                 for (name, alias) in &f.names {
                     self.expr(name);
@@ -417,8 +410,14 @@ impl<'a> Nodes<'a> {
                     }
                 }
             }
-            Stmt::Extends(e) => self.template(&e.name),
-            Stmt::Include(i) => self.template(&i.name),
+            Stmt::Extends(e) => {
+                self.emit_split_blocked = true;
+                self.template(&e.name);
+            }
+            Stmt::Include(i) => {
+                self.emit_split_blocked = true;
+                self.template(&i.name);
+            }
             Stmt::Macro(m) => {
                 self.macros.push(m);
                 for default in &m.defaults {
@@ -432,13 +431,17 @@ impl<'a> Nodes<'a> {
             // template (jinja2 keeps the two apart); its parameter defaults
             // are expressions of the template, as a macro's are.
             Stmt::CallBlock(cb) => {
+                self.emit_split_blocked = true;
                 self.call(&cb.call);
                 for default in &cb.macro_decl.defaults {
                     self.expr(default);
                 }
                 self.stmts(&cb.macro_decl.body, macros);
             }
-            Stmt::Do(d) => self.call(&d.call),
+            Stmt::Do(d) => {
+                self.emit_split_blocked = true;
+                self.call(&d.call);
+            }
         }
     }
 
@@ -497,6 +500,8 @@ impl<'a> Nodes<'a> {
                 }
             }
             Expr::Filter(f) => {
+                // Intentionally wider than dynamic `get_filter` lookups (`map(attribute=...)` and
+                // static non-`filter` `select*`/`reject*` tests also fail closed to stay simple).
                 if matches!(
                     f.name,
                     "map" | "select" | "reject" | "selectattr" | "rejectattr"
