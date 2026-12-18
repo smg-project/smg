@@ -170,6 +170,17 @@ fn by_size() -> Result<PolicySpec, SpecError> {
     Ok(document)
 }
 
+/// `preset` with each profile's count of sends holding a send one millisecond. The case gives up
+/// each pick unsent, and a controller counts a single from its issue to its worker's next report,
+/// a second away: under the limit a pick reads fewer such sends than the busy engine holds.
+fn forgetting(preset: &str) -> Result<PolicySpec, SpecError> {
+    let mut document = PolicySpec::preset(preset)?;
+    for profile in document.profiles.values_mut() {
+        profile.sent_ttl_ms = Some(1);
+    }
+    Ok(document)
+}
+
 /// Price each request for COUNTED at the held prompt's length in tokens.
 fn by_model() -> Result<PolicySpec, SpecError> {
     let mut document = PolicySpec::preset("round_robin")?;
@@ -409,8 +420,8 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             .expect("the monitor's reports follow");
 
         harness
-            .apply("least_load")
-            .expect("a preset of this build applies");
+            .apply_document(forgetting("least_load").expect("a preset of this build"))
+            .expect("the preset applies");
         for n in 0..ASKS {
             let pick = picked(&mut harness, nth("load", n))
                 .await
@@ -424,8 +435,8 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
         // The picker draws two of five engines. With load ignored, 64 independent uniform
         // picks would all miss the busy engine with probability (4/5)^64, under one in a million.
         harness
-            .apply("power_of_two")
-            .expect("a preset of this build applies");
+            .apply_document(forgetting("power_of_two").expect("a preset of this build"))
+            .expect("the preset applies");
         for n in 0..ASKS {
             let pick = picked(&mut harness, nth("two", n))
                 .await
