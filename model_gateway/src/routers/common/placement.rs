@@ -658,7 +658,8 @@ fn report_unplaced(model_id: &str, unplaced: &Unplaced, placed_none: &'static st
 }
 
 /// Why a single placement placed nobody, in the words a route answers by. A classic pass says
-/// nothing ([`Self::UNSAID`]). Under Grand Central it is the engine's answer ([`Unplaced`]), read
+/// nothing ([`Self::UNSAID`]), [`Unnamed::ClassicOverloaded`], or [`Unnamed::ClassicDeclined`].
+/// Under Grand Central it is the engine's answer ([`Unplaced`]), read
 /// once where the engine is asked ([`Self::of`]). The miss stays two words wide: only a refusal or
 /// a decline needs a box. The engine's own line keeps the whole answer ([`report_unplaced`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -672,6 +673,10 @@ pub(crate) enum SingleMiss {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Unnamed {
+    /// Classic selection saw every routable candidate overloaded under `--worker-overload-shed`.
+    ClassicOverloaded,
+    /// Classic selection rejected an unparsable or out-of-range strict target.
+    ClassicDeclined,
     /// The policy spec in force binds no single-request plan for the model
     /// ([`Declined::Unbound`]).
     Unbound,
@@ -1373,7 +1378,7 @@ impl OwnPlacer {
         }
         classic_single(registry, policies, model_id, pool, wire, inputs)
             .map(Placed::from)
-            .ok_or(SingleMiss::UNSAID)
+            .map_err(ClassicMiss::into_single_miss)
     }
 
     /// [`Self::select_single`] for a realtime session's set-up, under an
@@ -1470,7 +1475,7 @@ impl OwnPlacer {
         );
         classic_single_of(registry, policies, model_id, snapshot, pool, wire, inputs)
             .map(Placed::from)
-            .ok_or(SingleMiss::UNSAID)
+            .map_err(ClassicMiss::into_single_miss)
     }
 }
 
@@ -1485,7 +1490,7 @@ fn classic_single(
     pool: RoutingPool,
     wire: Option<WireConstraint>,
     inputs: PlacementInputs<'_>,
-) -> Option<Arc<dyn Worker>> {
+) -> Result<Arc<dyn Worker>, ClassicMiss> {
     let snapshot = registry.get_routing_snapshot(model_id);
     classic_over(registry, policies, model_id, &snapshot, pool, wire, inputs)
 }
@@ -1736,7 +1741,7 @@ fn classic_single_of(
     pool: RoutingPool,
     wire: Option<WireConstraint>,
     inputs: PlacementInputs<'_>,
-) -> Option<Arc<dyn Worker>> {
+) -> Result<Arc<dyn Worker>, ClassicMiss> {
     classic_over(registry, policies, model_id, snapshot, pool, wire, inputs)
 }
 
@@ -1754,7 +1759,7 @@ fn classic_over(
     pool: RoutingPool,
     wire: Option<WireConstraint>,
     inputs: PlacementInputs<'_>,
-) -> Option<Arc<dyn Worker>> {
+) -> Result<Arc<dyn Worker>, ClassicMiss> {
     // A placement pinned to its retained plan's wire draws the pool's part on
     // it unnamed: that part may be the pool's own list, and naming it would
     // share one rotation between a pool's placements and their retries.
@@ -1766,26 +1771,50 @@ fn classic_over(
     select_among(registry, policies, model_id, list, named, inputs)
 }
 
+/// Three-variant classic miss so `Result<Arc<dyn Worker>, ClassicMiss>` keeps
+/// `Option<Arc<dyn Worker>>`'s two-word ABI on the happy path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClassicMiss {
+    Unsaid,
+    AllOverloaded,
+    Declined,
+}
+
+const _: () = assert!(
+    size_of::<Result<Arc<dyn Worker>, ClassicMiss>>() == size_of::<Option<Arc<dyn Worker>>>()
+);
+
+impl ClassicMiss {
+    #[cold]
+    fn into_single_miss(self) -> SingleMiss {
+        match self {
+            Self::Unsaid => SingleMiss::UNSAID,
+            Self::AllOverloaded => SingleMiss::unnamed(Unnamed::ClassicOverloaded),
+            Self::Declined => SingleMiss::unnamed(Unnamed::ClassicDeclined),
+        }
+    }
+}
+
 /// Why a pass of the single-worker selection placed nobody.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Miss {
-    /// Nobody was available at the pass's read: the placement's own filter
-    /// left no candidate, or a policy that filters availability itself
-    /// found none.
-    NobodyAvailable,
-    /// The policy declined among the available candidates it was handed.
+    /// At least one routable candidate came free since the pass read it.
+    AvailableNow,
+    /// Every routable candidate was overloaded under `--worker-overload-shed`.
+    AllOverloaded,
+    /// An unparsable or out-of-range strict target missed the available set.
+    TargetDeclined,
+    /// The policy declined or no candidate was routable.
     Declined,
 }
 
 /// The selection behind both single-worker entries: one pass, and one more
 /// when the pass found nobody available while a candidate the request may
-/// use is available now. The pass and the veto fallback each read every
-/// worker's vetoes on their own, so a veto that lifts between the two reads
-/// leaves the pass with nobody and the fallback with a pool that is not all
-/// vetoed: a refusal on a pool that can take the request. A pool with
-/// nobody available keeps its miss, and a policy that declined among
-/// available candidates is not asked again (a strict target on a worker
-/// that is not available, beside workers that are). The second pass repeats
+/// use is available now. On a second miss that still sees admitted
+/// candidates, `veto_fallback` runs the configured policy over them without
+/// re-reading vetoes; an all-overloaded verdict under `--worker-overload-shed`
+/// carries through `ClassicMiss::AllOverloaded` so classification does not
+/// re-read overload flags. The second pass repeats
 /// what a pass records on its way (the routing key's source, the manual
 /// policy's branch, round robin's step), on this path alone.
 fn select_among(
@@ -1795,27 +1824,39 @@ fn select_among(
     candidates: &[Arc<dyn Worker>],
     whole: Option<NamedList<'_>>,
     inputs: PlacementInputs<'_>,
-) -> Option<Arc<dyn Worker>> {
+) -> Result<Arc<dyn Worker>, ClassicMiss> {
     // At most two rounds. The pass has this one caller, so it compiles into
     // the selection and a placement pays for no call between the two.
-    let mut asked_again = false;
+    let mut retry = false;
     loop {
-        match select_pass(registry, policies, model_id, candidates, whole, inputs) {
-            Ok(selected) => return Some(selected),
-            Err(Miss::NobodyAvailable) if !asked_again => {}
-            Err(Miss::NobodyAvailable | Miss::Declined) => return None,
+        match select_pass(
+            registry, policies, model_id, candidates, whole, inputs, retry,
+        ) {
+            Ok(selected) => return Ok(selected),
+            Err(Miss::AvailableNow) if !retry => retry = true,
+            Err(Miss::AllOverloaded) => return Err(ClassicMiss::AllOverloaded),
+            Err(Miss::TargetDeclined) => return Err(ClassicMiss::Declined),
+            Err(Miss::AvailableNow | Miss::Declined) => return Err(ClassicMiss::Unsaid),
         }
-        let came_free = candidates.iter().any(|worker| {
-            worker.is_available()
-                && inputs
-                    .candidate_filter
-                    .is_none_or(|accepts| accepts(worker.as_ref()))
-        });
-        if !came_free {
-            return None;
-        }
-        asked_again = true;
     }
+}
+
+fn target_declined(keeps_target: bool, headers: Option<&HeaderMap>, len: usize) -> bool {
+    keeps_target
+        && header_utils::extract_target_worker(headers)
+            .and_then(|s| s.parse::<usize>().ok())
+            .is_none_or(|i| i >= len)
+}
+
+/// How [`veto_fallback`] treats an admitted candidate on its veto read.
+#[derive(Clone, Copy)]
+enum FallbackMode<'a> {
+    /// Pass one: report `Miss::AvailableNow` so `select_among` retries.
+    Retry,
+    /// Prefiltered policy refused available candidates: never dispatch here.
+    Declined,
+    /// Pass two: run the policy over admitted candidates without re-reading vetoes.
+    Resolve { tried: &'a [String] },
 }
 
 /// One pass of the single-worker selection. `whole` names the
@@ -1824,7 +1865,7 @@ fn select_among(
 /// that list, and reads which workers it was handed once something narrowed
 /// them (a candidate filter that refuses a worker, a policy that needs its
 /// candidates filtered for it, the engines a retry already tried). A miss
-/// says why ([`Miss`]).
+/// says why ([`Miss`]); `resolve_available` enables pass-two policy recovery.
 fn select_pass(
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
@@ -1832,6 +1873,7 @@ fn select_pass(
     candidates: &[Arc<dyn Worker>],
     whole: Option<NamedList<'_>>,
     inputs: PlacementInputs<'_>,
+    resolve_available: bool,
 ) -> Result<Arc<dyn Worker>, Miss> {
     let policy = policies.get_policy_or_default(model_id);
 
@@ -1868,8 +1910,11 @@ fn select_pass(
             .iter()
             .all(|w| *w.worker_type() == WorkerType::Regular);
     let eligible = |worker: &Arc<dyn Worker>| {
-        worker.is_available()
-            || (info.overload_lifted && overload::vetoed_by_overload_alone(worker.as_ref()))
+        if info.overload_lifted {
+            worker.routing_state().eligible_ignoring_overload()
+        } else {
+            worker.is_available()
+        }
     };
 
     // Most policies already apply the complete availability predicate. Give
@@ -1908,9 +1953,17 @@ fn select_pass(
             &untried
         }
     };
+    let mode = if resolve_available {
+        FallbackMode::Resolve {
+            tried: inputs.tried,
+        }
+    } else {
+        FallbackMode::Retry
+    };
     if available.is_empty() {
-        return overload_fallback(registry, policy.name(), model_id, candidates)
-            .ok_or(Miss::NobodyAvailable);
+        return veto_fallback(
+            registry, policies, &policy, model_id, candidates, &mut info, mode,
+        );
     }
     // The name goes with the list itself, read here and nowhere above:
     // whatever narrowed the candidates handed on a list of its own, at
@@ -1920,15 +1973,19 @@ fn select_pass(
     // The registry applies the routing-key sticky override when enabled and
     // otherwise delegates to the configured policy.
     let Some(idx) = policies.select_worker_for_model(&policy, model_id, available, &info) else {
-        // A policy that filters availability itself misses on an
-        // all-overloaded pool the same way the pre-filter empties. Any other
-        // policy was handed available candidates and declined.
-        let miss = if policy_filters_unavailable_workers(policy.as_ref()) {
-            Miss::NobodyAvailable
+        if target_declined(keeps_target, inputs.headers, available.len()) {
+            return Err(Miss::TargetDeclined);
+        }
+        // Self-filtering and overload-lifted session-keyed policies miss only
+        // on eligibility; other prefiltered policies declined available workers.
+        let mode = if policy_filters_unavailable_workers(policy.as_ref()) || info.overload_lifted {
+            mode
         } else {
-            Miss::Declined
+            FallbackMode::Declined
         };
-        return overload_fallback(registry, policy.name(), model_id, candidates).ok_or(miss);
+        return veto_fallback(
+            registry, policies, &policy, model_id, candidates, &mut info, mode,
+        );
     };
     let selected = available[idx].clone();
     if info.overload_lifted && !candidates.iter().any(|w| w.is_available()) {
@@ -1951,31 +2008,69 @@ fn select_pass(
     Ok(selected)
 }
 
-/// The steering default for a pool whose every worker is vetoed, by the
-/// overload thresholds or by the liveness tracker: its least-loaded routable
-/// worker, recorded as a selection under `policy`. Under
-/// `--worker-overload-shed` an overloaded worker is never taken (the caller
-/// sheds an all-overloaded pool); `None` when the pool is not all-vetoed or
-/// has nothing routable.
-fn overload_fallback(
+/// Evaluate a selection miss from one `routing_state()` scan per candidate:
+/// steer on all-vetoed when permitted, carry `AllOverloaded` when shedding,
+/// or run `policy` over the admitted set on pass two without re-reading vetoes.
+#[cold]
+fn veto_fallback(
     registry: &WorkerRegistry,
-    policy: &'static str,
+    policies: &PolicyRegistry,
+    policy: &Arc<dyn LoadBalancingPolicy>,
     model_id: &str,
     candidates: &[Arc<dyn Worker>],
-) -> Option<Arc<dyn Worker>> {
-    let selected = overload::fallback_if_all_vetoed(
+    info: &mut SelectWorkerInfo<'_>,
+    mode: FallbackMode<'_>,
+) -> Result<Arc<dyn Worker>, Miss> {
+    use overload::VetoOutcome;
+    let outcome = overload::evaluate_veto_miss(
         candidates,
         model_id,
         STAGE_SELECTION,
         registry.overload_shed_enabled(),
-    )?;
+        info.overload_lifted,
+        matches!(mode, FallbackMode::Resolve { .. }),
+    );
+    let selected = match (outcome, mode) {
+        (VetoOutcome::Steered(w), _) => w,
+        (VetoOutcome::AvailableNow(mut picked, any_unvetoed), FallbackMode::Resolve { tried }) => {
+            let keeps_target = strict_target(policy.as_ref(), info.headers);
+            if !tried.is_empty() && !keeps_target {
+                let untried = |w: &Arc<dyn Worker>| !was_tried(w.as_ref(), tried);
+                if picked.iter().any(untried) {
+                    picked.retain(untried);
+                }
+            }
+            info.named = None;
+            let idx = crate::policies::with_pre_admitted(|| {
+                policies.select_worker_for_model(policy, model_id, &picked, info)
+            });
+            let Some(idx) = idx else {
+                return Err(
+                    if target_declined(keeps_target, info.headers, picked.len()) {
+                        Miss::TargetDeclined
+                    } else {
+                        Miss::Declined
+                    },
+                );
+            };
+            if info.overload_lifted && !any_unvetoed {
+                Metrics::record_worker_overload_fallback(STAGE_SELECTION);
+            }
+            picked.swap_remove(idx)
+        }
+        (VetoOutcome::AllOverloaded, _) => return Err(Miss::AllOverloaded),
+        (VetoOutcome::AvailableNow(..), FallbackMode::Retry) => return Err(Miss::AvailableNow),
+        (VetoOutcome::Unavailable, _) | (VetoOutcome::AvailableNow(..), FallbackMode::Declined) => {
+            return Err(Miss::Declined);
+        }
+    };
     Metrics::record_worker_selection(
         metrics_labels::WORKER_REGULAR,
         selected.connection_mode().as_metric_label(),
         model_id,
-        policy,
+        policy.name(),
     );
-    Some(selected)
+    Ok(selected)
 }
 
 /// Classify a failed single-worker placement from what it said of placing
@@ -2031,8 +2126,7 @@ pub(crate) fn classify_miss(
     if candidates.is_empty() {
         return Other(NoCandidates);
     }
-    let by_pool = |stage: Option<&'static str>| {
-        let saturated = stage.is_some();
+    let by_pool = |stage: Option<&'static str>, saturated: bool| {
         if (saturated || shedding) && overload::selection_overloaded(candidates, saturated) {
             AllOverloaded
         } else {
@@ -2041,14 +2135,16 @@ pub(crate) fn classify_miss(
     };
     match miss {
         SingleMiss::Shed(name) if name != NotOverloaded.name() => Other(ShedUnder(name)),
-        SingleMiss::Shed(name) => by_pool(Some(name)),
-        SingleMiss::Unnamed(None) => by_pool(None),
+        SingleMiss::Shed(name) => by_pool(Some(name), true),
+        SingleMiss::Unnamed(None) => by_pool(None, false),
         SingleMiss::Unnamed(Some(reason)) => match *reason {
+            Unnamed::ClassicOverloaded => by_pool(None, true),
+            Unnamed::ClassicDeclined => Other(Unavailable),
             Unnamed::Unbound => Other(NoPlanBound(no_plan_bound(model_id, "single-request"))),
             Unnamed::Profile => Other(Refused(unknown_profile())),
             Unnamed::Refused => Other(DecisionFailed(decision_failed(model_id))),
             Unnamed::Typed(refusal, details) => refusal_answer(refusal, details.as_ref())
-                .map_or_else(|| by_pool(None), |answer| Other(Refused(answer))),
+                .map_or_else(|| by_pool(None, false), |answer| Other(Refused(answer))),
         },
     }
 }
@@ -3695,10 +3791,10 @@ fn unpairable(
     ))
 }
 
-/// A pair's admission as Grand Central reads it of this gateway, a
-/// worker at a time and live: a prefill's capacity by the request's prefill
-/// admission, where its route set one, and a decode's room by its gate
-/// ([`pd_admission::has_free_room`]).
+/// A pair's admission as Grand Central reads it of this gateway, live: a
+/// prefill's capacity by the request's prefill admission, where its route set
+/// one, and a decode's room by its gate ([`pd_admission::has_free_room`]). A
+/// side with no active gate is answered whole by [`PairAdmission::open_sides`].
 struct PairGates<'a> {
     prefills: &'a [Arc<dyn Worker>],
     decodes: &'a [Arc<dyn Worker>],
@@ -3729,6 +3825,13 @@ impl PairAdmission for PairGates<'_> {
         self.decodes
             .get(decode)
             .is_some_and(|worker| pd_admission::has_free_room(worker.as_ref()))
+    }
+
+    // Each side reported open agrees with every place it skips: `has_capacity`
+    // is true when `capacity` is `None`, and `has_free_room` is true for every
+    // decode while PD admission is disabled (`admission_window` returns `None`).
+    fn open_sides(&self) -> (bool, bool) {
+        (self.capacity.is_none(), pd_admission::is_disabled())
     }
 }
 
@@ -3761,6 +3864,10 @@ impl PairAdmission for ClaimedGates<'_> {
             .get(decode)
             .is_some_and(|worker| self.claimed.counts(worker))
             || self.gates.has_room(decode)
+    }
+
+    fn open_sides(&self) -> (bool, bool) {
+        self.gates.open_sides()
     }
 }
 
@@ -5238,3 +5345,7 @@ mod unknown_profile;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/common/placement/tried_workers.rs"]
 mod tried_workers;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/common/placement/open_sides.rs"]
+mod open_sides;

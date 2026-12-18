@@ -5945,3 +5945,32 @@ fn group_summary_stays_aligned_when_generation_build_panics() {
     );
     assert_eq!(registry.indexed_group_keys(&w_ok), vec![key("m-occ")]);
 }
+
+impl<G: Generation> super::WorkerRegistry<G> {
+    pub(crate) fn arm_after_model_index_write_pause(
+        &self,
+    ) -> (test_mpsc::Receiver<()>, test_mpsc::Sender<()>) {
+        let (reached_tx, reached_rx) = test_mpsc::channel();
+        let (resume_tx, resume_rx) = test_mpsc::channel();
+        self.transition_test_hooks.lock().after_model_index_write = Some((reached_tx, resume_rx));
+        (reached_rx, resume_tx)
+    }
+
+    pub(crate) fn arm_before_model_deindex_pause(
+        &self,
+    ) -> (test_mpsc::Receiver<()>, test_mpsc::Sender<()>) {
+        let (reached_tx, reached_rx) = test_mpsc::channel();
+        let (resume_tx, resume_rx) = test_mpsc::channel();
+        self.transition_test_hooks.lock().before_model_deindex = Some((reached_tx, resume_rx));
+        (reached_rx, resume_tx)
+    }
+
+    pub(crate) fn arm_after_worker_leave_pause(
+        &self,
+    ) -> (test_mpsc::Receiver<()>, test_mpsc::Sender<()>) {
+        let (reached_tx, reached_rx) = test_mpsc::channel();
+        let (resume_tx, resume_rx) = test_mpsc::channel();
+        self.transition_test_hooks.lock().after_worker_leave = Some((reached_tx, resume_rx));
+        (reached_rx, resume_tx)
+    }
+}
