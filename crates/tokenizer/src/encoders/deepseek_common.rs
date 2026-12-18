@@ -1291,7 +1291,8 @@ mod tests {
         }
     }
 
-    /// Pins kept-capacity bound, exact output capacity, error/panic put-back, and re-entry.
+    /// Pins the kept-capacity bound (including a prefix that grows the buffer past it),
+    /// put-back after render and caller errors or panics, and re-entry.
     #[test]
     fn prompt_scratch_bound_error_panic_and_reentry() {
         use super::super::{deepseek_v32, deepseek_v41};
