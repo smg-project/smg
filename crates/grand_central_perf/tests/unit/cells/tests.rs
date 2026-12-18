@@ -989,7 +989,7 @@ fn confirm_targets_selects_only_failing_instruction_and_growth_cells() {
         cell("plain", "", ""),
         cell("admitted", "", "control = \"plain\""),
         cell("ticket", "", ""),
-        cell("canary-half", "", ""),
+        cell("pair", "", ""),
         cell("turn-fifo", "", ""),
     ]
     .concat();
@@ -1014,14 +1014,8 @@ fn confirm_targets_selects_only_failing_instruction_and_growth_cells() {
             ("plain/64/allocation_calls_per_decision", &[1.0]),
             ("ticket/64/valgrind_instructions_per_decision", &[4_000.0]),
             ("ticket/512/valgrind_instructions_per_decision", &[4_200.0]),
-            (
-                "canary-half/64/valgrind_instructions_per_decision",
-                &[3_890.0],
-            ),
-            (
-                "canary-half/512/valgrind_instructions_per_decision",
-                &[5_915.0],
-            ),
+            ("pair/64/valgrind_instructions_per_decision", &[3_890.0]),
+            ("pair/512/valgrind_instructions_per_decision", &[5_915.0]),
         ],
         &[
             // Steady +2% regression -> confirm plain at 64.
@@ -1039,14 +1033,8 @@ fn confirm_targets_selects_only_failing_instruction_and_growth_cells() {
             ("ticket/64/valgrind_instructions_per_decision", &[4_000.0]),
             ("ticket/512/valgrind_instructions_per_decision", &[4_200.0]),
             // Allowlisted offender -> skip.
-            (
-                "canary-half/64/valgrind_instructions_per_decision",
-                &[3_890.0],
-            ),
-            (
-                "canary-half/512/valgrind_instructions_per_decision",
-                &[5_915.0],
-            ),
+            ("pair/64/valgrind_instructions_per_decision", &[3_890.0]),
+            ("pair/512/valgrind_instructions_per_decision", &[5_915.0]),
         ],
     );
     let gates = report::gates_of(None).unwrap();

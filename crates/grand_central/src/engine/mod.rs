@@ -26,6 +26,7 @@ pub(crate) mod framework;
 pub(crate) mod in_process;
 #[cfg(feature = "in-process")]
 pub(crate) mod lease_events;
+pub(crate) mod masks;
 pub(crate) mod prefix_pass;
 pub(crate) mod prompt_hashes;
 #[cfg(feature = "in-process")]
