@@ -73,6 +73,8 @@ pub use membership_writer::{
 pub use object::object;
 #[cfg(feature = "controller")]
 pub(crate) use object::{dial_address, runtime, wire_number};
+#[cfg(all(test, feature = "controller"))]
+pub(crate) use objects::take_row_lent_reads;
 #[cfg(feature = "follower")]
 pub(crate) use objects::HeldRows;
 pub use objects::Objects;
