@@ -186,25 +186,10 @@ fn reloading_distinct_profile_names_keeps_interned_names_bounded() {
 /// emits one aggregated warning for the load instead of repeating warnings per override variant.
 #[test]
 fn override_variants_emit_one_aggregated_collapse_warning() {
-    use std::{
-        io,
-        sync::{Arc, Mutex},
+    use crate::{
+        document::spec::Override, engine::framework::admission::edges::tests::logged,
+        stages::registry::StageRegistry,
     };
-
-    use crate::{document::spec::Override, stages::registry::StageRegistry};
-
-    #[derive(Clone, Default)]
-    struct Buffer(Arc<Mutex<Vec<u8>>>);
-
-    impl io::Write for Buffer {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
 
     let catalog = StageRegistry::builtin().naming_profiles();
     let mut doc = PolicySpec::preset("round_robin").expect("preset");
@@ -212,18 +197,14 @@ fn override_variants_emit_one_aggregated_collapse_warning() {
     for i in 0..5 {
         doc.profiles.insert(format!("custom_{i}"), template.clone());
     }
+    doc.generation = 7;
     doc.bindings[0].profile = Some("custom_0".into());
     doc.bindings[0].profile_override = Override::Allowed;
     let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec");
 
-    let buffer = Buffer::default();
-    let writer = buffer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
+    let mut logs = String::new();
     let ((), interned) = with_profile_cap(1, || {
-        tracing::subscriber::with_default(subscriber, || {
+        logs = logged(|| {
             let engine = InProcess::new(spec);
             assert_eq!(engine.loaded().label_at(0), "custom_0");
             assert_eq!(engine.loaded().label_at(1), PROFILE_OTHER);
@@ -231,14 +212,16 @@ fn override_variants_emit_one_aggregated_collapse_warning() {
     });
     assert_eq!(interned, 1);
 
-    let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).expect("utf8 logs");
     let warns = logs.lines().filter(|line| line.contains("WARN")).count();
     assert_eq!(
         warns, 1,
         "expected one aggregated WARN for the spec load, got {warns}:\n{logs}"
     );
     assert!(
-        logs.contains("collapsed=4") && logs.contains("interned=1") && logs.contains("cap=1"),
+        logs.contains("generation=7")
+            && logs.contains("collapsed=4")
+            && logs.contains("interned=1")
+            && logs.contains("cap=1"),
         "expected aggregated collapse summary in log, got: {logs}"
     );
 }

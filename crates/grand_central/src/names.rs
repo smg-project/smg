@@ -81,11 +81,12 @@ impl ProfileCollapses {
         self.cap = cap;
     }
 
-    pub(crate) fn warn(self) {
+    pub(crate) fn warn(self, generation: u64) {
         if self.seen.is_empty() {
             return;
         }
         tracing::warn!(
+            generation,
             collapsed = self.seen.len(),
             example_prefix = %self.example_prefix,
             example_bytes = self.example_bytes,
@@ -96,6 +97,17 @@ impl ProfileCollapses {
             "profile labels collapsed to fallback"
         );
     }
+}
+
+#[cfg(feature = "in-process")]
+fn lookup_profile(name: &str) -> (&'static str, Option<(usize, usize)>) {
+    #[cfg(test)]
+    if let Some(found) = tests::intern_test_profile(name) {
+        return found;
+    }
+    let names = PROFILE_NAMES.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = names.lock().unwrap_or_else(PoisonError::into_inner);
+    intern_profile_among(&mut guard, name, MAX_INTERNED_PROFILES)
 }
 
 /// `name` as a `&'static str` profile label: built-in presets and side names return static
@@ -111,18 +123,7 @@ pub(crate) fn intern_profile(
     if let Some(known) = known_profile_label(name) {
         return known;
     }
-    #[cfg(test)]
-    if let Some((label, collapsed)) = tests::intern_test_profile(name) {
-        if let Some((interned, cap)) = collapsed {
-            collapses.record(at, name, interned, cap);
-        }
-        return label;
-    }
-    let (label, collapsed) = {
-        let names = PROFILE_NAMES.get_or_init(|| Mutex::new(HashSet::new()));
-        let mut guard = names.lock().unwrap_or_else(PoisonError::into_inner);
-        intern_profile_among(&mut guard, name, MAX_INTERNED_PROFILES)
-    };
+    let (label, collapsed) = lookup_profile(name);
     if let Some((interned, cap)) = collapsed {
         collapses.record(at, name, interned, cap);
     }

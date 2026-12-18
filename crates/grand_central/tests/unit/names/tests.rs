@@ -148,40 +148,18 @@ fn epd_side_profiles_bypass_custom_profile_cap() {
 }
 
 /// Collapsing custom profile names to `other` (for overflow or byte length) aggregates into
-/// one warning carrying the collapse count, table size, cap, byte length, and a bounded UTF-8 prefix.
+/// one warning carrying the generation, collapse count, table size, cap, byte length, and a
+/// bounded UTF-8 prefix.
 #[cfg(feature = "in-process")]
 #[test]
 fn profile_label_collapse_logs_warning_with_bounded_prefix() {
-    use std::{
-        io,
-        sync::{Arc, Mutex},
-    };
-
     use super::{intern_profile, ProfileCollapses, MAX_PROFILE_LABEL_BYTES, PROFILE_OTHER};
-
-    #[derive(Clone, Default)]
-    struct Buffer(Arc<Mutex<Vec<u8>>>);
-
-    impl io::Write for Buffer {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let buffer = Buffer::default();
-    let writer = buffer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
+    use crate::engine::framework::admission::edges::tests::logged;
 
     let oversized = format!("{}é{}", "a".repeat(63), "z".repeat(MAX_PROFILE_LABEL_BYTES));
+    let mut logs = String::new();
     let ((), interned) = with_profile_cap(1, || {
-        tracing::subscriber::with_default(subscriber, || {
+        logs = logged(|| {
             let mut collapses = ProfileCollapses::default();
             assert_eq!(intern_profile(&oversized, 0, &mut collapses), PROFILE_OTHER);
             assert_eq!(intern_profile("kept", 1, &mut collapses), "kept");
@@ -194,16 +172,16 @@ fn profile_label_collapse_logs_warning_with_bounded_prefix() {
                 intern_profile("overflow-profile", 2, &mut collapses),
                 PROFILE_OTHER
             );
-            collapses.warn();
+            collapses.warn(42);
         });
     });
     assert_eq!(interned, 1);
 
-    let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).expect("utf8 logs");
     let warns = logs.lines().filter(|line| line.contains("WARN")).count();
     assert_eq!(warns, 1, "expected one aggregated WARN, got: {logs}");
     assert!(
-        logs.contains("collapsed=2")
+        logs.contains("generation=42")
+            && logs.contains("collapsed=2")
             && logs.contains(&format!("example_prefix={}", "a".repeat(63)))
             && logs.contains(&format!("example_bytes={}", oversized.len()))
             && logs.contains("interned=1")

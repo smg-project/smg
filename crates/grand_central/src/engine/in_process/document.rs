@@ -500,9 +500,10 @@ impl InForce {
     /// What the engine holds of `spec`, under the next number of the
     /// process.
     pub(super) fn of(spec: AppliedSpec) -> Self {
+        let generation = spec.generation();
         let mut collapses = ProfileCollapses::default();
         let document = Self::build(spec, &mut collapses);
-        collapses.warn();
+        collapses.warn(generation);
         document
     }
 
