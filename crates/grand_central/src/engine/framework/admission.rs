@@ -1837,10 +1837,8 @@ impl Held {
             } else {
                 member.parts.fill(None);
             }
-            let cleared = since.commit_restate(was, is, || {
-                load.restating.fetch_add(1, SeqCst);
-                restating.since = None;
-            });
+            restating.since = None;
+            let cleared = since.commit_restate(was, is, true);
             if (cleared || (sized_pool && (wake_sized || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
             {

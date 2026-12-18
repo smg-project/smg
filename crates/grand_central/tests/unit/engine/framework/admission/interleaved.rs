@@ -22,7 +22,8 @@ use crate::{
     engine::{
         decision::Target,
         framework::admission::{
-            at_the_in_flight_read, over_bit, put_out::Carried, uncounted_bit, CROSSED, UNCOUNTED,
+            at_the_in_flight_read, over_bit, put_out::Carried, uncounted_bit, BandEntries,
+            BandTerms, Hold, CROSSED, UNCOUNTED,
         },
         records::WorkerVerdict,
         view::Role,
@@ -1737,4 +1738,329 @@ fn url_panic_in_rebind_and_vacant_staffed_preserves_live_membership_and_sizing()
         assert!(kept.by_url.contains_key(old_url));
         assert!(!kept.by_url.contains_key("http://worker-url-new:8000"));
     }
+}
+
+#[test]
+fn restate_racing_pick_cancelled_during_recross_does_not_strand_idle_worker() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let reqs = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    let tokens = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally))
+    };
+    let (room, start) = leaked(vec![reqs, tokens]);
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("pool-0 member");
+    assert!(member.load.live_worker.is_none());
+
+    // Mark rule 0 overloaded, then end the send so the next restate clears the mark.
+    room.send(&tally, 0, 0, start);
+    assert!(!room.load_limits.open());
+    room.end(&tally, 0, 0, start);
+
+    // After loop 2 samples 0 on both rules, a racing pick arrives against the old mark,
+    // then cancels inside `crossed_with_pending` between rule 0's tally read and `fetch_or`.
+    let picked = Arc::new(AtomicBool::new(false));
+    let picked_in = Arc::clone(&picked);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled_in = Arc::clone(&cancelled);
+    let mut steps = 0;
+    between(move || {
+        steps += 1;
+        if steps == 2 {
+            picked_in.store(room.pick(1, 0, Part::default()), SeqCst);
+            let cancelled_cross = Arc::clone(&cancelled_in);
+            AT_THE_CROSSING.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    let cancelled_inner = Arc::clone(&cancelled_cross);
+                    AT_THE_CROSSING.with(|inner| {
+                        *inner.borrow_mut() = Some(Box::new(move || {
+                            room.admitted.unbook(Key::Seed(1), FIRST);
+                            cancelled_inner.store(true, SeqCst);
+                        }));
+                    });
+                }));
+            });
+        }
+    });
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(1));
+    drop(BETWEEN.with(RefCell::take));
+
+    assert!(picked.load(SeqCst), "racing pick must land");
+    assert!(
+        cancelled.load(SeqCst),
+        "cancellation hook must run between rule 0's tally read and fetch_or"
+    );
+    assert_eq!(member.load.on.read(), (0, 0, 0));
+    assert_eq!(
+        member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "cancelled racing pick must not leave idle worker overloaded"
+    );
+    assert_eq!(room.load_limits.pools[0].free[0].load(SeqCst), 1);
+    assert!(room.load_limits.open());
+    assert!(!room.overloaded(0));
+}
+
+#[test]
+fn commit_restate_failed_live_recheck_closes_higher_priority_band() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let entry = BandTerms {
+        bands: (-10, -1),
+        reserved_share: 0.5,
+        ..BandTerms::default()
+    };
+    let hold = Hold {
+        entries: BandEntries::of([entry]),
+        ..COUNT_ONLY
+    };
+    let mixed = load_limit(
+        &[(CostTerm::SentTokens, 1.0), (CostTerm::InFlight, 1.0)],
+        4096.0,
+        Some(&tally),
+    );
+    let reported = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(QUEUED, 1.0)], 12.0, None)
+    };
+    let room: &'static Room = Box::leak(Box::new(room_holding(
+        hold,
+        move |_| vec![mixed, reported],
+        1,
+    )));
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    assert_eq!(room.load_limits.hold().entries.level_of(-10), 0);
+    assert_eq!(room.load_limits.hold().entries.level_of(-100), 1);
+
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("pool-0 member");
+    let at = start + Duration::from_secs(1);
+
+    // Reach level 1 (2,048) while keeping level 0 (4,096) open, then end the send so the next
+    // restate clears only level 1 (1,001 <= reopen mark 1,024).
+    let initial = Part {
+        tokens: 1000,
+        uncached: 0,
+    };
+    assert!(room.pick(1, 0, initial));
+    room.send(&tally, 0, 1048, at);
+    assert_eq!(member.load.over.load(SeqCst) & over_bit(0, 0), 0);
+    assert_ne!(member.load.over.load(SeqCst) & over_bit(0, 1), 0);
+    assert_eq!(room.load_limits.pools[0].free[0].load(SeqCst), 1);
+    assert_eq!(room.load_limits.pools[0].free[1].load(SeqCst), 0);
+    room.end(&tally, 0, 1048, at);
+
+    // After loop 2 samples 1,001 on rule 0, resize booking 1 to 4,096 while `restating` is odd
+    // and fail `Worker::load()` inside `commit_restate`'s racing-send recheck.
+    let resized = Arc::new(AtomicBool::new(false));
+    let resized_in = Arc::clone(&resized);
+    let rejudge_set = Arc::new(AtomicBool::new(false));
+    let rejudge_set_in = Arc::clone(&rejudge_set);
+    let member_in = Arc::clone(&member);
+    let tally_in = Arc::clone(&tally);
+    let mut steps = 0;
+    between(move || {
+        steps += 1;
+        if steps == 2 {
+            let full = Part {
+                tokens: 4096,
+                uncached: 0,
+            };
+            let lease = Lease {
+                issued_micros: room.clock.micros(at),
+                tokens: 4096,
+                ..Lease::default()
+            };
+            let target = Target {
+                id: room.ids[0],
+                ..Target::default()
+            };
+            tally_in.dispatched(&lease, &target, Side::Single, 0, || true);
+            let moved =
+                room.admitted
+                    .sent_booked(Key::Seed(1), FIRST, (room.ids[0], 0), (full, None));
+            resized_in.store(moved, SeqCst);
+            rejudge_set_in.store(member_in.load.rejudge.load(SeqCst), SeqCst);
+            at_the_in_flight_read(|| {
+                panic!("simulated Worker::load panic during live recheck");
+            });
+        }
+    });
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        room.admitted.swept(&room.clock, at);
+    }));
+    drop(BETWEEN.with(RefCell::take));
+    assert_injected_panic(unwound, "simulated Worker::load panic during live recheck");
+    assert!(resized.load(SeqCst));
+    assert!(rejudge_set.load(SeqCst));
+    assert_eq!(member.load.restating.load(SeqCst) & 1, 0);
+    assert_ne!(
+        member.load.over.load(SeqCst) & uncounted_bit(0),
+        0,
+        "failed live recheck must mark unverified mixed rule uncounted"
+    );
+    assert_eq!(
+        room.load_limits.pools[0].free[0].load(SeqCst),
+        0,
+        "failed live recheck must close level 0 high-priority capacity"
+    );
+    assert_eq!(room.load_limits.pools[0].free[1].load(SeqCst), 0);
+    assert!(
+        !room.load_limits.open_at(0),
+        "level 0 latch must be closed after failed live recheck"
+    );
+    assert_eq!(
+        room.admitted
+            .verdicts(&room.load_limits, Some(-10))
+            .overloaded(Role::Single, (room.ids[0], 0)),
+        Some(true),
+        "high-priority verdict must be overloaded after failed live recheck"
+    );
+
+    // Once Worker::load recovers, a clean restate at 4,096 marks both bands overloaded.
+    room.admitted.swept(&room.clock, at);
+    assert_eq!(member.load.over.load(SeqCst) & uncounted_bit(0), 0);
+    assert_ne!(member.load.over.load(SeqCst) & over_bit(0, 0), 0);
+    assert_ne!(member.load.over.load(SeqCst) & over_bit(0, 1), 0);
+    assert_eq!(room.load_limits.pools[0].free[0].load(SeqCst), 0);
+    assert_eq!(room.load_limits.pools[0].free[1].load(SeqCst), 0);
+}
+
+#[test]
+fn commit_restate_clears_rejudge_when_over_word_moved() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let reqs = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    let in_flight = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None)
+    };
+    let (room, start) = leaked(vec![reqs, in_flight]);
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("pool-0 member");
+    let at = start + Duration::from_secs(1);
+
+    // During an odd restate turn, a live-worker pick sets `over_bit(0, 0)` (moving `was != read`)
+    // and its `stabilize(false)` defers via `rejudge = true`.
+    let over_in_turn = Arc::new(AtomicU64::new(0));
+    let over_in_turn_in = Arc::clone(&over_in_turn);
+    let rejudge_in_turn = Arc::new(AtomicBool::new(false));
+    let rejudge_in_turn_in = Arc::clone(&rejudge_in_turn);
+    let member_in = Arc::clone(&member);
+    look::on_the_look_step(move || {
+        assert!(room.pick(1, 0, Part::default()));
+        over_in_turn_in.store(member_in.load.over.load(SeqCst), SeqCst);
+        rejudge_in_turn_in.store(member_in.load.rejudge.load(SeqCst), SeqCst);
+    });
+    room.admitted.swept(&room.clock, at);
+    assert_ne!(
+        over_in_turn.load(SeqCst) & over_bit(0, 0),
+        0,
+        "racing pick must move over word so was != read"
+    );
+    assert!(
+        rejudge_in_turn.load(SeqCst),
+        "live-worker pick during odd turn must set rejudge"
+    );
+    assert!(
+        !member.load.rejudge.load(SeqCst),
+        "commit_restate must unconditionally clear rejudge even when was != read"
+    );
+
+    // Next unchanged restate must run only loop 2's single `in_flight` read (no extra stabilize).
+    let extra_read = Arc::new(AtomicBool::new(false));
+    let extra_read_in = Arc::clone(&extra_read);
+    at_the_in_flight_read(move || {
+        let extra_read_second = Arc::clone(&extra_read_in);
+        at_the_in_flight_read(move || {
+            extra_read_second.store(true, SeqCst);
+        });
+    });
+    room.admitted.swept(&room.clock, at);
+    assert!(
+        !extra_read.load(SeqCst),
+        "unchanged follow-up restate must not run a spurious stabilize from a stale rejudge flag"
+    );
+}
+
+#[test]
+fn failed_rollback_recheck_preserves_staged_crossing_when_booking_cancels_in_panic_hook() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, Some(&tally));
+    let in_flight = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None)
+    };
+    let (room, start) = leaked(vec![tokens, in_flight]);
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("pool-0 member");
+    let at = start + Duration::from_secs(1);
+
+    room.send(&tally, 0, 6, at);
+    assert!(room.load_limits.open());
+
+    // A 4-token booking arrives while 6 sent tokens are drained; in the rollback recheck, rule 0
+    // observes 10/10, then rule 1's hook cancels the 4-token booking (dropping `on` to 6) before
+    // panicking so rereading atomics alone would see 6/10 and lose hysteresis.
+    let picked = Arc::new(AtomicBool::new(false));
+    let picked_in = Arc::clone(&picked);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled_in = Arc::clone(&cancelled);
+    look::on_the_look_step(move || {
+        let four = Part {
+            tokens: 4,
+            uncached: 0,
+        };
+        picked_in.store(room.pick(1, 0, four), SeqCst);
+        let cancelled_hook = Arc::clone(&cancelled_in);
+        at_the_in_flight_read(move || {
+            let cancelled_recheck = Arc::clone(&cancelled_hook);
+            at_the_in_flight_read(move || {
+                room.admitted.unbook(Key::Seed(1), FIRST);
+                cancelled_recheck.store(true, SeqCst);
+                panic!("persistent Worker::load panic after in-hook cancellation");
+            });
+            panic!("simulated Worker::load panic in loop 2");
+        });
+    });
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        room.admitted.swept(&room.clock, at);
+    }));
+    assert_injected_panic(unwound, "simulated Worker::load panic in loop 2");
+    assert!(picked.load(SeqCst));
+    assert!(cancelled.load(SeqCst));
+    assert_eq!(member.load.restating.load(SeqCst) & 1, 0);
+    assert_ne!(
+        member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "staged 10/10 crossing on rule 0 must survive cancellation inside rule 1's panic hook"
+    );
+
+    // Clean restate at 6/10 must stay closed by hysteresis until usage drops to 5 or below.
+    room.admitted.swept(&room.clock, at);
+    assert_eq!(
+        member.load.over.load(SeqCst) & (uncounted_bit(0) | uncounted_bit(1)),
+        0
+    );
+    assert_ne!(
+        member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "clean restate at 6/10 must keep rule 0 closed after preserved staged crossing"
+    );
+    assert!(!room.load_limits.open());
+    assert!(room.overloaded(0));
+
+    room.end(&tally, 0, 6, at);
+    room.admitted.swept(&room.clock, at);
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(room.load_limits.open());
 }

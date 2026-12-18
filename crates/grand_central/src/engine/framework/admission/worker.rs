@@ -337,29 +337,38 @@ impl LoadLimits {
 }
 
 /// Defers `+free` deltas from clearing transitions in [`Since::stabilize`] and
-/// [`Since::commit_restate`] until the follow-up re-cross finishes, and absorbs matching
-/// `-free` deltas from re-crosses or subsequent set transitions so `PoolRoom::free` never
-/// transiently exceeds its true count and a self-canceling re-cross does not spuriously dip
-/// `free` or close the latch. On unwind, restores unverified cleared marks before
-/// flushing remaining deltas.
+/// [`Since::commit_restate`] until revalidation finishes, absorbing matching `-free`
+/// deltas so `PoolRoom::free` never transiently exceeds its true count. On unwind,
+/// restores unverified cleared marks, commits staged crossings, fails closed when armed,
+/// flushes remaining deltas, and closes an active restate turn.
 struct PendingFree<'a> {
+    since: &'a Since,
     load_limits: &'a LoadLimits,
     pool: usize,
-    over: &'a AtomicU64,
     deltas: [i32; BandEntries::LEVELS],
     unverified: u64,
+    staged: u64,
+    staged_turn: Option<u32>,
+    fail_closed: bool,
+    ends_turn: bool,
+    armed: bool,
     any: bool,
 }
 
 impl<'a> PendingFree<'a> {
     #[inline]
-    fn new(load_limits: &'a LoadLimits, pool: usize, over: &'a AtomicU64) -> Self {
+    fn new(since: &'a Since, fail_closed: bool, ends_turn: bool) -> Self {
         Self {
-            load_limits,
-            pool,
-            over,
+            since,
+            load_limits: &since.load_limits,
+            pool: since.pool,
             deltas: [0; BandEntries::LEVELS],
             unverified: 0,
+            staged: 0,
+            staged_turn: None,
+            fail_closed,
+            ends_turn,
+            armed: true,
             any: false,
         }
     }
@@ -417,7 +426,7 @@ impl<'a> PendingFree<'a> {
     }
 
     fn flush(mut self) -> bool {
-        self.unverified = 0;
+        self.armed = false;
         self.apply()
     }
 
@@ -447,9 +456,27 @@ impl<'a> PendingFree<'a> {
 
 impl Drop for PendingFree<'_> {
     fn drop(&mut self) {
-        if self.unverified != 0 {
-            let was = self.over.fetch_or(self.unverified, SeqCst);
-            if self.apply_closing(was, was | self.unverified) {
+        if !self.armed {
+            return;
+        }
+        let mut marks = self.unverified;
+        if self.fail_closed {
+            marks |= self.since.unwind_marks(self.ends_turn);
+        }
+        if self.staged != 0
+            && self
+                .staged_turn
+                .is_none_or(|turn| self.since.load.restating.load(SeqCst) == turn)
+        {
+            marks |= self.staged;
+        }
+        if marks != 0 {
+            let was = self.since.load.over.fetch_or(marks, SeqCst);
+            let closed = self.apply_closing(was, was | marks);
+            if closed
+                || (self.fail_closed
+                    && self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0)
+            {
                 self.load_limits.close(self.pool);
             }
         }
@@ -457,19 +484,9 @@ impl Drop for PendingFree<'_> {
             self.load_limits.latched();
             self.load_limits.owe();
         }
-    }
-}
-
-struct CommitUnwind<'a> {
-    since: Option<&'a Since>,
-    next: u64,
-    fail_closed: bool,
-}
-
-impl Drop for CommitUnwind<'_> {
-    fn drop(&mut self) {
-        if let Some(since) = self.since.take() {
-            since.apply_unwind_marks(self.next, self.fail_closed);
+        if self.ends_turn {
+            self.since.load.restating.fetch_add(1, SeqCst);
+            let _ = self.since.load.rejudge.swap(false, SeqCst);
         }
     }
 }
@@ -612,10 +629,18 @@ impl Since {
 
     #[cold]
     #[inline(never)]
-    fn crossed_with_pending(&self, pending: Option<&mut PendingFree<'_>>) -> u64 {
+    fn crossed_with_pending(&self, mut pending: Option<&mut PendingFree<'_>>) -> u64 {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
         let mut marks = 0;
+        if let Some(pending) = pending.as_deref_mut() {
+            pending.staged = 0;
+            pending.staged_turn = if pending.ends_turn {
+                None
+            } else {
+                Some(self.load.restating.load(SeqCst) & !1)
+            };
+        }
         let rules = load_limits.readings(&self.load);
         for (at, (rule, stated)) in rules.enumerate() {
             if rule.pool != self.pool || !rule.reads_sends() {
@@ -628,9 +653,17 @@ impl Since {
             let added = rule.added_on(&self.load);
             for level in 0..entries.levels() {
                 if load_limits.reaches(rule.marks(entries, level, cap).0, held, added) {
-                    marks |= over_bit(at, level);
+                    let bit = over_bit(at, level);
+                    marks |= bit;
+                    if let Some(pending) = pending.as_deref_mut() {
+                        pending.staged |= bit;
+                    }
                 }
             }
+        }
+        if let Some(pending) = pending.as_deref_mut() {
+            pending.staged = 0;
+            pending.staged_turn = None;
         }
         if self.load.over.load(SeqCst) & marks == marks {
             return 0;
@@ -671,47 +704,44 @@ impl Since {
         self.stabilize(true)
     }
 
-    fn apply_unwind_marks(&self, counted_mask: u64, mark_uncounted: bool) {
+    fn unwind_marks(&self, owns_turn: bool) -> u64 {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
+        let counted_mask = self.load.over.load(SeqCst);
+        let turn = self.load.restating.load(SeqCst);
+        let consistent = owns_turn || turn & 1 == 0;
         let mut marks = 0u64;
         for (at, (rule, stated)) in load_limits.readings(&self.load).enumerate() {
             if rule.pool != self.pool || !rule.reads_sends() {
                 continue;
             }
-            if mark_uncounted {
-                marks |= uncounted_bit(at);
-            }
-            if rule.terms.in_flight == 0.0 && counted_mask & uncounted_bit(at) == 0 {
+            marks |= uncounted_bit(at);
+            if consistent && rule.terms.in_flight == 0.0 && counted_mask & uncounted_bit(at) == 0 {
                 let (held, cap) = stated.read();
                 let added = rule.added_on(&self.load);
-                for level in 0..entries.levels() {
-                    if load_limits.reaches(rule.marks(entries, level, cap).0, held, added) {
-                        marks |= over_bit(at, level);
+                if owns_turn || self.load.restating.load(SeqCst) == turn {
+                    for level in 0..entries.levels() {
+                        if load_limits.reaches(rule.marks(entries, level, cap).0, held, added) {
+                            marks |= over_bit(at, level);
+                        }
                     }
                 }
             }
         }
-        if marks != 0 {
-            let was = self.load.over.fetch_or(marks, SeqCst);
-            load_limits.moved(self.pool, was, was | marks);
-            if load_limits.enforced_queue_pools() & (1 << self.pool) != 0 {
-                load_limits.close(self.pool);
-            }
-        }
+        marks
     }
 
-    /// Rechecks marks on unwind; if that check panics, marks send-reading rules
-    /// on this pool uncounted while preserving confirmed crossings on rules that
-    /// do not read live `in_flight`.
+    /// Rechecks marks on unwind; if that check panics, [`PendingFree`] marks
+    /// send-reading rules on this pool uncounted while preserving staged and
+    /// non-`in_flight` crossings.
     #[cold]
     #[inline(never)]
     pub(super) fn recheck_unwind(&self, notify_resized: bool) {
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-            let _ = self.stabilize(notify_resized);
+            let pending = PendingFree::new(self, true, false);
+            let _ = self.stabilize_with_pending(notify_resized, pending);
         })) {
             release(payload);
-            self.apply_unwind_marks(self.load.over.load(SeqCst), true);
         }
     }
 
@@ -741,8 +771,7 @@ impl Since {
     #[cold]
     #[inline(never)]
     fn stabilize(&self, notify_resized: bool) -> bool {
-        let pending = PendingFree::new(&self.load_limits, self.pool, &self.load.over);
-        self.stabilize_with_pending(notify_resized, pending)
+        self.stabilize_with_pending(notify_resized, PendingFree::new(self, false, false))
     }
 
     #[cold]
@@ -766,7 +795,7 @@ impl Since {
                 net_cleared &= !recrossed;
             }
             pending.unverified = 0;
-            if !live || (recrossed == 0 && step.added == 0) {
+            if recrossed == 0 && (!live || step.added == 0) {
                 break;
             }
         }
@@ -796,6 +825,8 @@ impl Since {
                 was = self.load.over.load(SeqCst);
                 continue;
             }
+            pending.staged = 0;
+            pending.staged_turn = Some(turn);
             let mut next = was;
             let rules = load_limits.readings(&self.load);
             for (at, (rule, stated)) in rules.enumerate() {
@@ -811,7 +842,11 @@ impl Since {
                     let overloaded = if was & bit != 0 {
                         !load_limits.is_back((over, back), held, added, 0.0)
                     } else {
-                        load_limits.reaches(over, held, added)
+                        let crossed = load_limits.reaches(over, held, added);
+                        if crossed {
+                            pending.staged |= bit;
+                        }
+                        crossed
                     };
                     if overloaded {
                         next |= bit;
@@ -820,6 +855,8 @@ impl Since {
                     }
                 }
             }
+            pending.staged = 0;
+            pending.staged_turn = None;
             if self.load.restating.load(SeqCst) != turn {
                 // A restate began inside the reads: judge again.
                 was = self.load.over.load(SeqCst);
@@ -876,13 +913,13 @@ impl Since {
     /// overload or not-ready mark or restored room.
     #[cfg(test)]
     pub(super) fn restated(&self, read: u64, is: u64) -> bool {
-        self.commit_restate(read, is, || {})
+        self.commit_restate(read, is, false)
     }
 
-    /// Commits a restate's verdict transition, flips `restating` via `end_turn`,
-    /// and holds `+free` deltas in [`PendingFree`] through racing-send and
-    /// deferred-`rejudge` revalidation.
-    pub(super) fn commit_restate(&self, read: u64, is: u64, end_turn: impl FnOnce()) -> bool {
+    /// Commits a restate's verdict transition, keeps `restating` odd across the
+    /// racing-send recheck when `ends_turn` is set, and holds `+free` deltas in
+    /// [`PendingFree`] through racing-send and deferred-`rejudge` revalidation.
+    pub(super) fn commit_restate(&self, read: u64, is: u64, ends_turn: bool) -> bool {
         let mut was = read;
         loop {
             let moved = was ^ read;
@@ -891,32 +928,27 @@ impl Since {
                 Ok(_) => {
                     let cleared_bits = was & !next & !UNREPORTED;
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
-                    let mut unwind = CommitUnwind {
-                        since: Some(self),
-                        next,
-                        fail_closed: false,
-                    };
-                    let mut pending =
-                        PendingFree::new(&self.load_limits, self.pool, &self.load.over);
+                    let mut pending = PendingFree::new(self, true, ends_turn);
                     if was != next {
                         if pending.apply_closing(was, next) {
                             self.load_limits.close(self.pool);
                         }
                         pending.unverified = cleared_bits;
                     }
-                    end_turn();
                     // A send or resize may have seen a mark or uncounted state that the restate just cleared.
                     let recrossed = cleared_bits != 0
                         && (self.load.on.past(&self.load.near) || self.load.in_flight_past_near())
                         && self.crossed_with_pending(Some(&mut pending)) != 0;
-                    let rejudge = was != read || self.load.rejudge.swap(false, SeqCst);
-                    if rejudge || (recrossed && self.load.live_worker.is_some()) {
-                        unwind.fail_closed = rejudge && pending.unverified == 0;
+                    if std::mem::take(&mut pending.ends_turn) {
+                        self.load.restating.fetch_add(1, SeqCst);
+                    }
+                    let flagged = self.load.rejudge.swap(false, SeqCst);
+                    let rejudge = was != read || flagged;
+                    if rejudge || recrossed {
                         cleared |= self.stabilize_with_pending(rejudge, pending);
                     } else {
                         cleared |= pending.flush();
                     }
-                    unwind.since = None;
                     return cleared;
                 }
                 Err(now) => was = now,
