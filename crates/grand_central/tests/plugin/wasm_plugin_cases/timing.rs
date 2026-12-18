@@ -2,14 +2,15 @@
 //! late leaves of the budget and of a window, an arming and its length, and a destructor's own
 //! bound.
 //!
-//! In these cases the first held call on an unarmed thread has no reading of its start: it is
-//! counted unread and arms the thread. Later held calls on an armed thread are read, and the host's
-//! stall. Counts of failures are exact; the `unread` and `stalls` tallies are floors unless a test
-//! says otherwise, since a hold of the runner's own is a hold too. A claim that holds only where
-//! the thread's own clock shows the runner did not intervene (a share of the budget on the CPU, a
-//! hold past the case's own) is asserted only there, and otherwise `excused`. A stop of the whole
-//! process that lands inside the case's own hold makes that sleep end on the CPU: the thread's
-//! clock moves by about the hold, and that time is the call's by any reading.
+//! In these cases the first call held past its frame on an unarmed thread has no reading of its
+//! start: it is counted unread and arms the thread. Later such calls on an armed thread are read,
+//! and the host's stall. Counts of failures are exact; the `unread` and `stalls` tallies are floors
+//! unless a test says otherwise, since a hold of the runner's own is a hold too. A claim that holds
+//! only where the thread's own clock shows the runner did not intervene (a share of the budget on
+//! the CPU, a hold past the case's own) is asserted only there, and otherwise `excused`; where a
+//! case names another lawful world, that world's counts are asserted instead (`other_world`). A
+//! stop of the whole process that lands inside the case's own hold makes that sleep end on the CPU:
+//! the thread's clock moves by about the hold, and that time is the call's by any reading.
 
 use std::sync::Arc;
 
@@ -424,9 +425,10 @@ fn rebuilt(case: &str, plugin: &Plugin, quiet: bool) -> bool {
 /// run-out would be its own failure. Nothing says whether the time before the run-out was a hold or
 /// the plugin's own past its fuel, so the run-out is counted with the calls nothing read and arms
 /// the thread: a second score, held past its bound this time, has a reading of its start and is the
-/// host's stall, where a thread that was not armed counts it unread too. The count is exact in
-/// every run where the pick ran out and the close rebuilt the dropped instance (`rebuilt` names the
-/// two other runs); the route is asserted where the witness says a remainder reached the pick.
+/// host's stall, where a thread that was not armed counts it unread too. The failure and budget
+/// counts are exact in every run where the pick ran out and the close rebuilt the dropped instance
+/// (`rebuilt` names the two other runs); the route is asserted where the witness says a remainder
+/// reached the pick.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_burn_that_runs_out_under_what_a_hold_short_of_late_left_is_the_decisions_budget_spent() {

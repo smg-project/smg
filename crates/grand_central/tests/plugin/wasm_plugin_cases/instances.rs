@@ -2,11 +2,13 @@
 //! lent, a new build, and which instance hears what a thread tells.
 //!
 //! A lazy `init` and a warm-up run on the wall clock, and the host ends one at its frame's
-//! deadline. A test that reads one runs under [`tried`]: a try whose counts show an instantiation
-//! begun that made no instance, in a decision that took the frame or more on that clock, says so
-//! ([`made_again`]) and is made again, [`TRIES`] at most ([`PLACES`] pairs in a pair search). The
-//! thread's own clock can count that time as the thread's (see `loaded`), so the witness reads the
-//! wall clock. The try that stands, the last included, asserts every other read.
+//! deadline. A test that reads one makes a try or a pair again: a try whose counts show an
+//! instantiation begun that made no instance, in a decision that took the frame or more on that
+//! clock, says so ([`made_again`]) and is made again: under [`tried`], [`TRIES`] at most, each try
+//! searching anew where it searches for a place; in the hold case's own search, [`PLACES`] pairs at
+//! most, the last going on. The thread's own clock can count that time as the thread's (see
+//! `loaded`), so the witness reads the wall clock. The try that stands, the last included, asserts
+//! every other read.
 
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -623,18 +625,19 @@ fn a_hold_is_checked_by_the_open_that_reaches_the_bring_behind_an_open_breaker()
 }
 
 /// An event told under the decider's own name in a place left lent reaches the state at rest: the
-/// start of a told event checks the hold as a decision's first open does. The staging is the case's
-/// above; the thread that takes the first thread's place tells one dispatch as decider 1: the state
-/// at rest comes, hears the two changes and then the event, and rests behind it, so decider 1's
-/// next decision hears nothing. On the instance the first thread left, the event would be heard
-/// behind one snapshot and stay in the place: the next decision would hear the two changes.
+/// start of a told event checks the hold as a decision's first open does. The staging is that of
+/// the turn case above; the thread that takes the first thread's place tells one dispatch as
+/// decider 1: the state at rest comes, hears the two changes and then the event, and rests behind
+/// it, so decider 1's next decision hears nothing. On the instance the first thread left, the
+/// event would be heard behind one snapshot and stay in the place: the next decision would hear the
+/// two changes.
 #[test]
 fn an_event_told_under_the_same_name_in_a_place_left_lent_reaches_the_state_at_rest() {
     const CASE: &str = "an event told under the same name in a place left lent";
     tried(|made| {
-        // One pair, as above: the second thread's `observe` calls are its told event's. The pair's
-        // second instance is a lazy `init` of decider 1's first turn, and its witness is that
-        // case's.
+        // One pair, as in the case of a turn above: the second thread's `observe` calls are its
+        // told event's. The pair's second instance is a lazy `init` of decider 1's first turn, and
+        // its witness is that case's.
         let pair = || {
             let left = LeftLent::by_a_thread_that_exited("same-name-told");
             let before = left.two_turns_then_two_members();

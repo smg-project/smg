@@ -1,10 +1,12 @@
 //! The lazy `init` of a cold slot: its bound on the wall clock, what it charges the decision that
 //! pays it, and where its time and its frame stand in that decision's sample.
 //!
-//! A runner-sensitive test runs under [`tried`]: a try the runner held says so ([`made_again`]) and
-//! is made again, [`TRIES`] at most. The try that stands, the last included, asserts every other
-//! read. Where a claim holds only if no cold decision's thread had a share of the budget on the CPU
-//! (the `excused` call says which), it is asserted only then.
+//! A runner-sensitive test makes a try the runner held again, [`TRIES`] at most, and says so
+//! ([`made_again`]): most run under [`tried`], and the burn-out case keeps a loop of its own whose
+//! try made again asserts every other read too. The try that stands, the last included, asserts
+//! every other read. Where a claim holds only if no cold decision's thread had a share of the
+//! budget on the CPU (the `excused` call says which), it is asserted only then: an `init` that long
+//! by a reading is slow by it.
 
 use std::sync::{
     atomic::{AtomicU8, Ordering},
@@ -173,10 +175,11 @@ fn a_lazy_init_long_on_the_clock_is_the_decisions_budget_spent_in_a_try(made: u3
     let budget = std::time::Duration::from_micros(u64::from(FRAME_MICROS));
     // Every open reads the steered clock, as does an `init` that reaches its host call: the naps
     // are no hold of the runner's, and what the decision took past them is the witness's time.
-    // Nothing reads the deadline behind that one call, so an `init` that reaches it is kept however
-    // long the host takes. One a runner held ahead of it is ended at the deadline and the close
-    // begins a second instantiation (two begun for the one paid) in a decision that took its budget
-    // or more past the naps.
+    // The budget is that `init`'s deadline on the wall clock too. Behind its one host call the
+    // guest runs no loop and calls no function, so nothing reads the deadline there: an `init` that
+    // reaches the call is kept however long the host takes. One a runner held ahead of it is ended
+    // at the deadline and the close begins a second instantiation (two begun for the one paid) in a
+    // decision that took its budget or more past the naps.
     let past_the_naps = took.saturating_sub(NAP * naps.load(Ordering::Relaxed));
     if begun == 2 && past_the_naps >= budget && made < TRIES {
         an_ended_init_leaves_the_budget_spent(&cold, &neighbour, made);
@@ -291,9 +294,9 @@ fn a_lazy_init_that_burns_its_frame_out_is_charged_its_fuel_at_the_calibration()
         let s = cold.stats();
         // The init spins its frame out in a moment of wall time unless its deadline on the wall
         // clock comes first: then it ends with its fuel unburnt, on the CPU or off it. The charge
-        // is the larger of fuel and time, so only the fuel read is excused in that try; every other
-        // read holds. A decision that took the init frame or more with the frame unburnt is made
-        // again.
+        // is the larger of fuel and time, so only the fuel read goes unasserted in that try; every
+        // other read holds. A decision that took the init frame or more with the frame unburnt is
+        // made again.
         let ended_on_the_clock =
             s.fuel_used - before < 99_000 && took >= INIT_FRAME && made < TRIES;
         assert!(
@@ -909,9 +912,9 @@ fn a_call_its_own_bound_ended_marks_no_later_decision() {
             // first decision's instance is a lazy `init` on the wall clock: one the host ended at
             // its frame's deadline is the one instantiation begun and no instance made, and no
             // score runs. The count tells it from a try that stands: the clock reads the init
-            // frame's length or more for both, as a score that ran takes the plugin's own frame. A
-            // close's rebuild is a second instantiation behind a score that ran: no part of this
-            // witness.
+            // frame's length or more for both, as a score that ran takes the plugin's own frame,
+            // which is as long. A close's rebuild is a second instantiation behind a score that
+            // ran: no part of this witness.
             let stood = plugin.stats();
             let (took, off_the_cpu) = decide_cold(1, u32::MAX);
             let first = plugin.stats();
