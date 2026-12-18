@@ -1851,8 +1851,10 @@ struct Run {
     live_gates: bool,
     /// Use the seed's digits as the `place_keyed` session key. See `measure` for warm-up.
     new_keys: bool,
-    /// Close the last N decodes, leaving at least one open. Also accepts `half` or `all-but-one`.
-    no_room: pair::NoRoom,
+    /// Put the last N prefills at their limit. Also accepts `none`, `one-in-eight`, `half`, `all-but-one` or `all`.
+    no_capacity: pair::Share,
+    /// Close the last N decodes. Also accepts `none`, `one-in-eight`, `half`, `all-but-one` or `all`.
+    no_room: pair::Share,
     /// Single requests only. Keeping a single pick reuses the list's binding.
     /// Deciding again after a rule rejects a pick requires another lookup.
     other_models: usize,
@@ -1940,7 +1942,8 @@ fn run() -> Run {
         lists: 1,
         live_gates: false,
         new_keys: false,
-        no_room: pair::NoRoom::Last(0),
+        no_capacity: pair::Share::Last(0),
+        no_room: pair::Share::Last(0),
         other_models: 0,
         other_profile: None,
         overloaded: false,
@@ -2019,7 +2022,8 @@ fn run() -> Run {
             "--lists" => run.lists = number(),
             "--live-gates" => run.live_gates = number() != 0,
             "--new-keys" => run.new_keys = number() != 0,
-            "--no-room" => run.no_room = pair::NoRoom::named(&value),
+            "--no-capacity" => run.no_capacity = pair::Share::named(&value),
+            "--no-room" => run.no_room = pair::Share::named(&value),
             "--order" => run.order = Some(value.clone()),
             "--other-models" => run.other_models = number() as usize,
             "--other-profile" => run.other_profile = Some(value.clone()),

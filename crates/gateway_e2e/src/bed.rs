@@ -22,9 +22,11 @@ mod worker;
 
 use std::{
     collections::BTreeMap,
+    io::{self, Write},
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{ExitStatus, Stdio},
     slice,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -48,12 +50,12 @@ pub use self::{gateway::Load, worker::Worker};
 pub(crate) use self::{
     gateway::{owned_flags as gateway_flags, LOAD_READ_MS},
     ports::{Ports, HANDED},
-    run_folder::own_run_folder,
+    run_folder::{clear_stale_pid, own_run_folder},
     worker::{lists as worker_lists, name_of_url, post_load},
 };
 use crate::{
     cell::{self, Loaded, SPEC_FILE},
-    files::{self, make_way},
+    files::{self, make_way, PublishedFile},
     http, suite,
 };
 
@@ -67,6 +69,10 @@ const POLL: Duration = Duration::from_millis(50);
 /// writing, and the pause between two tries.
 const BUSY_TRIES: u32 = 100;
 const BUSY_PAUSE: Duration = Duration::from_millis(10);
+/// How long a drop waits for a killed program to be reaped, and the pause
+/// between two checks.
+const REAP_TIMEOUT: Duration = Duration::from_secs(5);
+const REAP_POLL: Duration = Duration::from_millis(5);
 /// How often a bed is started again where a program found its port taken:
 /// a port is free when the harness picks it, and another process can take
 /// it before the program binds it.
@@ -124,6 +130,8 @@ pub fn program(path: &Path) -> Result<PathBuf> {
 pub(crate) struct Program {
     pub(crate) name: String,
     log: PathBuf,
+    pid: Option<u32>,
+    pid_file: Option<PublishedFile>,
     child: Child,
 }
 
@@ -146,6 +154,8 @@ pub struct Bed {
     client: Client,
     /// The bed's ports, held here so that they go back when the bed is gone.
     ports: Ports,
+    /// Shared sink for cleanup failures observed during `stop` or `Drop`.
+    cleanup_errors: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 impl Bed {
@@ -155,6 +165,7 @@ impl Bed {
     /// before any file in it is removed or written: see `own_run_folder`.
     /// The cell's own folder is refused first, by a message that says so.
     /// A cell that does not pass its check starts no program.
+    #[cfg(test)]
     pub(crate) async fn start(
         cell: &Loaded,
         programs: &Programs,
@@ -166,12 +177,44 @@ impl Bed {
 
     /// As `start`, with the bed's ports drawn from `source`: unit tests hand
     /// it ports they have already bound.
+    #[cfg(test)]
     async fn start_from(
         cell: &Loaded,
         programs: &Programs,
         dir: &Path,
         client: &Client,
         source: &Source,
+    ) -> Result<Self> {
+        Self::start_with_cleanup(cell, programs, dir, client, source, None).await
+    }
+
+    /// Like [`Self::start`], recording any teardown reaping or pid-file removal
+    /// failure in `cleanup_errors` so the suite can surface it.
+    pub(crate) async fn start_reporting(
+        cell: &Loaded,
+        programs: &Programs,
+        dir: &Path,
+        client: &Client,
+        cleanup_errors: Arc<Mutex<Vec<String>>>,
+    ) -> Result<Self> {
+        Self::start_with_cleanup(
+            cell,
+            programs,
+            dir,
+            client,
+            &Source::Handed(&HANDED),
+            Some(cleanup_errors),
+        )
+        .await
+    }
+
+    async fn start_with_cleanup(
+        cell: &Loaded,
+        programs: &Programs,
+        dir: &Path,
+        client: &Client,
+        source: &Source,
+        cleanup_errors: Option<Arc<Mutex<Vec<String>>>>,
     ) -> Result<Self> {
         ensure!(
             !suite::same(dir, &cell.dir)?,
@@ -180,7 +223,7 @@ impl Bed {
             cell.name
         );
         cell.check()?;
-        Self::start_checked_from(cell, programs, dir, client, source).await
+        Self::start_checked_from(cell, programs, dir, client, source, cleanup_errors).await
     }
 
     /// As `start_checked_from`, on ports from `HANDED`; unit tests call it
@@ -192,7 +235,7 @@ impl Bed {
         dir: &Path,
         client: &Client,
     ) -> Result<Self> {
-        Self::start_checked_from(cell, programs, dir, client, &Source::Handed(&HANDED)).await
+        Self::start_checked_from(cell, programs, dir, client, &Source::Handed(&HANDED), None).await
     }
 
     /// What `start_from` does once the cell has passed its check, drawing ports
@@ -203,18 +246,30 @@ impl Bed {
         dir: &Path,
         client: &Client,
         source: &Source,
+        cleanup_errors: Option<Arc<Mutex<Vec<String>>>>,
     ) -> Result<Self> {
         // The cell's files were read at load (see `Loaded`). A start that
         // fails early shows no log of an earlier run as its own.
         own_run_folder(dir)?;
         for program in cell.cell.programs()? {
+            clear_stale_pid(&dir.join(format!("{program}.pid")))?;
             make_way(&dir.join(format!("{program}.log")))?;
         }
         files::publish(&dir.join(SPEC_FILE), &cell.spec_text)?;
         let deadline = Instant::now() + START_TIMEOUT;
         let mut tries = 1;
         loop {
-            match Self::start_once(&cell.cell, programs, dir, client, deadline, source).await {
+            match Self::start_once(
+                &cell.cell,
+                programs,
+                dir,
+                client,
+                deadline,
+                source,
+                cleanup_errors.clone(),
+            )
+            .await
+            {
                 Ok(mut bed) => {
                     bed.specs = cell.specs.clone();
                     return Ok(bed);
@@ -234,10 +289,11 @@ impl Bed {
         client: &Client,
         deadline: Instant,
         source: &Source,
+        cleanup_errors: Option<Arc<Mutex<Vec<String>>>>,
     ) -> Result<Self> {
         let ports = source.pick(Topology::ports(cell))?;
         let topology = Topology::of(cell, ports.numbers())?;
-        let mut bed = Self::empty(programs, dir, client, ports);
+        let mut bed = Self::empty(programs, dir, client, ports, cleanup_errors);
         bed.start_topology(topology, cell, deadline).await?;
         // An answer can come from another process that holds a port of this
         // bed: the bed is up only with every program of its own alive on
@@ -247,7 +303,13 @@ impl Bed {
     }
 
     /// A bed with no program yet.
-    fn empty(paths: &Programs, dir: &Path, client: &Client, ports: Ports) -> Self {
+    fn empty(
+        paths: &Programs,
+        dir: &Path,
+        client: &Client,
+        ports: Ports,
+        cleanup_errors: Option<Arc<Mutex<Vec<String>>>>,
+    ) -> Self {
         Self {
             gateways: Vec::new(),
             controller: None,
@@ -259,6 +321,7 @@ impl Bed {
             specs: BTreeMap::new(),
             client: client.clone(),
             ports,
+            cleanup_errors,
         }
     }
 
@@ -315,7 +378,13 @@ impl Bed {
     /// The worker at `place`, started in a bed of its own, which ends the
     /// worker's program when dropped: by a start that failed or was given up.
     async fn started_apart(&self, place: &WorkerPlace, deadline: Instant) -> Result<Self> {
-        let mut apart = Self::empty(&self.paths, &self.dir, &self.client, HANDED.pick(0)?);
+        let mut apart = Self::empty(
+            &self.paths,
+            &self.dir,
+            &self.client,
+            HANDED.pick(0)?,
+            self.cleanup_errors.clone(),
+        );
         let place = slice::from_ref(place);
         apart.start_workers(place, deadline).await?;
         // An answer can come from another process that holds one of its ports.
@@ -323,13 +392,23 @@ impl Bed {
         Ok(apart)
     }
 
-    /// Starts one program with its output in `<name>.log` of the run folder.
+    /// Starts one program with its output in `<name>.log` and its process id
+    /// in `<name>.pid` of the run folder.
     async fn spawn(&mut self, name: String, mut command: Command, dir: &Path) -> Result<()> {
+        let pid_name = format!("{name}.pid");
+        clear_stale_pid(&dir.join(&pid_name))?;
         for name in NOT_HANDED {
             command.env_remove(name);
         }
-        self.programs
-            .push(Program::spawn(name, command, dir).await?);
+        let program = Program::spawn(name, command, dir).await?;
+        let pid = program.pid;
+        self.programs.push(program);
+        if let Some(pid) = pid {
+            let published = PublishedFile::publish(dir, &pid_name, format!("{pid}\n").as_bytes())?;
+            if let Some(program) = self.programs.last_mut() {
+                program.pid_file = Some(published);
+            }
+        }
         Ok(())
     }
 
@@ -385,7 +464,7 @@ impl Bed {
     /// Fails where a program of the bed has ended, with the end of its log.
     pub fn all_alive(&mut self) -> Result<()> {
         for program in &mut self.programs {
-            if let Some(status) = program.child.try_wait()? {
+            if let Some(status) = program.try_wait()? {
                 bail!("{} ended: {status}\n{}", program.name, program.tail());
             }
         }
@@ -400,19 +479,13 @@ impl Bed {
             .iter()
             .position(|program| program.name == name)
             .ok_or_else(|| anyhow!("the bed has no running program `{name}`"))?;
-        let child = &mut self.programs[at].child;
-        if child
-            .try_wait()
-            .with_context(|| format!("checking `{name}`"))?
-            .is_none()
-        {
-            child
+        let program = &mut self.programs[at];
+        if program.try_wait()?.is_none() {
+            program
+                .child
                 .start_kill()
                 .with_context(|| format!("stopping `{name}`"))?;
-            child
-                .wait()
-                .await
-                .with_context(|| format!("waiting for `{name}` to end"))?;
+            program.wait().await?;
         }
         self.programs.remove(at);
         Ok(())
@@ -435,7 +508,35 @@ impl Bed {
 
     /// Ends every program, the last started first, and waits for each to be gone.
     pub async fn stop(mut self) {
-        stop_all(&mut self.programs).await;
+        stop_all_reporting(&mut self.programs, self.cleanup_errors.as_ref()).await;
+        self.programs.clear();
+    }
+}
+
+impl Drop for Bed {
+    fn drop(&mut self) {
+        for program in self.programs.iter_mut().rev() {
+            let _ = program.child.start_kill();
+        }
+        let deadline = Instant::now() + REAP_TIMEOUT;
+        for program in &mut self.programs {
+            if let Err(error) = program.reap(deadline) {
+                record_cleanup_error(self.cleanup_errors.as_ref(), &error);
+            }
+        }
+        self.programs.clear();
+    }
+}
+
+fn record_cleanup_error(sink: Option<&Arc<Mutex<Vec<String>>>>, error: &anyhow::Error) {
+    let message = format!("{error:#}");
+    if let Some(errors) = sink {
+        errors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(message);
+    } else {
+        let _ = writeln!(io::stderr(), "gateway-e2e: {message}");
     }
 }
 
@@ -446,7 +547,7 @@ impl Bed {
 pub(crate) fn standing(programs: &mut [Program]) -> Result<()> {
     let mut ended_on_a_taken_port = None;
     for (at, program) in programs.iter_mut().enumerate() {
-        if let Some(status) = program.child.try_wait()? {
+        if let Some(status) = program.try_wait()? {
             ensure!(
                 program.port_taken(),
                 "{} ended: {status}\n{}",
@@ -481,6 +582,18 @@ pub(crate) async fn stop_all(programs: &mut [Program]) {
     }
 }
 
+async fn stop_all_reporting(programs: &mut [Program], sink: Option<&Arc<Mutex<Vec<String>>>>) {
+    for program in programs.iter_mut().rev() {
+        // A program that has ended already is no failure of the stop.
+        let _ = program.child.start_kill();
+    }
+    for program in programs {
+        if let Err(error) = program.wait().await {
+            record_cleanup_error(sink, &error);
+        }
+    }
+}
+
 impl Program {
     /// Starts one program with its output in `<name>.log` of `dir`.
     pub(crate) async fn spawn(name: String, mut command: Command, dir: &Path) -> Result<Self> {
@@ -498,13 +611,95 @@ impl Program {
         let child = spawn_past_busy_file(&mut command)
             .await
             .with_context(|| format!("starting {name}: {:?}", command.as_std().get_program()))?;
-        Ok(Self { name, log, child })
+        let pid = child.id();
+        Ok(Self {
+            name,
+            log,
+            pid,
+            pid_file: None,
+            child,
+        })
     }
 
     /// Ends the program and waits for it to be gone.
     pub(crate) async fn stop(mut self) {
         let _ = self.child.start_kill();
         let _ = self.child.wait().await;
+    }
+
+    fn pid_label(&self) -> String {
+        self.pid
+            .map_or_else(|| "unknown".to_string(), |pid| pid.to_string())
+    }
+
+    fn retained_note(&self) -> String {
+        match &self.pid_file {
+            Some(file) => format!(" (pid file kept at {})", file.path().display()),
+            None => String::new(),
+        }
+    }
+
+    /// Checks whether the program has ended, removing its pid file once reaped.
+    fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
+        let status = self
+            .child
+            .try_wait()
+            .with_context(|| format!("checking {} (pid {})", self.name, self.pid_label()))?;
+        if status.is_some() {
+            self.clear_pid()?;
+        }
+        Ok(status)
+    }
+
+    /// Waits for the program to end, removing its pid file once reaped.
+    async fn wait(&mut self) -> Result<ExitStatus> {
+        let status = self.child.wait().await.with_context(|| {
+            format!(
+                "failed to reap {} (pid {}){}",
+                self.name,
+                self.pid_label(),
+                self.retained_note()
+            )
+        })?;
+        self.clear_pid()?;
+        Ok(status)
+    }
+
+    /// Waits until the program has been reaped, or until `deadline`.
+    fn reap(&mut self, deadline: Instant) -> Result<()> {
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return self.clear_pid(),
+                Err(error) => {
+                    bail!(
+                        "failed to reap {} (pid {}): {error}{}",
+                        self.name,
+                        self.pid_label(),
+                        self.retained_note()
+                    );
+                }
+                Ok(None) if Instant::now() >= deadline => {
+                    bail!(
+                        "{} (pid {}) did not exit within {} s{}",
+                        self.name,
+                        self.pid_label(),
+                        REAP_TIMEOUT.as_secs(),
+                        self.retained_note()
+                    );
+                }
+                Ok(None) => std::thread::sleep(REAP_POLL),
+            }
+        }
+    }
+
+    /// Removes the program's pid file once its child has been reaped.
+    fn clear_pid(&mut self) -> Result<()> {
+        let Some(pid_file) = self.pid_file.as_ref() else {
+            return Ok(());
+        };
+        pid_file.remove()?;
+        self.pid_file = None;
+        Ok(())
     }
 
     /// Whether the program's log says that a port it was given was taken.
@@ -547,12 +742,12 @@ pub(crate) fn rows(answer: &Value) -> impl Iterator<Item = &Value> {
 /// be held open for writing by a child that another thread forked and that
 /// has not yet become its own program: the start then fails with "text file
 /// busy" until that child has gone on, which takes no more than a moment.
-pub(crate) async fn spawn_past_busy_file(command: &mut Command) -> std::io::Result<Child> {
+pub(crate) async fn spawn_past_busy_file(command: &mut Command) -> io::Result<Child> {
     let mut tries = 0;
     loop {
         match command.spawn() {
             Err(error)
-                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < BUSY_TRIES =>
+                if error.kind() == io::ErrorKind::ExecutableFileBusy && tries < BUSY_TRIES =>
             {
                 tries += 1;
                 sleep(BUSY_PAUSE).await;
