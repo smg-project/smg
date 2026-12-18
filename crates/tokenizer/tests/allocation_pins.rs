@@ -1431,6 +1431,104 @@ fn wide_owned_message_uses_lazy_on_huggingface_and_hashed_on_tiktoken() {
     );
 }
 
+/// Mark-stripped 17-field Tiktoken messages stay lazy while clean ones hash on the same marked
+/// template. Today: 69 calls on both mark-stripped owned and borrowed renders.
+#[test]
+fn marked_tiktoken_mark_stripped_wide_message_stays_lazy() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let mut vocab = String::new();
+    for b in 0u8..=255 {
+        vocab.push_str(&format!("{} {b}\n", STANDARD.encode([b])));
+    }
+    let tpl = "{% set open = '[INST{}]'.format(':x') %}\
+               {% set close = '[/INST{}]'.format(':x') %}\
+               {% for m in messages %}{{ open }}{{ m.role }}:{{ m.content }}{{ close }}{% endfor %}";
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("tiktoken.model"), &vocab).expect("write vocab");
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        serde_json::json!({
+            "added_tokens_decoder": {
+                "300": { "content": "</s:x>", "special": true },
+                "301": { "content": "[INST:x]", "special": true },
+                "302": { "content": "[/INST:x]", "special": true },
+            },
+            "eos_token": "</s:x>",
+            "chat_template": tpl,
+        })
+        .to_string(),
+    )
+    .expect("write config");
+    let tok = TiktokenTokenizer::from_dir(dir.path()).expect("load marked tiktoken");
+
+    let make_msg = |n: usize, content: &str| -> Vec<serde_json::Value> {
+        let mut map = serde_json::Map::with_capacity(n);
+        map.insert("role".to_string(), serde_json::json!("user"));
+        map.insert("content".to_string(), serde_json::json!(content));
+        for i in 2..n {
+            map.insert(format!("u{i}"), serde_json::json!([i, "unread"]));
+        }
+        vec![serde_json::Value::Object(map)]
+    };
+
+    let _ = tok
+        .apply_chat_template_with_encoding_owned(
+            make_msg(17, "hithere"),
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("warm marked");
+
+    let clean_16_msg = make_msg(16, "hithere");
+    let (_, clean_16) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_owned(
+            clean_16_msg,
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("clean 16")
+    });
+    let clean_17_msg = make_msg(17, "hithere");
+    let (clean_17_out, clean_17) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_owned(
+            clean_17_msg,
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("clean 17")
+    });
+    let dirty_owned_msg = make_msg(17, "hi\u{FDD0}there");
+    let (dirty_owned_out, dirty_owned_17) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_owned(
+            dirty_owned_msg,
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("dirty owned 17")
+    });
+    let dirty_borrowed_msg = make_msg(17, "hi\u{FDD0}there");
+    let (dirty_borrowed_out, dirty_borrowed_17) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding(
+            &dirty_borrowed_msg,
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("dirty borrowed 17")
+    });
+    assert_eq!(clean_17_out.text, "[INST:x]user:hithere[/INST:x]");
+    assert_eq!(dirty_owned_out.text, clean_17_out.text);
+    assert_eq!(dirty_borrowed_out.text, clean_17_out.text);
+    assert!(
+        clean_17 >= clean_16 + 15,
+        "clean 17-field marked Tiktoken message must hash ({clean_17} vs {clean_16})"
+    );
+    assert_eq!(
+        (dirty_owned_17, dirty_borrowed_17),
+        (69, 69),
+        "allocation calls of mark-stripped 17-field owned and borrowed renders"
+    );
+}
+
 /// A Unigram tokenizer of the common shape whose precompiled character map
 /// has no entry: a trie of the root's block alone, each of its units naming
 /// no byte.

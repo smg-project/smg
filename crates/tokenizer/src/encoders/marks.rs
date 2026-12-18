@@ -1180,4 +1180,25 @@ mod tests {
             }
         }
     }
+
+    /// `TemplateInputs::messages_rewritten` is true only when mark stripping copies messages.
+    #[test]
+    fn template_inputs_reports_message_rewrites() {
+        let plain = SpecialTokens::default();
+        let marked = SpecialTokens::default();
+        let params = ChatTemplateParams::default();
+        let clean = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        let dirty = vec![serde_json::json!({"role": "user", "content": format!("a{START}b")})];
+
+        let (_, i_unmarked) = TemplateInputs::new(Cow::Borrowed(&dirty), &params, None, &plain);
+        assert!(!i_unmarked.messages_rewritten());
+
+        let (_, i_clean) =
+            TemplateInputs::new(Cow::Borrowed(&clean), &params, Some(&marked), &plain);
+        assert!(!i_clean.messages_rewritten());
+
+        let (out, i_dirty) = TemplateInputs::new(Cow::Owned(dirty), &params, Some(&marked), &plain);
+        assert!(i_dirty.messages_rewritten());
+        assert_eq!(out[0]["content"], "ab");
+    }
 }
