@@ -189,10 +189,10 @@ pub fn resolve_resilience(
     // into the retryable one. Retryability is not decided here: every retry path goes through
     // `routers::common::retry::is_retryable_status`, a router-global rule that always covers
     // 429, so a partial override cannot make capacity pushback non-retryable.
-    // `retryable_status_codes` has exactly one consumer, circuit-breaker failure classification
-    // in `Worker::record_outcome`, and that check is unreachable for capacity codes, which
-    // return early just above it. Merging would add no behaviour and break the documented
-    // replace-the-default contract.
+    // `retryable_status_codes` is read only for circuit-breaker failure classification, in
+    // `Worker::record_outcome` (capacity codes return early above it) and
+    // `Worker::is_breaker_failure` (capacity codes are excluded beside it). Merging would add
+    // no behaviour and break the documented replace-the-default contract.
     let retryable_status_codes = overrides
         .retryable_status_codes
         .as_ref()

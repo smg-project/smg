@@ -25,8 +25,9 @@ const BOUNDED_LABEL_SENTINEL: &str = MODEL_OTHER;
 /// fronts far fewer real models, so the cap bites only on adversarial or unvalidated input.
 const MAX_MODEL_LABELS: usize = 1024;
 
-/// The longest value, in bytes, a label set admits (real ids and keys are far shorter). A longer
-/// value maps to the sentinel and takes no slot: a set holds at most its cap times this in bytes.
+/// The longest value, in bytes, a label set admits (a model id, tool name or tenant key is far
+/// shorter). A longer value maps to the sentinel and takes no slot, so a set holds at most its
+/// cap times this many bytes of values.
 const MAX_LABEL_BYTES: usize = 256;
 
 static MODEL_LABELS: LazyLock<BoundedLabels> =
@@ -38,10 +39,10 @@ static BOUNDED_LABEL_SENTINEL_ARC: LazyLock<Arc<str>> =
 /// everything else maps to the shared sentinel `other`, so untrusted input (client-supplied
 /// model names, model-generated tool names, tenant keys) cannot grow the interner or the
 /// metric's Prometheus series set without bound. Unlike an LRU, admitted values are never
-/// evicted and re-admitted, which would keep minting series in the recorder. Admission reserves
-/// a slot before touching the map, so a burst of distinct labels cannot overshoot the cap. The
-/// model and tool labels are two process-wide sets; a label bounded by a setting of its own
-/// (the scheduler's tenant label) gets a set of its own.
+/// evicted and re-admitted, which would keep minting new series in the recorder even as the map
+/// churned. Admission reserves a slot before touching the map, so a burst of distinct labels
+/// cannot overshoot the cap. The model and tool labels are two process-wide sets; a label
+/// bounded by a setting of its own (the scheduler's tenant label) gets a set of its own.
 pub struct BoundedLabels {
     map: DashMap<String, Arc<str>>,
     admitted: AtomicUsize,
@@ -190,8 +191,8 @@ pub mod handles {
 
     /// For tests: have the records of this thread keep their handles (or build keys), whatever
     /// the installed flag says; `None` gives the flag its say back. A handle kept under a test's
-    /// local recorder belongs to it, so a test that forces keeping stays on its own thread (the
-    /// harness gives every test one).
+    /// local recorder belongs to that recorder, so a test that forces keeping stays on its own
+    /// thread (the harness gives every test one) and its handles die with it.
     pub fn force_on_this_thread(keep: Option<bool>) {
         FORCED.set(keep);
     }
@@ -245,7 +246,8 @@ pub mod handles {
         model_id: &str,
     ) -> Option<&'a H> {
         // One model is the usual deployment, and comparing its name costs a fraction of hashing
-        // it with SipHash: the hash runs only once this map keeps a second label.
+        // it with SipHash: the hash runs only once this map keeps a second label, whatever
+        // request brought it.
         if map.len() == 1 {
             map.iter()
                 .next()

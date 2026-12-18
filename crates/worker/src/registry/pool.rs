@@ -91,7 +91,7 @@ impl PoolSizes {
 
 /// A worker left `group` and the group holds no count, so a write of the registry missed its
 /// call. Nothing counts a group again, so its gauge would read wrong until a restart: a release
-/// build logs it and a debug build stops here.
+/// build logs it and a debug build stops here, where the registry's cases catch it.
 fn uncounted(group: &PoolGroup) {
     let (worker_type, connection_mode, model_id) = group;
     tracing::warn!(
@@ -255,7 +255,7 @@ mod tests {
     }
 
     /// A leaving that finds no count means a registry write missed its call; a debug build
-    /// stops there.
+    /// stops there, where the registry's cases catch it.
     #[test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "left with no count")]

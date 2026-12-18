@@ -65,8 +65,8 @@ pub trait HealthSink: Send + Sync {
 
     /// The connect signal of the worker at `revision`, where the signal itself brings the worker
     /// into service: the collector asks first whether the worker's probe decides instead, and
-    /// then does not call this. Answers the transition as `(old, new)`, or `None` when nothing
-    /// moves:
+    /// if it does, does not call this. Answers the transition as `(old, new)`, or `None` when
+    /// nothing moves:
     /// - the status stood (the worker serves already, or its removal is draining it);
     /// - the revision moved (the signal is of a worker replaced since);
     /// - no worker stands under the id.
