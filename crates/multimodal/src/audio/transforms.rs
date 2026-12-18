@@ -1606,8 +1606,10 @@ mod tests {
                 assert!(out.iter().all(|v| v.is_finite()), "{src}->{dst} len={len}");
             }
         }
-        // Lengths whose `samples * dst_rate` overflows `u32` (and exceeds the byte cap).
-        let over_u32 = (1_usize << 31) + 7;
+        // `samples * dst_rate` overflows `u32` and exceeds the default byte cap, while the
+        // resampled length still fits a 32-bit `usize`.
+        let over_u32 = (1_usize << 25) + 7;
+        assert!((over_u32 as u64) * 48_000 > u64::from(u32::MAX));
         assert_eq!(
             super::resampled_len(over_u32, 16_000, 48_000).unwrap(),
             over_u32 * 3
