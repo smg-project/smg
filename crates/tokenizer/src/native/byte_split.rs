@@ -6,9 +6,9 @@
 //!
 //! with whatever classes stand in those places and whatever clitics lead it, as long as they all
 //! begin with one class. The pattern has no nested group and no bounded run, so the template
-//! scanners decline it, and the backtracking program interprets every piece op by op. Alternative
-//! by alternative, a long warm encode costs a third to a half fewer instructions on the
-//! vocabularies that carry the split (counted), with the same pieces:
+//! scanners decline it and the backtracking program interprets every piece op by op. The scanner
+//! gives the same pieces for a third to a half fewer instructions on a long warm encode, on the
+//! vocabularies that carry the split (counted). Its alternatives, in order:
 //!
 //! 1. a clitic: the first leading alternative whose characters follow in order;
 //! 2. a letter run, with the lead-in when a letter follows it;
@@ -24,15 +24,13 @@
 //! holds, and the first alternative to reach the end of the pattern wins. The classes are the
 //! parser's ([`Roles`] reads them), so the scanner and the program cannot read a category
 //! differently; the program stays as the matcher the tests hold the scanner against.
-//! [`Matches`] yields what the pattern's own iterator yields by the program.
 
 use super::{
     pattern::{clitic_match, concat, plain_class, previous_boundary, repeat, Class, Node},
     scan::{Bits, Roles},
 };
 
-/// A part of the pattern that one class fills: its bit in a character's
-/// role bits.
+/// A part of the pattern that one class fills; its bit is set in a character's role bits.
 #[derive(Debug, Clone, Copy)]
 #[repr(u8)]
 enum Role {
@@ -50,8 +48,7 @@ enum Role {
     PunctPrefix,
     /// A punctuation run (`[^\s\p{L}\p{N}]+`).
     Punct,
-    /// Whitespace that leaves its last character to what follows (`\s+`
-    /// before `(?!\S)`).
+    /// Whitespace that leaves its last character to what follows (`\s+` before `(?!\S)`).
     TrailSpace,
     /// What may not follow that whitespace (`\S`).
     NotTrail,
@@ -96,8 +93,7 @@ fn led_run(node: &Node) -> Option<(usize, usize)> {
 }
 
 impl Scanner {
-    /// The scanner of `root`, when it is the byte-level split's form; `None`
-    /// for every other shape.
+    /// The scanner of `root` when it has the byte-level split's form, else `None`.
     pub(super) fn recognize(root: &Node, classes: &[Class]) -> Option<Self> {
         let Node::Alt { alternatives, .. } = root else {
             return None;
@@ -111,8 +107,8 @@ impl Scanner {
                 _ => None,
             })
             .collect::<Option<Vec<Vec<usize>>>>()?;
-        // One role says where a clitic may begin, so the clitics must all
-        // begin with the class of the first one.
+        // One role says where a clitic may begin: all clitics must begin with the first one's
+        // class.
         let opening = *clitics.first()?.first()?;
         let open_alike = clitics.iter().all(|clitic| {
             clitic
@@ -155,10 +151,9 @@ impl Scanner {
         self.clitics.len()
     }
 
-    /// The end of a run alternative, `lead?run+`, at a character that holds
-    /// the roles `c` and ends at `after`: with the lead-in when a character
-    /// of the run follows it, else from the character itself when it is one
-    /// of the run.
+    /// The end of a run alternative `lead?run+` at a character with roles `c` that ends at
+    /// `after`: with the lead-in when a run character follows it, else from the character
+    /// itself when it is a run character.
     #[inline(always)]
     fn led_run_end(
         &self,
@@ -178,19 +173,18 @@ impl Scanner {
         (c & run.bit() != 0).then(|| self.roles.run_end(text, after, run.bit()))
     }
 
-    /// The end of the piece that starts at `pos`, if one does: the first of
-    /// the alternatives that matches there, as the engine picks it.
+    /// The end of the piece that starts at `pos`, if one does: the first alternative that
+    /// matches there, as the engine picks it.
     #[inline(always)]
     pub(super) fn match_at(&self, classes: &[Class], text: &str, pos: usize) -> Option<usize> {
         let (c, len) = self.roles.at(text, pos)?;
         let after = pos + len;
-        // 1. A clitic.
         if c & Role::Clitic.bit() != 0 {
             if let Some(end) = clitic_match(classes, text, pos, &self.clitics) {
                 return Some(end);
             }
         }
-        // 2 to 4. Letters, digits, punctuation, each with its lead-in when the run follows it.
+        // Alternatives 2 to 4.
         for (lead, run) in [
             (Role::LetterPrefix, Role::Letter),
             (Role::DigitPrefix, Role::Digit),
@@ -200,8 +194,8 @@ impl Scanner {
                 return Some(end);
             }
         }
-        // 5. Whitespace before a non-space: the greedy run gives back its last
-        //    character while a non-space follows it, down to one.
+        // Alternative 5: the greedy run gives back its last character while a non-space follows
+        // it, down to one.
         if c & Role::TrailSpace.bit() != 0 {
             let mut end = self.roles.run_end(text, after, Role::TrailSpace.bit());
             loop {
@@ -216,15 +210,15 @@ impl Scanner {
                 end = shorter;
             }
         }
-        // 6. The whitespace run.
+        // Alternative 6.
         if c & Role::Space.bit() != 0 {
             return Some(self.roles.run_end(text, after, Role::Space.bit()));
         }
         None
     }
 
-    /// The matches in `text`, leftmost first, each continuing after the
-    /// last: what the pattern's iterator yields by the program.
+    /// The matches in `text`, leftmost first, each continuing after the last: what the
+    /// pattern's iterator yields by the program.
     #[inline(always)]
     pub(super) fn matches<'s, 't>(
         &'s self,
@@ -260,9 +254,8 @@ impl Iterator for Matches<'_, '_> {
                 self.pos = end;
                 return Some((start, end));
             }
-            // No alternative starts with this character (the split's own
-            // classes hold every character; other classes may not): the
-            // search passes over it, as the program's does.
+            // No alternative starts with this character (the split's own classes hold every
+            // character; other classes may not): the search passes over it, as the program's does.
             self.pos += self.text[start..].chars().next().map_or(1, char::len_utf8);
         }
         None

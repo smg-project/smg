@@ -49,8 +49,7 @@ mod serialized;
 
 use preformed::{char_len, code_point, is_continuation, Preformed, Raws, NO_CHAR};
 
-/// Entries of one bucket of the pair table: sixteen bytes each, so a bucket
-/// is one 64-byte cache line, read whole.
+/// Entries of one [`Bucket`].
 const BUCKET: usize = 4;
 /// Pieces of up to this many symbols merge without heap allocations: 1-3 directly (`merge_pair`,
 /// `merge_triple`), up to [`SHORT_PIECE_FLAT`] as a flat [`ShortMerge`] on 8, 16 or 32 stack slots,
@@ -59,8 +58,8 @@ const BUCKET: usize = 4;
 const SHORT_PIECE_SYMBOLS: usize = 128;
 const SHORT_PIECE_MEDIUM: usize = 64;
 const SHORT_PIECE_SMALL: usize = 32;
-/// The largest piece on the flat [`ShortMerge`] scan: 24 pairs, three eight-key chunks; below that,
-/// per-chunk minima cost more than scanning the active chunks in line.
+/// The largest piece on the flat [`ShortMerge`] scan: 24 pairs, three eight-key chunks; below
+/// that, per-chunk minima cost more than scanning the active chunks in line.
 const SHORT_PIECE_FLAT: usize = 25;
 const SHORT_PIECE_TINY: usize = 16;
 const SHORT_PIECE_MICRO: usize = 8;
@@ -94,9 +93,8 @@ const NO_RANK: u32 = u32::MAX;
 const NO_BYTE_TOKEN: u32 = u32::MAX;
 /// Filter bits per merge of the pair table, at least (see `MergeTable::pair_filter`): at eight,
 /// about one pair in twenty that is no merge passes (5.3 % measured on random pairs; rounding the
-/// word count up to a power of two gives up to sixteen bits and a rate down to 2 %). 64-512 KiB for
-/// the vocabularies in use (50k to 280k merges); one built from token ranks is sized by its
-/// two-token splits and can take more.
+/// word count up to a power of two gives up to sixteen bits and a rate down to 2 %). A table built
+/// from token ranks is sized by its two-token splits and can take more.
 const PAIR_FILTER_BITS_PER_MERGE: usize = 8;
 /// The least words of the pair filter: 8 KiB for a small vocabulary.
 const PAIR_FILTER_MIN_WORDS: usize = 1024;
@@ -196,14 +194,13 @@ pub(super) enum ByteTokens {
     Hex,
 }
 
-/// The merges of one byte-level BPE model; see the module documentation.
+/// The merges of one byte-level BPE model.
 pub(super) struct MergeTable {
     /// The id of each byte's token ([`NO_BYTE_TOKEN`] for a byte without one).
     byte_ids: [u32; 256],
     /// The bytes the vocabulary has no token for; `None` over a complete alphabet, the usual case.
     /// On the byte-level path a piece that holds one is the model's to merge (see
-    /// [`Self::lacks_a_token_for`]); the character symbols' table never reaches one (see
-    /// `CharSymbols::from_model`).
+    /// [`Self::lacks_a_token_for`]).
     missing: Option<Box<[bool; 256]>>,
     /// `hot[(a - hot_base) << HOT_SIDE_BITS | (b - hot_base)]`: the merge of the pair `(a, b)` when
     /// both ids are within [`HOT_SIDE`] of the window base, the least byte token's id
@@ -218,8 +215,7 @@ pub(super) struct MergeTable {
     /// unchanged, the warm pass untouched (it merges nothing).
     ///
     /// Empty for a table whose pieces start from character symbols ([`ByteTokens::Hex`]): their
-    /// first round reads the bucket table ([`Self::merge_symbols`]), and the grid's 2 MiB stay
-    /// unspent.
+    /// first round reads the bucket table ([`Self::merge_symbols`]); the grid's 2 MiB stay unspent.
     hot: Box<[Merge]>,
     /// The first id of the hot grid's window, the least byte token's id;
     /// [`NO_HOT_BASE`] for a table without the grid.
@@ -230,9 +226,9 @@ pub(super) struct MergeTable {
     buckets: Box<[Bucket]>,
     /// The pairs' filter: one 64-bit word per pair key, two bits of it set by [`Self::insert`],
     /// [`PAIR_FILTER_BITS_PER_MERGE`] bits per merge at least (64-512 KiB for the vocabularies in
-    /// use, a table the second-level cache keeps). A pair with either bit clear was never inserted,
-    /// and [`Self::merge_of`] answers it from that one line; a pair with both set goes on to its
-    /// bucket, so a false positive costs what every lookup otherwise cost.
+    /// use, 50k to 280k merges: a table the second-level cache keeps). A pair with either bit
+    /// clear was never inserted, and [`Self::merge_of`] answers it from that one line; a pair with
+    /// both set goes on to its bucket, so a false positive costs what every lookup otherwise cost.
     ///
     /// On first-sight text half of a merge's pair lookups are no merge, each reading a bucket line
     /// of a 2-16 MiB table from the last-level cache or memory; with the filter the cold cells of
@@ -242,7 +238,6 @@ pub(super) struct MergeTable {
     /// Bits a key's filter hash is shifted right by to give its filter word;
     /// the filter holds `1 << (64 - pair_filter_shift)` words.
     pair_filter_shift: u32,
-    /// Merges the table holds.
     merges: usize,
     /// The characters of a multi-byte script a piece may start from as one symbol each instead of
     /// from their bytes, with the cuts between them (see `preformed`); empty for a table whose
@@ -279,13 +274,11 @@ impl WholeTokens {
 struct SerializedMerges<'a>(#[serde(borrow)] Vec<(Cow<'a, str>, Cow<'a, str>)>);
 
 impl MergeTable {
-    /// The table of `model`'s merges, with `tokens` as the spelling of its
-    /// byte tokens, or why the model's own merge stays in place for the
-    /// path's misses.
+    /// The table of `model`'s merges, with `tokens` as the spelling of its byte tokens, or why
+    /// the model's own merge stays in place for the path's misses.
     ///
-    /// `read` is what the file's one-pass read saw of the model (its merges
-    /// as ids, its largest id), so that neither is read back from the built
-    /// model; `None` for a model built in memory.
+    /// `read` is what the file's one-pass read saw of the model (its merges as ids, its largest
+    /// id), so that neither is read back from the built model; `None` for a model built in memory.
     pub(super) fn from_model<M: Model + ModelView>(
         view: &M,
         tokens: ByteTokens,
@@ -315,8 +308,6 @@ impl MergeTable {
                 ByteTokens::Alphabet => Cow::Borrowed(&*alphabet.encode_utf8(&mut utf8)),
                 ByteTokens::Hex => Cow::Owned(format!("<0x{byte:02X}>")),
             };
-            // A byte without a token is recorded in `missing`; pieces that do not hold one merge
-            // here.
             byte_ids[byte] = match view.token_to_id(&spelling) {
                 Some(id) => id,
                 None => {
@@ -380,7 +371,6 @@ impl MergeTable {
                 min_operand[a as usize] = min_operand[a as usize].min(rank);
                 min_operand[b as usize] = min_operand[b as usize].min(rank);
             }
-            // The byte each alphabet character stands for, by character.
             let alphabet = super::bytes_char();
             let mut byte_of =
                 vec![None; alphabet.iter().map(|&c| c as usize).max().unwrap_or(0) + 1];
@@ -687,7 +677,6 @@ impl MergeTable {
         size_of_val(&*self.pair_filter)
     }
 
-    /// The id of `byte`'s token ([`NO_BYTE_TOKEN`] for a byte without one).
     #[inline(always)]
     pub(super) fn byte_id(&self, byte: u8) -> u32 {
         self.byte_ids[usize::from(byte)]
@@ -707,8 +696,7 @@ impl MergeTable {
             .is_some_and(|missing| piece.iter().any(|&byte| missing[usize::from(byte)]))
     }
 
-    /// Bytes the vocabulary has no token for (0 over a complete alphabet),
-    /// for the load log.
+    /// Bytes the vocabulary has no token for (0 over a complete alphabet), for the load log.
     pub(super) fn missing_bytes(&self) -> usize {
         self.missing
             .as_ref()
@@ -724,8 +712,7 @@ impl MergeTable {
 
     /// The bucket a pair key's walk starts at: the high word of the key's hash times the bucket
     /// count, so the table holds exactly the buckets its merges need, not the next power of two (a
-    /// table of 269-322k merges held 16 MiB where 8-10 are used). The count is the slice's own
-    /// length.
+    /// table of 269-322k merges held 16 MiB where 8-10 are used).
     #[inline(always)]
     fn first_bucket(&self, key: u64) -> usize {
         // Fibonacci hashing spreads the pair's two ids over the high bits.
@@ -762,7 +749,6 @@ impl MergeTable {
         self.pair_filter[word] & bits == bits
     }
 
-    /// The key of the pair `(a, b)` in the bucket table.
     #[inline(always)]
     fn pair_key(a: u32, b: u32) -> u64 {
         u64::from(a) << 32 | u64::from(b)
@@ -839,16 +825,13 @@ impl MergeTable {
     /// half's last symbol or the right half's first one forms: the walk undoes the side formed last
     /// (the higher rank; of one token formed on both sides, the right one, as the leftmost of a tie
     /// merges first) and checks that the pair across the cut before that step did not merge first,
-    /// down to the leaves.
-    ///
-    /// The table keeps a pair listed twice at its later rank, so a merge proves only at the rank
-    /// the table holds its pair at.
+    /// down to the leaves. The table keeps a pair listed twice at its later rank, so a merge proves
+    /// only at the rank the table holds its pair at.
     ///
     /// The walk is paid as it goes: nothing is built for ranks it has not reached, and it judges
     /// each window of [`WHOLE_STEP`] ranks on its own, stopping after the first that proves fewer
     /// than one merge in [`WHOLE_SHARE`] (the merges of a list past its learned order prove next to
-    /// nothing). A stop keeps what the walk proved before it. Holds `tokens` ids of state while it
-    /// runs; the answer is a bit per token.
+    /// nothing). Holds `tokens` ids of state while it runs; the answer is a bit per token.
     ///
     /// `leaves` are the tokens a piece starts from: the bytes' tokens on the byte-level path
     /// ([`Self::byte_tokens`]), the characters' tokens on the sentencepiece path
@@ -1016,11 +999,10 @@ impl MergeTable {
     }
 
     /// The merge of the pair `(a, b)`, [`Merge::NONE`] when it is none: the hot grid by index when
-    /// both ids are in its window, else the pair's filter word (a pair never inserted is answered
-    /// there), then the bucket the key hashes to, entry by entry up to the key or the first empty
-    /// entry, and the buckets after it while a bucket is full of other pairs. The walk rests on
-    /// [`Self::insert`] filling a bucket from its first entry and on no entry ever being removed:
-    /// no bucket holds an empty entry before a live one.
+    /// both ids are in its window, else the pair's filter word, then the bucket the key hashes to,
+    /// entry by entry up to the key or the first empty entry, and the buckets after it while one is
+    /// full of other pairs. The walk rests on [`Self::insert`] filling a bucket from its first
+    /// entry and on no entry ever being removed: no bucket holds an empty entry before a live one.
     #[inline(always)]
     fn merge_of(&self, a: u32, b: u32) -> Merge {
         match self.hot_index(a, b) {
@@ -1099,9 +1081,9 @@ impl MergeTable {
     /// characters for the piece's length) or when nothing pre-forms under the vocabulary: the
     /// caller merges from the bytes then. The caller sends a cold piece of a unit that holds a
     /// non-ASCII byte here first (a piece of an ASCII unit never comes); an ASCII piece of a mixed
-    /// unit leaves at the pays-off test. A piece from the stages over the byte-level image may cut
-    /// inside a character: a byte outside a whole character is its own symbol here, as under the
-    /// byte merge.
+    /// unit leaves at the pays-off test. A piece from the stages over the byte-level image may
+    /// begin on a continuation byte or end inside a character (see `pieces_in_alphabet`): a byte
+    /// outside a whole character is its own symbol here, as under the byte merge.
     #[inline(never)]
     pub(super) fn merge_preformed(&self, piece: &[u8], ids: &mut Vec<u32>) -> bool {
         // Every symbol takes at least one byte of the piece, so a piece of at most
@@ -1145,9 +1127,7 @@ impl MergeTable {
                     && i + len <= piece.len()
                     && piece[i + 1..i + len].iter().all(|&b| is_continuation(b)));
             if !whole {
-                // A byte outside a whole character: a piece from the stages over the byte-level
-                // image may begin on a continuation byte or end inside a character (see
-                // `pieces_in_alphabet`). Such a byte is its own symbol, as the byte merge has it.
+                // A byte outside a whole character is its own symbol (see the doc above).
                 push_symbol(
                     &mut segment,
                     &mut n,
@@ -1260,8 +1240,8 @@ impl MergeTable {
         }
     }
 
-    /// Merges `n` (`26..=N`) initial `symbols` via [`ShortMergeChunked`], kept
-    /// out of line so smaller arms do not carry its stack arrays.
+    /// Merges `n` (`26..=N`) initial `symbols` via [`ShortMergeChunked`], kept out of line so
+    /// smaller arms do not carry its stack arrays.
     #[inline(never)]
     fn merge_chunked<const N: usize, const C: usize>(
         &self,
@@ -1272,10 +1252,9 @@ impl MergeTable {
         ShortMergeChunked::<N, C>::of(symbols, n).run(self, ids);
     }
 
-    /// Appends the ids `symbols` merge to under the table: initial symbols
-    /// of any kind, a character's token or a byte's, as the model's
-    /// `merge_word` makes them for a vocabulary with byte fallback (see
-    /// `sentencepiece`); the merge is the one of a piece.
+    /// Appends the ids `symbols` merge to under the table: initial symbols of any kind, a
+    /// character's token or a byte's, as the model's `merge_word` makes them for a vocabulary with
+    /// byte fallback (see `sentencepiece`); the merge is the one of a piece.
     #[inline(never)]
     pub(super) fn merge_symbols(&self, symbols: &[u32], ids: &mut Vec<u32>) {
         match *symbols {
@@ -1356,12 +1335,11 @@ impl MergeTable {
         }
     }
 
-    /// The merge of more initial symbols than a short merge's arrays hold,
-    /// the model's own loop: a linked list of symbols and a min-heap of
-    /// `(rank, position)` candidates, an entry taken only when the pair at
-    /// its position is still the pair it was pushed for (the rank names the
-    /// pair; the model compares the token the pair produces, which comes to
-    /// the same, see the module docs).
+    /// The merge of more initial symbols than a short merge's arrays hold, the model's own loop:
+    /// a linked list of symbols and a min-heap of `(rank, position)` candidates, an entry taken
+    /// only when the pair at its position is still the pair it was pushed for (the rank names the
+    /// pair; the model compares the token the pair produces, which comes to the same: see the
+    /// module docs).
     fn merge_long(&self, initial: impl Iterator<Item = u32>, ids: &mut Vec<u32>) {
         let mut symbols: Vec<Symbol> = initial
             .enumerate()
@@ -1384,8 +1362,8 @@ impl MergeTable {
         self.merge_long_from(symbols, candidates, ids);
     }
 
-    /// Merges `symbols` from the first round's `candidates` until none is
-    /// left, and appends the ids to `ids`.
+    /// Merges `symbols` from the first round's `candidates` until none is left, and appends the
+    /// ids to `ids`.
     fn merge_long_from(
         &self,
         mut symbols: Vec<Symbol>,
@@ -1537,9 +1515,9 @@ impl<const N: usize> ShortMerge<N> {
         self.settle(table, best, ids);
     }
 
-    /// Merges from `best`, the least key of the first round, until no live
-    /// pair is a merge, and appends the ids to `ids`. It borrows the state:
-    /// taken by value it is copied here, even with both functions inlined.
+    /// Merges from `best`, the least key of the first round, until no live pair is a merge, and
+    /// appends the ids to `ids`. It borrows the state: taken by value it is copied here, even
+    /// with both functions inlined.
     #[inline(always)]
     fn settle(&mut self, table: &MergeTable, mut best: u64, ids: &mut Vec<u32>) {
         while best < NO_MERGE {
@@ -1629,7 +1607,6 @@ struct ShortMergeChunked<const N: usize, const C: usize> {
 }
 
 impl<const N: usize, const C: usize> ShortMergeChunked<N, C> {
-    /// The list of the `n` initial `symbols` (`1..=N`), no pair looked up.
     #[inline(always)]
     fn of(symbols: impl Iterator<Item = u32>, n: usize) -> Self {
         const { assert!(N == C * 8 && (C == 4 || C == 8 || C == 16) && N <= SHORT_PIECE_SYMBOLS) };
@@ -1648,7 +1625,6 @@ impl<const N: usize, const C: usize> ShortMergeChunked<N, C> {
         merge
     }
 
-    /// Merges until no live pair is a merge, and appends the ids to `ids`.
     #[inline(always)]
     fn run(&mut self, table: &MergeTable, ids: &mut Vec<u32>) {
         let pairs = self.n.saturating_sub(1);
@@ -1674,9 +1650,8 @@ impl<const N: usize, const C: usize> ShortMergeChunked<N, C> {
         self.settle(table, best, active_chunks, ids);
     }
 
-    /// Merges from `best`, the least key of the first round, across
-    /// `active_chunks` groups until no live pair is a merge, and appends the
-    /// ids to `ids`.
+    /// Merges from `best`, the least key of the first round, across `active_chunks` groups until
+    /// no live pair is a merge, and appends the ids to `ids`.
     #[inline(always)]
     fn settle(
         &mut self,
