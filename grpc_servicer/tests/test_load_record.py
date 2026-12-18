@@ -175,6 +175,10 @@ def test_core_only_clears_the_telemetry_and_keeps_the_core():
         (_record(waiting_requests=0), _record(waiting_requests=1), True),
         (_record(max_running_requests=8), _record(max_running_requests=9), True),
         (_record(), _record(waiting_uncached_tokens=0), True),
+        (_record(), _record(num_resident_tokens=0), True),
+        (_record(num_resident_tokens=0), _record(), True),
+        (_record(num_resident_tokens=0), _record(num_resident_tokens=100), True),
+        (_record(num_resident_tokens=100), _record(num_resident_tokens=100), False),
         (_record(token_usage=0.500), _record(token_usage=0.504), False),
         (_record(token_usage=0.500), _record(token_usage=0.506), True),
         (_record(token_usage=0.5), _record(token_usage=0.5, active_token_usage=0.497), False),
@@ -442,3 +446,246 @@ def test_the_poll_timeout_without_a_recorder_is_the_receive_timeout():
     recorder = load_record.LoadRecorder.optional(lambda rank: None, load_tick=0.1)
     assert load_record.poll_timeout_for(recorder, 1.0) == pytest.approx(0.1)
     assert load_record.poll_timeout_for(recorder, 0.05) == pytest.approx(0.05)
+
+
+def test_records_before_first_batch_emits_sequence_zero_load_only_heartbeats():
+    source, clock = Source(), Clock()
+    recorder = load_record.LoadRecorder(
+        source,
+        load_tick=0.1,
+        heartbeat_interval=1.0,
+        heartbeat_backoff=5.0,
+        records_before_first_batch=True,
+        ranks=(0, 1),
+        clock=clock,
+    )
+    first = recorder.heartbeats()
+    assert [(b.dp_rank, b.sequence_number, b.events) for b in first] == [
+        (0, 0, []),
+        (1, 0, []),
+    ]
+    assert [b.load.sample for b in first] == [1, 2]
+    assert all(b.load.load_only and b.load.cache_hit_rate == 0.5 for b in first)
+    clock.now += 0.5
+    assert recorder.heartbeats() == []
+    clock.now += 0.5
+    beats = recorder.heartbeats()
+    assert [(b.dp_rank, b.sequence_number) for b in beats] == [(0, 0), (1, 0)]
+    # Once rank 0 receives a real batch, rank 0 repeats that sequence while rank 1 stays at 0.
+    recorder.stamp(_batch(5, rank=0))
+    clock.now += 1.0
+    after = recorder.heartbeats()
+    assert [(b.dp_rank, b.sequence_number) for b in after] == [(0, 5), (1, 0)]
+
+
+@pytest.mark.asyncio
+async def test_stream_load_records_streams_load_only_batches_with_no_events():
+    source = Source()
+    metadata_sent = []
+    delivered = 0
+
+    class Context:
+        def cancelled(self):
+            return delivered >= 4
+
+        async def send_initial_metadata(self, metadata):
+            metadata_sent.append(metadata)
+
+    batches = []
+    async for batch in load_record.stream_load_records(
+        source,
+        Context(),
+        ranks=(0, 1),
+        load_tick=0.01,
+        heartbeat_interval=0.05,
+        heartbeat_backoff=0.2,
+    ):
+        delivered += 1
+        batches.append(batch)
+        if delivered == 2:
+            source.record.running_requests = 4
+
+    assert metadata_sent == [()]
+    assert [(b.dp_rank, b.sequence_number, list(b.events)) for b in batches[:2]] == [
+        (0, 0, []),
+        (1, 0, []),
+    ]
+    assert all(b.load.load_only and b.load.cache_hit_rate == 0.5 for b in batches)
+    assert [b.load.sample for b in batches] == [1, 2, 3, 4]
+    assert [b.load.running_requests for b in batches[2:]] == [4, 4]
+
+
+def test_resident_token_change_during_backoff_emits_immediately():
+    source, clock = Source(), Clock()
+    recorder = load_record.LoadRecorder(
+        source,
+        load_tick=0.1,
+        heartbeat_interval=1.0,
+        heartbeat_backoff=5.0,
+        records_before_first_batch=True,
+        ranks=(0,),
+        clock=clock,
+    )
+    assert len(recorder.heartbeats()) == 1
+    # Two unchanged heartbeats put the rank into 5 s backoff.
+    clock.now += 1.0
+    assert len(recorder.heartbeats()) == 1
+    clock.now += 1.0
+    assert len(recorder.heartbeats()) == 1
+    clock.now += 1.0
+    assert recorder.heartbeats() == []
+    # Absent -> 0 and 0 -> 256 both emit within one tick during backoff.
+    source.record.num_resident_tokens = 0
+    clock.now += 0.1
+    present = recorder.heartbeats()
+    assert len(present) == 1
+    assert present[0].load.HasField("num_resident_tokens")
+    assert present[0].load.num_resident_tokens == 0
+    source.record.num_resident_tokens = 256
+    clock.now += 0.1
+    grown = recorder.heartbeats()
+    assert len(grown) == 1
+    assert grown[0].load.num_resident_tokens == 256
+
+
+def test_snapshot_load_source_reads_once_per_tick_and_per_rank_on_stamp():
+    clock = Clock()
+    single_reads: list[int | None] = []
+    snapshot_reads = 0
+    loads = {rank: _record(running_requests=rank + 1, token_usage=0.25) for rank in range(4)}
+
+    def read_one(rank):
+        single_reads.append(rank)
+        return loads.get(rank)
+
+    def read_snapshot():
+        nonlocal snapshot_reads
+        snapshot_reads += 1
+        snap = dict(loads)
+        return snap.get
+
+    source = load_record.SnapshotLoadSource(read_one, read_snapshot)
+    recorder = load_record.LoadRecorder(
+        source,
+        load_tick=0.1,
+        heartbeat_interval=1.0,
+        heartbeat_backoff=5.0,
+        records_before_first_batch=False,
+        ranks=(0, 1, 2, 3),
+        clock=clock,
+    )
+    # No tracked rank is eligible before the first batch: snapshot() must not be called.
+    assert recorder.heartbeats() == []
+    assert snapshot_reads == 0
+
+    # stamp() uses single-rank reads outside sweeps.
+    for rank in range(4):
+        stamped = recorder.stamp(_batch(10 + rank, rank=rank))
+        assert stamped.load.running_requests == rank + 1
+    assert single_reads == [0, 1, 2, 3]
+    assert snapshot_reads == 0
+
+    # Idle tick and due heartbeat tick each take exactly one snapshot across all 4 ranks.
+    clock.now += 0.1
+    assert recorder.heartbeats() == []
+    assert snapshot_reads == 1
+    clock.now += 0.9
+    beats = recorder.heartbeats()
+    assert [(b.dp_rank, b.load.running_requests) for b in beats] == [(0, 1), (1, 2), (2, 3), (3, 4)]
+    assert snapshot_reads == 2
+    assert single_reads == [0, 1, 2, 3]
+
+
+def test_snapshot_load_source_outage_is_read_once_per_tick_and_recovers(caplog):
+    clock = Clock()
+    failing = True
+    snapshot_calls = 0
+    loads = {0: _record(running_requests=1), 1: _record(running_requests=2)}
+
+    def read_snapshot():
+        nonlocal snapshot_calls
+        snapshot_calls += 1
+        if failing:
+            raise RuntimeError("snapshot broken")
+        return loads.get
+
+    source = load_record.SnapshotLoadSource(lambda rank: loads.get(rank), read_snapshot)
+    recorder = load_record.LoadRecorder(
+        source,
+        load_tick=0.1,
+        heartbeat_interval=1.0,
+        heartbeat_backoff=5.0,
+        records_before_first_batch=True,
+        ranks=(0, 1),
+        clock=clock,
+    )
+    with caplog.at_level(logging.DEBUG, logger=load_record.logger.name):
+        assert recorder.heartbeats() == []
+        clock.now += 0.1
+        assert recorder.heartbeats() == []
+        failing = False
+        clock.now += 0.1
+        recovered = recorder.heartbeats()
+
+    assert snapshot_calls == 3
+    assert [(b.dp_rank, b.load.running_requests) for b in recovered] == [(0, 1), (1, 2)]
+    assert len(_messages(caplog, logging.WARNING)) == 2
+    assert _messages(caplog, logging.DEBUG) == [
+        "load record unavailable for rank 0 (2 in a row)",
+        "load record unavailable for rank 1 (2 in a row)",
+    ]
+    assert _messages(caplog, logging.INFO) == [
+        "load record for rank 0 available again after 2 failed read(s)",
+        "load record for rank 1 available again after 2 failed read(s)",
+    ]
+
+
+def test_snapshot_lookup_failure_for_one_rank_does_not_drop_sibling_ranks(caplog):
+    clock = Clock()
+
+    def read_snapshot():
+        def lookup(rank):
+            if rank == 1:
+                raise ValueError("corrupt rank 1")
+            return _record(running_requests=rank + 1)
+
+        return lookup
+
+    source = load_record.SnapshotLoadSource(lambda rank: None, read_snapshot)
+    recorder = load_record.LoadRecorder(
+        source,
+        load_tick=0.1,
+        heartbeat_interval=1.0,
+        heartbeat_backoff=5.0,
+        records_before_first_batch=True,
+        ranks=(0, 1, 2),
+        clock=clock,
+    )
+    with caplog.at_level(logging.WARNING, logger=load_record.logger.name):
+        beats = recorder.heartbeats()
+    assert [(b.dp_rank, b.load.running_requests) for b in beats] == [(0, 1), (2, 3)]
+    assert len(_messages(caplog, logging.WARNING)) == 1
+    assert "rank 1" in _messages(caplog, logging.WARNING)[0]
+
+
+def test_callable_load_source_with_unrelated_snapshot_method_is_not_treated_as_snapshot_source():
+    clock = Clock()
+
+    class PlainSourceWithSnapshotMethod:
+        def snapshot(self):
+            return {0: _record(running_requests=4), 1: _record(running_requests=7)}
+
+        def __call__(self, rank):
+            return self.snapshot().get(rank)
+
+    recorder = load_record.LoadRecorder(
+        PlainSourceWithSnapshotMethod(),
+        load_tick=0.1,
+        heartbeat_interval=1.0,
+        heartbeat_backoff=5.0,
+        records_before_first_batch=True,
+        ranks=(0, 1),
+        clock=clock,
+    )
+    beats = recorder.heartbeats()
+    assert [(b.dp_rank, b.load.running_requests) for b in beats] == [(0, 4), (1, 7)]
