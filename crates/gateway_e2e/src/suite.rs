@@ -3,11 +3,14 @@
 
 use std::{
     collections::HashMap,
+    convert::Infallible,
     fs,
+    future::{pending, ready, Future},
     hash::Hash,
     io::{self, ErrorKind::NotFound},
     path::{self, Component, Path, PathBuf},
-    sync::Arc,
+    pin::{pin, Pin},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -38,6 +41,8 @@ const NEW_FOLDER_TRIES: u32 = 16;
 pub const ALL_PASSED: u8 = 0;
 /// The exit code of a run in which a cell failed.
 pub const A_CELL_FAILED: u8 = 1;
+/// The exit code of a completed run in which bed cleanup failed.
+pub const CLEANUP_FAILED: u8 = 3;
 
 /// What a run needs beside its cells.
 #[derive(Debug, Clone)]
@@ -354,6 +359,21 @@ pub(crate) fn claim_folders<'a>(
     Ok(())
 }
 
+/// How a cancellable suite run ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Run<S> {
+    /// Every named cell ran to its end, alongside any bed teardown errors.
+    Completed {
+        outcomes: Vec<Outcome>,
+        cleanup_errors: Vec<String>,
+    },
+    /// The run stopped before finishing, alongside any bed teardown errors.
+    Stopped {
+        signal: S,
+        cleanup_errors: Vec<String>,
+    },
+}
+
 /// Runs the cells that `names` name, `settings.jobs` at once. The outcomes
 /// stand in the cells' order. `cells` are all the cells of their folder:
 /// every one is read for a link into the run folder, not the named ones
@@ -362,11 +382,35 @@ pub(crate) fn claim_folders<'a>(
 /// where a name names no cell, where no cell is left to run, or where the
 /// run folder of a named cell is not its own: its name is no path of plain
 /// names, a link stands on its path, or another named cell has that folder.
-pub async fn run(
+pub async fn run(cells: Vec<Loaded>, names: &[String], settings: Settings) -> Result<Vec<Outcome>> {
+    match run_until(cells, names, settings, pending::<Infallible>()).await? {
+        Run::Completed {
+            outcomes,
+            cleanup_errors,
+        } => {
+            ensure!(
+                cleanup_errors.is_empty(),
+                "failed to clean up every bed program:\n{}",
+                cleanup_errors.join("\n")
+            );
+            Ok(outcomes)
+        }
+        Run::Stopped { signal, .. } => match signal {},
+    }
+}
+
+/// Like [`run`], stopping early when `stop` resolves. Every running cell task
+/// is cancelled and joined so its bed kills and reaps its programs before this
+/// returns [`Run::Stopped`], carrying any teardown errors alongside the result.
+pub async fn run_until<F, S>(
     mut cells: Vec<Loaded>,
     names: &[String],
     mut settings: Settings,
-) -> Result<Vec<Outcome>> {
+    stop: F,
+) -> Result<Run<S>>
+where
+    F: Future<Output = S>,
+{
     // The run folder is made whole once: the guards and the cells read one
     // path of it, whatever part of the path given stands yet.
     settings.out = whole(&settings.out)?;
@@ -383,33 +427,110 @@ pub async fn run(
         &settings.out,
     )?;
     let client = http::client()?;
+    let mut stop = pin!(stop);
+    tokio::select! {
+        biased;
+        signal = &mut stop => return Ok(Run::Stopped {
+            signal,
+            cleanup_errors: Vec::new(),
+        }),
+        () = ready(()) => {}
+    }
     let settings = Arc::new(settings);
     let slots = Arc::new(Semaphore::new(settings.jobs.clamp(1, cells.len())));
+    let cleanup_errors = Arc::new(Mutex::new(Vec::new()));
     let mut running = JoinSet::new();
     for (index, cell) in cells.into_iter().enumerate() {
-        let (client, settings, slots) = (client.clone(), settings.clone(), slots.clone());
+        let (client, settings, slots, cleanup_errors) = (
+            client.clone(),
+            settings.clone(),
+            slots.clone(),
+            cleanup_errors.clone(),
+        );
         running.spawn(async move {
             // The semaphore is never closed, so a slot always comes.
             let _slot = slots.acquire().await;
-            (index, one(&cell, &settings, &client).await)
+            (index, one(&cell, &settings, &client, cleanup_errors).await)
         });
     }
+    join_until(running, stop, cleanup_errors).await
+}
+
+async fn join_until<F, S>(
+    mut running: JoinSet<(usize, Outcome)>,
+    mut stop: Pin<&mut F>,
+    cleanup_errors: Arc<Mutex<Vec<String>>>,
+) -> Result<Run<S>>
+where
+    F: Future<Output = S>,
+{
     let mut outcomes = Vec::new();
-    while let Some(joined) = running.join_next().await {
-        outcomes.push(joined.context("a cell's task ended on its own")?);
+    let mut stopped = None;
+    let mut join_error = None;
+    loop {
+        tokio::select! {
+            biased;
+            signal = &mut stop, if stopped.is_none() => {
+                stopped = Some(signal);
+                running.abort_all();
+            }
+            joined = running.join_next() => match joined {
+                Some(Ok(outcome)) => outcomes.push(outcome),
+                Some(Err(error)) if stopped.is_some() && error.is_cancelled() => {}
+                Some(Err(error)) => {
+                    if join_error.is_none() && stopped.is_none() {
+                        running.abort_all();
+                    }
+                    join_error.get_or_insert(error);
+                }
+                None => break,
+            }
+        }
+    }
+    let cleanup_errors = cleanup_errors
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if let Some(error) = join_error {
+        if cleanup_errors.is_empty() {
+            return Err(error).context("a cell's task ended on its own");
+        }
+        return Err(error).context(format!(
+            "a cell's task ended on its own; cleanup errors:\n{}",
+            cleanup_errors.join("\n")
+        ));
+    }
+    if let Some(signal) = stopped {
+        return Ok(Run::Stopped {
+            signal,
+            cleanup_errors,
+        });
     }
     outcomes.sort_by_key(|(index, _)| *index);
-    Ok(outcomes.into_iter().map(|(_, outcome)| outcome).collect())
+    Ok(Run::Completed {
+        outcomes: outcomes.into_iter().map(|(_, outcome)| outcome).collect(),
+        cleanup_errors,
+    })
 }
 
 /// Runs one cell: its bed, its script, its checks. A cell that could not
 /// run to its end (a program that did not come up, a step that failed, the
 /// cell's time ran out) has that as its one finding. Only a run starts it,
 /// behind the run's own read of every cell's files.
-async fn one(cell: &Loaded, settings: &Settings, client: &Client) -> Outcome {
+async fn one(
+    cell: &Loaded,
+    settings: &Settings,
+    client: &Client,
+    cleanup_errors: Arc<Mutex<Vec<String>>>,
+) -> Outcome {
     let start = Instant::now();
     let dir = settings.out.join(&cell.name);
-    let findings = match timeout(CELL_TIMEOUT, findings(cell, settings, &dir, client)).await {
+    let findings = match timeout(
+        CELL_TIMEOUT,
+        findings(cell, settings, &dir, client, cleanup_errors),
+    )
+    .await
+    {
         Ok(Ok(findings)) => findings,
         Ok(Err(error)) => vec![format!("the cell did not run to its end: {error:#}")],
         // The cell's programs end with the bed, which the timeout dropped.
@@ -451,6 +572,7 @@ pub(crate) async fn run_cell(
     dir: &Path,
     client: &Client,
     checks: Checks,
+    cleanup_errors: Arc<Mutex<Vec<String>>>,
 ) -> CellRun {
     // What an earlier run of the cell saw goes first, so that a run that
     // ends before its checks does not leave the older file as its own.
@@ -459,10 +581,11 @@ pub(crate) async fn run_cell(
     {
         return CellRun::StartFailed(error);
     }
-    let mut bed = match Bed::start(cell, &settings.programs, dir, client).await {
-        Ok(bed) => bed,
-        Err(error) => return CellRun::StartFailed(error),
-    };
+    let mut bed =
+        match Bed::start_reporting(cell, &settings.programs, dir, client, cleanup_errors).await {
+            Ok(bed) => bed,
+            Err(error) => return CellRun::StartFailed(error),
+        };
     let outcome = evaluate_on_bed(cell, &mut bed, dir, client, checks).await;
     bed.stop().await;
     outcome
@@ -509,8 +632,9 @@ async fn findings(
     settings: &Settings,
     dir: &Path,
     client: &Client,
+    cleanup_errors: Arc<Mutex<Vec<String>>>,
 ) -> Result<Vec<String>> {
-    match run_cell(cell, settings, dir, client, Checks::All).await {
+    match run_cell(cell, settings, dir, client, Checks::All, cleanup_errors).await {
         CellRun::Checked(findings) => Ok(findings),
         CellRun::StartFailed(error)
         | CellRun::HarnessError(error)

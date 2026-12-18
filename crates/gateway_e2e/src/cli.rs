@@ -8,6 +8,7 @@
 
 use std::{
     env,
+    io::{self, Write},
     path::{Path, PathBuf},
     process::ExitCode,
     thread,
@@ -21,9 +22,12 @@ use gateway_e2e::{
     coverage::Coverage,
     documents,
     mutants::{self, Report},
-    suite::{self, Outcome, RunFolder, Settings},
+    suite::{self, Outcome, Run, RunFolder, Settings},
 };
-use tokio::runtime::Builder;
+use tokio::{
+    runtime::Builder,
+    signal::unix::{signal, Signal, SignalKind},
+};
 
 use crate::NO_RUN;
 
@@ -106,7 +110,7 @@ struct RunCmd {
 
     /// The run folder, for each cell's logs and what it saw (default: a new
     /// private folder under the system's temporary folder, removed when every
-    /// cell passed)
+    /// cell passed and bed cleanup succeeded)
     #[arg(long)]
     out: Option<PathBuf>,
 
@@ -152,7 +156,7 @@ pub(crate) fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("gateway-e2e: {error:#}");
+            let _ = writeln!(io::stderr(), "gateway-e2e: {error:#}");
             ExitCode::from(NO_RUN)
         }
     }
@@ -256,10 +260,14 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
         .enable_all()
         .build()
         .context("building the async runtime")?;
-    let outcomes = runtime.block_on(suite::run(cells, &args.names, settings))?;
-    let code = report(&outcomes);
-    finish_run(suite::close_run_folder(&out, made, &outcomes));
-    Ok(code)
+    let result = runtime.block_on(run_until_signal(cells, &args.names, settings))?;
+    Ok(ExitCode::from(finish_run(
+        result,
+        &out,
+        made,
+        &mut io::stdout(),
+        &mut io::stderr(),
+    )))
 }
 
 fn run_mutants(args: MutantsCmd) -> Result<ExitCode> {
@@ -292,7 +300,11 @@ fn run_mutants(args: MutantsCmd) -> Result<ExitCode> {
         .context("building the async runtime")?;
     let report = runtime.block_on(mutants::run_plan(cells, plan, settings))?;
     let code = report_mutants(&report);
-    finish_run(report.close_run_folder(&out, made));
+    close_folder(
+        report.close_run_folder(&out, made),
+        &mut io::stdout(),
+        &mut io::stderr(),
+    );
     Ok(code)
 }
 
@@ -311,11 +323,15 @@ fn open_run(out: Option<PathBuf>, cells: &Path) -> Result<(PathBuf, Option<RunFo
 }
 
 // A folder that could not be removed leaves the run's verdict as it is.
-fn finish_run(closed: Result<Option<String>>) {
+fn close_folder(closed: Result<Option<String>>, stdout: &mut impl Write, stderr: &mut impl Write) {
     match closed {
-        Ok(Some(line)) => println!("{line}"),
+        Ok(Some(line)) => {
+            let _ = writeln!(stdout, "{line}");
+        }
         Ok(None) => {}
-        Err(error) => eprintln!("gateway-e2e: {error:#}"),
+        Err(error) => {
+            let _ = writeln!(stderr, "gateway-e2e: {error:#}");
+        }
     }
 }
 
@@ -324,6 +340,113 @@ fn default_jobs(jobs: Option<usize>) -> usize {
         let cores = thread::available_parallelism().map_or(1, usize::from);
         (cores / 2).clamp(1, 8)
     })
+}
+
+fn finish_run(
+    result: Run<StopSignal>,
+    out: &Path,
+    made: Option<RunFolder>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> u8 {
+    match result {
+        Run::Completed {
+            outcomes,
+            cleanup_errors,
+        } => {
+            let code = report_to(&outcomes, stdout);
+            if cleanup_errors.is_empty() {
+                close_folder(
+                    suite::close_run_folder(out, made, &outcomes),
+                    stdout,
+                    stderr,
+                );
+                code
+            } else {
+                // Keep the run folder so retained .pid files and logs remain for recovery.
+                let _ = writeln!(
+                    stderr,
+                    "gateway-e2e: failed to clean up every bed program:\n{}",
+                    cleanup_errors.join("\n")
+                );
+                let _ = writeln!(stdout, "the run folder is kept: {}", out.display());
+                suite::CLEANUP_FAILED
+            }
+        }
+        Run::Stopped {
+            signal,
+            cleanup_errors,
+        } => {
+            // Fallible writes keep a closed pipe (for example from a foreground `tee`
+            // stopped by the same signal) from turning exit 130/143 into a panic.
+            let _ = writeln!(stderr, "gateway-e2e: interrupted by {}", signal.name());
+            if !cleanup_errors.is_empty() {
+                let _ = writeln!(
+                    stderr,
+                    "gateway-e2e: failed to clean up every bed program:\n{}",
+                    cleanup_errors.join("\n")
+                );
+            }
+            let _ = writeln!(stdout, "the run folder is kept: {}", out.display());
+            signal.exit_code()
+        }
+    }
+}
+
+/// A termination signal that stops a run cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopSignal {
+    Interrupt,
+    Terminate,
+}
+
+impl StopSignal {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Interrupt => "SIGINT",
+            Self::Terminate => "SIGTERM",
+        }
+    }
+
+    fn exit_code(self) -> u8 {
+        let number = match self {
+            Self::Interrupt => libc::SIGINT,
+            Self::Terminate => libc::SIGTERM,
+        };
+        u8::try_from(number).map_or(NO_RUN, |number| 128_u8.saturating_add(number))
+    }
+}
+
+/// Installed SIGINT and SIGTERM listeners; created before any cell starts so a
+/// signal arriving during setup is not missed.
+struct Signals {
+    interrupt: Signal,
+    terminate: Signal,
+}
+
+impl Signals {
+    fn install() -> Result<Self> {
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt()).context("listening for SIGINT")?,
+            terminate: signal(SignalKind::terminate()).context("listening for SIGTERM")?,
+        })
+    }
+
+    async fn next(&mut self) -> StopSignal {
+        tokio::select! {
+            _ = self.interrupt.recv() => StopSignal::Interrupt,
+            _ = self.terminate.recv() => StopSignal::Terminate,
+        }
+    }
+}
+
+async fn run_until_signal(
+    cells: Vec<Loaded>,
+    names: &[String],
+    settings: Settings,
+) -> Result<Run<StopSignal>> {
+    let mut signals = Signals::install()?;
+    suite::run_until(cells, names, settings, signals.next()).await
 }
 
 /// The programs a run of `cells` starts. A run of no cell under a controller
@@ -358,27 +481,37 @@ fn program(named: Option<&Path>, default: &str) -> Result<PathBuf> {
 /// Prints one line a cell and each finding, then the count, and gives the
 /// run's exit code.
 fn report(outcomes: &[Outcome]) -> ExitCode {
+    ExitCode::from(report_to(outcomes, &mut io::stdout()))
+}
+
+fn report_to(outcomes: &[Outcome], out: &mut impl Write) -> u8 {
     for outcome in outcomes {
         let word = if outcome.passed() { "ok  " } else { "FAIL" };
-        println!(
+        let _ = writeln!(
+            out,
             "{word} {} ({:.1} s)",
             outcome.name,
             outcome.took.as_secs_f64()
         );
         for finding in &outcome.findings {
-            println!("     - {finding}");
+            let _ = writeln!(out, "     - {finding}");
         }
         if !outcome.passed() {
-            println!("     its logs and what it saw: {}", outcome.dir.display());
+            let _ = writeln!(
+                out,
+                "     its logs and what it saw: {}",
+                outcome.dir.display()
+            );
         }
     }
     let failed = outcomes.iter().filter(|outcome| !outcome.passed()).count();
-    println!(
+    let _ = writeln!(
+        out,
         "{}: {} passed, {failed} failed",
         counted(outcomes.len()),
         outcomes.len() - failed
     );
-    ExitCode::from(suite::exit_code(outcomes))
+    suite::exit_code(outcomes)
 }
 
 /// Prints unmutated cells, one line per mutant outcome, and the summary.

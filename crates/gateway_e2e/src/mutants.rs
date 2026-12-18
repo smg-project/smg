@@ -3,11 +3,11 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::Instant,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use reqwest::Client;
 use tokio::{sync::Semaphore, task::JoinSet, time::timeout};
 
@@ -163,18 +163,33 @@ pub async fn run_plan(cells: Vec<Loaded>, plan: Plan, mut settings: Settings) ->
     let client = http::client()?;
     let settings = Arc::new(settings);
     let slots = Arc::new(Semaphore::new(settings.jobs.clamp(1, plan.cases.len())));
+    let cleanup_errors = Arc::new(Mutex::new(Vec::new()));
     let mut running = JoinSet::new();
     for (index, case) in plan.cases.into_iter().enumerate() {
-        let (client, settings, slots) = (client.clone(), settings.clone(), slots.clone());
+        let (client, settings, slots, cleanup_errors) = (
+            client.clone(),
+            settings.clone(),
+            slots.clone(),
+            cleanup_errors.clone(),
+        );
         running.spawn(async move {
             let _slot = slots.acquire().await;
-            (index, one(case, &settings, &client).await)
+            (index, one(case, &settings, &client, cleanup_errors).await)
         });
     }
     let mut outcomes = Vec::new();
     while let Some(joined) = running.join_next().await {
         outcomes.push(joined.context("a mutant's task ended on its own")?);
     }
+    let cleanup_errors = cleanup_errors
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    ensure!(
+        cleanup_errors.is_empty(),
+        "failed to clean up every bed program:\n{}",
+        cleanup_errors.join("\n")
+    );
     outcomes.sort_by_key(|(index, _)| *index);
     Ok(Report {
         outcomes: outcomes.into_iter().map(|(_, outcome)| outcome).collect(),
@@ -183,7 +198,12 @@ pub async fn run_plan(cells: Vec<Loaded>, plan: Plan, mut settings: Settings) ->
     })
 }
 
-async fn one(case: MutantCase, settings: &Settings, client: &Client) -> MutantOutcome {
+async fn one(
+    case: MutantCase,
+    settings: &Settings,
+    client: &Client,
+    cleanup_errors: Arc<Mutex<Vec<String>>>,
+) -> MutantOutcome {
     let start = Instant::now();
     let dir = settings.out.join(&case.run_name);
     let loaded = Loaded {
@@ -195,7 +215,14 @@ async fn one(case: MutantCase, settings: &Settings, client: &Client) -> MutantOu
     };
     let (findings, killed_by) = match timeout(
         suite::CELL_TIMEOUT,
-        suite::run_cell(&loaded, settings, &dir, client, Checks::UntilBroken),
+        suite::run_cell(
+            &loaded,
+            settings,
+            &dir,
+            client,
+            Checks::UntilBroken,
+            cleanup_errors,
+        ),
     )
     .await
     {
