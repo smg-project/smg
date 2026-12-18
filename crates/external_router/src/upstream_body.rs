@@ -32,8 +32,8 @@ pub enum ReadBodyResult {
 
 /// Read a response body incrementally with a size limit.
 ///
-/// Bounds buffering (a DoS guard) when content-length is unknown, e.g. chunked transfer
-/// encoding.
+/// Bounds buffering at `max_size` (a DoS guard), including a body without content-length,
+/// e.g. chunked transfer encoding.
 pub async fn read_response_body_limited(
     response: reqwest::Response,
     max_size: usize,

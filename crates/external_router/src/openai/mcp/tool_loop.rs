@@ -33,7 +33,7 @@ use crate::{
 
 /// State of one multi-turn tool-calling loop.
 pub(crate) struct ToolLoopState {
-    /// Starts at 0; increments with each tool call.
+    /// Starts at 0; increments once per batch of tool calls the loop runs, not per call.
     pub iteration: usize,
     pub total_calls: usize,
     /// The calls this loop executed, each with its output, in order
@@ -518,11 +518,11 @@ pub(crate) async fn skip_streaming_tool_calls(
     true
 }
 
-/// The non-function items an upstream turn left half-open when it was cut behind a call that ran or
-/// stopped there at the tool-call limit, as [`super::StreamingToolHandler::take_open_items`] hands
-/// them over: each gets the `response.output_item.done` the upstream did not write and takes its
-/// output index's place (see [`ToolLoopState::retain_streamed_item`]). Returns false when the
-/// client left.
+/// The items an upstream turn left half-open when it was cut behind a call that ran or stopped
+/// there at the tool-call limit, as [`super::StreamingToolHandler::take_open_items`] hands them
+/// over (the turn's client calls, and the non-function items opened after a handoff): each gets
+/// the `response.output_item.done` the upstream did not write and takes its output index's place
+/// (see [`ToolLoopState::retain_streamed_item`]). Returns false when the client left.
 pub(crate) async fn close_streaming_open_items(
     open_items: Vec<(usize, Value)>,
     tx: &SseSender,
