@@ -1,5 +1,9 @@
 shows: Under kv-pressure with a spread of 0.3, a conversation stays on its worker at a KV spread of 0.2 and moves to the less loaded worker at 0.45.
 
+not_under:
+  - file: not-under-no-kv-pressure.yaml
+    why: Without kv-pressure, affinity holds past a 0.3 spread and keeps third on a.
+
 gateway:
   # One runtime thread: no scrape or pick runs between the engine's restating
   # of the load limit and its storing of the loads that placement reads.

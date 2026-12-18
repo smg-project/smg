@@ -1,20 +1,20 @@
 //! The table a model's response template compiles into, which the parser name `hf` selects
 //! ([`TEMPLATE_PARSER`](crate::config::TEMPLATE_PARSER)).
 //!
-//! A tokenizer's `tokenizer_config.json` may carry a `response_template`, transformers' description
-//! of how the model's output splits into a thought, content and tool calls. `smg-response-template`
-//! compiles one into a Symphony table ([`to_symphony::compile`]); the stop decoder hides the
-//! model's end-of-sequence tokens, so their texts are the compile's stops. The table's structural
-//! tags need a layout, how the model's chat template writes a turn: it is learned by rendering the
-//! compiler's probe conversation through the tokenizer's chat template ([`layout::learn`]); a
-//! template whose renderings give no layout still parses, and a forced call or a JSON answer then
-//! has no tag ([`constraint_for`](super::constraint::constraint_for)). The vocabulary's added
-//! tokens, as the tokenizer lists them, are the markers the tags write as tokens
-//! ([`Format::marker_tokens`]).
+//! A tokenizer's `tokenizer_config.json` may carry a `response_template`, transformers'
+//! description of how the output splits into a thought, content and tool calls.
+//! `smg-response-template` compiles one into a Symphony table ([`to_symphony::compile`]); the
+//! model's end-of-sequence token texts are the compile's stops, since the stop decoder hides them.
 //!
-//! A table is compiled once per model and tokenizer: a tokenizer registered anew under the model
-//! compiles again. What stops a compile is kept with the model and logged once, and is the reason
-//! a request naming `hf` for the model is refused.
+//! The table's structural tags need a layout, how the chat template writes a turn. It is learned
+//! by rendering the compiler's probe conversation ([`layout::learn`]). Without a layout the table
+//! still parses, but a forced call or a JSON answer has no tag
+//! ([`constraint_for`](super::constraint::constraint_for)). The vocabulary's added tokens are the
+//! markers the tags write as tokens ([`Format::marker_tokens`]).
+//!
+//! A table is compiled once per model and tokenizer; a tokenizer registered anew compiles again.
+//! What stops a compile is kept with the model, logged once, and is the reason a request naming
+//! `hf` for the model is refused.
 
 use std::{
     collections::HashMap,
@@ -47,15 +47,14 @@ pub(crate) struct Templates {
     hidden: RwLock<HashMap<String, Hidden>>,
 }
 
-/// What a model's tokenizer compiled into, bound to that tokenizer: the table, shared with every
-/// request and engine that reads with it.
+/// What a model's tokenizer compiled into, bound to that tokenizer; the table is shared.
 struct Entry {
     tokenizer: Weak<dyn Tokenizer>,
     table: Result<Arc<Format>, String>,
 }
 
-/// Whether a table's markers are hidden by a model's decoder, bound to the tokenizer that decided
-/// it and to the markers it decided for.
+/// Whether a table's markers are hidden by a model's decoder, bound to the tokenizer and the
+/// markers it was decided for.
 struct Hidden {
     tokenizer: Weak<dyn Tokenizer>,
     markers: Vec<String>,
@@ -71,11 +70,9 @@ impl Templates {
         }
     }
 
-    /// Whether `format`'s markers lose text when `tokenizer`, `model`'s, decodes them with the
-    /// special tokens dropped, as `decide` works it out: decided once per model, for the
-    /// tokenizer and the markers it was decided for, since deciding encodes and decodes every
-    /// marker and the answer depends on nothing else. A model whose tokenizer or whose table's
-    /// markers changed is decided again.
+    /// Whether `format`'s markers lose text when `model`'s `tokenizer` decodes them with special
+    /// tokens dropped, as `decide` works it out. Cached per model, because deciding encodes and
+    /// decodes every marker; decided again when the tokenizer or the table's markers change.
     pub(crate) fn markers_hidden(
         &self,
         model: &str,
@@ -172,10 +169,9 @@ fn compile(model: &str, tokenizer: &dyn Tokenizer) -> Result<Format, String> {
     Ok(format.marker_tokens(token_texts(tokenizer)))
 }
 
-/// The probe's conversation `case` as the tokenizer's chat template renders it, with the probe's
-/// tools; `None` where the template raises. The messages' text takes the content format the
-/// template reads, as a request's does; the clock is pinned, so a template that writes the date
-/// writes the same one in every rendering.
+/// The probe's conversation `case` as the chat template renders it, with the probe's tools;
+/// `None` where the template raises. Message text takes the content format the template reads,
+/// as a request's does. The clock is pinned, so every rendering writes the same date.
 fn render(tokenizer: &dyn Tokenizer, case: Case) -> Option<String> {
     let mut messages = case.messages();
     if tokenizer.chat_template_content_format_for_request(true) == ChatTemplateContentFormat::OpenAI
@@ -224,9 +220,9 @@ fn stop_texts(tokenizer: &dyn Tokenizer) -> Vec<String> {
     texts
 }
 
-/// The texts of the vocabulary's added tokens: the ones the tokenizer lists for its prefix
-/// cache, taken on the raw text and after normalization, and the special tokens the config
-/// names. A template's markers are often added tokens that are not special.
+/// The texts of the vocabulary's added tokens, as the tokenizer lists them for its prefix cache
+/// (raw and after normalization), and the special tokens the config names. A template's markers
+/// are often added tokens that are not special.
 fn token_texts(tokenizer: &dyn Tokenizer) -> Vec<String> {
     let special = tokenizer.get_special_tokens();
     let named = [
@@ -253,9 +249,8 @@ fn token_texts(tokenizer: &dyn Tokenizer) -> Vec<String> {
     texts
 }
 
-/// The recorded templates the compiler's own tests pair: transformers' `serve` response
-/// template for Qwen 3.5 checkpoints, and the Qwen3.5-9B chat template, whose renderings give
-/// the table a layout.
+/// Recorded templates for the tests: transformers' `serve` response template for Qwen 3.5, and
+/// the Qwen3.5-9B chat template, whose renderings give the table a layout.
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/regular/symphony/template/fixtures.rs"]
 pub(crate) mod fixtures;

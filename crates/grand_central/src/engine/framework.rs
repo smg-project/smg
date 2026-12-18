@@ -115,7 +115,7 @@ use engines::{run_engines, run_owned};
 pub(crate) use issuing::{Apart, Issuing, Stated, Stood};
 pub use keyed::PoolRows;
 #[cfg(feature = "in-process")]
-pub(crate) use pair::FollowsBy;
+pub(crate) use pair::{prefill_row, FollowsBy};
 pub use pair_pools::{FirstPartners, FirstPartnersError, PairPools, PairTable, PairTableError};
 #[cfg(feature = "in-process")]
 pub(crate) use request_match::TenantBands;
@@ -5666,16 +5666,22 @@ fn open_held(
 }
 
 /// Whether a profile's single-plan decision may draw first ([`run_drawn`]):
-/// its picker draws first and every other stage answers row by row. A
-/// scorer that weighs every holder ([`Scorer::weighs_every_holder`]) is
-/// handed them behind a draw the rows named join
-/// ([`Picker::joined_by_named`]) and behind no other: under any other
-/// picker its profile does not draw.
+/// its picker draws first and every other stage answers row by row, or the
+/// profile is unfiltered, scorerless `best` whose draw matches `push_alike`
+/// seed for seed. A scorer that weighs every holder
+/// ([`Scorer::weighs_every_holder`]) is handed them behind a draw the rows
+/// named join ([`Picker::joined_by_named`]) and behind no other: under any
+/// other picker its profile does not draw.
 fn draws_first(profile: &Profile) -> bool {
-    profile.picker.draws_first()
+    let plain = profile.picker.draws_first()
         && profile.filters.iter().all(|f| f.row_wise())
         && profile.scorers.iter().all(|w| w.scorer.row_wise())
-        && (profile.picker.joined_by_named() || !profile.weighs_every_holder())
+        && (profile.picker.joined_by_named() || !profile.weighs_every_holder());
+    plain
+        || (profile.filters.is_empty()
+            && profile.scorers.is_empty()
+            && profile.picker.name() == PICKS_THE_BEST_SCORE
+            && profile.picker.takes_best())
 }
 
 /// The rows a host named join the rows a picker drew
@@ -6318,7 +6324,6 @@ const SCORES_BY_ITS_BOOK: &str = "bucket";
 /// [`SCORES_BY_NO_COUNT`] or of [`SCORES_BY_ITS_BOOK`] and this picker
 /// reads no count where no binding runs it as its encode side
 /// ([`Engine::rows_stand_under`]).
-#[cfg(feature = "in-process")]
 const PICKS_THE_BEST_SCORE: &str = "best";
 
 /// The crate's own pickers that draw two rows and compare them, by name.
@@ -6799,12 +6804,13 @@ fn run_drawn_written<const AGAIN: bool>(
 fn pick_drawn_written(
     engine: &Engine,
     index: u16,
-    facts: &RequestFacts<'_>,
+    facts: &mut RequestFacts<'_>,
     pool: &PoolFacts<'_>,
     fixed: &[Candidate],
     rows: &mut [Candidate],
     write: &mut dyn FnMut(&Candidate, &mut Candidate),
     buf: &mut Buffers,
+    targets: &mut Targets,
 ) -> Option<Target> {
     let at = usize::from(index);
     let (profile, tests) = (&engine.profiles[at], engine.row_tests[at]);
@@ -6814,7 +6820,8 @@ fn pick_drawn_written(
         *row = unwritten(fixed);
     }
     buf.reserve_empty(fixed.len());
-    let mut draw = Draw::new(facts.seed);
+    let saved_seed = facts.seed;
+    let mut draw = Draw::new(saved_seed);
     let cx = &Constraints::default();
     let drew = {
         let mut ask = |fixed: &Candidate| {
@@ -6833,22 +6840,14 @@ fn pick_drawn_written(
     if !drew {
         return None;
     }
-    // A picker that read no value of the stream left the seed as it was.
-    let resumed;
-    let after = if draw.state() == facts.seed {
-        facts
-    } else {
-        resumed = RequestFacts {
-            seed: draw.state(),
-            ..*facts
-        };
-        &resumed
-    };
-    let band = buf.combine(profile, after, rows);
-    let mut targets = Targets::new();
+    facts.seed = draw.state();
+    let band = buf.combine(profile, facts, rows);
+    targets.clear();
     profile
         .picker
-        .order_drawn(after, rows, &buf.kept, buf.scores(), band, &mut targets);
+        .order_drawn(facts, rows, &buf.kept, buf.scores(), band, targets);
+    // Restore the entry seed so a `None` fallback starts from it.
+    facts.seed = saved_seed;
     targets.as_slice().first().copied()
 }
 
@@ -13937,12 +13936,13 @@ impl Engine {
     pub(crate) fn pick_drawn(
         &self,
         profile: AloneProfile,
-        facts: &RequestFacts<'_>,
+        facts: &mut RequestFacts<'_>,
         pool: &PoolFacts<'_>,
         fixed: &[Candidate],
         rows: &mut [Candidate],
         write: &mut dyn FnMut(&Candidate, &mut Candidate),
         scratch: &mut Scratch,
+        targets: &mut Targets,
     ) -> Option<Target> {
         pick_drawn_written(
             self,
@@ -13953,6 +13953,7 @@ impl Engine {
             rows,
             write,
             &mut scratch.single,
+            targets,
         )
     }
 

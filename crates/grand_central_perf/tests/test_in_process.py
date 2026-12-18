@@ -383,6 +383,93 @@ class InProcess(unittest.TestCase):
                     "--tenants", "1", "--entry", "place", "--limit", "tenant", "--cell", name
                 )
 
+    def test_pair_decode_later_rejects_unexercised_switches(self):
+        for switch, value, extra in [
+            ("--admission", "held", ""),
+            ("--limit", "admission", ""),
+            ("--publish-ms", "10", "--upkeep-thread 1"),
+            ("--hosts", "2", ""),
+            ("--engines", "2", ""),
+            ("--no-capacity", "half", ""),
+        ]:
+            with self.subTest(switch=switch, value=value):
+                self.refuses(switch, value, "--cell", "pair_decode_later", *extra.split())
+        run = self.bench("--cell", "pair_decode_later")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("entry=decide_decode", run.stdout.split())
+
+    def test_pair_capacity_and_room_shares_run_and_reject_out_of_range_or_conflicting_flags(self):
+        for share in ("none", "one-in-eight", "half", "all-but-one", "all"):
+            for line in [
+                f"--cell pair_round_robin --entry place --live-gates 1 --no-capacity {share}",
+                f"--cell pair_power_of_two --entry place --live-gates 1 --refused-set 1 --no-capacity {share}",
+                f"--cell pair_power_of_two --entry place --live-gates 1 --refused-set 1 --no-room {share}",
+                f"--cell pair_round_robin --entry decide_at --live-gates 1 --no-capacity {share}",
+                f"--cell pair_power_of_two --entry decide_at --no-room {share}",
+                f"--cell pair_power_of_two --entry decide_at --no-capacity {share}",
+            ]:
+                with self.subTest(share=share, line=line):
+                    run = self.bench(*line.split())
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertIn("decisions=2", run.stdout.split())
+        for switch, value, line in [
+            ("--no-capacity", "9", "--cell pair_round_robin --entry place --live-gates 1"),
+            ("--no-room", "9", "--cell pair_power_of_two --entry place --live-gates 1"),
+            ("--no-capacity", "half", "--cell power_of_two --entry place"),
+            (
+                "--no-capacity",
+                "half",
+                "--cell pair_round_robin --entry place --refused limit",
+            ),
+            (
+                "--no-room",
+                "all",
+                "--cell pair_power_of_two --entry place --refused limit",
+            ),
+            (
+                "--no-room",
+                "1",
+                "--cell pair_power_of_two --entry place --refused limit",
+            ),
+            (
+                "--live-gates",
+                "1",
+                "--cell pair_round_robin --entry place --refused limit",
+            ),
+            (
+                "--no-capacity",
+                "1",
+                "--cell pair_round_robin --entry place_held",
+            ),
+            (
+                "--no-capacity",
+                "all-but-one",
+                "--cell pair_round_robin --entry place_but_first",
+            ),
+            (
+                "--no-capacity",
+                "all-but-one",
+                "--cell pair_round_robin --entry place_but_first_kept",
+            ),
+            (
+                "--no-capacity",
+                "half",
+                "--cell pair_round_robin --entry place_but_first --labels 4",
+            ),
+            (
+                "--no-capacity",
+                "half",
+                "--cell pair_round_robin_on_runtime --entry place_but_first --labels 3",
+            ),
+            (
+                "--no-capacity",
+                "all",
+                "--cell pair_power_of_two --entry place --live-gates 1 --refused-set 1 --flips 1",
+            ),
+        ]:
+            with self.subTest(switch=switch, value=value, line=line):
+                self.refuses(switch, value, *line.split())
+
 
 if __name__ == "__main__":
     unittest.main()
