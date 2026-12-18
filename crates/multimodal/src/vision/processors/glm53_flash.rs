@@ -521,7 +521,9 @@ fn prepare_shared<'a, F: RgbSource>(
     geometry: Geometry,
     filter: FilterType,
     do_resize: bool,
-    shared: Option<&ClipResize>,
+    frames_len: usize,
+    init_shared: &mut bool,
+    shared: &mut Option<ClipResize>,
 ) -> Result<Cow<'a, [u8]>, TransformError> {
     let (source_w, source_h) = frame.dimensions();
     let raw = frame.rgb()?;
@@ -529,8 +531,19 @@ fn prepare_shared<'a, F: RgbSource>(
     if !do_resize || (source_w as usize, source_h as usize) == (content_w, content_h) {
         return Ok(raw);
     }
-    if let Some(bytes) =
-        shared.and_then(|kernels| kernels.resize(source_w, source_h, (content_w, content_h), &raw))
+    if *init_shared {
+        *init_shared = false;
+        *shared = ClipResize::new(
+            frames_len,
+            (source_w, source_h),
+            (content_w, content_h),
+            do_resize,
+            filter,
+        );
+    }
+    if let Some(bytes) = shared
+        .as_ref()
+        .and_then(|kernels| kernels.resize(source_w, source_h, (content_w, content_h), &raw))
     {
         return Ok(Cow::Owned(bytes));
     }
@@ -616,17 +629,8 @@ fn encode<const IS_VIDEO: bool, F: RgbSource>(
     }
     let norm = pixels.norm;
     let filter = pixels.filter;
-    let shared = if IS_VIDEO {
-        ClipResize::new(
-            frames.len(),
-            source_size,
-            (content_w, content_h),
-            do_resize,
-            filter,
-        )
-    } else {
-        None
-    };
+    let mut init_shared = IS_VIDEO && frames.len() > 1;
+    let mut shared: Option<ClipResize> = None;
     let merged_patch = params.merge * params.patch;
     let splitter = RgbSplitter::detect();
     let short_rows = IS_VIDEO && splits_short_rows(params.patch);
@@ -643,7 +647,15 @@ fn encode<const IS_VIDEO: bool, F: RgbSource>(
             .iter()
             .map(|frame| {
                 if IS_VIDEO {
-                    prepare_shared(frame, geometry, filter, do_resize, shared.as_ref())
+                    prepare_shared(
+                        frame,
+                        geometry,
+                        filter,
+                        do_resize,
+                        frames.len(),
+                        &mut init_shared,
+                        &mut shared,
+                    )
                 } else {
                     prepare(frame, geometry, filter, do_resize)
                 }
@@ -3167,6 +3179,8 @@ mod tests {
         assert!(kernels.is_some());
 
         if let Some(kernels) = kernels {
+            let mut shared = Some(kernels);
+            let mut init = false;
             // Mismatched target size must fall back to one-off resize instead of reusing (28, 28).
             let img64 = crate::test_support::lcg_rgb_image(64, 64, 7);
             let geom_other_dst = Geometry {
@@ -3178,7 +3192,9 @@ mod tests {
                 geom_other_dst,
                 FilterType::CatmullRom,
                 true,
-                Some(&kernels),
+                4,
+                &mut init,
+                &mut shared,
             )
             .unwrap();
             let want_dst = prepare(&img64, geom_other_dst, FilterType::CatmullRom, true).unwrap();
@@ -3196,7 +3212,9 @@ mod tests {
                 geom_dst28,
                 FilterType::CatmullRom,
                 true,
-                Some(&kernels),
+                4,
+                &mut init,
+                &mut shared,
             )
             .unwrap();
             let want_src = prepare(&img56, geom_dst28, FilterType::CatmullRom, true).unwrap();
