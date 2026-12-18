@@ -409,19 +409,30 @@ impl fmt::Debug for AudioProcessor {
     }
 }
 
+/// Pinned Hub `(revision, subdir)` recorded during tokenizer registration when
+/// a nested Hub checkpoint ships `config.json` inside `subdir` rather than at
+/// the repository root.
+#[derive(Debug, Clone)]
+struct PinnedHubSubdir {
+    revision: String,
+    subdir: String,
+}
+
 /// Shared cache of multimodal model configuration files keyed by tokenizer UUID.
 ///
 /// Sources of data:
-/// 1. Preloaded from `GetTokenizer` bundles during tokenizer registration.
+/// 1. Preloaded from `GetTokenizer` bundles or tekken-only snapshots during tokenizer registration.
 /// 2. Lazy-loaded from local disk / HF on first multimodal request.
 pub struct MultimodalConfigRegistry {
     configs: DashMap<String, Arc<MultimodalModelConfig>>,
+    pinned_hub_subdirs: DashMap<String, PinnedHubSubdir>,
 }
 
 impl MultimodalConfigRegistry {
     pub(crate) fn new() -> Self {
         Self {
             configs: DashMap::new(),
+            pinned_hub_subdirs: DashMap::new(),
         }
     }
 
@@ -433,9 +444,23 @@ impl MultimodalConfigRegistry {
         self.configs.insert(tokenizer_id, config);
     }
 
+    /// Record the pinned Hub commit and nested subdirectory where `config.json` and processor
+    /// configs live for `tokenizer_id`, so lazy loading resolves that subdirectory instead of
+    /// requesting root filenames.
+    pub(crate) fn register_pinned_hub_subdir(
+        &self,
+        tokenizer_id: String,
+        revision: String,
+        subdir: String,
+    ) {
+        self.pinned_hub_subdirs
+            .insert(tokenizer_id, PinnedHubSubdir { revision, subdir });
+    }
+
     /// Drop the cached config for a tokenizer. Called when a tokenizer is removed so stale
     /// entries do not accumulate: tokenizer IDs are regenerated on each registration.
     pub(crate) fn remove(&self, tokenizer_id: &str) -> Option<Arc<MultimodalModelConfig>> {
+        self.pinned_hub_subdirs.remove(tokenizer_id);
         self.configs.remove(tokenizer_id).map(|(_, v)| v)
     }
 
@@ -457,15 +482,28 @@ impl MultimodalConfigRegistry {
             "multimodal config cache miss, loading"
         );
 
+        let pinned_subdir = self
+            .pinned_hub_subdirs
+            .get(tokenizer_id)
+            .map(|entry| entry.clone());
         // The load runs once per tokenizer and is the largest future this path may await; boxed,
         // so the per-request futures that may reach a miss carry a pointer to it, not its state
         // (a jemalloc size class per request on every path, two on Messages, when the loader
         // grows).
-        let base_dir = Box::pin(llm_multimodal::hub::resolve_model_config_dir(
-            tokenizer_source,
-        ))
-        .await
-        .map_err(|error| {
+        let resolve = async {
+            match pinned_subdir {
+                Some(pinned) => {
+                    llm_multimodal::hub::resolve_pinned_model_config_dir(
+                        tokenizer_source,
+                        &pinned.revision,
+                        &pinned.subdir,
+                    )
+                    .await
+                }
+                None => llm_multimodal::hub::resolve_model_config_dir(tokenizer_source).await,
+            }
+        };
+        let base_dir = Box::pin(resolve).await.map_err(|error| {
             // This sentence is the client's: the source's path stays in the cause under it, which
             // only the log writes.
             let sentence = if llm_multimodal::hub::LocalSourceWithoutConfig::is(&error) {
