@@ -769,7 +769,7 @@ fn a_standby_that_forgets_sync_during_the_lease_write_takes_with_an_unproven_lis
     // First look observes the leader's release while the standby is still synced.
     let saw = opened + Duration::from_secs(1);
     let first = b
-        .tick_taking(saw, |term, synced| taken(&store, term, synced))
+        .tick_with_readiness(saw, false, |term, synced| taken(&store, term, synced))
         .expect("first look");
     assert!(!matches!(first, TickOutcome::Acquired { .. }));
     assert!(lag.synced(saw));
@@ -785,6 +785,101 @@ fn a_standby_that_forgets_sync_during_the_lease_write_takes_with_an_unproven_lis
     assert!(
         store.list_unproven(Instant::now()),
         "frame withdrawal during lease write still proved the list"
+    );
+}
+
+#[test]
+fn a_standby_that_forgets_sync_after_an_uncertain_lease_write_takes_with_an_unproven_list() {
+    struct ErrorsAfterFirstWrite {
+        lease: MemoryLease,
+        failed: bool,
+    }
+    impl LeaseBackend for ErrorsAfterFirstWrite {
+        fn read(&mut self) -> Result<Option<LeaseRecord>, ElectError> {
+            self.lease.read()
+        }
+        fn write(
+            &mut self,
+            expected: Option<&LeaseRecord>,
+            record: &LeaseRecord,
+        ) -> Result<ConditionalWriteOutcome, ElectError> {
+            let outcome = self.lease.write(expected, record)?;
+            if !self.failed {
+                self.failed = true;
+                return Err(ElectError::Io {
+                    place: self.lease.place(),
+                    source: io::Error::other("write timed out after landing"),
+                });
+            }
+            Ok(outcome)
+        }
+        fn place(&self) -> String {
+            self.lease.place()
+        }
+    }
+
+    let settings = ElectionSettings::default();
+    let lease = MemoryLease::new();
+    let (writer, lag) = Lag::new(3 * FIVE);
+    writer.follow();
+    let mut a =
+        Elector::new(Box::new(lease.clone()), "a@127.0.0.1:1", settings).expect("valid settings");
+    let t0 = lag.origin;
+    assert_eq!(
+        a.tick(t0).expect("leader takes"),
+        TickOutcome::Acquired { term: 1 }
+    );
+    let opened = t0 + settings.renew_deadline;
+    assert_eq!(
+        a.tick(opened).expect("leader opens"),
+        TickOutcome::Renewed { term: 1 }
+    );
+    let (term, held) = take_of(&lease);
+    writer.follow_take(&held, term);
+    writer.applied(opened);
+
+    let store = MemoryStore::new();
+    store.upsert(facts("http://w0:8000", 1));
+    let backend = ErrorsAfterFirstWrite {
+        lease: lease.clone(),
+        failed: false,
+    };
+    let mut b = Elector::new(Box::new(backend), "b@127.0.0.1:2", settings).expect("valid settings");
+    elect_synced_first(&mut b, &lag);
+
+    assert!(matches!(
+        b.tick(opened).expect("follow leader"),
+        TickOutcome::Following { term: 1, .. }
+    ));
+    assert!(lag.synced(opened));
+    assert!(a.release().expect("leader releases"));
+
+    let saw = opened + Duration::from_secs(1);
+    let first = b
+        .tick_with_readiness(saw, false, |term, synced| taken(&store, term, synced))
+        .expect("first look");
+    assert!(!matches!(first, TickOutcome::Acquired { .. }));
+    assert!(lag.synced(saw));
+
+    // Write lands on the lease backend while synced, but returns an uncertain error.
+    let attempt_at = saw + settings.duration;
+    assert!(b
+        .tick_taking(attempt_at, |term, synced| taken(&store, term, synced))
+        .is_err());
+
+    // Frame is withdrawn before the next tick reads back the landed record.
+    writer.forget();
+
+    let took = b
+        .tick_taking(attempt_at + settings.renew_period, |term, synced| {
+            taken(&store, term, synced)
+        })
+        .expect("adopt landed take");
+    assert_eq!(took, TickOutcome::Acquired { term: 2 });
+    assert_eq!(b.took_over(), Some(false));
+    assert!(
+        store.list_unproven(Instant::now()),
+        "frame withdrawal before pending take readback still proved the list"
     );
 }
 

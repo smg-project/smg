@@ -441,6 +441,45 @@ async fn a_later_unsynced_takeover_cannot_inherit_an_earlier_leads_settle_time()
     assert!(!standby.store.list_unproven(clock()));
 }
 
+#[test]
+fn a_delayed_look_starts_settling_only_after_the_lead_opens() {
+    let run = leader();
+    let id = run.register(0, 1, "model-a");
+    stand(&run.objects, &run.store, id, WorkerStatus::Ready);
+    run.store.lead_taken(2, false);
+
+    let t0 = Instant::now();
+    let clock = Arc::new(Mutex::new(t0));
+    let guard = run.store.lock_workers();
+    let (started_tx, started_rx) = mpsc::channel();
+    let look_store = Arc::clone(&run.store);
+    let look_clock = Arc::clone(&clock);
+    let waiter = thread::spawn(move || {
+        let mut looks = Looks::default();
+        started_tx.send(()).expect("signal start");
+        looks.look(&look_store, || *look_clock.lock());
+        looks
+    });
+    started_rx.recv().expect("thread started");
+    thread::sleep(Duration::from_millis(20));
+
+    let opened = t0 + SETTLE;
+    *clock.lock() = opened;
+    run.store.lead_opened(opened);
+    drop(guard);
+
+    let mut looks = waiter.join().expect("look thread");
+    let before_settle = opened + SETTLE - Duration::from_millis(1);
+    looks.look(&run.store, || before_settle);
+    assert!(
+        run.store.list_unproven(before_settle),
+        "a look blocked before lead_opened credited its wait toward SETTLE"
+    );
+    let at_settle = opened + SETTLE;
+    looks.look(&run.store, || at_settle);
+    assert!(!run.store.list_unproven(at_settle));
+}
+
 /// A membership or status change resets the settle time, as does a look without proof.
 #[test]
 fn the_rows_are_settled_once_they_read_proven_at_one_epoch_for_the_settle_time() {

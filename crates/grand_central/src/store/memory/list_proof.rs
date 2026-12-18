@@ -171,6 +171,11 @@ impl MemoryStore {
         true
     }
 
+    #[cfg(test)]
+    pub(crate) fn lock_workers(&self) -> impl Drop + '_ {
+        self.workers.lock()
+    }
+
     /// Marks the list proven only if its unproven bound has passed at `now`.
     pub(crate) fn list_bound_passed(&self, now: Instant) -> bool {
         let now = self.micros(now);

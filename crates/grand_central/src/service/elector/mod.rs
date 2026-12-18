@@ -408,6 +408,9 @@ pub struct Elector {
     /// A failed write may still land, even after a read. A matching record is ours.
     /// Keep the attempt until a confirmed write or a superseding record.
     attempted: Option<LeaseRecord>,
+    /// First-sighting instant for a pending synced takeover attempt whose write erred,
+    /// re-checked under the lag lock when `observe` reads the landed record.
+    attempted_sync: Option<Instant>,
     /// The first unfamiliar write under our identity may be a prior run's. A second signals
     /// a duplicate. Refuse until expiry, release, disappearance or a change of holder.
     strangers: u32,
@@ -453,6 +456,9 @@ pub struct Elector {
     /// Whether this run's last take replaced a record another replica wrote, and if so
     /// whether this replica's standby was synced, as that take judged it.
     took_over: Option<bool>,
+    /// Whether an unstarted unsynced takeover is still owed across retries over this
+    /// replica's own release, kept apart from `took_over` so retries do not recount takeovers.
+    carried_unsynced: bool,
     /// Whether another replica wrote the last record this run read that named a writer. A
     /// lost or emptied record keeps the answer.
     read_other_record: bool,
@@ -531,6 +537,7 @@ impl Elector {
             observed: None,
             held: None,
             attempted: None,
+            attempted_sync: None,
             strangers: 0,
             highest_stored_term: 0,
             floor: 0,
@@ -553,6 +560,7 @@ impl Elector {
             take_in_doubt: false,
             took_unsynced: false,
             took_over: None,
+            carried_unsynced: false,
             read_other_record: false,
             waits_out_of_sync: false,
             pace: None,
@@ -839,8 +847,9 @@ impl Elector {
     }
 
     /// Like [`Elector::tick`]. After a take lands, `taken` receives the term and whether
-    /// this replica's standby was synced (true when not taking over from another replica),
-    /// and must report whether the store log started the term. The fence publishes the term
+    /// this replica's standby was synced (true when not taking over from another replica,
+    /// unless carrying an unstarted unsynced takeover across a retry), and must report
+    /// whether the store log started the term. The fence publishes the term
     /// only after `taken` returns. On false the lease stays held but neither acquisition nor
     /// renewal opens a window, and the `at_take` step is skipped.
     pub(crate) fn tick_taking(
@@ -1104,7 +1113,13 @@ impl Elector {
                 self.named = None;
                 record.term > self.highest_term()
             };
-            self.hold_take(take, record.term, alone, now, None);
+            let pending_sync = (self.held.is_none() && self.attempted.as_ref() == Some(record))
+                .then(|| self.attempted_sync.take())
+                .flatten();
+            if self.hold_take(take, record.term, alone, now, pending_sync) == Some(false) {
+                self.took_over = Some(false);
+                self.carried_unsynced = true;
+            }
             self.last_held = Some((record.term, record.duration()));
         } else if let Some(tell) = &self.tell {
             let told = self.lease_take(current);
@@ -1134,6 +1149,7 @@ impl Elector {
         let attempted = self.attempted.as_ref() == Some(record);
         if !attempted {
             self.attempted = None;
+            self.attempted_sync = None;
             self.strangers = if record.holder == self.identity {
                 self.strangers.saturating_add(1)
             } else {
@@ -1326,6 +1342,7 @@ impl Elector {
             .filter(|record| landed && record.term < self.floor)
         {
             self.attempted = None;
+            self.attempted_sync = None;
             self.held = Some(mine.clone());
             self.took();
             self.took_unsynced = false;
@@ -1464,7 +1481,6 @@ impl Elector {
         }
         let written = self.write(current.as_ref(), &record, Some(&last));
         // A refused write cannot land, so an earlier attempt that still may keeps its judgement.
-        let carry_unsynced = !self.started && self.took_over == Some(false);
         let check_at = (!landed && self.read_other_record && sync == Some(false))
             .then(|| self.sync_since(current.as_ref()))
             .flatten();
@@ -1478,16 +1494,21 @@ impl Elector {
         };
         if !landed && !matches!(written, Ok(ConditionalWriteOutcome::Moved)) {
             self.took_unsynced = unsynced;
-            self.took_over = if self.read_other_record {
-                Some(still_synced.unwrap_or_else(|| post_sync == Some(false)))
-            } else {
-                carry_unsynced.then_some(false)
-            };
+            self.took_over = self
+                .read_other_record
+                .then(|| still_synced.unwrap_or_else(|| post_sync == Some(false)));
+            if self.read_other_record {
+                self.carried_unsynced = self.took_over == Some(false);
+            }
         }
-        let written = written.inspect_err(|_| self.attempted = Some(record.clone()))?;
+        let written = written.inspect_err(|_| {
+            self.attempted = Some(record.clone());
+            self.attempted_sync = check_at.filter(|_| self.took_over == Some(true));
+        })?;
         match written {
             ConditionalWriteOutcome::Done => {
                 self.attempted = None;
+                self.attempted_sync = None;
                 self.opens = Some(self.opening(self.waits, now));
                 self.hold = None;
                 self.took();
@@ -1503,8 +1524,10 @@ impl Elector {
                 // Record ownership first so we can release if `taken` unwinds.
                 let take = record.take();
                 self.held = Some(record);
-                self.started = taken(term, self.took_over != Some(false));
+                let synced = self.took_over != Some(false) && !self.carried_unsynced;
+                self.started = taken(term, synced);
                 if self.started {
+                    self.carried_unsynced = false;
                     self.stamp(term, take, now);
                     if let Some(step) = &self.at_take {
                         step();

@@ -289,7 +289,7 @@ impl Feed {
                 }
                 tokio::select! {
                     biased;
-                    _ = timer.tick(), if unproven => looks.look(&store, now()),
+                    _ = timer.tick(), if unproven => looks.look(&store, now),
                     word = role.changed(), if told => {
                         told = word.is_ok();
                         if told && role.borrow().is_none() {
@@ -486,11 +486,13 @@ impl Looks {
         }
     }
 
-    /// One look at the list of `store` at `now`: the word turns to proven
-    /// where the rows are settled at the same recovery epoch.
-    fn look(&mut self, store: &MemoryStore, now: Instant) {
+    /// One look at the list of `store`: the word turns to proven where the rows
+    /// are settled at the same recovery epoch. Samples `now` after reading the
+    /// proof so any lock wait ahead of `lead_opened` is not credited toward [`SETTLE`].
+    fn look(&mut self, store: &MemoryStore, now: impl FnOnce() -> Instant) {
         let proof = store.list_proof();
-        if self.settled(proof, now) && proof.is_some_and(|epoch| store.list_proven_at(epoch)) {
+        let at = now();
+        if self.settled(proof, at) && proof.is_some_and(|epoch| store.list_proven_at(epoch)) {
             Self::log_proven(true);
         }
     }
