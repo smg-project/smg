@@ -268,11 +268,7 @@ fn sse_events(body: &bytes::Bytes) -> Vec<Value> {
 async fn ids_reach_the_worker_as_sent_without_an_encode() {
     let bed = Bed::new(Endpoint::Chat).await;
 
-    let mut request = ids_request(false);
-    request["return_prompt_token_ids"] = json!(true);
-    request["return_logprob"] = json!(true);
-    request["logprob_start_len"] = json!(2);
-    let (status, body) = bed.generate(request).await;
+    let (status, body) = bed.generate(ids_request(false)).await;
 
     answered_ok(status, &body);
     let body = json_body(&body);
@@ -282,7 +278,6 @@ async fn ids_reach_the_worker_as_sent_without_an_encode() {
         vec![IDS.to_vec()],
         "the ids ride the wire as sent"
     );
-    assert_eq!(body["prompt_token_ids"], json!(bed.seen_ids()[0]));
     assert_eq!(
         bed.seen_texts(),
         vec![String::new()],
@@ -328,6 +323,22 @@ async fn a_text_request_on_the_same_path_encodes_once() {
     assert_eq!(body["meta_info"]["prompt_tokens"], json!(2), "{body}");
     assert_eq!(body["output_ids"], json!([100]), "{body}");
     assert_eq!(body["text"], "Paris", "{body}");
+}
+
+#[tokio::test]
+async fn an_ids_prompt_comes_back_whole_when_the_request_asks() {
+    let bed = Bed::new(Endpoint::Chat).await;
+
+    // The logprobs start inside the prompt; the ids that come back do not.
+    let mut request = ids_request(false);
+    request["return_prompt_token_ids"] = json!(true);
+    request["return_logprob"] = json!(true);
+    request["logprob_start_len"] = json!(2);
+    let (status, body) = bed.generate(request).await;
+
+    answered_ok(status, &body);
+    assert_eq!(bed.seen_ids(), vec![IDS.to_vec()]);
+    assert_eq!(json_body(&body)["prompt_token_ids"], json!(IDS));
 }
 
 #[tokio::test]
