@@ -4,7 +4,8 @@ const BLOCK_BITS: u32 = 9;
 const BLOCK: usize = 1 << BLOCK_BITS;
 
 /// Lock-free atomic bitmap of refused positions with a 512-place Fenwick index.
-/// Concurrent flips on one place can make counts briefly lag; reads clamp to bounds.
+/// Counts trail the bits while a flip is in flight, and racing flips of one place can push
+/// them out of bounds; reads clamp to bounds.
 #[derive(Debug)]
 pub struct RefusedSet {
     words: Box<[AtomicU64]>,
