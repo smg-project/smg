@@ -380,7 +380,7 @@ impl HeldLoads {
                 continue;
             };
             let mut ranks = BTreeMap::<_, RankAggregate>::new();
-            for row in &report.loads {
+            for row in report.current_ranks() {
                 let agg = ranks.entry(row.dp_rank).or_default();
                 agg.running += f64::from(row.num_running_reqs);
                 agg.waiting += f64::from(row.num_waiting_reqs);

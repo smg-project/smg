@@ -1720,6 +1720,50 @@ mod worker_loads {
     }
 
     #[test]
+    fn a_withdrawn_rank_is_omitted_from_scraped_gauges() {
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let url = "http://w:1";
+        registry
+            .register(worker(url, WorkerType::Regular, &["m"]))
+            .expect("worker registration");
+        let response = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 2,
+                    num_waiting_reqs: 8,
+                    token_usage: 0.9,
+                    cache_hit_rate: 0.8,
+                    max_total_num_tokens: 4096,
+                    verdict_excluded: true,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    num_running_reqs: 1,
+                    num_waiting_reqs: 0,
+                    token_usage: 0.1,
+                    cache_hit_rate: 0.25,
+                    max_total_num_tokens: 8192,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let loads = snapshot(&registry, vec![(url.to_owned(), response)]);
+        let metrics = metrics_for(&registry, loads);
+        let mut expected = Vec::from(rank_series(url, "m", 1, 1, 0, 0.1, 0.25));
+        expected.push(format!(
+            r#"smg_engine_kv_capacity_tokens{{worker="{url}",model="m",dp_rank="1",role="null"}} 8192"#
+        ));
+        expected.push(r#"smg_workers_overloaded{model="m"} 0"#.to_owned());
+        expected.sort_unstable();
+        let rendered = scrape(&metrics);
+        assert_eq!(samples(&rendered), expected);
+    }
+
+    #[test]
     fn the_three_gauges_share_the_gateway_model_limit() {
         use std::{env, process::Command};
 
