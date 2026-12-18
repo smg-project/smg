@@ -2320,8 +2320,9 @@ impl Buffers {
     }
 
     /// The rows of `read` that `stands` answers for, as the rows kept of a
-    /// pass that lifts `lifted`: the set opens with the places the request
-    /// is held to ([`Self::open`]), and the mark is left with the rows.
+    /// pass that lifts `lifted`: reserves room for `read`, opens with the
+    /// places the request is held to ([`Self::open`]), and leaves the mark
+    /// with the rows.
     #[inline(always)]
     fn keep_lifted(
         &mut self,
@@ -2330,7 +2331,7 @@ impl Buffers {
         cx: &Constraints<'_>,
         mut stands: impl FnMut(&Candidate) -> bool,
     ) {
-        self.keep_none();
+        self.reserve_empty(read.len());
         self.open(read.len(), cx);
         self.retain(|at| stands(&read[at as usize]));
         self.lifted = lifted;
@@ -2432,8 +2433,8 @@ impl Buffers {
     }
 
     /// [`Self::reserve`], and no row kept: for a pass that writes the rows
-    /// kept itself. A picker's draw is one ([`Self::draw_first`]), and
-    /// [`engines::run_owned`] another.
+    /// kept itself. A picker's draw is one ([`Self::draw_first`]),
+    /// [`engines::run_owned`] and [`Self::keep_lifted`] others.
     #[inline(always)]
     fn reserve_empty(&mut self, rows: usize) {
         self.reserve(rows);
@@ -2753,13 +2754,11 @@ impl Buffers {
     /// Room in every buffer for the whole pass over a pool of `rows`. A
     /// decision that draws first writes a few rows and asks for the room
     /// all the same: the pass it widens to may be many decisions away, and
-    /// it allocates nothing the thread's first decision did not. A pass by
-    /// the profile's one test of a row asks for it too, behind its lead: a
-    /// plain request's whole pass ([`run_whole`]), the pass of a request
-    /// an assignment places ([`Engine::assign`]) and the all-vetoed rule's
-    /// pass with the overload veto lifted ([`vetoed::emptied`]). The pass
-    /// over a pair's side leads itself, and asks for the room ahead of its
-    /// rows ([`fold_side`]). A decision by rank asks for no more than the
+    /// it allocates nothing the thread's first decision did not. Every staged
+    /// pass asks for it at [`filter`], a lifted pair fallback at
+    /// [`Self::keep_lifted`], a folded pass behind its lead ([`run_whole`],
+    /// [`Engine::assign`], [`vetoed::emptied`]), and a pair's side ahead of
+    /// its rows ([`fold_side`]). A decision by rank asks for no more than the
     /// whole pass: what it keeps of the rows in front stands in these
     /// buffers ([`combine_few`]).
     fn reserve(&mut self, rows: usize) {
@@ -3224,10 +3223,10 @@ fn combine_ranked(
     scores.clear();
     scores.resize(rows, 0.0);
     // Room for the list of the rows a rank may put in front, their
-    // candidates and their places: at most the rows. The list lives in the
-    // buffer a soft filter fills, and a profile without one never sized it.
-    // A front's sums take no room of their own: they stand in the stage's
-    // buffer ([`combine_few`]).
+    // candidates and their places: at most the rows. Callers reserve
+    // `before_soft` for the pool in `filter` or the fold path; this guard
+    // keeps `combine_ranked` self-contained. A front's sums stand in the
+    // stage's buffer (`combine_few`).
     if tied.capacity() < rows {
         tied.reserve(rows - tied.len());
     }
@@ -3664,6 +3663,8 @@ fn filter(
         encode,
         ..
     } = set;
+    // Reserve every buffer up front: an intact pass skips `before_soft`
+    // copies, and fewer survivors later may batch more `stage` columns.
     buf.reserve(candidates.len());
     // Once, ahead of the three ways the set opens ([`Buffers::keep_none`]).
     buf.keep_none();

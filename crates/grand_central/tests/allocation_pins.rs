@@ -19,7 +19,8 @@ use smg_grand_central::{
     document::{AppliedSpec, PolicySpec, PRESETS},
     engine::{
         AffinityFacts, AffinityHolder, AffinityRows, Candidate, Constraints, Engine, Identity,
-        LoadRow, PairPools, PoolFacts, RequestFacts, Scratch, SignalSource, Target, WorkerId,
+        LiftedVeto, LoadRow, PairPools, PoolFacts, RequestFacts, Scratch, SignalSource, Target,
+        WorkerId,
     },
     stages::Lifecycle,
     store::{
@@ -322,6 +323,60 @@ fn soft_filter_backup_does_not_allocate_when_intact_pool_loses_a_row() {
     assert_eq!(
         allocations, 0,
         "intact -> non-intact soft filter allocated before_soft"
+    );
+}
+
+/// Under PD overload fallback (`vetoed::paired` -> `keep_lifted`), `scratch.decode` skips `filter`
+/// when compatible decodes are open; dropping from 2,049 to 2,048 healthy decodes under five
+/// scorers must not reallocate `stage`.
+#[test]
+fn pair_overload_fallback_does_not_reallocate_decode_stage_when_survivors_drop() {
+    let mut spec = PolicySpec::pair_presets("least_load", "least_load").expect("the pair spec");
+    spec.profiles.insert(
+        "decode".to_string(),
+        serde_yaml::from_str(
+            "filter: [healthy, not-overloaded]\nscore: [least-requests, fewest-sessions, least-load, kv-pressure, session-affinity]\npick: best",
+        )
+        .expect("a five-scorer decode profile"),
+    );
+    let engine = spec.validate().expect("the pair engine");
+    let mut prefills = fleet(4);
+    for p in &mut prefills {
+        p.health.healthy = true;
+        p.health.overloaded = true;
+        p.pair_class = 1;
+        p.has_capacity = true;
+    }
+    let mut decodes = fleet(2049);
+    for d in &mut decodes {
+        d.health.healthy = true;
+        d.health.overloaded = false;
+        d.pair_class = 1;
+        d.has_room = true;
+    }
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let total = prefills.len() as u32 + decodes.len() as u32;
+    let first = {
+        let mut pools = PairPools::default();
+        pools.prefills = &prefills;
+        pools.decodes = &decodes;
+        engine.decide_pair(&facts(1), &pool(total), pools, &cx, &cx, &mut scratch)
+    };
+    let first_pick = first.pick().expect("PD overload fallback picks");
+    assert_eq!(first_pick.trace.lifted, LiftedVeto::Overload);
+    decodes[0].health.healthy = false;
+    let (decision, allocations) = allocations_during(|| {
+        let mut pools = PairPools::default();
+        pools.prefills = &prefills;
+        pools.decodes = &decodes;
+        engine.decide_pair(&facts(2), &pool(total), pools, &cx, &cx, &mut scratch)
+    });
+    let second_pick = decision.pick().expect("PD overload fallback picks again");
+    assert_eq!(second_pick.trace.lifted, LiftedVeto::Overload);
+    assert_eq!(
+        allocations, 0,
+        "PD overload fallback 2049 -> 2048 decode drop reallocated stage"
     );
 }
 

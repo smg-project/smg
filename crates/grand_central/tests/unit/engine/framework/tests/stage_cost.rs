@@ -590,41 +590,116 @@ fn default_filter_retain_panics_on_out_of_bounds_kept_index() {
     );
 }
 
-/// Pools larger than `STAGE_BATCH_MAX_ROWS` fall back cleanly with bit-identical scores.
+/// Pools crossing chunked-zeroing and batching thresholds match reference bitwise with reused nonzero scratch.
 #[test]
 fn large_pool_above_batch_ceiling_matches_reference() {
     let profile = Profile {
         name: "large".into(),
         filters: vec![Box::new(CountingFilter::new("h1", false))],
         scorers: (0..6)
-            .map(|k| WeightedScorer {
-                scorer: Box::new(PatternScorer {
-                    name: "s",
-                    band: 1e-6,
-                    values: vec![Some((k as f32 + 1.0) / 7.0), None, Some(-0.0), Some(1.2)],
-                }),
-                weight: (k as f32) * 0.3 + 0.5,
+            .map(|k| {
+                // Rotate the skipped slot so every position is written by other scorers and skipped by one.
+                let values = (0..6)
+                    .map(|slot| {
+                        if slot == k {
+                            None
+                        } else if (slot + 1) % 6 == k {
+                            Some(-0.0)
+                        } else if (slot + 2) % 6 == k {
+                            Some(1.2)
+                        } else {
+                            Some(((k + slot) as f32 + 1.0) / 11.0)
+                        }
+                    })
+                    .collect();
+                WeightedScorer {
+                    scorer: Box::new(PatternScorer {
+                        name: "s",
+                        band: (k as f32 + 1.0) * 1e-6,
+                        values,
+                    }),
+                    weight: (k as f32) * 0.3 + 0.5,
+                }
             })
             .collect(),
         picker: Box::new(Best),
     };
     let engine = single_engine(profile);
     let built = &engine.profiles()[0];
-    let size = STAGE_BATCH_MAX_ROWS + 7;
-    let candidates = pool_of(size);
-    let pool = PoolFacts {
-        pool_size: size as u32,
-        generation: 1,
-        ..PoolFacts::default()
-    };
-    let facts = RequestFacts {
-        model: "m",
-        seed: 77,
-        ..RequestFacts::default()
-    };
     let cx = Constraints::default();
-    let expected = reference_decide(built, &facts, &pool, &candidates, &cx);
-    let mut scratch = Scratch::new();
-    let actual = engine.decide(&facts, &pool, &candidates, &cx, &mut scratch);
-    assert_decisions_bit_identical(&actual, &expected, "large-pool");
+
+    // Exercise both batched (> ZERO_CHUNK, <= STAGE_BATCH_MAX_ROWS) and one-column (> STAGE_BATCH_MAX_ROWS).
+    for size in [529usize, STAGE_BATCH_MAX_ROWS + 7] {
+        let candidates = pool_of(size);
+        let kept: Vec<u32> = (0..size as u32).collect();
+        let pool = PoolFacts {
+            pool_size: size as u32,
+            generation: 1,
+            ..PoolFacts::default()
+        };
+        let facts = RequestFacts {
+            model: "m",
+            seed: 77,
+            ..RequestFacts::default()
+        };
+
+        let mut expected_scores = vec![0.0f32; size];
+        let expected_band =
+            reference_combine_multi(built, &facts, &candidates, &kept, &mut expected_scores);
+        let mut scores = vec![0.875f32; size];
+        let stage_len = size.max(size.min(STAGE_BATCH_MAX_ROWS) * STAGE_BATCH);
+        let mut stage = vec![0.625f32; stage_len];
+        let got_band = combine(built, &facts, &candidates, &kept, &mut scores, &mut stage);
+        assert_eq!(
+            got_band.0.to_bits(),
+            expected_band.0.to_bits(),
+            "size={size}: tie band bits differ ({} vs {})",
+            got_band.0,
+            expected_band.0,
+        );
+        assert_eq!(
+            scores.len(),
+            expected_scores.len(),
+            "size={size}: score len differs"
+        );
+        for (idx, (&got, &want)) in scores.iter().zip(&expected_scores).enumerate() {
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "size={size}: score[{idx}] bits differ ({got} vs {want})",
+            );
+        }
+
+        let mut scratch = Scratch::new();
+        scratch.single.scores = vec![0.875f32; size];
+        scratch.single.stage = vec![0.625f32; stage_len];
+        for seed in [77u64, 78] {
+            let run_facts = RequestFacts { seed, ..facts };
+            let expected = reference_decide(built, &run_facts, &pool, &candidates, &cx);
+            let actual = engine.decide(&run_facts, &pool, &candidates, &cx, &mut scratch);
+            assert_decisions_bit_identical(
+                &actual,
+                &expected,
+                &format!("large/{size}/seed={seed}"),
+            );
+            assert_eq!(
+                scratch.single.scores.len(),
+                expected_scores.len(),
+                "size={size}/seed={seed}: scratch score len differs",
+            );
+            for (idx, (&got, &want)) in scratch
+                .single
+                .scores
+                .iter()
+                .zip(&expected_scores)
+                .enumerate()
+            {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "size={size}/seed={seed}: scratch score[{idx}] bits differ ({got} vs {want})",
+                );
+            }
+        }
+    }
 }

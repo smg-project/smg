@@ -172,9 +172,14 @@ fn zero_slice(slice: &mut [f32]) {
     if slice.len() <= ZERO_CHUNK {
         slice.fill(0.0);
     } else {
-        for chunk in slice.chunks_mut(ZERO_CHUNK) {
-            chunk.fill(0.0);
-        }
+        zero_chunks(slice);
+    }
+}
+
+#[inline(never)]
+fn zero_chunks(slice: &mut [f32]) {
+    for chunk in slice.chunks_mut(ZERO_CHUNK) {
+        chunk.fill(0.0);
     }
 }
 
