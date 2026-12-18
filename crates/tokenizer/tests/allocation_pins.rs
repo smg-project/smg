@@ -1131,8 +1131,8 @@ fn a_tool_schema_reference_allocates_the_same_for_a_definition_of_any_size() {
     );
 }
 
-/// Owned Tiktoken chat rendering avoids cloning messages during parts wrapping, saves one
-/// alloc per two-field message inline, and skips converting unread fields on two-field turns.
+/// Owned Tiktoken rendering wraps parts in place and stores two-field slots inline without reading
+/// unused fields. Today: 472 calls against 351 on parts and 92 against 71 on string format.
 #[test]
 fn tiktoken_owned_parts_render_skips_message_clone() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1190,12 +1190,13 @@ fn tiktoken_owned_parts_render_skips_message_clone() {
             .expect("owned parts")
     });
     assert_eq!(o_out.text, b_out.text);
-    assert!(
-        o_calls + 100 <= b_calls,
-        "owned Tiktoken parts render ({o_calls}) must save >= 100 allocs vs borrowed ({b_calls})"
+    assert_eq!(
+        (b_calls, o_calls),
+        (472, 351),
+        "allocation calls of borrowed and owned Tiktoken parts render of 20 messages"
     );
 
-    // String-format 20-turn render: owned saves >= 20 allocs (inline 2-field slots + Vec reuse).
+    // String-format 20-turn render: inline 2-field slots + Vec reuse.
     let _ = tok_str
         .apply_chat_template_with_encoding(&turns20, ChatTemplateParams::default(), None)
         .expect("warm str");
@@ -1211,9 +1212,10 @@ fn tiktoken_owned_parts_render_skips_message_clone() {
             .expect("owned str")
     });
     assert_eq!(so_out.text, sb_out.text);
-    assert!(
-        so_calls + 20 <= sb_calls,
-        "owned 20-turn inline render ({so_calls}) must save >= 20 allocs vs borrowed ({sb_calls})"
+    assert_eq!(
+        (sb_calls, so_calls),
+        (92, 71),
+        "allocation calls of borrowed and owned Tiktoken string render of 20 messages"
     );
 
     // Role-only template on a 2-field message with an unread nested field adds 0 allocs.
