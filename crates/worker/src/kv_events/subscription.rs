@@ -2754,4 +2754,95 @@ mod tests {
             Some(2)
         );
     }
+
+    #[tokio::test]
+    async fn stream_connect_and_error_fan_out_across_all_roster_members() {
+        #[derive(Default)]
+        struct ConnectedSink(Mutex<Vec<String>>);
+
+        impl PushedLoadSink for ConnectedSink {
+            fn push_load(self: Arc<Self>, _: &Arc<dyn Worker>, _: i32, _: &EngineLoad, _: Instant) {
+            }
+
+            fn stream_connected(&self, worker: &Arc<dyn Worker>) {
+                self.0
+                    .lock()
+                    .expect("connected lock")
+                    .push(worker.url().to_owned());
+            }
+        }
+
+        let make_ranks = |base: &str, script: Script| -> Vec<Arc<dyn Worker>> {
+            let engine: Arc<dyn EngineConnector> = Arc::new(ScriptedEngine::new(script));
+            (0..4)
+                .map(|rank| {
+                    Arc::new(
+                        BasicWorkerBuilder::new(base)
+                            .worker_type(WorkerType::Regular)
+                            .connection_mode(ConnectionMode::Grpc)
+                            .health_config(no_health_check())
+                            .dp_config(rank, 4)
+                            .engine_connector(Arc::clone(&engine))
+                            .build(),
+                    ) as Arc<dyn Worker>
+                })
+                .collect()
+        };
+
+        let workers = make_ranks("grpc://dp-connect:9000", Script::Stream(Vec::new()));
+        let roster = Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&workers)));
+        let sink = Arc::new(ConnectedSink::default());
+        let weak_sink: Weak<dyn PushedLoadSink> = Arc::downgrade(&sink) as Weak<dyn PushedLoadSink>;
+        let sub = WorkerSubscription {
+            worker: &workers[0],
+            worker_url: workers[0].url(),
+            roster,
+            role: Role::<Said>::Loads,
+            model_id: "m",
+            load_sink: Some(&weak_sink),
+            wake: None,
+        };
+        let (_leave, mut shutdown_rx) = oneshot::channel();
+        assert!(matches!(
+            Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await,
+            Round::Backoff
+        ));
+        let expected: Vec<String> = workers.iter().map(|w| w.url().to_owned()).collect();
+        assert_eq!(*sink.0.lock().expect("connected lock"), expected);
+
+        let refused = make_ranks(
+            "grpc://dp-refused:9000",
+            Script::Refuse(Status::unavailable("down")),
+        );
+        for worker in &refused {
+            assert!(!worker
+                .runtime_state()
+                .expect("runtime state")
+                .transport_failure_pending());
+        }
+        let roster = Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&refused)));
+        let sub = WorkerSubscription {
+            worker: &refused[0],
+            worker_url: refused[0].url(),
+            roster,
+            role: Role::<Said>::Loads,
+            model_id: "m",
+            load_sink: None,
+            wake: None,
+        };
+        let (_leave, mut shutdown_rx) = oneshot::channel();
+        assert!(matches!(
+            Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await,
+            Round::Backoff
+        ));
+        for (rank, worker) in refused.iter().enumerate() {
+            assert!(
+                worker
+                    .runtime_state()
+                    .expect("runtime state")
+                    .transport_failure_pending(),
+                "rank {rank} must record transport failure on connection error"
+            );
+        }
+    }
 }
