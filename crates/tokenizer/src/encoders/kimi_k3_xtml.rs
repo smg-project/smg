@@ -256,7 +256,8 @@ fn render_xtml(
 
     let thinking = resolve_thinking(params.template_kwargs, params.thinking);
 
-    let extra = if tools.is_some() { 100 } else { 36 };
+    let base_extra = if thinking { 16 } else { 10 };
+    let extra = if tools.is_some() { 100 } else { base_extra };
     let mut out = Vec::with_capacity(messages.len().saturating_mul(22).saturating_add(extra));
 
     if let Some(tools) = tools {
@@ -423,7 +424,7 @@ fn push_system_message(out: &mut Vec<PromptSegment>, obj: &Map<String, Value>) -
 /// position (the Python module-local state).
 #[derive(Default)]
 struct ToolCallCursor<'a> {
-    current_tool_calls: Option<&'a [Value]>,
+    current_tool_calls: Option<&'a Vec<Value>>,
     tool_index: usize,
 }
 
@@ -431,10 +432,7 @@ impl<'a> ToolCallCursor<'a> {
     /// An assistant turn: its tool calls are the current ones, the result
     /// count starts over.
     fn start_turn(&mut self, assistant: &'a Map<String, Value>) {
-        self.current_tool_calls = assistant
-            .get("tool_calls")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice);
+        self.current_tool_calls = assistant.get("tool_calls").and_then(Value::as_array);
         self.tool_index = 0;
     }
 
@@ -1029,13 +1027,19 @@ enum ToolCallIndex<'a> {
 
 impl<'a> ToolCallIndex<'a> {
     fn from_slice(tool_calls: &'a [Value]) -> Self {
-        if tool_calls.len() < TOOL_INDEX_MAP_MIN {
+        let all_borrowed = tool_calls.iter().all(|tc| {
+            matches!(
+                raw_call_id(tc),
+                None | Some(Value::String(_) | Value::Bool(_))
+            )
+        });
+        if tool_calls.len() < TOOL_INDEX_MAP_MIN && all_borrowed {
             return Self::Scan(tool_calls);
         }
         let mut map = HashMap::new();
         for (pos0, tc) in tool_calls.iter().enumerate() {
-            if let Some(key) = tool_call_id(tc) {
-                map.entry(key)
+            if let Some(id) = raw_call_id(tc) {
+                map.entry(scalar_str(id))
                     .or_insert_with(|| (pos0 + 1, tool_call_name(tc)));
             }
         }
@@ -1050,17 +1054,16 @@ impl<'a> ToolCallIndex<'a> {
             .map(scalar_str)?;
         match self {
             Self::Scan(tcs) => tcs.iter().enumerate().find_map(|(pos0, tc)| {
-                let id = tool_call_id(tc)?;
-                (id.as_ref() == key.as_ref()).then(|| (pos0 + 1, tool_call_name(tc)))
+                let id = raw_call_id(tc)?;
+                (scalar_str(id).as_ref() == key.as_ref()).then(|| (pos0 + 1, tool_call_name(tc)))
             }),
             Self::Map(map) => map.get(key.as_ref()).copied(),
         }
     }
 }
 
-fn tool_call_id(tool_call: &Value) -> Option<Cow<'_, str>> {
-    let id = tool_call.as_object()?.get("id").filter(|v| !v.is_null())?;
-    Some(scalar_str(id))
+fn raw_call_id(tool_call: &Value) -> Option<&Value> {
+    tool_call.as_object()?.get("id").filter(|v| !v.is_null())
 }
 
 fn tool_call_name(tool_call: &Value) -> Option<&str> {
