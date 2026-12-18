@@ -1,6 +1,7 @@
 mod hy_v4;
 mod random_filter;
 mod render_context;
+mod render_copies;
 
 use super::*;
 
