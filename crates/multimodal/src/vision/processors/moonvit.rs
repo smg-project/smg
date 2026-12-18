@@ -569,7 +569,8 @@ fn wire_norm(params: &MoonVitParams) -> PixelNorm {
 /// Where the converter holds a vector formula for a patch layout it writes
 /// the patches, in the same words: by planes at the patch sides of
 /// [`splits_short_rows`], gathered from the pixels at the others
-/// ([`PatchRoad`], `PatchRoadF32`); the tables' walk is the road elsewhere.
+/// ([`PatchRoad`]); a `float32` wire's verified formula gathers at every
+/// side (`PatchRoadF32`). The tables' walk is the road elsewhere.
 pub(crate) fn preprocess_wire(
     params: MoonVitParams,
     images: &[&DynamicImage],
