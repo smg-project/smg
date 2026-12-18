@@ -29,7 +29,7 @@ use super::{
     Plan, ShadowRows, Tenant, CANARIES, PAIR_CANARIES, PHASES,
 };
 #[cfg(feature = "in-process")]
-use super::{rest_under, ByBinding, Drawn, DrawnPair, Scratch};
+use super::{rest_under, ByBinding, Drawn, DrawnPair, Scratch, DRAW_FROM};
 #[cfg(feature = "in-process")]
 use crate::engine::{
     decision::Decision,
@@ -751,6 +751,54 @@ impl Engine {
         scratch: &mut Scratch,
     ) -> Decision {
         self.decide_as::<false, TAKEN>(facts, pool, candidates, cx, scratch)
+    }
+
+    /// Canary draw from [`DRAW_FROM`] rows up, with whether `Canary::unnamed` clears `named`.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn drawn_for_canary(
+        &self,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        rows: usize,
+    ) -> Option<(Drawn, bool)> {
+        if rows < DRAW_FROM || !facts.affinity.is_empty() {
+            return None;
+        }
+        let (entry, own_index, _) = self.resolve_lent(facts)?;
+        let (index, placing, unnamed) = match entry.canary.as_ref() {
+            Some(canary) if self.profiles.get(canary.at()).is_some() => {
+                (canary.profile, canary.placing, canary.unnamed)
+            }
+            _ => (own_index, entry.placing, false),
+        };
+        let binding = &entry.binding;
+        if matches!(
+            (binding.plan, facts.phase),
+            (Plan::Epd { .. }, Phase::Encode)
+        ) || !self.profile_draws(index, facts, pool, rows, unnamed)
+        {
+            return None;
+        }
+        let keyed = binding.sessions.is_some()
+            && binding.plan == Plan::Single
+            && !facts.session_key.is_none();
+        let at = usize::from(index);
+        if keyed
+            && !(self.marks[at].turns()
+                && placing == Assignment::Delegate
+                && self.row_tests[at].is_some())
+        {
+            return None;
+        }
+        Some((
+            Drawn {
+                index,
+                vetoed: entry.vetoed,
+                claims: keyed,
+            },
+            unnamed,
+        ))
     }
 
     /// [`Self::drawn_for`] for a request whose binding's canary is asked

@@ -468,6 +468,12 @@ impl KeySources {
         self.target.is_some()
     }
 
+    /// Target header name configured on `view.routing_key`, if any.
+    #[cfg(all(feature = "in-process", debug_assertions))]
+    pub(crate) fn target_name(&self) -> Option<&str> {
+        self.target.as_deref()
+    }
+
     /// The caller decides which workers to count and whether to honor the target. In-process
     /// placement uses it only for a hash ring without prefix keys.
     /// - `None` if the source or header is missing, or the value is empty or contains a byte

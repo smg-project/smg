@@ -1222,8 +1222,8 @@ The controller also records it on the served worker's circuit breaker, under a l
 
 - The service refuses `with_needs`.
 
-- A replica whose first take of the lead finds no row in its store leads an unproven worker list.
-  A controller that starts again is one, and so is a standby that followed no row.
+- A replica whose first take finds no row leads an unproven worker list.
+  An unsynced standby does too, even over rows it already holds.
   Its registrations are still to come, and a row may wait for its probes.
 
 - That leader holds a watch that resumes from a position of another run, one its log never held.
@@ -1251,8 +1251,8 @@ The controller also records it on the served worker's circuit breaker, under a l
 
 - A watch that asks for a snapshot is never held: it gets the list as it stands, proven or not.
 
-- A replica whose first take of the lead is over a row leads a proven list and holds no watch.
-  A standby that holds its leader's rows is one, and it tells a row that still waits for its probes as pending.
+- A synced standby that takes the lead over a row leads a proven list and holds no watch.
+  It tells a row that still waits for its probes as pending.
 
 - A leader that gives its lead up and takes it again keeps what its first take found.
   A gateway's term floor above the leader's term makes a leader do so.

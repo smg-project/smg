@@ -1,27 +1,25 @@
 //! The order of the tickets that a controller holds, over the gRPC stage.
-//! A queue of an admission's scheduler states the age past which a band's
-//! first ticket is starved, and the queue's order. The controller's
-//! spec states each, and the controller turns its tickets by them. A
-//! starved ticket takes the next room ahead of a higher band's ticket.
-//! Under `first-fit` a request that fits is placed while its band's first
-//! one waits. Under `best-fit` the request that leaves the least room is
-//! placed past its band's first one. Under `tenant-fair` another tenant's
-//! request is placed while a tenant's second one waits.
+//! A queue of an admission's scheduler states the age past which a band's first ticket is
+//! starved, and the queue's order; the controller's spec states each, and the controller turns
+//! its tickets by them:
+//! - a starved ticket takes the next room ahead of a higher band's ticket;
+//! - under `first-fit` a request that fits is placed while its band's first one waits;
+//! - under `best-fit` the request that leaves the least room is placed past its band's first one;
+//! - under `tenant-fair` another tenant's request is placed while a tenant's second one waits.
 //!
-//! Each case runs twice: for a single request, and for a pair on a
-//! `pd-pair` binding whose load limit reads the prefill workers.
+//! Each case runs twice: for a single request, and for a pair on a `pd-pair` binding whose load
+//! limit reads the prefill workers.
 
 use futures::FutureExt;
 
 use super::*;
 use crate::routers::common::placement::hold::banded_spec;
 
-/// How long a case watches a request before it says that the request
-/// waits.
+/// How long a case watches a request before it says that the request waits.
 const HELD: Duration = Duration::from_millis(300);
 
-/// `spec` on a `pd-pair` binding: its bindings are the pair's of
-/// [`holding_spec`], and its load limit reads the prefill workers.
+/// `spec` on a `pd-pair` binding: its bindings are the pair's of [`holding_spec`], and its load
+/// limit reads the prefill workers.
 fn on_a_pair(mut spec: PolicySpec) -> PolicySpec {
     spec.bindings = holding_spec(60_000, true).bindings;
     let batch = spec.admissions.get_mut("batch");
@@ -31,12 +29,10 @@ fn on_a_pair(mut spec: PolicySpec) -> PolicySpec {
     spec
 }
 
-/// A controller that serves `spec` for a stage of `mode`, with a gateway
-/// under it and that gateway's stage of that mode ([`stage_under`]). In
-/// the single mode the controller is told one regular gRPC worker of
-/// [`MODEL`] at the first of `urls`. In the pair mode it serves the spec
-/// on a `pd-pair` binding ([`on_a_pair`]), and is told a prefill at the
-/// first of `urls` and a decode at the second.
+/// A controller that serves `spec` for a stage of `mode`, with a gateway under it and that
+/// gateway's stage of that mode ([`stage_under`]). In the single mode it is told one regular gRPC
+/// worker of [`MODEL`] at the first of `urls`. In the pair mode it serves the spec on a `pd-pair`
+/// binding ([`on_a_pair`]) and is told a prefill at the first of `urls`, a decode at the second.
 async fn stage_holding(
     spec: PolicySpec,
     mode: WorkerSelectionMode,
@@ -60,10 +56,9 @@ async fn stage_holding(
     (served, app, stage)
 }
 
-/// One turn of `stage` for `ctx`, a tenant's generate request of
-/// [`MODEL`], with a prompt of `size` token ids and under the priority
-/// header `class`: its context behind the turn, and whether the stage
-/// placed it. A context that is kept keeps its placement's send.
+/// One turn of `stage` for `ctx`, a tenant's generate request of [`MODEL`] with a prompt of `size`
+/// token ids under the priority header `class`: its context behind the turn, and whether the
+/// stage placed it. A context that is kept keeps its placement's send.
 async fn kept_turn(
     stage: &WorkerSelectionStage,
     mut ctx: RequestContext,
@@ -100,9 +95,8 @@ fn held_in(page: &str, band: i32) -> u64 {
     batch_counted(page, family, band, r#"result="held""#)
 }
 
-/// Waits until a read of the controller's page `reads` so, [`WITHIN`] at
-/// the most. Each round runs `drive` first, by which a case polls the
-/// requests that wait meanwhile.
+/// Waits until a read of the controller's page `reads` so, [`WITHIN`] at the most. Each round
+/// runs `drive` first, by which a case polls the requests that wait meanwhile.
 async fn until_its_page(
     served: &Served,
     what: &str,
@@ -137,23 +131,11 @@ where
     first.expect("room opens for one of the two tickets")
 }
 
-/// A starved ticket of its controller takes the next room ahead of a
-/// higher band's ticket. The controller's spec holds every band up to zero
-/// behind the worker's one send, and its queue of the band -100 gives
-/// that band a threshold of two seconds ([`banded_spec`]). The gateway
-/// takes that spec. A request of the class `bulk`, the band -100, is placed
-/// and keeps the send. The next request of that class waits, and so does a
-/// request of the band zero behind it: the controller's page counts a held
-/// request of each band.
-///
-/// Three seconds later the lower band's ticket is starved. The first
-/// request is let go, and the starved request is placed with its ticket
-/// while the higher band's request still waits. The controller's page
-/// counts that ticket's end once under `aged`. The higher band's request
-/// is placed once the starved one is let go.
-///
-/// In the pair mode each request is a pair, and the one send is its
-/// prefill's.
+/// The controller's spec holds every band up to zero behind the worker's one send, and gives
+/// the band -100 a starvation threshold of two seconds ([`banded_spec`]). A `bulk` request (that
+/// band) takes the send; three seconds after a `bulk` and a band-zero request are held, releasing
+/// the first places the starved `bulk` ticket ahead of the higher band's, and the page counts its
+/// end once under `aged`. In the pair mode each request is a pair, the send its prefill's.
 async fn a_starved_ticket_takes_the_room_ahead_of_a_higher_band(mode: WorkerSelectionMode) {
     let words = serde_json::json!({ "starvation_threshold_ms": 2_000 });
     let urls = ["grpc://127.0.0.1:8447", "grpc://127.0.0.1:8461"];
@@ -211,12 +193,10 @@ async fn a_starved_pair_of_its_controller_takes_the_room_ahead_of_a_higher_band(
     Box::pin(a_starved_ticket_takes_the_room_ahead_of_a_higher_band(mode)).await;
 }
 
-/// [`banded_spec`] whose load limit sizes a request by its tokens, ten
-/// tokens a worker in the place of one send, on eight tickets a queue.
-/// Its queue of the band -100 says `order` as its order, under a
-/// threshold of half a minute: no ticket of a case is starved. The
-/// threshold stands under the minute that a ticket waits at the longest,
-/// as the validator asks.
+/// [`banded_spec`] whose load limit sizes a request by its tokens (ten tokens a worker, in the
+/// place of one send), on eight tickets a queue. Its queue of the band -100 has `order` and a
+/// threshold of half a minute, so no ticket of a case is starved: the threshold stands under the
+/// minute that a ticket waits at the longest, as the validator asks.
 fn sized_spec(order: &str) -> PolicySpec {
     let words = serde_json::json!({
         "starvation_threshold_ms": 30_000,
@@ -291,9 +271,8 @@ const ONE: &str = "auth:one";
 /// The tenant whose one request comes behind them.
 const OTHER: &str = "auth:other";
 
-/// [`accepted_now`] for a request of the tenant `tenant`, in the place of
-/// the cases' one tenant. The stage reads the tenant from the request, as
-/// it does for a route's request.
+/// [`accepted_now`] for a request of the tenant `tenant`, in the place of the cases' one tenant.
+/// The stage reads the tenant from the request, as it does for a route's request.
 fn accepted_of(app: &AppContext, tenant: &str) -> RequestContext {
     let mut ctx = accepted_now(app);
     let caller = TenantRequestMeta::new(TenantKey::new(tenant));
@@ -301,9 +280,8 @@ fn accepted_of(app: &AppContext, tenant: &str) -> RequestContext {
     ctx
 }
 
-/// Waits until the controller's page counts `filed` held requests of the
-/// band -100, [`WITHIN`] at the most. Each request of `waiting` is polled
-/// meanwhile, and waits.
+/// Waits until the controller's page counts `filed` held requests of the band -100, [`WITHIN`]
+/// at the most. Each request of `waiting` is polled meanwhile, and waits.
 async fn until_held<F: Future + Unpin>(served: &Served, filed: u64, waiting: &mut [F]) {
     let its_ticket = |page: &str| held_in(page, -100) >= filed;
     let drive = || assert!(waiting.iter_mut().all(waits), "each request waits");
