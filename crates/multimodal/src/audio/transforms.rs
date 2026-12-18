@@ -688,8 +688,8 @@ fn emit_row_tiles(
 
 /// [`bandlimited_resample`]'s AVX2+FMA convolution: fills `output` and returns
 /// `true`, or `false` so [`convolve_blocks`] runs. `strands[strand * strand_len + pos]`
-/// holds input sample `(first_block + pos) * orig_freq + strand` with `width` leading
-/// and trailing zeros; the `(kernel_len - 1) / orig_freq` slack keeps every tap
+/// holds input sample `(first_block + pos) * orig_freq + strand` with `width` zeros
+/// in front and zeros behind; the `(kernel_len - 1) / orig_freq` slack keeps every tap
 /// window inside its own strand across 64-lane register tiles.
 #[cfg(target_arch = "x86_64")]
 #[multiversion::multiversion(targets("x86_64+avx2+fma"))]
