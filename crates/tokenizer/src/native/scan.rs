@@ -1,31 +1,29 @@
-//! The role bits of a character, for the hand-written pre-tokenizer scanners.
+//! Role bits of a character, for the hand-written pre-tokenizer scanners.
 //!
-//! A scanner decides each alternative of its template by class tests on the character it is at
-//! and by runs of one class; the classes are the parser's, each in a role of the template.
-//! [`Roles`] answers every role's test for a character in one read:
+//! A scanner decides each alternative of its template by class tests on the character at a
+//! position and by runs of one class. [`Roles`] answers every role's test for a character in one
+//! read:
 //! - ASCII: a table of role bits per byte (a byte beyond ASCII reads as no role there);
 //! - the Basic Multilingual Plane: one entry per code point, built from the classes when the
-//!   scanner is recognized and kept by 64-code-point blocks, blocks with the same bits sharing
-//!   one row (the ideographs read from one 128-byte row, the kana, a Cyrillic or Thai block from
-//!   a few), so the table a text touches stays in the first-level cache; a flat table of the
-//!   plane is 128 KiB and missed the cache on every character of such a run (measured: a
-//!   seventh of the encode's instructions on a corpus with such scripts);
+//!   scanner is recognized and kept in 64-code-point blocks, blocks with the same bits sharing one
+//!   row, so the table a text touches stays in the first-level cache (a flat table of the plane is
+//!   128 KiB and missed it on every character of such a run; measured: a seventh of the encode's
+//!   instructions on a corpus with such scripts);
 //! - above the plane: the runs of code points the classes read alike, one binary search per
-//!   character, where asking the classes is a search per category table per class (measured:
-//!   two thirds of an encode's cycles on a text with one emoji per 134 bytes).
+//!   character (asking the classes is a search per category table per class; measured: two thirds
+//!   of an encode's cycles on a text with one emoji per 134 bytes).
 //!
 //! A block is the characters whose UTF-8 bytes differ in the last one alone: the bytes before it
-//! name the block and its six bits the place in the row, so a character of the plane is read
-//! from its bytes as they stand and no code point is put together. A run of one class is a loop
-//! over bytes with one load per ASCII byte; a character beyond ASCII is read from its bytes in
-//! place, and no validation is repeated (see `char_beyond_ascii`).
+//! name the block and its six bits the place in the row, so a character of the plane is read from
+//! its bytes as they stand and no code point is put together. A run of one class is a loop over
+//! bytes with one load per ASCII byte; a character beyond ASCII is read from its bytes in place,
+//! and no validation is repeated (see `char_beyond_ascii`).
 
 use rustc_hash::FxHashMap;
 
 use super::pattern::Class;
 
-/// The role bits of one character: one bit per role of a scanner, up to
-/// sixteen.
+/// The role bits of one character: one bit per role of a scanner, up to sixteen.
 pub(super) type Bits = u16;
 
 /// Code points of the plane table.
@@ -63,17 +61,17 @@ pub(super) fn char_beyond_ascii(bytes: &[u8], pos: usize, lead: u8) -> (u32, usi
 /// Bit 7 of each byte of a word.
 const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
 
-/// Each byte of a word.
+/// The value 1 in each byte of a word.
 const EACH_BYTE: u64 = 0x0101_0101_0101_0101;
 
 /// The word scans: eight bytes of a run tested at once, where the byte loop reads the table,
-/// takes three branches per byte, and leaves after a run length the branch predictor cannot
-/// learn. A scan stands for one of the sets the ASCII members of a template's run roles are (the
-/// letters, the lower-case letters, the upper-case letters, the white space). The caller of
-/// [`Roles::run_end_as`] names the scan of the role whose run it walks; the scan is taken when
-/// the role's members are that set, which [`Roles::build`] reads off the byte table once. Any
-/// other role (the punctuation class is everything the other classes are not; a run of line
-/// breaks is one or two characters) runs byte by byte.
+/// takes three branches per byte and leaves after a run length the branch predictor cannot learn.
+/// A scan stands for one set of ASCII members: the letters, the lower-case letters, the upper-case
+/// letters or the white space. The caller of [`Roles::run_end_as`] names the scan of the role whose
+/// run it walks; the scan is taken only when the role's ASCII members are that set, which
+/// [`Roles::build`] reads off the byte table once. Any other role (the punctuation class is
+/// everything the other classes are not; a run of line breaks is one or two characters) runs byte
+/// by byte.
 pub(super) struct WordScan;
 
 impl WordScan {
@@ -83,9 +81,8 @@ impl WordScan {
         | ascii_range(b'a', b'z')
         | ascii_range(b'\t', b'\r')
         | ascii_range(b' ', b' ');
-    /// No word scan: the mark of a role whose members are no scan's set, which runs byte by byte
-    /// under any name a caller passes. A caller may not name it: [`Roles::run_end_as`] refuses
-    /// it at compile time.
+    /// No word scan: the role's members are no scan's set, so it runs byte by byte under any name.
+    /// A caller may not name it: [`Roles::run_end_as`] refuses it at compile time.
     pub(super) const NONE: u8 = 0;
     /// `A-Z` and `a-z` (tested as `a-z` with the case bit set).
     pub(super) const LETTERS: u8 = 1;
@@ -232,8 +229,8 @@ impl Roles {
         let mut rows: Vec<Bits> = Vec::new();
         let mut seen: FxHashMap<[Bits; BLOCK], u16> = FxHashMap::default();
         // The row of the block before, when that block was read from the classes' words: a block
-        // with the same words shares it (the ideographs, the syllables and the unassigned
-        // stretches are long runs of such blocks).
+        // with the same words shares it (ideographs, syllables and unassigned stretches are long
+        // runs of such blocks).
         let mut before: Option<u16> = None;
         for (block, row) in block_rows.iter_mut().enumerate() {
             let mut block_bits = [0; BLOCK];
@@ -253,12 +250,10 @@ impl Roles {
                 *row = same;
                 continue;
             } else {
-                // A block is one word of each class's bitmap of the plane,
-                // and most blocks hold a class whole or not at all: the
-                // classes that hold it whole are set in one pass at the end,
-                // the others bit by bit of their word. Asking every class
-                // about every code point cost 12 M instructions per scanner
-                // at load (counted).
+                // A block is one word of each class's bitmap of the plane, and most blocks hold a
+                // class whole or not at all: those classes are set in one pass at the end, the
+                // others bit by bit of their word. Asking every class about every code point cost
+                // 12 M instructions per scanner at load (counted).
                 let mut whole: Bits = 0;
                 for (slot, class) in classes.iter().enumerate() {
                     let mut members = class.plane_block(block);
@@ -283,9 +278,9 @@ impl Roles {
         }
         // Above the plane the bits change only where a class's membership can: one run from each
         // such point to the next, equal neighbours as one, and a run without bits past the last
-        // character. The points come as a few sorted tables, which the stable sort merges, and
-        // each class answers for all of them in one walk along its tables (asking point by point
-        // is a search per table per class).
+        // character. The points come as a few sorted tables, which the stable sort merges; each
+        // class answers for all of them in one walk (point by point is a search per table per
+        // class).
         let limit = u32::from(char::MAX) + 1;
         let mut points = vec![PLANE];
         for class in classes {
@@ -337,8 +332,8 @@ impl Roles {
     }
 
     /// Whether every character holds one of `bits`. The plane is asked a character at a time
-    /// through [`Self::at`], not row by row, so the answer does not lean on how the plane's table
-    /// is laid out; it is asked once per pattern. Above the plane the runs say it.
+    /// through [`Self::at`], so the answer does not lean on how the table is laid out; it is asked
+    /// once per pattern.
     pub(super) fn every_char_holds(&self, bits: Bits) -> bool {
         let mut utf8 = [0; 4];
         let in_plane = (0..PLANE).filter_map(char::from_u32).all(|c| {
@@ -393,9 +388,8 @@ impl Roles {
     }
 
     /// The role bits of the character beyond ASCII whose lead byte `lead` is at `pos`, and its
-    /// length. A character of two or three bytes is one of the plane, and the bytes before its
-    /// last name its block; one of four bytes is above the plane. As in `char_beyond_ascii`, the
-    /// bytes the lead announces follow and the reads stay checked all the same.
+    /// length. Two or three bytes: a character of the plane, the bytes before its last naming its
+    /// block; four: above the plane. As in `char_beyond_ascii`, the reads stay checked anyway.
     #[inline(always)]
     fn beyond(&self, bytes: &[u8], pos: usize, lead: u8) -> (Bits, usize) {
         let tail = |i: usize| bytes.get(pos + i).copied().unwrap_or(0);
@@ -716,9 +710,8 @@ mod tests {
     /// code point, through every byte length, and the lengths read are the characters'.
     #[test]
     fn the_tables_read_every_code_point_as_the_classes_do() {
-        // Classes of every kind: a category, a negated set with a category,
-        // a range set, whitespace, a single character, a category with an
-        // exclusion.
+        // Classes of every kind: category, negated set with a category, range set, whitespace,
+        // single character, category with an exclusion.
         let pattern = Pattern::parse(concat!(
             r"\p{L}|[^\r\n\p{L}\p{N}]|[一-龥぀-ゟ゠-ヿ]|\s|\p{N}|'",
             r"|[\p{L}&&[^\p{Lu}]]",
@@ -850,10 +843,9 @@ mod tests {
         let classes: Vec<&Class> = pattern.classes().iter().collect();
         let roles = Roles::build(&classes);
         // A scan named for a role whose members are another set is the byte loop. The pieces
-        // longer than a word reach the chunk loop's branches, each hundreds of times
-        // (counted from the byte loop's answer): a whole word of members passing at once, a
-        // second word after it, the tail under eight bytes after a word, a member beyond ASCII
-        // after a word.
+        // longer than a word reach each chunk-loop branch hundreds of times (counted from the
+        // byte loop's answer): a whole word of members, a second word after it, the tail under
+        // eight bytes after a word, a member beyond ASCII after a word.
         let pieces = [
             "a",
             "Z",

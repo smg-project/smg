@@ -57,15 +57,13 @@ const _: () = assert!(SPLIT_UNITS >= 1);
 #[cfg(test)]
 thread_local! {
     /// Bytes passed to [`UnigramEncoder::map_taken`] on this thread; tests check `mapped` against
-    /// `taken` with it, except for a stretch that opens with a kept line feed right before a
-    /// stopping character.
+    /// `taken` with it, except for a stretch that opens with a kept line feed before a stop.
     static TAKEN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Double-array unit reads by [`Charsmap::unit`] on this thread; tests bound load-time trie
     /// work on hostile cyclic maps with it, not wall-clock time.
     static CHARS_TRIE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Replacement bytes read through [`Charsmap::norm_byte`] (and scanned by
-    /// [`Charsmap::transform`]) on this thread; tests bound load-time equality checks on hostile
-    /// long shared replacements with it.
+    /// [`Charsmap::transform`]) on this thread; tests bound load-time equality checks with it.
     static CHARS_NORM_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -84,27 +82,19 @@ const TWO_BYTE_FIRST: u32 = 0x0080;
 /// Last scalar value covered by [`Admitted::two_byte`]: end of the Arabic block
 /// (`U+06FF`, UTF-8 lead `0xDB`).
 const TWO_BYTE_LAST: u32 = 0x06FF;
-/// First UTF-8 lead byte covered by [`Admitted::two_byte`].
 const TWO_BYTE_FIRST_LEAD: u8 = 0xC2;
-/// Last UTF-8 lead byte covered by [`Admitted::two_byte`].
 const TWO_BYTE_LAST_LEAD: u8 = 0xDB;
 /// 64-bit words of [`Admitted::two_byte`], one per UTF-8 lead byte `0xC2..=0xDB`.
 const TWO_BYTE_WORDS: usize = (TWO_BYTE_LAST - TWO_BYTE_FIRST + 1) as usize / 64;
 
-/// First scalar value covered by [`Admitted::punct`]: start of General Punctuation
-/// (`U+2000`, UTF-8 `0xE2 0x80 0x80`).
+/// Start of General Punctuation, the first value of [`Admitted::punct`]: `U+2000` (UTF-8
+/// `0xE2 0x80 0x80`).
 const PUNCT_FIRST: u32 = 0x2000;
 
-/// Two-byte BMP ranges (Latin-1, Latin Extended-A/B, IPA, Spacing Modifiers,
-/// Greek and Coptic, Cyrillic and Supplement, Armenian, Hebrew letters, and
-/// Arabic letters, punctuation and digits) whose every code point has Unicode
-/// grapheme-break class Other and is not `Extended_Pictographic`. Excluded:
-/// C1 controls (`U+0080..=U+009F`), `U+00A0` (no-break space), `U+00A9`/`U+00AE`
-/// (pictographic), `U+00AD` (soft hyphen, Control), Combining Diacritical Marks
-/// (`U+0300..=U+036F`), Cyrillic combining marks (`U+0483..=U+0489`), Hebrew
-/// points (`U+0590..=U+05C7`), and Arabic Prepend/Control/Extend code points
-/// (`U+0600..=U+0605`, `U+0610..=U+061A`, `U+061C`, `U+064B..=U+065F`,
-/// `U+0670`, `U+06D6..=U+06ED`).
+/// Two-byte BMP ranges (Latin-1 to Arabic) whose every code point has grapheme-break class Other
+/// and is not `Extended_Pictographic`. The gaps are the excluded: C1 controls, `U+00A0`,
+/// `U+00A9`/`U+00AE` (pictographic), `U+00AD` (Control), Combining Diacritical Marks, Cyrillic
+/// combining marks, Hebrew points, and Arabic Prepend, Control and Extend code points.
 const TWO_BYTE_CANDIDATES: &[std::ops::RangeInclusive<u32>] = &[
     0x00A1..=0x00A8,
     0x00AA..=0x00AC,
@@ -156,15 +146,13 @@ const HIRAGANA_LAST: u32 = 0x3096;
 const KANA_FIRST: u32 = 0x309B;
 const KANA_LAST: u32 = 0x30FF;
 
-/// First scalar value covered by [`Admitted::cjk_3000`]: `U+3000`
-/// (UTF-8 `0xE3 0x80 0x80`).
+/// `U+3000` (UTF-8 `0xE3 0x80 0x80`), the first value of [`Admitted::cjk_3000`].
 const CJK_3000_FIRST: u32 = 0x3000;
 
-/// CJK punctuation and Kana candidate ranges inside `U+3000..=U+30FF` whose
-/// every code point has Unicode grapheme-break class Other and is not
-/// `Extended_Pictographic`. Excludes tone marks (`U+302A..=U+302F`), wavy dash
-/// (`U+3030`), part alternation mark (`U+303D`), unassigned `U+3040` /
-/// `U+3097..=U+3098`, and combining kana voicing marks (`U+3099..=U+309A`).
+/// The CJK punctuation and Kana ranges above inside `U+3000..=U+30FF`: every code point has
+/// grapheme-break class Other and is not `Extended_Pictographic`. The gaps are the tone marks,
+/// the wavy dash, the part alternation mark, the unassigned `U+3040` and `U+3097..=U+3098`, and
+/// the combining voicing marks.
 const CJK_3000_CANDIDATES: &[std::ops::RangeInclusive<u32>] = &[
     CJK_PUNCTUATION_FIRST..=CJK_PUNCTUATION_LAST,
     CJK_PUNCTUATION_MIDDLE_FIRST..=CJK_PUNCTUATION_MIDDLE_LAST,
@@ -173,19 +161,15 @@ const CJK_3000_CANDIDATES: &[std::ops::RangeInclusive<u32>] = &[
     KANA_FIRST..=KANA_LAST,
 ];
 
-/// Katakana Phonetic Extensions.
 const KATAKANA_EXTENSIONS_FIRST: u32 = 0x31F0;
 const KATAKANA_EXTENSIONS_LAST: u32 = 0x31FF;
 
-/// CJK Unified Ideographs Extension A.
 const IDEOGRAPHS_EXTENSION_A_FIRST: u32 = 0x3400;
 const IDEOGRAPHS_EXTENSION_A_LAST: u32 = 0x4DBF;
 
-/// CJK Unified Ideographs.
 const IDEOGRAPHS_FIRST: u32 = 0x4E00;
 const IDEOGRAPHS_LAST: u32 = 0x9FFF;
 
-/// CJK Compatibility Ideographs.
 const COMPATIBILITY_IDEOGRAPHS_FIRST: u32 = 0xF900;
 const COMPATIBILITY_IDEOGRAPHS_LAST: u32 = 0xFAFF;
 
@@ -194,14 +178,12 @@ const COMPATIBILITY_IDEOGRAPHS_LAST: u32 = 0xFAFF;
 const FULLWIDTH_FORMS_FIRST: u32 = 0xFF01;
 const FULLWIDTH_FORMS_LAST: u32 = 0xFF60;
 
-/// Which texts may be pieces. A text is asked of the model only where some
-/// piece has its first byte and its length and, for a text of more than one
-/// character, its first byte, its last two bytes and its length. The second
-/// test is a set of bits of a fixed size, one by a hash of those four for
-/// every piece of two bytes or more: a text it turns away is no piece, and
-/// one it lets through may still be none. A vocabulary with many more pieces
-/// than the set has bits sets most of them, and then most texts are let
-/// through and asked of the model: more asks, the same ids.
+/// Which texts may be pieces. A text is asked of the model only where some piece has its first
+/// byte and its length and, for a text of more than one character, its first byte, its last two
+/// bytes and its length. The second test is a fixed-size set of bits, one by a hash of those four
+/// for every piece of two bytes or more: a text it turns away is no piece, and one it lets
+/// through may still be none. A vocabulary with many more pieces than the set has bits sets most
+/// of them, and then most texts are let through and asked of the model: more asks, the same ids.
 struct Candidates {
     /// Bit `len - 1` of `short[b]`: a piece of `len` bytes, up to
     /// [`SHORT_PIECE`], starts with byte `b`. Bit [`SHORT_PIECE`]: a longer
@@ -229,8 +211,7 @@ const END_WORDS: usize = END_BITS / 64;
 const END_KEY_MULTIPLIER: u32 = 0x9E37_79B1;
 
 impl Candidates {
-    /// The candidates of `pieces`, from one pass over them and with no sort
-    /// of the vocabulary.
+    /// The candidates of `pieces`, from one pass over them and with no sort of the vocabulary.
     fn of<'a>(pieces: impl Iterator<Item = &'a str>) -> Self {
         let mut short = [0u32; 256];
         let mut long = Vec::new();
@@ -254,7 +235,6 @@ impl Candidates {
         }
         long.sort_unstable();
         long.dedup();
-        // One pair a long piece was pushed; only the distinct ones stay.
         long.shrink_to_fit();
         Self { short, long, ends }
     }
@@ -510,12 +490,14 @@ impl Charsmap {
 
     /// Whether every three-byte UTF-8 sequence `(b0, b1, b2)` with `b1` in `b1_range` and `b2` in
     /// `0x80..=0xBF` is left unchanged by this map. An absent lead byte finishes after two unit
-    /// loads (root and lead byte). A corrupt entry the walk reaches returns `Err`, which
-    /// [`UnigramEncoder::from_tokenizer`] maps to [`UnigramLoadError::Declined`] like every other
-    /// non-ASCII candidate. Matched replacements are checked reading at most 4 bytes, via
-    /// [`Self::replacement_equals`]. The walk stops at the first rewritten entry, depth-1/2 prefix
-    /// leaf, or `budget` exhaustion (leaving the range on the library road), so entries past that
-    /// point go unchecked.
+    /// loads (root and lead byte); a matched replacement is checked by reading at most 4 bytes,
+    /// via [`Self::replacement_equals`]. The walk stops at the first rewritten entry, depth-1/2
+    /// prefix leaf, or `budget` exhaustion (leaving the range on the library road), so entries
+    /// past that point go unchecked.
+    ///
+    /// # Errors
+    /// A corrupt entry the walk reaches; [`UnigramEncoder::from_tokenizer`] maps it to
+    /// [`UnigramLoadError::Declined`] like every other non-ASCII candidate.
     fn three_byte_range_unchanged(
         &self,
         b0: u8,
@@ -627,10 +609,9 @@ struct Admitted {
 }
 
 impl Admitted {
-    /// Builds the admitted non-ASCII bitsets by querying `map` for each
-    /// candidate range (walking the trie directly for `U+4E00..=U+9FFF`),
-    /// returning `Err` if any reachable trie transition or replacement slice is
-    /// malformed.
+    /// Builds the admitted non-ASCII bitsets by querying `map` for each candidate range (walking
+    /// the trie directly for `U+4E00..=U+9FFF`); `Err` if a reachable trie transition or
+    /// replacement slice is malformed.
     fn of(map: &Charsmap) -> Result<Self, String> {
         const _: () = assert!(IDEOGRAPHS_FIRST == 0x4E00 && IDEOGRAPHS_LAST == 0x9FFF);
         let mut buffer = [0u8; 4];
@@ -703,9 +684,8 @@ impl Admitted {
         (second & 0xFE) == 0x80 && (self.punct[usize::from(second & 1)] >> (third & 0x3F)) & 1 != 0
     }
 
-    /// Whether the three-byte CJK/Kana sequence `(b0, b1, b2)` (`b0 >= 0xE3`)
-    /// belongs to an admitted range proven unchanged by the loaded character
-    /// map.
+    /// Whether the three-byte CJK/Kana sequence `(b0, b1, b2)` (`b0 >= 0xE3`) is in an admitted
+    /// range proven unchanged by the loaded character map.
     #[inline(always)]
     fn keeps_cjk(&self, b0: u8, b1: u8, b2: u8) -> bool {
         const E9_IDEO_LAST_B0: u8 = 0xE0 | (IDEOGRAPHS_LAST >> 12) as u8;
@@ -774,8 +754,6 @@ impl UnigramEncoder {
         let (prefix, suffix) = WordPieceEncoder::frame(tokenizer)?;
         let added = Self::added_tokens(tokenizer)?;
         let unknown = Self::unknown(model)?;
-        // One pass over the pieces: the score of each, and what it adds to
-        // the candidates.
         let mut score = Vec::with_capacity(model.get_vocab_size());
         let candidates = Candidates::of(model.iter().map(|(piece, piece_score)| {
             score.push(*piece_score);
@@ -849,8 +827,7 @@ impl UnigramEncoder {
         Ok(kept)
     }
 
-    /// Whether the map leaves `byte` as it is, so that it is copied as it
-    /// is: a byte of ASCII of [`Self::kept`].
+    /// Whether the map leaves `byte` as it is: a byte of ASCII of [`Self::kept`].
     fn keeps(&self, byte: u8) -> bool {
         byte < 0x80 && self.kept[usize::from(byte)]
     }
@@ -1029,9 +1006,9 @@ impl UnigramEncoder {
                 taken_end = at;
                 1
             } else {
-                // Kept ASCII run while not stopped; `bytes[at]` is already kept. Kept inline with
-                // its twin in the stopped scan below so the scan stays flat inside `mapped` without
-                // extra reloads; a mismatch fails
+                // Kept ASCII run while not stopped; `bytes[at]` is already kept. Inline, twin of
+                // the stopped scan below, so the scan stays flat inside `mapped` without extra
+                // reloads; a mismatch fails
                 // `mapped_matches_taken_on_every_pair_and_triple_of_classes`.
                 let mut start = at;
                 at += 1;
@@ -1306,18 +1283,12 @@ impl UnigramEncoder {
     }
 
     /// UTF-8 byte length (2 or 3) of the non-ASCII character at `at` when this encoder admits it
-    /// alone, or 0 when the character stops the walk.
-    ///
-    /// Admitted characters are:
-    /// - code points in [`TWO_BYTE_CANDIDATES`] (`0xC2..=0xDB`), [`PUNCT_CANDIDATES`] (`0xE2
-    ///   0x80..=0x81`), [`CJK_3000_CANDIDATES`] (`0xE3 0x80..=0x83`) and CJK Unified Ideographs
-    ///   (`U+4E00..=U+9FFF`) that the loaded model's character map leaves unchanged (recorded in
-    ///   [`Admitted`] and copied without `map.transform`); and
+    /// alone, or 0 when the character stops the walk. Admitted characters are:
+    /// - code points in [`TWO_BYTE_CANDIDATES`], [`PUNCT_CANDIDATES`], [`CJK_3000_CANDIDATES`] and
+    ///   CJK Unified Ideographs (`U+4E00..=U+9FFF`) that the loaded model's character map leaves
+    ///   unchanged (recorded in [`Admitted`], copied without `map.transform`); and
     /// - the remaining three-byte CJK ranges from [`CJK_PUNCTUATION_FIRST`] to
     ///   [`FULLWIDTH_FORMS_LAST`] (the rest of [`Self::cjk_unit`], mapped through `map.transform`).
-    ///
-    /// Any two admitted characters, or one beside ASCII (`\r\n` apart), are separate grapheme
-    /// clusters (see [`Admitted`]).
     #[cfg(test)]
     #[inline]
     fn non_ascii_unit_len(&self, bytes: &[u8], at: usize) -> usize {
@@ -1533,10 +1504,9 @@ impl UnigramEncoder {
             let tail = &word[start..];
             // A refusal is never wrong: every piece set, at load, the bit `Candidates::end_bit`
             // gives it, and the same function gives the bit tested here, so a text the candidates
-            // turn away is no piece and the model would answer `None`. A text they let through in
-            // error is asked of the model, which answers `None`: it costs a lookup, never an id, so
-            // the ids are those every text asked would give. A text of one character is asked as it
-            // is: whether it is a piece decides the unknown one.
+            // turn away is no piece. A text let through in error is asked of the model, which
+            // answers `None`: it costs a lookup, never an id. A text of one character is asked as
+            // it is: whether it is a piece decides the unknown one.
             macro_rules! ask {
                 ($len:expr) => {{
                     let len = $len;
