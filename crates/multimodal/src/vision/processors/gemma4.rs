@@ -726,9 +726,15 @@ fn stack<F: RgbSource>(
     let pos_len = pos_per_frame.checked_mul(count).ok_or_else(|| {
         TransformError::ReserveRefused("Gemma 4 patch batch size overflow".into())
     })?;
-    // Pooled buffer reused without clearing; each frame writes all its patches and padding.
-    let mut values = scratch::try_take_f32_for_whole_write(elements).map_err(refused)?;
+    // Reserve ahead of preflight to keep `ReserveRefused` before frame `ShapeError`; zero-fill
+    // cold storage only after preflight so malformed batches pay no batch-wide clear.
+    let mut values = scratch::try_reserve_f32_for_whole_write(elements).map_err(refused)?;
     let layouts = preflight_layouts(frames, params, pixels)?;
+    if values.len() >= elements {
+        values.truncate(elements);
+    } else {
+        values.resize(elements, 0.0);
+    }
     let mut encoder = BatchEncoder::new(params, pixels);
     for (index, ((frame, layout), band)) in frames
         .iter()

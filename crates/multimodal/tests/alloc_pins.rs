@@ -1021,6 +1021,53 @@ fn a_malformed_gemma4_video_frame_builds_no_resize_kernels() {
     );
 }
 
+/// A batch that trips both output reservation and frame validation returns `ReserveRefused`.
+#[test]
+fn gemma4_reserve_refusal_precedes_malformed_frame_shape_error() {
+    use common::counting_alloc::refuse;
+
+    let _window = window();
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let clip = VideoClipOptions::sampled_at(2.0);
+    let bad = RgbFrameRef {
+        width: 64,
+        height: 64,
+        data: &[],
+    };
+    let zero = RgbFrameRef {
+        width: 0,
+        height: 16,
+        data: &[],
+    };
+
+    let huge_cfg = PreProcessorConfig::from_json(
+        r#"{"patch_size":1000000,"pooling_kernel_size":1,"max_soft_tokens":70,"video_processor_type":"Gemma4VideoProcessor"}"#,
+    )
+    .expect("huge cfg");
+    let huge_proc = Gemma4Processor::from_config_for(&huge_cfg, Modality::Video).expect("proc");
+    assert!(
+        matches!(
+            huge_proc.preprocess_video_rgb(&[bad], &clip),
+            Err(TransformError::ReserveRefused(_))
+        ),
+        "over-cap output reservation must fail ahead of malformed frame bytes"
+    );
+
+    let processor =
+        Gemma4Processor::from_config_for(&PreProcessorConfig::default(), Modality::Video)
+            .expect("video processor");
+    let batch_bytes = 2 * 630 * 768 * size_of::<f32>();
+    for (label, frames) in [("short_bytes", [bad, bad]), ("empty_dims", [zero, zero])] {
+        let _guard = refuse(batch_bytes);
+        let res = processor.preprocess_video_rgb(&frames, &clip);
+        drop(_guard);
+        assert!(
+            matches!(res, Err(TransformError::ReserveRefused(_))),
+            "{label}: expected ReserveRefused before frame ShapeError, got {res:?}"
+        );
+    }
+}
+
 /// Five Gemma 4 images of distinct sizes (including shared-width and shared-height pairs)
 /// never evict kept resize kernel sets from `KEPT_KERNELS`.
 #[test]

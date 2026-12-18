@@ -330,14 +330,13 @@ fn try_take_f32_from(shelf: &Shelf<f32>, cap: usize) -> Result<Vec<f32>, TryRese
     Ok(v)
 }
 
-/// Fallible [`take_f32_for_whole_write`]: reports a refused allocation instead of aborting.
-pub(crate) fn try_take_f32_for_whole_write(len: usize) -> Result<Vec<f32>, TryReserveError> {
+/// Take a pooled `Vec<f32>` as given and reserve `len` elements without zero-filling yet.
+///
+/// Truncate or zero-fill to `len` after input validation so refused batches pay no cold fill.
+pub(crate) fn try_reserve_f32_for_whole_write(len: usize) -> Result<Vec<f32>, TryReserveError> {
     let mut v = take_as_given_f32(len);
-    if v.len() >= len {
-        v.truncate(len);
-    } else {
+    if v.len() < len {
         v.try_reserve_exact(len - v.len())?;
-        v.resize(len, 0.0);
     }
     Ok(v)
 }
@@ -460,18 +459,25 @@ mod tests {
         .unwrap();
     }
 
-    /// Reused storage keeps prior elements without zero-filling; overflow returns an error.
+    /// Cold takes reserve without zero-filling; reused buffers keep elements; overflow errors.
     #[test]
-    fn try_take_f32_for_whole_write_reuses_without_clearing_and_refuses_overflow() {
+    fn try_reserve_f32_for_whole_write_skips_cold_fill_and_refuses_overflow() {
         std::thread::spawn(|| {
-            let mut buf = try_take_f32_for_whole_write(16).unwrap();
-            buf.fill(7.5);
+            let mut buf = try_reserve_f32_for_whole_write(16).unwrap();
+            assert_eq!(buf.len(), 0);
+            assert!(buf.capacity() >= 16);
+            buf.resize(16, 7.5);
             give_f32(buf);
-            assert!(try_take_f32_for_whole_write(usize::MAX).is_err());
+            assert!(try_reserve_f32_for_whole_write(usize::MAX).is_err());
             assert_eq!(held_f32(), 1, "refusal leaves the kept buffer");
-            let reused = try_take_f32_for_whole_write(8).unwrap();
-            assert_eq!(reused.len(), 8);
-            assert!(reused.iter().all(|&v| v == 7.5));
+            let mut reused = try_reserve_f32_for_whole_write(8).unwrap();
+            assert_eq!(reused.len(), 16);
+            assert!(reused[..8].iter().all(|&v| v == 7.5));
+            reused.truncate(4);
+            give_f32(reused);
+            let partial = try_reserve_f32_for_whole_write(8).unwrap();
+            assert_eq!(partial.len(), 4);
+            assert!(partial.capacity() >= 8);
         })
         .join()
         .unwrap();
