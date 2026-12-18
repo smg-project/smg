@@ -351,6 +351,7 @@ fn tool_result_position(
 fn tool_call_id(tc: &Value) -> &str {
     tc.get("id")
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
         .or_else(|| tc.get("function")?.get("id")?.as_str())
         .unwrap_or("")
 }
@@ -358,92 +359,54 @@ fn tool_call_id(tc: &Value) -> &str {
 enum ToolRunOrder {
     Unchanged,
     Reordered(Vec<usize>),
-    UnrepresentableGap { offset: usize, pos: usize },
+    Invalid { offset: usize },
 }
 
-// V3.2 emits `<result>` without call IDs, so each non-empty ID's results
-// reserve that ID's earliest call slots in arrival order and unmatched or
-// excess results fill free slots; any reserved slot past `run_len` has an
-// unfillable gap and is rejected so holes never shift results left. Departs
-// from `encoding_dsv32.py` (request order).
+// V3.2 emits `<result>` without call IDs, so a labeled run is valid only when
+// its non-empty IDs match the preceding assistant's first `run_len` call IDs
+// as a multiset, paired in arrival order; unlabeled runs keep request order.
+// Departs from `encoding_dsv32.py` (request order).
 fn order_tool_run<'a>(
-    mut call_ids: impl ExactSizeIterator<Item = Cow<'a, str>>,
-    mut result_ids: impl ExactSizeIterator<Item = Cow<'a, str>>,
+    call_ids: impl ExactSizeIterator<Item = Cow<'a, str>> + Clone,
+    result_ids: impl ExactSizeIterator<Item = Cow<'a, str>> + Clone,
     run_start: usize,
 ) -> ToolRunOrder {
-    let (run_len, call_len) = (result_ids.len(), call_ids.len());
-    if run_len == 0 || call_len == 0 {
+    let (call_len, run_len) = (call_ids.len(), result_ids.len());
+    if run_len == 0 || call_len == 0 || run_len > call_len {
+        return ToolRunOrder::Unchanged;
+    }
+    if call_ids.clone().all(|id| id.is_empty()) || result_ids.clone().all(|id| id.is_empty()) {
+        return ToolRunOrder::Unchanged;
+    }
+    if call_ids
+        .clone()
+        .take(run_len)
+        .zip(result_ids.clone())
+        .all(|(call, result)| !call.is_empty() && call == result)
+    {
         return ToolRunOrder::Unchanged;
     }
     if run_len == 1 {
-        let Some(res_id) = result_ids.next() else {
-            return ToolRunOrder::Unchanged;
-        };
-        if res_id.is_empty() {
-            return ToolRunOrder::Unchanged;
-        }
-        return match call_ids.position(|call_id| call_id == res_id) {
-            Some(pos) if pos >= 1 => ToolRunOrder::UnrepresentableGap { offset: 0, pos },
-            _ => ToolRunOrder::Unchanged,
-        };
+        return ToolRunOrder::Invalid { offset: 0 };
     }
-    let mut groups: HashMap<Cow<'a, str>, (Vec<usize>, Vec<usize>)> =
-        HashMap::with_capacity(call_len);
-    for (pos, id) in call_ids.enumerate() {
+    let mut slots: HashMap<Cow<'a, str>, (Vec<usize>, usize)> = HashMap::with_capacity(run_len);
+    for (pos, id) in call_ids.take(run_len).enumerate() {
         if !id.is_empty() {
-            groups.entry(id).or_default().0.push(pos);
+            slots.entry(id).or_default().0.push(pos);
         }
     }
-    if groups.is_empty() {
-        return ToolRunOrder::Unchanged;
-    }
-    let mut matched = false;
+    let mut order = vec![0; run_len];
     for (offset, id) in result_ids.enumerate() {
-        if let Some((_, offsets)) = groups.get_mut(id.as_ref()) {
-            offsets.push(offset);
-            matched = true;
-        }
+        let Some((positions, next)) = slots.get_mut(id.as_ref()) else {
+            return ToolRunOrder::Invalid { offset };
+        };
+        let Some(&pos) = positions.get(*next) else {
+            return ToolRunOrder::Invalid { offset };
+        };
+        *next += 1;
+        order[pos] = run_start + offset;
     }
-    if !matched {
-        return ToolRunOrder::Unchanged;
-    }
-    let mut slots: Vec<Option<usize>> = vec![None; call_len.min(run_len)];
-    let mut reserved = vec![false; run_len];
-    let mut first_gap: Option<(usize, usize)> = None;
-    for (call_positions, result_offsets) in groups.into_values() {
-        for (pos, offset) in call_positions.into_iter().zip(result_offsets) {
-            if pos >= run_len {
-                if first_gap.is_none_or(|(best_off, _)| offset < best_off) {
-                    first_gap = Some((offset, pos));
-                }
-                continue;
-            }
-            slots[pos] = Some(run_start + offset);
-            reserved[offset] = true;
-        }
-    }
-    if let Some((offset, pos)) = first_gap {
-        return ToolRunOrder::UnrepresentableGap { offset, pos };
-    }
-    let mut remaining = (0..run_len)
-        .filter(|&i| !reserved[i])
-        .map(|i| run_start + i);
-    let mut order = Vec::with_capacity(run_len);
-    for slot in slots {
-        if let Some(idx) = slot.or_else(|| remaining.next()) {
-            order.push(idx);
-        }
-    }
-    order.extend(remaining);
-    if order
-        .iter()
-        .enumerate()
-        .any(|(i, &idx)| idx != run_start + i)
-    {
-        ToolRunOrder::Reordered(order)
-    } else {
-        ToolRunOrder::Unchanged
-    }
+    ToolRunOrder::Reordered(order)
 }
 
 fn ordered_tool_run(run_start: usize, run_end: usize, messages: &[Value]) -> ToolRunOrder {
@@ -496,6 +459,9 @@ pub(crate) fn rendered_tool_result_order(turns: &[ToolTurn<'_>]) -> Option<Vec<u
         if let Some(&(_, ToolTurn::Calls(calls))) =
             idx.checked_sub(1).and_then(|p| surviving.get(p))
         {
+            if run_end - idx > calls.len() {
+                return None;
+            }
             match order_tool_run(
                 calls.iter().map(|&id| marks::strip(id)),
                 surviving[idx..run_end].iter().map(|&(_, t)| match t {
@@ -510,7 +476,7 @@ pub(crate) fn rendered_tool_result_order(turns: &[ToolTurn<'_>]) -> Option<Vec<u
                         perm[slot_idx] = surviving[idx + offset].0;
                     }
                 }
-                ToolRunOrder::UnrepresentableGap { .. } => return None,
+                ToolRunOrder::Invalid { .. } => return None,
                 ToolRunOrder::Unchanged => {}
             }
         }
@@ -629,7 +595,7 @@ pub(crate) fn render_messages(
     const KEPT: &[&str] = &["user", "system", "tool"];
     let clean = marks::without_marks(messages);
     let owned_dropped;
-    let orig_indices: Option<Vec<usize>>;
+    let mut orig_indices = None;
     let full_messages: &[Value] = if thinking_mode.is_thinking() && params.drop_thinking {
         let last_user_idx = find_last_user_index(&clean);
         if drop_thinking_would_change(&clean, last_user_idx, KEPT) {
@@ -639,11 +605,9 @@ pub(crate) fn render_messages(
             orig_indices = Some(indices);
             &owned_dropped
         } else {
-            orig_indices = None;
             &clean
         }
     } else {
-        orig_indices = None;
         &clean
     };
     let remap_err = |mut err: DsEncodingError| {
@@ -676,9 +640,6 @@ pub(crate) fn render_messages(
             match ordered_tool_run(idx, run_end, full_messages) {
                 ToolRunOrder::Reordered(order) => {
                     let first = tool_result_position(idx, full_messages).map_err(remap_err)?;
-                    if order.len() > first.count {
-                        return Err(DsEncodingError::NoToolCalls);
-                    }
                     let opens_thinking =
                         at_or_after_last_user(idx, last_user_idx) && thinking_mode.is_thinking();
                     for (offset, msg_idx) in order.into_iter().enumerate() {
@@ -693,12 +654,13 @@ pub(crate) fn render_messages(
                         );
                     }
                 }
-                ToolRunOrder::UnrepresentableGap { offset, pos } => {
+                ToolRunOrder::Invalid { offset } => {
                     let run_len = run_end - idx;
+                    let id = text(&full_messages[idx + offset], "tool_call_id");
                     return Err(remap_err(DsEncodingError::InvalidToolMessages {
                         index: idx + offset,
                         context: format!(
-                            "tool result for call slot {pos} cannot be represented in a run of {run_len} results"
+                            "tool_call_id \"{id}\" does not match the preceding assistant's first {run_len} tool_calls"
                         ),
                     }));
                 }
@@ -1215,506 +1177,431 @@ mod tests {
     }
 
     #[test]
-    fn tool_results_without_matching_ids_keep_relative_order() {
-        let with_call_ids = json!({
-            "role": "assistant",
-            "content": "",
-            "tool_calls": [
-                tool_call(Some("c1"), "f1", "{}"),
-                tool_call(Some("c2"), "f2", "{}"),
-            ]
-        });
-        let no_result_ids = [
-            user("go"),
-            with_call_ids,
-            tool_result(None, "first"),
-            tool_result(None, "second"),
-        ];
-        let out =
-            encode_messages(&no_result_ids, ThinkingMode::Chat, &EncodeParams::default()).unwrap();
-        assert!(
-            out.contains("<result>first</result>\n<result>second</result>"),
-            "{out}"
+    fn tool_result_order_table_covers_all_id_sequences() {
+        enum Expected {
+            Rendered(&'static [&'static str]),
+            Invalid(usize),
+            NoToolCalls,
+        }
+
+        type ResultSpec<'a> = (Option<&'a str>, &'a str);
+        type Case<'a> = (
+            &'a str,
+            &'a [Option<&'a str>],
+            &'a [ResultSpec<'a>],
+            Expected,
         );
 
-        let no_call_ids = json!({
-            "role": "assistant",
-            "content": "",
-            "tool_calls": [
-                tool_call(None, "f1", "{}"),
-                tool_call(None, "f2", "{}"),
-            ]
-        });
-        let results_with_ids = [
-            user("go"),
-            no_call_ids,
-            tool_result(Some("c2"), "second"),
-            tool_result(Some("c1"), "first"),
-        ];
-        let out = encode_messages(
-            &results_with_ids,
-            ThinkingMode::Chat,
-            &EncodeParams::default(),
-        )
-        .unwrap();
-        assert!(
-            out.contains("<result>second</result>\n<result>first</result>"),
-            "{out}"
-        );
-
-        let four_calls = json!({
-            "role": "assistant",
-            "content": "",
-            "tool_calls": [
-                tool_call(Some("c1"), "f1", "{}"),
-                tool_call(Some("c2"), "f2", "{}"),
-                tool_call(Some("c3"), "f3", "{}"),
-                tool_call(Some("c4"), "f4", "{}"),
-            ]
-        });
-        let mixed = [
-            user("mixed"),
-            four_calls,
-            tool_result(Some("c2"), "r2"),
-            tool_result(Some("unknown"), "u1"),
-            tool_result(Some("c1"), "r1"),
-            tool_result(None, "u2"),
-        ];
-        let out = encode_messages(&mixed, ThinkingMode::Chat, &EncodeParams::default()).unwrap();
-        assert!(
-            out.contains(
-                "<result>r1</result>\n<result>r2</result>\n<result>u1</result>\n<result>u2</result>"
+        let cases: &[Case<'_>] = &[
+            // Unique IDs
+            (
+                "unique: single in-order",
+                &[Some("a")],
+                &[(Some("a"), "ra")],
+                Expected::Rendered(&["ra"]),
             ),
-            "{out}"
-        );
+            (
+                "unique: two in-order",
+                &[Some("a"), Some("b")],
+                &[(Some("a"), "ra"), (Some("b"), "rb")],
+                Expected::Rendered(&["ra", "rb"]),
+            ),
+            (
+                "unique: two reversed",
+                &[Some("a"), Some("b")],
+                &[(Some("b"), "rb"), (Some("a"), "ra")],
+                Expected::Rendered(&["ra", "rb"]),
+            ),
+            (
+                "unique: three shuffled",
+                &[Some("c1"), Some("c2"), Some("c3")],
+                &[(Some("c3"), "r3"), (Some("c1"), "r1"), (Some("c2"), "r2")],
+                Expected::Rendered(&["r1", "r2", "r3"]),
+            ),
+            // Repeated IDs
+            (
+                "repeated: aligned",
+                &[Some("a"), Some("b"), Some("a")],
+                &[(Some("a"), "a1"), (Some("b"), "rb"), (Some("a"), "a2")],
+                Expected::Rendered(&["a1", "rb", "a2"]),
+            ),
+            (
+                "repeated: shuffled",
+                &[Some("a"), Some("b"), Some("a")],
+                &[(Some("b"), "rb"), (Some("a"), "a1"), (Some("a"), "a2")],
+                Expected::Rendered(&["a1", "rb", "a2"]),
+            ),
+            (
+                "repeated: two groups reversed plus unique",
+                &[Some("a"), Some("a"), Some("b"), Some("b"), Some("c")],
+                &[
+                    (Some("c"), "rc"),
+                    (Some("b"), "b1"),
+                    (Some("b"), "b2"),
+                    (Some("a"), "a1"),
+                    (Some("a"), "a2"),
+                ],
+                Expected::Rendered(&["a1", "a2", "b1", "b2", "rc"]),
+            ),
+            (
+                "repeated: two groups only",
+                &[Some("a"), Some("a"), Some("b"), Some("b")],
+                &[
+                    (Some("b"), "b1"),
+                    (Some("b"), "b2"),
+                    (Some("a"), "a1"),
+                    (Some("a"), "a2"),
+                ],
+                Expected::Rendered(&["a1", "a2", "b1", "b2"]),
+            ),
+            (
+                "repeated: interleaved",
+                &[Some("a"), Some("b"), Some("a"), Some("b")],
+                &[
+                    (Some("b"), "b1"),
+                    (Some("a"), "a1"),
+                    (Some("b"), "b2"),
+                    (Some("a"), "a2"),
+                ],
+                Expected::Rendered(&["a1", "b1", "a2", "b2"]),
+            ),
+            // Empty / missing IDs
+            (
+                "empty: all result IDs absent",
+                &[Some("c1"), Some("c2")],
+                &[(None, "r1"), (None, "r2")],
+                Expected::Rendered(&["r1", "r2"]),
+            ),
+            (
+                "empty: all result IDs empty string",
+                &[Some("c1"), Some("c2")],
+                &[(Some(""), "r1"), (Some(""), "r2")],
+                Expected::Rendered(&["r1", "r2"]),
+            ),
+            (
+                "empty: all call IDs absent",
+                &[None, None],
+                &[(Some("c2"), "r2"), (Some("c1"), "r1")],
+                Expected::Rendered(&["r2", "r1"]),
+            ),
+            (
+                "empty: both sides absent",
+                &[None, None],
+                &[(None, "r1"), (None, "r2")],
+                Expected::Rendered(&["r1", "r2"]),
+            ),
+            (
+                "empty: absent call ID past matched prefix",
+                &[Some("a"), Some("b"), None],
+                &[(Some("b"), "rb"), (Some("a"), "ra")],
+                Expected::Rendered(&["ra", "rb"]),
+            ),
+            (
+                "empty: mixed empty result ID in unique run",
+                &[Some("c1"), Some("c2")],
+                &[(Some(""), "r1"), (Some("c2"), "r2")],
+                Expected::Invalid(2),
+            ),
+            (
+                "empty: mixed empty result ID in repeated run",
+                &[Some("a"), Some("a")],
+                &[(Some(""), "r1"), (Some("a"), "r2")],
+                Expected::Invalid(2),
+            ),
+            (
+                "empty: mixed absent call ID in prefix",
+                &[Some("a"), None, Some("c")],
+                &[(Some("a"), "ra"), (Some("b"), "rb"), (Some("c"), "rc")],
+                Expected::Invalid(3),
+            ),
+            (
+                "empty: absent first call ID with later match",
+                &[None, Some("b")],
+                &[(Some("b"), "rb")],
+                Expected::Invalid(2),
+            ),
+            (
+                "empty: matching absent slot beside labeled sibling",
+                &[None, Some("b")],
+                &[(None, "r1"), (Some("b"), "r2")],
+                Expected::Invalid(2),
+            ),
+            // Unknown and contradictory IDs
+            (
+                "missing: all result IDs unknown",
+                &[Some("a"), Some("b")],
+                &[(Some("u1"), "r1"), (Some("u2"), "r2")],
+                Expected::Invalid(2),
+            ),
+            (
+                "missing: unknown ID in middle of aligned run",
+                &[Some("a"), Some("b"), Some("c")],
+                &[
+                    (Some("a"), "ra"),
+                    (Some("unknown"), "ru"),
+                    (Some("c"), "rc"),
+                ],
+                Expected::Invalid(3),
+            ),
+            (
+                "missing: unknown ID in reversed run",
+                &[Some("a"), Some("b"), Some("c")],
+                &[
+                    (Some("c"), "rc"),
+                    (Some("unknown"), "ru"),
+                    (Some("a"), "ra"),
+                ],
+                Expected::Invalid(3),
+            ),
+            (
+                "missing: mixed matched, unknown, and absent",
+                &[Some("c1"), Some("c2"), Some("c3"), Some("c4")],
+                &[
+                    (Some("c2"), "r2"),
+                    (Some("unknown"), "u1"),
+                    (Some("c1"), "r1"),
+                    (None, "u2"),
+                ],
+                Expected::Invalid(3),
+            ),
+            (
+                "contradictory: stale ID echoed on all results",
+                &[Some("a"), Some("b"), Some("c")],
+                &[(Some("c"), "r1"), (Some("c"), "r2"), (Some("c"), "r3")],
+                Expected::Invalid(3),
+            ),
+            (
+                "contradictory: stale ID echoed on pair",
+                &[Some("a"), Some("b")],
+                &[(Some("b"), "r1"), (Some("b"), "r2")],
+                Expected::Invalid(3),
+            ),
+            (
+                "contradictory: trailing stale ID",
+                &[Some("a"), Some("b"), Some("c")],
+                &[(Some("a"), "r1"), (Some("c"), "r2"), (Some("c"), "r3")],
+                Expected::Invalid(4),
+            ),
+            (
+                "contradictory: duplicate result ID in aligned prefix",
+                &[Some("a"), Some("b"), Some("c")],
+                &[(Some("a"), "a1"), (Some("b"), "rb"), (Some("a"), "a2")],
+                Expected::Invalid(4),
+            ),
+            (
+                "contradictory: duplicate ID beyond partial prefix",
+                &[Some("a"), Some("b"), Some("c")],
+                &[(Some("c"), "c1"), (Some("c"), "c2")],
+                Expected::Invalid(2),
+            ),
+            (
+                "contradictory: repeated call with unknown in aligned run",
+                &[Some("a"), Some("b"), Some("a")],
+                &[
+                    (Some("unknown"), "ru"),
+                    (Some("b"), "rb"),
+                    (Some("a"), "ra"),
+                ],
+                Expected::Invalid(2),
+            ),
+            // Partial runs and gaps
+            (
+                "partial: single result for first call",
+                &[Some("a"), Some("b")],
+                &[(Some("a"), "ra")],
+                Expected::Rendered(&["ra"]),
+            ),
+            (
+                "partial: single result for first call repeated later",
+                &[Some("a"), Some("b"), Some("a")],
+                &[(Some("a"), "ra")],
+                Expected::Rendered(&["ra"]),
+            ),
+            (
+                "partial: swapped prefix of unique calls",
+                &[Some("a"), Some("b"), Some("c")],
+                &[(Some("b"), "rb"), (Some("a"), "ra")],
+                Expected::Rendered(&["ra", "rb"]),
+            ),
+            (
+                "partial: prefix of repeated calls",
+                &[
+                    Some("a"),
+                    Some("b"),
+                    Some("c"),
+                    Some("d"),
+                    Some("a"),
+                    Some("b"),
+                    Some("c"),
+                ],
+                &[
+                    (Some("d"), "rd"),
+                    (Some("b"), "rb"),
+                    (Some("c"), "rc"),
+                    (Some("a"), "ra"),
+                ],
+                Expected::Rendered(&["ra", "rb", "rc", "rd"]),
+            ),
+            (
+                "partial: interleaved prefix of repeated calls",
+                &[Some("a"), Some("b"), Some("a"), Some("b")],
+                &[(Some("b"), "rb"), (Some("a"), "ra")],
+                Expected::Rendered(&["ra", "rb"]),
+            ),
+            (
+                "partial: single result for second call",
+                &[Some("a"), Some("b")],
+                &[(Some("b"), "rb")],
+                Expected::Invalid(2),
+            ),
+            (
+                "partial: single result for repeated non-first call",
+                &[Some("b"), Some("a"), Some("a")],
+                &[(Some("a"), "ra")],
+                Expected::Invalid(2),
+            ),
+            (
+                "partial: missing first call of three",
+                &[Some("a"), Some("b"), Some("c")],
+                &[(Some("c"), "rc"), (Some("b"), "rb")],
+                Expected::Invalid(2),
+            ),
+            (
+                "partial: missing first call with repeated trailing ID",
+                &[Some("a"), Some("b"), Some("c"), Some("d"), Some("d")],
+                &[
+                    (Some("d"), "d1"),
+                    (Some("b"), "rb"),
+                    (Some("c"), "rc"),
+                    (Some("d"), "d2"),
+                ],
+                Expected::Invalid(5),
+            ),
+            (
+                "partial: missing interior call with swapped prefix",
+                &[Some("a"), Some("b"), Some("c"), Some("d")],
+                &[(Some("b"), "rb"), (Some("a"), "ra"), (Some("d"), "rd")],
+                Expected::Invalid(4),
+            ),
+            (
+                "partial: repeated call ID past prefix with unknown",
+                &[Some("x"), Some("y"), Some("b"), Some("b")],
+                &[(Some("b"), "rb"), (Some("z"), "rz")],
+                Expected::Invalid(2),
+            ),
+            (
+                "partial: two results for repeated ID spanning past prefix",
+                &[Some("a"), Some("b"), Some("a")],
+                &[(Some("a"), "a1"), (Some("a"), "a2")],
+                Expected::Invalid(3),
+            ),
+            // Extra / excess results
+            (
+                "extra: more results than calls out of order",
+                &[Some("c1"), Some("c2")],
+                &[
+                    (Some("c2"), "r2"),
+                    (Some("c1"), "r1"),
+                    (Some("c3"), "extra"),
+                ],
+                Expected::NoToolCalls,
+            ),
+            (
+                "extra: more results than calls with contradictory IDs",
+                &[Some("a"), Some("b")],
+                &[(Some("b"), "r1"), (Some("b"), "r2"), (Some("b"), "r3")],
+                Expected::NoToolCalls,
+            ),
+            (
+                "extra: results with zero tool calls",
+                &[],
+                &[(Some("c1"), "r1")],
+                Expected::NoToolCalls,
+            ),
+        ];
+
+        for (name, call_ids, results, expected) in cases {
+            let calls: Vec<Value> = call_ids
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| tool_call(id, &format!("f{}", i + 1), "{}"))
+                .collect();
+            let mut msgs = vec![
+                user(name),
+                json!({ "role": "assistant", "content": "", "tool_calls": calls }),
+            ];
+            for &(id, content) in *results {
+                msgs.push(tool_result(id, content));
+            }
+            let call_turn: Vec<&str> = call_ids.iter().map(|id| id.unwrap_or("")).collect();
+            let mut turns = vec![ToolTurn::User, ToolTurn::Calls(call_turn)];
+            for &(id, _) in *results {
+                turns.push(ToolTurn::Result(id.unwrap_or("")));
+            }
+
+            let encoded = encode_messages(&msgs, ThinkingMode::Chat, &EncodeParams::default());
+            let query = rendered_tool_result_order(&turns);
+            match expected {
+                Expected::Rendered(want) => {
+                    let out = encoded.unwrap_or_else(|e| panic!("{name}: unexpected error {e}"));
+                    let rendered: Vec<&str> = out
+                        .split("<result>")
+                        .skip(1)
+                        .filter_map(|part| part.split("</result>").next())
+                        .collect();
+                    assert_eq!(rendered, *want, "{name}: {out}");
+                    let order = query.clone().unwrap_or_else(|| (0..msgs.len()).collect());
+                    let queried: Vec<&str> = order[2..]
+                        .iter()
+                        .map(|&idx| text(&msgs[idx], "content"))
+                        .collect();
+                    assert_eq!(queried, *want, "{name}: order query mismatch");
+                    let moved = order.iter().enumerate().any(|(i, &p)| i != p);
+                    assert_eq!(query.is_some(), moved, "{name}: query Some/None mismatch");
+                }
+                Expected::Invalid(want_idx) => {
+                    let err = encoded.expect_err(&format!("{name}: expected InvalidToolMessages"));
+                    assert!(
+                        matches!(err, DsEncodingError::InvalidToolMessages { index, .. } if index == *want_idx),
+                        "{name}: expected InvalidToolMessages at {want_idx}, got {err}"
+                    );
+                    assert_eq!(query, None, "{name}: invalid run must query as None");
+                }
+                Expected::NoToolCalls => {
+                    let err = encoded.expect_err(&format!("{name}: expected NoToolCalls"));
+                    assert!(
+                        matches!(err, DsEncodingError::NoToolCalls),
+                        "{name}: expected NoToolCalls, got {err}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
-    fn excess_out_of_order_tool_results_still_error() {
+    fn tool_call_id_reads_nested_function_id_fallback() {
         let msgs = [
-            user("too many"),
+            user("nested ids"),
             json!({
                 "role": "assistant",
                 "content": "",
                 "tool_calls": [
-                    tool_call(Some("c1"), "f1", "{}"),
-                    tool_call(Some("c2"), "f2", "{}"),
+                    { "type": "function", "function": { "id": "c1", "name": "f1", "arguments": "{}" } },
+                    { "id": "", "type": "function", "function": { "id": "c2", "name": "f2", "arguments": "{}" } },
                 ]
             }),
             tool_result(Some("c2"), "r2"),
             tool_result(Some("c1"), "r1"),
-            tool_result(Some("c3"), "extra"),
         ];
-        let err = encode_messages(&msgs, ThinkingMode::Chat, &EncodeParams::default()).unwrap_err();
-        assert!(matches!(err, DsEncodingError::NoToolCalls), "{err}");
-    }
-
-    #[test]
-    fn non_one_to_one_ids_preserve_aligned_slots() {
-        let abc = json!({
-            "role": "assistant",
-            "content": "",
-            "tool_calls": [
-                tool_call(Some("a"), "f1", "{}"),
-                tool_call(Some("b"), "f2", "{}"),
-                tool_call(Some("c"), "f3", "{}"),
-            ]
-        });
-
-        let unknown_middle = [
-            user("unknown in middle"),
-            abc.clone(),
-            tool_result(Some("a"), "ra"),
-            tool_result(Some("unknown"), "ru"),
-            tool_result(Some("c"), "rc"),
-        ];
-        let out = encode_messages(
-            &unknown_middle,
-            ThinkingMode::Chat,
-            &EncodeParams::default(),
-        )
-        .unwrap();
+        let out = encode_messages(&msgs, ThinkingMode::Chat, &EncodeParams::default()).unwrap();
         assert!(
-            out.contains("<result>ra</result>\n<result>ru</result>\n<result>rc</result>"),
-            "{out}"
-        );
-
-        let reversed_around_unknown = [
-            user("reversed around unknown"),
-            abc.clone(),
-            tool_result(Some("c"), "rc"),
-            tool_result(Some("unknown"), "ru"),
-            tool_result(Some("a"), "ra"),
-        ];
-        let out = encode_messages(
-            &reversed_around_unknown,
-            ThinkingMode::Chat,
-            &EncodeParams::default(),
-        )
-        .unwrap();
-        assert!(
-            out.contains("<result>ra</result>\n<result>ru</result>\n<result>rc</result>"),
-            "{out}"
-        );
-
-        let empty_first_id = [
-            user("empty first"),
-            json!({
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    tool_call(Some("c1"), "f1", "{}"),
-                    tool_call(Some("c2"), "f2", "{}"),
-                ]
-            }),
-            tool_result(Some(""), "first"),
-            tool_result(Some("c2"), "second"),
-        ];
-        let out = encode_messages(
-            &empty_first_id,
-            ThinkingMode::Chat,
-            &EncodeParams::default(),
-        )
-        .unwrap();
-        assert!(
-            out.contains("<result>first</result>\n<result>second</result>"),
-            "{out}"
-        );
-
-        let dup_call_id = json!({
-            "role": "assistant",
-            "content": "",
-            "tool_calls": [
-                tool_call(Some("a"), "f1", "{}"),
-                tool_call(Some("b"), "f2", "{}"),
-                tool_call(Some("a"), "f3", "{}"),
-            ]
-        });
-        let aligned_dup_call = [
-            user("aligned dup call"),
-            dup_call_id.clone(),
-            tool_result(Some("a"), "a1"),
-            tool_result(Some("b"), "rb"),
-            tool_result(Some("a"), "a2"),
-        ];
-        let out = encode_messages(
-            &aligned_dup_call,
-            ThinkingMode::Chat,
-            &EncodeParams::default(),
-        )
-        .unwrap();
-        assert!(
-            out.contains("<result>a1</result>\n<result>rb</result>\n<result>a2</result>"),
-            "{out}"
-        );
-
-        let shuffled_dup_call = [
-            user("shuffled dup call"),
-            dup_call_id,
-            tool_result(Some("b"), "rb"),
-            tool_result(Some("a"), "a1"),
-            tool_result(Some("a"), "a2"),
-        ];
-        let out = encode_messages(
-            &shuffled_dup_call,
-            ThinkingMode::Chat,
-            &EncodeParams::default(),
-        )
-        .unwrap();
-        assert!(
-            out.contains("<result>a1</result>\n<result>rb</result>\n<result>a2</result>"),
-            "{out}"
-        );
-
-        let dup_result_id = [
-            user("dup result id"),
-            abc,
-            tool_result(Some("a"), "a1"),
-            tool_result(Some("b"), "rb"),
-            tool_result(Some("a"), "a2"),
-        ];
-        let out =
-            encode_messages(&dup_result_id, ThinkingMode::Chat, &EncodeParams::default()).unwrap();
-        assert!(
-            out.contains("<result>a1</result>\n<result>rb</result>\n<result>a2</result>"),
+            out.contains("<result>r1</result>\n<result>r2</result>"),
             "{out}"
         );
     }
 
     #[test]
-    fn repeated_call_ids_with_matching_counts_pair_in_arrival_order() {
-        let two_repeated_plus_unique = json!({
-            "role": "assistant",
-            "content": "",
-            "tool_calls": [
-                tool_call(Some("a"), "f1", "{}"),
-                tool_call(Some("a"), "f2", "{}"),
-                tool_call(Some("b"), "f3", "{}"),
-                tool_call(Some("b"), "f4", "{}"),
-                tool_call(Some("c"), "f5", "{}"),
-            ]
-        });
-        let reversed_groups = [
-            user("two repeated ids"),
-            two_repeated_plus_unique,
-            tool_result(Some("c"), "rc"),
-            tool_result(Some("b"), "b1"),
-            tool_result(Some("b"), "b2"),
-            tool_result(Some("a"), "a1"),
-            tool_result(Some("a"), "a2"),
-        ];
-        let out = encode_messages(
-            &reversed_groups,
-            ThinkingMode::Chat,
-            &EncodeParams::default(),
-        )
-        .unwrap();
-        assert!(
-            out.contains(
-                "<result>a1</result>\n<result>a2</result>\n<result>b1</result>\n<result>b2</result>\n<result>rc</result>"
-            ),
-            "{out}"
-        );
-
-        let only_repeated = [
-            user("only repeated ids"),
-            json!({
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    tool_call(Some("a"), "f1", "{}"),
-                    tool_call(Some("a"), "f2", "{}"),
-                    tool_call(Some("b"), "f3", "{}"),
-                    tool_call(Some("b"), "f4", "{}"),
-                ]
-            }),
-            tool_result(Some("b"), "b1"),
-            tool_result(Some("b"), "b2"),
-            tool_result(Some("a"), "a1"),
-            tool_result(Some("a"), "a2"),
-        ];
-        let out =
-            encode_messages(&only_repeated, ThinkingMode::Chat, &EncodeParams::default()).unwrap();
-        assert!(
-            out.contains(
-                "<result>a1</result>\n<result>a2</result>\n<result>b1</result>\n<result>b2</result>"
-            ),
-            "{out}"
-        );
-
-        let interleaved = [
-            user("interleaved repeated ids"),
-            json!({
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    tool_call(Some("a"), "f1", "{}"),
-                    tool_call(Some("b"), "f2", "{}"),
-                    tool_call(Some("a"), "f3", "{}"),
-                    tool_call(Some("b"), "f4", "{}"),
-                ]
-            }),
-            tool_result(Some("b"), "b1"),
-            tool_result(Some("a"), "a1"),
-            tool_result(Some("b"), "b2"),
-            tool_result(Some("a"), "a2"),
-        ];
-        let out =
-            encode_messages(&interleaved, ThinkingMode::Chat, &EncodeParams::default()).unwrap();
-        assert!(
-            out.contains(
-                "<result>a1</result>\n<result>b1</result>\n<result>a2</result>\n<result>b2</result>"
-            ),
-            "{out}"
-        );
-    }
-
-    #[test]
-    fn incomplete_tool_run_rejects_unfillable_gap_before_reserved_slots() {
-        let five_calls = json!({
-            "role": "assistant",
-            "content": "",
-            "tool_calls": [
-                tool_call(Some("a"), "f1", "{}"),
-                tool_call(Some("b"), "f2", "{}"),
-                tool_call(Some("c"), "f3", "{}"),
-                tool_call(Some("d"), "f4", "{}"),
-                tool_call(Some("d"), "f5", "{}"),
-            ]
-        });
-        let missing_first = [
-            user("missing first slot"),
-            five_calls,
-            tool_result(Some("d"), "d1"),
-            tool_result(Some("b"), "rb"),
-            tool_result(Some("c"), "rc"),
-            tool_result(Some("d"), "d2"),
-        ];
-        let err = encode_messages(&missing_first, ThinkingMode::Chat, &EncodeParams::default())
-            .unwrap_err();
-        assert!(
-            matches!(err, DsEncodingError::InvalidToolMessages { .. }),
-            "{err}"
-        );
-
-        let three_calls = json!({
-            "role": "assistant",
-            "content": "",
-            "tool_calls": [
-                tool_call(Some("a"), "f1", "{}"),
-                tool_call(Some("b"), "f2", "{}"),
-                tool_call(Some("c"), "f3", "{}"),
-            ]
-        });
-        let gap_before_bc = [
-            user("gap before b and c"),
-            three_calls.clone(),
-            tool_result(Some("c"), "rc"),
-            tool_result(Some("b"), "rb"),
-        ];
-        let err = encode_messages(&gap_before_bc, ThinkingMode::Chat, &EncodeParams::default())
-            .unwrap_err();
-        assert!(
-            matches!(err, DsEncodingError::InvalidToolMessages { .. }),
-            "{err}"
-        );
-
-        let trailing_gap_only = [
-            user("trailing gap only"),
-            three_calls,
-            tool_result(Some("b"), "rb"),
-            tool_result(Some("a"), "ra"),
-        ];
-        let out = encode_messages(
-            &trailing_gap_only,
-            ThinkingMode::Chat,
-            &EncodeParams::default(),
-        )
-        .unwrap();
-        assert!(
-            out.contains("<result>ra</result>\n<result>rb</result>"),
-            "{out}"
-        );
-
-        let four_calls = json!({
-            "role": "assistant",
-            "content": "",
-            "tool_calls": [
-                tool_call(Some("a"), "f1", "{}"),
-                tool_call(Some("b"), "f2", "{}"),
-                tool_call(Some("c"), "f3", "{}"),
-                tool_call(Some("d"), "f4", "{}"),
-            ]
-        });
-        let missing_c_with_ab_swapped = [
-            user("missing c with a and b swapped"),
-            four_calls.clone(),
-            tool_result(Some("b"), "rb"),
-            tool_result(Some("a"), "ra"),
-            tool_result(Some("d"), "rd"),
-        ];
-        let err = encode_messages(
-            &missing_c_with_ab_swapped,
-            ThinkingMode::Chat,
-            &EncodeParams::default(),
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, DsEncodingError::InvalidToolMessages { .. }),
-            "{err}"
-        );
-
-        let missing_c_with_thinking_drop = [
-            user("missing c after drop_thinking"),
-            json!({
-                "role": "assistant",
-                "reasoning_content": "plan",
-                "content": "",
-                "tool_calls": [
-                    tool_call(Some("a"), "f1", "{}"),
-                    tool_call(Some("b"), "f2", "{}"),
-                    tool_call(Some("c"), "f3", "{}"),
-                    tool_call(Some("d"), "f4", "{}"),
-                ]
-            }),
-            tool_result(Some("b"), "rb"),
-            tool_result(Some("a"), "ra"),
-            tool_result(Some("d"), "rd"),
-            user("follow-up"),
-        ];
-        let err = encode_messages(
-            &missing_c_with_thinking_drop,
-            ThinkingMode::Thinking,
-            &EncodeParams::default(),
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, DsEncodingError::InvalidToolMessages { .. }),
-            "{err}"
-        );
-
-        let interior_gap_before_d = [
-            user("interior gap before d"),
-            four_calls.clone(),
-            tool_result(Some("d"), "rd"),
-            tool_result(Some("unknown"), "ru"),
-            tool_result(Some("b"), "rb"),
-        ];
-        let err = encode_messages(
-            &interior_gap_before_d,
-            ThinkingMode::Chat,
-            &EncodeParams::default(),
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, DsEncodingError::InvalidToolMessages { .. }),
-            "{err}"
-        );
-
-        let filled_interior_trailing_gap = [
-            user("filled interior with trailing gap"),
-            four_calls,
-            tool_result(Some("c"), "rc"),
-            tool_result(Some("unknown"), "ru"),
-            tool_result(Some("a"), "ra"),
-        ];
-        let out = encode_messages(
-            &filled_interior_trailing_gap,
-            ThinkingMode::Chat,
-            &EncodeParams::default(),
-        )
-        .unwrap();
-        assert!(
-            out.contains("<result>ra</result>\n<result>ru</result>\n<result>rc</result>"),
-            "{out}"
-        );
-
-        let single_result_missing_first = [
-            user("single result for second call"),
-            json!({
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    tool_call(Some("a"), "f1", "{}"),
-                    tool_call(Some("b"), "f2", "{}"),
-                ]
-            }),
-            tool_result(Some("b"), "rb"),
-        ];
-        let err = encode_messages(
-            &single_result_missing_first,
-            ThinkingMode::Chat,
-            &EncodeParams::default(),
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, DsEncodingError::InvalidToolMessages { .. }),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn thinking_drop_reorders_newly_contiguous_tool_results() {
+    fn thinking_drop_reorders_joined_runs_and_preserves_error_indices() {
         let split_by_developer = [
             user("first"),
             json!({
@@ -1741,28 +1628,23 @@ mod tests {
             out.contains("<result>ra</result>\n<result>rb</result>"),
             "{out}"
         );
-    }
 
-    #[test]
-    fn partial_run_pairs_repeated_call_ids_against_earliest_slots() {
-        let seven_calls = json!({
-            "role": "assistant",
-            "reasoning_content": "plan",
-            "content": "",
-            "tool_calls": [
-                tool_call(Some("a"), "f1", "{}"),
-                tool_call(Some("b"), "f2", "{}"),
-                tool_call(Some("c"), "f3", "{}"),
-                tool_call(Some("d"), "f4", "{}"),
-                tool_call(Some("a"), "f5", "{}"),
-                tool_call(Some("b"), "f6", "{}"),
-                tool_call(Some("c"), "f7", "{}"),
-            ]
-        });
-
-        let split_in_thinking = [
+        let split_partial_repeated = [
             user("first"),
-            seven_calls.clone(),
+            json!({
+                "role": "assistant",
+                "reasoning_content": "plan",
+                "content": "",
+                "tool_calls": [
+                    tool_call(Some("a"), "f1", "{}"),
+                    tool_call(Some("b"), "f2", "{}"),
+                    tool_call(Some("c"), "f3", "{}"),
+                    tool_call(Some("d"), "f4", "{}"),
+                    tool_call(Some("a"), "f5", "{}"),
+                    tool_call(Some("b"), "f6", "{}"),
+                    tool_call(Some("c"), "f7", "{}"),
+                ]
+            }),
             tool_result(Some("d"), "rd"),
             json!({ "role": "developer", "content": "interlude" }),
             tool_result(Some("b"), "rb"),
@@ -1771,7 +1653,7 @@ mod tests {
             user("next"),
         ];
         let out = encode_messages(
-            &split_in_thinking,
+            &split_partial_repeated,
             ThinkingMode::Thinking,
             &EncodeParams::default(),
         )
@@ -1783,80 +1665,7 @@ mod tests {
             "{out}"
         );
 
-        let chat_partial = [
-            user("chat"),
-            seven_calls,
-            tool_result(Some("d"), "rd"),
-            tool_result(Some("b"), "rb"),
-            tool_result(Some("c"), "rc"),
-            tool_result(Some("a"), "ra"),
-        ];
-        let out =
-            encode_messages(&chat_partial, ThinkingMode::Chat, &EncodeParams::default()).unwrap();
-        assert!(
-            out.contains(
-                "<result>ra</result>\n<result>rb</result>\n<result>rc</result>\n<result>rd</result>"
-            ),
-            "{out}"
-        );
-    }
-
-    #[test]
-    fn repeated_call_ids_still_enforce_unrepresentable_gaps() {
-        let single_with_repeated_call = [
-            user("single with repeated call"),
-            json!({
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    tool_call(Some("b"), "f1", "{}"),
-                    tool_call(Some("a"), "f2", "{}"),
-                    tool_call(Some("a"), "f3", "{}"),
-                ]
-            }),
-            tool_result(Some("a"), "ra"),
-        ];
-        let err = encode_messages(
-            &single_with_repeated_call,
-            ThinkingMode::Chat,
-            &EncodeParams::default(),
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, DsEncodingError::InvalidToolMessages { index: 2, .. }),
-            "{err}"
-        );
-
-        let longer_with_repeated_call = [
-            user("longer with repeated call"),
-            json!({
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    tool_call(Some("x"), "f1", "{}"),
-                    tool_call(Some("y"), "f2", "{}"),
-                    tool_call(Some("b"), "f3", "{}"),
-                    tool_call(Some("b"), "f4", "{}"),
-                ]
-            }),
-            tool_result(Some("b"), "rb"),
-            tool_result(Some("z"), "rz"),
-        ];
-        let err = encode_messages(
-            &longer_with_repeated_call,
-            ThinkingMode::Chat,
-            &EncodeParams::default(),
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, DsEncodingError::InvalidToolMessages { index: 2, .. }),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn invalid_tool_message_errors_report_original_request_index() {
-        let gap_after_dropped_developer = [
+        let gap_at_offset_zero = [
             user("first"),
             json!({
                 "role": "assistant",
@@ -1872,13 +1681,42 @@ mod tests {
             user("next"),
         ];
         let err = encode_messages(
-            &gap_after_dropped_developer,
+            &gap_at_offset_zero,
             ThinkingMode::Thinking,
             &EncodeParams::default(),
         )
         .unwrap_err();
         assert!(
             matches!(err, DsEncodingError::InvalidToolMessages { index: 3, .. }),
+            "{err}"
+        );
+
+        let gap_at_nonzero_offset = [
+            user("first"),
+            json!({
+                "role": "assistant",
+                "reasoning_content": "plan",
+                "content": "",
+                "tool_calls": [
+                    tool_call(Some("a"), "f1", "{}"),
+                    tool_call(Some("b"), "f2", "{}"),
+                    tool_call(Some("c"), "f3", "{}"),
+                    tool_call(Some("d"), "f4", "{}"),
+                ]
+            }),
+            tool_result(Some("a"), "ra"),
+            json!({ "role": "developer", "content": "interlude" }),
+            tool_result(Some("d"), "rd"),
+            user("next"),
+        ];
+        let err = encode_messages(
+            &gap_at_nonzero_offset,
+            ThinkingMode::Thinking,
+            &EncodeParams::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, DsEncodingError::InvalidToolMessages { index: 4, .. }),
             "{err}"
         );
 

@@ -1232,7 +1232,7 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
         check(row, &v32, thinking, &messages, Some(expected));
     }
 
-    let v32_unrepresentable_rows: [(&str, Vec<Value>); 3] = [
+    let v32_invalid_rows: [(&str, Vec<Value>); 6] = [
         (
             "incomplete run with unfillable gap under V3.2",
             vec![
@@ -1263,8 +1263,37 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
                 result("z", note(3)),
             ],
         ),
+        (
+            "contradictory repeated result id under V3.2",
+            vec![
+                ask.clone(),
+                calls(&["a", "b", "c"]),
+                result("c", note(2)),
+                result("c", note(3)),
+                result("c", note(4)),
+            ],
+        ),
+        (
+            "mixed empty result id in repeated call run under V3.2",
+            vec![
+                ask.clone(),
+                calls(&["a", "a"]),
+                result("", note(2)),
+                result("a", note(3)),
+            ],
+        ),
+        (
+            "unknown result id in labeled run under V3.2",
+            vec![
+                ask.clone(),
+                calls(&["a", "b", "c"]),
+                result("a", note(2)),
+                result("unknown", note(3)),
+                result("c", note(4)),
+            ],
+        ),
     ];
-    for (row, messages) in v32_unrepresentable_rows {
+    for (row, messages) in v32_invalid_rows {
         let params = ChatTemplateParams {
             add_generation_prompt: true,
             thinking: Some(false),
@@ -1303,6 +1332,28 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("Invalid messages at 3:"), "{err}");
+
+    let gap_at_nonzero_offset_after_dropped_dev = [
+        ask.clone(),
+        calls(&["a", "b", "c", "d"]),
+        result("a", note(2)),
+        json!({"role": "developer", "content": "go on"}),
+        result("d", note(4)),
+        ask.clone(),
+    ];
+    let err = v32
+        .apply_chat_template_with_encoding(
+            &gap_at_nonzero_offset_after_dropped_dev,
+            ChatTemplateParams {
+                add_generation_prompt: true,
+                thinking: Some(true),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Invalid messages at 4:"), "{err}");
 
     let gap_with_injected_system = [ask.clone(), calls(&["a", "b"]), result("b", note(2))];
     let err = v32
