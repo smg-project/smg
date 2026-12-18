@@ -160,7 +160,7 @@ These rules apply under the standalone controller, which knows when a worker lea
 ### When the table is full
 
 The rule keeps its pins in a table, which is full at 4,194,304 keys.
-A full table records no new key, so each request of a new key is placed with no pin.
+A full table records no new key, so each request of a new key is placed with no pin and counted in `smg_policy_session_table_full_total`.
 The keys already in the table keep their pins, and the table records new keys again once keys expire.
 
 ## The `manual` preset
