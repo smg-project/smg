@@ -1404,3 +1404,252 @@ fn a_controller_refuses_a_canary_that_reads_a_ring_by_a_place_of_its_own_over_an
         }
     }
 }
+
+/// Under issue-time credit (#12852), back-to-back 973-token prompts spread across peers.
+#[test]
+fn a_served_short_prompt_does_not_collide_back_to_back_under_issue_time_credit() {
+    use std::collections::HashMap;
+
+    use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+    use smg_worker::load::state::TestFeed;
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(preset("least_load", 1))
+        .expect("above the unbound start");
+    let a = member(&store, &objects, 0);
+    let b = member(&store, &objects, 1);
+    MemoryStore::set_term(&store, 1);
+
+    let wa = objects
+        .registry()
+        .get_by_url("http://h0:8000")
+        .expect("worker a");
+    let wb = objects
+        .registry()
+        .get_by_url("http://h1:8000")
+        .expect("worker b");
+    let now = Instant::now();
+    let sample_at = now.checked_sub(Duration::from_millis(5)).unwrap_or(now);
+    let make_load = |running: i32, usage: f64| WorkerLoadResponse {
+        dp_rank_count: 1,
+        sampled_at: Some(sample_at),
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: running,
+            token_usage: usage,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut rx = None;
+    let feed = TestFeed::attached_to(|ch| rx = ch);
+    let loads_map: HashMap<_, _> = [
+        ("http://h0:8000".to_owned(), make_load(0, 0.0)),
+        ("http://h1:8000".to_owned(), make_load(1, 0.002)),
+    ]
+    .into_iter()
+    .collect();
+    feed.publish_with_workers(&[wa, wb], &loads_map);
+    let loads = rx.expect("receiver").borrow().clone();
+
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let mut decide_and_issue = |id: u8, tokens: u32| -> WorkerId {
+        let mut frame = frame_for(BOOKED, id, u64::from(id));
+        frame.facts.as_mut().expect("facts").prompt_tokens = tokens;
+        let request = Checked::new(frame).expect("checked frame");
+        let taken = taken_at(&request, GATEWAY, (now, now), None);
+        store.deciding(|world| {
+            let (decision, booked) =
+                decide(&store, world, &objects, &taken, &mut frames, &loads, &own)
+                    .expect("decides");
+            let lease = issue(&store, world, &objects, &taken, 1, &decision, booked)
+                .expect("files")
+                .expect("pick");
+            lease.booked
+        })
+    };
+
+    assert_eq!(
+        decide_and_issue(1, 973),
+        a,
+        "idle worker takes first short prompt"
+    );
+    assert_eq!(
+        decide_and_issue(2, 973),
+        b,
+        "second back-to-back short prompt must not collide onto worker a"
+    );
+}
+
+/// Completing a controller lease clears stale reported running work while external load remains intact.
+#[test]
+fn a_served_completed_lease_corrects_stale_running_count_and_preserves_external_load() {
+    use std::collections::HashMap;
+
+    use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+    use smg_worker::load::state::TestFeed;
+
+    use crate::service::controller::lifecycle::{tests::a_completed, OwnFailed};
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(preset("least_load", 1))
+        .expect("above the unbound start");
+    let a = member(&store, &objects, 0);
+    let b = member(&store, &objects, 1);
+    MemoryStore::set_term(&store, 1);
+
+    let wa = objects
+        .registry()
+        .get_by_url("http://h0:8000")
+        .expect("worker a");
+    let wb = objects
+        .registry()
+        .get_by_url("http://h1:8000")
+        .expect("worker b");
+    wa.enable_load_timeline();
+    wb.enable_load_timeline();
+
+    let hand = open(&store, GATEWAY);
+    let mut rx = None;
+    let feed = TestFeed::attached_to(|ch| rx = ch);
+    let rx = rx.expect("receiver");
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+
+    let decide_issue_with = |id: u8,
+                             seed: u64,
+                             now: Instant,
+                             loads: &Arc<LoadSnapshot>,
+                             frames: &mut FrameBuffers|
+     -> Lease {
+        let mut frame = frame_for(BOOKED, id, seed);
+        frame.facts.as_mut().expect("facts").prompt_tokens = 1_024;
+        let request = Checked::new(frame).expect("checked frame");
+        let taken = taken_at(&request, GATEWAY, (now, now), None);
+        store.deciding(|world| {
+            let (decision, booked) =
+                decide(&store, world, &objects, &taken, frames, loads, &own).expect("decides");
+            issue(&store, world, &objects, &taken, 1, &decision, booked)
+                .expect("files")
+                .expect("pick")
+        })
+    };
+
+    // Issue one lease on each worker, then publish a load report sampled while both run.
+    let empty = Arc::new(LoadSnapshot::default());
+    let l1 = decide_issue_with(1, 1, Instant::now(), &empty, &mut frames);
+    let l2 = decide_issue_with(2, 2, Instant::now(), &empty, &mut frames);
+    assert_ne!(l1.booked, l2.booked, "one lease per worker");
+    let (first_lease, idle_worker) = if l1.booked == a { (l1, a) } else { (l2, a) };
+    let busy_worker = if idle_worker == a { b } else { a };
+
+    let sample_at = Instant::now();
+    let make_load = |running: i32, usage: f64| WorkerLoadResponse {
+        dp_rank_count: 1,
+        sampled_at: Some(sample_at),
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: running,
+            token_usage: usage,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let stale_map: HashMap<_, _> = [
+        ("http://h0:8000".to_owned(), make_load(1, 0.004)),
+        ("http://h1:8000".to_owned(), make_load(1, 0.002)),
+    ]
+    .into_iter()
+    .collect();
+    feed.publish_with_workers(&[Arc::clone(&wa), Arc::clone(&wb)], &stale_map);
+    let stale = rx.borrow().clone();
+
+    // Complete worker a's lease; its live in_flight drops to 0 while stale report.running stays 1.
+    let mut own_failed = OwnFailed::default();
+    let sent_word = sent(&first_lease, proto::Side::Single, 0);
+    lifecycle::dispatched(&store, &hand, &sent_word, Instant::now()).expect("dispatched");
+    lifecycle::completed(
+        &store,
+        &hand,
+        &objects,
+        &mut own_failed,
+        &a_completed(first_lease.id.0, idle_worker),
+    )
+    .expect("completed");
+    assert_eq!(wa.load(), 0);
+    assert_eq!(wb.load(), 1);
+
+    let now = Instant::now();
+    for seed in 10..26u64 {
+        let mut frame = frame_for(BOOKED, seed as u8, seed);
+        frame.facts.as_mut().expect("facts").prompt_tokens = 1_024;
+        let request = Checked::new(frame).expect("checked frame");
+        let taken = taken_at(&request, GATEWAY, (now, now), None);
+        let picked = store.deciding(|world| {
+            let (decision, _) = decide(&store, world, &objects, &taken, &mut frames, &stale, &own)
+                .expect("decides");
+            first(&decision)
+        });
+        assert_eq!(
+            picked,
+            Some(idle_worker),
+            "seed {seed}: idle worker {idle_worker:?} must beat busy {busy_worker:?} despite stale report"
+        );
+    }
+
+    // Complete worker b's lease too, then report external running=4 on b while both have in_flight=0.
+    let second_lease = if l1.booked == busy_worker { l1 } else { l2 };
+    let sent_b = sent(&second_lease, proto::Side::Single, 0);
+    lifecycle::dispatched(&store, &hand, &sent_b, Instant::now()).expect("dispatched");
+    lifecycle::completed(
+        &store,
+        &hand,
+        &objects,
+        &mut own_failed,
+        &a_completed(second_lease.id.0, busy_worker),
+    )
+    .expect("completed");
+    assert_eq!((wa.load(), wb.load()), (0, 0));
+
+    let ext_sample = Instant::now();
+    let ext_load = |running: i32| WorkerLoadResponse {
+        dp_rank_count: 1,
+        sampled_at: Some(ext_sample),
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: running,
+            token_usage: 0.01,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let ext_map: HashMap<_, _> = [
+        ("http://h0:8000".to_owned(), ext_load(0)),
+        ("http://h1:8000".to_owned(), ext_load(4)),
+    ]
+    .into_iter()
+    .collect();
+    feed.publish_with_workers(&[wa, wb], &ext_map);
+    let ext = rx.borrow().clone();
+
+    let now = Instant::now();
+    for seed in 30..46u64 {
+        let mut frame = frame_for(BOOKED, seed as u8, seed);
+        frame.facts.as_mut().expect("facts").prompt_tokens = 1_024;
+        let request = Checked::new(frame).expect("checked frame");
+        let taken = taken_at(&request, GATEWAY, (now, now), None);
+        let picked = store.deciding(|world| {
+            let (decision, _) =
+                decide(&store, world, &objects, &taken, &mut frames, &ext, &own).expect("decides");
+            first(&decision)
+        });
+        assert_eq!(
+            picked,
+            Some(a),
+            "seed {seed}: external running=4 on b must not be erased by in_flight=0"
+        );
+    }
+}

@@ -998,3 +998,94 @@ fn a_dispatch_across_a_new_document_settles_its_decisions_claim() {
         );
     }
 }
+
+/// Dropping an in-process load guard clears stale reported running work without hiding external load.
+#[tokio::test(start_paused = true)]
+async fn in_process_completed_guard_corrects_stale_running_count_and_preserves_external_load() {
+    use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+
+    let engine = hosted(preset("least_load"));
+    let list = pool(2);
+    for worker in list.iter() {
+        worker.enable_load_timeline();
+    }
+    let members = PublishedList::new(Arc::clone(&list));
+    let mut channel = None;
+    let feed = TestFeed::attached_to(|loads| channel = loads);
+    engine.set_loads(channel.expect("the feed's channel"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and ends the task"
+    )]
+    let task = tokio::spawn(engine.run());
+
+    // Both workers run one local request when the load report is sampled.
+    list[0].increment_load();
+    list[1].increment_load();
+    let sample_at = Instant::now();
+    let make_load = |running: i32, usage: f64| WorkerLoadResponse {
+        dp_rank_count: 1,
+        sampled_at: Some(sample_at),
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: running,
+            token_usage: usage,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let stale: HashMap<_, _> = [
+        (list[0].url().to_owned(), make_load(1, 0.004)),
+        (list[1].url().to_owned(), make_load(1, 0.002)),
+    ]
+    .into_iter()
+    .collect();
+    feed.publish_with_workers(&list, &stale);
+    sleep(Duration::from_millis(1)).await;
+
+    // Worker 0's request completes while the stale report still says running=1 with higher active KV.
+    list[0].decrement_load();
+    assert_eq!((list[0].load(), list[1].load()), (0, 1));
+
+    let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    for turn in 0..16 {
+        let placement = engine.place(&request).expect("a placement");
+        assert!(
+            Arc::ptr_eq(&placement.worker, &list[0]),
+            "turn {turn}: idle worker 0 must beat busy worker 1 despite stale report"
+        );
+    }
+
+    // Worker 1 completes too; an external running=4 report on worker 0 must stay visible at in_flight=0.
+    list[1].decrement_load();
+    assert_eq!((list[0].load(), list[1].load()), (0, 0));
+    let ext_at = Instant::now();
+    let ext_load = |running: i32| WorkerLoadResponse {
+        dp_rank_count: 1,
+        sampled_at: Some(ext_at),
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: running,
+            token_usage: 0.01,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let external: HashMap<_, _> = [
+        (list[0].url().to_owned(), ext_load(4)),
+        (list[1].url().to_owned(), ext_load(0)),
+    ]
+    .into_iter()
+    .collect();
+    feed.publish_with_workers(&list, &external);
+    sleep(Duration::from_millis(1)).await;
+
+    for turn in 0..16 {
+        let placement = engine.place(&request).expect("a placement");
+        assert!(
+            Arc::ptr_eq(&placement.worker, &list[1]),
+            "turn {turn}: external running=4 on worker 0 must not be erased by in_flight=0"
+        );
+    }
+    task.abort();
+}

@@ -25,6 +25,7 @@ use crate::{
     tracking::{
         dispatch_credit::{DispatchCredit, ReportedSends, SentSettings},
         lease::{EventKind, EventSet, Lease, Membership, Side},
+        rank_credit::SentCredit,
     },
 };
 
@@ -59,6 +60,11 @@ pub struct LeastLoad {
 /// The rows that wait which a walk lists by their places ([`Walked`]): the
 /// stage costs those with no scan of the rows between them.
 const LISTED: usize = 32;
+
+/// Share of `mean_prefill_tokens` charged per already-running request on
+/// decode and aggregated (`Single`) workers, where running requests are mostly
+/// decoding rather than awaiting full prompt prefill.
+const DECODE_RUNNING_SHARE: f32 = 0.25;
 
 /// What the stage's walk says of the rows it was handed. The walk writes
 /// it in place: handed back by value, the list was copied out of the walk
@@ -151,37 +157,96 @@ impl LeastLoad {
         self.sent.credits().held_at(worker, dp_rank)
     }
 
+    /// Reported running requests less completions this host knows happened
+    /// since the report's sample. Zero `local_at_sample` deducts nothing, so
+    /// external load and unauthenticated counts stay intact.
+    #[inline(always)]
+    fn effective_running(
+        report: &LoadRow,
+        in_flight: u32,
+        local_at_sample: u32,
+        credit_requests: u64,
+    ) -> u32 {
+        if local_at_sample == 0 {
+            return report.running;
+        }
+        Self::effective_running_dropped(report, in_flight, local_at_sample, credit_requests)
+    }
+
+    /// Out-of-line downward running-count adjustment for rows with a
+    /// reconciled sample baseline, keeping the common hot loop spill-free.
+    #[cold]
+    #[inline(never)]
+    fn effective_running_dropped(
+        report: &LoadRow,
+        in_flight: u32,
+        local_at_sample: u32,
+        credit_requests: u64,
+    ) -> u32 {
+        let continuing = u64::from(in_flight).saturating_sub(credit_requests);
+        let dropped = u64::from(local_at_sample).saturating_sub(continuing);
+        let floor = continuing.saturating_sub(u64::from(report.queued));
+        let running = u64::from(report.running);
+        let effective = running.saturating_sub(dropped).max(floor.min(running));
+        u32::try_from(effective).unwrap_or(u32::MAX)
+    }
+
     /// A reporting candidate's dispatch credit as token-work: the since-report
     /// tokens plus the host's in-flight requests no report or credit accounts
     /// for, at the mean prefill. No division here.
+    #[cfg(test)]
     fn credit_work(
         &self,
         report: &LoadRow,
+        effective_running: u32,
         in_flight: u32,
         credit_tokens: u64,
         credit_requests: u64,
     ) -> f32 {
-        let reported = u64::from(report.running) + u64::from(report.queued);
+        let reported = u64::from(effective_running) + u64::from(report.queued);
         let unaccounted = u64::from(in_flight).saturating_sub(reported + credit_requests);
         unaccounted as f32 * self.mean_prefill_tokens as f32 + credit_tokens as f32
     }
 
-    /// The token-work a reporting candidate owes once its credit work is
-    /// known: what waits, what runs and the credit work.
+    /// Share of `mean_prefill_tokens` charged per already-running request.
     #[inline(always)]
-    fn owed_work(&self, r: &LoadRow, credit_work: f32) -> f32 {
-        let mean = self.mean_prefill_tokens as f32;
-        let queued = if r.waiting_uncached_tokens > 0 {
-            r.waiting_uncached_tokens as f32
+    fn running_work_share(role: Role) -> f32 {
+        if Self::uses_default_rate(role) {
+            DECODE_RUNNING_SHARE
         } else {
-            r.queued as f32 * mean
+            1.0
+        }
+    }
+
+    /// The token-work a reporting candidate owes from its report, effective
+    /// running count, host in-flight count and since-report sends.
+    #[inline(always)]
+    fn owed_row(
+        &self,
+        r: &LoadRow,
+        effective_running: u32,
+        in_flight: u32,
+        sent: SentCredit,
+        running_mean: f32,
+    ) -> f32 {
+        let reported = u64::from(effective_running) + u64::from(r.queued);
+        let unaccounted = u64::from(in_flight).saturating_sub(reported + u64::from(sent.requests));
+        let mean_reqs = unaccounted + u64::from(sent.unsized_requests);
+        let (mean_reqs, exact_tokens) = if r.waiting_uncached_tokens > 0 {
+            (
+                mean_reqs,
+                sent.tokens + u64::from(r.waiting_uncached_tokens),
+            )
+        } else {
+            (mean_reqs + u64::from(r.queued), sent.tokens)
         };
-        let running = r.running as f32 * mean;
-        queued + running + credit_work
+        exact_tokens as f32
+            + mean_reqs as f32 * self.mean_prefill_tokens as f32
+            + effective_running as f32 * running_mean
     }
 
     /// The expected wait of a reporting candidate that owes `owed`
-    /// token-work ([`Self::owed_work`]): that work over the drain rate, plus
+    /// token-work ([`Self::owed_row`]): that work over the drain rate, plus
     /// the convex KV-pressure barrier over the running requests' share of
     /// the cache (a full but reclaimable prefix cache is no pressure).
     #[inline(always)]
@@ -189,6 +254,17 @@ impl LeastLoad {
         // The active share, at the legacy formula's clamp: a saturated row
         // prices its barrier at 999 times the weight, not a million.
         let k = r.active_kv().clamp(0.0, 0.999);
+        owed / drain + self.kv_pressure_weight * k / (1.0 - k)
+    }
+
+    /// [`Self::wait_of`] with stale active KV scaled when completions lowered
+    /// `effective_running` below `r.running`.
+    #[inline(always)]
+    fn wait_of_effective(&self, r: &LoadRow, effective_running: u32, owed: f32, drain: f32) -> f32 {
+        let mut k = r.active_kv().clamp(0.0, 0.999);
+        if effective_running < r.running {
+            k *= effective_running as f32 / r.running as f32;
+        }
         owed / drain + self.kv_pressure_weight * k / (1.0 - k)
     }
 
@@ -226,8 +302,13 @@ impl LeastLoad {
                 } else {
                     nominal
                 };
-                *slot =
-                    self.unreported_cost(facts.in_flight(c), rate, fleet_has_loads, peer_baseline);
+                *slot = self.unreported_cost(
+                    c.role,
+                    facts.in_flight(c),
+                    rate,
+                    fleet_has_loads,
+                    peer_baseline,
+                );
             }
         }
     }
@@ -237,13 +318,17 @@ impl LeastLoad {
     /// reports.
     fn unreported_cost(
         &self,
+        role: Role,
         in_flight: u32,
         nominal: f32,
         fleet_has_loads: bool,
         peer_baseline: f32,
     ) -> f32 {
         if fleet_has_loads {
-            peer_baseline + in_flight as f32 * self.mean_prefill_tokens as f32 / nominal
+            peer_baseline
+                + in_flight as f32
+                    * (self.mean_prefill_tokens as f32 * Self::running_work_share(role))
+                    / nominal
         } else {
             in_flight as f32
         }
@@ -306,26 +391,49 @@ impl LeastLoad {
         }
     }
 
-    /// The token-work a reporting row owes: its report's queued and running
-    /// work plus the credit of the sends since that report.
-    #[inline(always)]
-    fn owed_of(
+    /// Costs a reporting row that carries a non-zero reconciled sample
+    /// baseline (`load_local_at_sample > 0`). Out of line so the common walk
+    /// stays spill-free and finishes the iteration immediately.
+    #[cold]
+    #[inline(never)]
+    fn cost_with_baseline<const SUMS: bool>(
         &self,
         facts: &RequestFacts<'_>,
         c: &Candidate,
-        r: &LoadRow,
+        report: &LoadRow,
         sends: &impl ReportedSends,
+        walked: &mut Walked,
+        at: usize,
     ) -> f32 {
         let sent = sends.reported(c);
-        let tokens =
-            sent.tokens + u64::from(sent.unsized_requests) * u64::from(self.mean_prefill_tokens);
-        let work = self.credit_work(r, facts.in_flight(c), tokens, u64::from(sent.requests));
-        self.owed_work(r, work)
+        let in_flight = facts.in_flight(c);
+        let requests = u64::from(sent.requests);
+        let effective =
+            Self::effective_running_dropped(report, in_flight, c.load_local_at_sample, requests);
+        let running_mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
+        let owed = self.owed_row(report, effective, in_flight, sent, running_mean);
+        if Self::uses_default_rate(c.role) {
+            self.wait_of_effective(report, effective, owed, self.default_throughput)
+        } else if report.live_rate > 0 {
+            let rate = report.live_rate as f32;
+            if SUMS {
+                walked.sum += rate;
+                walked.stated += 1;
+            }
+            self.wait_of_effective(report, effective, owed, rate)
+        } else {
+            let places = walked.places.get_or_insert([0; LISTED]);
+            if let Some(place) = places.get_mut(walked.waits) {
+                *place = at as u32;
+            }
+            walked.waits += 1;
+            owed
+        }
     }
 
     /// Costs each reporting row: a decode row at `default_throughput`, any
     /// other at the rate it states; one stating none waits for the kept rows'
-    /// mean rate, its slot holding its owed work ([`Self::owed_work`]) and its
+    /// mean rate, its slot holding its owed work ([`Self::owed_row`]) and its
     /// place listed. Marks each row without a report; writes what it met into
     /// `walked`. `SUMS`: the rows are the kept rows; the walk sums their rates.
     /// Out of line so each pass's loop keeps its own register allocation away
@@ -345,32 +453,56 @@ impl LeastLoad {
         sends: &impl ReportedSends,
         walked: &mut Walked,
     ) {
+        let prefill_mean = self.mean_prefill_tokens as f32;
+        let decode_mean = prefill_mean * DECODE_RUNNING_SHARE;
         for (at, (slot, &i)) in out.iter_mut().zip(rows).enumerate() {
             let c = &candidates[i as usize];
             *slot = match load(c) {
                 Some(report) => {
-                    let owed = self.owed_of(facts, c, report, sends);
-                    // Decode and aggregated (`Single`) `gen_throughput` grows with
-                    // the batch (and dips during prefill stalls on aggregated
-                    // servers), so draining at it cancels `running` and routes
-                    // more onto the busiest worker. Done here so `LoadRow.live_rate`
-                    // stays as reported for plugins.
-                    if Self::uses_default_rate(c.role) {
-                        self.wait_of(report, owed, self.default_throughput)
-                    } else if report.live_rate > 0 {
-                        let rate = report.live_rate as f32;
-                        if SUMS {
-                            walked.sum += rate;
-                            walked.stated += 1;
-                        }
-                        self.wait_of(report, owed, rate)
+                    if c.load_local_at_sample != 0 {
+                        self.cost_with_baseline::<SUMS>(facts, c, report, sends, walked, at)
                     } else {
-                        let places = walked.places.get_or_insert([0; LISTED]);
-                        if let Some(place) = places.get_mut(walked.waits) {
-                            *place = at as u32;
+                        let sent = sends.reported(c);
+                        let in_flight = facts.in_flight(c);
+                        let reported = u64::from(report.running) + u64::from(report.queued);
+                        let unaccounted = u64::from(in_flight)
+                            .saturating_sub(reported + u64::from(sent.requests));
+                        let mean_reqs = unaccounted + u64::from(sent.unsized_requests);
+                        let (mean_reqs, exact_tokens) = if report.waiting_uncached_tokens > 0 {
+                            (
+                                mean_reqs,
+                                sent.tokens + u64::from(report.waiting_uncached_tokens),
+                            )
+                        } else {
+                            (mean_reqs + u64::from(report.queued), sent.tokens)
+                        };
+                        let non_running = exact_tokens as f32 + mean_reqs as f32 * prefill_mean;
+                        // Decode and aggregated (`Single`) `gen_throughput` grows with
+                        // the batch (and dips during prefill stalls on aggregated
+                        // servers), so draining at it cancels `running` and routes
+                        // more onto the busiest worker. Done here so `LoadRow.live_rate`
+                        // stays as reported for plugins.
+                        if Self::uses_default_rate(c.role) {
+                            let owed = non_running + report.running as f32 * decode_mean;
+                            self.wait_of(report, owed, self.default_throughput)
+                        } else {
+                            let owed = non_running + report.running as f32 * prefill_mean;
+                            if report.live_rate > 0 {
+                                let rate = report.live_rate as f32;
+                                if SUMS {
+                                    walked.sum += rate;
+                                    walked.stated += 1;
+                                }
+                                self.wait_of(report, owed, rate)
+                            } else {
+                                let places = walked.places.get_or_insert([0; LISTED]);
+                                if let Some(place) = places.get_mut(walked.waits) {
+                                    *place = at as u32;
+                                }
+                                walked.waits += 1;
+                                owed
+                            }
                         }
-                        walked.waits += 1;
-                        owed
                     }
                 }
                 None => {
@@ -379,6 +511,114 @@ impl LeastLoad {
                 }
             };
         }
+    }
+
+    /// Finishes the waiting rows recorded during [`Self::walk`] once the pool's
+    /// mean rate is known. Out of line so single and decode pools pay only the
+    /// branch test.
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "finishes the waiting slots from the walk under the same borrowed inputs"
+    )]
+    fn finish_waiting<const WHOLE: bool>(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        rows: &[u32],
+        kept: &[u32],
+        out: &mut [f32],
+        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        sends: &impl ReportedSends,
+        walked: &Walked,
+    ) -> f32 {
+        let drain = if WHOLE {
+            walked.mean(self.default_throughput)
+        } else {
+            self.mean_rate(candidates, kept, load)
+        };
+        let Some(places) = &walked.places else {
+            return drain;
+        };
+        let wait_row = |c: &Candidate, r: &LoadRow, owed: f32| {
+            let effective = if c.load_local_at_sample == 0 {
+                r.running
+            } else {
+                let reqs = u64::from(sends.reported(c).requests);
+                Self::effective_running(r, facts.in_flight(c), c.load_local_at_sample, reqs)
+            };
+            self.wait_of_effective(r, effective, owed, drain)
+        };
+        // The rows listed, each of which states no rate, then the
+        // rows behind the last one listed where more rows wait than
+        // the list holds: each row that waits is costed once.
+        for &at in &places[..walked.waits.min(LISTED)] {
+            let (slot, i) = (&mut out[at as usize], rows[at as usize]);
+            let c = &candidates[i as usize];
+            if let Some(r) = load(c) {
+                *slot = wait_row(c, r, *slot);
+            }
+        }
+        if walked.waits > LISTED {
+            let behind = places[LISTED - 1] as usize + 1;
+            for (slot, &i) in out[behind..].iter_mut().zip(&rows[behind..]) {
+                let c = &candidates[i as usize];
+                if !Self::uses_default_rate(c.role) {
+                    if let Some(r) = load(c) {
+                        if r.live_rate == 0 {
+                            *slot = wait_row(c, r, *slot);
+                        }
+                    }
+                }
+            }
+        }
+        drain
+    }
+
+    /// Costs one row of a two-row fast path ([`Self::reported_pair`]).
+    #[inline(always)]
+    fn pair_wait(
+        &self,
+        facts: &RequestFacts<'_>,
+        c: &Candidate,
+        r: &LoadRow,
+        sends: &impl ReportedSends,
+        drain: f32,
+        (prefill_mean, decode_mean): (f32, f32),
+    ) -> f32 {
+        if c.load_local_at_sample != 0 {
+            return self.pair_wait_with_baseline(facts, c, r, sends, drain);
+        }
+        let sent = sends.reported(c);
+        let in_flight = facts.in_flight(c);
+        let running_mean = if Self::uses_default_rate(c.role) {
+            decode_mean
+        } else {
+            prefill_mean
+        };
+        let owed = self.owed_row(r, r.running, in_flight, sent, running_mean);
+        self.wait_of(r, owed, drain)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pair_wait_with_baseline(
+        &self,
+        facts: &RequestFacts<'_>,
+        c: &Candidate,
+        r: &LoadRow,
+        sends: &impl ReportedSends,
+        drain: f32,
+    ) -> f32 {
+        let sent = sends.reported(c);
+        let in_flight = facts.in_flight(c);
+        let requests = u64::from(sent.requests);
+        let effective =
+            Self::effective_running_dropped(r, in_flight, c.load_local_at_sample, requests);
+        let running_mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
+        let owed = self.owed_row(r, effective, in_flight, sent, running_mean);
+        self.wait_of_effective(r, effective, owed, drain)
     }
 
     /// [`normalize_costs`] and [`band_of`] over two costs, to the bit: the
@@ -428,12 +668,11 @@ impl LeastLoad {
                 self.default_throughput
             }
         };
-        Self::normalize_pair(
-            self.wait_of(r0, self.owed_of(facts, c0, r0, sends), drain(c0, s0, s1)),
-            self.wait_of(r1, self.owed_of(facts, c1, r1, sends), drain(c1, s1, s0)),
-            o0,
-            o1,
-        )
+        let prefill_mean = self.mean_prefill_tokens as f32;
+        let means = (prefill_mean, prefill_mean * DECODE_RUNNING_SHARE);
+        let w0 = self.pair_wait(facts, c0, r0, sends, drain(c0, s0, s1), means);
+        let w1 = self.pair_wait(facts, c1, r1, sends, drain(c1, s1, s0), means);
+        Self::normalize_pair(w0, w1, o0, o1)
     }
 
     /// The costs of `rows`, spread over their span, and their band: the body
@@ -455,56 +694,36 @@ impl LeastLoad {
         // waits on it. No allocation. Rows that wait for the mean rate or the
         // peer baseline are costed after the walk, once that is known.
         let mut walked = Walked::default();
+        let mut mean = None;
         if self.sent.limited() {
             let pass = self.sent.pass(facts);
             let sends = pass.rows();
             self.walk::<WHOLE>(facts, candidates, rows, out, load, &sends, &mut walked);
+            if walked.places.is_some() {
+                mean = Some(self.finish_waiting::<WHOLE>(
+                    facts, candidates, rows, kept, out, load, &sends, &walked,
+                ));
+            }
         } else {
             let pass = self.sent.reads_unlimited();
             let sends = pass.rows();
             self.walk::<WHOLE>(facts, candidates, rows, out, load, &sends, &mut walked);
-        }
-        // The mean rate a row drains at that states none or holds no
-        // report: the walk's own sum over the kept rows, in their order, or
-        // the fold over the kept rows where fewer rows were handed.
-        let mean_of = || {
-            if WHOLE {
-                walked.mean(self.default_throughput)
-            } else {
-                self.mean_rate(candidates, kept, load)
-            }
-        };
-        let mut mean = None;
-        if let Some(places) = &walked.places {
-            let drain = mean_of();
-            mean = Some(drain);
-            // The rows listed, each of which states no rate, then the
-            // rows behind the last one listed where more rows wait than
-            // the list holds: each row that waits is costed once.
-            for &at in &places[..walked.waits.min(LISTED)] {
-                let (slot, i) = (&mut out[at as usize], rows[at as usize]);
-                if let Some(r) = load(&candidates[i as usize]) {
-                    *slot = self.wait_of(r, *slot, drain);
-                }
-            }
-            if walked.waits > LISTED {
-                let behind = places[LISTED - 1] as usize + 1;
-                for (slot, &i) in out[behind..].iter_mut().zip(&rows[behind..]) {
-                    let c = &candidates[i as usize];
-                    if !Self::uses_default_rate(c.role) {
-                        if let Some(r) = load(c) {
-                            if r.live_rate == 0 {
-                                *slot = self.wait_of(r, *slot, drain);
-                            }
-                        }
-                    }
-                }
+            if walked.places.is_some() {
+                mean = Some(self.finish_waiting::<WHOLE>(
+                    facts, candidates, rows, kept, out, load, &sends, &walked,
+                ));
             }
         }
         if walked.pending > 0 {
             let fleet_has_loads = walked.pending < out.len().min(rows.len());
             let rate = if fleet_has_loads {
-                mean.unwrap_or_else(mean_of)
+                mean.unwrap_or_else(|| {
+                    if WHOLE {
+                        walked.mean(self.default_throughput)
+                    } else {
+                        self.mean_rate(candidates, kept, load)
+                    }
+                })
             } else {
                 self.default_throughput
             };

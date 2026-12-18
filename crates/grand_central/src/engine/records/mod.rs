@@ -713,12 +713,15 @@ fn report_into(
     clock: &DecisionClock,
     row: &mut Candidate,
 ) -> bool {
-    let Some((report, sampled_at)) = loads.report_or_kept(worker.url()) else {
+    let Some((report, sampled_at, local_at_sample)) =
+        loads.report_or_kept_with_baseline(worker.url())
+    else {
         return false;
     };
     let (load, sampled_at_micros) = stated_report(report, sampled_at, row.role, clock);
     row.load = Some(load);
     row.load_sampled_at_micros = sampled_at_micros;
+    row.load_local_at_sample = local_at_sample.map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
     true
 }
 

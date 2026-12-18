@@ -158,6 +158,7 @@ pub fn candidate() -> &'static [&'static str] {
             in_flight,
             load,
             load_sampled_at_micros,
+            load_local_at_sample,
             session_hit,
             session_in_flight,
             pair_class,
