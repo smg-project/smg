@@ -528,6 +528,121 @@ fn v41_reports_a_final_task_messages_header_even_when_it_carries_wo_eos() {
     }
 }
 
+/// The endings no test above reaches report as V4.1 writes them, whatever
+/// the request asks of the generation prompt: a final message that names a
+/// task other than the action task ends on that task's token, with no
+/// header and no continuation; a task output the request asks to continue
+/// is left open, after the action task's header too, and reports no
+/// header; and a latest reminder ends the prompt on its own text.
+#[test]
+fn v41_reports_a_task_token_a_continued_task_output_and_a_reminder_as_written() {
+    let tok = v41_like(&ADDED);
+    let task = |task: &str| json!({"role": "user", "content": "q", "task": task});
+    let output = json!({"role": "assistant", "content": "out"});
+    let reminded = vec![
+        json!({"role": "user", "content": "q"}),
+        json!({"role": "latest_reminder", "content": "r"}),
+    ];
+    for (messages, continue_final_message, ending, continued) in [
+        (vec![task("query")], false, "q<｜query｜>", false),
+        (
+            vec![task("action"), output.clone()],
+            true,
+            "<｜Assistant｜><think><｜action｜>out",
+            true,
+        ),
+        (vec![task("query"), output], true, "q<｜query｜>out", true),
+        (reminded, false, "<｜latest_reminder｜>r", false),
+    ] {
+        for add_generation_prompt in [true, false] {
+            let params = ChatTemplateParams {
+                add_generation_prompt,
+                continue_final_message,
+                thinking: Some(true),
+                ..Default::default()
+            };
+            let rendered = tok
+                .apply_chat_template_with_encoding(&messages, params, None)
+                .expect("the renderer renders the conversation");
+            let case = format!(
+                "{messages:?}, continue_final_message {continue_final_message}, \
+                 add_generation_prompt {add_generation_prompt}: {}",
+                rendered.text
+            );
+            assert!(rendered.text.ends_with(ending), "{case}");
+            assert_eq!(rendered.continued_final_message, continued, "{case}");
+            assert!(!rendered.generation_prompt, "{case}");
+        }
+    }
+}
+
+/// A final message with a key spelled with marks after the plain key of the
+/// same name: the encoder reads the marks away and the later key wins, so
+/// the render follows that key though the request asks to continue the
+/// message, and the flags follow the render. A `wo_eos` of `false` closes
+/// the message with EOS, the generation header after it only when the
+/// request asks for one; a `role` of `user` renders a user turn with the
+/// header after it; neither is a continuation. Only a caller that hands the
+/// tokenizer raw JSON can send these: the gateway's typed messages drop
+/// such keys.
+#[test]
+fn v41_reports_what_it_wrote_when_a_marked_key_overrides_the_plain_one() {
+    let tok = v41_like(&ADDED);
+    let system = json!({"role": "system", "content": "S"});
+    let closed = json!({
+        "role": "assistant",
+        "content": "A",
+        "wo_eos": false,
+        "wo\u{FDD0}_eos": false,
+    });
+    let user_turn = json!({"role": "assistant", "content": "A", "ro\u{FDD0}le": "user"});
+    let header = "<｜Assistant｜><think>";
+    for (last, add_generation_prompt, ending) in [
+        (
+            closed.clone(),
+            true,
+            "S<｜Assistant｜><think></think>A<｜end▁of▁sentence｜><｜Assistant｜><think>",
+        ),
+        (
+            closed,
+            false,
+            "S<｜Assistant｜><think></think>A<｜end▁of▁sentence｜>",
+        ),
+        (
+            user_turn.clone(),
+            true,
+            "S<｜User｜>A<｜Assistant｜><think>",
+        ),
+        (user_turn, false, "S<｜User｜>A<｜Assistant｜><think>"),
+    ] {
+        let messages = [system.clone(), last];
+        let params = ChatTemplateParams {
+            add_generation_prompt,
+            continue_final_message: true,
+            thinking: Some(true),
+            ..Default::default()
+        };
+        let rendered = tok
+            .apply_chat_template_with_encoding(&messages, params, None)
+            .expect("the renderer renders the conversation");
+        let case = format!(
+            "{}, add_generation_prompt {add_generation_prompt}: {}",
+            messages[1], rendered.text
+        );
+        assert!(rendered.text.ends_with(ending), "{case}");
+        assert_eq!(
+            rendered.continued_final_message,
+            rendered.text.ends_with("A"),
+            "{case}"
+        );
+        assert_eq!(
+            rendered.generation_prompt,
+            rendered.text.ends_with(header),
+            "{case}"
+        );
+    }
+}
+
 fn render(tok: &HuggingFaceTokenizer, messages: &[Value]) -> ChatTemplateOutput {
     tok.apply_chat_template_with_encoding(messages, chat_params(), None)
         .expect("the renderer renders the conversation")
