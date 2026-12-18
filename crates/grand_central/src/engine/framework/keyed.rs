@@ -43,9 +43,8 @@ pub trait PoolRows {
 }
 
 impl Engine {
-    /// Check before costly setup for [`Self::decide_keyed_among`]. The phase needs
-    /// a binding under the `single` plan that can pin or walk. A pin needs a session
-    /// key and a walk needs a ring position.
+    /// Cheap check before setup for [`Self::decide_keyed_among`]: the phase needs a `single`
+    /// plan binding that can pin (a session key) or walk (a ring position).
     #[inline]
     pub(crate) fn may_key(&self, facts: &RequestFacts<'_>) -> bool {
         self.keyed[slot(facts.phase)]
@@ -123,8 +122,8 @@ impl Engine {
         if binding.plan != Plan::Single {
             return None;
         }
-        // The full decision rejects a wrong-length column. Keep this test after
-        // binding resolution to avoid folding it into the phase check on every request.
+        // The full decision rejects a wrong-length column. Tested after binding resolution
+        // so the phase check stays cheap.
         if !facts.affinity.is_empty() {
             return None;
         }
@@ -192,10 +191,10 @@ impl Engine {
         self.follow_pin(index, rule, facts, rows, cx)
     }
 
-    /// While any row passes all filters, no soft filter steps aside, so pin order
-    /// gives the same first surviving pin as the full pass. Read pins once under one
-    /// lock and release it before filtering. This can renew an unexpired pinned key
-    /// even if filters leave no survivors. The full pass renews only after a row survives.
+    /// While any row passes all filters, no soft filter steps aside, so pin order gives the
+    /// full pass's first surviving pin. Pins are read under one lock, released before
+    /// filtering. This can renew an unexpired key although no row survives; the full pass
+    /// renews only after one does.
     fn follow_pin<R: PoolRows>(
         &self,
         index: u16,
@@ -228,10 +227,10 @@ impl Engine {
         }))
     }
 
-    /// The scorer bounds the walk (at most 11 rows for the stock ring). With `kept`,
-    /// filter with the overload veto lifted. Any surviving row that passes the original
-    /// veto proves the pool had a candidate without the lift, so the pick needs no mark.
-    /// Without that evidence, defer to the full pass to decide whether to mark the pick.
+    /// The scorer bounds the walk (at most 11 rows for the stock ring). With `kept`, filter
+    /// with the overload veto lifted. A surviving row that also passes the original veto
+    /// proves a candidate existed without the lift, so the pick needs no mark; otherwise
+    /// defer to the full pass to decide whether to mark it.
     fn walk_ring<R: PoolRows, const FIRST: bool>(
         &self,
         (index, profile): (u16, &Profile),
@@ -284,9 +283,9 @@ impl Engine {
         let place_of = |id| rows.place_of(id);
         let most = if FIRST { 1 } else { MAX_TARGETS };
         let handed = stage.own_by_place_most(facts, rows.len(), most, &place_of, &mut keep);
-        // For `FIRST` the plain ring that keeps a key stops at one target. Probe the
-        // pool in wrapping order for the veto alone, without a second walk. Count each
-        // neighbour once here, including refusals and places the walk already rejected.
+        // Under `FIRST` a plain ring that keeps a key stops at one target. Probe neighbours in
+        // wrapping order for the veto alone, with no second walk. Count each once, including
+        // refusals and places the walk already rejected.
         if FIRST && kept && handed == 1 && !stands.get() {
             let (len, first) = (rows.len() as u32, first_place.get());
             for step in 1..len.min(BESIDE + 1) {
