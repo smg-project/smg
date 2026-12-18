@@ -1621,11 +1621,11 @@ fn a_deepseek_v4_prompt_under_none_or_a_named_choice_drops_the_other_tools() {
 
 /// A DeepSeek V4.1 JSON request under `tool_choice: none`, thinking on by
 /// default, sending `[system "", system "S", developer "D", assistant "A",
-/// user "json"]`: the profile drops the empty system message, so `S` opens
-/// the conversation and carries the response format, and the thinking drop
-/// takes `D` before the last user turn, so `A` follows `S`. The encoder opens
-/// `A` with the assistant header DeepSeek's API writes there, after that
-/// preprocessing; before, it wrote none and the prompt read
+/// user "json"]`: the encoder drops the empty system message first, so `S`
+/// opens the conversation and carries the response format, and the thinking
+/// drop takes `D` before the last user turn, so `A` follows `S`. The encoder
+/// opens `A` with the assistant header DeepSeek's API writes there, after
+/// that preprocessing; before, it wrote none and the prompt read
 /// `{"type": "json_object"}A`. This is the prompt DeepSeek's API renders for
 /// the request without `D` (deepseek-recipe 0.2.3, its own conversion and
 /// encoder, 2026-12-17). With `D` the API also writes `<｜System｜>D` before
