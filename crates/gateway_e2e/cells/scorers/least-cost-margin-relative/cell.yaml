@@ -1,5 +1,9 @@
 shows: Under least-cost with a relative margin of 0.5, or a bare margin of 2, workers queueing 4 and 5 tie and share the requests, and one queueing 7 takes none.
 
+not_under:
+  - file: not-under-no-margin.yaml
+    why: Without margins, a takes every probe of both sends.
+
 gateway:
   # One runtime thread: no scrape or pick runs between the engine's restating
   # of the load limit and its storing of the loads that placement reads.
