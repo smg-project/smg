@@ -443,18 +443,16 @@ impl Drop for InFlightLoad<'_> {
     }
 }
 
-/// Config-resolution policy recorded during tokenizer registration for a
-/// tokenizer UUID, distinguishing an explicit factory decision from an
-/// unregistered entry.
+/// Config-resolution policy recorded during tokenizer registration for a tokenizer UUID,
+/// distinguishing an explicit factory decision from an unregistered entry.
 #[derive(Debug, Clone)]
 enum RegisteredConfigSource {
-    /// Resolve `config.json` and optional processor configs from this pinned
-    /// Hub commit and subdirectory (`""` for the repository root).
+    /// Resolve `config.json` and optional processor configs from this pinned Hub commit and
+    /// subdirectory (`""` for the repository root).
     PinnedHub { revision: String, subdir: String },
-    /// Registration reported `ModelConfigSource::ConfigJson` (a local
-    /// `config.json`, which wins over a `tekken.json` beside it),
-    /// `ModelConfigSource::None`, or a worker bundle without a preloaded
-    /// multimodal config: resolve `config.json` only and never derive from a
+    /// Registration reported `ModelConfigSource::ConfigJson` (a local `config.json`, which wins
+    /// over a `tekken.json` beside it), `ModelConfigSource::None`, or a worker bundle without a
+    /// preloaded multimodal config: resolve `config.json` only and never derive from a
     /// `tekken.json`.
     ConfigJsonOnly,
 }
@@ -529,10 +527,10 @@ impl MultimodalConfigRegistry {
         );
     }
 
-    /// Record that `tokenizer_id` must resolve `config.json` only during lazy
-    /// loading and never derive multimodal settings from a `tekken.json` (used
-    /// when registration resolved `config.json`, a non-Tekken tokenizer, or a
-    /// worker bundle without a preloaded multimodal config).
+    /// Record that `tokenizer_id` must resolve `config.json` only during lazy loading and never
+    /// derive multimodal settings from a `tekken.json` (used when registration resolved
+    /// `config.json`, a non-Tekken tokenizer, or a worker bundle without a preloaded multimodal
+    /// config).
     pub(crate) fn register_config_json_only(&self, tokenizer_id: String) {
         self.config_sources
             .insert(tokenizer_id, RegisteredConfigSource::ConfigJsonOnly);
@@ -674,10 +672,10 @@ impl MultimodalConfigRegistry {
     }
 }
 
-/// Mistral3/Pixtral from `tekken.json`'s `image` (or legacy `multimodal`)
-/// block, else a config no media spec matches (a text-only checkpoint, refused
-/// like a text-only `config.json` and cached so subsequent image requests do
-/// not re-resolve or re-parse `tekken.json`).
+/// Build a Mistral3/Pixtral config from `tekken.json`'s `image` (or legacy `multimodal`) block,
+/// else a config no media spec matches (a text-only checkpoint, refused like a text-only
+/// `config.json` and cached so subsequent image requests do not re-resolve or re-parse
+/// `tekken.json`).
 pub(crate) fn multimodal_config_from_tekken(path: &Path) -> Result<MultimodalModelConfig> {
     Ok(
         match llm_multimodal::mistral3_config_from_tekken_file(path)? {
@@ -693,10 +691,9 @@ pub(crate) fn multimodal_config_from_tekken(path: &Path) -> Result<MultimodalMod
     )
 }
 
-/// Load multimodal model configuration from `base_dir`: `config.json` with
-/// optional preprocessor configs, or — when `allow_tekken_fallback` is true,
-/// `config.json` is absent, and `tekken.json` is present — a Mistral3/Pixtral
-/// configuration derived from `tekken.json`.
+/// Load multimodal model configuration from `base_dir`: `config.json` with optional preprocessor
+/// configs, or — when `allow_tekken_fallback` is true, `config.json` is absent, and `tekken.json`
+/// is present — a Mistral3/Pixtral configuration derived from `tekken.json`.
 fn load_multimodal_config_from_dir(
     base_dir: &Path,
     allow_tekken_fallback: bool,
@@ -728,10 +725,10 @@ fn load_multimodal_config_from_dir(
             })
         })?;
 
-    // preprocessor_config.json is optional — each vision processor supplies
-    // its own model-specific defaults, so missing/unparsable files fall
-    // back to `PreProcessorConfig::default()`. This matches the bundle
-    // preload path in `try_load_multimodal_config`.
+    // preprocessor_config.json is optional: each vision processor supplies its own
+    // model-specific defaults, so a missing or unparsable file falls back to
+    // `PreProcessorConfig::default()`, as the bundle preload path in
+    // `try_load_multimodal_config` does.
     let preprocessor_config = load_image_preprocessor_config(base_dir).unwrap_or_else(|| {
         debug!(
             path = %base_dir.display(),
