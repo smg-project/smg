@@ -224,7 +224,11 @@ pub(super) enum IncomingBlocks {
     Kept,
 }
 
-/// Whether [`merge_tool_messages`] would merge turns or change any user turn's blocks or fields.
+/// Whether [`merge_tool_messages`] could change the rendered prompt: a `tool` turn, a user
+/// turn after a user whose `task` is absent or null, or (under [`IncomingBlocks::Rebuilt`])
+/// a user turn with a key the rebuild drops. A lone user turn still gains `content_blocks`
+/// (and clears `content`) when merged, rendering identically only because `render_user` and
+/// `holds_tool_results_alone` treat missing or non-array `content_blocks` as that single block.
 pub(super) fn merge_tool_messages_would_change(
     messages: &[Value],
     incoming: IncomingBlocks,
