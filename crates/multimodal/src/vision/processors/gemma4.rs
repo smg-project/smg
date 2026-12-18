@@ -1949,4 +1949,132 @@ mod tests {
             check(&batch, "random");
         }
     }
+
+    /// Reusing a dirty thread-local `f32` buffer across 4->2, 2->2, and 2->4 clips matches fresh
+    /// threads in shape and bytes (including zero padding) with pointer-pinned reuse.
+    #[test]
+    fn pooled_f32_scratch_reuse_matches_fresh_thread_across_frame_counts() {
+        const POISON_BITS: u32 = 0xA5A5_A5A5;
+
+        let clip = VideoClipOptions::sampled_at(2.0);
+        // 48x48 resizes to 384x384 (576 patches of 630), leaving 54 zero-padding patches/frame.
+        let raw: Vec<u8> = (0..48 * 48 * 3)
+            .map(|i| ((i * 19 + 7) % 251) as u8)
+            .collect();
+        let fresh_run = |n: usize| -> (Vec<usize>, Vec<u8>) {
+            let raw_c = raw.clone();
+            std::thread::spawn(move || {
+                let proc = Gemma4Processor::from_config_for(&video_config(), Modality::Video)
+                    .expect("video processor");
+                let frame = RgbFrameRef {
+                    width: 48,
+                    height: 48,
+                    data: &raw_c,
+                };
+                let frames = vec![frame; n];
+                let out = proc.preprocess_video_rgb(&frames, &clip).expect("fresh");
+                let shape = out.encoder_input.shape().to_vec();
+                let bytes = out.encoder_input.write_as(EncoderDtype::Float32);
+                (shape, bytes)
+            })
+            .join()
+            .expect("fresh thread")
+        };
+        let (shape2, gold2) = fresh_run(2);
+        let (shape4, gold4) = fresh_run(4);
+        assert_eq!(shape2, vec![2, 630, 768]);
+        assert_eq!(shape4, vec![4, 630, 768]);
+
+        let raw_t = raw;
+        std::thread::spawn(move || {
+            let proc = Gemma4Processor::from_config_for(&video_config(), Modality::Video)
+                .expect("video processor");
+            let frame = RgbFrameRef {
+                width: 48,
+                height: 48,
+                data: &raw_t,
+            };
+            let check_and_poison = |mut out: PreprocessedEncoderInputs,
+                                    want_shape: &[usize],
+                                    want_bytes: &[u8],
+                                    expect_ptr: Option<*const f32>,
+                                    label: &str|
+             -> *const f32 {
+                assert_eq!(out.encoder_input.shape(), want_shape, "{label} shape");
+                let got_bytes = out.encoder_input.write_as(EncoderDtype::Float32);
+                assert_eq!(got_bytes, want_bytes, "{label} bytes");
+                let ptr = match &mut out.encoder_input {
+                    EncoderInput::F32(arr) => {
+                        let ptr = arr.as_ptr();
+                        if let Some(prev) = expect_ptr {
+                            assert_eq!(ptr, prev, "{label} must reuse pooled f32 buffer");
+                        }
+                        let slice = arr.as_slice().expect("contiguous");
+                        assert!(
+                            !slice.iter().any(|v| v.to_bits() == POISON_BITS),
+                            "{label} stale poison"
+                        );
+                        for frame_band in arr.outer_iter() {
+                            let band = frame_band.as_slice().expect("contiguous");
+                            assert!(
+                                band[576 * 768..].iter().all(|v| v.to_bits() == 0),
+                                "{label} padding must be zero"
+                            );
+                        }
+                        arr.fill(f32::from_bits(POISON_BITS));
+                        ptr
+                    }
+                    _ => panic!("{label}: expected F32"),
+                };
+                drop(
+                    out.encoder_input
+                        .into_bytes_as(EncoderDtype::Float32)
+                        .expect("return to F32_LOCAL"),
+                );
+                ptr
+            };
+
+            // 4 -> 2 (shrink: pins `values.truncate(elements)`).
+            let out4 = proc
+                .preprocess_video_rgb(&[frame; 4], &clip)
+                .expect("initial 4-frame");
+            let ptr4 = check_and_poison(out4, &shape4, &gold4, None, "init_4");
+
+            let out2 = proc
+                .preprocess_video_rgb(&[frame; 2], &clip)
+                .expect("shrink 4->2");
+            let ptr2 = check_and_poison(out2, &shape2, &gold2, Some(ptr4), "shrink_4_to_2");
+
+            // 2 -> 2 (equal size into dirty 0xA5 buffer).
+            let out2_eq = proc
+                .preprocess_video_rgb(&[frame; 2], &clip)
+                .expect("equal 2->2");
+            let ptr2_eq = check_and_poison(out2_eq, &shape2, &gold2, Some(ptr2), "equal_2_to_2");
+
+            // 2 -> 4 (grow len back within kept 4-frame capacity: pins `values.resize`).
+            let out4_grow = proc
+                .preprocess_video_rgb(&[frame; 4], &clip)
+                .expect("grow 2->4");
+            let _ = check_and_poison(out4_grow, &shape4, &gold4, Some(ptr2_eq), "grow_2_to_4");
+
+            // Over-cap reservation must use `elements` and fail ahead of preflight.
+            let huge_cfg = PreProcessorConfig::from_json(
+                r#"{"patch_size":1000000,"pooling_kernel_size":1,"max_soft_tokens":70,"video_processor_type":"Gemma4VideoProcessor"}"#,
+            )
+            .expect("huge cfg");
+            let huge_proc =
+                Gemma4Processor::from_config_for(&huge_cfg, Modality::Video).expect("huge proc");
+            let bad = RgbFrameRef {
+                width: 64,
+                height: 64,
+                data: &[],
+            };
+            assert!(matches!(
+                huge_proc.preprocess_video_rgb(&[bad], &clip),
+                Err(TransformError::ReserveRefused(_))
+            ));
+        })
+        .join()
+        .expect("reuse thread");
+    }
 }
