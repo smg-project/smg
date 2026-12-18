@@ -479,6 +479,7 @@ impl ClipResize {
 
 /// `raw`, a `source` (width, height) frame, resized to `content` (height,
 /// width) by the one-off kernel of `filter`.
+#[inline(always)]
 fn resize_one_off(
     raw: &[u8],
     (source_w, source_h): (u32, u32),
@@ -679,34 +680,31 @@ fn encode<const IS_VIDEO: bool, F: RgbSource>(
                         }
                         let (red, rest) = patch.split_at_mut(channel);
                         let (green, blue) = rest.split_at_mut(channel);
-                        if full && (short_rows || whole_rows) {
+                        if full && short_rows {
                             let first = (top * content_w + left) * 3;
                             for (temporal, raw) in prepared.iter().enumerate() {
                                 let at = temporal * plane;
-                                let (r, g, b) = (
+                                splitter.split_rows_short(
+                                    &raw[first..],
+                                    content_w,
                                     &mut red[at..at + plane],
                                     &mut green[at..at + plane],
                                     &mut blue[at..at + plane],
+                                    params.patch,
                                 );
-                                if short_rows {
-                                    splitter.split_rows_short(
-                                        &raw[first..],
-                                        content_w,
-                                        r,
-                                        g,
-                                        b,
-                                        params.patch,
-                                    );
-                                } else {
-                                    splitter.split_rows(
-                                        &raw[first..],
-                                        content_w,
-                                        r,
-                                        g,
-                                        b,
-                                        params.patch,
-                                    );
-                                }
+                            }
+                        } else if full && whole_rows {
+                            let first = (top * content_w + left) * 3;
+                            for (temporal, raw) in prepared.iter().enumerate() {
+                                let at = temporal * plane;
+                                splitter.split_rows(
+                                    &raw[first..],
+                                    content_w,
+                                    &mut red[at..at + plane],
+                                    &mut green[at..at + plane],
+                                    &mut blue[at..at + plane],
+                                    params.patch,
+                                );
                             }
                         } else {
                             for (temporal, raw) in prepared.iter().enumerate() {
