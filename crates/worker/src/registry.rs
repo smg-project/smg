@@ -9,11 +9,11 @@
 #[cfg(any(test, feature = "test-util"))]
 use std::sync::mpsc as test_mpsc;
 use std::{
-    collections::{hash_map::Entry as HashMapEntry, BTreeSet, HashSet},
+    collections::{btree_map, hash_map::Entry as HashMapEntry, BTreeMap, BTreeSet, HashSet},
     num::NonZeroUsize,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc,
+        Arc, Weak,
     },
     thread::{current, ThreadId},
 };
@@ -40,7 +40,7 @@ use crate::{
     model_card::ModelCard,
     registry::event::{WorkerEvent, WorkerSignal},
     settings::RetryConfig,
-    worker::WorkerStatus,
+    worker::{WorkerGroupKey, WorkerStatus},
     UNKNOWN_MODEL_ID,
 };
 
@@ -183,27 +183,6 @@ struct ModelRetry {
     derived: bool,
 }
 
-/// One model's published generation and widest nonzero worker-declared KV block size.
-#[derive(Debug)]
-struct ModelEntry<G> {
-    generation: Arc<G>,
-    kv_block_size: Option<u32>,
-}
-
-impl<G: Generation> ModelEntry<G> {
-    fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
-        self.generation.members()
-    }
-}
-
-fn model_kv_block_size(workers: &[Arc<dyn Worker>]) -> Option<u32> {
-    workers
-        .iter()
-        .filter_map(|w| w.metadata().spec.kv_block_size.filter(|&s| s > 0))
-        .map(|s| u32::try_from(s).unwrap_or(u32::MAX))
-        .max()
-}
-
 /// Model index using immutable snapshots for lock-free reads.
 /// Updates create new snapshots (copy-on-write semantics), each with its
 /// host's value of the generation ([`Generation`]).
@@ -215,7 +194,7 @@ fn model_kv_block_size(workers: &[Arc<dyn Worker>]) -> Option<u32> {
 /// SipHash-1-3 over a 20-40 byte key was 0.7-1.5 % of a request's user
 /// instructions with the map lookups on top. The kv index hashes its tenant
 /// and node maps the same way.
-type ModelIndex<G> = Arc<DashMap<String, ModelEntry<G>, FxBuildHasher>>;
+type ModelIndex<G> = Arc<DashMap<String, Arc<G>, FxBuildHasher>>;
 
 /// Shards of the maps that hold one entry a model: the model index, which
 /// [`WorkerRegistry::get_models`] iterates on request paths, on any host,
@@ -245,6 +224,70 @@ type ModelAliasIndex = Arc<DashMap<String, Arc<str>, FxBuildHasher>>;
 
 /// Per model, the members that entered as imports from a peer.
 type ModelImports = Arc<DashMap<String, Vec<Arc<dyn Worker>>, FxBuildHasher>>;
+
+/// O(1) member count and minimum interval override for one canonical load group.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "read by WorkerMonitor in the follow-up")
+)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct WorkerGroupSummary {
+    pub(crate) member_count: usize,
+    pub(crate) min_load_monitor_interval_secs: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+struct GroupSummaryEntry {
+    member_count: usize,
+    min_override_secs: Option<u64>,
+    override_counts: BTreeMap<u64, usize>,
+}
+
+impl GroupSummaryEntry {
+    fn add(&mut self, override_secs: Option<u64>) {
+        self.member_count += 1;
+        if let Some(secs) = override_secs {
+            *self.override_counts.entry(secs).or_insert(0) += 1;
+            self.min_override_secs = Some(
+                self.min_override_secs
+                    .map_or(secs, |current| current.min(secs)),
+            );
+        }
+    }
+
+    fn remove(&mut self, override_secs: Option<u64>, count: usize) -> bool {
+        debug_assert!(self.member_count >= count);
+        self.member_count = self.member_count.saturating_sub(count);
+        if let Some(secs) = override_secs {
+            if let btree_map::Entry::Occupied(mut entry) = self.override_counts.entry(secs) {
+                *entry.get_mut() = entry.get().saturating_sub(count);
+                if *entry.get() == 0 {
+                    entry.remove();
+                    if self.min_override_secs == Some(secs) {
+                        self.min_override_secs = self.override_counts.keys().next().copied();
+                    }
+                }
+            }
+        }
+        self.member_count == 0
+    }
+
+    fn summary(&self) -> WorkerGroupSummary {
+        WorkerGroupSummary {
+            member_count: self.member_count,
+            min_load_monitor_interval_secs: self.min_override_secs,
+        }
+    }
+}
+
+type ModelGroupSummaries =
+    DashMap<String, FxHashMap<(WorkerType, ConnectionMode), GroupSummaryEntry>, FxBuildHasher>;
+
+type WorkerIndexedModels = DashMap<usize, (Weak<dyn Worker>, FxHashSet<String>), FxBuildHasher>;
+
+fn same_worker_weak(weak: &Weak<dyn Worker>, worker: &Arc<dyn Worker>) -> bool {
+    weak.strong_count() > 0 && std::ptr::addr_eq(weak.as_ptr(), Arc::as_ptr(worker))
+}
 
 /// The read a conditional removal makes of the worker as it stands, under its
 /// lock ([`WorkerRegistry::remove_if`]).
@@ -321,12 +364,17 @@ pub struct WorkerRegistry<G> {
     /// Uses `Arc<[T]>` instead of `Arc<RwLock<Vec<T>>>` for lock-free reads.
     model_index: ModelIndex<G>,
 
+    /// Per-model load-group member counts and interval-override summaries,
+    /// updated under the matching `model_index` shard guard.
+    model_group_summaries: ModelGroupSummaries,
+
+    /// Canonical model IDs currently indexing each live handle, updated under
+    /// the matching `model_index` shard guard.
+    worker_indexed_models: WorkerIndexedModels,
+
     /// The keys of the model index that hold a worker
     /// ([`Self::indexed_model_count`]), moved under the entry's shard lock.
     indexed_models: AtomicUsize,
-    /// Entries of `model_index` carrying a nonzero worker-declared `kv_block_size`
-    /// ([`Self::model_kv_block_size`]): a read that finds none asks no map.
-    models_with_kv_block_size: AtomicUsize,
     /// The models the published fleet shows, and those of the workers a
     /// batch holds back from it ([`Self::model_count`]): raised as such a
     /// worker enters, set with each published fleet.
@@ -479,8 +527,15 @@ impl<G: Generation> WorkerRegistry<G> {
                 FxBuildHasher,
                 MODEL_MAP_SHARDS,
             )),
+            model_group_summaries: DashMap::with_hasher_and_shard_amount(
+                FxBuildHasher,
+                capped_shards,
+            ),
+            worker_indexed_models: DashMap::with_hasher_and_shard_amount(
+                FxBuildHasher,
+                capped_shards,
+            ),
             indexed_models: AtomicUsize::new(0),
-            models_with_kv_block_size: AtomicUsize::new(0),
             fleet_models: AtomicUsize::new(0),
             unpublished_body_edit: AtomicBool::new(false),
             global_routing_update: parking_lot::Mutex::default(),
@@ -771,7 +826,7 @@ impl<G: Generation> WorkerRegistry<G> {
         let snapshot = self
             .model_index
             .get(model_id)
-            .map(|workers| Arc::clone(&workers.generation));
+            .map(|workers| Arc::clone(workers.value()));
         if snapshot.is_some() {
             return snapshot;
         }
@@ -782,46 +837,8 @@ impl<G: Generation> WorkerRegistry<G> {
         canonical_id.and_then(|canonical_id| {
             self.model_index
                 .get(canonical_id.as_ref())
-                .map(|workers| Arc::clone(&workers.generation))
+                .map(|workers| Arc::clone(workers.value()))
         })
-    }
-
-    /// Widest nonzero `spec.kv_block_size` declared by current workers of `model_id` (alias-aware).
-    pub fn model_kv_block_size(&self, model_id: &str) -> Option<u32> {
-        if self.models_with_kv_block_size.load(Ordering::Acquire) == 0 {
-            return None;
-        }
-        let key = if model_id.is_empty() {
-            UNKNOWN_MODEL_ID
-        } else {
-            model_id
-        };
-        if let Some(entry) = self.model_index.get(key) {
-            return entry.kv_block_size;
-        }
-        let canonical = Arc::clone(self.model_alias_index.get(key)?.value());
-        self.model_index.get(canonical.as_ref())?.kv_block_size
-    }
-
-    fn replace_model_entry(
-        &self,
-        entry: &mut ModelEntry<G>,
-        workers: Vec<Arc<dyn Worker>>,
-    ) -> Arc<G> {
-        let kv_block_size = model_kv_block_size(&workers);
-        let next = Arc::new(G::of(Arc::from(workers.into_boxed_slice())));
-        let had = entry.kv_block_size.is_some();
-        entry.kv_block_size = kv_block_size;
-        if had != kv_block_size.is_some() {
-            if kv_block_size.is_some() {
-                self.models_with_kv_block_size
-                    .fetch_add(1, Ordering::Release);
-            } else {
-                self.models_with_kv_block_size
-                    .fetch_sub(1, Ordering::Release);
-            }
-        }
-        std::mem::replace(&mut entry.generation, next)
     }
 
     /// One generation for a model, with the wildcard model mapping to the
@@ -1206,6 +1223,77 @@ impl<G: Generation> WorkerRegistry<G> {
     /// [`Self::get_models`] lists them, without locking the index.
     pub fn indexed_model_count(&self) -> usize {
         self.indexed_models.load(Ordering::Relaxed)
+    }
+
+    /// O(1) member count and minimum interval override for `key`.
+    ///
+    /// Matches canonical model IDs only (does not consult `model_alias_index`).
+    /// Emits no events.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by WorkerMonitor in the follow-up")
+    )]
+    pub(crate) fn load_group_summary(&self, key: &WorkerGroupKey) -> WorkerGroupSummary {
+        self.model_group_summaries
+            .get(&key.model_id)
+            .and_then(|groups| {
+                groups
+                    .get(&(key.worker_type, key.connection_mode))
+                    .map(GroupSummaryEntry::summary)
+            })
+            .unwrap_or_default()
+    }
+
+    /// All non-empty canonical load groups currently tracked in the model index.
+    ///
+    /// Reads per-shard summary entries without scanning worker lists. Emits no events.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by WorkerMonitor in the follow-up")
+    )]
+    pub(crate) fn load_group_keys(&self) -> Vec<WorkerGroupKey> {
+        let mut keys = Vec::new();
+        for entry in &self.model_group_summaries {
+            let model_id = entry.key();
+            for (&(worker_type, connection_mode), summary) in entry.value() {
+                if summary.member_count > 0 {
+                    keys.push(WorkerGroupKey {
+                        model_id: model_id.clone(),
+                        worker_type,
+                        connection_mode,
+                    });
+                }
+            }
+        }
+        keys
+    }
+
+    /// Canonical load groups whose `model_index` entries currently hold `worker`.
+    ///
+    /// Reads the index as registration wrote it (unaffected by [`Self::refresh_models`])
+    /// and returns empty once `worker` has been unlinked. Emits no events.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by WorkerMonitor in the follow-up")
+    )]
+    pub(crate) fn indexed_group_keys(&self, worker: &Arc<dyn Worker>) -> Vec<WorkerGroupKey> {
+        let Some(entry) = self.worker_indexed_models.get(&Arc::as_ptr(worker).addr()) else {
+            return Vec::new();
+        };
+        let (stored, models) = entry.value();
+        if !same_worker_weak(stored, worker) {
+            return Vec::new();
+        }
+        let worker_type = *worker.worker_type();
+        let connection_mode = *worker.connection_mode();
+        models
+            .iter()
+            .map(|model_id| WorkerGroupKey {
+                model_id: model_id.clone(),
+                worker_type,
+                connection_mode,
+            })
+            .collect()
     }
 
     /// Returns `true` for the model IDs listed by [`Self::get_models`]
@@ -2397,9 +2485,9 @@ impl<G: Generation> WorkerRegistry<G> {
     /// One model's snapshot published again over the list it holds. Answers
     /// the snapshot it replaced, for its caller to drop behind the shard
     /// guard.
-    fn published_again(entry: &mut ModelEntry<G>) -> Arc<G> {
+    fn published_again(entry: &mut Arc<G>) -> Arc<G> {
         let members = Arc::clone(entry.members());
-        std::mem::replace(&mut entry.generation, Arc::new(G::of(members)))
+        std::mem::replace(entry, Arc::new(G::of(members)))
     }
 
     /// The models whose index entry holds `worker`, by its handle.
@@ -2937,20 +3025,25 @@ impl<G: Generation> WorkerRegistry<G> {
         self.model_index
             .entry(model_id.to_string())
             .and_modify(|existing| {
-                let mut new_workers: Vec<Arc<dyn Worker>> = existing
-                    .members()
-                    .iter()
-                    .filter(|w| w.url() != worker.url())
-                    .cloned()
-                    .collect();
+                let mut evicted = Vec::new();
+                let mut new_workers = Vec::with_capacity(existing.members().len() + 1);
+                for member in existing.members().iter() {
+                    if member.url() == worker.url() {
+                        evicted.push(member);
+                    } else {
+                        new_workers.push(Arc::clone(member));
+                    }
+                }
                 new_workers.push(worker.clone());
                 self.settle_model_retry(model_id, &new_workers, Some((&worker, origin)));
+                let next = Arc::new(G::of(Arc::from(new_workers.into_boxed_slice())));
+                self.record_group_index_add(model_id, &worker, &evicted);
                 // An entry a removal emptied and has not evicted yet takes
                 // its first worker again.
                 if existing.members().is_empty() {
                     self.indexed_models.fetch_add(1, Ordering::Relaxed);
                 }
-                previous = Some(self.replace_model_entry(existing, new_workers));
+                previous = Some(std::mem::replace(existing, next));
             })
             .or_insert_with(|| {
                 self.settle_model_retry(
@@ -2958,19 +3051,103 @@ impl<G: Generation> WorkerRegistry<G> {
                     std::slice::from_ref(&worker),
                     Some((&worker, origin)),
                 );
-                let kv_block_size = model_kv_block_size(std::slice::from_ref(&worker));
-                let first = ModelEntry {
-                    generation: Arc::new(G::of(Arc::from(vec![worker].into_boxed_slice()))),
-                    kv_block_size,
-                };
+                let first = Arc::new(G::of(Arc::from(
+                    vec![Arc::clone(&worker)].into_boxed_slice(),
+                )));
+                self.record_group_index_add(model_id, &worker, &[]);
                 self.indexed_models.fetch_add(1, Ordering::Relaxed);
-                if kv_block_size.is_some() {
-                    self.models_with_kv_block_size
-                        .fetch_add(1, Ordering::Release);
-                }
                 first
             });
         drop(previous);
+    }
+
+    fn record_group_index_add(
+        &self,
+        model_id: &str,
+        added: &Arc<dyn Worker>,
+        evicted: &[&Arc<dyn Worker>],
+    ) {
+        let added_group = (*added.worker_type(), *added.connection_mode());
+        let added_override = added.metadata().spec.load_monitor_interval_secs;
+        {
+            let mut groups = self
+                .model_group_summaries
+                .entry(model_id.to_string())
+                .or_default();
+            groups.entry(added_group).or_default().add(added_override);
+            for old in evicted {
+                let old_group = (*old.worker_type(), *old.connection_mode());
+                let old_override = old.metadata().spec.load_monitor_interval_secs;
+                if let Some(entry) = groups.get_mut(&old_group) {
+                    if entry.remove(old_override, 1) {
+                        groups.remove(&old_group);
+                    }
+                }
+            }
+        }
+        for old in evicted {
+            if !Arc::ptr_eq(old, added) {
+                self.untrack_worker_indexed_model(old, model_id);
+            }
+        }
+        self.track_worker_indexed_model(added, model_id);
+    }
+
+    fn record_group_index_remove(&self, model_id: &str, worker: &Arc<dyn Worker>, count: usize) {
+        let group = (*worker.worker_type(), *worker.connection_mode());
+        let override_secs = worker.metadata().spec.load_monitor_interval_secs;
+        let mut remove_model = false;
+        if let Some(mut groups) = self.model_group_summaries.get_mut(model_id) {
+            if let Some(entry) = groups.get_mut(&group) {
+                if entry.remove(override_secs, count) {
+                    groups.remove(&group);
+                }
+            }
+            remove_model = groups.is_empty();
+        }
+        if remove_model {
+            self.model_group_summaries
+                .remove_if(model_id, |_, groups| groups.is_empty());
+        }
+        self.untrack_worker_indexed_model(worker, model_id);
+    }
+
+    fn track_worker_indexed_model(&self, worker: &Arc<dyn Worker>, model_id: &str) {
+        let ptr = Arc::as_ptr(worker).addr();
+        self.worker_indexed_models
+            .entry(ptr)
+            .and_modify(|(stored, models)| {
+                if same_worker_weak(stored, worker) {
+                    models.insert(model_id.to_string());
+                } else {
+                    *stored = Arc::downgrade(worker);
+                    models.clear();
+                    models.insert(model_id.to_string());
+                }
+            })
+            .or_insert_with(|| {
+                let mut models = FxHashSet::default();
+                models.insert(model_id.to_string());
+                (Arc::downgrade(worker), models)
+            });
+    }
+
+    fn untrack_worker_indexed_model(&self, worker: &Arc<dyn Worker>, model_id: &str) {
+        let ptr = Arc::as_ptr(worker).addr();
+        let mut empty = false;
+        if let Some(mut entry) = self.worker_indexed_models.get_mut(&ptr) {
+            let (stored, models) = entry.value_mut();
+            if same_worker_weak(stored, worker) {
+                models.remove(model_id);
+                empty = models.is_empty();
+            }
+        }
+        if empty {
+            self.worker_indexed_models
+                .remove_if(&ptr, |_, (stored, models)| {
+                    same_worker_weak(stored, worker) && models.is_empty()
+                });
+        }
     }
 
     /// Group synchronous writes on this thread, so a pass that adds or
@@ -3078,27 +3255,38 @@ impl<G: Generation> WorkerRegistry<G> {
         let mut previous = None;
 
         if let Some(mut entry) = self.model_index.get_mut(model_id) {
+            let mut removed_count = 0usize;
             let new_workers: Vec<Arc<dyn Worker>> = entry
                 .members()
                 .iter()
-                .filter(|w| !Arc::ptr_eq(w, worker))
+                .filter(|w| {
+                    if Arc::ptr_eq(w, worker) {
+                        removed_count += 1;
+                        false
+                    } else {
+                        true
+                    }
+                })
                 .cloned()
                 .collect();
             // Inside the entry's guard, as in add_worker_to_model_index.
             self.settle_model_retry(model_id, &new_workers, None);
 
-            if new_workers.is_empty() {
-                let emptied = self.replace_model_entry(&mut entry, Vec::new());
+            let is_empty = new_workers.is_empty();
+            let next = Arc::new(G::of(Arc::from(new_workers.into_boxed_slice())));
+            if removed_count > 0 {
+                self.record_group_index_remove(model_id, worker, removed_count);
+            }
+            let replaced = std::mem::replace(&mut *entry, next);
+            if is_empty {
                 // The entry lost its last worker here, unless another
                 // removal emptied it already.
-                if !emptied.members().is_empty() {
+                if !replaced.members().is_empty() {
                     self.indexed_models.fetch_sub(1, Ordering::Relaxed);
                 }
-                previous = Some(emptied);
                 should_remove_entry = true;
-            } else {
-                previous = Some(self.replace_model_entry(&mut entry, new_workers));
             }
+            previous = Some(replaced);
         }
         drop(previous);
 

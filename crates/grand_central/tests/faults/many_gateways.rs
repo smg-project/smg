@@ -25,8 +25,7 @@ const WARM: Duration = Duration::from_secs(5);
 /// A run's controller pair, gateway starts, load drains and stops, with
 /// room for a loaded machine.
 const STARTS_AND_STOPS: Duration = Duration::from_secs(25);
-/// Every count runs the same loads, dealt round its gateways, so that only
-/// the gateways differ; each sends at a sixteenth of the rate.
+/// Every count runs the same loads, dealt round its gateways, so that only the gateways differ.
 const LOADS: usize = 16;
 /// Linux counts a process's CPU time in ticks of 1/100 s on x86 and Arm.
 const TICK_NANOS: u64 = 10_000_000;
@@ -195,9 +194,8 @@ fn results(runs: &[Run]) {
     .expect("stdout");
 }
 
-/// Starts the fleet, then measures each count of gateways in turn, as
-/// `GATEWAYS` and then reversed, each run in `logs/run-<n>`. Each run's row
-/// goes to `logs/runs.tsv` as the run ends.
+/// Starts the fleet, then measures each count of gateways in turn, as `GATEWAYS` and then
+/// reversed. Each run's row goes to `logs/runs.tsv` as the run ends.
 async fn measured(mode: &Mode, logs: &Path) -> Vec<Run> {
     let workers = Fleet::start(WORKERS, HOLD, logs)
         .await

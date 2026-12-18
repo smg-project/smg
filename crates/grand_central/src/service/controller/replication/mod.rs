@@ -1,31 +1,26 @@
-//! The replication scope's call on the leader: `Replicate`,
-//! the log served to a standby from the place it stands at and, where the
-//! log does not continue the standby, the snapshot it is restored from, in
-//! parts on the same stream, then the log from the snapshot's place.
+//! The replication scope's call on the leader: `Replicate`. It serves the log to a standby from
+//! the place the standby stands at. Where the log does not continue the standby, it first sends a
+//! snapshot in parts on the same stream, then the log from the snapshot's place.
 //!
-//! One invariant: a standby is sent only the history it stands in, by the
-//! replica the fence calls leader, and a write never waits for a standby.
-//! The log judges the first ([`Log::holds`] at the hello, [`Log::first`]
-//! for a standby that applied nothing, and [`Log::read`] at every batch,
-//! each from the standby's place with its term). The fence judges the
-//! second, at the hello and at every poll. The stream's shape gives the
-//! third: no task and no channel stand between the log and the socket, so a
-//! write of the store waits for the copy of one batch under the log's lock
-//! and for nothing else. A snapshot is one cut of the replica's rows, taken
-//! from its worker objects in their holder's turn and held by the stream
-//! while it sends ([`Parts`]). Snapshots and split samples share [`RESTORES`]
-//! slots. A stream that takes no frame for [`STALLED`] loses its slot even
-//! if the transport stops polling it.
+//! One invariant: a standby is sent only the history it stands in, by the replica the fence calls
+//! leader, and a write never waits for a standby.
+//! - History: the log judges it ([`Log::holds`] at the hello, [`Log::first`] for a standby that
+//!   applied nothing, [`Log::read`] at every batch), each from the standby's place with its term.
+//! - Leader: the fence judges it, at the hello and at every poll.
+//! - Writes: no task and no channel stand between the log and the socket, so a write of the store
+//!   waits for the copy of one batch under the log's lock and for nothing else.
 //!
-//! A stream ends where the fence closes. Behind a leave to a successor a
-//! `StepDown` named, that end waits for the election's answer and names
-//! the successor ([`Leave`]). The release is in the record by then, or its
-//! write failed.
+//! A snapshot is one cut of the replica's rows, taken from its worker objects in their holder's
+//! turn and held by the stream while it sends ([`Parts`]). Snapshots and split samples share
+//! [`RESTORES`] slots. A stream that takes no frame for [`STALLED`] loses its slot even if the
+//! transport stops polling it.
 //!
-//! No load row is journaled or sent ([`journaled`]): a replica polls
-//! its engines itself from the take that makes it the leader. A controller
-//! that leads itself over a lease in its own process can have no standby,
-//! and the call is refused by that state of its configuration.
+//! A stream ends where the fence closes. Behind a leave to a successor a `StepDown` named, that
+//! end waits for the election's answer and names the successor ([`Leave`]).
+//!
+//! No load row is journaled or sent ([`journaled`]): a replica polls its engines itself from the
+//! take that makes it the leader. A controller that leads itself over a lease in its own process
+//! can have no standby, and the call is refused by that state of its configuration.
 
 pub(crate) mod election;
 mod rate_limits;
@@ -80,25 +75,23 @@ use crate::{
     worker_host::{Members, Objects},
 };
 
-/// The watched kinds' ring: the membership and status events a watcher or a
-/// standby may be behind by and still continue.
+/// The watched kinds' ring size: the membership and status events a watcher or a standby may be
+/// behind by and still continue.
 pub(crate) const WATCHED_EVENTS: usize = 4_096;
 
 /// How often a stream whose end waits for the election's answer looks
 /// again ([`Leave`]), and a `StepDown`'s wait asks the standbys' marks.
 const RECHECK: Duration = Duration::from_millis(20);
 
-/// How long an idle stream stays silent. After it the leader says where its
-/// head stands with an empty batch, so a standby reads its lag from the age
-/// of the stream's last frame.
+/// How long an idle stream stays silent. Then the leader sends an empty batch with its head, so a
+/// standby reads its lag from the age of the stream's last frame.
 pub(crate) const BEAT: Duration = Duration::from_secs(1);
 
 /// A stream whose samples fail ends after this silence, inside its standby's quiet bound.
 const UNSAMPLED: Duration = BEAT.saturating_mul(standby::QUIET_BEATS - 1);
 
-/// The most bytes of one message a client reads, by the transport's own
-/// bound: a batch of events stops under it, and a snapshot's part under half
-/// of it ([`watch_workers::PAGE_BYTES`]).
+/// The most bytes of one message a client reads, by the transport's own bound: a batch of events
+/// stops under it, and a snapshot's part under half of it ([`watch_workers::PAGE_BYTES`]).
 const MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// An older leader ignores the hello option. Its stream needs no baseline.
@@ -111,24 +104,19 @@ fn stream_now() -> Instant {
     tokio::time::Instant::now().into_std()
 }
 
-/// A store, the log it journals to and that log's feed, for a lease at
-/// `place`, built in one place ([`journaled_at`]). A watched write wakes the
-/// feed's one task. The log carries the watched kinds alone wherever the
-/// lease lives: a load write tells nothing and wakes nobody, and a standby
-/// is sent none. Where the lease is shared a replica added to a running
-/// leader follows it with no restart; where the lease lives in this process
-/// the log is told that no standby can follow it ([`Log::kept_alone`]).
+/// A store, the log it journals to and that log's feed, for a lease at `place`, built by
+/// [`journaled_at`]. The log carries the watched kinds alone wherever the lease lives: a load
+/// write wakes nobody and a standby is sent none. Where the lease is shared, a replica added to a
+/// running leader follows it with no restart; where it lives in this process, the log is told that
+/// no standby can follow it ([`Log::kept_alone`]).
 ///
-/// The log's places start after a number drawn once a run, wherever the
-/// lease lives. A later run can take a term again: at each start where the
-/// lease lives in the process, and where a shared lease's record was lost
-/// with no replica of the run before left to take. A place and its term
-/// would then name the writes of two runs alike: a reader that resumed at a
-/// place of the run before would be held, and never told this run's first
-/// writes. After a draw that place is outside this run's log, and its
-/// reader is told to start again. A standby that applied nothing names no
-/// place of any run: the standby's feed joins it at the drawn start
-/// ([`Feed::join`]).
+/// The log's places start after a number drawn once a run, wherever the lease lives. A later run
+/// can take a term again (at each start where the lease lives in the process; where a shared
+/// lease's record was lost with no replica of the run before left to take), so a place and its
+/// term could name the writes of two runs alike: a reader that resumed at a place of the run
+/// before would be held, and never told this run's first writes. After a draw that place is
+/// outside this run's log, and its reader is told to start again. A standby that applied nothing
+/// names no place: its feed joins it at the drawn start ([`Feed::join`]).
 pub(crate) fn journaled(
     place: &LeasePlace,
     deciders: usize,
@@ -137,15 +125,13 @@ pub(crate) fn journaled(
     journaled_at(place, first, deciders)
 }
 
-/// The store, its log and that log's feed with the log's places starting
-/// after `first`, the store with a file of leases a decider, `deciders` of
-/// them ([`MemoryStore::with_decision_slots`]): the one place the three are
-/// built. The log is handed beside its feed: what is built over the log
-/// takes it from here, and the feed lends it to nobody. The log tells one
-/// listener, and that listener is made here: one callback that wakes the
-/// feed's one task, and that task tells each standby's stream. The callback
-/// runs on the writer's thread once the store has let the write's locks go:
-/// it wakes and does no work.
+/// The one place the store, its log and that log's feed are built, with the log's places starting
+/// after `first` and the store given a file of leases for each of `deciders` deciders
+/// ([`MemoryStore::with_decision_slots`]). The log is returned beside its feed: what is built over
+/// the log takes it from here, and the feed does not hand it out. The log's one listener is a
+/// callback, called on a watched write, that wakes the feed's one task, which tells each
+/// standby's stream. It runs on the writer's thread once the store has let the write's locks go,
+/// and only wakes.
 pub(super) fn journaled_at(
     place: &LeasePlace,
     first: u64,
@@ -229,21 +215,17 @@ impl Replication {
         }
     }
 
-    /// Waits, `most` at the longest, until the standby of a stream that
-    /// stands under `term`, the term this replica leads, has said it holds
-    /// the log's head: the head as this call reads it, once, at its start.
-    /// `Ok` where one has. The writes of the wait's own time are not
-    /// covered, and the answer says that the standby held that head, not
-    /// that it takes the lease. A standby that said so and left is no
-    /// standby here, and neither is one whose stream was opened under an
-    /// earlier term. The marks are asked every [`RECHECK`]: an
-    /// acknowledgement wakes nobody. The wait ends unmet where the fence
-    /// no longer says this replica leads `term`: a lead that is over, by
-    /// a stop too, has nothing to hand over. A log no standby can follow
-    /// waits for none.
+    /// Waits, `most` at the longest, until the standby of a stream under `term`, the term this
+    /// replica leads, has said it holds the log's head, as this call reads it once at its start.
+    /// `Ok` where one has. The writes of the wait's own time are not covered, and the answer says
+    /// that the standby held that head, not that it takes the lease. Only the marks of streams that
+    /// stand under `term` count ([`Standing`]). The marks are asked every [`RECHECK`]: an
+    /// acknowledgement wakes nobody. The wait ends unmet where the fence no longer says this
+    /// replica leads `term`, by a stop too: a lead that is over has nothing to hand over. A log no
+    /// standby can follow waits for none.
     ///
-    /// Any standby meets the wait where `named` is empty, else the standby
-    /// of that name alone. An unmet wait says what its last look found.
+    /// Any standby meets the wait where `named` is empty, else the standby of that name alone. An
+    /// unmet wait says what its last look found.
     pub(crate) async fn synced_standby(
         &self,
         term: u64,
@@ -268,18 +250,15 @@ impl Replication {
         }
     }
 
-    /// Names `successor` for the leave of the lease held under `term`, and
-    /// says the word that asks that leave of the election, both under one
-    /// hold of the cell. `say` says it, with the sender of the election's
-    /// answer ([`self::election::ElectionNotifier::hand_over_told`]). Each
-    /// stream that stands under `term` ends behind that answer and names
-    /// the successor ([`Leave`]).
+    /// Names `successor` for the leave of the lease held under `term` and, under the same hold of
+    /// the cell, calls `say` to ask that leave of the election, with the sender of the election's
+    /// answer ([`self::election::ElectionNotifier::hand_over_told`]). Each stream under `term` ends
+    /// behind that answer and names the successor ([`Leave`]).
     ///
-    /// A second name under one term changes nothing and says no word: the
-    /// first stands, and its word is said. Kept in one step and said in a
-    /// second, the word of a later call could reach the election first.
-    /// The election would answer that word to nobody and drop the first
-    /// untold, and no stream would name a successor.
+    /// A second name under one term changes nothing and `say` is not called: the first stands, and
+    /// its word is said. Were the name kept in one step and the word said in a second, a later
+    /// call's word could reach the election first; it would answer that word to nobody and drop the
+    /// first untold, and no stream would name a successor.
     pub(crate) fn names(
         &self,
         term: u64,
@@ -298,26 +277,21 @@ impl Replication {
         }
     }
 
-    /// The same, its streams telling `documents`: the log holds a
-    /// generation by its number, and a stream sends it with the document
-    /// that door still holds for it ([`Generations::sent`]), and a
-    /// snapshot's first part with the standing one. With no door a
-    /// generation crosses by its number alone, and a standby journals its
-    /// place.
+    /// The same, its streams telling `documents`: the log holds a generation by its number, and a
+    /// stream sends it with the document that door still holds for it ([`Generations::sent`]), and
+    /// a snapshot's first part with the standing one. With no door a generation crosses by its
+    /// number alone, and a standby journals its place.
     #[must_use]
     pub(crate) fn telling(mut self, documents: Arc<Generations>) -> Self {
         self.documents = Some(documents);
         self
     }
 
-    /// Refuses a controller no standby can follow, and a leader whose store
-    /// does not lead `term`: the log's one read ([`Log::leads`]), made again
-    /// in this call's turn behind the service's guard. That read has three
-    /// refusals: the moment between a take and the take's own write; a
-    /// lead whose log followed a term at or above the take, which the
-    /// election leaves in the take's step, or keeps where no term is left
-    /// to take; and a call admitted under a take the store has since
-    /// passed.
+    /// Refuses a controller no standby can follow, and a leader whose store does not lead `term`:
+    /// the log's one read ([`Log::leads`]), made again in this call's turn behind the service's
+    /// guard. Refused: the moment between a take and the take's own write; a lead whose log
+    /// followed a term at or above the take (the election leaves that in the take's step, or keeps
+    /// it where no term is left to take); a call admitted under a take the store has since passed.
     fn serves(&self, term: u64) -> Result<(), Status> {
         if self.log.alone() {
             return Err(Status::failed_precondition(
@@ -338,18 +312,18 @@ impl Replication {
         }
     }
 
-    /// `Replicate`, admitted under `term` from the principal `standby`: the
-    /// standby's hello, then its stream. A hello that names another replica
-    /// is `UNAUTHENTICATED`: the principal is the transport's, never a
-    /// field a peer fills in. The wait for the hello has no bound, so the
-    /// fence is read again once it is in: a replica deposed meanwhile is
-    /// `ABORTED`. A hello whose place the log does not hold under its term
-    /// is answered one `resync_required` batch, then the snapshot in parts
-    /// and the log from its place, on the same stream. A frame out of the
-    /// stream's order (a first frame that is not the hello, a second hello)
-    /// is `FAILED_PRECONDITION`; a frame of no kind is `INVALID_ARGUMENT`.
-    /// A hello that states a term above `term` is refused, and its term is
-    /// said to the election through `floors` ([`said`]).
+    /// `Replicate`, admitted under `term` from the principal `standby`: the standby's hello, then
+    /// its stream.
+    /// - A hello that names another replica is `UNAUTHENTICATED`: the principal is the transport's,
+    ///   never a field a peer fills in.
+    /// - The wait for the hello has no bound, so the fence is read again once it is in: a replica
+    ///   deposed meanwhile is `ABORTED`.
+    /// - A hello whose place the log does not hold under its term is answered one `resync_required`
+    ///   batch, then the snapshot in parts and the log from its place, on the same stream.
+    /// - A frame out of the stream's order (a first frame that is not the hello, a second hello) is
+    ///   `FAILED_PRECONDITION`; a frame of no kind is `INVALID_ARGUMENT`.
+    /// - A hello that states a term above `term` is refused, and its term is said to the election
+    ///   through `floors` ([`said`]).
     pub(super) async fn replicate(
         &self,
         floors: &Floors,
@@ -422,13 +396,11 @@ impl Replication {
         // applied under a later term was seen under it.
         let seen = hello.term_seen.max(hello.last_applied_term);
         if seen > term {
-            // The standby knows a later term. Either this replica is
-            // deposed and has not learned it: its next step reads the
-            // record. Or the standby's store is ahead of the lease's
-            // history, and no record says so: the term is said to the
-            // election. No leader is named: this replica knows none. No
-            // re-sync is offered: a replica under a lower term restores no
-            // standby.
+            // The standby knows a later term. Either this replica is deposed and has not learned
+            // it: its next step reads the record. Or the standby's store is ahead of the lease's
+            // history, and no record says so: the term is said to the election. No leader is
+            // named: this replica knows none. No re-sync is offered: a replica under a lower term
+            // restores no standby.
             said(floors, standby, seen, term);
             return Err(not_leader(
                 Code::FailedPrecondition,
@@ -446,11 +418,10 @@ impl Replication {
         Ok(feed)
     }
 
-    /// The cut a standby is restored from, admitted under `term`: the rows
-    /// and the log's place, read as one, shared with every stream restored
-    /// at that place ([`Kept`]). The place is `term`'s own:
-    /// where the term moved between the admission and the read, the stream
-    /// ends `UNAVAILABLE`.
+    /// The cut a standby is restored from, admitted under `term`: the rows and the log's place,
+    /// read as one, shared with every stream restored at that place ([`Kept`]). The place is
+    /// `term`'s own: where the term moved between the admission and the read, the stream ends
+    /// `UNAVAILABLE`.
     pub(super) fn cut(&self, term: u64) -> Result<Arc<StoreCheckpoint>, Status> {
         self.serves(term)?;
         let cut = self.cuts.at_head(&self.objects, &self.store, &self.log);
@@ -465,14 +436,11 @@ impl Replication {
         Ok(cut)
     }
 
-    /// A restore admitted under `term`: the parts of
-    /// the cut at the head ([`Replication::cut`]), held for its stream
-    /// ([`Hold`]), beside the cut itself for the caller's word of it. `None`
-    /// where this leader holds [`RESTORES`] already: the restore waits for
-    /// one to end. The holds that ended leave first, and the ones whose
-    /// streams took no part for [`STALLED`]. The room is counted under the
-    /// holds' lock and the cut is made with that lock let go: a cut at a
-    /// new head copies the store.
+    /// A restore admitted under `term`: the parts of the cut at the head ([`Replication::cut`]),
+    /// held for its stream ([`Hold`]), beside the cut itself. `None` where this leader holds
+    /// [`RESTORES`] already: the restore waits for one to end (the holds that ended leave first,
+    /// then the ones whose streams took no part for [`STALLED`]). The room is counted under the
+    /// holds' lock and the cut is made with that lock let go: a cut at a new head copies the store.
     fn restore(
         &self,
         term: u64,
@@ -496,19 +464,16 @@ impl Replication {
             // Refused as its cut would be, where the term is not served.
             return self.serves(term).map(|()| None);
         };
-        // The sample, the cut, the policy's number and the document are
-        // taken under one policy: an apply between them takes them all
-        // again, so a cut never goes out under limits other than its own.
-        // The set the parts copy follows the policy in force: a cut that
-        // found it behind a policy apply waits for no other stream's look.
-        // A transient sampling failure leaves the last set while it counts
-        // the policy, and else refuses the restore. The number is read before the
-        // document, as an apply holds the door's lock across the store's
-        // entry and the swap: a number seen here means the document read
-        // below waits for that swap. A cut that is refused gives the room
-        // back: the reservation leaves its room where it is dropped.
-        // A standby that takes no copies is sent the document at send time
-        // ([`Feed::part`]): its cut is one, under whatever policy.
+        // One policy covers the sample, the cut, the policy's number and the document: an apply
+        // between them takes them all again, so a cut never goes out under limits other than its
+        // own. The set the parts copy follows the policy in force: a cut that found it behind a
+        // policy apply waits for no other stream's look. A transient sampling failure leaves the
+        // last set while it counts the policy, and else refuses the restore. The number is read
+        // before the document, as an apply holds the door's lock across the store's entry and the
+        // swap: a number seen here means the document read below waits for that swap. A cut that
+        // is refused gives the room back: the reservation leaves its room where it is dropped.
+        // A standby that takes no copies is sent the document at send time ([`Feed::part`]): its
+        // cut is one, under whatever policy.
         if !copies {
             let cut = self.cut(term)?;
             between();
@@ -599,28 +564,22 @@ async fn next_change<T>(receiver: &mut watch::Receiver<T>) {
     }
 }
 
-/// The place the standby of each standing stream said it holds: the place
-/// of a hello the log held, then the standby's own acknowledgements, and
-/// never a place this replica sent and heard nothing of. A mark is its
-/// stream's and goes with it: a standby that acknowledged a place and
-/// left holds none here. A stream writes its mark with one atomic write,
-/// under no lock: the lock is a stream's open's and a reader's.
+/// The place the standby of each standing stream said it holds: the place of a hello the log held,
+/// then the standby's own acknowledgements, never a place this replica sent and heard nothing of.
+/// A mark is its stream's and goes with it. A stream writes its mark with one atomic write, under
+/// no lock: the lock is a stream's open's and a reader's.
 ///
-/// A mark stands beside the term its stream was opened under, and a place
-/// is read under that term alone. A stream that no poll has ended can
-/// outlive its replica's lead. The log can be restored at a lower place
-/// under a later leader, and lead again from there: a place of the
-/// earlier term is no place of that history.
-///
-/// A mark stands beside its standby's name too: the principal its hello
-/// was admitted from. A `StepDown` that names a successor reads that
-/// standby's marks alone.
+/// A mark stands beside the term its stream was opened under, and a place is read under that term
+/// alone: a stream that no poll has ended can outlive its replica's lead, the log can be restored
+/// at a lower place under a later leader and lead again from there, and a place of the earlier
+/// term is no place of that history. A mark stands beside its standby's name too (the principal
+/// its hello was admitted from): a `StepDown` that names a successor reads that standby's marks
+/// alone.
 #[derive(Default)]
 struct Standing(Mutex<Vec<Mark>>);
 
-/// One standing stream's mark: the term its stream was opened under, its
-/// standby's name, and the place that standby said. The place is the
-/// stream's own, and gone with it.
+/// One standing stream's mark: its stream's term, its standby's name and the place that standby
+/// said, which is the stream's own and gone with it.
 struct Mark {
     term: u64,
     standby: Box<str>,
@@ -676,20 +635,17 @@ impl fmt::Display for Unsynced {
     }
 }
 
-/// The successor one `StepDown` named for the leave of one term
-/// ([`Replication::names`]), and the election's answer to that leave. A
-/// stream that stood under the term ends behind the answer, and its end
-/// names the successor. The release is written by then, or its write
-/// failed: a standby that steps at the name reads the record the leave
-/// left.
+/// The successor one `StepDown` named for the leave of one term ([`Replication::names`]), and the
+/// election's answer to that leave. A stream that stood under the term ends behind the answer and
+/// its end names the successor. The release is written by then, or its write failed: a standby
+/// that steps at the name reads the record the leave left.
 ///
-/// An answer dropped untold names nobody: the election left no lease at
-/// the word, and the stream ends as any other. A standby leaves a stream
-/// that says nothing for its quiet bound, so no end waits longer.
+/// An answer dropped untold names nobody: the election left no lease at the word, and the stream
+/// ends as any other. A standby leaves a stream that says nothing for its quiet bound, so no end
+/// waits longer.
 #[derive(Default)]
 struct Leave(Mutex<Option<Named>>);
 
-/// One named leave.
 struct Named {
     term: u64,
     successor: String,
@@ -719,15 +675,12 @@ impl Leave {
     }
 }
 
-/// The watched kinds' cut at one place of the log: taken by the first stream
-/// that is restored there, from the worker objects in their holder's turn
-/// ([`Objects::checkpoint`]), and shared by every stream restored at that
-/// place while one still sends it. A cut is a place's, never a standby's,
-/// as a watch's is ([`watch_workers::Source`]): standbys that lose their
-/// place together hold the rows' writers once. Nothing is kept past the
-/// last stream that holds it.
-///
-/// The same bound covers replay that keeps a sample between batches.
+/// The watched kinds' cut at one place of the log: taken by the first stream restored there, from
+/// the worker objects in their holder's turn ([`Objects::checkpoint`]), and shared by every stream
+/// restored at that place while one still sends it. A cut is a place's, never a standby's, as a
+/// watch's is ([`watch_workers::Source`]): standbys that lose their place together hold the rows'
+/// writers once. Nothing is kept past the last stream that holds it. The same bound covers replay
+/// that keeps a sample between batches.
 #[derive(Debug, Default)]
 struct Kept {
     /// The cut at the log's head, while a stream still sends it.
@@ -761,8 +714,7 @@ enum Held {
 }
 
 impl Hold {
-    /// The cut for one more part, taken at `now`; `None` once it was let
-    /// go.
+    /// The cut for one more part, taken at `now`; `None` once it was let go.
     fn take(
         &self,
         now: Instant,
@@ -876,17 +828,14 @@ impl Reservation {
     }
 }
 
-/// A snapshot on its way to one standby: the cut it is restored from, and
-/// how much of it the parts sent so far hold. The rows' parts are paged as
-/// a watch's snapshot is ([`watch_workers::fill`]). The part that ends them
-/// is marked the last, and an empty store is one empty part. The stream
+/// A snapshot on its way to one standby: the cut it is restored from, and how much of it the parts
+/// sent so far hold. The rows' parts are paged as a watch's snapshot is ([`watch_workers::fill`]);
+/// the part that ends them is marked the last, and an empty store is one empty part. The stream
 /// holds the cut while it sends ([`Hold`]), and no lock.
 #[derive(Debug)]
 struct Parts {
     hold: Reservation,
-    /// The rows sent.
     rows: usize,
-    /// The next part's number.
     part: u32,
 }
 
@@ -1071,7 +1020,6 @@ enum Step {
     Batch(proto::ReplicationBatch),
     /// Nothing follows the standby's place yet.
     Idle,
-    /// The stream ends with the status.
     Close(Status),
 }
 
@@ -1097,7 +1045,6 @@ struct Feed {
     take: Take,
     /// The standby's place: the last event sent, or where its hello stood.
     place: Position,
-    /// The last position the standby acknowledged.
     acked: u64,
     /// How many events the standby may hold sent and not acknowledged.
     backlog: u64,
@@ -1108,7 +1055,6 @@ struct Feed {
     /// each sent batch's and each sent heartbeat's.
     beat: Instant,
     next_look: Instant,
-    /// After a failed sample, when the next look may sample again.
     sample_again_at: Option<Instant>,
     /// Subscribed ahead of a restore that found no room: a slot freed after
     /// that check wakes the stream.
@@ -1122,7 +1068,6 @@ struct Feed {
     source: Replication,
     /// The standby's name as its hello said it.
     standby: String,
-    /// Where the feed stands in a restore of its standby.
     restore: Restore,
     /// When the last part of the stream's last snapshot was made: a
     /// restore that follows it on the stream waits a beat from there.
@@ -1132,33 +1077,31 @@ struct Feed {
     cuts: VecDeque<(u64, Instant)>,
     /// The last acknowledged place whose spending also landed ([`Standing`]).
     said: Arc<AtomicU64>,
-    /// Places sent and not yet shown to land, as (from, through). A copy
-    /// sent as a pointer owes from its own place to its replacement's, and
-    /// a debt moves on to each replacement of the place it waits for: one
-    /// debt per replacement, from the earliest place that waits for it. A
-    /// reconnect owes from each limit's first uncovered position. A restore
-    /// owes from the place after the last one sent before it, or the
-    /// earliest place of a debt whose replacement its cut carries, which it
-    /// takes in. A debt lands with an acknowledgement of its own `through`
-    /// or later, never with an older one; the mark stops before the lowest
-    /// `from` still owed. Debts merge only at a restore's end, and only
-    /// those no waiting `StepDown` can ask about ([`Feed::fold_aged`]).
+    /// Places sent and not yet shown to land, as (from, through). A debt lands with an
+    /// acknowledgement of its own `through` or later, never an older one; the mark stops before
+    /// the lowest `from` still owed.
+    /// - A copy sent as a pointer owes from its own place to its replacement's, and a debt moves
+    ///   on to each replacement of the place it waits for: one debt per replacement, from the
+    ///   earliest place that waits for it.
+    /// - A reconnect owes from each limit's first uncovered position.
+    /// - A restore owes from the place after the last one sent before it, or the earliest place of
+    ///   a debt whose replacement its cut carries, which it takes in.
+    ///
+    /// Debts merge only at a restore's end, and only those no waiting `StepDown` can ask about
+    /// ([`Feed::fold_aged`]).
     owed: Vec<(u64, u64)>,
-    /// Whether `place` is one this log held when the stream stood there:
-    /// false from a hello whose place the log does not hold, until a
-    /// restore's last part. Acknowledgements up to a place never held vouch
-    /// for nothing the restore did not send.
+    /// Whether `place` is one this log held when the stream stood there: false from a hello whose
+    /// place the log does not hold until a restore's last part. Acknowledgements up to a place
+    /// never held vouch for nothing the restore did not send.
     vouched: bool,
 }
 
 impl Feed {
-    /// A standby's feed from the place its hello names: it follows the log
-    /// where the log holds the place under its term, else its first look
-    /// says the word to re-sync. A standby that applied nothing names the
-    /// place before every write: it stands at the log's first place, the
-    /// number the run drew, while the log retains every write since. A
-    /// bound of zero is the log's own, and no bound is above it. Every
-    /// frame states `take`, the take the admission read with the term.
+    /// A standby's feed from the place its hello names: it follows the log where the log holds the
+    /// place under its term, else its first look says the word to re-sync. A standby that applied
+    /// nothing names the place before every write: it stands at the log's first place (the number
+    /// the run drew), while the log retains every write since. A bound of zero is the log's own,
+    /// and none is above it. Every frame states `take`, the take the admission read with the term.
     fn join(
         source: &Replication,
         standby: &str,
@@ -1334,12 +1277,11 @@ impl Feed {
         self.fold_aged(now);
     }
 
-    /// Folds into one the debts at or before the cut of a restore that
-    /// ended [`STEP_DOWN_WAIT`] or more before `now`. Each was sent, so no
-    /// pointer moves it on, and a `StepDown` still waiting began after that
-    /// end: it asks for a head at or past them all, whose acknowledgement
-    /// clears them, folded or not. Replay needs no fold: it owes within the
-    /// standby's backlog and the log's ring.
+    /// Folds into one the debts at or before the cut of a restore that ended [`STEP_DOWN_WAIT`]
+    /// or more before `now`. Each was sent, so no pointer moves it on, and a `StepDown` still
+    /// waiting began after that end: it asks for a head at or past them all, whose acknowledgement
+    /// clears them, folded or not. Replay needs no fold: it owes within the standby's backlog and
+    /// the log's ring.
     fn fold_aged(&mut self, now: Instant) {
         let mut aged = None;
         while let Some(&(cut, ended)) = self.cuts.front() {
@@ -1422,12 +1364,11 @@ impl Feed {
         self.source.log.head().seq
     }
 
-    /// The snapshot's cut and its first part at `now`, or the stream's end
-    /// where this replica cuts nothing under the feed's term. The
-    /// stream's first restore is cut at once. One that follows a restore
-    /// waits a beat from that one's last part: where writes outrun a
-    /// snapshot's send, the leader copies its store for the stream once a
-    /// beat at most, and its writers have the time between.
+    /// The snapshot's cut and its first part at `now`, or the stream's end where this replica cuts
+    /// nothing under the feed's term. The stream's first restore is cut at once; one that follows
+    /// a restore waits a beat from that one's last part: where writes outrun a snapshot's send,
+    /// the leader copies its store for the stream once a beat at most, and its writers have the
+    /// time between.
     fn cut(&mut self, why: Why, now: Instant, clock: impl Fn() -> Instant) -> Step {
         if let Some(last) = self
             .restored
@@ -1474,10 +1415,10 @@ impl Feed {
         }
     }
 
-    /// The snapshot's next part at `now`. After the last the standby stands
-    /// at the snapshot's place: the next look reads the log from there, and
-    /// the places the restore sent land with its acknowledgement. A stream whose cut the leader let go
-    /// ([`Hold`]) ends `DEADLINE_EXCEEDED`: its standby asks again.
+    /// The snapshot's next part at `now`. After the last the standby stands at the snapshot's
+    /// place: the next look reads the log from there, and the places the restore sent land with
+    /// its acknowledgement. A stream whose cut the leader let go ([`Hold`]) ends
+    /// `DEADLINE_EXCEEDED`: its standby asks again.
     fn part(&mut self, mut parts: Parts, now: Instant) -> Step {
         let Some((mut batch, ends)) = parts.next(now) else {
             return Step::Close(Status::deadline_exceeded(format!(
@@ -1503,25 +1444,18 @@ impl Feed {
         Step::Batch(batch)
     }
 
-    /// One look at the fence, the room the standby's backlog leaves,
-    /// then the log from the standby's place, no further than that room. A
-    /// look that found events moves the place past the ones its batch
-    /// holds, so the next look reads on with no wait between. A backlog
-    /// left full for a second is answered the word to re-sync, as a place
-    /// the log no longer holds is. The looks after the word send the
-    /// snapshot: the cut's first part, then a part each, the fence read
-    /// before every one. A stream silent for a second is sent the
-    /// heartbeat: an empty batch at the position after the head. Every
-    /// frame states the log's head as its look found it: the standby reads
-    /// there whether the frame left it at the head. Every frame states the
-    /// feed's take too, stamped here on what [`Self::unstamped`] builds.
+    /// One look: the fence, the room the standby's backlog leaves, then the log from the standby's
+    /// place, no further than that room. A backlog left full for a second is answered the word to
+    /// re-sync, as a place the log no longer holds is; the looks after the word send the snapshot,
+    /// the fence read before every part. A stream silent for a second is sent the heartbeat: an
+    /// empty batch at the position after the head. Every frame states the log's head as its look
+    /// found it (the standby reads there whether the frame left it at the head) and the feed's
+    /// take, stamped here on what [`Self::unstamped`] builds.
     ///
-    /// A closed fence ends the stream. Behind a leave to a named successor
-    /// that end waits for the election's answer and names the successor
-    /// ([`Leave`]): the looks until then find nothing to send. An end found
-    /// inside a sample or a cut while the fence is closed is that same end. A frame built
-    /// before the fence closed is dropped unsent, the beat left at the last frame sent, and
-    /// one that moved state owes the word to re-sync where the fence reopens.
+    /// A closed fence ends the stream, also when found inside a sample or a cut; behind a named
+    /// leave the end waits for the election's answer, and the looks until then find nothing to
+    /// send ([`Leave`]). A frame built before the fence closed is dropped unsent, the beat left at
+    /// the last frame sent, and one that moved state owes the word to re-sync where it reopens.
     fn look_with(&mut self, clock: impl Fn() -> Instant + Copy) -> Step {
         let last_sent = self.beat;
         match self.unstamped(clock) {
@@ -1823,22 +1757,15 @@ fn fitting(
     Some((events, last))
 }
 
-/// One standby's stream of batches, polled by the transport: each poll
-/// looks at the log from the standby's place and returns what it found, so
-/// the stream is as fast as the socket takes it. Only an idle stream waits,
-/// for a [`Wakes`] word, a frame of its standby, its clock, or the freed
-/// restore slot it waits for.
+/// One standby's stream of batches, polled by the transport: each poll looks at the log from the
+/// standby's place and returns what it found. Only an idle stream waits, for a [`Wakes`] word, a
+/// frame of its standby, its clock, or the freed restore slot it waits for.
 ///
-/// No wake is lost. The stream sees the words told so far before it looks
-/// (at its open, and where a word wakes it). A write the look misses is
-/// appended under the log's lock after that read, and told after its
-/// store let go of its locks, so after the look: the word is unseen, and
-/// wakes the poll that waits on it.
-///
-/// A standby the log does not continue is told so in one batch and then
-/// restored on the same stream: the looks that follow send one cut of the
-/// store a part each, then the log from the cut's place, so no gap stands
-/// between a snapshot and what follows it ([`Feed::look_with`]).
+/// No wake is lost: the stream sees the words told so far before it looks (at its open, and where
+/// a word wakes it). A write the look misses is appended under the log's lock after that read, and
+/// told after its store let go of its locks, so after the look: the word is unseen, and wakes the
+/// poll that waits on it. A standby the log does not continue is restored on the same stream
+/// ([`Feed::look_with`]).
 pub(crate) struct Batches {
     mismatch: Option<Mismatch>,
     feed: Feed,
