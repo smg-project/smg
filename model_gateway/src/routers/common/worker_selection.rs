@@ -246,36 +246,29 @@ impl<'a> WorkerSelector<'a> {
 
     /// The verdict on a pool after selection missed: a shed when every routable
     /// worker is overloaded under `--worker-overload-shed`, the least-loaded
-    /// vetoed worker when steering is permitted, or an eligible worker when a
-    /// veto lifted between reads. `None` when nothing in the pool is routable.
+    /// vetoed worker when steering is permitted, or the least-loaded eligible
+    /// worker when a veto lifted between reads. `None` when nothing in the pool
+    /// is routable.
     fn veto_miss_verdict(
         &self,
         req: &SelectWorkerRequest<'_>,
     ) -> Option<Result<Arc<dyn Worker>, Response>> {
+        let candidates = self.candidate_pool(req, false);
         let shedding = self.registry.overload_shed_enabled();
-        for retry in 0..2 {
-            let candidates = self.candidate_pool(req, false);
-            match overload::evaluate_veto_miss(&candidates, req.model_id, STAGE_SELECTION, shedding)
-            {
-                overload::VetoOutcome::AllOverloaded => {
-                    return Some(Err(overload::selection_shed(req.model_id)));
-                }
-                overload::VetoOutcome::Steered(worker) => return Some(Ok(worker)),
-                overload::VetoOutcome::AvailableNow(worker) => {
-                    if retry == 0 {
-                        if let Some(best) = self.find_best_worker(req) {
-                            return Some(Ok(best));
-                        }
-                    } else {
-                        return Some(Ok(worker));
-                    }
-                }
-                overload::VetoOutcome::TargetMissed | overload::VetoOutcome::Unavailable => {
-                    return None;
-                }
+        match overload::evaluate_veto_miss_with(
+            &candidates,
+            req.model_id,
+            STAGE_SELECTION,
+            shedding,
+            overload::AvailablePick::LeastLoaded,
+        ) {
+            overload::VetoOutcome::AllOverloaded => {
+                Some(Err(overload::selection_shed(req.model_id)))
             }
+            overload::VetoOutcome::Steered(worker)
+            | overload::VetoOutcome::AvailableNow(worker) => Some(Ok(worker)),
+            overload::VetoOutcome::TargetMissed | overload::VetoOutcome::Unavailable => None,
         }
-        None
     }
 
     /// Check if any healthy worker supports the model (regardless of circuit breaker).
@@ -620,13 +613,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_overloaded_verdict_sheds_when_worker_re_overloads_after_recovery() {
+    async fn veto_miss_verdict_sheds_all_overloaded_and_recovers_in_single_pass() {
+        use std::sync::atomic::Ordering;
+
         use crate::routers::common::placement::tests::overload_fallback::ScriptedOverload;
 
         let registry = WorkerRegistry::new();
         registry.set_overload_shed(true);
-        let worker =
-            ScriptedOverload::with_sequence("grpc://127.0.0.1:18190", &[true, false, true]);
+        let (worker, reads) =
+            ScriptedOverload::with_counter("grpc://127.0.0.1:18190", "m", &[true, true]);
         registry.register(worker).unwrap();
 
         let refused = WorkerSelector::new(&registry)
@@ -635,16 +630,17 @@ mod tests {
                 ..Default::default()
             })
             .await
-            .expect_err("re-overloaded worker must be shed, not dispatched");
+            .expect_err("all-overloaded worker must be shed");
         assert_eq!(
             error::extract_error_code_from_response(&refused),
             overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
         );
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
 
         let registry_ok = WorkerRegistry::new();
         registry_ok.set_overload_shed(true);
-        let worker_ok =
-            ScriptedOverload::with_sequence("grpc://127.0.0.1:18191", &[true, false, true, false]);
+        let (worker_ok, reads_ok) =
+            ScriptedOverload::with_counter("grpc://127.0.0.1:18191", "m", &[true, false, true]);
         registry_ok.register(worker_ok).unwrap();
         let picked = WorkerSelector::new(&registry_ok)
             .select_worker(&SelectWorkerRequest {
@@ -652,8 +648,89 @@ mod tests {
                 ..Default::default()
             })
             .await
-            .expect("worker eligible on latest read must be selected");
+            .expect("worker eligible on veto-pass read must be selected directly");
         assert_eq!(picked.url(), "grpc://127.0.0.1:18191");
+        assert_eq!(
+            reads_ok.load(Ordering::Relaxed),
+            2,
+            "recovery must return the worker verified on read 2 without re-scanning"
+        );
+    }
+
+    #[tokio::test]
+    async fn veto_miss_verdict_recovers_least_loaded_worker_in_single_pass() {
+        use std::sync::atomic::Ordering;
+
+        use crate::routers::common::placement::tests::overload_fallback::ScriptedOverload;
+
+        let registry = WorkerRegistry::new();
+        registry.set_overload_shed(true);
+        let (busy, busy_reads) = ScriptedOverload::with_counter(
+            "grpc://127.0.0.1:18192",
+            "m",
+            &[true, true, true, false],
+        );
+        let (idle, idle_reads) = ScriptedOverload::with_counter(
+            "grpc://127.0.0.1:18193",
+            "m",
+            &[true, false, true, false],
+        );
+        for _ in 0..4 {
+            busy.increment_load();
+        }
+        registry.register(busy).unwrap();
+        registry.register(idle).unwrap();
+
+        let picked = WorkerSelector::new(&registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "m",
+                ..Default::default()
+            })
+            .await
+            .expect("recovered idle worker must be selected");
+        assert_eq!(
+            picked.url(),
+            "grpc://127.0.0.1:18193",
+            "recovery must pick the least-loaded eligible worker"
+        );
+        assert_eq!(
+            busy_reads.load(Ordering::Relaxed),
+            2,
+            "veto_miss_verdict must not add extra full-fleet retry scans"
+        );
+        assert_eq!(idle_reads.load(Ordering::Relaxed), 2);
+
+        // Pin the higher load on whichever worker sits first in registry order
+        // so `AvailablePick::First` would always fail this assertion.
+        let registry_both = WorkerRegistry::new();
+        registry_both.set_overload_shed(true);
+        let (w0, r0) =
+            ScriptedOverload::with_counter("grpc://127.0.0.1:18194", "m", &[true, false]);
+        let (w1, r1) =
+            ScriptedOverload::with_counter("grpc://127.0.0.1:18195", "m", &[true, false]);
+        registry_both.register(Arc::clone(&w0)).unwrap();
+        registry_both.register(Arc::clone(&w1)).unwrap();
+        let ordered = registry_both.get_routing_workers();
+        let first = Arc::clone(&ordered[0]);
+        let second = Arc::clone(&ordered[1]);
+        for _ in 0..4 {
+            first.increment_load();
+        }
+
+        let picked2 = WorkerSelector::new(&registry_both)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "m",
+                ..Default::default()
+            })
+            .await
+            .expect("least-loaded recovered worker must be selected");
+        assert_eq!(
+            picked2.url(),
+            second.url(),
+            "when both workers recover on the veto pass, idle must beat busy"
+        );
+        assert_eq!(r0.load(Ordering::Relaxed), 2);
+        assert_eq!(r1.load(Ordering::Relaxed), 2);
     }
 
     /// One of the five production joins, on a worker registered with a

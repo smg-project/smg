@@ -383,10 +383,20 @@ fn evaluate_veto_miss_returns_all_outcomes_and_respects_available_pick() {
     a.increment_load();
     let pool = vec![Arc::clone(&a), Arc::clone(&b)];
 
-    // Unvetoed candidate -> AvailableNow with First, Target, and Prefer picks.
+    // Unvetoed candidate -> AvailableNow with First, LeastLoaded, Target, and Prefer picks.
     match evaluate_veto_miss(&pool, "m", STAGE_SELECTION, true) {
         VetoOutcome::AvailableNow(w) => assert!(Arc::ptr_eq(&w, &a)),
         other => panic!("expected AvailableNow(a), got {other:?}"),
+    }
+    match evaluate_veto_miss_with(
+        &pool,
+        "m",
+        STAGE_SELECTION,
+        true,
+        AvailablePick::LeastLoaded,
+    ) {
+        VetoOutcome::AvailableNow(w) => assert!(Arc::ptr_eq(&w, &b)),
+        other => panic!("expected AvailableNow(b) for LeastLoaded, got {other:?}"),
     }
     match evaluate_veto_miss_with(
         &pool,

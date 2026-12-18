@@ -586,3 +586,81 @@ fn classic_all_overloaded_miss_becomes_unavailable_without_grand_central_reason_
         "classic overload miss with no ready worker must classify as Unavailable, got {failure:?}"
     );
 }
+
+#[test]
+fn classic_overload_shed_strict_target_miss_does_not_shed_when_worker_re_overloads() {
+    let policies = PolicyRegistry::new(PolicyConfig::ConsistentHashing);
+    let mut headers = HeaderMap::new();
+    headers.insert("x-smg-target-worker", "1".parse().unwrap());
+    let inputs = PlacementInputs {
+        headers: Some(&headers),
+        ..Default::default()
+    };
+
+    // Pass 2 TargetMissed followed by overload before classification: must stay Unavailable
+    // without resampling the fifth overload flag.
+    let registry = WorkerRegistry::new();
+    registry.set_overload_shed(true);
+    let (worker, reads) =
+        ScriptedOverload::with_counter("grpc://target:5", MODEL, &[true, false, true, false, true]);
+    registry.register(worker).unwrap();
+    let miss = select_single(
+        &registry,
+        &policies,
+        MODEL,
+        RoutingPool::GrpcPipelineRegular,
+        None,
+        inputs,
+        Stated::nothing,
+    )
+    .expect_err("nonexistent strict target 1 must decline");
+    let failure = single_failure(
+        &registry,
+        MODEL,
+        RoutingPool::GrpcPipelineRegular,
+        None,
+        miss,
+    );
+    assert!(
+        matches!(failure, PlacementFailure::Unavailable),
+        "strict target miss must stay Unavailable when worker re-overloads before classification, got {failure:?}"
+    );
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        4,
+        "classification must not resample overload after strict target miss"
+    );
+
+    // Pass 1 strict-target miss followed by overload before classification: same invariant.
+    let registry1 = WorkerRegistry::new();
+    registry1.set_overload_shed(true);
+    let (worker1, reads1) =
+        ScriptedOverload::with_counter("grpc://target:6", MODEL, &[false, false, true]);
+    registry1.register(worker1).unwrap();
+    let miss1 = select_single(
+        &registry1,
+        &policies,
+        MODEL,
+        RoutingPool::GrpcPipelineRegular,
+        None,
+        inputs,
+        Stated::nothing,
+    )
+    .expect_err("nonexistent strict target 1 must decline on pass 1");
+    let failure1 = single_failure(
+        &registry1,
+        MODEL,
+        RoutingPool::GrpcPipelineRegular,
+        None,
+        miss1,
+    );
+    assert!(
+        matches!(failure1, PlacementFailure::Unavailable),
+        "pass-1 strict target miss must stay Unavailable when worker overloads before classification, got {failure1:?}"
+    );
+    assert_eq!(
+        reads1.load(Ordering::Relaxed),
+        2,
+        "classification must not resample overload after pass-1 strict target miss"
+    );
+}

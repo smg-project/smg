@@ -659,7 +659,8 @@ fn report_unplaced(model_id: &str, unplaced: &Unplaced, placed_none: &'static st
 
 /// Why a single placement placed nobody, in the words a route answers by. A classic pass says
 /// nothing ([`Self::UNSAID`]) unless `--worker-overload-shed` saw every routable worker
-/// overloaded ([`Unnamed::ClassicOverloaded`]). Under Grand Central it is the engine's answer
+/// overloaded ([`Unnamed::ClassicOverloaded`]) or the policy declined a non-saturated pool
+/// ([`Unnamed::ClassicDeclined`]). Under Grand Central it is the engine's answer
 /// ([`Unplaced`]), read once where the engine is asked ([`Self::of`]). The miss stays two words
 /// wide: only a refusal, a decline, or a classic overload verdict needs a box. The engine's own
 /// line keeps the whole answer ([`report_unplaced`]).
@@ -676,6 +677,9 @@ pub(crate) enum SingleMiss {
 pub(crate) enum Unnamed {
     /// Classic selection saw every routable candidate overloaded under `--worker-overload-shed`.
     ClassicOverloaded,
+    /// Classic selection declined a request (such as a missed strict target) without an
+    /// all-overloaded pool, so classification must not resample overload flags into a shed.
+    ClassicDeclined,
     /// The policy spec in force binds no single-request plan for the model
     /// ([`Declined::Unbound`]).
     Unbound,
@@ -1772,12 +1776,13 @@ fn classic_over(
     select_among(registry, policies, model_id, list, named, inputs)
 }
 
-/// Two-variant classic miss so `Result<Arc<dyn Worker>, ClassicMiss>` keeps
+/// Three-variant classic miss so `Result<Arc<dyn Worker>, ClassicMiss>` keeps
 /// `Option<Arc<dyn Worker>>`'s two-word ABI on the happy path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClassicMiss {
     Unsaid,
     AllOverloaded,
+    Declined,
 }
 
 const _: () = assert!(
@@ -1790,6 +1795,7 @@ impl ClassicMiss {
         match self {
             Self::Unsaid => SingleMiss::UNSAID,
             Self::AllOverloaded => SingleMiss::unnamed(Unnamed::ClassicOverloaded),
+            Self::Declined => SingleMiss::unnamed(Unnamed::ClassicDeclined),
         }
     }
 }
@@ -1809,11 +1815,14 @@ enum Miss {
 
 /// The selection behind both single-worker entries: one pass, and one more
 /// when the pass found nobody available while a candidate the request may
-/// use is available now. On a second miss that still sees an available
-/// candidate, that candidate is taken directly so an oscillating overload
-/// veto cannot turn into `no_available_workers`. An all-overloaded verdict
-/// under `--worker-overload-shed` carries through `ClassicMiss::AllOverloaded`
-/// so failure classification does not re-read worker overload flags.
+/// use is available now. On a second miss that still sees available
+/// candidates, strict `x-smg-target-worker` headers resolve against that
+/// available set (declining on a miss via `ClassicMiss::Declined`), and
+/// retries prefer untried workers ahead of tried ones so an oscillating
+/// overload veto cannot turn into `no_available_workers`. An all-overloaded
+/// verdict under `--worker-overload-shed` carries through
+/// `ClassicMiss::AllOverloaded` so failure classification does not re-read
+/// worker overload flags.
 fn select_among(
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
@@ -1846,18 +1855,13 @@ fn select_among(
                 return Ok(worker);
             }
             Err(Miss::AllOverloaded) => return Err(ClassicMiss::AllOverloaded),
-            Err(Miss::Unavailable | Miss::Declined) => return Err(ClassicMiss::Unsaid),
+            Err(Miss::Declined) => return Err(ClassicMiss::Declined),
+            Err(Miss::Unavailable) => return Err(ClassicMiss::Unsaid),
         }
     }
 }
 
-/// One pass of the single-worker selection. `whole` names the
-/// snapshot's own list when `candidates` is that list as the registry holds
-/// it: the policy is told the list's name when the candidates reach it as
-/// that list, and reads which workers it was handed once something narrowed
-/// them (a candidate filter that refuses a worker, a policy that needs its
-/// candidates filtered for it, the engines a retry already tried). A miss
-/// says why ([`Miss`]).
+/// Pass one of `select_pass_with`, for tests.
 #[cfg(test)]
 fn select_pass(
     registry: &WorkerRegistry,
@@ -1872,6 +1876,16 @@ fn select_pass(
     )
 }
 
+/// One pass of the single-worker selection. `whole` names the
+/// snapshot's own list when `candidates` is that list as the registry holds
+/// it: the policy is told the list's name when the candidates reach it as
+/// that list, and reads which workers it was handed once something narrowed
+/// them (a candidate filter that refuses a worker, a policy that needs its
+/// candidates filtered for it, the engines a retry already tried). When
+/// `resolve_available` is true (the second pass), veto evaluation resolves a
+/// strict `x-smg-target-worker` index among available candidates (returning
+/// `Miss::Declined` when it misses) and prefers untried workers ahead of
+/// tried ones. A miss says why ([`Miss`]).
 fn select_pass_with(
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
@@ -2133,6 +2147,7 @@ pub(crate) fn classify_miss(
         SingleMiss::Unnamed(None) => by_pool(None, false),
         SingleMiss::Unnamed(Some(reason)) => match *reason {
             Unnamed::ClassicOverloaded => by_pool(None, true),
+            Unnamed::ClassicDeclined => Other(Unavailable),
             Unnamed::Unbound => Other(NoPlanBound(no_plan_bound(model_id, "single-request"))),
             Unnamed::Profile => Other(Refused(unknown_profile())),
             Unnamed::Refused => Other(DecisionFailed(decision_failed(model_id))),

@@ -8,8 +8,8 @@
 //! while a liveness veto still steers. If a veto cleared between selection and
 //! miss evaluation, `VetoOutcome::AvailableNow` reports an eligible worker
 //! from the same read (or `VetoOutcome::TargetMissed` when a strict target
-//! misses the available set). [`fallback_if_all_vetoed`] and
-//! [`shed_if_all_overloaded`] remain as thin wrappers for direct callers.
+//! misses the available set). [`fallback_if_all_vetoed`] delegates here;
+//! [`shed_if_all_overloaded`] remains for direct callers.
 //!
 //! The verdict is taken from the candidate pool the caller selected over, never
 //! from the model index: selection narrows by worker type and transport first,
@@ -151,6 +151,8 @@ pub(crate) enum VetoOutcome {
 pub(crate) enum AvailablePick<'a> {
     /// Return the first available candidate immediately.
     First,
+    /// Return the least-loaded available candidate (uniform tie-break).
+    LeastLoaded,
     /// Return the `idx`-th available candidate, or [`VetoOutcome::TargetMissed`]
     /// when at least one candidate is available and `idx` is `None` or out of bounds.
     Target(Option<usize>),
@@ -183,6 +185,8 @@ pub(crate) fn evaluate_veto_miss_with(
     let mut all_overloaded = true;
     let mut available_seen = 0usize;
     let mut fallback_available: Option<&Arc<dyn Worker>> = None;
+    let mut best_available: Option<(&Arc<dyn Worker>, usize)> = None;
+    let mut tied_available = 0u32;
     let mut best_overloaded: Option<(&Arc<dyn Worker>, usize)> = None;
     let mut tied_overloaded = 0u32;
     let mut best_stalled: Option<(&Arc<dyn Worker>, usize)> = None;
@@ -198,6 +202,13 @@ pub(crate) fn evaluate_veto_miss_with(
         if !state.overloaded && !state.stalled {
             match pick {
                 AvailablePick::First => return VetoOutcome::AvailableNow(Arc::clone(worker)),
+                AvailablePick::LeastLoaded => update_least_loaded(
+                    &mut best_available,
+                    &mut tied_available,
+                    worker,
+                    state.load,
+                    &mut rng,
+                ),
                 AvailablePick::Target(Some(target)) => {
                     if available_seen == target {
                         return VetoOutcome::AvailableNow(Arc::clone(worker));
@@ -214,7 +225,7 @@ pub(crate) fn evaluate_veto_miss_with(
             }
             continue;
         }
-        if available_seen > 0 || fallback_available.is_some() {
+        if available_seen > 0 || fallback_available.is_some() || best_available.is_some() {
             continue;
         }
         if !state.overloaded {
@@ -240,6 +251,9 @@ pub(crate) fn evaluate_veto_miss_with(
         }
     }
 
+    if let Some((worker, _)) = best_available {
+        return VetoOutcome::AvailableNow(Arc::clone(worker));
+    }
     if let Some(worker) = fallback_available {
         return VetoOutcome::AvailableNow(Arc::clone(worker));
     }
