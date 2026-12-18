@@ -472,8 +472,34 @@ fn assert_strand_bounds(
     max_shift
 }
 
+/// Accumulator sink for [`for_each_strand_row`].
+#[cfg(target_arch = "x86_64")]
+trait StrandRowSink {
+    fn add_row(&mut self, coefficient: f32, row: &[f32]);
+}
+
+#[cfg(target_arch = "x86_64")]
+impl<const VECS: usize> StrandRowSink for [[f32; 8]; VECS] {
+    #[inline(always)]
+    fn add_row(&mut self, coefficient: f32, row: &[f32]) {
+        accumulate_tile_row(self, row, coefficient);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl StrandRowSink for [f32] {
+    #[inline(always)]
+    fn add_row(&mut self, coefficient: f32, row: &[f32]) {
+        for (a, &s) in self.iter_mut().zip(row) {
+            *a = s.mul_add(coefficient, *a);
+        }
+    }
+}
+
 /// Walks `(coefficient, &strand_row[shift..shift + width])` across `orig_freq == 1` or
 /// constant-`shift` strand epochs under a single entry bounds proof.
+/// Uses `#[inline(always)]` [`StrandRowSink`] impls instead of closures so LLVM always inlines
+/// FMA accumulation into the multiversioned AVX2/FMA caller under every build profile.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn for_each_strand_row(
@@ -481,14 +507,14 @@ fn for_each_strand_row(
     mut taps: &[f32],
     (mut strand, mut shift): (usize, usize),
     width: usize,
-    mut on_row: impl FnMut(f32, &[f32]),
+    sink: &mut (impl StrandRowSink + ?Sized),
 ) {
     let (strands, strand_len, orig_freq) = grid;
     let max_shift = assert_strand_bounds(grid, taps.len(), (strand, shift), width);
     if orig_freq == 1 {
         let span = &strands[shift..max_shift + width];
         for (&c, row) in taps.iter().zip(span.windows(width)) {
-            on_row(c, row);
+            sink.add_row(c, row);
         }
         return;
     }
@@ -498,7 +524,7 @@ fn for_each_strand_row(
         assert!(shift + width <= strand_len);
         let epoch = &strands[strand * strand_len..(strand + take) * strand_len];
         for (&c, row) in epoch_taps.iter().zip(epoch.chunks_exact(strand_len)) {
-            on_row(c, &row[shift..shift + width]);
+            sink.add_row(c, &row[shift..shift + width]);
         }
         taps = rest;
         strand = 0;
@@ -560,9 +586,7 @@ fn convolve_tile<const VECS: usize>(
         }
         return acc;
     }
-    for_each_strand_row(grid, taps, (strand, shift), tile_width, |c, row| {
-        accumulate_tile_row(&mut acc, row, c);
-    });
+    for_each_strand_row(grid, taps, (strand, shift), tile_width, &mut acc);
     acc
 }
 
@@ -581,13 +605,8 @@ fn convolve_tail_8(
     if taps.is_empty() || len == 0 {
         return acc;
     }
-    let out = &mut acc[..len];
     let grid = (strands, strand_len, orig_freq);
-    for_each_strand_row(grid, taps, (strand, shift), len, |c, row| {
-        for (a, &s) in out.iter_mut().zip(row) {
-            *a = s.mul_add(c, *a);
-        }
-    });
+    for_each_strand_row(grid, taps, (strand, shift), len, &mut acc[..len]);
     acc
 }
 
