@@ -167,6 +167,8 @@ pub struct Answers {
     pub in_turn: bool,
     /// How long each answer took, in milliseconds.
     pub took_ms: Option<Bound>,
+    /// How many worker receipts each request left, by its request ID.
+    pub attempts: Option<Bound>,
     /// The one status whose answers the entry reads: every other rule of
     /// the entry holds of those answers alone.
     pub only: Option<u16>,
