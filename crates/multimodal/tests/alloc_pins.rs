@@ -1194,25 +1194,40 @@ fn gemma4_shared_wide_kernel_drops_before_unrelated_later_images() {
         })
     };
     let (_, one_off_peak) = peak_of(&[&a, &b, &c, &d]);
-    let (aabc_bytes, aabc_peak) = peak_of(&[&a, &a, &b, &c]);
-    assert!(
-        aabc_peak <= one_off_peak + 256 * 1024,
-        "[A, A, B, C] peak {aabc_peak} exceeded one-off peak {one_off_peak} by > 256 KiB"
-    );
-    let mut expected = Vec::with_capacity(aabc_bytes.len());
-    for img in [&a, &a, &b, &c] {
-        expected.extend_from_slice(
-            &processor
-                .preprocess(&[img])
-                .expect("single wide")
-                .encoder_input
-                .into_bytes_as(EncoderDtype::Float32)
-                .expect("f32"),
+    for (label, batch) in [
+        ("[A, A, B, C]", [&a, &a, &b, &c]),
+        ("[A, A, B, B]", [&a, &a, &b, &b]),
+        ("[A, B, A, C]", [&a, &b, &a, &c]),
+        ("[A, B, B, A]", [&a, &b, &b, &a]),
+    ] {
+        let (bytes, peak) = peak_of(&batch);
+        assert!(
+            peak <= one_off_peak + 256 * 1024,
+            "{label} peak {peak} exceeded one-off peak {one_off_peak} by > 256 KiB"
         );
+        if label == "[A, A, B, C]" || label == "[A, B, A, C]" {
+            let mut expected = Vec::with_capacity(bytes.len());
+            for img in batch {
+                expected.extend_from_slice(
+                    &processor
+                        .preprocess(&[img])
+                        .expect("single wide")
+                        .encoder_input
+                        .into_bytes_as(EncoderDtype::Float32)
+                        .expect("f32"),
+                );
+            }
+            assert!(
+                bytes == expected,
+                "{label} bytes must match single-image calls"
+            );
+        }
     }
+    let (_, one_off_5) = peak_of(&[&a, &b, &c, &d, &wide(199_996)]);
+    let (_, abcaa_peak) = peak_of(&[&a, &b, &c, &a, &a]);
     assert!(
-        aabc_bytes == expected,
-        "[A, A, B, C] bytes must match single-image calls"
+        abcaa_peak <= one_off_5 + 256 * 1024,
+        "[A, B, C, A, A] peak {abcaa_peak} exceeded 5-image one-off peak {one_off_5} by > 256 KiB"
     );
 }
 

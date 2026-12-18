@@ -482,13 +482,22 @@ impl<'a> BatchEncoder<'a> {
             .as_ref()
     }
 
-    /// Reuse the cached clip kernel for `source`, or build one only when `source` repeats later.
+    /// Reuse the cached clip kernel for `source`, or build one when `share` is set for a run.
     fn shared_resize(
         &mut self,
         share: bool,
         source: (u32, u32),
         layout: &Layout,
     ) -> Option<&ClipBicubic> {
+        if self
+            .shared
+            .as_ref()
+            .is_some_and(|kernels| !kernels.takes(source.0, source.1))
+        {
+            // Drop any non-matching kernel before building or falling back so two wide kernels
+            // are never live simultaneously.
+            self.shared = None;
+        }
         if self.pixels.filter != FilterType::CatmullRom
             || (layout.height, layout.width) == (source.1 as usize, source.0 as usize)
         {
@@ -669,57 +678,13 @@ fn encode_wire<F: RgbSource, W: StripWriter>(
     Ok(layout.num_patches() / (params.pool * params.pool))
 }
 
-/// For each position `i`, whether `sizes[i]` appears again at some `j > i`.
-fn has_later_same_size(sizes: &[(u32, u32)]) -> Vec<bool> {
-    let mut order: Vec<((u32, u32), usize)> = sizes
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(index, size)| (size, index))
-        .collect();
-    order.sort_unstable();
-    let mut later = vec![false; sizes.len()];
-    for pair in order.windows(2) {
-        if pair[0].0 == pair[1].0 {
-            later[pair[0].1] = true;
-        }
-    }
-    later
-}
-
-/// Per-batch kernel reuse plan decided once ahead of [`stack`]'s frame loop.
-enum SharePlan {
-    None,
-    Uniform(usize),
-    Mixed(Vec<bool>),
-}
-
-impl SharePlan {
-    fn for_batch<F: RgbSource>(frames: &[F], pixels: &Pixels) -> Self {
-        // Invalid batches stay on the per-frame one-off road so errors, their order, and
-        // `KEPT_KERNELS` admissions match per-frame encoding rather than preflighting ahead.
-        if !pixels.do_resize
-            || pixels.filter != FilterType::CatmullRom
-            || frames.len() <= 1
-            || !frames.iter().all(RgbSource::has_valid_rgb)
-        {
-            return Self::None;
-        }
-        let first = frames[0].dimensions();
-        if frames[1..].iter().all(|frame| frame.dimensions() == first) {
-            return Self::Uniform(frames.len());
-        }
-        let sizes: Vec<(u32, u32)> = frames.iter().map(RgbSource::dimensions).collect();
-        Self::Mixed(has_later_same_size(&sizes))
-    }
-
-    fn repeats_after(&self, index: usize) -> bool {
-        match self {
-            Self::None => false,
-            Self::Uniform(len) => index + 1 < *len,
-            Self::Mixed(later) => later[index],
-        }
-    }
+/// Whether frame `index` shares a resize kernel with `index + 1` inside an unbroken equal-size run.
+fn shares_with_next<F: RgbSource>(frames: &[F], index: usize, pixels: &Pixels) -> bool {
+    pixels.do_resize
+        && pixels.filter == FilterType::CatmullRom
+        && frames
+            .get(index + 1)
+            .is_some_and(|next| next.dimensions() == frames[index].dimensions())
 }
 
 /// Encode a batch of images or frames along the first dimension.
@@ -744,13 +709,14 @@ fn stack<F: RgbSource>(
     let mut values = scratch::try_take_f32_for_whole_write(elements).map_err(refused)?;
     let mut encoder = BatchEncoder::new(params, pixels);
     let mut layouts = Vec::with_capacity(count);
-    let share_plan = SharePlan::for_batch(frames, pixels);
+    let all_valid = frames.iter().all(RgbSource::has_valid_rgb);
     for (index, (frame, band)) in frames
         .iter()
         .zip(values.chunks_exact_mut(frame_values))
         .enumerate()
     {
-        layouts.push(encoder.encode(frame, share_plan.repeats_after(index), band)?);
+        let share = all_valid && shares_with_next(frames, index, pixels);
+        layouts.push(encoder.encode(frame, share, band)?);
     }
     // Release resize kernels and writer tables before allocating `positions` to keep peak live
     // bytes below the per-frame resize peak.
@@ -1887,24 +1853,51 @@ mod tests {
         }
     }
 
-    /// `has_later_same_size` matches the quadratic oracle across structured and random batches.
+    /// `shares_with_next` matches the adjacent-run oracle across fixed, random, and off configs.
     #[test]
-    fn has_later_same_size_matches_quadratic_oracle() {
+    fn shares_with_next_matches_adjacent_run_oracle() {
+        let pixels_on = Pixels::from_config(&PreProcessorConfig::default()).unwrap();
+        let pixels_no_resize =
+            Pixels::from_config(&PreProcessorConfig::from_json(r#"{"do_resize":false}"#).unwrap())
+                .unwrap();
+        let pixels_bilinear = Pixels::from_config(
+            &PreProcessorConfig::from_json(r#"{"do_resize":true,"resampling":2}"#).unwrap(),
+        )
+        .unwrap();
         let oracle = |sizes: &[(u32, u32)]| -> Vec<bool> {
             (0..sizes.len())
-                .map(|i| sizes[i + 1..].contains(&sizes[i]))
+                .map(|i| i + 1 < sizes.len() && sizes[i + 1] == sizes[i])
                 .collect()
         };
-        let fixed: Vec<Vec<(u32, u32)>> = vec![
+        let check = |batch: &[(u32, u32)], label: &str| {
+            let frames: Vec<RgbFrameRef<'_>> = batch
+                .iter()
+                .map(|&(w, h)| RgbFrameRef {
+                    width: w,
+                    height: h,
+                    data: &[],
+                })
+                .collect();
+            let got: Vec<bool> = (0..frames.len())
+                .map(|i| shares_with_next(&frames, i, &pixels_on))
+                .collect();
+            assert_eq!(got, oracle(batch), "{label}");
+            for off in [&pixels_no_resize, &pixels_bilinear] {
+                assert!(
+                    (0..frames.len()).all(|i| !shares_with_next(&frames, i, off)),
+                    "{label} disabled"
+                );
+            }
+        };
+        for batch in [
             vec![],
             vec![(64, 64)],
             vec![(64, 64); 8],
             vec![(64, 64), (64, 65), (65, 64), (65, 65)],
             vec![(10, 20), (10, 20), (30, 40), (50, 60)],
             vec![(10, 20), (30, 40), (10, 20), (50, 60), (30, 40)],
-        ];
-        for batch in fixed {
-            assert_eq!(has_later_same_size(&batch), oracle(&batch), "{batch:?}");
+        ] {
+            check(&batch, "fixed");
         }
         let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut next = || {
@@ -1922,7 +1915,7 @@ mod tests {
                     (100 + (id % 5), 200 + (id / 5))
                 })
                 .collect();
-            assert_eq!(has_later_same_size(&batch), oracle(&batch), "case {case}");
+            check(&batch, "random");
         }
     }
 }
