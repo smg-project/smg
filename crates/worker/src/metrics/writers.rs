@@ -16,7 +16,7 @@ use arc_swap::{ArcSwap, Guard};
 use dashmap::DashMap;
 use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
 use once_cell::sync::Lazy;
-use rustc_hash::FxBuildHasher;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use super::series;
 use crate::{identity::basic::Worker, metrics::intern_model_label};
@@ -1616,17 +1616,37 @@ impl Metrics {
     /// Core gauges are per DP rank (`dp_rank` bounded by dp_size) and carry
     /// `role`, the role their worker is registered in
     /// ([`registered_engine_role`]), so a pool's load splits by role whether
-    /// or not its engines report one. PD gauges are emitted only for ranks
-    /// that carry a `disagg` section, labeled by the engine-reported role
-    /// (`prefill`/`decode`/`null`).
+    /// or not its engines report one. For an annotated fleet rollup
+    /// (`!response.ranks_are_dp_ranks()`), running and waiting request
+    /// counts sum across rows sharing a `dp_rank`. PD gauges are emitted
+    /// only for ranks that carry a `disagg` section, labeled by the
+    /// engine-reported role (`prefill`/`decode`/`null`).
     pub fn record_engine_load(
         worker: &dyn Worker,
         model_id: &str,
         role: &'static str,
         response: &crate::worker::WorkerLoadResponse,
     ) {
+        if response.ranks_are_dp_ranks() {
+            for load in response.current_ranks() {
+                Self::record_engine_rank_load(worker, model_id, role, load);
+            }
+            return;
+        }
+        let mut counts = FxHashMap::<i32, (f64, f64)>::default();
         for load in response.current_ranks() {
-            Self::record_engine_rank_load(worker, model_id, role, load);
+            let (running, waiting) = counts.entry(load.dp_rank).or_default();
+            *running += f64::from(load.num_running_reqs);
+            *waiting += f64::from(load.num_waiting_reqs);
+        }
+        for load in response.current_ranks() {
+            Self::record_engine_rank_load_with_counts(
+                worker,
+                model_id,
+                role,
+                load,
+                counts.get(&load.dp_rank).copied(),
+            );
         }
     }
 
@@ -1642,6 +1662,16 @@ impl Metrics {
         role: &'static str,
         load: &crate::worker::SchedulerLoadSnapshot,
     ) {
+        Self::record_engine_rank_load_with_counts(worker, model_id, role, load, None);
+    }
+
+    fn record_engine_rank_load_with_counts(
+        worker: &dyn Worker,
+        model_id: &str,
+        role: &'static str,
+        load: &crate::worker::SchedulerLoadSnapshot,
+        counts: Option<(f64, f64)>,
+    ) {
         let worker_url = worker.url();
         if let Some(kept) = worker.metric_handles().and_then(WorkerHandles::kept) {
             let mut kept_loads = kept.engine_loads.lock();
@@ -1656,7 +1686,7 @@ impl Metrics {
             };
             let recorded = rank
                 .map(|rank| {
-                    Self::set_engine_rank_gauges(rank, worker_url, model_id, role, load);
+                    Self::set_engine_rank_gauges(rank, worker_url, model_id, role, load, counts);
                 })
                 .is_some();
             if recorded {
@@ -1672,6 +1702,7 @@ impl Metrics {
             model_id,
             role,
             load,
+            counts,
         );
     }
 
@@ -1684,6 +1715,7 @@ impl Metrics {
         model_id: &str,
         role: &'static str,
         load: &crate::worker::SchedulerLoadSnapshot,
+        counts: Option<(f64, f64)>,
     ) {
         let dp_rank = load.dp_rank;
         // The role is the worker's, and a worker of another role at the URL
@@ -1704,8 +1736,14 @@ impl Metrics {
                 role,
             )
         });
-        core.running.set(load.num_running_reqs as f64);
-        core.waiting.set(load.num_waiting_reqs as f64);
+        let (running, waiting) = counts.unwrap_or_else(|| {
+            (
+                f64::from(load.num_running_reqs),
+                f64::from(load.num_waiting_reqs),
+            )
+        });
+        core.running.set(running);
+        core.waiting.set(waiting);
         core.token_usage.set(load.token_usage);
         core.gen_throughput.set(load.gen_throughput);
         core.cache_hit_rate.set(load.cache_hit_rate);

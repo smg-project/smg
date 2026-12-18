@@ -1,5 +1,9 @@
 shows: A send stops counting after the profile's limit, so the next request returns to the worker that took it.
 
+not_under:
+  - file: not-under-long-ttl.yaml
+    why: With a 60-second TTL, the earlier sends still count and send after to b.
+
 workers:
   - name: a
   - name: b
