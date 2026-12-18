@@ -414,6 +414,11 @@ fn refused(error: TryReserveError) -> TransformError {
     TransformError::ReserveRefused(format!("cannot reserve Muse Spark patch output: {error}"))
 }
 
+/// The request's error for a resized-frame buffer that cannot be reserved.
+fn refused_frame(error: TryReserveError) -> TransformError {
+    TransformError::ReserveRefused(format!("cannot reserve Muse Spark resized frame: {error}"))
+}
+
 /// Muse Spark image and video processor.
 #[derive(Debug, Clone, Copy)]
 pub struct MuseSparkVisionProcessor {
@@ -497,7 +502,7 @@ impl MuseSparkVisionProcessor {
                             .saturating_mul(features),
                     )
                     .map_err(refused)?;
-                    if !uniform_sizes {
+                    if do_resize && !uniform_sizes {
                         return Err(TransformError::InconsistentShapes);
                     }
                     if do_resize && (width, height) != (first.width, first.height) {
@@ -521,7 +526,7 @@ impl MuseSparkVisionProcessor {
                 let frame_bytes = frame_byte_len(plan)?;
                 if slot_count == slot_bufs.len() {
                     let mut buf = Vec::new();
-                    buf.try_reserve_exact(frame_bytes).map_err(refused)?;
+                    buf.try_reserve_exact(frame_bytes).map_err(refused_frame)?;
                     buf.resize(frame_bytes, 0);
                     slot_bufs.push(buf);
                 }
@@ -693,7 +698,9 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
                 let frame_bytes = frame_byte_len(*plan)?;
                 if reuse_buf.len() != frame_bytes {
                     reuse_buf.clear();
-                    reuse_buf.try_reserve_exact(frame_bytes).map_err(refused)?;
+                    reuse_buf
+                        .try_reserve_exact(frame_bytes)
+                        .map_err(refused_frame)?;
                     reuse_buf.resize(frame_bytes, 0);
                 }
                 if kernels.resize_into(width as u32, height as u32, &data, &mut reuse_buf) {
@@ -754,7 +761,10 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
         _clip: &VideoClipOptions,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         for frame in frames {
-            if frame.data.len() != frame.width as usize * frame.height as usize * CHANNELS {
+            let expected = (frame.width as usize)
+                .checked_mul(frame.height as usize)
+                .and_then(|pixels| pixels.checked_mul(CHANNELS));
+            if expected != Some(frame.data.len()) {
                 return Err(TransformError::ShapeError(format!(
                     "Muse Spark RGB frame holds {} bytes for {}x{}",
                     frame.data.len(),
