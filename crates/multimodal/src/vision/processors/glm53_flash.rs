@@ -520,6 +520,23 @@ impl ClipResize {
     }
 }
 
+/// `raw`, a `source` (width, height) frame, resized to `content` (height,
+/// width) by the one-off kernel of `filter`.
+fn resize_one_off(
+    raw: &[u8],
+    (source_w, source_h): (u32, u32),
+    (content_h, content_w): (usize, usize),
+    filter: FilterType,
+) -> Result<Vec<u8>, TransformError> {
+    let (out_w, out_h) = (content_w as u32, content_h as u32);
+    let resized = if filter == FilterType::CatmullRom {
+        resize_bicubic_torch_aa_rgb(raw, source_w, source_h, out_w, out_h)?
+    } else {
+        resize_rgb_bytes(raw, source_w, source_h, out_w, out_h, filter)?
+    };
+    Ok(resized.into_raw())
+}
+
 /// One frame's content as the reference lays it out before its zero padding:
 /// the frame resized to the content size. The reference image and video
 /// processors resize with the torchvision antialiased kernel on the bytes
@@ -538,27 +555,11 @@ fn prepare<'a, F: RgbSource>(
     if !do_resize || (source_w as usize, source_h as usize) == (content_w, content_h) {
         return Ok(raw);
     }
-    let resized = if filter == FilterType::CatmullRom {
-        resize_bicubic_torch_aa_rgb(
-            raw.as_ref(),
-            source_w,
-            source_h,
-            content_w as u32,
-            content_h as u32,
-        )?
-    } else {
-        resize_rgb_bytes(
-            raw.as_ref(),
-            source_w,
-            source_h,
-            content_w as u32,
-            content_h as u32,
-            filter,
-        )?
-    };
-    Ok(Cow::Owned(resized.into_raw()))
+    resize_one_off(&raw, (source_w, source_h), geometry.content, filter).map(Cow::Owned)
 }
 
+/// [`prepare`] reusing `shared` bicubic kernels across frames of a clip, building
+/// `shared` lazily only after `frame.rgb()` validates the first frame's bytes.
 fn prepare_shared<'a, F: RgbSource>(
     frame: &'a F,
     geometry: Geometry,
@@ -590,30 +591,14 @@ fn prepare_shared<'a, F: RgbSource>(
     {
         return Ok(Cow::Owned(bytes));
     }
-    let resized = if filter == FilterType::CatmullRom {
-        resize_bicubic_torch_aa_rgb(
-            raw.as_ref(),
-            source_w,
-            source_h,
-            content_w as u32,
-            content_h as u32,
-        )?
-    } else {
-        resize_rgb_bytes(
-            raw.as_ref(),
-            source_w,
-            source_h,
-            content_w as u32,
-            content_h as u32,
-            filter,
-        )?
-    };
-    Ok(Cow::Owned(resized.into_raw()))
+    resize_one_off(&raw, (source_w, source_h), geometry.content, filter).map(Cow::Owned)
 }
 
-/// Append resized RGB frames to `values` as merged patch rows with temporal
-/// padding; a `values` with no allocation yet takes a pooled buffer first.
-/// After an error `values` holds a partial append.
+/// Append resized RGB frames to `values` as merged patch rows with temporal padding; an
+/// unallocated `values` takes a pooled buffer first, and errors leave a partial append. On the
+/// video path with an empty `values`, replaces `values` with an unfilled `buffer_pool::try_take`
+/// (dropping prior capacity), overwrites every byte before `Ok`, and clears `values` on `Err` so
+/// no stale pooled bytes stay reachable.
 fn encode<const IS_VIDEO: bool, F: RgbSource>(
     frames: &[F],
     budget_frames: usize,
@@ -739,31 +724,34 @@ fn encode<const IS_VIDEO: bool, F: RgbSource>(
                         }
                         let (red, rest) = patch.split_at_mut(channel);
                         let (green, blue) = rest.split_at_mut(channel);
-                        if full && short_rows {
+                        if full && (short_rows || whole_rows) {
                             let first = (top * content_w + left) * 3;
                             for (temporal, raw) in prepared.iter().enumerate() {
                                 let at = temporal * plane;
-                                splitter.split_rows_short(
-                                    &raw[first..],
-                                    content_w,
+                                let (r, g, b) = (
                                     &mut red[at..at + plane],
                                     &mut green[at..at + plane],
                                     &mut blue[at..at + plane],
-                                    params.patch,
                                 );
-                            }
-                        } else if full && whole_rows {
-                            let first = (top * content_w + left) * 3;
-                            for (temporal, raw) in prepared.iter().enumerate() {
-                                let at = temporal * plane;
-                                splitter.split_rows(
-                                    &raw[first..],
-                                    content_w,
-                                    &mut red[at..at + plane],
-                                    &mut green[at..at + plane],
-                                    &mut blue[at..at + plane],
-                                    params.patch,
-                                );
+                                if short_rows {
+                                    splitter.split_rows_short(
+                                        &raw[first..],
+                                        content_w,
+                                        r,
+                                        g,
+                                        b,
+                                        params.patch,
+                                    );
+                                } else {
+                                    splitter.split_rows(
+                                        &raw[first..],
+                                        content_w,
+                                        r,
+                                        g,
+                                        b,
+                                        params.patch,
+                                    );
+                                }
                             }
                         } else {
                             for (temporal, raw) in prepared.iter().enumerate() {
