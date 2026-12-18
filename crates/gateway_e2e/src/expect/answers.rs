@@ -89,10 +89,27 @@ pub(super) fn answers(want: &Answers, got: &[Answer], seen: &Seen, findings: &mu
             by_worker()
         ));
     }
-    if let Some(answer) = want.in_turn.then(|| out_of_turn(got)).flatten() {
-        findings.push(format!(
-            "`{of}`: the workers did not serve in turn from answer {answer}"
-        ));
+    match want.in_turn.flatten() {
+        Some(true) => {
+            if let Some(answer) = out_of_turn(got) {
+                findings.push(format!(
+                    "`{of}`: the workers did not serve in turn from answer {answer}"
+                ));
+            }
+        }
+        Some(false) => {
+            if let Some(missing) = got.iter().position(|answer| answer.worker.is_none()) {
+                findings.push(format!(
+                    "`{of}`: answer {} names no worker, so the turn order cannot be read",
+                    missing + 1
+                ));
+            } else if out_of_turn(got).is_none() {
+                findings.push(format!(
+                    "`{of}`: the workers served in turn, where the cell expects the turns broken"
+                ));
+            }
+        }
+        None => {}
     }
     if let Some(bound) = &want.took_ms {
         findings.extend(broken(
@@ -101,6 +118,46 @@ pub(super) fn answers(want: &Answers, got: &[Answer], seen: &Seen, findings: &mu
             &format!("did not take {bound} ms"),
             |answer| answer.came() && !bound.holds(answer.took_ms),
         ));
+    }
+    if let Some(bound) = &want.attempts {
+        let receipts = &seen.receipts;
+        let mut ambiguous = got.iter().enumerate().filter_map(|(index, answer)| {
+            answer
+                .came()
+                .then(|| {
+                    receipts
+                        .ambiguity(&answer.id)
+                        .map(|why| (index, answer, why))
+                })
+                .flatten()
+        });
+        if let Some((index, first, why)) = ambiguous.next() {
+            findings.push(format!(
+                "`{of}`: {} of {} answers have an ambiguous request id, so `attempts` cannot tell \
+                 their receipts apart; the first is answer {} (id `{}`: {why})",
+                ambiguous.count() + 1,
+                got.len(),
+                index + 1,
+                first.id
+            ));
+        } else {
+            let mut breaking = got.iter().enumerate().filter(|(_, answer)| {
+                answer.came() && !bound.holds(receipts.attempts(&answer.id) as u64)
+            });
+            if let Some((index, first)) = breaking.next() {
+                let workers = receipts.workers_of(&first.id);
+                findings.push(format!(
+                    "`{of}`: {} of {} answers did not reach a worker {bound} time(s); the first \
+                     is answer {} (id `{}`, received {} time(s) by {:?})",
+                    breaking.count() + 1,
+                    got.len(),
+                    index + 1,
+                    first.id,
+                    workers.len(),
+                    workers
+                ));
+            }
+        }
     }
     if let Some(order) = &want.ended_before {
         end_order(of, got, seen, order.as_ref(), true, findings);

@@ -643,6 +643,337 @@ fn a_passing_run_leaves_a_replacement_run_folder_alone() {
 }
 
 #[tokio::test]
+async fn when_a_script_fails_open_requests_are_drained_and_seen_is_still_written() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::mpsc,
+    };
+
+    use serde_json::{json, Value};
+
+    use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("cell");
+    bed::own_run_folder(&dir).unwrap();
+
+    // First request (closed) gets 200; second request (open) blocks until client disconnects.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway_url = format!("http://{}", listener.local_addr().unwrap());
+    let (closed_tx, closed_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        // Request 1: closed send `first`.
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0_u8; 4096];
+        let _ = stream.read(&mut buf);
+        let body = r#"{"ok":true}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(reply.as_bytes());
+        drop(stream);
+
+        // Request 2: open send `held`; wait until the harness aborts and closes the socket.
+        let (mut open_stream, _) = listener.accept().unwrap();
+        let _ = open_stream.read(&mut buf);
+        loop {
+            match open_stream.read(&mut buf) {
+                Ok(0) | Err(_) => {
+                    let _ = closed_tx.send(());
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+    });
+
+    let metrics_url = writing(|_| {
+        let body = "smg_policy_admission_requests_total{admission=\"gate\",band=\"0\",result=\"held\"} 0\n";
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let admin = serving(|_| {
+        json!({
+            "workers": [{ "worker": "http:7001", "requests": 1 }],
+            "records": [{
+                "seq": 1,
+                "arrived_unix_ns": 100,
+                "worker": "http:7001",
+                "role": null,
+                "request_id": "",
+                "x_request_id": "e2e-1-first"
+            }],
+            "next": 1
+        })
+    });
+
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    *gateway_of(&mut bed) = gateway_url;
+    *metrics_of(&mut bed) = format!("{metrics_url}/metrics");
+    with_admin(&mut bed, "a", &admin, "http:7001");
+
+    let loaded = Loaded {
+        name: "fail/seen".to_string(),
+        dir: dir.clone(),
+        cell: cell::parse(
+            "
+shows: A script that fails mid-run with an open request.
+workers: [{ name: a }]
+script:
+  - send: { as: first }
+  - send: { as: held, open: true, held: true }
+  - until:
+      metric: { name: smg_policy_admission_held, is: 99 }
+      within_ms: 100
+expect:
+  - answers: { of: first, status: 200 }
+",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: Default::default(),
+    };
+
+    let client = http::client().unwrap();
+    let failed = run_on_bed(&loaded, &mut bed, &dir, &client)
+        .await
+        .unwrap_err();
+    assert!(format!("{failed:#}").contains("step 3"), "{failed:#}");
+
+    // The open request was drained and closed before `run_on_bed` returned.
+    closed_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("open request connection closed when script failed");
+
+    // `seen.json` was still written with step 1's answer and per-id receipts.
+    let seen_text = fs::read_to_string(dir.join(SEEN_FILE)).expect("seen.json written on failure");
+    let seen: Value = serde_json::from_str(&seen_text).unwrap();
+    assert_eq!(seen["answers"]["first"][0]["status"], 200);
+    assert_eq!(seen["answers"]["first"][0]["id"], "e2e-1-first");
+    assert_eq!(seen["receipts"]["sent"].as_array().unwrap().len(), 2);
+    assert_eq!(seen["receipts"]["by_id"]["e2e-1-first"][0]["worker"], "a");
+}
+
+#[tokio::test]
+async fn controller_cell_fails_when_gateway_places_a_request_without_its_controller() {
+    use serde_json::{json, Value};
+
+    use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("cell");
+    bed::own_run_folder(&dir).unwrap();
+
+    let gateway = serving(|_| json!({ "ok": true }));
+    let metrics_url = writing(|_| {
+        let body = "\
+smg_worker_requests_active{worker=\"http://127.0.0.1:7001\"} 0\n\
+smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 1\n\
+smg_worker_selection_total{policy=\"default\"} 1\n\
+smg_policy_placed_without_controller_total{reason=\"late\"} 1\n";
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let admin = serving(|_| {
+        json!({
+            "workers": [{ "worker": "http:7001", "requests": 1 }],
+            "records": [{
+                "seq": 1,
+                "arrived_unix_ns": 100,
+                "worker": "http:7001",
+                "role": null,
+                "request_id": "",
+                "x_request_id": "e2e-1-burst"
+            }],
+            "next": 1
+        })
+    });
+
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    *gateway_of(&mut bed) = gateway;
+    *metrics_of(&mut bed) = format!("{metrics_url}/metrics");
+    with_admin(&mut bed, "a", &admin, "http:7001");
+
+    let loaded = Loaded {
+        name: "controller/local-fallback".to_string(),
+        dir: dir.clone(),
+        cell: cell::parse(
+            "
+shows: A controller cell whose gateway fell back locally.
+controller: { replicas: [lead] }
+workers: [{ name: a }]
+script:
+  - send: { as: burst }
+expect:
+  - answers: { of: burst, status: 200 }
+",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: Default::default(),
+    };
+
+    let client = http::client().unwrap();
+    let findings = run_on_bed(&loaded, &mut bed, &dir, &client).await.unwrap();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].contains("smg_policy_placed_without_controller_total")
+            && findings[0].contains("late=1"),
+        "{findings:?}"
+    );
+    let seen: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join(SEEN_FILE)).unwrap()).unwrap();
+    assert_eq!(seen["trace"]["without_controller"]["late"], 1);
+}
+
+#[tokio::test]
+async fn seen_is_written_before_invariants_and_explain_checks_can_time_out() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
+    };
+
+    use serde_json::{json, Value};
+
+    use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("cell");
+    bed::own_run_folder(&dir).unwrap();
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let metrics_url = writing(move |_| {
+        let read = reads.fetch_add(1, Ordering::SeqCst);
+        if read == 0 {
+            let body = "\
+smg_worker_requests_active{worker=\"http://127.0.0.1:7001\"} 0\n\
+smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 1\n";
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        } else {
+            let _ = entered_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+            String::new()
+        }
+    });
+    let gateway = serving(|_| json!({ "ok": true }));
+    let admin = serving(|_| {
+        json!({
+            "workers": [{ "worker": "http:7001", "requests": 1 }],
+            "records": [{
+                "seq": 1, "arrived_unix_ns": 100, "worker": "http:7001",
+                "role": null, "request_id": "", "x_request_id": "e2e-1-burst"
+            }],
+            "next": 1
+        })
+    });
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    *gateway_of(&mut bed) = gateway;
+    *metrics_of(&mut bed) = format!("{metrics_url}/metrics");
+    with_admin(&mut bed, "a", &admin, "http:7001");
+
+    let loaded = Loaded {
+        name: "timeout/seen".to_string(),
+        dir: dir.clone(),
+        cell: cell::parse(
+            "
+shows: Seen snapshot is published before checks can time out.
+workers: [{ name: a }]
+script: [{ send: { as: burst } }]
+expect: [{ answers: { of: burst, status: 200 } }]
+",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: Default::default(),
+    };
+
+    use tokio::sync::oneshot;
+    let client = http::client().unwrap();
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = entered_rx.recv_timeout(Duration::from_secs(5));
+        let _ = cancel_tx.send(());
+    });
+    tokio::select! {
+        _ = run_on_bed(&loaded, &mut bed, &dir, &client) => panic!("expected check stall"),
+        _ = cancel_rx => {}
+    }
+    let _ = release_tx.send(());
+
+    let seen_text = fs::read_to_string(dir.join(SEEN_FILE))
+        .expect("seen.json written before invariant and explain checks");
+    let seen: Value = serde_json::from_str(&seen_text).unwrap();
+    assert_eq!(seen["answers"]["burst"][0]["status"], 200);
+    assert_eq!(seen["receipts"]["by_id"]["e2e-1-burst"][0]["worker"], "a");
+}
+
+#[tokio::test]
+async fn script_failure_attaches_seen_write_error_to_original_step_error() {
+    use serde_json::json;
+
+    use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+
+    let root = tempfile::tempdir().unwrap();
+    let missing_dir = root.path().join("missing-dir");
+
+    let admin = serving(
+        |_| json!({ "workers": [{ "worker": "http:7001", "requests": 0 }], "records": [], "next": 0 }),
+    );
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    *gateway_of(&mut bed) = serving(|_| json!({ "ok": true }));
+    *metrics_of(&mut bed) = format!(
+        "{}/metrics",
+        writing(|_| "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into())
+    );
+    with_admin(&mut bed, "a", &admin, "http:7001");
+
+    let loaded = Loaded {
+        name: "fail/write-seen".to_string(),
+        dir: missing_dir.clone(),
+        cell: cell::parse(
+            "
+shows: Script fails and seen.json cannot be written.
+workers: [{ name: a }]
+script:
+  - until: { metric: { name: smg_policy_admission_held, is: 99 }, within_ms: 50 }
+expect:
+  - received: { a: 0 }
+",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: Default::default(),
+    };
+
+    let client = http::client().unwrap();
+    let err = run_on_bed(&loaded, &mut bed, &missing_dir, &client)
+        .await
+        .unwrap_err();
+    let text = format!("{err:#}");
+    assert!(text.contains("step 1"), "{text}");
+    assert!(text.contains(SEEN_FILE), "missing write_seen error: {text}");
+}
+
+#[tokio::test]
 async fn run_until_stops_before_spawning_cells_when_stop_is_ready() {
     let root = tempfile::tempdir().unwrap();
     let cells = cells_under(root.path());
@@ -822,4 +1153,331 @@ expect: [{ answers: { of: one, status: 200 } }]
         text.contains("spec-2.yaml") && text.contains("leads into the run folder"),
         "{text}"
     );
+}
+
+#[tokio::test]
+async fn a_not_under_spec_linking_into_the_run_folder_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let cells = root.path().join("cells");
+    let dir = cells.join("scorers/linked");
+    fs::create_dir_all(&dir).unwrap();
+    let out = root.path().join("out");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(
+        out.join("target.yaml"),
+        b"apiVersion: smg.policy/v1\nprofiles: { default: { pick: round-robin } }\n",
+    )
+    .unwrap();
+    let cell_yaml = "
+shows: A linked not_under spec.
+not_under: [{ file: other.yaml }]
+workers: [{ name: only }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    fs::write(dir.join(CELL_FILE), cell_yaml).unwrap();
+    fs::write(dir.join(SPEC_FILE), b"apiVersion: smg.policy/v1\n").unwrap();
+    symlink(out.join("target.yaml"), dir.join("other.yaml")).unwrap();
+    let loaded = cell::load(&cells, &dir).unwrap();
+    let refused = run(vec![loaded], &[], stand_ins(out)).await.unwrap_err();
+    let text = format!("{refused:#}");
+    assert!(
+        text.contains("other.yaml") && text.contains("leads into the run folder"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_not_under_run_folder_symlink_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let cells = root.path().join("cells");
+    let dir = cells.join("scorers/linked-out");
+    fs::create_dir_all(&dir).unwrap();
+    let cell_yaml = "
+shows: A cell with not_under.
+not_under: [{ file: other.yaml }]
+workers: [{ name: only }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    fs::write(dir.join(CELL_FILE), cell_yaml).unwrap();
+    fs::write(dir.join(SPEC_FILE), b"apiVersion: smg.policy/v1\n").unwrap();
+    fs::write(
+        dir.join("other.yaml"),
+        b"apiVersion: smg.policy/v1\nprofiles: { default: { pick: round-robin } }\n",
+    )
+    .unwrap();
+    let out = root.path().join("out");
+    let cell_out = out.join("scorers/linked-out");
+    fs::create_dir_all(&cell_out).unwrap();
+    let elsewhere = root.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    symlink(&elsewhere, cell_out.join(NOT_UNDER_DIR)).unwrap();
+
+    let loaded = cell::load(&cells, &dir).unwrap();
+    let refused = run(vec![loaded], &[], stand_ins(out)).await.unwrap_err();
+    let text = format!("{refused:#}");
+    assert!(text.contains("is a link"), "{text}");
+}
+
+#[tokio::test]
+async fn eval_not_under_requires_expectations_to_fail_and_rejects_passing_neighbor() {
+    use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+
+    let root = tempfile::tempdir().unwrap();
+    let cells = root.path().join("cells");
+    let dir = cells.join("scorers/check");
+    fs::create_dir_all(&dir).unwrap();
+    let cell_yaml = "
+shows: Expects worker b to serve the probe.
+not_under: [{ file: other.yaml }]
+workers: [{ name: a }, { name: b }]
+script: [{ send: { as: probe } }]
+expect: [{ answers: { of: probe, status: 200, worker: { b: 1 } } }]
+";
+    fs::write(dir.join(CELL_FILE), cell_yaml).unwrap();
+    fs::write(dir.join(SPEC_FILE), b"apiVersion: smg.policy/v1\n").unwrap();
+    fs::write(
+        dir.join("other.yaml"),
+        b"apiVersion: smg.policy/v1\nprofiles: { default: { pick: round-robin } }\n",
+    )
+    .unwrap();
+    let loaded = cell::load(&cells, &dir).unwrap();
+    let neighbor = neighbor_cell(&loaded, "other.yaml").unwrap();
+    assert!(neighbor.cell.not_under.is_none());
+    assert!(neighbor.specs.is_empty());
+    assert_eq!(neighbor.spec_text, loaded.specs["other.yaml"]);
+
+    let client = http::client().unwrap();
+    let run_with_routed = |routed_to: &'static str, sub: PathBuf| {
+        let neighbor = neighbor.clone();
+        let client = client.clone();
+        async move {
+            bed::own_run_folder(&sub).unwrap();
+            let admin_a =
+                serving(|_| serde_json::json!({ "workers": [{ "worker": "a", "requests": 0 }] }));
+            let admin_b =
+                serving(|_| serde_json::json!({ "workers": [{ "worker": "b", "requests": 0 }] }));
+            let mut bed = bed_of(&[
+                ("a", "http://127.0.0.1:7101"),
+                ("b", "http://127.0.0.1:7102"),
+            ]);
+            with_admin(&mut bed, "a", &admin_a, "a");
+            with_admin(&mut bed, "b", &admin_b, "b");
+            let gw_header = format!(
+                "http://127.0.0.1:{}",
+                if routed_to == "a" { 7101 } else { 7102 }
+            );
+            *gateway_of(&mut bed) = writing(move |_| {
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-smg-routed-worker-id: {gw_header}\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}"
+                )
+            });
+            let body =
+                "smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 1\n";
+            *metrics_of(&mut bed) = writing(move |_| {
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            });
+            eval_not_under_on_bed(&neighbor, "other.yaml", &sub, &mut bed, &client).await
+        }
+    };
+
+    // Neighbor routes to `a`, violating `worker: { b: 1 }`: required failure -> empty findings.
+    let fail_dir = root.path().join("out-fail");
+    let res = run_with_routed("a", fail_dir.clone()).await.unwrap();
+    assert!(res.is_empty(), "{res:?}");
+    assert!(fail_dir.join(SEEN_FILE).is_file());
+    let recorded: Vec<String> =
+        serde_json::from_slice(&fs::read(fail_dir.join(FINDINGS_FILE)).unwrap()).unwrap();
+    assert!(
+        recorded.iter().any(|line| line.contains("`probe`")),
+        "{recorded:?}"
+    );
+
+    // Neighbor routes to `b`, satisfying every expectation: caught -> finding naming `pass_dir`.
+    let pass_dir = root.path().join("out-pass");
+    let findings = run_with_routed("b", pass_dir.clone()).await.unwrap();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0]
+            .contains("`not_under` `other.yaml`: the cell passed under this neighbouring spec")
+            && findings[0].contains(&pass_dir.display().to_string()),
+        "{}",
+        findings[0]
+    );
+    assert!(pass_dir.join(SEEN_FILE).is_file());
+    assert!(pass_dir.join(FINDINGS_FILE).is_file());
+
+    // Script/harness error does not count as an expected failure: returns Err, writes no seen.json.
+    let err_dir = root.path().join("out-err");
+    bed::own_run_folder(&err_dir).unwrap();
+    let mut broken_bed = bed_of(&[
+        ("a", "http://127.0.0.1:7101"),
+        ("b", "http://127.0.0.1:7102"),
+    ]);
+    let err = eval_not_under_on_bed(&neighbor, "other.yaml", &err_dir, &mut broken_bed, &client)
+        .await
+        .unwrap_err();
+    let err_text = format!("{err:#}");
+    assert!(err_text.contains("/admin/ops/all"), "{err_text}");
+    assert!(!err_dir.join(SEEN_FILE).exists());
+}
+
+#[tokio::test]
+async fn eval_not_under_rejects_no_answer_and_checks_invariants_and_evidence() {
+    use crate::bed::tests::{
+        bed_of, gateway_of, hanging_up, metrics_of, serving, with_admin, writing,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let cells = root.path().join("cells");
+    let dir = cells.join("scorers/check");
+    fs::create_dir_all(&dir).unwrap();
+    let cell_yaml = "
+shows: Expects worker b to serve the probe.
+not_under: [{ file: other.yaml }]
+workers: [{ name: a }, { name: b }]
+script: [{ send: { as: probe } }]
+expect: [{ answers: { of: probe, status: 200, worker: { b: 1 } } }]
+";
+    fs::write(dir.join(CELL_FILE), cell_yaml).unwrap();
+    fs::write(dir.join(SPEC_FILE), b"apiVersion: smg.policy/v1\n").unwrap();
+    fs::write(
+        dir.join("other.yaml"),
+        b"apiVersion: smg.policy/v1\nprofiles: { default: { pick: round-robin } }\n",
+    )
+    .unwrap();
+    let loaded = cell::load(&cells, &dir).unwrap();
+    let neighbor = neighbor_cell(&loaded, "other.yaml").unwrap();
+    let client = http::client().unwrap();
+
+    // Disconnected probe (no answer) must return Err, not count as expected failure.
+    let no_ans_dir = root.path().join("out-no-ans");
+    bed::own_run_folder(&no_ans_dir).unwrap();
+    let admin_a = serving(|_| serde_json::json!({ "workers": [{ "worker": "a", "requests": 0 }] }));
+    let admin_b = serving(|_| serde_json::json!({ "workers": [{ "worker": "b", "requests": 0 }] }));
+    let mut bed = bed_of(&[
+        ("a", "http://127.0.0.1:7101"),
+        ("b", "http://127.0.0.1:7102"),
+    ]);
+    with_admin(&mut bed, "a", &admin_a, "a");
+    with_admin(&mut bed, "b", &admin_b, "b");
+    *gateway_of(&mut bed) = hanging_up("");
+    *metrics_of(&mut bed) = writing(|_| {
+        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 0\r\n\r\n".to_string()
+    });
+    let err = eval_not_under_on_bed(&neighbor, "other.yaml", &no_ans_dir, &mut bed, &client)
+        .await
+        .expect_err("no-answer probe must fail neighbor run");
+    assert!(format!("{err:#}").contains("got no answer"), "{err:#}");
+    assert!(no_ans_dir.join(SEEN_FILE).is_file());
+    assert!(!no_ans_dir.join(FINDINGS_FILE).exists());
+}
+
+#[tokio::test]
+async fn eval_not_under_reports_invariant_findings_on_neighbor() {
+    use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+
+    let root = tempfile::tempdir().unwrap();
+    let cells = root.path().join("cells");
+    let dir = cells.join("scorers/inv");
+    fs::create_dir_all(&dir).unwrap();
+    let cell_yaml = "
+shows: Expects worker b to serve the probe.
+not_under: [{ file: other.yaml }]
+workers: [{ name: a }, { name: b }]
+script: [{ send: { as: probe } }]
+expect: [{ answers: { of: probe, status: 200, worker: { b: 1 } } }]
+";
+    fs::write(dir.join(CELL_FILE), cell_yaml).unwrap();
+    fs::write(dir.join(SPEC_FILE), b"apiVersion: smg.policy/v1\n").unwrap();
+    fs::write(
+        dir.join("other.yaml"),
+        b"apiVersion: smg.policy/v1\nprofiles: { default: { pick: round-robin } }\n",
+    )
+    .unwrap();
+    let loaded = cell::load(&cells, &dir).unwrap();
+    let neighbor = neighbor_cell(&loaded, "other.yaml").unwrap();
+    let client = http::client().unwrap();
+
+    let sub = root.path().join("out-inv");
+    bed::own_run_folder(&sub).unwrap();
+    let admin_a = serving(|_| serde_json::json!({ "workers": [{ "worker": "a", "requests": 0 }] }));
+    let admin_b = serving(|_| serde_json::json!({ "workers": [{ "worker": "b", "requests": 0 }] }));
+    let mut bed = bed_of(&[
+        ("a", "http://127.0.0.1:7101"),
+        ("b", "http://127.0.0.1:7102"),
+    ]);
+    with_admin(&mut bed, "a", &admin_a, "a");
+    with_admin(&mut bed, "b", &admin_b, "b");
+    *gateway_of(&mut bed) = writing(|_| {
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-smg-routed-worker-id: http://127.0.0.1:7101\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
+            .to_string()
+    });
+    *metrics_of(&mut bed) = writing(|_| {
+        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            .to_string()
+    });
+    let res = eval_not_under_on_bed(&neighbor, "other.yaml", &sub, &mut bed, &client)
+        .await
+        .unwrap();
+    assert!(
+        res.iter()
+            .any(|line| line.contains("smg_http_responses_total")
+                && line.contains(&sub.display().to_string())),
+        "empty metrics page must report an invariant finding naming sub: {res:?}"
+    );
+}
+
+#[tokio::test]
+async fn not_under_clears_stale_files_when_primary_fails() {
+    let root = tempfile::tempdir().unwrap();
+    let cells = root.path().join("cells");
+    let dir = cells.join("scorers/stale");
+    fs::create_dir_all(&dir).unwrap();
+    let cell_yaml = "
+shows: A cell whose primary fails with stand-ins.
+not_under: [{ file: other.yaml }]
+workers: [{ name: only }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    fs::write(dir.join(CELL_FILE), cell_yaml).unwrap();
+    fs::write(dir.join(SPEC_FILE), b"apiVersion: smg.policy/v1\n").unwrap();
+    fs::write(
+        dir.join("other.yaml"),
+        b"apiVersion: smg.policy/v1\nprofiles: { default: { pick: round-robin } }\n",
+    )
+    .unwrap();
+    let out = root.path().join("out");
+    let cell_out = out.join("scorers/stale");
+    let sub = not_under_dir(&cell_out, "other.yaml");
+    bed::own_run_folder(&cell_out).unwrap();
+    bed::own_run_folder(&sub).unwrap();
+    fs::write(sub.join(SEEN_FILE), b"stale").unwrap();
+    fs::write(sub.join(FINDINGS_FILE), b"[]").unwrap();
+
+    let loaded = cell::load(&cells, &dir).unwrap();
+    let outcomes = run(vec![loaded], &[], stand_ins(out)).await.unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].findings.len(), 1, "{:?}", outcomes[0].findings);
+    assert!(
+        outcomes[0].findings[0].contains("worker-only ended"),
+        "{:?}",
+        outcomes[0].findings
+    );
+    assert!(!sub.join(SEEN_FILE).exists());
+    assert!(!sub.join(FINDINGS_FILE).exists());
+    let entries: Vec<String> = fs::read_dir(&sub)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec![".gateway-e2e-run"]);
 }
