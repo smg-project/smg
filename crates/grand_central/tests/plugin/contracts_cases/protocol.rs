@@ -181,7 +181,6 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "places",
                 "target_worker",
                 "counted",
-                "masked_bits",
             ],
             wire_only: &[],
             wire: &[

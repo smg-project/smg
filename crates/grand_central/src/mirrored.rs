@@ -271,8 +271,7 @@ pub fn constraints() -> &'static [&'static str] {
             held,
             places,
             target_worker,
-            counted,
-            masked_bits
+            counted
         }
     )
 }

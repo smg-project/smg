@@ -5100,7 +5100,16 @@ fn side_pass_over<'r, const HELD: bool>(
     masked: bool,
     of_class: impl Fn(&Candidate) -> bool,
 ) -> bool {
-    let mut stalled = AscendingMask::new(cx.stalled);
+    let use_cursor = !HELD || AscendingMask::cheaper(places::count(cx), cx.stalled.len());
+    let mut stalled = AscendingMask::new(if use_cursor { cx.stalled } else { &[] });
+    let mut is_masked = |i: u32| {
+        masked
+            && if use_cursor {
+                stalled.contains(i)
+            } else {
+                cx.masks(i)
+            }
+    };
     let mut refused = 0;
     loop {
         let Some((i, c)) = rows.next() else {
@@ -5114,7 +5123,7 @@ fn side_pass_over<'r, const HELD: bool>(
             if refused == FOLD_LEAD {
                 return false;
             }
-        } else if !(masked && stalled.contains(i)) {
+        } else if !is_masked(i) {
             kept.push(i);
             break;
         }
@@ -5123,7 +5132,7 @@ fn side_pass_over<'r, const HELD: bool>(
     // would cost them more than it spares ([`ROOM_PAYS`]).
     if !HELD || places::count(cx) <= ROOM_PAYS {
         for (i, c) in rows {
-            if of_class(c) && tests.keeps(facts, c, cx) && !(masked && stalled.contains(i)) {
+            if of_class(c) && tests.keeps(facts, c, cx) && !is_masked(i) {
                 kept.push(i);
             }
         }
@@ -5143,7 +5152,7 @@ fn side_pass_over<'r, const HELD: bool>(
     );
     let mut len = 0;
     for (i, c) in rows {
-        if of_class(c) && tests.keeps(facts, c, cx) && !(masked && stalled.contains(i)) {
+        if of_class(c) && tests.keeps(facts, c, cx) && !is_masked(i) {
             let Some(slot) = room.get_mut(len) else {
                 break;
             };
@@ -5535,12 +5544,11 @@ fn leads(
 /// lead sends such a request there ([`leads`]).
 ///
 /// The host's mask is asked about a row only where a veto stands, by the
-/// row's place as the health filter's pass asks it. A mask as long as the
-/// pool is taken to name every row of it ([`Constraints::stalled`]: the
-/// pool's places, in order): the pass then asks no row and keeps none. A
-/// host that holds every worker back would else pay the pass whole, with
-/// one search of the mask for each row the fold's own tests keep, and the
-/// stages behind it.
+/// row's place ahead of the fold's own tests. A mask as long as the pool is
+/// taken to name every row of it ([`Constraints::stalled`]: the pool's
+/// places, in order): the pass then asks no row and keeps none. A host that
+/// holds every worker back would else pay the pass whole, stepping the mask
+/// cursor across every row, and the stages behind it.
 ///
 /// Out of line: the loop holds its own registers. By count, inlined into
 /// the decision it read 72 instructions more over a pool of 8 rows.

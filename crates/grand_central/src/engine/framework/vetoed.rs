@@ -397,9 +397,16 @@ pub(super) fn emptied(
     // only for a row the request may take that the doubt alone refuses and
     // no hold of the host stands on: lifting the doubt gains no other row.
     let own = || {
-        let mut held = AscendingMask::new(cx.held);
-        places::rows(candidates, cx)
-            .any(|row| doubted_alone(row.health) && !held.contains(row.position))
+        let queries = cx.places.map_or(candidates.len(), <[u32]>::len);
+        if AscendingMask::cheaper(queries, cx.held.len()) {
+            let mut held = AscendingMask::new(cx.held);
+            places::rows(candidates, cx)
+                .any(|row| doubted_alone(row.health) && !held.contains(row.position))
+        } else {
+            places::rows(candidates, cx).any(|row| {
+                doubted_alone(row.health) && cx.held.binary_search(&row.position).is_err()
+            })
+        }
     };
     if set.vetoed != AllVetoed::Unasked && veto_ran(profile, Healthy.name(), ended) {
         let own = own();
@@ -618,10 +625,17 @@ const fn doubted_alone(health: Health) -> bool {
 /// a pool the rule was put to, and only where the mask is longer than the held list.
 fn mask_doubts(candidates: &[Candidate], cx: &Constraints<'_>) -> bool {
     let mut held = AscendingMask::new(cx.held);
-    let mut places = cx.places.map(AscendingMask::new);
+    let mut places = cx
+        .places
+        .filter(|places| AscendingMask::cheaper(cx.stalled.len(), places.len()))
+        .map(AscendingMask::new);
     cx.stalled.iter().any(|&at| {
         !held.contains(at)
-            && places.as_mut().is_none_or(|places| places.contains(at))
+            && match (&mut places, cx.places) {
+                (Some(cursor), _) => cursor.contains(at),
+                (None, Some(list)) => list.binary_search(&at).is_ok(),
+                (None, None) => true,
+            }
             && candidates
                 .get(at as usize)
                 .is_some_and(|row| row.health.routable_ignoring_overload())

@@ -76,11 +76,17 @@ impl Filter for OwnBits {
     }
 }
 
-/// The health filter's pass under a standing veto: a row's own bits, then
-/// the host's mask. Out of line, so the pass under no veto stays the short
+/// The health filter's pass under a standing veto: the host's mask, then a
+/// row's own bits. Out of line, so the pass under no veto stays the short
 /// one.
 #[inline(never)]
 fn retain_masked(candidates: &[Candidate], cx: &Constraints<'_>, kept: &mut Vec<u32>) {
+    if !AscendingMask::cheaper(kept.len(), cx.stalled.len()) {
+        kept.retain(|&i| {
+            !cx.masks(i) && candidates[i as usize].health.routable_ignoring_overload()
+        });
+        return;
+    }
     let mut mask = AscendingMask::new(cx.stalled);
     let mut prev = 0u32;
     let mut ascending = true;

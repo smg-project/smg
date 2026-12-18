@@ -656,7 +656,6 @@ impl Checked {
             target_worker: None,
             // The places a number counts are the pair's door's to state.
             counted: false,
-            masked_bits: false,
         }
     }
 }
