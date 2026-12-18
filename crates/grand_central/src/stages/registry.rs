@@ -127,9 +127,8 @@ pub(crate) enum Found<T: ?Sized, F = Infallible> {
 /// The factory borrows the parameters for the call. A stage owns any
 /// parameters it keeps.
 pub struct StageBuild<'a> {
-    // No field holds the view's header list, so no factory reads it. The
-    // keep of a profile's stages across a new header list rests on that
-    // (`AppliedSpec::keep_from`).
+    // No field holds the view's header list, so no factory reads it; the keep of a profile's
+    // stages across a new header list rests on that (`AppliedSpec::keep_from`).
     written: &'a Map<String, Value>,
     sent_settings: SentSettings,
     sent: &'a mut SentSlot,
@@ -140,13 +139,11 @@ pub struct StageBuild<'a> {
 }
 
 impl<'a> StageBuild<'a> {
-    /// The stage `build` makes under a context of its own, held to its own
-    /// word on the signal cells: its needs (`needs`) set them exactly where
-    /// its factory resolved a signal ([`Self::signal_column`]). A stage
-    /// that kept a column and does not say so would be handed no cells and
-    /// read no value, in silence. One that says so and kept none would
-    /// have a host hand cells nothing reads. The one maker of a context: a
-    /// stage of any kind a factory builds comes through here.
+    /// Builds a stage under a context of its own and holds its needs (`needs`) to what its
+    /// factory did: `signal_cells` set exactly where it resolved a signal
+    /// ([`Self::signal_column`]). A stage that kept a column and does not say so would be handed
+    /// no cells and read no value, in silence; one that says so and kept none would have a host
+    /// hand cells nothing reads. The one maker of a context: every factory-built stage comes here.
     pub(crate) fn built<S: ?Sized>(
         written: &'a Map<String, Value>,
         sent_settings: SentSettings,
@@ -173,13 +170,11 @@ impl<'a> StageBuild<'a> {
         Ok(stage)
     }
 
-    /// A stage's own word on the signal cells, held to what its build
-    /// resolved. `resolved` says whether a factory resolved a signal under
-    /// its context. It is false for a stage the catalog built with no
-    /// context: that stage resolved no column of this document, so it
-    /// declares no cells. `remedy` ends the refusal of such a need with
-    /// what the stage's author can do, which differs by how the stage is
-    /// registered.
+    /// Holds a stage's own word on the signal cells (`needs.signal_cells`) to `resolved`: whether
+    /// its factory resolved a signal under its context. It is false for a stage the catalog
+    /// built with no context: that stage resolved no column of this document, so it declares no
+    /// cells. `remedy` ends the refusal of a need set with no resolved signal with what the
+    /// stage's author can do, which differs by how the stage is registered.
     pub(crate) fn held_to_cells(
         resolved: bool,
         needs: Needs,
@@ -261,16 +256,12 @@ pub(crate) struct SentSlot {
     pub(crate) shared: Option<Arc<DispatchCredit>>,
 }
 
-/// The count of sends in a profile's slot: the slot's shared one, or one
-/// made at the first ask under the profile's `sent_ttl_ms` and its
-/// `sent_report_delay_ms`. A factory's context and a typed stage both ask
-/// here, so a profile holds one count.
-///
-/// Profiles under one pair of settings share a count: the engine tells
-/// every count each send it counts, so two such counts would be told the
-/// same sends. A report or a time limit ends a send only at a read, and a
-/// profile that decides no request would give a count of its own no read
-/// from its decisions.
+/// The count of sends in a profile's slot: the shared one, or one made at the first ask under
+/// the profile's `sent_ttl_ms` and `sent_report_delay_ms`. A factory's context and a typed stage
+/// both ask here, so a profile holds one count. Profiles under one pair of settings share one:
+/// the engine tells every count each send it counts, so two would be told the same sends. A
+/// report or time limit ends a send only at a read, and a profile that decides no request would
+/// give its own count no read from its decisions.
 pub(crate) fn profile_sent(slot: &mut SentSlot, settings: SentSettings) -> Arc<DispatchCredit> {
     let SentSlot { asked, shared } = slot;
     Arc::clone(asked.get_or_insert_with(|| {
@@ -436,9 +427,8 @@ pub struct StageRegistry {
     /// Whether the host answers a refused request by the `refusal` block
     /// of the place that refused it (`Self::answering_refusal_blocks`).
     answers_refusal_blocks: bool,
-    /// Whether the host tracks every in-flight request on the worker object
-    /// (`Worker::load`), via `WorkerLoadGuard` (`Self::counting_worker_load`,
-    /// under `in-process`).
+    /// Whether the host tracks every in-flight request on the worker object (`Worker::load`, via
+    /// `WorkerLoadGuard`; `Self::counting_worker_load`, under `in-process`).
     counts_worker_load: bool,
     /// Whether the host forwards decisions to a standalone controller
     /// (`Self::asking_controller`, under `in-process`).
@@ -557,26 +547,24 @@ impl StageRegistry {
         }
     }
 
-    /// The registry of a host that states each request's tenant, for every
-    /// plan: the tenant its own caller check resolved is in the request it
-    /// hands the engine (`PlaceRequest::tenant`, or its fingerprint in
-    /// `tenant_hash`), or in [`RequestFacts::tenant`](crate::engine::RequestFacts::tenant)
-    /// where it makes the facts itself.
+    /// The registry of a host that states each request's tenant, for every plan: the tenant its
+    /// own caller check resolved is in the request it hands the engine (`PlaceRequest::tenant`,
+    /// or its fingerprint in `tenant_hash`), or in
+    /// [`RequestFacts::tenant`](crate::engine::RequestFacts::tenant) where it makes the facts
+    /// itself.
     ///
-    /// Elsewhere no request has a tenant, so the validator refuses as not in
-    /// this build a binding's `match.tenant`, a canary's `tenants`, and, in
-    /// an admission that is on, a tenant limit (`by`) and a `tenant-fair`
-    /// queue `order`; so too a `tenants` entry that states a priority or a
-    /// cap under a tenant's id. The entry `"*"`, and one that states
-    /// neither, are taken everywhere. The standalone controller says this of
-    /// itself over any registry: a decision takes its frame's tenant, or none.
+    /// Elsewhere no request has a tenant, so the validator refuses as not in this build a
+    /// binding's `match.tenant`, a canary's `tenants`, and, in an admission that is on, a tenant
+    /// limit (`by`) and a `tenant-fair` queue `order`; so too a `tenants` entry that states a
+    /// priority or a cap under a tenant's id. The entry `"*"`, and one that states neither, are
+    /// taken everywhere. The standalone controller says this of itself over any registry: a
+    /// decision takes its frame's tenant, or none.
     #[must_use]
     pub fn stating_tenants(mut self) -> Self {
         self.states_tenants = true;
         self
     }
 
-    /// Whether the host states each request's tenant.
     pub(crate) fn states_tenants(&self) -> bool {
         self.states_tenants
     }
@@ -599,7 +587,6 @@ impl StageRegistry {
         self
     }
 
-    /// Whether the host states the count of hosts that decide alone.
     #[cfg(feature = "in-process")]
     pub(crate) fn states_hosts(&self) -> bool {
         self.states_hosts
@@ -633,8 +620,6 @@ impl StageRegistry {
         self
     }
 
-    /// Whether the host lends its hash ring to every request a ring
-    /// places.
     pub(crate) fn lends_rings(&self) -> bool {
         self.lends_rings
     }
@@ -705,7 +690,6 @@ impl StageRegistry {
         self
     }
 
-    /// What the host says of its requests' callers, where it said so.
     pub(crate) fn callers(&self) -> Option<&dyn Callers> {
         self.callers.as_deref()
     }
@@ -735,7 +719,6 @@ impl StageRegistry {
         self
     }
 
-    /// Whether the host keys a request by the request's own binding.
     pub(crate) fn keys_by_binding(&self) -> bool {
         self.keys_by_binding
     }
@@ -749,9 +732,7 @@ impl StageRegistry {
     ///
     /// The validator takes a binding that says `override: allowed` over
     /// this catalog. Over any other it refuses the word as not in this
-    /// build, so no host takes a word it does not keep. A build without
-    /// the `in-process` feature has no call that takes a name, and no
-    /// catalog that says so.
+    /// build, so no host takes a word it does not keep.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub fn naming_profiles(mut self) -> Self {
@@ -759,7 +740,6 @@ impl StageRegistry {
         self
     }
 
-    /// Whether the host hands the engine the profile a request names.
     pub(crate) fn names_profiles(&self) -> bool {
         self.names_profiles
     }
@@ -771,8 +751,7 @@ impl StageRegistry {
     /// under the return header of its binding's sources (`KeySources::issues`).
     ///
     /// Elsewhere the validator refuses a sessions rule's `issue_session_id` as
-    /// not in this build; a build without `in-process` has no such registry.
-    /// The standalone controller says this of itself and issues no id: its
+    /// not in this build. The standalone controller says this of itself and issues no id: its
     /// clients owe both duties, and a frame states the issued id as its key.
     #[cfg(feature = "in-process")]
     #[must_use]
@@ -781,7 +760,6 @@ impl StageRegistry {
         self
     }
 
-    /// Whether the host issues session ids.
     pub(crate) fn issues_session_ids(&self) -> bool {
         self.issues_session_ids
     }
@@ -793,9 +771,8 @@ impl StageRegistry {
     /// not say this.
     ///
     /// Elsewhere the validator refuses a binding's `labels` as not in this
-    /// build: its requests could be placed on workers it leaves out. A build
-    /// without `in-process` has no such registry. The standalone controller
-    /// says this of itself: it decides each frame through that engine.
+    /// build: its requests could be placed on workers it leaves out. The
+    /// standalone controller says this of itself: it decides each frame through that engine.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub fn holding_labels(mut self) -> Self {
@@ -803,8 +780,6 @@ impl StageRegistry {
         self
     }
 
-    /// Whether the host holds a labelled binding's requests to the workers
-    /// that carry its labels.
     pub(crate) fn holds_labels(&self) -> bool {
         self.holds_labels
     }
@@ -827,7 +802,6 @@ impl StageRegistry {
         self
     }
 
-    /// Whether the host holds a request on a ticket until its turn.
     pub(crate) fn holds_requests(&self) -> bool {
         self.holds_requests
     }
@@ -859,8 +833,6 @@ impl StageRegistry {
         self
     }
 
-    /// Whether the host answers a refused request by the `refusal` block
-    /// of the place that refused it.
     pub(crate) fn answers_refusal_blocks(&self) -> bool {
         self.answers_refusal_blocks
     }
@@ -893,7 +865,6 @@ impl StageRegistry {
         self
     }
 
-    /// Whether the host counts every in-flight request on its worker object.
     pub(crate) fn counts_worker_load(&self) -> bool {
         self.counts_worker_load
     }
@@ -917,7 +888,6 @@ impl StageRegistry {
         self
     }
 
-    /// Whether the host forwards decisions to a standalone controller.
     #[cfg(feature = "in-process")]
     pub(crate) fn asks_controller(&self) -> bool {
         self.asks_controller
@@ -962,8 +932,6 @@ impl StageRegistry {
         self
     }
 
-    /// Whether the engine takes each of the host's requests its estimated
-    /// uncached tokens itself.
     pub(crate) fn estimates_uncached_tokens(&self) -> bool {
         self.estimates_uncached_tokens
     }
@@ -1006,8 +974,6 @@ impl StageRegistry {
         self
     }
 
-    /// Whether the host's requests state the places of the profile that
-    /// decides them on a lent ring.
     pub(crate) fn states_deciding_places(&self) -> bool {
         self.states_deciding_places
     }
@@ -1033,8 +999,6 @@ impl StageRegistry {
         self
     }
 
-    /// Whether the host's requests are made of frames, which state one
-    /// list of ring places.
     pub(crate) fn states_places_by_frames(&self) -> bool {
         self.states_places_by_frames
     }
@@ -1057,8 +1021,6 @@ impl StageRegistry {
         self
     }
 
-    /// Whether the host hands a pair's decode decided again the pair's
-    /// first decision.
     pub(crate) fn follows_first_decisions(&self) -> bool {
         self.follows_first_decisions
     }
@@ -1075,20 +1037,16 @@ impl StageRegistry {
         self
     }
 
-    /// Whether the host reads an admission's `share`.
     #[cfg(feature = "in-process")]
     pub(crate) fn reads_share(&self) -> bool {
         self.reads_share
     }
 
-    /// Adds a filter under `name`: a document names it as it names a
-    /// built-in. It takes no parameter: a map written under its name is
-    /// refused. Refused when the name is held or is not the filter's own.
-    /// Validation refuses a document that names it where a later build
-    /// answers another name.
-    /// Built with no context, the filter resolves no signal: validation
-    /// refuses one whose needs set `signal_cells`
-    /// ([`Self::filter_with`] resolves one).
+    /// Adds a filter under `name`, named by a document as a built-in is. It takes no parameter:
+    /// a map written under its name is refused. Refused when the name is held or is not the
+    /// filter's own; validation refuses a document that names it where a later build answers
+    /// another name. Built with no context, it resolves no signal: validation refuses one whose
+    /// needs set `signal_cells` ([`Self::filter_with`] resolves one).
     pub fn filter<F>(
         &mut self,
         name: &'static str,
@@ -1102,16 +1060,14 @@ impl StageRegistry {
         Ok(self.added())
     }
 
-    /// Adds a filter that reads parameters under `name`: a document writes
-    /// `{ name: { .. } }`, and a bare name supplies an empty map. Returns
-    /// [`StageRegistryError::Held`] when any stage already holds the name.
+    /// Adds a filter that reads parameters under `name`: a document writes `{ name: { .. } }`,
+    /// and a bare name supplies an empty map. Returns [`StageRegistryError::Held`] when any
+    /// stage already holds the name.
     ///
-    /// The factory runs once for each place the document names the filter
-    /// at every validation, including a start, an apply, and a dry run.
-    /// It must have no effect outside the filter it returns.
-    ///
-    /// Under a name the engine refuses requests under the factory runs at
-    /// no place: validation refuses a document that names the filter.
+    /// The factory runs once for each place the document names the filter at every validation,
+    /// including a start, an apply, and a dry run. It must have no effect outside the filter it
+    /// returns. Under a name the engine refuses requests under the factory runs at no place:
+    /// validation refuses a document that names the filter.
     pub fn filter_with<F>(
         &mut self,
         name: &'static str,
@@ -1125,12 +1081,11 @@ impl StageRegistry {
         Ok(self.added())
     }
 
-    /// Adds a scorer under `name`; a document gives it a weight, `{ name:
-    /// { weight } }`, or names it bare at weight one. Refused when the name
-    /// is held or is not the scorer's own. Validation refuses a document
-    /// that names it where a later build answers another name. Built with
-    /// no context, the scorer resolves no signal: validation refuses one
-    /// whose needs set `signal_cells` ([`Self::scorer_with`] resolves one).
+    /// Adds a scorer under `name`; a document gives it a weight, `{ name: { weight } }`, or names
+    /// it bare at weight one. Refused when the name is held or is not the scorer's own;
+    /// validation refuses a document that names it where a later build answers another name.
+    /// Built with no context, it resolves no signal: validation refuses one whose needs set
+    /// `signal_cells` ([`Self::scorer_with`] resolves one).
     pub fn scorer<F>(
         &mut self,
         name: &'static str,
@@ -1144,16 +1099,13 @@ impl StageRegistry {
         Ok(self.added())
     }
 
-    /// Adds a scorer that reads parameters beside `weight` under `name`.
-    /// A bare name supplies an empty map. Returns [`StageRegistryError::Held`]
-    /// when any stage already holds the name.
+    /// Adds a scorer that reads parameters beside `weight` under `name`. A bare name supplies an
+    /// empty map. Returns [`StageRegistryError::Held`] when any stage already holds the name.
     ///
-    /// The factory runs once for each place the document names the scorer
-    /// at every validation, including a start, an apply, and a dry run.
-    /// It must have no effect outside the scorer it returns.
-    ///
-    /// Under a name the engine refuses requests under the factory runs at
-    /// no place: validation refuses a document that names the scorer.
+    /// The factory runs once for each place the document names the scorer at every validation,
+    /// including a start, an apply, and a dry run. It must have no effect outside the scorer it
+    /// returns. Under a name the engine refuses requests under the factory runs at no place:
+    /// validation refuses a document that names the scorer.
     pub fn scorer_with<F>(
         &mut self,
         name: &'static str,
@@ -1167,12 +1119,11 @@ impl StageRegistry {
         Ok(self.added())
     }
 
-    /// Adds a picker under `name`. It takes no parameter: a map written
-    /// under its name is refused. Refused when the name is held or is not
-    /// the picker's own. Validation refuses a document that names it where
-    /// a later build answers another name. Built with no context, the
-    /// picker resolves no signal: validation refuses one whose needs set
-    /// `signal_cells` ([`Self::picker_with`] resolves one).
+    /// Adds a picker under `name`. It takes no parameter: a map written under its name is
+    /// refused. Refused when the name is held or is not the picker's own; validation refuses a
+    /// document that names it where a later build answers another name. Built with no context,
+    /// it resolves no signal: validation refuses one whose needs set `signal_cells`
+    /// ([`Self::picker_with`] resolves one).
     pub fn picker<F>(
         &mut self,
         name: &'static str,
@@ -1187,16 +1138,13 @@ impl StageRegistry {
     }
 
     /// Adds a picker that reads parameters under `name`: a document writes
-    /// `pick: { name: { .. } }`, and a bare name supplies an empty map.
-    /// Returns [`StageRegistryError::Held`] when any stage already holds the
-    /// name.
+    /// `pick: { name: { .. } }`, and a bare name supplies an empty map. Returns
+    /// [`StageRegistryError::Held`] when any stage already holds the name.
     ///
-    /// The factory runs once for each profile that names the picker at
-    /// every validation, including a start, an apply, and a dry run. It
-    /// must have no effect outside the picker it returns.
-    ///
-    /// Under a name the engine refuses requests under the factory runs for
-    /// no profile: validation refuses a document that names the picker.
+    /// The factory runs once for each profile that names the picker at every validation,
+    /// including a start, an apply, and a dry run. It must have no effect outside the picker it
+    /// returns. Under a name the engine refuses requests under the factory runs for no profile:
+    /// validation refuses a document that names the picker.
     pub fn picker_with<F>(
         &mut self,
         name: &'static str,
