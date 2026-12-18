@@ -551,7 +551,14 @@ async fn a_spec_that_leads_to_what_an_earlier_run_saw_is_copied_whole() {
     symlink(dir.join(SEEN_FILE), &source).unwrap();
     let only = cell::load(&cells, &cells.join("plans/only")).unwrap();
     let client = http::client().unwrap();
-    let failed = findings(&only, &stand_ins(out), &dir, &client).await;
+    let failed = findings(
+        &only,
+        &stand_ins(out),
+        &dir,
+        &client,
+        Arc::new(Mutex::new(Vec::new())),
+    )
+    .await;
     let failed = format!("{:#}", failed.unwrap_err());
     assert!(!failed.contains("the spec"), "{failed}");
     assert_eq!(fs::read_to_string(dir.join(SPEC_FILE)).unwrap(), spec);
@@ -633,6 +640,153 @@ fn a_passing_run_leaves_a_replacement_run_folder_alone() {
     assert_eq!(fs::read_to_string(seen).unwrap(), "seen");
     let error = format!("{:#}", closed.unwrap_err());
     assert!(error.contains("the run folder was replaced"), "{error}");
+}
+
+#[tokio::test]
+async fn run_until_stops_before_spawning_cells_when_stop_is_ready() {
+    let root = tempfile::tempdir().unwrap();
+    let cells = cells_under(root.path());
+    let only = cell::load(&cells, &cells.join("plans/only")).unwrap();
+    let out = root.path().join("out");
+    let stopped = run_until(vec![only], &[], stand_ins(out.clone()), ready("SIGINT"))
+        .await
+        .unwrap();
+    assert_eq!(
+        stopped,
+        Run::Stopped {
+            signal: "SIGINT",
+            cleanup_errors: vec![],
+        }
+    );
+    let made: Vec<_> = fs::read_dir(out.join("plans/only"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(made, [bed::RUN_MARKER]);
+}
+
+#[tokio::test]
+async fn join_until_surfaces_a_task_panic_during_stop() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tokio::sync::{mpsc, oneshot};
+
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("boom during teardown");
+        }
+    }
+
+    struct FlagOnDrop(Arc<AtomicBool>);
+    impl Drop for FlagOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let (started_tx, mut started_rx) = mpsc::channel(2);
+    let other_dropped = Arc::new(AtomicBool::new(false));
+    let mut running = JoinSet::new();
+
+    let tx0 = started_tx.clone();
+    running.spawn(async move {
+        let _guard = PanicOnDrop;
+        tx0.send(()).await.unwrap();
+        pending::<(usize, Outcome)>().await
+    });
+
+    let flag = Arc::clone(&other_dropped);
+    running.spawn(async move {
+        let _guard = FlagOnDrop(flag);
+        started_tx.send(()).await.unwrap();
+        pending::<(usize, Outcome)>().await
+    });
+
+    started_rx.recv().await.unwrap();
+    started_rx.recv().await.unwrap();
+
+    let (stop_tx, stop_rx) = oneshot::channel();
+    stop_tx.send("SIGINT").unwrap();
+    let stop = pin!(async move { stop_rx.await.unwrap() });
+    let result = join_until(running, stop, Arc::new(Mutex::new(Vec::new()))).await;
+    assert!(
+        other_dropped.load(Ordering::SeqCst),
+        "remaining task did not finish dropping before join_until returned"
+    );
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(
+        error.contains("a cell's task ended on its own"),
+        "expected task panic to surface, got: {error}"
+    );
+}
+
+#[tokio::test]
+async fn join_until_preserves_signal_alongside_cleanup_errors() {
+    use tokio::sync::{mpsc, oneshot};
+
+    struct RecordCleanupError(Arc<Mutex<Vec<String>>>);
+    impl Drop for RecordCleanupError {
+        fn drop(&mut self) {
+            self.0
+                .lock()
+                .unwrap()
+                .push("worker-a (pid 42) did not exit within 5 s".to_string());
+        }
+    }
+
+    let (started_tx, mut started_rx) = mpsc::channel(1);
+    let cleanup_errors = Arc::new(Mutex::new(Vec::new()));
+    let mut running = JoinSet::new();
+    let sink = Arc::clone(&cleanup_errors);
+    running.spawn(async move {
+        let _guard = RecordCleanupError(sink);
+        started_tx.send(()).await.unwrap();
+        pending::<(usize, Outcome)>().await
+    });
+    started_rx.recv().await.unwrap();
+
+    let (stop_tx, stop_rx) = oneshot::channel();
+    stop_tx.send("SIGINT").unwrap();
+    let stop = pin!(async move { stop_rx.await.unwrap() });
+    let result = join_until(running, stop, cleanup_errors).await.unwrap();
+    assert_eq!(
+        result,
+        Run::Stopped {
+            signal: "SIGINT",
+            cleanup_errors: vec!["worker-a (pid 42) did not exit within 5 s".to_string()],
+        }
+    );
+}
+
+#[tokio::test]
+async fn join_until_preserves_outcomes_when_cleanup_fails() {
+    let cleanup_errors = Arc::new(Mutex::new(Vec::new()));
+    let mut running = JoinSet::new();
+    let sink = Arc::clone(&cleanup_errors);
+    let expected = Outcome {
+        name: "plans/one".to_string(),
+        findings: vec![],
+        took: Duration::ZERO,
+        dir: PathBuf::from("/tmp/plans/one"),
+    };
+    let outcome = expected.clone();
+    running.spawn(async move {
+        sink.lock()
+            .unwrap()
+            .push("removing worker-a.pid: permission denied".to_string());
+        (0, outcome)
+    });
+
+    let stop = pin!(pending::<&str>());
+    let result = join_until(running, stop, cleanup_errors).await.unwrap();
+    assert_eq!(
+        result,
+        Run::Completed {
+            outcomes: vec![expected],
+            cleanup_errors: vec!["removing worker-a.pid: permission denied".to_string()],
+        }
+    );
 }
 
 #[tokio::test]
