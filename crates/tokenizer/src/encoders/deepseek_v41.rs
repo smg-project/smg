@@ -1922,9 +1922,11 @@ mod tests {
             "assistant",
             "tool",
             "latest_reminder",
-            "direct_search_results",
         ];
-        let mut fast_count = 0usize;
+        let mut fast_ok_user_chat = 0usize;
+        let mut fast_ok_user_thinking = 0usize;
+        let mut fast_dev_before_last_user = 0usize;
+        let mut fast_mid_system = 0usize;
         let mut slow_count = 0usize;
         for case in 0..500usize {
             let len = 1 + (next() as usize % 6);
@@ -2008,7 +2010,7 @@ mod tests {
             }
             let normalized = process_image_messages(marks::into_without_marks(msgs))
                 .expect("generated shapes are valid");
-            let mode = if case % 2 == 0 {
+            let mode = if next() % 2 == 0 {
                 ThinkingMode::Thinking
             } else {
                 ThinkingMode::Chat
@@ -2022,15 +2024,51 @@ mod tests {
                 slow_count += 1;
                 continue;
             }
-            fast_count += 1;
+            let has_user = normalized.iter().any(|m| text(m, "role") == "user");
+            let last_user = find_last_turn_index(&normalized);
+            let dev_before_last = last_user.is_some_and(|last| {
+                normalized[..last]
+                    .iter()
+                    .any(|m| text(m, "role") == "developer")
+            });
+            let mid_sys = normalized
+                .iter()
+                .skip(1)
+                .any(|m| text(m, "role") == "system");
             let direct = render_after_merge(&normalized, mode, p).map_err(|e| e.to_string());
             let merged = merge_tool_messages(normalized, IncomingBlocks::Kept);
             let via_merge = render_after_merge(&merged, mode, p).map_err(|e| e.to_string());
             assert_eq!(direct, via_merge, "case {case} diverged");
+            if direct.is_ok() {
+                if has_user {
+                    match mode {
+                        ThinkingMode::Chat => fast_ok_user_chat += 1,
+                        ThinkingMode::Thinking => fast_ok_user_thinking += 1,
+                    }
+                }
+                if dev_before_last {
+                    fast_dev_before_last_user += 1;
+                }
+                if mid_sys {
+                    fast_mid_system += 1;
+                }
+            }
         }
         assert!(
-            fast_count >= 250,
-            "expected >= 250 fast cases, got {fast_count}"
+            fast_ok_user_chat >= 120,
+            "expected >= 120 Ok fast Chat cases with a user turn, got {fast_ok_user_chat}"
+        );
+        assert!(
+            fast_ok_user_thinking >= 120,
+            "expected >= 120 Ok fast Thinking cases with a user turn, got {fast_ok_user_thinking}"
+        );
+        assert!(
+            fast_dev_before_last_user >= 5,
+            "expected >= 5 Ok fast cases with developer before last user, got {fast_dev_before_last_user}"
+        );
+        assert!(
+            fast_mid_system >= 15,
+            "expected >= 15 Ok fast cases with mid-conversation system, got {fast_mid_system}"
         );
         assert!(
             slow_count >= 50,

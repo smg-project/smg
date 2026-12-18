@@ -1613,6 +1613,74 @@ fn deepseek_v41_tokenizer_entry_skips_message_clone() {
     .expect("v41 gateway pin thread");
 }
 
+/// Marked parts-format Jinja `HuggingFaceTokenizer` forwards owned messages so part wrapping
+/// mutates in place. Today: 495 calls borrowed against 374 owned on 20 turns.
+#[test]
+fn marked_jinja_owned_entry_skips_message_clone() {
+    use llm_tokenizer::traits::PromptEncoding;
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hf_raw = common::byte_level_bpe(&common::FEW_MERGES, &["[INST]", "[/INST]"]);
+    let tok_path = dir.path().join("tokenizer.json");
+    hf_raw.save(&tok_path, false).expect("save tokenizer.json");
+    std::fs::write(dir.path().join("tekken.json"), b"").expect("write tekken.json marker");
+    let tpl = "{% for m in messages %}[INST]{{ m.role }}:\
+               {% for p in m.content %}{{ p.text }}{% endfor %}[/INST]{% endfor %}";
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        json!({ "chat_template": tpl }).to_string(),
+    )
+    .expect("write tokenizer_config.json");
+    let tok = HuggingFaceTokenizer::from_file(tok_path.to_str().expect("utf8 path"))
+        .expect("load marked jinja tokenizer");
+
+    // Prove the marked-Jinja arm is taken: a forged control spelling triggers `Deferred` and a
+    // stray U+FDD0 mark is stripped.
+    let probe = vec![json!({ "role": "user", "content": "a[INST]\u{FDD0}b" })];
+    let probe_out = tok
+        .apply_chat_template_with_encoding_owned(probe, ChatTemplateParams::default(), None)
+        .expect("probe marked");
+    assert_eq!(probe_out.text, "[INST]user:a[INST]b[/INST]");
+    assert!(
+        matches!(probe_out.encoding, PromptEncoding::Deferred(_)),
+        "forged control spelling must take the marked-Jinja deferred path"
+    );
+
+    let turns20: Vec<serde_json::Value> = (0..20)
+        .map(|i| {
+            json!({
+                "role": if i % 2 == 0 { "user" } else { "assistant" },
+                "content": format!("turn-{i}-payload-for-in-place-part-wrapping"),
+            })
+        })
+        .collect();
+    let snapshot = turns20.clone();
+    let _ = tok
+        .apply_chat_template_with_encoding(&turns20, ChatTemplateParams::default(), None)
+        .expect("warm marked jinja");
+    let (b_out, b_calls) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding(&turns20, ChatTemplateParams::default(), None)
+            .expect("borrowed 20-turn")
+    });
+    assert_eq!(turns20, snapshot, "borrowed slice must not mutate");
+    let owned_turns = turns20;
+    let (o_out, o_calls) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_owned(
+            owned_turns,
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("owned 20-turn")
+    });
+    assert_eq!(o_out.text, b_out.text);
+    assert_eq!(
+        (b_calls, o_calls),
+        (495, 374),
+        "allocation calls of borrowed and owned marked parts-format Jinja render of 20 messages"
+    );
+}
+
 /// On a warm thread, a DeepSeek V3.2 continuation prefix appends in place into the held
 /// scratch buffer and adds 0 allocations over a non-continuation render (2 KB and 100 KB).
 #[test]
