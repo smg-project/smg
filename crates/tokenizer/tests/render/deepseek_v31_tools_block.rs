@@ -5,7 +5,7 @@
 //!   the block, byte for byte what the engines' tool chat template for the family renders
 //!   between the system prompt and the first user turn.
 //! - A request without tools, the family's earlier templates, another architecture with the same
-//!   template and a replacement template that reads `tools` render as before.
+//!   template and a replacement template that reads `tools` get no block.
 //!
 //! The expected prompts were produced with transformers' `apply_chat_template` on the
 //! checkpoint's template, with the block the engines' tool template renders (jinja2 under

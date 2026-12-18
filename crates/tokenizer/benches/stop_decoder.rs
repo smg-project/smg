@@ -96,7 +96,7 @@ fn bench_stop_decoder_with_match(c: &mut Criterion) {
     group.finish();
 }
 
-/// Token-only stop: no string stop sequences.
+/// Token-only stop: no string stop sequences, the decoder's fast path.
 fn bench_stop_decoder_token_only(c: &mut Criterion) {
     let tokenizer = Arc::new(MockTokenizer::new());
     let mut group = c.benchmark_group("stop_decoder_token_only");

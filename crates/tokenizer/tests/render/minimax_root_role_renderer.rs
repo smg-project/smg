@@ -39,11 +39,11 @@
 //! system message, and merges the system messages at the front, as it does for developer
 //! messages.
 //!
-//! Every case in the two `render_fixtures.json` files is a chat request as a client sends it,
-//! the prompt the checkpoint's own template renders for it through the reference implementation
-//! (the renderer of the engine's own server), and the text's ids under the checkpoint's
-//! tokenizer. A case the gateway reshapes before the render (several roots merged into one,
-//! roots handed to a template without the branch as system messages) also carries
+//! Every case in the two `render_fixtures.json` files is a chat request as a client sends it, the
+//! prompt the checkpoint's own template renders for it through the reference implementation (the
+//! renderer of the engine's own server) and, for the template with the root branch, the text's ids
+//! under the checkpoint's tokenizer. A case the gateway reshapes before the render (several roots
+//! merged into one, roots handed to a template without the branch as system messages) also carries
 //! `rendered_from`, the list the template was given.
 //!
 //! Each request is normalized under its provider profile the way `ValidatedJson` does before the
@@ -92,7 +92,7 @@ const M31_TEMPLATE_PATH: &str = "tests/fixtures/minimax_m31/chat_template.jinja"
 const M31_TEMPLATE: &str = include_str!("../fixtures/minimax_m31/chat_template.jinja");
 
 /// The model id the requests are normalized under: it selects the MiniMax provider profile,
-/// which accepts the `root` role, for both templates (the profile goes by the vendor's name).
+/// which accepts the `root` role, for every template (the profile goes by the vendor's name).
 const MODEL: &str = "MiniMax-M3";
 
 /// One request as a client sends it, with the template's prompt for it. Unknown fields are
