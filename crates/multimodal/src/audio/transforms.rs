@@ -1,3 +1,5 @@
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+use std::arch::x86_64::__m256i;
 use std::{
     f32::consts::PI as PI_F32,
     f64::consts::PI,
@@ -109,6 +111,7 @@ struct PolyphaseKernel<T> {
     kernel_len: usize,
     taps: Vec<T>,
     phases: Vec<PhaseSpan>,
+    limbs: bool,
 }
 
 impl<T> PolyphaseKernel<T> {
@@ -238,6 +241,7 @@ fn build_polyphase_kernel<T: Copy + PartialEq>(
         kernel_len,
         taps,
         phases,
+        limbs: false,
     })
 }
 
@@ -930,7 +934,7 @@ fn bandlimited_resample_exact_with_strip(
         let new_freq_f64 = new_freq as f64;
         let scale = base_freq / orig_freq_f64;
         let coefficient_scale = 2f64.powi(EXACT_RESAMPLE_COEFFICIENT_BITS);
-        build_polyphase_kernel(
+        let poly = build_polyphase_kernel(
             (orig_freq, new_freq),
             width,
             kernel_len,
@@ -949,7 +953,8 @@ fn bandlimited_resample_exact_with_strip(
                 };
                 ((sinc * window * scale) * coefficient_scale).round_ties_even() as i64
             },
-        )
+        )?;
+        pack_exact_kernel_limbs(poly, exact_limbs_supported())
     })?;
 
     // Samples sit on the 2^-40 grid of the peak bound 2^peak_exponent.
@@ -968,7 +973,8 @@ fn bandlimited_resample_exact_with_strip(
         .max(4)
         .min(total_blocks)
         .max(1);
-    let strip_samples = (strip_blocks - 1) * orig_freq + kernel_len;
+    let limb_pad = if kernel.limbs { 3 } else { 0 };
+    let strip_samples = (strip_blocks - 1) * orig_freq + kernel_len + limb_pad;
     let mut quantized: Vec<i64> = Vec::new();
     quantized
         .try_reserve_exact(strip_samples)
@@ -985,6 +991,7 @@ fn bandlimited_resample_exact_with_strip(
     while block0 < total_blocks {
         let count = (total_blocks - block0).min(strip_blocks);
         let q_len = (count - 1) * orig_freq + kernel_len;
+        let q_padded = q_len + limb_pad;
         let v_start = block0 * orig_freq;
         let v_end = v_start + q_len;
         let lead = width.saturating_sub(v_start).min(q_len);
@@ -993,18 +1000,26 @@ fn bandlimited_resample_exact_with_strip(
         let s_end = v_end.saturating_sub(width).min(samples.len());
         let mid = s_end.saturating_sub(s_start);
         if mid > 0 {
-            quantize_exact_strip(
-                &samples[s_start..s_end],
-                sample_scale,
-                &mut quantized[lead..lead + mid],
-            );
+            if kernel.limbs {
+                quantize_exact_strip_limbs(
+                    &samples[s_start..s_end],
+                    sample_scale,
+                    &mut quantized[lead..lead + mid],
+                );
+            } else {
+                quantize_exact_strip(
+                    &samples[s_start..s_end],
+                    sample_scale,
+                    &mut quantized[lead..lead + mid],
+                );
+            }
         }
-        quantized[lead + mid..q_len].fill(0);
+        quantized[lead + mid..q_padded].fill(0);
 
         let out_off = block0 * new_freq;
         let out_end = (out_off + count * new_freq).min(target_len);
         convolve_exact_strip(
-            &quantized[..q_len],
+            &quantized[..q_padded],
             &kernel,
             orig_freq,
             new_freq,
@@ -1032,17 +1047,111 @@ fn peak_abs_if_finite(samples: &[f32]) -> Option<f32> {
     all_finite.then_some(peak)
 }
 
+/// Tap (31-bit) and sample (20-bit) limb widths for exact `2x2` `vpmuldq` products.
+/// Each product stays `<= (2^31 - 1) * 2^20`, so 4,096 taps stay `< 2^63 - 2^32` in `i64`.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+const EXACT_TAP_BITS: u32 = 31;
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+const EXACT_TAP_MASK: i64 = (1_i64 << EXACT_TAP_BITS) - 1;
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+const EXACT_SAMPLE_BITS: u32 = 20;
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+const EXACT_SAMPLE_MASK: i64 = (1_i64 << EXACT_SAMPLE_BITS) - 1;
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+const EXACT_LIMB_TAP_MIN: i64 = -(1_i64 << 62) + (1_i64 << 31);
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+const EXACT_LIMB_TAP_MAX: i64 = (1_i64 << 62) - 1;
+
+/// Re-packs `kernel`'s taps as 4-tap zero-padded `(c0, c1)` base-2^31 limbs when `use_limbs`
+/// holds and every tap lies in `[-2^62 + 2^31, 2^62 - 1]`.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+fn pack_exact_kernel_limbs(
+    mut kernel: PolyphaseKernel<i64>,
+    use_limbs: bool,
+) -> Result<PolyphaseKernel<i64>, TransformError> {
+    if use_limbs
+        && kernel
+            .taps
+            .iter()
+            .all(|&c| (EXACT_LIMB_TAP_MIN..=EXACT_LIMB_TAP_MAX).contains(&c))
+    {
+        let padded_total: usize = kernel
+            .phases
+            .iter()
+            .map(|s| (s.tap_len as usize).next_multiple_of(4))
+            .sum();
+        let mut packed = Vec::new();
+        packed
+            .try_reserve_exact(padded_total)
+            .map_err(|e| reserve_refused("failed to allocate audio resample kernel", e))?;
+        for span in &mut kernel.phases {
+            let (ts, len) = (span.tap_start as usize, span.tap_len as usize);
+            let padded_len = len.next_multiple_of(4);
+            span.tap_start = packed.len() as u32;
+            span.tap_len = padded_len as u16;
+            for &c in &kernel.taps[ts..ts + len] {
+                packed.push(pack_tap_limbs(c));
+            }
+            packed.resize(packed.len() + (padded_len - len), 0);
+        }
+        kernel.taps = packed;
+        kernel.limbs = true;
+    }
+    Ok(kernel)
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches the fallible x86_64 limb-packing signature"
+)]
+fn pack_exact_kernel_limbs(
+    kernel: PolyphaseKernel<i64>,
+    _use_limbs: bool,
+) -> Result<PolyphaseKernel<i64>, TransformError> {
+    Ok(kernel)
+}
+
+fn exact_limbs_supported() -> bool {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    return std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+    false
+}
+
+/// Packs `c in [-2^62 + 2^31, 2^62 - 1]` into `(c0, c1)` base-2^31 signed `i32` limbs.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline(always)]
+fn pack_tap_limbs(tap: i64) -> i64 {
+    (tap & EXACT_TAP_MASK) | ((tap >> EXACT_TAP_BITS) << 32)
+}
+
+/// Packs `s` (`|s| <= 2^40`) into `(s0, s1)` base-2^20 signed `i32` limbs.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline(always)]
+fn pack_sample_limbs(sample: i64) -> i64 {
+    (sample & EXACT_SAMPLE_MASK) | ((sample >> EXACT_SAMPLE_BITS) << 32)
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline(always)]
+fn unpack_limbs(packed: i64, bits: u32) -> i128 {
+    i128::from(packed as i32) + (i128::from((packed >> 32) as i32) << bits)
+}
+
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[target_feature(enable = "avx2")]
-fn quantize_exact_strip_avx2(src: &[f32], scale: f64, dst: &mut [i64]) {
+fn quantize_exact_strip_avx2<const PACK_LIMBS: bool>(src: &[f32], scale: f64, dst: &mut [i64]) {
     use std::arch::x86_64::{
-        _mm256_castpd256_pd128, _mm256_cvtps_pd, _mm256_extractf128_pd, _mm256_mul_pd,
-        _mm256_round_pd, _mm256_set1_pd, _mm_cvtsd_f64, _mm_round_sd, _mm_set_sd, _mm_setr_ps,
+        _mm256_and_si256, _mm256_castpd256_pd128, _mm256_cvtps_pd, _mm256_extractf128_pd,
+        _mm256_mul_pd, _mm256_or_si256, _mm256_round_pd, _mm256_set1_epi64x, _mm256_set1_pd,
+        _mm256_slli_epi64, _mm256_srli_epi64, _mm_cvtsd_f64, _mm_round_sd, _mm_set_sd, _mm_setr_ps,
         _mm_unpackhi_pd, _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT,
     };
 
     const NEAREST_EVEN: i32 = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
     let sc = _mm256_set1_pd(scale);
+    let mask = _mm256_set1_epi64x(EXACT_SAMPLE_MASK);
     let n = src.len().min(dst.len());
     let (s_chunks, s_rem) = src[..n].as_chunks::<4>();
     let (d_chunks, d_rem) = dst[..n].as_chunks_mut::<4>();
@@ -1051,14 +1160,28 @@ fn quantize_exact_strip_avx2(src: &[f32], scale: f64, dst: &mut [i64]) {
         let r = _mm256_round_pd::<NEAREST_EVEN>(v);
         let lo = _mm256_castpd256_pd128(r);
         let hi = _mm256_extractf128_pd::<1>(r);
-        out[0] = _mm_cvtsd_f64(lo) as i64;
-        out[1] = _mm_cvtsd_f64(_mm_unpackhi_pd(lo, lo)) as i64;
-        out[2] = _mm_cvtsd_f64(hi) as i64;
-        out[3] = _mm_cvtsd_f64(_mm_unpackhi_pd(hi, hi)) as i64;
+        let q = [
+            _mm_cvtsd_f64(lo) as i64,
+            _mm_cvtsd_f64(_mm_unpackhi_pd(lo, lo)) as i64,
+            _mm_cvtsd_f64(hi) as i64,
+            _mm_cvtsd_f64(_mm_unpackhi_pd(hi, hi)) as i64,
+        ];
+        if PACK_LIMBS {
+            let vq: __m256i = bytemuck::must_cast(q);
+            // Logical `>> 20` followed by `<< 32` matches arithmetic shift bit-for-bit.
+            let packed = _mm256_or_si256(
+                _mm256_and_si256(vq, mask),
+                _mm256_slli_epi64::<32>(_mm256_srli_epi64::<20>(vq)),
+            );
+            *out = bytemuck::must_cast(packed);
+        } else {
+            *out = q;
+        }
     }
     for (slot, &sample) in d_rem.iter_mut().zip(s_rem) {
         let v = _mm_set_sd(f64::from(sample) * scale);
-        *slot = _mm_cvtsd_f64(_mm_round_sd::<NEAREST_EVEN>(v, v)) as i64;
+        let q = _mm_cvtsd_f64(_mm_round_sd::<NEAREST_EVEN>(v, v)) as i64;
+        *slot = if PACK_LIMBS { pack_sample_limbs(q) } else { q };
     }
 }
 
@@ -1070,7 +1193,7 @@ fn quantize_exact_strip_avx2(src: &[f32], scale: f64, dst: &mut [i64]) {
 fn quantize_exact_strip(src: &[f32], scale: f64, dst: &mut [i64]) {
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
     multiversion::target::match_target! {
-        "x86_64+avx2" => quantize_exact_strip_avx2(src, scale, dst),
+        "x86_64+avx2" => quantize_exact_strip_avx2::<false>(src, scale, dst),
         _ => {
             for (slot, &sample) in dst.iter_mut().zip(src) {
                 *slot = (f64::from(sample) * scale).round_ties_even() as i64;
@@ -1083,6 +1206,23 @@ fn quantize_exact_strip(src: &[f32], scale: f64, dst: &mut [i64]) {
     }
 }
 
+/// Scales finite samples onto the `2^40` grid and packs base-2^20 `(s0, s1)` limbs.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2"))
+)]
+fn quantize_exact_strip_limbs(src: &[f32], scale: f64, dst: &mut [i64]) {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    multiversion::target::match_target! {
+        "x86_64+avx2" => quantize_exact_strip_avx2::<true>(src, scale, dst),
+        _ => for (slot, &sample) in dst.iter_mut().zip(src) {
+            *slot = pack_sample_limbs((f64::from(sample) * scale).round_ties_even() as i64);
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+    quantize_exact_strip(src, scale, dst);
+}
+
 /// Bit-exact IEEE-754 round-to-nearest-even `i128` to `f64`, matching `x as f64` for all `i128`.
 #[inline(always)]
 fn i128_to_f64_exact(x: i128) -> f64 {
@@ -1093,33 +1233,149 @@ fn i128_to_f64_exact(x: i128) -> f64 {
     let mag: u128 = x.unsigned_abs();
     let hi = (mag >> 64) as u64;
     let lo = mag as u64;
-    if hi != 0 {
-        let exp = 127 - hi.leading_zeros();
-        let shift = exp - 52;
-        let (top, up) = if shift < 64 {
-            let top = (hi << (64 - shift)) | (lo >> shift);
-            let rem = lo & ((1_u64 << shift) - 1);
-            let half = 1_u64 << (shift - 1);
-            (top, rem > half || (rem == half && (top & 1) != 0))
-        } else {
-            let s = shift - 64;
-            let top = hi >> s;
-            let up = if s == 0 {
-                let half = 1_u64 << 63;
-                lo > half || (lo == half && (top & 1) != 0)
-            } else {
-                let hi_rem = hi & ((1_u64 << s) - 1);
-                let hi_half = 1_u64 << (s - 1);
-                hi_rem > hi_half || (hi_rem == hi_half && (lo != 0 || (top & 1) != 0))
-            };
-            (top, up)
-        };
-        let mant = top + u64::from(up);
-        let carry = mant >> 53;
-        let final_exp = u64::from(exp) + carry + 1023;
-        f64::from_bits(sign | (final_exp << 52) | ((mant >> carry) & ((1_u64 << 52) - 1)))
+    if hi == 0 {
+        return f64::from_bits((lo as f64).to_bits() | sign);
+    }
+    let lz = hi.leading_zeros();
+    // Collapse `mag` into `[2^62, 2^63)` with sticky bit 0 so `i64 as f64` rounds once.
+    let (r, k): (u64, u64) = if lz >= 2 {
+        let k = 65 - lz;
+        let rem = lo << (64 - k);
+        (
+            (hi << (64 - k)) | (lo >> k) | u64::from(rem != 0),
+            u64::from(k),
+        )
+    } else if lz == 1 {
+        (hi | u64::from(lo != 0), 64)
     } else {
-        f64::from_bits((lo as f64).to_bits() | sign)
+        ((hi >> 1) | u64::from(((hi & 1) != 0) | (lo != 0)), 65)
+    };
+    f64::from_bits(((r as i64 as f64).to_bits() + (k << 52)) | sign)
+}
+
+#[cfg(all(test, target_arch = "x86_64", not(target_feature = "avx2")))]
+thread_local! {
+    /// Entries of `convolve_exact_strip_limbs_avx2` on this thread.
+    static EXACT_LIMBS_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Accumulates 4 packed samples into four exact `i64` limb products (`p00, p01, p10, p11`).
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn acc_limbs_2x2(acc: &mut [__m256i; 4], vc0: __m256i, vc1: __m256i, q: &[i64; 4]) {
+    use std::arch::x86_64::{_mm256_add_epi64, _mm256_mul_epi32, _mm256_shuffle_epi32};
+    let vs0: __m256i = bytemuck::must_cast(*q);
+    // `0xf5` copies each odd `i32` limb (`s1`) into its paired even lane for `vpmuldq`.
+    let vs1 = _mm256_shuffle_epi32::<0xf5>(vs0);
+    acc[0] = _mm256_add_epi64(acc[0], _mm256_mul_epi32(vc0, vs0));
+    acc[1] = _mm256_add_epi64(acc[1], _mm256_mul_epi32(vc0, vs1));
+    acc[2] = _mm256_add_epi64(acc[2], _mm256_mul_epi32(vc1, vs0));
+    acc[3] = _mm256_add_epi64(acc[3], _mm256_mul_epi32(vc1, vs1));
+}
+
+/// Horizontally sums `(p00, p01, p10, p11)` (`|p| <= 2^63 - 2^32`) into one exact `i128`.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn recombine_limbs_2x2(acc: [__m256i; 4]) -> i128 {
+    use std::arch::x86_64::{
+        _mm256_add_epi64, _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_unpackhi_epi64,
+        _mm256_unpacklo_epi64, _mm_add_epi64,
+    };
+    let t0 = _mm256_add_epi64(
+        _mm256_unpacklo_epi64(acc[0], acc[1]),
+        _mm256_unpackhi_epi64(acc[0], acc[1]),
+    );
+    let t1 = _mm256_add_epi64(
+        _mm256_unpacklo_epi64(acc[2], acc[3]),
+        _mm256_unpackhi_epi64(acc[2], acc[3]),
+    );
+    let [p00, p01]: [i64; 2] = bytemuck::must_cast(_mm_add_epi64(
+        _mm256_castsi256_si128(t0),
+        _mm256_extracti128_si256::<1>(t0),
+    ));
+    let [p10, p11]: [i64; 2] = bytemuck::must_cast(_mm_add_epi64(
+        _mm256_castsi256_si128(t1),
+        _mm256_extracti128_si256::<1>(t1),
+    ));
+    i128::from(p00)
+        + (i128::from(p01) << EXACT_SAMPLE_BITS)
+        + (i128::from(p10) << EXACT_TAP_BITS)
+        + (i128::from(p11) << (EXACT_TAP_BITS + EXACT_SAMPLE_BITS))
+}
+
+/// Exact AVX2 `2x2` `vpmuldq` limb convolution over 4-tap-padded phases (2 blocks at a time).
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "exact limb kernel and strip geometry"
+)]
+fn convolve_exact_strip_limbs_avx2(
+    quantized: &[i64],
+    phases: &[PhaseSpan],
+    taps: &[i64],
+    orig_freq: usize,
+    new_freq: usize,
+    blocks: usize,
+    output_scale: f64,
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::{_mm256_setzero_si256, _mm256_shuffle_epi32};
+
+    #[cfg(test)]
+    EXACT_LIMBS_ENTRIES.with(|count| count.set(count.get() + 1));
+
+    let out_len = out.len();
+    for (phase_idx, span) in phases.iter().enumerate() {
+        if phase_idx >= out_len {
+            break;
+        }
+        let phase_blocks = ((out_len - 1 - phase_idx) / new_freq + 1).min(blocks);
+        let (ts, wo, len) = (
+            span.tap_start as usize,
+            span.window_offset as usize,
+            span.tap_len as usize,
+        );
+        debug_assert_eq!(len % 4, 0, "limb phases are 4-tap zero-padded");
+        let (tc, _) = taps[ts..ts + len].as_chunks::<4>();
+        let q_phase = &quantized[wo..];
+        let mut b = 0_usize;
+        let mut base = 0_usize;
+        let mut out_idx = phase_idx;
+        let step_in2 = 2 * orig_freq;
+        let step_out2 = 2 * new_freq;
+
+        while b + 2 <= phase_blocks {
+            let (s0, _) = q_phase[base..base + len].as_chunks::<4>();
+            let (s1, _) = q_phase[base + orig_freq..base + orig_freq + len].as_chunks::<4>();
+            let mut a = [_mm256_setzero_si256(); 4];
+            let mut p = [_mm256_setzero_si256(); 4];
+            for ((k, q0), q1) in tc.iter().zip(s0).zip(s1) {
+                let vc0: __m256i = bytemuck::must_cast(*k);
+                let vc1 = _mm256_shuffle_epi32::<0xf5>(vc0);
+                acc_limbs_2x2(&mut a, vc0, vc1, q0);
+                acc_limbs_2x2(&mut p, vc0, vc1, q1);
+            }
+            out[out_idx] = (i128_to_f64_exact(recombine_limbs_2x2(a)) * output_scale) as f32;
+            out[out_idx + new_freq] =
+                (i128_to_f64_exact(recombine_limbs_2x2(p)) * output_scale) as f32;
+            b += 2;
+            base += step_in2;
+            out_idx += step_out2;
+        }
+
+        if b < phase_blocks {
+            let (s, _) = q_phase[base..base + len].as_chunks::<4>();
+            let mut a = [_mm256_setzero_si256(); 4];
+            for (k, q) in tc.iter().zip(s) {
+                let vc0: __m256i = bytemuck::must_cast(*k);
+                let vc1 = _mm256_shuffle_epi32::<0xf5>(vc0);
+                acc_limbs_2x2(&mut a, vc0, vc1, q);
+            }
+            out[out_idx] = (i128_to_f64_exact(recombine_limbs_2x2(a)) * output_scale) as f32;
+        }
     }
 }
 
@@ -1136,6 +1392,47 @@ fn convolve_exact_strip(
     output_scale: f64,
     out: &mut [f32],
 ) {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    if kernel.limbs {
+        multiversion::target::match_target! {
+            "x86_64+avx2" => convolve_exact_strip_limbs_avx2(
+                quantized,
+                &kernel.phases,
+                &kernel.taps,
+                orig_freq,
+                new_freq,
+                blocks,
+                output_scale,
+                out,
+            ),
+            _ => {
+                for b in 0..blocks {
+                    let (base, out_base) = (b * orig_freq, b * new_freq);
+                    for (phase_idx, span) in kernel.phases.iter().enumerate() {
+                        let idx = out_base + phase_idx;
+                        if idx >= out.len() {
+                            return;
+                        }
+                        let (ts, wo, len) = (
+                            span.tap_start as usize,
+                            span.window_offset as usize,
+                            span.tap_len as usize,
+                        );
+                        let mut acc = 0_i128;
+                        for (&k, &q) in kernel.taps[ts..ts + len]
+                            .iter()
+                            .zip(&quantized[base + wo..base + wo + len])
+                        {
+                            acc +=
+                                unpack_limbs(k, EXACT_TAP_BITS) * unpack_limbs(q, EXACT_SAMPLE_BITS);
+                        }
+                        out[idx] = (i128_to_f64_exact(acc) * output_scale) as f32;
+                    }
+                }
+            }
+        }
+        return;
+    }
     let full_blocks = (out.len() / new_freq).min(blocks);
     let mut b = 0_usize;
     let out_stride4 = 4 * new_freq;
@@ -2013,3 +2310,4 @@ mod tests {
         let _ = super::assert_strand_bounds((&strands, 8, 3), 10, (2, 1), 4);
     }
 }
+
