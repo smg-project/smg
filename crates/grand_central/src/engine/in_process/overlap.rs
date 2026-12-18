@@ -60,7 +60,6 @@ use smg_worker::identity::basic::Worker;
 use smg_worker::UNKNOWN_MODEL_ID;
 
 use self::list_rows::{ListRows, RowsByAddress, RowsById};
-use super::membership::Members;
 use crate::{
     document::spec::{AppliedSpec, IndexKind},
     engine::{
@@ -439,8 +438,6 @@ impl ToldBlockSizes {
 #[derive(Default)]
 pub struct Affinity {
     indexes: OnceLock<Arc<dyn CacheIndexes>>,
-    /// Worker registry handed at start, read for worker-declared `kv_block_size`.
-    members: OnceLock<Arc<dyn Members>>,
     /// Controller `Welcome.hashing` cell shared with the active link.
     #[cfg(feature = "follower")]
     told: ArcSwapOption<ToldBlockSizes>,
@@ -484,11 +481,6 @@ impl Affinity {
         drop(self.indexes.set(indexes));
     }
 
-    /// Hands the host's worker registry once for O(1) worker-declared `kv_block_size` lookups.
-    pub(super) fn set_members(&self, members: Arc<dyn Members>) {
-        drop(self.members.set(members));
-    }
-
     /// Shares a controller link's `Welcome.hashing` cell with this engine.
     #[cfg(feature = "follower")]
     pub(crate) fn set_told_block_sizes(&self, told: Arc<ToldBlockSizes>) {
@@ -502,17 +494,14 @@ impl Affinity {
         self.asks_controller.store(true, Ordering::Release);
     }
 
-    /// Host-local block size of `model`: cache-event index first, else current workers' metadata.
+    /// Host-local block size of `model` as the host's cache-event indexes know it.
     #[inline]
     pub(super) fn local_block_size(&self, model: &str) -> Option<u32> {
-        self.indexes
-            .get()
-            .and_then(|indexes| indexes.block_size(model))
-            .or_else(|| self.members.get()?.kv_block_size(model))
+        self.indexes.get()?.block_size(model)
     }
 
-    /// The size of one cache block of `model` in tokens, as `Welcome.hashing`, the host's
-    /// indexes, or current workers' metadata know it. `None` where none knows one.
+    /// The size of one cache block of `model` in tokens, as `Welcome.hashing` or the host's
+    /// indexes know it. `None` where neither knows one, and the spec's size is used.
     pub fn block_size(&self, model: &str) -> Option<u32> {
         #[cfg(feature = "follower")]
         if self.has_told.load(Ordering::Acquire) {

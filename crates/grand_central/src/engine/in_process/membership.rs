@@ -102,12 +102,6 @@ pub trait Members: Send + Sync {
     fn facts_of(&self, _worker: &Arc<dyn Worker>) -> FixedFacts {
         FixedFacts::default()
     }
-
-    /// Widest nonzero `spec.kv_block_size` declared by the registry's current workers for `model`.
-    /// Returns `None` when no current worker states one.
-    fn kv_block_size(&self, _model: &str) -> Option<u32> {
-        None
-    }
 }
 
 impl<G: Generation> Members for WorkerRegistry<G> {
@@ -117,10 +111,6 @@ impl<G: Generation> Members for WorkerRegistry<G> {
 
     fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)> {
         self.get_all_with_ids()
-    }
-
-    fn kv_block_size(&self, model: &str) -> Option<u32> {
-        self.model_kv_block_size(model)
     }
 }
 
@@ -483,9 +473,7 @@ impl InProcess {
     ///   second for as long as the host hands a closed one.
     pub fn set_registry(&self, registry: Arc<dyn Members>) {
         // The first registry handed is kept.
-        if self.members.0.set(Arc::clone(&registry)).is_ok() {
-            self.affinity.set_members(registry);
-        }
+        drop(self.members.0.set(registry));
     }
 
     /// The follow's part of the task's upkeep. It starts the follow of the handed registry,

@@ -1328,7 +1328,7 @@ It reads the frame's block hashes in its own index of cache events, over its own
 - It refuses a key by `view.routing_key` where the spec names the block, and by the binding's `sessions` where it does not.
 
 - A block is of the size the frame states, which is its gateway's.
-  Under a controller, set `view.block_size` to the size of your workers' cache blocks where that is not 16.
+  With `view.block_size` unset, a gateway uses `Welcome.hashing`, else 16; set it for post-connect sizes.
   With another size no block matches the controller's index, and the estimate is the whole prompt.
 
 - A gateway that decides a request itself, where no answer comes in time, estimates it by its own index.

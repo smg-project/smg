@@ -516,7 +516,7 @@ For the `decode` role it counts whole tokens: a decode worker prefills nothing.
 One test of the gateway runs it under a controller: a generation over gRPC, under `count-only`.
 Four tests of the gateway run it on a pair's `prefill` pool, over gRPC: [What works where](what-works-where.md) lists where each feature runs.
 
-Under a controller, set `view.block_size` to the size of your workers' cache blocks where that is not 16: a gateway there hashes a prompt by the spec's size.
+With `view.block_size` unset, a gateway under a controller hashes by `Welcome.hashing`, or 16 tokens when omitted; an explicit `view.block_size` wins, and covers sizes learned after connect.
 With another size no block of a prompt matches the controller's index of cache events.
 
 Some rules of a load limit:

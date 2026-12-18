@@ -1039,3 +1039,44 @@ async fn a_link_miss_after_redial_does_not_reuse_stale_told_block_size() {
     assert_eq!(facts2.block_size, LOCAL);
     assert_eq!(facts2.block_hashes.len(), (2 * OLD_TOLD / LOCAL) as usize);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_standalone_host_ignores_worker_kv_block_size() {
+    use smg_worker::{
+        identity::builder::BasicWorkerBuilder,
+        model_card::ModelCard,
+        worker::{WorkerModels, WorkerSpec},
+    };
+
+    use crate::engine::{
+        in_process::membership::tests::Registry, DecisionEngine, HashSeeds, WorkerData,
+    };
+
+    const SPEC_BLOCK: u32 = 16;
+    const WORKER_BLOCK: usize = 256;
+
+    let registry = Arc::new(Registry::new());
+    let mut worker_spec = WorkerSpec::new("http://worker-0:8000");
+    worker_spec.models = WorkerModels::from(vec![ModelCard::new(MODEL)]);
+    worker_spec.kv_block_size = Some(WORKER_BLOCK);
+    registry
+        .register(Arc::new(
+            <BasicWorkerBuilder>::from_spec(worker_spec).build(),
+        ))
+        .expect("register worker");
+
+    let mut doc = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    doc.generation = 1;
+    doc.view.block_size = Some(SPEC_BLOCK);
+    let (engine, task) = InProcess::start(
+        AppliedSpec::validate(&doc).expect("valid spec"),
+        WorkerData::of(registry as _, None, None),
+    );
+    drop(task);
+
+    let prompt: Vec<u32> = (1..=64).collect();
+    let hashes =
+        DecisionEngine::prompt_hashes(engine, MODEL, Some(&prompt), None, HashSeeds::PLAIN);
+    assert_eq!(engine.affinity().block_size(MODEL), None);
+    assert_eq!(hashes.block_size(), SPEC_BLOCK);
+}

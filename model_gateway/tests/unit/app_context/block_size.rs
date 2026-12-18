@@ -1,5 +1,5 @@
-//! Remote gateway block-size seeding from followed workers' `kv_block_size`,
-//! `Welcome.hashing`, and explicit `view.block_size` precedence.
+//! Remote gateway block-size resolution from `Welcome.hashing` and explicit
+//! `view.block_size` precedence.
 
 use mock_worker::{
     config::{Config as MockConfig, SchedulerWire},
@@ -64,7 +64,6 @@ fn tell_streaming(
     store: &MemoryStore,
     holder: &Objects<worker_host::Members>,
     url: &str,
-    kv_block_size: Option<u32>,
 ) -> WorkerId {
     let stated = WorkerFacts {
         key: url.to_owned(),
@@ -75,7 +74,6 @@ fn tell_streaming(
         dp_size: 1,
         wire_modes: WireModes::GRPC,
         engine_kind: RuntimeType::Vllm.as_str().to_owned(),
-        kv_block_size,
         signals: Signals {
             events: true,
             ..Signals::default()
@@ -169,11 +167,10 @@ async fn admission_count(admin: SocketAddr, admission: &str) -> u64 {
         .sum()
 }
 
-/// A followed worker whose row carries `kv_block_size: 256` seeds the remote gateway's
-/// per-model block size without opening KV streams on the gateway, and prompts match the
-/// controller's 256-token KV index.
+/// A remote gateway with `view.block_size` unset takes the controller's learned
+/// 256-token size from `Welcome.hashing` and matches the controller's KV index.
 #[tokio::test]
-async fn a_followed_worker_seeds_the_gateways_block_size_from_its_row() {
+async fn a_remote_gateway_hashes_with_welcome_hashing() {
     const BLOCK: u32 = 256;
 
     let spec = cache_match_spec(None);
@@ -191,65 +188,43 @@ async fn a_followed_worker_seeds_the_gateways_block_size_from_its_row() {
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-
-        // Connect gateway before any worker exists so Welcome.hashing is empty.
-        let config = RouterConfig {
-            grand_central: true,
-            grand_central_address: Some(address.to_string()),
-            grand_central_answer_wait_ms: ANSWER_WAIT_MS,
-            ..RouterConfig::default()
-        };
-        let app = Arc::new(
-            AppContext::from_config(config, 60, None, None)
-                .await
-                .expect("gateway starts"),
-        );
-        until("session stands", || link(&app).stands()).await;
-        until("controller spec applied", || {
-            app.policy_registry
-                .engine()
-                .expect("engine")
-                .spec()
-                .needs()
-                .token_hashes
-        })
-        .await;
-        assert!(link(&app).welcome().hashing.is_empty());
-        let monitor = app.kv_event_monitor.as_ref().expect("gateway has monitor");
-        assert_eq!(monitor.block_size(MODEL), None);
-
-        // Register a 256-token worker with kv_block_size = 256 after connect.
         let (url, _stop_engine) = streaming_engine(BLOCK).await;
-        let row = tell_streaming(&store, &holder, &url, Some(BLOCK));
-        until("followed worker arrives", || {
-            let workers = app.worker_registry.get_all();
-            workers.len() == 1 && workers[0].url() == url && workers[0].is_healthy()
+        let row = tell_streaming(&store, &holder, &url);
+        let prompt: Vec<u32> = (1..=2 * BLOCK).collect();
+        seed_blocks(&url, &prompt).await;
+        until("controller learns and indexes 256-token blocks", || {
+            tables.block_size(MODEL) == Some(BLOCK) && tables.indexed_blocks(row, 0) >= 2
         })
         .await;
 
+        let (app, _router) = gateway_under_the_limit(address, &url).await;
+        assert!(link(&app)
+            .welcome()
+            .hashing
+            .iter()
+            .any(|h| h.model == MODEL && h.block_size == BLOCK));
+        let monitor = app.kv_event_monitor.as_ref().expect("gateway has monitor");
         assert_eq!(monitor.block_size(MODEL), None);
         assert!(
             monitor.get_indexer(MODEL).is_none(),
             "remote gateway must not open KV streams"
         );
-        assert_eq!(app.worker_registry.model_kv_block_size(MODEL), Some(BLOCK));
+
         let engine = app.policy_registry.engine().expect("engine");
         assert_eq!(engine.affinity().block_size(MODEL), Some(BLOCK));
-
-        // Seed 2x256-token blocks on the mock engine and verify the remote gateway hits warm.
-        let prompt: Vec<u32> = (1..=2 * BLOCK).collect();
-        seed_blocks(&url, &prompt).await;
-        until("controller indexes 256-token blocks", || {
-            tables.indexed_blocks(row, 0) >= 2
-        })
-        .await;
+        let helper =
+            DecisionEngine::prompt_hashes(engine, MODEL, Some(&prompt), None, HashSeeds::PLAIN);
+        let mut helper_facts = RequestFacts::default();
+        helper.write_to(&mut helper_facts);
+        assert_eq!(helper_facts.block_size, BLOCK);
+        assert_eq!(helper_facts.block_hashes.len(), 2);
 
         let under = app.policy_registry.controller().expect("under controller");
         let workers: Arc<[Arc<dyn Worker>]> = app.worker_registry.get_all().into();
         let cell = ListCell::default();
         let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(LentList::of(&workers, &cell)));
         req.prompt.tokens = Some(&prompt);
-        req.request_id = Some("req-seeded-256");
+        req.request_id = Some("req-welcome-256");
         let asked = engine
             .place_asked(&under.link, &under.objects, &req, Duration::from_secs(5))
             .await;
@@ -264,10 +239,10 @@ async fn a_followed_worker_seeds_the_gateways_block_size_from_its_row() {
     served.expect("controller stops clean");
 }
 
-/// An explicit `view.block_size` wins on a remote gateway even when both `Welcome.hashing`
-/// and the followed worker row advertise 256.
+/// An explicit `view.block_size` wins on a remote gateway even when
+/// `Welcome.hashing` advertises 256.
 #[tokio::test]
-async fn an_explicit_view_block_size_wins_over_followed_worker_size() {
+async fn an_explicit_view_block_size_wins_over_welcome_hashing() {
     const WORKER_BLOCK: u32 = 256;
     const VIEW_BLOCK: u32 = 64;
 
@@ -287,7 +262,7 @@ async fn an_explicit_view_block_size_wins_over_followed_worker_size() {
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let (url, _stop_engine) = streaming_engine(WORKER_BLOCK).await;
-        let row = tell_streaming(&store, &holder, &url, Some(WORKER_BLOCK));
+        let row = tell_streaming(&store, &holder, &url);
         let prompt: Vec<u32> = (1..=2 * WORKER_BLOCK).collect();
         seed_blocks(&url, &prompt).await;
         until("controller learns and indexes 256-token blocks", || {
@@ -303,10 +278,6 @@ async fn an_explicit_view_block_size_wins_over_followed_worker_size() {
             .any(|h| h.model == MODEL && h.block_size == WORKER_BLOCK));
         let monitor = app.kv_event_monitor.as_ref().expect("gateway has monitor");
         assert_eq!(monitor.block_size(MODEL), None);
-        assert_eq!(
-            app.worker_registry.model_kv_block_size(MODEL),
-            Some(WORKER_BLOCK)
-        );
 
         let engine = app.policy_registry.engine().expect("engine");
         assert_eq!(engine.spec().block_size(), VIEW_BLOCK);
@@ -333,130 +304,6 @@ async fn an_explicit_view_block_size_wins_over_followed_worker_size() {
         // Explicit view.block_size (64) hashes at 64 tokens, missing the 256-token index.
         assert_eq!(admission_count(admin, "cold").await, 1);
         assert_eq!(admission_count(admin, "warm").await, 0);
-
-        stop.send(()).expect("stop controller");
-    };
-    let (served, ()) = tokio::join!(served, gateway);
-    served.expect("controller stops clean");
-}
-
-/// Removing a 256-token followed worker and replacing it with a 64-token worker
-/// updates the remote gateway's block size without reconnecting.
-#[tokio::test]
-async fn a_followed_worker_replacement_updates_the_gateways_block_size() {
-    const FIRST_BLOCK: u32 = 256;
-    const NEXT_BLOCK: u32 = 64;
-
-    let spec = cache_match_spec(None);
-    let (controller, [address, admin], _file) = controller_limiting(&spec).await;
-    let mut readiness = controller.readiness();
-    let (store, holder, tables) = (
-        controller.store(),
-        controller.workers(),
-        controller.kv_tables(),
-    );
-    let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
-
-    let gateway = async {
-        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-
-        let config = RouterConfig {
-            grand_central: true,
-            grand_central_address: Some(address.to_string()),
-            grand_central_answer_wait_ms: ANSWER_WAIT_MS,
-            ..RouterConfig::default()
-        };
-        let app = Arc::new(
-            AppContext::from_config(config, 60, None, None)
-                .await
-                .expect("gateway starts"),
-        );
-        until("session stands", || link(&app).stands()).await;
-        until("controller spec applied", || {
-            app.policy_registry
-                .engine()
-                .expect("engine")
-                .spec()
-                .needs()
-                .token_hashes
-        })
-        .await;
-        assert!(link(&app).welcome().hashing.is_empty());
-
-        let (url1, stop_engine1) = streaming_engine(FIRST_BLOCK).await;
-        let row1 = tell_streaming(&store, &holder, &url1, Some(FIRST_BLOCK));
-        until("first worker arrives", || {
-            let workers = app.worker_registry.get_all();
-            workers.len() == 1 && workers[0].url() == url1 && workers[0].is_healthy()
-        })
-        .await;
-        let engine = app.policy_registry.engine().expect("engine");
-        let monitor = app.kv_event_monitor.as_ref().expect("gateway has monitor");
-        assert_eq!(monitor.block_size(MODEL), None);
-        assert_eq!(engine.affinity().block_size(MODEL), Some(FIRST_BLOCK));
-
-        // Remove the 256-token worker and verify the gateway drops the stale size.
-        let rev1 = holder.read_row(row1).expect("row1 stands").revision;
-        assert!(holder.remove(&store, row1, rev1).is_some());
-        drop(stop_engine1);
-        until("first worker removed", || {
-            app.worker_registry.get_all().is_empty()
-        })
-        .await;
-        assert_eq!(engine.affinity().block_size(MODEL), None);
-
-        // Register a 64-token replacement and verify prompts hash at 64 and hit warm.
-        let (url2, _stop_engine2) = streaming_engine(NEXT_BLOCK).await;
-        let row2 = tell_streaming(&store, &holder, &url2, Some(NEXT_BLOCK));
-        until("replacement worker arrives", || {
-            let workers = app.worker_registry.get_all();
-            workers.len() == 1 && workers[0].url() == url2 && workers[0].is_healthy()
-        })
-        .await;
-        assert_eq!(monitor.block_size(MODEL), None);
-        assert_eq!(engine.affinity().block_size(MODEL), Some(NEXT_BLOCK));
-
-        let prompt: Vec<u32> = (1..=2 * NEXT_BLOCK).collect();
-        seed_blocks(&url2, &prompt).await;
-        until("controller indexes 64-token blocks", || {
-            tables.indexed_blocks(row2, 0) >= 2
-        })
-        .await;
-
-        let under = app.policy_registry.controller().expect("under controller");
-        let workers: Arc<[Arc<dyn Worker>]> = app.worker_registry.get_all().into();
-        let cell = ListCell::default();
-        let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(LentList::of(&workers, &cell)));
-        req.prompt.tokens = Some(&prompt);
-        req.request_id = Some("req-replaced-64");
-        let asked = engine
-            .place_asked(&under.link, &under.objects, &req, Duration::from_secs(5))
-            .await;
-        let _placed = asked.place(&req).expect("placed by controller");
-
-        assert_eq!(admission_count(admin, "warm").await, 1);
-        assert_eq!(admission_count(admin, "cold").await, 0);
-
-        // A rolling redeploy adding a wider worker raises the size, then reverts when removed.
-        let (url3, stop_engine3) = streaming_engine(FIRST_BLOCK).await;
-        let row3 = tell_streaming(&store, &holder, &url3, Some(FIRST_BLOCK));
-        until("wider worker arrives", || {
-            app.worker_registry.get_all().len() == 2
-        })
-        .await;
-        assert_eq!(engine.affinity().block_size(MODEL), Some(FIRST_BLOCK));
-
-        let rev3 = holder.read_row(row3).expect("row3 stands").revision;
-        assert!(holder.remove(&store, row3, rev3).is_some());
-        drop(stop_engine3);
-        until("wider worker removed", || {
-            app.worker_registry.get_all().len() == 1
-        })
-        .await;
-        assert_eq!(engine.affinity().block_size(MODEL), Some(NEXT_BLOCK));
 
         stop.send(()).expect("stop controller");
     };
