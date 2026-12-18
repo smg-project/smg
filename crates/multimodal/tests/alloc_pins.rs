@@ -3100,7 +3100,11 @@ fn a_glm53_flash_refused_clip_allocates_no_more_than_the_one_off_road() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn a_glm53_flash_resized_video_clip_builds_shared_kernels_once() {
-    use llm_multimodal::{types::RgbFrameRef, vision::processor::VideoClipOptions};
+    use common::counting_alloc::{record, recorded};
+    use llm_multimodal::{
+        types::RgbFrameRef,
+        vision::processor::{ModelSpecificValue, VideoClipOptions},
+    };
 
     let _window = window();
     assert_eq!(
@@ -3116,71 +3120,107 @@ fn a_glm53_flash_resized_video_clip_builds_shared_kernels_once() {
     };
     let registry = ModelRegistry::new();
     let spec = registry.lookup(&metadata).expect("the glm53_flash spec");
-    let budget =
+    // Equal per-group budgets (6,272 for 1 temporal group; 12,544 for 2) keep the resize target
+    // identical across 1-, 2-, and 3-frame clips. Widths near 300,000 push each horizontal kernel
+    // past KEPT_BYTES (4 MiB) even on portable x86-64 while non-kernel buffers stay under LARGE.
+    let budget_1g =
         PreProcessorConfig::from_json(r#"{"do_resize":true,"min_pixels":1,"max_pixels":6272}"#)
             .unwrap();
-    let processor = spec
-        .vision_processor(&config, &budget, Modality::Video)
-        .expect("the glm53_flash video processor");
+    let budget_2g =
+        PreProcessorConfig::from_json(r#"{"do_resize":true,"min_pixels":1,"max_pixels":12544}"#)
+            .unwrap();
+    let proc_1g = spec
+        .vision_processor(&config, &budget_1g, Modality::Video)
+        .expect("the glm53_flash 1-group video processor");
+    let proc_2g = spec
+        .vision_processor(&config, &budget_2g, Modality::Video)
+        .expect("the glm53_flash 2-group video processor");
     let clip = VideoClipOptions::sampled_at(2.0);
 
-    // Distinct prime widths keep each clip cold in KEPT_KERNELS; one-off fallback rebuilds
-    // kernels twice on frames 0 and 1, whereas shared ClipResize builds once for the clip.
-    let f1_raw = vec![11_u8; 1_999 * 1_333 * 3];
-    let f2_raw = vec![23_u8; 1_997 * 1_333 * 3];
-    let f3_raw = vec![37_u8; 1_993 * 1_333 * 3];
+    let grid_of = |inputs: &PreprocessedEncoderInputs| -> [i64; 3] {
+        match inputs.model_specific.get("video_grid_thw") {
+            Some(ModelSpecificValue::IntTensor { data, .. }) if data.len() == 3 => {
+                [data[0], data[1], data[2]]
+            }
+            other => panic!("unexpected video_grid_thw: {other:?}"),
+        }
+    };
+    let measure = |processor: &dyn VisionPreProcessor, frames: &[RgbFrameRef<'_>]| {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let rec = record();
+        let (res, count) = counted(|| processor.preprocess_video_rgb(frames, &clip));
+        drop(rec);
+        let (sizes, seen) = recorded();
+        assert!(
+            seen <= sizes.len(),
+            "recording overflowed: {seen} > {}",
+            sizes.len()
+        );
+        let inputs = res.expect("valid resized clip must succeed");
+        (grid_of(&inputs), count, seen)
+    };
+
+    let f1_raw = vec![11_u8; 299_993 * 3];
+    let f2_raw = vec![23_u8; 299_983 * 3];
+    let f3_raw = vec![37_u8; 299_977 * 3];
     let one = [RgbFrameRef {
-        width: 1_999,
-        height: 1_333,
+        width: 299_993,
+        height: 1,
         data: &f1_raw,
     }];
     let two = [RgbFrameRef {
-        width: 1_997,
-        height: 1_333,
+        width: 299_983,
+        height: 1,
         data: &f2_raw,
     }; 2];
     let three = [RgbFrameRef {
-        width: 1_993,
-        height: 1_333,
+        width: 299_977,
+        height: 1,
         data: &f3_raw,
     }; 3];
 
-    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-    let (r1, c1) = counted(|| processor.preprocess_video_rgb(&one, &clip));
-    assert!(r1.is_ok(), "1-frame resized clip must succeed: {r1:?}");
-
-    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-    let (r2, c2) = counted(|| processor.preprocess_video_rgb(&two, &clip));
-    assert!(r2.is_ok(), "2-frame resized clip must succeed: {r2:?}");
-    // One-off fallback builds the kernel set on both frame 0 and frame 1 (~2 * c1);
-    // shared ClipResize builds once, adding only frame 1's per-frame resize scratch.
+    let (g1, c1, k1) = measure(proc_1g.as_ref(), &one);
     assert!(
-        c2.bytes * 3 < c1.bytes * 5 && c2.calls < c1.calls + 12,
-        "2-frame clip rebuilt kernels instead of sharing: two={c2:?} one={c1:?}"
+        k1 >= 2,
+        "1-frame baseline must record >= 2 large kernel buffers: seen={k1} count={c1:?}"
     );
 
-    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-    let (r3, c3) = counted(|| processor.preprocess_video_rgb(&three, &clip));
-    assert!(r3.is_ok(), "3-frame resized clip must succeed: {r3:?}");
-    let per_extra_frame = c2.bytes.saturating_sub(c1.bytes);
-    assert!(
-        c3.bytes < c1.bytes + 2 * per_extra_frame + 32_768 && c3.calls < c1.calls + 20,
-        "3-frame clip rebuilt kernels instead of sharing: three={c3:?} two={c2:?} one={c1:?}"
+    let (g2, c2, k2) = measure(proc_1g.as_ref(), &two);
+    assert_eq!(
+        (g2[1], g2[2]),
+        (g1[1], g1[2]),
+        "2-frame target must match 1-frame baseline: g2={g2:?} g1={g1:?}"
+    );
+    assert_eq!(
+        k2, k1,
+        "2-frame clip must build exactly 1 shared kernel set: k2={k2} k1={k1} two={c2:?} one={c1:?}"
     );
 
-    // An unresized clip already on the patch grid builds no kernels at all.
+    let (g3, c3, k3) = measure(proc_2g.as_ref(), &three);
+    assert_eq!(
+        (g3[0], g3[1], g3[2]),
+        (2, g1[1], g1[2]),
+        "3-frame target must match 1-frame baseline across 2 groups: g3={g3:?} g1={g1:?}"
+    );
+    assert_eq!(
+        k3, k1,
+        "3-frame clip must build exactly 1 shared kernel set: k3={k3} k1={k1} three={c3:?} one={c1:?}"
+    );
+
+    // An unresized clip already on the patch grid allocates zero large kernel buffers and stays
+    // within its single output patch buffer plus small metadata.
     let unresized_raw = vec![5_u8; 28 * 28 * 3];
     let unresized = [RgbFrameRef {
         width: 28,
         height: 28,
         data: &unresized_raw,
     }; 2];
-    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-    let (ru, cu) = counted(|| processor.preprocess_video_rgb(&unresized, &clip));
-    assert!(ru.is_ok(), "unresized clip must succeed: {ru:?}");
+    let (_, cu, ku) = measure(proc_1g.as_ref(), &unresized);
+    let unresized_out_bytes = 2 * 28 * 28 * 3;
+    assert_eq!(ku, 0, "unresized clip built large kernel buffers: {cu:?}");
     assert!(
-        cu.large == 0 && cu.bytes * 4 < c1.bytes,
-        "unresized clip must not build resize kernels: unresized={cu:?} one={c1:?}"
+        cu.large == 0 && cu.bytes <= unresized_out_bytes + 8_192,
+        "unresized clip allocated beyond output buffer: unresized={cu:?} out={unresized_out_bytes}"
     );
 }
 
