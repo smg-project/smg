@@ -19,6 +19,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 const CHAT_COMPLETIONS_DATA: &str = include_str!("recorded_cases/chat_completions.json");
+const SUITES: &[(&str, &str)] = &[("chat_completions", CHAT_COMPLETIONS_DATA)];
 
 #[derive(Debug, Deserialize)]
 struct FamilySuite {
@@ -102,9 +103,16 @@ struct ShapeCase {
     note: Option<String>,
 }
 
-fn load_chat_completions() -> Result<FamilySuite, String> {
-    serde_json::from_str(CHAT_COMPLETIONS_DATA)
-        .map_err(|err| format!("chat_completions.json failed to parse: {err}"))
+fn load_suite(name: &str, data: &str) -> Result<FamilySuite, String> {
+    let suite: FamilySuite =
+        serde_json::from_str(data).map_err(|err| format!("{name} failed to parse: {err}"))?;
+    if suite.family != name {
+        return Err(format!(
+            "suite {name} declared mismatched family {:?}",
+            suite.family
+        ));
+    }
+    Ok(suite)
 }
 
 /// Checks that every case cites a listed reference page and read date, and that
@@ -167,12 +175,27 @@ fn verify_suite_metadata(suite: &FamilySuite) {
                 passthrough_keys,
                 re_serialized,
             } => {
-                for key in passthrough_keys {
+                if !passthrough_keys.is_empty() {
+                    let body_obj = case.body.as_ref().and_then(Value::as_object);
                     assert!(
-                        !key.is_empty(),
-                        "case {} lists an empty passthrough key",
+                        body_obj.is_some(),
+                        "case {} lists passthrough_keys but body is not a JSON object",
                         case.id
                     );
+                    if let Some(body_obj) = body_obj {
+                        for key in passthrough_keys {
+                            assert!(
+                                !key.is_empty(),
+                                "case {} lists an empty passthrough key",
+                                case.id
+                            );
+                            assert!(
+                                body_obj.contains_key(key),
+                                "case {} lists passthrough key {key:?} absent from input body",
+                                case.id
+                            );
+                        }
+                    }
                 }
                 for pointer in re_serialized.keys() {
                     assert!(
@@ -232,6 +255,18 @@ fn verify_suite_metadata(suite: &FamilySuite) {
             "case {} lacks a read_on date",
             case.id
         );
+        for pointer in case
+            .required_kinds
+            .keys()
+            .chain(case.exact_values.keys())
+            .chain(&case.absent_pointers)
+        {
+            assert!(
+                pointer.starts_with('/'),
+                "case {} shape pointer {pointer:?} must start with '/'",
+                case.id
+            );
+        }
         if let Some(note) = &case.note {
             assert!(!note.trim().is_empty(), "case {} has a blank note", case.id);
         }
@@ -436,14 +471,21 @@ fn build_stream_fixture(name: &str) -> Result<Value, String> {
 }
 
 #[test]
-fn chat_completions_recorded_metadata_and_shapes_hold() -> Result<(), String> {
-    let suite = load_chat_completions()?;
-    verify_suite_metadata(&suite);
-    for case in &suite.response_cases {
-        check_shape(case, &build_response_fixture(&case.fixture)?)?;
-    }
-    for case in &suite.stream_cases {
-        check_shape(case, &build_stream_fixture(&case.fixture)?)?;
+fn recorded_cases_metadata_and_shapes_hold() -> Result<(), String> {
+    for &(name, data) in SUITES {
+        let suite = load_suite(name, data)?;
+        verify_suite_metadata(&suite);
+        match suite.family.as_str() {
+            "chat_completions" => {
+                for case in &suite.response_cases {
+                    check_shape(case, &build_response_fixture(&case.fixture)?)?;
+                }
+                for case in &suite.stream_cases {
+                    check_shape(case, &build_stream_fixture(&case.fixture)?)?;
+                }
+            }
+            other => return Err(format!("unhandled family in shape test: {other}")),
+        }
     }
     Ok(())
 }
@@ -466,156 +508,183 @@ fn recorded_cases_hold_every_published_family() -> Result<(), String> {
         .build()
         .map_err(|err| err.to_string())?;
 
-    let suite = load_chat_completions()?;
-    verify_suite_metadata(&suite);
+    let mut cases = 0usize;
+    let mut departures = 0usize;
+    let mut undecided_departures = 0usize;
 
-    for case in &suite.request_cases {
-        let content_type = case.content_type.as_deref().unwrap_or("application/json");
-        let payload = match (&case.raw_body, &case.body) {
-            (Some(raw), None) => raw.clone(),
-            (None, Some(json)) => serde_json::to_string(json)
-                .map_err(|err| format!("case {}: body failed to serialize: {err}", case.id))?,
-            _ => {
-                return Err(format!(
-                    "case {} must set exactly one of body or raw_body",
-                    case.id
-                ));
-            }
-        };
-        let request = Request::builder()
-            .method("POST")
-            .header("content-type", content_type)
-            .body(Body::from(payload))
-            .map_err(|err| format!("case {}: HTTP request failed to build: {err}", case.id))?;
+    for &(name, data) in SUITES {
+        let suite = load_suite(name, data)?;
+        if suite.family != "chat_completions" {
+            return Err(format!(
+                "unhandled family in request test: {}",
+                suite.family
+            ));
+        }
 
-        let outcome = runtime.block_on(ValidatedJson::<ChatCompletionRequest>::from_request(
-            request,
-            &(),
-        ));
-
-        match (&case.expect, outcome) {
-            (
-                RequestExpectation::Accept {
-                    passthrough_keys,
-                    re_serialized,
-                },
-                Ok(ValidatedJson(parsed)),
-            ) => {
-                for key in passthrough_keys {
-                    assert!(
-                        parsed.other.contains_key(key),
-                        "case {}: expected passthrough key {key:?} in other={:?}",
-                        case.id,
-                        parsed.other
-                    );
+        for case in &suite.request_cases {
+            let content_type = case.content_type.as_deref().unwrap_or("application/json");
+            let payload = match (&case.raw_body, &case.body) {
+                (Some(raw), None) => raw.clone(),
+                (None, Some(json)) => serde_json::to_string(json)
+                    .map_err(|err| format!("case {}: body failed to serialize: {err}", case.id))?,
+                _ => {
+                    return Err(format!(
+                        "case {} must set exactly one of body or raw_body",
+                        case.id
+                    ));
                 }
-                if !re_serialized.is_empty() {
-                    let wire = serde_json::to_value(&parsed).map_err(|err| {
-                        format!(
-                            "case {}: accepted request failed to serialize: {err}",
-                            case.id
-                        )
-                    })?;
-                    for (pointer, expected) in re_serialized {
-                        let actual = wire.pointer(pointer).ok_or_else(|| {
+            };
+            let request = Request::builder()
+                .method("POST")
+                .header("content-type", content_type)
+                .body(Body::from(payload))
+                .map_err(|err| format!("case {}: HTTP request failed to build: {err}", case.id))?;
+
+            let outcome = runtime.block_on(ValidatedJson::<ChatCompletionRequest>::from_request(
+                request,
+                &(),
+            ));
+
+            match (&case.expect, outcome) {
+                (
+                    RequestExpectation::Accept {
+                        passthrough_keys,
+                        re_serialized,
+                    },
+                    Ok(ValidatedJson(parsed)),
+                ) => {
+                    let body_obj = case.body.as_ref().and_then(Value::as_object);
+                    for key in passthrough_keys {
+                        let expected = body_obj.and_then(|obj| obj.get(key)).ok_or_else(|| {
                             format!(
-                                "case {}: missing pointer {pointer} in re-serialized {wire}",
+                                "case {}: passthrough key {key:?} missing from input body",
                                 case.id
                             )
                         })?;
                         assert_eq!(
-                            actual, expected,
-                            "case {}: pointer {pointer} mismatch in {wire}",
-                            case.id
+                            parsed.other.get(key),
+                            Some(expected),
+                            "case {}: passthrough key {key:?} mismatch in other={:?}",
+                            case.id,
+                            parsed.other
                         );
                     }
+                    if !passthrough_keys.is_empty() || !re_serialized.is_empty() {
+                        let wire = serde_json::to_value(&parsed).map_err(|err| {
+                            format!(
+                                "case {}: accepted request failed to serialize: {err}",
+                                case.id
+                            )
+                        })?;
+                        for key in passthrough_keys {
+                            let expected =
+                                body_obj.and_then(|obj| obj.get(key)).ok_or_else(|| {
+                                    format!(
+                                        "case {}: passthrough key {key:?} missing from input body",
+                                        case.id
+                                    )
+                                })?;
+                            assert_eq!(
+                                wire.get(key),
+                                Some(expected),
+                                "case {}: passthrough key {key:?} mismatch in re-serialized {wire}",
+                                case.id
+                            );
+                        }
+                        for (pointer, expected) in re_serialized {
+                            let actual = wire.pointer(pointer).ok_or_else(|| {
+                                format!(
+                                    "case {}: missing pointer {pointer} in re-serialized {wire}",
+                                    case.id
+                                )
+                            })?;
+                            assert_eq!(
+                                actual, expected,
+                                "case {}: pointer {pointer} mismatch in {wire}",
+                                case.id
+                            );
+                        }
+                    }
+                }
+                (RequestExpectation::Accept { .. }, Err(response)) => {
+                    let status = response.status();
+                    let bytes = runtime
+                        .block_on(to_bytes(response.into_body(), usize::MAX))
+                        .map_err(|err| err.to_string())?;
+                    let text = String::from_utf8_lossy(&bytes);
+                    return Err(format!(
+                        "case {}: expected accept, got {status} with body {text}",
+                        case.id
+                    ));
+                }
+                (
+                    RequestExpectation::Refuse {
+                        status: expected_status,
+                        error_type,
+                        code,
+                        param,
+                    },
+                    Err(response),
+                ) => {
+                    let actual_status = response.status().as_u16();
+                    let bytes = runtime
+                        .block_on(to_bytes(response.into_body(), usize::MAX))
+                        .map_err(|err| err.to_string())?;
+                    let envelope: Value = serde_json::from_slice(&bytes).map_err(|err| {
+                        format!("case {}: refusal body is not valid JSON: {err}", case.id)
+                    })?;
+
+                    assert_eq!(
+                        actual_status, *expected_status,
+                        "case {}: status mismatch, envelope={envelope}",
+                        case.id
+                    );
+                    assert_eq!(
+                        envelope.pointer("/error/type").and_then(Value::as_str),
+                        Some(error_type.as_str()),
+                        "case {}: error.type mismatch, envelope={envelope}",
+                        case.id
+                    );
+                    assert_eq!(
+                        envelope.pointer("/error/code").and_then(Value::as_str),
+                        Some(code.as_str()),
+                        "case {}: error.code mismatch, envelope={envelope}",
+                        case.id
+                    );
+                    let actual_param = envelope.pointer("/error/param").ok_or_else(|| {
+                        format!(
+                            "case {}: missing /error/param in envelope={envelope}",
+                            case.id
+                        )
+                    })?;
+                    let expected_param = param
+                        .as_deref()
+                        .map_or(Value::Null, |value| Value::String(value.to_string()));
+                    assert_eq!(
+                        actual_param, &expected_param,
+                        "case {}: error.param mismatch, envelope={envelope}",
+                        case.id
+                    );
+                }
+                (RequestExpectation::Refuse { .. }, Ok(ValidatedJson(parsed))) => {
+                    return Err(format!(
+                        "case {}: expected refusal, but request was accepted: {parsed:?}",
+                        case.id
+                    ));
                 }
             }
-            (RequestExpectation::Accept { .. }, Err(response)) => {
-                let status = response.status();
-                let bytes = runtime
-                    .block_on(to_bytes(response.into_body(), usize::MAX))
-                    .map_err(|err| err.to_string())?;
-                let text = String::from_utf8_lossy(&bytes);
-                return Err(format!(
-                    "case {}: expected accept, got {status} with body {text}",
-                    case.id
-                ));
-            }
-            (
-                RequestExpectation::Refuse {
-                    status: expected_status,
-                    error_type,
-                    code,
-                    param,
-                },
-                Err(response),
-            ) => {
-                let actual_status = response.status().as_u16();
-                let bytes = runtime
-                    .block_on(to_bytes(response.into_body(), usize::MAX))
-                    .map_err(|err| err.to_string())?;
-                let envelope: Value = serde_json::from_slice(&bytes).map_err(|err| {
-                    format!("case {}: refusal body is not valid JSON: {err}", case.id)
-                })?;
-
-                assert_eq!(
-                    actual_status, *expected_status,
-                    "case {}: status mismatch, envelope={envelope}",
-                    case.id
-                );
-                assert_eq!(
-                    envelope.pointer("/error/type").and_then(Value::as_str),
-                    Some(error_type.as_str()),
-                    "case {}: error.type mismatch, envelope={envelope}",
-                    case.id
-                );
-                assert_eq!(
-                    envelope.pointer("/error/code").and_then(Value::as_str),
-                    Some(code.as_str()),
-                    "case {}: error.code mismatch, envelope={envelope}",
-                    case.id
-                );
-                let actual_param = envelope.pointer("/error/param").ok_or_else(|| {
-                    format!(
-                        "case {}: missing /error/param in envelope={envelope}",
-                        case.id
-                    )
-                })?;
-                let expected_param = param
-                    .as_deref()
-                    .map_or(Value::Null, |value| Value::String(value.to_string()));
-                assert_eq!(
-                    actual_param, &expected_param,
-                    "case {}: error.param mismatch, envelope={envelope}",
-                    case.id
-                );
-            }
-            (RequestExpectation::Refuse { .. }, Ok(ValidatedJson(parsed))) => {
-                return Err(format!(
-                    "case {}: expected refusal, but request was accepted: {parsed:?}",
-                    case.id
-                ));
-            }
         }
+
+        cases += suite.request_cases.len() + suite.response_cases.len() + suite.stream_cases.len();
+        departures += suite.departures.len();
+        undecided_departures += suite
+            .departures
+            .iter()
+            .filter(|dep| dep.kind == DepartureKind::Undecided)
+            .count();
     }
 
-    for case in &suite.response_cases {
-        check_shape(case, &build_response_fixture(&case.fixture)?)?;
-    }
-    for case in &suite.stream_cases {
-        check_shape(case, &build_stream_fixture(&case.fixture)?)?;
-    }
-
-    let families = 1usize;
-    let cases = suite.request_cases.len() + suite.response_cases.len() + suite.stream_cases.len();
-    let departures = suite.departures.len();
-    let undecided_departures = suite
-        .departures
-        .iter()
-        .filter(|dep| dep.kind == DepartureKind::Undecided)
-        .count();
-
+    let families = SUITES.len();
     eprintln!(
         "RESULT families={families} cases={cases} departures={departures} \
          undecided_departures={undecided_departures}"

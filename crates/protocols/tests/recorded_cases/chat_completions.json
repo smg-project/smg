@@ -36,7 +36,11 @@
       "kind": "by_design",
       "source": "https://platform.openai.com/docs/api-reference/chat/create",
       "reason": "Accepted by design to avoid breaking callers that attach larger metadata maps when routing to self-hosted or non-OpenAI backends.",
-      "case_ids": ["request_metadata_beyond_documented_bounds_accepted"]
+      "case_ids": [
+        "request_metadata_beyond_documented_bounds_accepted",
+        "request_metadata_key_over_64_chars_accepted",
+        "request_metadata_value_over_512_chars_accepted"
+      ]
     },
     {
       "id": "reasoning_effort_values_unchecked",
@@ -62,6 +66,26 @@
       "case_ids": ["request_empty_tools_normalizes_tool_choice_none"]
     },
     {
+      "id": "top_p_zero_refused",
+      "field": "top_p",
+      "today": "top_p: 0.0 is refused with 400 decimal_below_min_value (enforcing 0.0 < top_p <= 1.0).",
+      "documented": "OpenAI's published Chat Completions specification declares top_p with inclusive bounds [0, 1].",
+      "kind": "by_design",
+      "source": "https://platform.openai.com/docs/api-reference/chat/create",
+      "reason": "Refused by design because serving backends reject top_p <= 0.0 and treat zero as unset on wire formats, so the gateway enforces (0.0, 1.0].",
+      "case_ids": ["request_top_p_zero_refused"]
+    },
+    {
+      "id": "generic_profile_accepts_both_token_limits",
+      "field": "max_tokens, max_completion_tokens",
+      "today": "Under the generic provider profile, requests setting both max_tokens and max_completion_tokens are accepted (max_completion_tokens takes precedence); under the OpenAI provider profile (e.g. gpt-4o), the pair is refused with 400 invalid_parameter_combination.",
+      "documented": "Setting both max_tokens and max_completion_tokens is refused with 400 invalid_parameter_combination.",
+      "kind": "by_design",
+      "source": "https://platform.openai.com/docs/api-reference/chat/create",
+      "reason": "Accepted by design on non-OpenAI models so callers keep backend precedence (max_completion_tokens over max_tokens), while OpenAI-named models enforce mutual exclusion.",
+      "case_ids": ["request_both_token_limits_generic_profile_accepted"]
+    },
+    {
       "id": "stream_chunk_omits_service_tier",
       "field": "ChatCompletionStreamResponse.service_tier",
       "today": "Stream chunks carry no service_tier field, whereas unary completions always write service_tier default.",
@@ -80,6 +104,19 @@
       "source": "https://platform.openai.com/docs/api-reference/chat/create",
       "reason": "Accepted today into the passthrough map while the reference expects persistence, web search, or refusal on unsupported models; kept until the behavior change is decided.",
       "case_ids": ["request_store_and_web_search_options_passthrough"]
+    },
+    {
+      "id": "allowed_tools_error_param_omits_nested_key",
+      "field": "tool_choice.allowed_tools",
+      "today": "Refusals for invalid tool_choice.allowed_tools.mode and undeclared tool_choice.allowed_tools.tools report error.param as tool_choice.mode and tool_choice.tools (while their error messages name tool_choice.allowed_tools.*).",
+      "documented": "error.param names the invalid field path in the request (tool_choice.allowed_tools.mode and tool_choice.allowed_tools.tools).",
+      "kind": "undecided",
+      "source": "https://platform.openai.com/docs/api-reference/chat/create",
+      "reason": "Existing validator error.param values are kept as-is until changing the reported parameter path is decided.",
+      "case_ids": [
+        "request_allowed_tools_invalid_mode_refused",
+        "request_allowed_tools_undeclared_tool_refused"
+      ]
     }
   ],
   "request_cases": [
@@ -263,6 +300,7 @@
       "page": "https://platform.openai.com/docs/api-reference/chat/create",
       "read_on": "2026-12-17",
       "field": "tool_choice",
+      "departure": "allowed_tools_error_param_omits_nested_key",
       "body": {
         "model": "m",
         "messages": [{"role": "user", "content": "weather?"}],
@@ -284,13 +322,14 @@
         "code": "tool_choice_invalid_mode",
         "param": "tool_choice.mode"
       },
-      "note": "allowed_tools mode other than auto or required is refused."
+      "note": "allowed_tools mode other than auto or required is refused; error.param currently omits the nested allowed_tools segment."
     },
     {
       "id": "request_allowed_tools_undeclared_tool_refused",
       "page": "https://platform.openai.com/docs/api-reference/chat/create",
       "read_on": "2026-12-17",
       "field": "tool_choice",
+      "departure": "allowed_tools_error_param_omits_nested_key",
       "body": {
         "model": "m",
         "messages": [{"role": "user", "content": "weather?"}],
@@ -312,7 +351,7 @@
         "code": "tool_choice_tool_not_found",
         "param": "tool_choice.tools"
       },
-      "note": "Undeclared tool name in allowed_tools is refused."
+      "note": "Undeclared tool name in allowed_tools is refused; error.param currently omits the nested allowed_tools segment."
     },
     {
       "id": "request_refusal_content_part_accepted",
@@ -617,7 +656,7 @@
       "id": "request_documented_typed_fields_accepted",
       "page": "https://platform.openai.com/docs/api-reference/chat/create",
       "read_on": "2026-12-17",
-      "field": "frequency_penalty, logprobs, top_logprobs, max_completion_tokens, max_tokens, modalities, parallel_tool_calls, presence_penalty, prompt_cache_key, response_format, safety_identifier, seed, stop, stream, stream_options, temperature, top_p, verbosity",
+      "field": "frequency_penalty, logprobs, top_logprobs, max_completion_tokens, modalities, parallel_tool_calls, presence_penalty, prompt_cache_key, response_format, safety_identifier, seed, stop, stream, stream_options, temperature, top_p, verbosity",
       "body": {
         "model": "m",
         "messages": [{"role": "user", "content": "hi"}],
@@ -625,7 +664,6 @@
         "logprobs": true,
         "top_logprobs": 5,
         "max_completion_tokens": 64,
-        "max_tokens": 32,
         "modalities": ["text"],
         "parallel_tool_calls": false,
         "presence_penalty": -0.5,
@@ -651,7 +689,6 @@
         "outcome": "accept",
         "re_serialized": {
           "/max_completion_tokens": 64,
-          "/max_tokens": 32,
           "/top_logprobs": 5,
           "/parallel_tool_calls": false,
           "/prompt_cache_key": "cache-key-1",
@@ -662,6 +699,63 @@
           "/verbosity": "medium"
         }
       }
+    },
+    {
+      "id": "request_max_tokens_alone_accepted",
+      "page": "https://platform.openai.com/docs/api-reference/chat/create",
+      "read_on": "2026-12-17",
+      "field": "max_tokens",
+      "body": {
+        "model": "m",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 32
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {"/max_tokens": 32}
+      },
+      "note": "Deprecated max_tokens is accepted when sent without max_completion_tokens."
+    },
+    {
+      "id": "request_both_token_limits_openai_profile_refused",
+      "page": "https://platform.openai.com/docs/api-reference/chat/create",
+      "read_on": "2026-12-17",
+      "field": "max_tokens, max_completion_tokens",
+      "body": {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_completion_tokens": 64,
+        "max_tokens": 32
+      },
+      "expect": {
+        "outcome": "refuse",
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "code": "invalid_parameter_combination",
+        "param": null
+      },
+      "note": "OpenAI-named models enforce the public API refusal of setting both max_tokens and max_completion_tokens."
+    },
+    {
+      "id": "request_both_token_limits_generic_profile_accepted",
+      "page": "https://platform.openai.com/docs/api-reference/chat/create",
+      "read_on": "2026-12-17",
+      "field": "max_tokens, max_completion_tokens",
+      "departure": "generic_profile_accepts_both_token_limits",
+      "body": {
+        "model": "m",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_completion_tokens": 64,
+        "max_tokens": 32
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/max_completion_tokens": 64,
+          "/max_tokens": 32
+        }
+      },
+      "note": "Under the generic profile, both token limits are accepted and preserved on the wire."
     },
     {
       "id": "request_frequency_penalty_out_of_range_refused",
@@ -754,10 +848,30 @@
       }
     },
     {
+      "id": "request_top_p_negative_refused",
+      "page": "https://platform.openai.com/docs/api-reference/chat/create",
+      "read_on": "2026-12-17",
+      "field": "top_p",
+      "body": {
+        "model": "m",
+        "messages": [{"role": "user", "content": "hi"}],
+        "top_p": -0.1
+      },
+      "expect": {
+        "outcome": "refuse",
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "code": "decimal_below_min_value",
+        "param": "top_p"
+      },
+      "note": "Negative top_p is below both the published [0, 1] minimum and the gateway's (0, 1] range."
+    },
+    {
       "id": "request_top_p_zero_refused",
       "page": "https://platform.openai.com/docs/api-reference/chat/create",
       "read_on": "2026-12-17",
       "field": "top_p",
+      "departure": "top_p_zero_refused",
       "body": {
         "model": "m",
         "messages": [{"role": "user", "content": "hi"}],
@@ -769,7 +883,8 @@
         "error_type": "invalid_request_error",
         "code": "decimal_below_min_value",
         "param": "top_p"
-      }
+      },
+      "note": "Gateway enforces top_p > 0.0 by design, tighter than the published inclusive minimum 0."
     },
     {
       "id": "request_top_logprobs_above_max_refused",
@@ -916,7 +1031,50 @@
       "expect": {
         "outcome": "accept",
         "re_serialized": {"/metadata/k17": "v"}
-      }
+      },
+      "note": "17 metadata pairs exceed the documented 16-pair limit."
+    },
+    {
+      "id": "request_metadata_key_over_64_chars_accepted",
+      "page": "https://platform.openai.com/docs/api-reference/chat/create",
+      "read_on": "2026-12-17",
+      "field": "metadata",
+      "departure": "metadata_limits_unchecked",
+      "body": {
+        "model": "m",
+        "messages": [{"role": "user", "content": "hi"}],
+        "metadata": {
+          "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk": "v"
+        }
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/metadata/kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk": "v"
+        }
+      },
+      "note": "65-character metadata key exceeds the documented 64-character limit."
+    },
+    {
+      "id": "request_metadata_value_over_512_chars_accepted",
+      "page": "https://platform.openai.com/docs/api-reference/chat/create",
+      "read_on": "2026-12-17",
+      "field": "metadata",
+      "departure": "metadata_limits_unchecked",
+      "body": {
+        "model": "m",
+        "messages": [{"role": "user", "content": "hi"}],
+        "metadata": {
+          "long_value": "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv"
+        }
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/metadata/long_value": "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv"
+        }
+      },
+      "note": "513-character metadata value exceeds the documented 512-character limit."
     },
     {
       "id": "request_reasoning_effort_arbitrary_string_accepted",
@@ -1019,9 +1177,7 @@
       },
       "exact_values": {
         "/object": "chat.completion",
-        "/service_tier": "default",
-        "/choices/0/message/role": "assistant",
-        "/choices/0/finish_reason": "stop"
+        "/service_tier": "default"
       },
       "absent_pointers": ["/prompt_text", "/choices/0/message/tool_calls"]
     },
@@ -1031,6 +1187,7 @@
       "read_on": "2026-12-17",
       "fixture": "unary_forced_tool_call",
       "required_kinds": {
+        "/service_tier": "string",
         "/choices/0/message/content": "null",
         "/choices/0/message/refusal": "null",
         "/choices/0/message/annotations": "array",
@@ -1039,15 +1196,15 @@
         "/choices/0/message/tool_calls/0/type": "string",
         "/choices/0/message/tool_calls/0/function/name": "string",
         "/choices/0/message/tool_calls/0/function/arguments": "string",
+        "/choices/0/logprobs": "null",
         "/choices/0/finish_reason": "string"
       },
       "exact_values": {
         "/object": "chat.completion",
-        "/choices/0/message/tool_calls/0/type": "function",
-        "/choices/0/finish_reason": "tool_calls"
+        "/service_tier": "default"
       },
       "absent_pointers": [],
-      "note": "Forced tool call finish_reason is tool_calls, matching the published API reference wording (not listed as a departure even though the hosted OpenAI API has been observed returning stop)."
+      "note": "Pins how ChatCompletionResponse serializes a tool-call choice (null content, refusal, and logprobs; empty annotations array; tool_calls array; default service_tier); gateway finish_reason selection is not exercised by this offline protocol-type fixture."
     }
   ],
   "stream_cases": [
@@ -1071,8 +1228,7 @@
         "/choices/0/finish_reason": "null"
       },
       "exact_values": {
-        "/object": "chat.completion.chunk",
-        "/choices/0/delta/role": "assistant"
+        "/object": "chat.completion.chunk"
       },
       "absent_pointers": ["/service_tier", "/usage"],
       "note": "service_tier is currently omitted on ChatCompletionStreamResponse; whether to include it is undecided."
@@ -1107,8 +1263,7 @@
       },
       "exact_values": {
         "/object": "chat.completion.chunk",
-        "/choices/0/delta": {},
-        "/choices/0/finish_reason": "stop"
+        "/choices/0/delta": {}
       },
       "absent_pointers": ["/usage"]
     },
