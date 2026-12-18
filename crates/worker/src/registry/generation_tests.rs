@@ -399,6 +399,10 @@ fn a_fleet_read_beside_its_flag_keeps_a_body_edit_published_between_them() {
             at_pause
                 .recv_timeout(Duration::from_secs(10))
                 .expect("the read pauses between its two reads");
+            assert!(
+                registry.transition_test_hooks.try_lock().is_some(),
+                "between_fleet_reads pause must drop transition_test_hooks before waiting"
+            );
             read
         });
         resume.send(()).expect("the read waits");
@@ -923,6 +927,10 @@ fn publish_again_during_refresh_models_updates_model_count_before_multi_model_fl
         at_pause
             .recv_timeout(Duration::from_secs(10))
             .expect("refresh pauses after writing cards");
+        assert!(
+            registry.transition_test_hooks.try_lock().is_some(),
+            "after_card_write pause must drop transition_test_hooks before waiting"
+        );
 
         registry.publish_again();
         let mid_fleet = registry.global_generation();
@@ -944,16 +952,30 @@ fn publish_again_during_refresh_models_updates_model_count_before_multi_model_fl
     assert!(registry.global_generation().several_models());
     assert_eq!(registry.model_count(), 2);
 
-    // While a card write is pending, publish_again builds the global value via `of`, then
-    // returns to `again` once the pending card write has been published.
+    // While a card write is pending, publish_again builds the global value via `of` with
+    // model_count() already raised before the snapshot swap, then returns to `again` once
+    // the pending card write has been published.
     #[derive(Debug)]
     struct Shared {
         members: Arc<[Arc<dyn Worker>]>,
         shared: Arc<()>,
     }
 
+    thread_local! {
+        static OBSERVED_BEFORE_SWAP: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+        static OBSERVED_REGISTRY: RefCell<Option<Arc<WorkerRegistry<Shared>>>> =
+            const { RefCell::new(None) };
+    }
+
     impl Generation for Shared {
         fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            OBSERVED_REGISTRY.with(|slot| {
+                if let Some(reg) = slot.borrow().as_ref() {
+                    let count = reg.model_count();
+                    let snapshot_ptr = Arc::as_ptr(&reg.global_generation()) as usize;
+                    OBSERVED_BEFORE_SWAP.with(|c| c.set(Some((count, snapshot_ptr))));
+                }
+            });
             Self {
                 members,
                 shared: Arc::new(()),
@@ -974,7 +996,7 @@ fn publish_again_during_refresh_models_updates_model_count_before_multi_model_fl
 
     let (reached, at_pause) = mpsc::channel();
     let (resume, paused) = mpsc::channel();
-    let split = WorkerRegistry::<Shared>::new();
+    let split = Arc::new(WorkerRegistry::<Shared>::new());
     let w2 = ready_worker("http://b:8000", "m");
     split.register(Arc::clone(&w2)).expect("registered");
     let before = split.global_generation();
@@ -985,7 +1007,15 @@ fn publish_again_during_refresh_models_updates_model_count_before_multi_model_fl
         at_pause
             .recv_timeout(Duration::from_secs(10))
             .expect("refresh pauses after writing cards");
+        OBSERVED_BEFORE_SWAP.with(|c| c.set(None));
+        OBSERVED_REGISTRY.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&split)));
         split.publish_again();
+        OBSERVED_REGISTRY.with(|slot| *slot.borrow_mut() = None);
+        assert_eq!(
+            OBSERVED_BEFORE_SWAP.with(|c| c.get()),
+            Some((2, Arc::as_ptr(&before) as usize)),
+            "model_count() must rise before swapping the multi-model global snapshot"
+        );
         let mid = split.global_generation();
         assert!(
             !Arc::ptr_eq(&before.shared, &mid.shared),

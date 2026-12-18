@@ -1236,7 +1236,8 @@ impl<G: Generation> WorkerRegistry<G> {
 
     #[cfg(test)]
     fn pause_between_fleet_reads(&self) {
-        Self::pause_hook(self.transition_test_hooks.lock().between_fleet_reads.take());
+        let pause = self.transition_test_hooks.lock().between_fleet_reads.take();
+        Self::pause_hook(pause);
     }
 
     /// Counts the keys of the model index that hold a worker, as
@@ -2467,7 +2468,10 @@ impl<G: Generation> WorkerRegistry<G> {
         };
         self.forget_emptied_overload_counts(empty);
         #[cfg(test)]
-        Self::pause_hook(self.transition_test_hooks.lock().after_card_write.take());
+        {
+            let pause = self.transition_test_hooks.lock().after_card_write.take();
+            Self::pause_hook(pause);
+        }
         let holding = self.indexed_under(worker);
         // As in add_worker_to_model_index: a replaced snapshot drops after
         // its shard guard, not under it.
