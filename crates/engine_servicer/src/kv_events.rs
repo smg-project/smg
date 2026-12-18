@@ -176,7 +176,10 @@ use crate::{
     engine_link::EngineLink,
     kv_history::{EncodedBatch, History, Window},
     kv_state::{LiveState, RankCut, SnapshotChunks, SnapshotCopy},
-    kv_wire::{low64_big_endian, Counts as WireCounts, Normalizer, WireBatch, WireEvent},
+    kv_wire::{
+        is_owned_clear, is_residency_agent_event, is_unowned_clear, low64_big_endian,
+        Counts as WireCounts, Normalizer, WireBatch,
+    },
     servicer::{KvRelayState, Shared as ServicerShared},
     BoxStream,
 };
@@ -1059,7 +1062,8 @@ pub struct RelayCounts {
     pub primed_batches: u64,
     /// Publisher incarnations after the first.
     pub publisher_restarts: u64,
-    /// Subscribers that fell behind the live channel and were refilled.
+    /// Subscribers that fell behind the live channel, whether refilled or ended
+    /// with `DATA_LOSS`.
     pub subscribers_lagged: u64,
     /// Batches read live under a sequence already relayed (a replay got it
     /// first, or the publisher repeated it), dropped.
@@ -1236,7 +1240,8 @@ impl RankRecord {
     }
 
     /// Classify `seq` against the cursor; `startup_clear` says the batch
-    /// begins with the engine's `AllBlocksCleared`.
+    /// begins with an unowned `AllBlocksCleared` (after any residency-agent
+    /// events or owned clears).
     fn admit(&self, seq: u64, startup_clear: bool) -> Admission {
         let Some(last) = self.cursor else {
             return Admission::Accept;
@@ -1672,7 +1677,7 @@ impl KvEventRelay {
         let label = self.config.label();
         // Declared before the lock's guard, so dropped after it.
         let mut rejected_build = None;
-        let (rx, serve) = {
+        let (rx, generation, serve) = {
             let mut shared = lock(&self.shared);
             if let Some(error) = &shared.failed {
                 return Err(relay_down(label, error));
@@ -1681,6 +1686,7 @@ impl KvEventRelay {
             // the history read below and the live stream, and every batch
             // sent from here on counts this receiver ([`LiveBatch`]).
             let rx = self.live.subscribe();
+            let generation = shared.generation;
             let serve = if cursor == 0 {
                 if shared.complete_from_start() {
                     shared.counts.served_from_history += 1;
@@ -1829,7 +1835,7 @@ impl KvEventRelay {
                     }
                 }
             };
-            (rx, serve)
+            (rx, generation, serve)
         };
         let (replay, sent, snapshot) = match serve {
             Serve::History { batches, last_sent } => {
@@ -1868,6 +1874,7 @@ impl KvEventRelay {
             snapshot,
             replay: replay.into(),
             rx,
+            generation,
             sent,
             ranks: self
                 .config
@@ -2146,6 +2153,10 @@ struct Subscriber {
     snapshot: SnapshotPhase,
     replay: VecDeque<EncodedBatch>,
     rx: broadcast::Receiver<Live>,
+    /// Publisher restart generation when this stream subscribed; a lag refill
+    /// refuses to bridge across a restart even if a new incarnation filled
+    /// `history` past `sent`.
+    generation: u64,
     /// Per rank, the last sequence sent (or the cursor the subscriber came
     /// with): what a live batch is a duplicate of.
     sent: BTreeMap<Option<i32>, u64>,
@@ -2185,7 +2196,22 @@ enum Waited {
     Tick,
 }
 
+enum RefillRefused {
+    Failed(String),
+    Restarted(u64),
+    Behind,
+}
+
 impl Subscriber {
+    fn restarted(&mut self, generation: u64) -> Result<common::KvEventBatch, Status> {
+        self.done = true;
+        Err(Status::data_loss(format!(
+            "SubscribeKvEvents: a publisher in relay {} restarted (incarnation \
+             {generation}); resubscribe from zero",
+            self.endpoint
+        )))
+    }
+
     /// Attach the load record to a batch about to go out and note it went.
     fn stamped(&mut self, mut batch: common::KvEventBatch) -> common::KvEventBatch {
         let now = tokio::time::Instant::now();
@@ -2389,14 +2415,8 @@ impl Subscriber {
                     self.sent.insert(live.rank, live.sequence);
                     return Some(Ok(self.stamped(batch)));
                 }
-                Ok(Live::Restart { generation }) => {
-                    self.done = true;
-                    return Some(Err(Status::data_loss(format!(
-                        "SubscribeKvEvents: publisher at {} restarted (incarnation \
-                         {generation}); resubscribe from zero",
-                        self.endpoint
-                    ))));
-                }
+                Ok(Live::Restart { generation }) if generation <= self.generation => continue,
+                Ok(Live::Restart { generation }) => return Some(self.restarted(generation)),
                 Ok(Live::Failed(error)) => {
                     self.done = true;
                     return Some(Err(relay_down(&self.endpoint, &error)));
@@ -2407,15 +2427,16 @@ impl Subscriber {
                     // after a subscription from zero: a resumed stream has one
                     // rank, seeded with its cursor) is owed its whole window,
                     // which only a window from the publisher's start can be.
-                    let refill = {
+                    let refill: Result<Vec<EncodedBatch>, RefillRefused> = (|| {
                         let mut shared = lock(&self.shared);
                         if let Some(error) = &shared.failed {
-                            self.done = true;
-                            return Some(Err(relay_down(&self.endpoint, error)));
+                            return Err(RefillRefused::Failed(error.clone()));
                         }
                         shared.counts.subscribers_lagged += 1;
+                        if shared.generation != self.generation {
+                            return Err(RefillRefused::Restarted(shared.generation));
+                        }
                         let mut batches = Vec::new();
-                        let mut refilled = Ok(());
                         for (rank, record) in self.ranks.iter().zip(&shared.ranks) {
                             let owed = match self.sent.get(&Some(*rank)) {
                                 Some(&last) => record.history.after(last),
@@ -2427,14 +2448,11 @@ impl Subscriber {
                             };
                             match owed {
                                 Ok(owed) => batches.extend(owed),
-                                Err(window) => {
-                                    refilled = Err(window);
-                                    break;
-                                }
+                                Err(_) => return Err(RefillRefused::Behind),
                             }
                         }
-                        refilled.map(|()| batches)
-                    };
+                        Ok(batches)
+                    })();
                     match refill {
                         Ok(batches) => {
                             debug!(
@@ -2445,7 +2463,14 @@ impl Subscriber {
                             );
                             self.replay = batches.into();
                         }
-                        Err(_) => {
+                        Err(RefillRefused::Failed(error)) => {
+                            self.done = true;
+                            return Some(Err(relay_down(&self.endpoint, &error)));
+                        }
+                        Err(RefillRefused::Restarted(generation)) => {
+                            return Some(self.restarted(generation));
+                        }
+                        Err(RefillRefused::Behind) => {
                             self.done = true;
                             return Some(Err(Status::data_loss(format!(
                                 "SubscribeKvEvents: subscriber of {} fell {skipped} batches \
@@ -2563,7 +2588,11 @@ async fn run(
         let startup_clear = matches!(
             &decoded,
             Decoded::Batch(batch)
-                if matches!(batch.events.first(), Some(WireEvent::AllBlocksCleared { .. }))
+                if batch
+                    .events
+                    .iter()
+                    .find(|event| !is_residency_agent_event(event) && !is_owned_clear(event))
+                    .is_some_and(is_unowned_clear)
         );
         let (first, mut admission) = {
             let shared = lock(&shared);

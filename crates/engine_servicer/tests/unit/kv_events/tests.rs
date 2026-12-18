@@ -4747,3 +4747,274 @@ fn fallback_refusal_reason_guards_unroutable_and_ephemeral_port_zero_endpoints()
         fallback_refusal_reason("tcp://*:5557", "", EndpointLocality::LoopbackTcp, 2).is_some()
     );
 }
+
+/// A residency-agent (`ownership: "kvcr"`) `AllBlocksCleared` is dropped by the
+/// normalizer and must not count as an engine startup clear that skips start
+/// replay.
+#[tokio::test]
+async fn kvcr_all_blocks_cleared_does_not_skip_start_replay() {
+    let mut lab = start_lab(100, true).await;
+    let kvcr_clear = rmp_serde::to_vec_named(&serde_json::json!([2.0, [
+        {"type": "AllBlocksCleared", "ownership": "kvcr"},
+        {
+            "type": "BlockStored",
+            "block_hashes": [20],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+
+    let mut requested = None;
+    let router = lab.router.as_mut().expect("router");
+    for _ in 0..250 {
+        lab.publisher
+            .send(golden::frame(b"kv", 2, &kvcr_clear))
+            .await
+            .expect("publish");
+        if let Ok(Ok(request)) = timeout(Duration::from_millis(20), router.recv()).await {
+            requested = Some(replay_request_frames(&request, 0));
+            break;
+        }
+        if lab.relay.counts().relayed >= 1 {
+            break;
+        }
+    }
+    let frames = match requested {
+        Some(frames) => frames,
+        None if lab.relay.counts().relayed >= 1 => {
+            panic!("kvcr AllBlocksCleared must not skip recover_start replay")
+        }
+        None => panic!("the relay never saw sequence 2"),
+    };
+    lab.send_replay(
+        &frames,
+        &[
+            (0, store_payload(0.0, &[10], None)),
+            (1, store_payload(1.0, &[11], Some(10))),
+        ],
+    )
+    .await;
+    wait_relayed(&lab.relay, 3).await;
+    assert_eq!(lab.relay.counts().unknown_before_start, 0);
+}
+
+/// A lagged subscriber must receive `DATA_LOSS` across a publisher restart even
+/// when the new incarnation has already filled history past the subscriber's
+/// last sent sequence.
+#[tokio::test]
+async fn lag_refill_rejects_publisher_restart_when_new_incarnation_reaches_sent() {
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(2));
+    let mut lab = start_rank_lab(1, 100).await;
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(LIVE_CHANNEL));
+
+    lab.prime().await;
+    lab.publish(0, 1, &store_payload(1.0, &[10], None)).await;
+    lab.publish(0, 2, &store_payload(2.0, &[20], Some(10)))
+        .await;
+    wait_relayed(&lab.relay, 3).await;
+
+    let mut live = lab.subscribe(0).expect("live");
+    assert_eq!(
+        tagged(&mut live, 3).await,
+        vec![(Some(0), 0), (Some(0), 1), (Some(0), 2)]
+    );
+
+    // Publisher restarts at 0 and publishes 1..=3, overflowing the 2-slot live
+    // channel past Live::Restart and covering the subscriber's old sent=2.
+    lab.publish(0, 0, &store_payload(3.0, &[30], None)).await;
+    lab.publish(0, 1, &store_payload(4.0, &[31], None)).await;
+    lab.publish(0, 2, &store_payload(5.0, &[32], None)).await;
+    lab.publish(0, 3, &store_payload(6.0, &[33], None)).await;
+    wait_relayed(&lab.relay, 7).await;
+
+    let status = read_error(&mut live).await;
+    assert_eq!(
+        status.code(),
+        tonic::Code::DataLoss,
+        "lag refill across publisher restart must return DATA_LOSS"
+    );
+    assert_eq!(lab.relay.counts().subscribers_lagged, 1);
+}
+
+/// Leading residency-agent (`ownership: "kvcr"`) events must not mask a
+/// subsequent unowned `AllBlocksCleared` when checking for a startup-clear
+/// restart at the cursor's sequence.
+#[tokio::test]
+async fn kvcr_clear_before_unowned_clear_at_cursor_still_restarts() {
+    let mut lab = start_lab(100, false).await;
+    lab.prime().await;
+
+    let mut live = lab.subscribe(0).expect("window");
+    assert_eq!(read(&mut live).await.sequence_number, 0);
+
+    let mixed_clear = rmp_serde::to_vec_named(&serde_json::json!([2.0, [
+        {"type": "AllBlocksCleared", "ownership": "kvcr"},
+        {"type": "AllBlocksCleared"},
+        {
+            "type": "BlockStored",
+            "block_hashes": [30],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+    lab.publish(0, &mixed_clear).await;
+    lab.publish(1, &store_payload(3.0, &[31], Some(30))).await;
+
+    let status = read_error(&mut live).await;
+    assert_eq!(status.code(), tonic::Code::DataLoss);
+    wait_relayed(&lab.relay, 3).await;
+    assert_eq!(lab.relay.counts().publisher_restarts, 1);
+
+    let mut fresh = lab.subscribe(0).expect("new incarnation");
+    let first = read(&mut fresh).await;
+    assert_eq!(first.sequence_number, 0);
+    assert!(is_cleared(&first.events[0]));
+    assert_eq!(stored_hashes(&first), vec![(None, vec![30])]);
+    let second = read(&mut fresh).await;
+    assert_eq!(second.sequence_number, 1);
+    assert_eq!(stored_hashes(&second), vec![(Some(30), vec![31])]);
+}
+
+/// A `Live::Restart` broadcast whose generation is at or below the
+/// subscriber's own generation predates the subscription and must be ignored.
+#[tokio::test]
+async fn stale_restart_broadcast_does_not_end_newer_subscriber() {
+    let mut lab = start_lab(100, false).await;
+    lab.prime().await;
+    lab.publish(1, &store_payload(1.0, &[10], None)).await;
+    wait_relayed(&lab.relay, 2).await;
+
+    // Trigger a restart so the relay advances to generation 1.
+    lab.publish(0, &store_payload(2.0, &[20], None)).await;
+    wait_relayed(&lab.relay, 3).await;
+    assert_eq!(lab.relay.counts().publisher_restarts, 1);
+
+    let mut stream = lab.subscribe(0).expect("new incarnation");
+    assert_eq!(read(&mut stream).await.sequence_number, 0);
+
+    // Delayed broadcast from generation 1 (the restart already reflected in
+    // this subscription) must not end the stream.
+    let _ = lab.relay.live.send(Live::Restart { generation: 1 });
+    lab.publish(1, &store_payload(3.0, &[21], Some(20))).await;
+    assert_eq!(read(&mut stream).await.sequence_number, 1);
+
+    // A restart for a newer generation still ends the stream with DATA_LOSS.
+    let _ = lab.relay.live.send(Live::Restart { generation: 2 });
+    assert_eq!(read_error(&mut stream).await.code(), tonic::Code::DataLoss);
+}
+
+/// An owned `AllBlocksCleared` (even after a leading residency-agent event)
+/// at the cursor's sequence must be treated as a duplicate, not a publisher
+/// restart, matching the gateway cursor's unowned-clear rule.
+#[tokio::test]
+async fn owned_clear_after_kvcr_event_at_cursor_is_duplicate_not_restart() {
+    let mut lab = start_lab(100, false).await;
+    lab.prime().await;
+
+    let mut live = lab.subscribe(0).expect("window");
+    let primed = read(&mut live).await;
+    assert_eq!(primed.sequence_number, 0);
+    let duplicates_before = lab.relay.counts().live_duplicates;
+
+    let after_kvcr = rmp_serde::to_vec_named(&serde_json::json!([2.0, [
+        {
+            "type": "BlockRemoved",
+            "block_hashes": [99],
+            "medium": "GPU",
+            "ownership": "kvcr",
+        },
+        {"type": "AllBlocksCleared", "ownership": "engine"},
+        {
+            "type": "BlockStored",
+            "block_hashes": [30],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+    let leading_owned = rmp_serde::to_vec_named(&serde_json::json!([2.5, [
+        {"type": "AllBlocksCleared", "ownership": "engine"},
+        {
+            "type": "BlockStored",
+            "block_hashes": [30],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+    lab.publish(0, &after_kvcr).await;
+    lab.publish(0, &leading_owned).await;
+    lab.publish(1, &store_payload(3.0, &[31], None)).await;
+
+    let next = read(&mut live).await;
+    assert_eq!(next.sequence_number, 1);
+    assert_eq!(stored_hashes(&next), vec![(None, vec![31])]);
+    assert_eq!(lab.relay.counts().publisher_restarts, 0);
+    assert!(lab.relay.counts().live_duplicates >= duplicates_before + 2);
+
+    let mut fresh = lab.subscribe(0).expect("original window");
+    let first = read(&mut fresh).await;
+    assert_eq!(first.sequence_number, 0);
+    assert_eq!(first.events, primed.events);
+    let second = read(&mut fresh).await;
+    assert_eq!(second.sequence_number, 1);
+    assert_eq!(stored_hashes(&second), vec![(None, vec![31])]);
+}
+
+/// Leading owned `AllBlocksCleared` events must not mask a subsequent unowned
+/// `AllBlocksCleared` when checking for a startup-clear restart at the cursor's
+/// sequence.
+#[tokio::test]
+async fn owned_clear_before_unowned_clear_at_cursor_still_restarts() {
+    let mut lab = start_lab(100, false).await;
+    lab.prime().await;
+
+    let mut live = lab.subscribe(0).expect("window");
+    assert_eq!(read(&mut live).await.sequence_number, 0);
+
+    let mixed_clear = rmp_serde::to_vec_named(&serde_json::json!([2.0, [
+        {"type": "AllBlocksCleared", "ownership": "engine"},
+        {"type": "AllBlocksCleared"},
+        {
+            "type": "BlockStored",
+            "block_hashes": [30],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+    lab.publish(0, &mixed_clear).await;
+    lab.publish(1, &store_payload(3.0, &[31], Some(30))).await;
+
+    let status = read_error(&mut live).await;
+    assert_eq!(status.code(), tonic::Code::DataLoss);
+    wait_relayed(&lab.relay, 3).await;
+    assert_eq!(lab.relay.counts().publisher_restarts, 1);
+
+    let mut fresh = lab.subscribe(0).expect("new incarnation");
+    let first = read(&mut fresh).await;
+    assert_eq!(first.sequence_number, 0);
+    assert!(is_cleared(&first.events[0]));
+    assert!(is_cleared(&first.events[1]));
+    assert_eq!(stored_hashes(&first), vec![(None, vec![30])]);
+    let second = read(&mut fresh).await;
+    assert_eq!(second.sequence_number, 1);
+    assert_eq!(stored_hashes(&second), vec![(Some(30), vec![31])]);
+}
