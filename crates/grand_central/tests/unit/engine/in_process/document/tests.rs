@@ -402,8 +402,8 @@ fn tokens_sent_to(engine: &InProcess, to: &Target) -> u64 {
     credit.read(&RequestFacts::default(), &row).tokens
 }
 
-/// From the call on, a document that writes the uncached credit counts a send to a holder at
-/// what is left to prefill (the mean `least-load` prefill), where the standing count took it whole.
+/// From the call on, a document that writes the uncached credit counts a send to a holder at what
+/// is left to prefill, never under the mean `least-load` prefill; the standing count took it whole.
 #[test]
 fn a_later_document_that_writes_the_uncached_credit_counts_a_send_by_what_its_worker_holds() {
     const PROMPT: u32 = 4_096;
@@ -1023,8 +1023,8 @@ fn a_stage_built_since_a_leases_generation_and_kept_later_did_not_stand_at_it() 
         "no stage booked it"
     );
     // A fourth document builds `second` anew: a lease of its generation reaches the picker it
-    // built, which stood by no earlier generation (the engine whole hears it, not what it kept
-    // alone).
+    // built, which stood by no earlier generation (the engine whole hears it, not what the
+    // engine kept alone).
     let applied = engine.apply(hearing_over(&stages, 4, second_profile));
     applied.expect("a number above the standing one");
     let held = engine.spec();

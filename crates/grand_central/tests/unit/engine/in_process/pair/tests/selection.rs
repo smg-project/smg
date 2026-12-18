@@ -176,8 +176,8 @@ fn a_passthrough_pair_leaves_a_vetoed_first_worker_at_its_next_decision() {
     assert_eq!([pick(), pick()], [(0, 0); 2], "both picks come back");
 }
 
-/// The refusal names the prefills' side first, as the gateway's own pair selection does for a
-/// pool with no worker for its role (`model_gateway/src/routers/common/placement.rs`).
+/// The refusal names the side whose list holds no record, the prefills' first, as the gateway's
+/// own pair selection does (`model_gateway/src/routers/common/placement.rs`).
 #[test]
 fn one_side_alone_is_no_pair() {
     let (spec, _) = hearing();
@@ -391,7 +391,7 @@ fn a_pairs_demand_is_judged_among_the_places_its_host_states() {
 }
 
 /// A request that states both a hard demand and places of its own is declined under the places'
-/// name, whether its sides meet the demand or not: the places answer comes ahead of the demand's.
+/// name, whether its sides meet the demand or not: the places' answer comes ahead of the demand's.
 #[test]
 fn a_pair_that_states_a_demand_and_places_of_its_own_is_declined_under_the_places() {
     let pixels = demanding(Demands {
@@ -457,8 +457,8 @@ fn a_pairs_number_beside_no_places_is_declined_ahead_of_its_demand() {
     }
 }
 
-/// A side takes the lent ring's worker only where its own list holds an eligible one (the walk
-/// passes the other side's workers and any not ready); else the value goes by position over them.
+/// Each side takes the first eligible worker of its own list that the lent ring's walk reaches,
+/// passing the other side's; with none, the value goes by position over the side's eligible ones.
 #[test]
 fn each_side_of_a_pair_places_on_the_ring_its_caller_lends() {
     let document = PolicySpec::pair_presets("consistent_hashing", "consistent_hashing");
@@ -516,7 +516,7 @@ fn each_side_of_a_pair_places_on_the_ring_its_caller_lends() {
 }
 
 /// Under the prefix form each side is placed on the lent ring too, from the first place its caller
-/// states whose owner is within the bound, as the gateway's `policies/prefix_hash.rs` takes it.
+/// states whose owner is within the bound (`model_gateway/src/policies/prefix_hash.rs`).
 #[test]
 fn each_side_of_a_pair_under_the_prefix_form_places_on_the_lent_ring() {
     let document = PolicySpec::pair_presets("prefix_hash", "prefix_hash");
@@ -568,7 +568,9 @@ fn each_side_of_a_pair_of_two_ring_words_places_from_its_own_places() {
         };
         assert_eq!(placed(0, Some(&[3])), (2, 2), "{prefill}, {decode}");
         assert_eq!(placed(3, Some(&[0])), (0, 1), "{prefill}, {decode}");
+        // A decode side stated no list of its own reads the request's one list.
         assert_eq!(placed(0, None), (2, 1), "{prefill}, {decode}");
+        // One stated an empty list is placed by its stage's own ring; the prefill keeps its place.
         assert_eq!(placed(0, Some(&[])).0, 2, "{prefill}, {decode}");
     }
 }
@@ -627,7 +629,8 @@ fn a_second_pair_decided_ahead_of_the_firsts_decode_send_takes_another_decode() 
         let first = DecisionGuard::decide_under(&host.engine, GatewayId::LOCAL, &asks, now)
             .expect("a decision");
         assert_eq!(host.picked(first.decision()), (2, 1), "seed {seed}");
-        // No send is said: the first pair's prefill has not answered.
+        // No send is said: the first pair's prefill has not answered. The prefill's send is
+        // counted at its dispatch, so both pairs take the idle prefill.
         let asks = host.asks_by(&classes, (seed + 64, false), Some(Arc::clone(&loads)));
         let second = DecisionGuard::decide_under(&host.engine, GatewayId::LOCAL, &asks, now)
             .expect("a decision");
@@ -721,6 +724,7 @@ async fn a_pair_whose_request_gives_no_snapshot_reads_the_engines_newest() {
     turned(&host.engine).await;
     for seed in 0..32 {
         assert_eq!(host.first(&bare(seed, false)), (2, 1), "seed {seed}");
+        // A snapshot the request gives is read in place of the engine's.
         let given = host.asks_by(&classes, (seed, false), Some(queues(0, 3)));
         assert_eq!(host.first(&given), (0, 3), "seed {seed}");
     }
@@ -827,7 +831,7 @@ fn a_pair_with_no_ready_prefill_among_its_places_is_shed_at_the_prefill_stage() 
 }
 
 /// The all-vetoed rule keeps to a side's places: under a binding that steers the pair is the
-/// place's prefill and decode, under one that sheds both are refused as saturated.
+/// place's prefill and decode, under one that sheds both cases are refused as saturated.
 #[test]
 fn the_all_vetoed_rule_keeps_to_a_sides_places() {
     use crate::{document::spec::OverloadSpec, engine::decision::LiftedVeto};
@@ -878,6 +882,9 @@ fn the_all_vetoed_rule_keeps_to_a_sides_places() {
             "first over {first_over}"
         );
     }
+    // Where the place's decode is not ready, a decode outside it that is over its thresholds or
+    // doubted takes nothing: the rule reads the side's places, and both bindings refuse the pair
+    // at the place's own stage.
     for doubted in [false, true] {
         let outside = |decodes: &mut [Candidate]| {
             decodes[0].health.overloaded = !doubted;
@@ -1075,8 +1082,8 @@ fn places_named(
     picks.unzip()
 }
 
-/// A prefill is held to neither the completion's bound nor a constraint's way
-/// ([`Demands::held_by`]): it runs the input; the decode holds the budget. The input holds both.
+/// A prefill is held to neither the completion's bound nor a constraint's way: it runs the input,
+/// the decode holds the budget ([`Demands::held_by`]). The input's bound holds both sides.
 #[test]
 fn a_pairs_prefill_is_held_to_neither_the_completions_bound_nor_a_constraints_way() {
     // Every worker states a window of 4,096 but the second decode (16,384). The first decode alone
@@ -1125,7 +1132,8 @@ fn a_side_held_to_no_part_of_a_demand_is_not_judged() {
     // standing vetoes mask and hold.
     type Frame<'a> = (&'a [u32], Option<&'a [u32]>, [&'a [u32]; 2]);
     // A row of the vetoes' table: the prefills' places, those its vetoes mask and hold, the
-    // twelve decisions name, and whether each pair is made past the mask (`None`: shed, no pair).
+    // prefills that the targets of twelve decisions name, and whether each pair is made past the
+    // mask (`None`: shed, no pair).
     type Row<'a> = (Option<&'a [u32]>, [&'a [u32]; 2], &'a [u32], Option<bool>);
     // The first worker of each side states a window of 4,096 and the second 512: a bound of 1,024
     // is past the second, so a side that bound judges is walked.
