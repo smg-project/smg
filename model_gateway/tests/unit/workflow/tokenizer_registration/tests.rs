@@ -1035,8 +1035,12 @@ fn tiny_tokenizer_bundle() -> StreamBundle {
 
 /// Parse a bundle inline for `start_paused = true` tests so Tokio's auto-advance clock cannot
 /// jump to `deadline` while `spawn_blocking` waits on an OS thread.
-fn load_bundle_sync(bundle: StreamBundle) -> Result<Arc<dyn Tokenizer>, String> {
-    load_tokenizer_from_bundle(&bundle, None, false).map(|(tokenizer, _)| tokenizer)
+fn load_bundle_sync(bundle: StreamBundle) -> Result<LoadedBundle, String> {
+    load_tokenizer_from_bundle(&bundle, None, false)
+}
+
+fn test_permits() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(MAX_IN_FLIGHT_WORKER_FETCHES))
 }
 
 /// Spawns a mock TokenSpeed gRPC server whose `GetTokenizer` either stalls forever (`bundle: None`)
@@ -1218,10 +1222,12 @@ async fn stalled_worker_fails_over_to_healthy_replica_within_budget() {
         Duration::from_secs(5),
         fetch_tokenizer_from_worker_with(
             &ctx,
+            "t",
             model_id,
             Duration::from_secs(2),
+            test_permits(),
             |worker| async move { fetch_bundle(worker.as_ref()).await },
-            |bundle| install_bundle(&ctx, "t", model_id, bundle, None),
+            |bundle, permit| parse_bundle(&ctx, bundle, None, permit),
         ),
     )
     .await;
@@ -1256,7 +1262,7 @@ async fn stalled_worker_fails_over_to_healthy_replica_within_budget() {
 }
 
 /// Under controlled time, three stalled workers share one aggregate `WORKER_FETCH_BUDGET`
-/// (giving each worker an equal turn) rather than taking one full budget per worker.
+/// rather than taking one full budget per worker.
 #[tokio::test(start_paused = true)]
 async fn worker_fetch_shares_aggregate_budget_across_stalled_workers() {
     let workers = WorkerRegistry::new();
@@ -1273,11 +1279,13 @@ async fn worker_fetch_shares_aggregate_budget_across_stalled_workers() {
 
     let ctx = app_context(workers);
     let calls = Arc::new(AtomicUsize::new(0));
-    let started = tokio::time::Instant::now();
+    let started = Instant::now();
     let err = fetch_tokenizer_from_worker_with(
         &ctx,
+        "t",
         "m",
         WORKER_FETCH_BUDGET,
+        test_permits(),
         |_| {
             let calls = Arc::clone(&calls);
             async move {
@@ -1285,7 +1293,7 @@ async fn worker_fetch_shares_aggregate_budget_across_stalled_workers() {
                 std::future::pending().await
             }
         },
-        |bundle| install_bundle(&ctx, "t", "m", bundle, None),
+        |bundle, _permit| async move { load_bundle_sync(bundle) },
     )
     .await
     .err()
@@ -1318,8 +1326,10 @@ async fn single_slow_healthy_worker_within_rpc_window_succeeds() {
     let mut pending_bundle = Some(tiny_tokenizer_bundle());
     let tokenizer = fetch_tokenizer_from_worker_with(
         &ctx,
+        "t",
         "m",
         WORKER_FETCH_BUDGET,
+        test_permits(),
         |_| {
             let bundle = pending_bundle.take().expect("single worker fetched once");
             async move {
@@ -1327,10 +1337,10 @@ async fn single_slow_healthy_worker_within_rpc_window_succeeds() {
                 Ok(bundle)
             }
         },
-        |bundle| async move { load_bundle_sync(bundle) },
+        |bundle, _permit| async move { load_bundle_sync(bundle) },
     )
     .await
-    .expect("a single worker finishing in 90s must succeed within the 120s budget");
+    .expect("a single worker finishing in 90s must succeed within WORKER_FETCH_BUDGET");
     assert_eq!(tokenizer.vocab_size(), 2);
 }
 
@@ -1352,11 +1362,13 @@ async fn two_slow_replicas_succeed_with_hedged_fetch_within_budget() {
 
     let ctx = app_context(workers);
     let calls = Arc::new(AtomicUsize::new(0));
-    let started = tokio::time::Instant::now();
+    let started = Instant::now();
     let tokenizer = fetch_tokenizer_from_worker_with(
         &ctx,
+        "t",
         "m",
         WORKER_FETCH_BUDGET,
+        test_permits(),
         |_| {
             let calls = Arc::clone(&calls);
             async move {
@@ -1365,10 +1377,10 @@ async fn two_slow_replicas_succeed_with_hedged_fetch_within_budget() {
                 Ok(tiny_tokenizer_bundle())
             }
         },
-        |bundle| async move { load_bundle_sync(bundle) },
+        |bundle, _permit| async move { load_bundle_sync(bundle) },
     )
     .await
-    .expect("first hedged replica finishing at 90s must succeed within the 120s budget");
+    .expect("first hedged replica finishing at 90s must succeed within WORKER_FETCH_BUDGET");
     let elapsed = started.elapsed();
 
     assert_eq!(
@@ -1398,15 +1410,17 @@ async fn stalled_bundle_install_is_bounded_by_shared_fetch_budget() {
     workers.register(Arc::new(worker)).unwrap();
 
     let ctx = app_context(workers);
-    let started = tokio::time::Instant::now();
+    let started = Instant::now();
     let outcome = tokio::time::timeout(
         Duration::from_secs(200),
         fetch_tokenizer_from_worker_with(
             &ctx,
+            "t",
             "m",
             WORKER_FETCH_BUDGET,
+            test_permits(),
             |_| async move { Ok(tiny_tokenizer_bundle()) },
-            |_| async { std::future::pending::<Result<Arc<dyn Tokenizer>, String>>().await },
+            |_, _permit| async { std::future::pending::<Result<LoadedBundle, String>>().await },
         ),
     )
     .await
@@ -1439,8 +1453,10 @@ async fn stalled_first_worker_allows_slow_second_replica_within_rpc_window() {
     let calls = Arc::new(AtomicUsize::new(0));
     let tokenizer = fetch_tokenizer_from_worker_with(
         &ctx,
+        "t",
         "m",
         WORKER_FETCH_BUDGET,
+        test_permits(),
         |_| {
             let nth = calls.fetch_add(1, Ordering::SeqCst);
             async move {
@@ -1452,7 +1468,7 @@ async fn stalled_first_worker_allows_slow_second_replica_within_rpc_window() {
                 }
             }
         },
-        |bundle| async move { load_bundle_sync(bundle) },
+        |bundle, _permit| async move { load_bundle_sync(bundle) },
     )
     .await
     .expect("90s second replica behind stalled primary must succeed within budget");
@@ -1474,13 +1490,15 @@ async fn single_slow_healthy_worker_keeps_full_rpc_window_plus_install_margin() 
     let ctx = app_context(workers);
     let tokenizer = fetch_tokenizer_from_worker_with(
         &ctx,
+        "t",
         "m",
         WORKER_FETCH_BUDGET,
+        test_permits(),
         |_| async move {
             tokio::time::sleep(Duration::from_secs(119)).await;
             Ok(tiny_tokenizer_bundle())
         },
-        |bundle| async move {
+        |bundle, _permit| async move {
             tokio::time::sleep(Duration::from_secs(3)).await;
             load_bundle_sync(bundle)
         },
@@ -1508,8 +1526,10 @@ async fn stalled_hedge_install_does_not_block_healthy_primary() {
     let calls = Arc::new(AtomicUsize::new(0));
     let tokenizer = fetch_tokenizer_from_worker_with(
         &ctx,
+        "t",
         "m",
         WORKER_FETCH_BUDGET,
+        test_permits(),
         |_| {
             let nth = calls.fetch_add(1, Ordering::SeqCst);
             async move {
@@ -1525,7 +1545,7 @@ async fn stalled_hedge_install_does_not_block_healthy_primary() {
                 }
             }
         },
-        |bundle| async move {
+        |bundle, _permit| async move {
             if bundle.sha256 == "stall-install" {
                 std::future::pending().await
             } else {
@@ -1565,8 +1585,10 @@ async fn concurrent_in_flight_fetches_are_bounded_across_many_stalled_workers() 
     let peak = Arc::new(AtomicUsize::new(0));
     let tokenizer = fetch_tokenizer_from_worker_with(
         &ctx,
+        "t",
         "m",
         WORKER_FETCH_BUDGET,
+        test_permits(),
         |_| {
             let nth = calls.fetch_add(1, Ordering::SeqCst);
             let active = Arc::clone(&active);
@@ -1575,22 +1597,26 @@ async fn concurrent_in_flight_fetches_are_bounded_across_many_stalled_workers() 
                 let current = active.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(current, Ordering::SeqCst);
                 let _guard = ActiveGuard(active);
-                if nth < 7 {
-                    std::future::pending().await
-                } else {
-                    Ok(tiny_tokenizer_bundle())
+                match nth {
+                    0..=2 => {
+                        tokio::time::sleep(smg_grpc_client::GET_TOKENIZER_TIMEOUT).await;
+                        Err("get_tokenizer timed out after 120s".to_string())
+                    }
+                    3..=6 => Err("connection refused".to_string()),
+                    _ => Ok(tiny_tokenizer_bundle()),
                 }
             }
         },
-        |bundle| async move { load_bundle_sync(bundle) },
+        |bundle, _permit| async move { load_bundle_sync(bundle) },
     )
     .await
     .expect("healthy 8th replica must succeed while bounding concurrent fetches");
 
     assert_eq!(tokenizer.vocab_size(), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 8);
     assert!(
-        peak.load(Ordering::SeqCst) <= 3,
-        "peak concurrent fetches must stay bounded at <= 3, got {}",
+        peak.load(Ordering::SeqCst) <= MAX_IN_FLIGHT_WORKER_FETCHES,
+        "peak concurrent fetches must stay bounded at <= {MAX_IN_FLIGHT_WORKER_FETCHES}, got {}",
         peak.load(Ordering::SeqCst)
     );
 }
@@ -1657,11 +1683,13 @@ async fn fast_fetch_failure_behind_stalled_worker_hedges_immediately() {
 
     let ctx = app_context(workers);
     let calls = Arc::new(AtomicUsize::new(0));
-    let started = tokio::time::Instant::now();
+    let started = Instant::now();
     let tokenizer = fetch_tokenizer_from_worker_with(
         &ctx,
+        "t",
         "m",
         WORKER_FETCH_BUDGET,
+        test_permits(),
         |_| {
             let nth = calls.fetch_add(1, Ordering::SeqCst);
             async move {
@@ -1672,7 +1700,7 @@ async fn fast_fetch_failure_behind_stalled_worker_hedges_immediately() {
                 }
             }
         },
-        |bundle| async move { load_bundle_sync(bundle) },
+        |bundle, _permit| async move { load_bundle_sync(bundle) },
     )
     .await
     .expect("third worker must launch at once after second worker fails fast");
@@ -1701,11 +1729,13 @@ async fn fast_install_failure_behind_stalled_worker_hedges_immediately() {
 
     let ctx = app_context(workers);
     let calls = Arc::new(AtomicUsize::new(0));
-    let started = tokio::time::Instant::now();
+    let started = Instant::now();
     let tokenizer = fetch_tokenizer_from_worker_with(
         &ctx,
+        "t",
         "m",
         WORKER_FETCH_BUDGET,
+        test_permits(),
         |_| {
             let nth = calls.fetch_add(1, Ordering::SeqCst);
             async move {
@@ -1719,7 +1749,7 @@ async fn fast_install_failure_behind_stalled_worker_hedges_immediately() {
                 }
             }
         },
-        |bundle| async move {
+        |bundle, _permit| async move {
             if bundle.sha256 == "bad-bundle" {
                 Err("corrupt bundle".to_string())
             } else {
@@ -1740,53 +1770,43 @@ async fn fast_install_failure_behind_stalled_worker_hedges_immediately() {
 
 #[tokio::test]
 async fn timed_out_blocking_install_holds_permit_until_work_finishes() {
-    use std::sync::{atomic::AtomicBool, mpsc};
+    use std::sync::mpsc;
 
-    let permits = Arc::new(tokio::sync::Semaphore::new(1));
+    let permits = Arc::new(Semaphore::new(1));
     let (started_tx, started_rx) = oneshot::channel();
     let (release_tx, release_rx) = mpsc::channel();
 
-    let first = run_bounded_blocking(Arc::clone(&permits), move || {
+    let permit = Arc::clone(&permits).acquire_owned().await.unwrap();
+    let mut first = Box::pin(run_with_permit(permit, move || {
         let _ = started_tx.send(());
         release_rx.recv().unwrap();
         Ok::<_, String>(())
-    });
-    let timed_out = tokio::time::timeout(Duration::from_millis(50), first).await;
-    assert!(timed_out.is_err(), "first call must time out while blocked");
-    started_rx
-        .await
-        .expect("first blocking closure must have started");
+    }));
+    tokio::select! {
+        _ = &mut first => panic!("first call must stay blocked"),
+        started = started_rx => started.expect("first blocking closure must have started"),
+    }
+    drop(first);
     assert_eq!(
         permits.available_permits(),
         0,
         "timed-out blocking closure must keep holding its permit until it finishes"
     );
-
-    // A retry waiting for a permit must not run while the first closure still holds it.
-    let second_ran = Arc::new(AtomicBool::new(false));
-    let second_ran_in_task = Arc::clone(&second_ran);
-    let second = run_bounded_blocking(Arc::clone(&permits), move || {
-        second_ran_in_task.store(true, Ordering::SeqCst);
-        Ok::<_, String>(())
-    });
     assert!(
-        tokio::time::timeout(Duration::from_millis(20), second)
-            .await
-            .is_err(),
-        "second call must wait for the held permit"
+        Arc::clone(&permits).try_acquire_owned().is_err(),
+        "no permit may be acquired while the first closure still holds it"
     );
-    assert!(!second_ran.load(Ordering::SeqCst));
 
-    // Releasing the first closure returns the permit so subsequent work can run.
     release_tx.send(()).unwrap();
-    let third = tokio::time::timeout(
-        Duration::from_secs(2),
-        run_bounded_blocking(Arc::clone(&permits), || Ok::<_, String>(42usize)),
-    )
-    .await
-    .expect("permit must be returned once the blocking closure exits")
-    .expect("third call succeeds");
-    assert_eq!(third, 42);
+    let next_permit =
+        tokio::time::timeout(Duration::from_secs(2), Arc::clone(&permits).acquire_owned())
+            .await
+            .expect("permit must be returned once the blocking closure exits")
+            .unwrap();
+    let result = run_with_permit(next_permit, || Ok::<_, String>(42usize))
+        .await
+        .expect("follow-up call succeeds");
+    assert_eq!(result, 42);
     assert_eq!(permits.available_permits(), 1);
 }
 
@@ -1828,10 +1848,13 @@ async fn only_winning_bundle_publishes_multimodal_config() {
 
     let ctx = app_context(workers);
     let calls = Arc::new(AtomicUsize::new(0));
-    let (tokenizer, mm_config) = fetch_tokenizer_from_worker_with(
+    let loser_parsed = Arc::new(AtomicBool::new(false));
+    let tokenizer = fetch_tokenizer_from_worker_with(
         &ctx,
+        "t-win",
         "m",
         WORKER_FETCH_BUDGET,
+        test_permits(),
         |_| {
             let nth = calls.fetch_add(1, Ordering::SeqCst);
             let winning = StreamBundle {
@@ -1847,17 +1870,23 @@ async fn only_winning_bundle_publishes_multimodal_config() {
                     tokio::time::sleep(Duration::from_secs(20)).await;
                     Ok(winning)
                 } else {
-                    // Hedge launches at 15s, fetches in 1s, then stalls before returning.
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     Ok(losing)
                 }
             }
         },
-        |bundle| {
+        |bundle, _permit| {
             let is_loser = bundle.sha256 == losing_bundle.sha256;
+            let loser_parsed = Arc::clone(&loser_parsed);
+            let registry = Arc::clone(&ctx.multimodal_config_registry);
             async move {
                 let parsed = load_tokenizer_from_bundle(&bundle, None, false)?;
                 if is_loser {
+                    assert!(
+                        registry.get("t-win").is_none(),
+                        "losing bundle must not publish before winning"
+                    );
+                    loser_parsed.store(true, Ordering::SeqCst);
                     std::future::pending::<()>().await;
                 }
                 Ok(parsed)
@@ -1867,12 +1896,238 @@ async fn only_winning_bundle_publishes_multimodal_config() {
     .await
     .expect("winning worker bundle must succeed");
     assert_eq!(tokenizer.vocab_size(), 2);
-    // Neither bundle published to the shared registry during concurrent parsing.
-    assert!(ctx.multimodal_config_registry.get("t-win").is_none());
-    publish_multimodal_config(&ctx, "t-win", "m", mm_config);
+    assert!(loser_parsed.load(Ordering::SeqCst));
     let published = ctx
         .multimodal_config_registry
         .get("t-win")
-        .expect("winning multimodal config should be published");
+        .expect("winning multimodal config must be published by the production path");
     assert_eq!(published.config["model_type"], "winner_model");
+}
+
+#[tokio::test]
+async fn fetch_tokenizer_from_worker_publishes_multimodal_config_under_tokenizer_id() {
+    let model_id = "/engines/nonexistent-mm-publish-model";
+    let workers = WorkerRegistry::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let tokenizer_json = serde_json::json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+        "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+        "post_processor": null, "decoder": null,
+        "model": {"type": "WordLevel", "vocab": {"hello": 0, "<unk>": 1}, "unk_token": "<unk>"}
+    })
+    .to_string();
+    let bundle = bundle_of([
+        ("tokenizer.json", tokenizer_json),
+        ("config.json", r#"{"model_type": "prod_model"}"#.to_string()),
+    ]);
+
+    let (stop, mut handle) =
+        spawn_mock_tokenizer_worker(&workers, model_id, Some(bundle), Arc::clone(&calls)).await;
+    let ctx = app_context(workers);
+    let tokenizer = fetch_tokenizer_from_worker(&ctx, "t-prod", model_id, None)
+        .await
+        .expect("healthy mock worker must register tokenizer and multimodal config");
+    assert_eq!(tokenizer.vocab_size(), 2);
+    let published = ctx
+        .multimodal_config_registry
+        .get("t-prod")
+        .expect("fetch_tokenizer_from_worker must publish under tokenizer_id");
+    assert_eq!(published.config["model_type"], "prod_model");
+    assert!(ctx.multimodal_config_registry.get(model_id).is_none());
+
+    drop(published);
+    drop(ctx);
+    let _ = stop.send(());
+    if tokio::time::timeout(Duration::from_secs(2), &mut handle)
+        .await
+        .is_err()
+    {
+        handle.abort();
+        let _ = handle.await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fourth_worker_does_not_evict_slow_healthy_second_replica() {
+    let workers = WorkerRegistry::new();
+    for port in 31111..=31114 {
+        let worker = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build();
+        workers.register(Arc::new(worker)).unwrap();
+    }
+
+    let ctx = app_context(workers);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let tokenizer = fetch_tokenizer_from_worker_with(
+        &ctx,
+        "t",
+        "m",
+        WORKER_FETCH_BUDGET,
+        test_permits(),
+        |_| {
+            let nth = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match nth {
+                    0 | 2 => std::future::pending().await,
+                    1 => {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        Ok(tiny_tokenizer_bundle())
+                    }
+                    _ => Err("connection refused".to_string()),
+                }
+            }
+        },
+        |bundle, _permit| async move { load_bundle_sync(bundle) },
+    )
+    .await
+    .expect("healthy second replica must not be evicted when a fourth candidate exists");
+    assert_eq!(tokenizer.vocab_size(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn six_worker_fleet_with_stalled_primary_and_slow_replicas_succeeds() {
+    let workers = WorkerRegistry::new();
+    for port in 31121..=31126 {
+        let worker = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build();
+        workers.register(Arc::new(worker)).unwrap();
+    }
+
+    let ctx = app_context(workers);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let tokenizer = fetch_tokenizer_from_worker_with(
+        &ctx,
+        "t",
+        "m",
+        WORKER_FETCH_BUDGET,
+        test_permits(),
+        |_| {
+            let nth = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if nth == 0 {
+                    std::future::pending().await
+                } else {
+                    tokio::time::sleep(Duration::from_secs(100)).await;
+                    Ok(tiny_tokenizer_bundle())
+                }
+            }
+        },
+        |bundle, _permit| async move { load_bundle_sync(bundle) },
+    )
+    .await
+    .expect("slow healthy replicas behind stalled primary must succeed in a 6-worker fleet");
+    assert_eq!(tokenizer.vocab_size(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn three_stalled_workers_fail_over_to_fourth_healthy_replica_within_budget() {
+    let workers = WorkerRegistry::new();
+    for port in 31127..=31130 {
+        let worker = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build();
+        workers.register(Arc::new(worker)).unwrap();
+    }
+
+    let ctx = app_context(workers);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let tokenizer = fetch_tokenizer_from_worker_with(
+        &ctx,
+        "t",
+        "m",
+        WORKER_FETCH_BUDGET,
+        test_permits(),
+        |_| {
+            let nth = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if nth < 3 {
+                    tokio::time::sleep(smg_grpc_client::GET_TOKENIZER_TIMEOUT).await;
+                    Err("get_tokenizer timed out after 120s".to_string())
+                } else {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    Ok(tiny_tokenizer_bundle())
+                }
+            }
+        },
+        |bundle, _permit| async move { load_bundle_sync(bundle) },
+    )
+    .await
+    .expect("fourth healthy replica must launch once the first stalled RPC times out");
+    assert_eq!(tokenizer.vocab_size(), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_for_install_permit_suppresses_additional_hedges() {
+    let workers = WorkerRegistry::new();
+    for port in 31131..=31133 {
+        let worker = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build();
+        workers.register(Arc::new(worker)).unwrap();
+    }
+
+    let ctx = Arc::new(app_context(workers));
+    let permits = Arc::new(Semaphore::new(1));
+    let held = Arc::clone(&permits).acquire_owned().await.unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let ctx_task = Arc::clone(&ctx);
+    let calls_task = Arc::clone(&calls);
+    let permits_task = Arc::clone(&permits);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test drives the permit release after advancing paused time"
+    )]
+    let task = tokio::spawn(async move {
+        fetch_tokenizer_from_worker_with(
+            &ctx_task,
+            "t",
+            "m",
+            WORKER_FETCH_BUDGET,
+            permits_task,
+            |_| {
+                let calls = Arc::clone(&calls_task);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(tiny_tokenizer_bundle())
+                }
+            },
+            |bundle, _permit| async move { load_bundle_sync(bundle) },
+        )
+        .await
+    });
+
+    tokio::time::sleep(MAX_HEDGE_DELAY * 3).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "local install-permit wait must not trigger additional hedged downloads"
+    );
+
+    drop(held);
+    let tokenizer = task
+        .await
+        .unwrap()
+        .expect("registration must succeed once the install permit is released");
+    assert_eq!(tokenizer.vocab_size(), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

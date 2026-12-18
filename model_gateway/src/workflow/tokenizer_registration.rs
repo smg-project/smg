@@ -27,6 +27,10 @@ use smg_worker::{
     identity::basic::{ConnectionMode, Worker},
     worker::WorkerStatus,
 };
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::Instant,
+};
 use tracing::{debug, error, info, warn};
 use wfaas::{
     BackoffStrategy, FailureAction, RetryPolicy, StepDefinition, StepExecutor, StepId, StepResult,
@@ -352,8 +356,8 @@ const _: () = assert!(
 );
 const _: () = assert!(MAX_IN_FLIGHT_WORKER_FETCHES >= 2);
 
-static BUNDLE_INSTALL_PERMITS: LazyLock<Arc<tokio::sync::Semaphore>> =
-    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT_WORKER_FETCHES)));
+static BUNDLE_INSTALL_PERMITS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_IN_FLIGHT_WORKER_FETCHES)));
 
 /// Try a local path or Hugging Face first, then a gRPC worker bundle on failure.
 /// With remote code enabled, a `ChatTemplateLoadError` skips the fallback even for
@@ -574,12 +578,19 @@ fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn W
 
 type LoadedBundle = (Arc<dyn Tokenizer>, Option<MultimodalModelConfig>);
 type InFlightFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-type WorkerAttemptResult<T> = (usize, Arc<dyn Worker>, WorkerAttempt<T>);
+type FetchResult = (usize, Arc<dyn Worker>, Result<StreamBundle, String>);
+type ParseResult = (usize, Arc<dyn Worker>, Result<LoadedBundle, String>);
 
-enum WorkerAttempt<T> {
-    Loaded(T),
-    FetchFailed(String),
-    InstallFailed(String),
+enum AttemptEvent {
+    Installed(Box<ParseResult>),
+    Permit(Option<OwnedSemaphorePermit>),
+    Fetched(FetchResult),
+}
+
+fn next_turn(now: Instant, deadline: Instant, remaining_workers: usize) -> Duration {
+    let remaining = deadline.saturating_duration_since(now);
+    let divisor = u32::try_from(remaining_workers.max(1)).unwrap_or(u32::MAX);
+    (remaining / divisor).min(MAX_HEDGE_DELAY)
 }
 
 async fn next_completed<T>(in_flight: &mut Vec<InFlightFuture<'_, T>>) -> Option<T> {
@@ -605,31 +616,32 @@ async fn fetch_tokenizer_from_worker(
     model_id: &str,
     chat_template_path: Option<&str>,
 ) -> Result<Arc<dyn Tokenizer>, String> {
-    let (tokenizer, mm_config) = fetch_tokenizer_from_worker_with(
+    fetch_tokenizer_from_worker_with(
         app_context,
+        tokenizer_id,
         model_id,
         WORKER_FETCH_BUDGET,
+        Arc::clone(&BUNDLE_INSTALL_PERMITS),
         |worker| async move { fetch_bundle(worker.as_ref()).await },
-        |bundle| parse_bundle(app_context, bundle, chat_template_path),
+        |bundle, permit| parse_bundle(app_context, bundle, chat_template_path, permit),
     )
-    .await?;
-    publish_multimodal_config(app_context, tokenizer_id, model_id, mm_config);
-    Ok(tokenizer)
+    .await
 }
 
-async fn fetch_tokenizer_from_worker_with<T, F, Fut, I, InstallFut>(
+async fn fetch_tokenizer_from_worker_with<F, Fut, P, ParseFut>(
     app_context: &AppContext,
+    tokenizer_id: &str,
     model_id: &str,
     total_budget: Duration,
+    install_permits: Arc<Semaphore>,
     mut fetch: F,
-    install: I,
-) -> Result<T, String>
+    parse: P,
+) -> Result<Arc<dyn Tokenizer>, String>
 where
-    T: Send,
     F: FnMut(Arc<dyn Worker>) -> Fut,
     Fut: Future<Output = Result<StreamBundle, String>> + Send,
-    I: Fn(StreamBundle) -> InstallFut + Sync,
-    InstallFut: Future<Output = Result<T, String>> + Send,
+    P: Fn(StreamBundle, OwnedSemaphorePermit) -> ParseFut + Sync,
+    ParseFut: Future<Output = Result<LoadedBundle, String>> + Send,
 {
     let workers = tokenizer_workers(&app_context.worker_registry, model_id);
 
@@ -651,16 +663,25 @@ where
         }
     };
     let worker_count = workers.len();
-    let deadline = tokio::time::Instant::now() + total_budget;
-    let mut in_flight: Vec<InFlightFuture<'_, WorkerAttemptResult<T>>> =
+    let deadline = Instant::now() + total_budget;
+    let mut fetches: Vec<InFlightFuture<'_, FetchResult>> =
         Vec::with_capacity(MAX_IN_FLIGHT_WORKER_FETCHES);
+    let mut installs: Vec<InFlightFuture<'_, ParseResult>> =
+        Vec::with_capacity(MAX_IN_FLIGHT_WORKER_FETCHES);
+    let mut queued_bundle: Option<(usize, Arc<dyn Worker>, StreamBundle)> = None;
     let mut next_idx = 0usize;
     let mut latest_launched: Option<usize> = None;
-    let mut next_hedge_at: Option<tokio::time::Instant> = None;
+    let mut next_hedge_at: Option<Instant> = None;
 
     loop {
-        if next_idx < worker_count && (in_flight.is_empty() || next_hedge_at.is_none()) {
-            let now = tokio::time::Instant::now();
+        let active_attempts = fetches.len() + installs.len();
+        let hedge_due = next_hedge_at.is_none_or(|h| Instant::now() >= h);
+        if queued_bundle.is_none()
+            && next_idx < worker_count
+            && active_attempts < MAX_IN_FLIGHT_WORKER_FETCHES
+            && (active_attempts == 0 || hedge_due)
+        {
+            let now = Instant::now();
             if now >= deadline {
                 let failure = format!(
                     "worker tokenizer fetch for model '{model_id}' exhausted budget ({total_budget:?}) before querying {} remaining worker(s)",
@@ -669,12 +690,6 @@ where
                 warn!("{failure}");
                 keep_first(failure);
                 break;
-            }
-
-            if in_flight.len() >= MAX_IN_FLIGHT_WORKER_FETCHES {
-                // Retain the earliest surviving attempt at index 0 so a slow-but-healthy
-                // primary keeps its full RPC window; retire the oldest hedge.
-                drop(in_flight.remove(1));
             }
 
             let idx = next_idx;
@@ -687,59 +702,105 @@ where
                 runtime
             );
             let fut = fetch(Arc::clone(&worker));
-            let install_ref = &install;
-            in_flight.push(Box::pin(async move {
-                let attempt = match fut.await {
-                    Ok(bundle) => match install_ref(bundle).await {
-                        Ok(loaded) => WorkerAttempt::Loaded(loaded),
-                        Err(e) => WorkerAttempt::InstallFailed(e),
-                    },
-                    Err(failure) => WorkerAttempt::FetchFailed(failure),
-                };
-                (idx, worker, attempt)
-            }));
+            fetches.push(Box::pin(async move { (idx, worker, fut.await) }));
             latest_launched = Some(idx);
 
-            if next_idx < worker_count {
-                let remaining = deadline.saturating_duration_since(now);
-                let remaining_workers = u32::try_from(worker_count - idx).unwrap_or(u32::MAX);
-                let turn = (remaining / remaining_workers).min(MAX_HEDGE_DELAY);
-                next_hedge_at = Some(now + turn);
-            } else {
-                next_hedge_at = None;
-            }
+            next_hedge_at = (next_idx < worker_count)
+                .then(|| now + next_turn(now, deadline, worker_count - idx));
         }
 
-        if in_flight.is_empty() {
+        let waiting_permit = queued_bundle.is_some();
+        let active_attempts = fetches.len() + installs.len() + usize::from(waiting_permit);
+        if active_attempts == 0 {
             break;
         }
 
-        let wait_until = next_hedge_at.map_or(deadline, |hedge| hedge.min(deadline));
-        match tokio::time::timeout_at(wait_until, next_completed(&mut in_flight)).await {
-            Ok(Some((_idx, _worker, WorkerAttempt::Loaded(loaded)))) => return Ok(loaded),
-            Ok(Some((idx, worker, WorkerAttempt::InstallFailed(e)))) => {
-                let runtime = worker.metadata().spec.runtime_type;
-                let failure = format!("worker {} (runtime: {runtime}) {e}", worker.redacted_url());
-                if !load_warned {
-                    load_warned = true;
-                    warn!("Tokenizer fetch for model '{model_id}': {failure}");
+        // Suppress hedging and further fetch polling while a bundle waits on a local permit.
+        let wait_until = match next_hedge_at {
+            Some(hedge) if !waiting_permit && active_attempts < MAX_IN_FLIGHT_WORKER_FETCHES => {
+                hedge.min(deadline)
+            }
+            _ => deadline,
+        };
+        let outcome = tokio::time::timeout_at(wait_until, async {
+            tokio::select! {
+                biased;
+                Some(done) = next_completed(&mut installs), if !installs.is_empty() => {
+                    AttemptEvent::Installed(Box::new(done))
                 }
+                permit = Arc::clone(&install_permits).acquire_owned(), if waiting_permit => {
+                    AttemptEvent::Permit(permit.ok())
+                }
+                Some(done) = next_completed(&mut fetches), if !waiting_permit && !fetches.is_empty() => {
+                    AttemptEvent::Fetched(done)
+                }
+            }
+        })
+        .await;
+
+        match outcome {
+            Ok(AttemptEvent::Installed(done)) => match *done {
+                (_idx, _worker, Ok((tokenizer, mm_config))) => {
+                    publish_multimodal_config(app_context, tokenizer_id, model_id, mm_config);
+                    return Ok(tokenizer);
+                }
+                (idx, worker, Err(e)) => {
+                    let runtime = worker.metadata().spec.runtime_type;
+                    let failure =
+                        format!("worker {} (runtime: {runtime}) {e}", worker.redacted_url());
+                    if !load_warned {
+                        load_warned = true;
+                        warn!("Tokenizer fetch for model '{model_id}': {failure}");
+                    }
+                    keep_first(failure);
+                    if latest_launched == Some(idx) && next_idx < worker_count {
+                        next_hedge_at = None;
+                    }
+                }
+            },
+            Ok(AttemptEvent::Permit(Some(permit))) => {
+                if let Some((idx, worker, bundle)) = queued_bundle.take() {
+                    let parse_ref = &parse;
+                    installs.push(Box::pin(async move {
+                        (idx, worker, parse_ref(bundle, permit).await)
+                    }));
+                    if next_idx < worker_count {
+                        let now = Instant::now();
+                        next_hedge_at =
+                            Some(now + next_turn(now, deadline, worker_count - next_idx + 1));
+                    }
+                }
+            }
+            Ok(AttemptEvent::Permit(None)) => {
+                let idx = queued_bundle.take().map(|(idx, _, _)| idx);
+                keep_first("bundle installation semaphore closed".to_string());
+                if idx.is_some() && latest_launched == idx && next_idx < worker_count {
+                    next_hedge_at = None;
+                }
+            }
+            Ok(AttemptEvent::Fetched((idx, worker, Ok(bundle)))) => {
+                match Arc::clone(&install_permits).try_acquire_owned() {
+                    Ok(permit) => {
+                        let parse_ref = &parse;
+                        installs.push(Box::pin(async move {
+                            (idx, worker, parse_ref(bundle, permit).await)
+                        }));
+                    }
+                    Err(_) => queued_bundle = Some((idx, worker, bundle)),
+                }
+            }
+            Ok(AttemptEvent::Fetched((idx, _worker, Err(failure)))) => {
                 keep_first(failure);
                 if latest_launched == Some(idx) && next_idx < worker_count {
                     next_hedge_at = None;
                 }
             }
-            Ok(Some((idx, _worker, WorkerAttempt::FetchFailed(failure)))) => {
-                keep_first(failure);
-                if latest_launched == Some(idx) && next_idx < worker_count {
-                    next_hedge_at = None;
-                }
-            }
-            Ok(None) => break,
             Err(_) => {
-                if next_idx < worker_count
+                if !waiting_permit
+                    && active_attempts < MAX_IN_FLIGHT_WORKER_FETCHES
+                    && next_idx < worker_count
                     && next_hedge_at.is_some()
-                    && tokio::time::Instant::now() < deadline
+                    && Instant::now() < deadline
                 {
                     if let Some(prev) = latest_launched {
                         let worker = &workers[prev];
@@ -753,8 +814,7 @@ where
                     next_hedge_at = None;
                 } else {
                     let failure = format!(
-                        "worker tokenizer fetch for model '{model_id}' exceeded budget ({total_budget:?}) with {} in-flight worker(s)",
-                        in_flight.len(),
+                        "worker tokenizer fetch for model '{model_id}' exceeded budget ({total_budget:?}) with {active_attempts} in-flight worker(s)",
                     );
                     warn!("{failure}");
                     keep_first(failure);
@@ -820,16 +880,17 @@ async fn fetch_bundle(worker: &dyn Worker) -> Result<StreamBundle, String> {
     Ok(bundle)
 }
 
-/// Unpack and parse on the blocking pool under a bounded permit without publishing
-/// multimodal configuration yet, so only the winning hedge updates shared registries.
+/// Unpack and parse on the blocking pool while holding `permit` until the blocking work
+/// exits, without publishing multimodal configuration until this attempt wins.
 async fn parse_bundle(
     app_context: &AppContext,
     bundle: StreamBundle,
     chat_template_path: Option<&str>,
+    permit: OwnedSemaphorePermit,
 ) -> Result<LoadedBundle, String> {
     let chat_template_path = chat_template_path.map(str::to_owned);
     let trust_remote_code = app_context.router_config.trust_remote_code;
-    run_bounded_blocking(Arc::clone(&BUNDLE_INSTALL_PERMITS), move || {
+    run_with_permit(permit, move || {
         load_tokenizer_from_bundle(&bundle, chat_template_path.as_deref(), trust_remote_code)
     })
     .await
@@ -861,7 +922,12 @@ async fn install_bundle(
     bundle: StreamBundle,
     chat_template_path: Option<&str>,
 ) -> Result<Arc<dyn Tokenizer>, String> {
-    let (tokenizer, mm_config) = parse_bundle(app_context, bundle, chat_template_path).await?;
+    let permit = Arc::clone(&BUNDLE_INSTALL_PERMITS)
+        .acquire_owned()
+        .await
+        .map_err(|_| "bundle installation semaphore closed".to_string())?;
+    let (tokenizer, mm_config) =
+        parse_bundle(app_context, bundle, chat_template_path, permit).await?;
     publish_multimodal_config(app_context, tokenizer_id, model_id, mm_config);
     Ok(tokenizer)
 }
@@ -878,20 +944,13 @@ impl Drop for CancelBlockingOnDrop {
     }
 }
 
-/// Hold a bounded permit inside the blocking closure until it finishes, so a timed-out or
-/// dropped future cannot accumulate unbounded blocking extractions across retries.
-async fn run_bounded_blocking<T, F>(
-    permits: Arc<tokio::sync::Semaphore>,
-    work: F,
-) -> Result<T, String>
+/// Hold `permit` inside the blocking closure until it finishes, so a timed-out or dropped
+/// future cannot accumulate unbounded blocking extractions across retries.
+async fn run_with_permit<T, F>(permit: OwnedSemaphorePermit, work: F) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
 {
-    let permit = permits
-        .acquire_owned()
-        .await
-        .map_err(|_| "bundle installation semaphore closed".to_string())?;
     on_the_pool(move || {
         let _permit = permit;
         work()
