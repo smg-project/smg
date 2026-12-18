@@ -645,13 +645,17 @@ struct QwenTransforms {
 }
 
 impl QwenTransforms {
-    fn resolve(geometry: &QwenVLConfig, config: &PreProcessorConfig) -> Self {
+    fn resolve(geometry: &QwenVLConfig, config: &PreProcessorConfig, prior: Option<&Self>) -> Self {
         let norm = pixel_norm(
             config,
             geometry.mean,
             geometry.std,
             geometry.channel_block(),
         );
+        let f16_formula = match prior {
+            Some(prev) if same_norm(&prev.norm, &norm) => prev.f16_formula,
+            _ => F16FormulaVerdict::for_norm(&norm),
+        };
         Self {
             // Qwen2VL/Qwen3VL image processors default to BICUBIC (PIL resample=3)
             // when the preprocessor config omits `resample`. The global pil_to_filter
@@ -660,9 +664,15 @@ impl QwenTransforms {
             filter: pil_to_filter(config.resampling.or(Some(3))),
             do_resize: config.do_resize.unwrap_or(true),
             norm,
-            f16_formula: F16FormulaVerdict::for_norm(&norm),
+            f16_formula,
         }
     }
+}
+
+fn same_norm(a: &PixelNorm, b: &PixelNorm) -> bool {
+    a.scale.to_bits() == b.scale.to_bits()
+        && a.offset.map(f32::to_bits) == b.offset.map(f32::to_bits)
+        && a.divisor.map(f32::to_bits) == b.divisor.map(f32::to_bits)
 }
 
 impl QwenVLProcessorBase {
@@ -680,7 +690,7 @@ impl QwenVLProcessorBase {
         preprocessor_config: &PreProcessorConfig,
     ) -> Self {
         Self {
-            transforms: QwenTransforms::resolve(&config, preprocessor_config),
+            transforms: QwenTransforms::resolve(&config, preprocessor_config, None),
             config,
             allow_video_dimensions_below_factor: false,
             raise_rounded_sides_to_factor: false,
@@ -690,9 +700,10 @@ impl QwenVLProcessorBase {
     }
 
     /// Resolve the transforms from `config`, keeping this processor's
-    /// geometry.
+    /// geometry and reusing the validated `float16` formula when the
+    /// normalization is unchanged.
     pub(crate) fn with_preprocessor_config(mut self, config: &PreProcessorConfig) -> Self {
-        self.transforms = QwenTransforms::resolve(&self.config, config);
+        self.transforms = QwenTransforms::resolve(&self.config, config, Some(&self.transforms));
         self
     }
 
