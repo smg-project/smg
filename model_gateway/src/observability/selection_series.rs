@@ -214,14 +214,15 @@ impl SpecPolicyTracker {
         F: FnOnce(&InProcess, AppliedSpec) -> Result<(), StaleGeneration>,
     {
         let mut active = self.active.lock();
-        let offered = InProcess::labels_of(&spec);
-        let reactivated = if spec.generation() > engine.spec().generation() {
-            INSTALLED
+        let (offered, reactivated) = if spec.generation() > engine.spec().generation() {
+            let offered = InProcess::labels_of(&spec);
+            let reactivated = INSTALLED
                 .get()
                 .map(|series| series.reactivate(&offered))
-                .unwrap_or_default()
+                .unwrap_or_default();
+            (offered, reactivated)
         } else {
-            Vec::new()
+            (Box::default(), Vec::new())
         };
         let result = apply_fn(engine, spec);
         if result.is_err() {

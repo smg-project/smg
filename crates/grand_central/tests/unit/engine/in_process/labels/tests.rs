@@ -253,3 +253,63 @@ fn override_variants_emit_one_aggregated_collapse_warning() {
         "expected aggregated collapse summary in log, got: {logs}"
     );
 }
+
+/// Reading `InProcess::labels_of` ahead of applying a spec respects the custom profile cap,
+/// agrees with `SpecHandle::profile_labels`, and leaves the single collapse warning to apply.
+#[test]
+fn labels_of_respects_profile_cap_and_matches_applied_profile_labels() {
+    use crate::{
+        engine::framework::admission::edges::tests::logged, stages::registry::StageRegistry,
+    };
+
+    let catalog = StageRegistry::builtin().naming_profiles();
+    let mut doc = PolicySpec::preset("round_robin").expect("preset");
+    let template = doc.profiles.remove("round_robin").expect("profile");
+    for i in 0..5 {
+        doc.profiles.insert(format!("custom_{i}"), template.clone());
+    }
+    doc.generation = 9;
+    doc.bindings[0].profile = Some("custom_0".into());
+    doc.bindings[0].profile_override = Override::Allowed;
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec");
+
+    let mut offered = Vec::new();
+    let mut applied = Vec::new();
+    let mut pre_logs = String::new();
+    let mut apply_logs = String::new();
+    let ((), interned) = with_profile_cap(2, || {
+        pre_logs = logged(|| {
+            offered = InProcess::labels_of(&spec).into_vec();
+        });
+        apply_logs = logged(|| {
+            let engine = InProcess::new(spec);
+            applied = engine.spec().profile_labels();
+        });
+    });
+    assert_eq!(interned, 2);
+    assert_eq!(offered, vec!["custom_0", "custom_1", PROFILE_OTHER]);
+    assert_eq!(applied, offered);
+    assert_eq!(
+        pre_logs
+            .lines()
+            .filter(|line| line.contains("WARN"))
+            .count(),
+        0,
+        "InProcess::labels_of must not emit collapse warnings:\n{pre_logs}"
+    );
+    assert_eq!(
+        apply_logs
+            .lines()
+            .filter(|line| line.contains("WARN"))
+            .count(),
+        1,
+        "expected one aggregated WARN on apply:\n{apply_logs}"
+    );
+    assert!(
+        apply_logs.contains("generation=9")
+            && apply_logs.contains("collapsed=3")
+            && apply_logs.contains("interned=2")
+            && apply_logs.contains("cap=2"),
+        "expected aggregated collapse summary in log, got: {apply_logs}"
+    );
+}

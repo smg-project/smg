@@ -1036,15 +1036,16 @@ impl SpecHandle {
         engine.under(&self.0)
     }
 
-    /// Labels of the profiles in this document, including override variants.
+    /// Distinct labels of the profiles in this document, including override variants.
     #[must_use]
     pub fn profile_labels(&self) -> Vec<&'static str> {
-        let mut labels: Vec<&'static str> = self.0.labels.iter().map(|(label, _)| *label).collect();
+        let mut labels = Vec::new();
+        for &(label, _) in &self.0.labels {
+            push_unique(&mut labels, label);
+        }
         for named in self.0.named_documents() {
             for &(label, _) in &named.labels {
-                if !labels.contains(&label) {
-                    labels.push(label);
-                }
+                push_unique(&mut labels, label);
             }
         }
         labels
@@ -1105,17 +1106,24 @@ impl<'d> Loaded<'_, 'd> {
     }
 }
 
+fn push_unique(labels: &mut Vec<&'static str>, label: &'static str) {
+    if !labels.contains(&label) {
+        labels.push(label);
+    }
+}
+
 impl InProcess {
-    /// Profile labels that `spec` produces when applied, including override variants.
+    /// Distinct profile labels that `spec` produces when applied, including override variants.
     #[must_use]
     pub fn labels_of(spec: &AppliedSpec) -> Box<[&'static str]> {
         let mut collapses = ProfileCollapses::default();
-        let mut labels = labels::of(spec, &mut collapses).into_vec();
+        let mut labels = Vec::new();
+        for &label in &labels::of(spec, &mut collapses) {
+            push_unique(&mut labels, label);
+        }
         for named in spec.named_specs() {
             for &label in &labels::of(named, &mut collapses) {
-                if !labels.contains(&label) {
-                    labels.push(label);
-                }
+                push_unique(&mut labels, label);
             }
         }
         labels.into_boxed_slice()
