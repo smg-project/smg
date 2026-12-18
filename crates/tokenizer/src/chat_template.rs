@@ -1047,14 +1047,14 @@ pub struct PreparedTools {
 
 impl PreparedTools {
     /// Per-cache argument-set cap and shared byte-budget multiplier (times compact
-    /// JSON length) capping list/nested texts and all owned option keys; top-level
-    /// tool texts sit outside the byte cap while their owned option keys fit.
+    /// JSON length) capping list/nested texts and all owned option keys (reserving
+    /// `8 B` per tool slot for tool keys); top-level tool texts sit outside the cap.
     pub const KEPT_TOJSON_TEXTS_PER_TOOL: usize = KEPT_TOJSON_TEXTS_PER_TOOL;
 
     /// Converts `tools` into prepared sequence and map values. One lazily sized
     /// byte budget (`KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len`) caps list and
-    /// shallow (depth <= 2) map texts plus every entry's owned option keys; top-level
-    /// tool texts sit outside that cap and keep up to 4 sets while their keys fit.
+    /// shallow (depth <= 2) map texts plus all owned option keys, reserving `8 B`
+    /// per tool slot so top-level tool texts (outside the cap) keep standard keys.
     pub fn new(tools: Vec<JsonValue>) -> Self {
         let budget = Arc::new(TojsonBudget {
             tools,
@@ -1135,6 +1135,10 @@ impl PreparedTools {
     }
 }
 
+/// Per-slot byte headroom reserved inside [`TojsonBudget`] for top-level tool
+/// option keys so added list/nested texts cannot starve standard tool indents.
+const RESERVED_TOOL_KEY_BYTES: usize = 8;
+
 /// Shared byte budget for one [`PreparedTools`] set, sized lazily on the first
 /// cold store that reserves against it so construction pays no pass.
 struct TojsonBudget {
@@ -1149,12 +1153,12 @@ struct TojsonBudget {
 /// Which cache node owns a [`TojsonCache`], deciding what bytes reserve budget.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CacheKind {
-    /// Whole tool list (`tools | tojson`): reserves text plus owned option keys.
+    /// Whole tool list (`tools | tojson`): reserves text plus keys within unreserved budget.
     List,
-    /// Top-level tool (`depth == 0`): reserves owned option keys only; text stays
-    /// kept as on `main` (up to `KEPT_TOJSON_TEXTS_PER_TOOL` sets) while keys fit.
+    /// Top-level tool (`depth == 0`): reserves owned option keys against full `limit`;
+    /// rendered text stays kept as on `main` (up to `KEPT_TOJSON_TEXTS_PER_TOOL` sets).
     Tool,
-    /// Shallow nested map (`depth 1..=2`): reserves text plus owned option keys.
+    /// Shallow nested map (`depth 1..=2`): reserves text plus keys within unreserved budget.
     Nested,
 }
 
@@ -1185,8 +1189,16 @@ impl TojsonBudget {
                 });
             len.saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL)
         });
+        let cap = match kind {
+            CacheKind::Tool => limit,
+            CacheKind::List | CacheKind::Nested => limit.saturating_sub(
+                self.tools
+                    .len()
+                    .saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL * RESERVED_TOOL_KEY_BYTES),
+            ),
+        };
         let mut cur = self.used.load(Ordering::Relaxed);
-        while let Some(next) = cur.checked_add(charge).filter(|&n| n <= limit) {
+        while let Some(next) = cur.checked_add(charge).filter(|&n| n <= cap) {
             match self
                 .used
                 .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
