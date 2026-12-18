@@ -65,7 +65,7 @@ impl EncodeColumns {
 }
 
 impl Cut {
-    /// The encode columns of the generation's encoder and prefill lists.
+    /// The encode columns of the cut's encoder and prefill lists.
     /// `derive` derives them where none stand. Asks that meet there wait
     /// for the one that derives, and read the same columns.
     pub(in crate::worker_host) fn encode_columns(

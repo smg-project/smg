@@ -171,6 +171,10 @@ pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
 
     /// Build a replacement for [`WorkerRegistry::publish_again`] over unchanged members and cards.
     /// Called under the same guard rules as [`Self::of`].
+    ///
+    /// The default calls [`Self::of`]. An override keeps only what the host's change leaves
+    /// true and starts anew everything else (for example, keeping projections derived from
+    /// unchanged members while resetting policy-bound caches).
     fn again(&self) -> Self
     where
         Self: Sized,
@@ -306,6 +310,7 @@ type RemovalCondition<'a> = &'a mut dyn FnMut(&Arc<dyn Worker>) -> bool;
 struct FleetUpdate {
     batch: Option<ThreadId>,
     changed: bool,
+    cards_changed: bool,
     /// The models the published fleet shows, and those of the workers a
     /// batch holds back from it.
     shown: FxHashSet<String>,
@@ -361,6 +366,8 @@ struct TransitionTestHooks {
     upsert_pauses: std::collections::VecDeque<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
     between_fleet_reads: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
+    #[cfg(test)]
+    after_card_write: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
 }
 
 /// Worker registry with model-based indexing
@@ -1220,12 +1227,16 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     #[cfg(test)]
-    fn pause_between_fleet_reads(&self) {
-        let pause = self.transition_test_hooks.lock().between_fleet_reads.take();
+    fn pause_hook(pause: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>) {
         if let Some((reached, resume)) = pause {
             let _ = reached.send(());
             let _ = resume.recv_timeout(std::time::Duration::from_secs(10));
         }
+    }
+
+    #[cfg(test)]
+    fn pause_between_fleet_reads(&self) {
+        Self::pause_hook(self.transition_test_hooks.lock().between_fleet_reads.take());
     }
 
     /// Counts the keys of the model index that hold a worker, as
@@ -2446,14 +2457,17 @@ impl<G: Generation> WorkerRegistry<G> {
             }
             // A fleet build reads the cards twice, for its count and its
             // value, under the publication lock: they change under it too.
-            let publication = self.global_routing_update.lock();
+            let mut publication = self.global_routing_update.lock();
             worker.set_models(models);
+            publication.cards_changed = true;
             drop(publication);
             worker
                 .is_overloaded()
                 .then(|| self.update_overload_counts(&mut edge, worker, true))
         };
         self.forget_emptied_overload_counts(empty);
+        #[cfg(test)]
+        Self::pause_hook(self.transition_test_hooks.lock().after_card_write.take());
         let holding = self.indexed_under(worker);
         // As in add_worker_to_model_index: a replaced snapshot drops after
         // its shard guard, not under it.
@@ -2469,15 +2483,16 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     /// Publishes every model's snapshot again over the same list, with the
-    /// global one: what a host's value of a generation keeps beside its
-    /// lists starts anew, and the next request reads it again. Uses
-    /// [`Generation::again`]. No worker is written and no list changes.
+    /// global one. Each value is built from the one it replaces by
+    /// [`Generation::again`], and what that builds anew is read again by
+    /// the next request; the default builds the whole value again
+    /// ([`Generation::of`]). No worker is written and no list changes.
     ///
     /// For a host that changes what its values keep, with no membership
-    /// change at hand. The cost is the host's value built again for every
-    /// model a worker serves, so a host calls it at such a change of its
-    /// own and at no request. The generation without a member is built once
-    /// with the registry and is not published again.
+    /// change at hand. The cost is one [`Generation::again`] call for every
+    /// model a worker serves (plus the global snapshot), so a host calls it
+    /// at such a change of its own and at no request. The generation without
+    /// a member is built once with the registry and is not published again.
     ///
     /// Emits no events.
     pub fn publish_again(&self) {
@@ -3200,8 +3215,12 @@ impl<G: Generation> WorkerRegistry<G> {
         }
     }
 
+    #[cfg_attr(
+        not(any(test, feature = "test-util")),
+        expect(unused_mut, reason = "only a test build counts the fleet's builds")
+    )]
     fn publish_global_again(&self, mut update: MutexGuard<'_, FleetUpdate>) {
-        if update.changed {
+        if update.changed || update.cards_changed {
             return self.publish_global(update);
         }
         let next = Arc::new(self.global_routing_snapshot.load().again());
@@ -3230,6 +3249,7 @@ impl<G: Generation> WorkerRegistry<G> {
         self.fleet_models.store(models, Ordering::Relaxed);
         self.unpublished_body_edit.store(false, Ordering::SeqCst);
         update.changed = false;
+        update.cards_changed = false;
         #[cfg(any(test, feature = "test-util"))]
         {
             update.builds += 1;

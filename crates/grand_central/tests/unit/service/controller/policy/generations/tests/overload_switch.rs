@@ -31,7 +31,7 @@ use crate::{
         pairing::PairingDescriptor, EncodeHandoff, EncodeOffer, MemoryStore, Registrant,
         WorkerFacts, WorkerStatus,
     },
-    worker_host::{Members, Objects},
+    worker_host::{take_remainders_calls, Members, Objects},
 };
 
 /// Apply and dry run must name the first conflicting binding in the same terms as startup.
@@ -507,8 +507,14 @@ fn policy_only_controller_reload_reuses_pd_pairs_and_epd_encode_columns() {
 
     yaml(&door, switched_by("random", None, None)).expect("first policy");
     let gen1 = holder.registry().model_generation("m").expect("model m");
+    let _ = take_remainders_calls();
     let pairs1 = holder.pair_classes(&gen1, Pairing::Lenient);
     let encode1 = holder.encode_columns(&gen1);
+    assert_eq!(
+        take_remainders_calls(),
+        2,
+        "first pair_classes and encode_columns asks derive via remainders"
+    );
     assert_eq!((pairs1.prefills(), pairs1.decodes()), (&[1][..], &[1][..]));
     assert_eq!(encode1.prefill_classes(), [1]);
     let prefill1 = holder.lent(&gen1, Role::Prefill);
@@ -524,6 +530,11 @@ fn policy_only_controller_reload_reuses_pd_pairs_and_epd_encode_columns() {
     assert!(!Arc::ptr_eq(&gen1, &gen2));
     let pairs2 = holder.pair_classes(&gen2, Pairing::Lenient);
     let encode2 = holder.encode_columns(&gen2);
+    assert_eq!(
+        take_remainders_calls(),
+        0,
+        "warmed pair_classes and encode_columns after policy-only reload must not call remainders"
+    );
     assert!(
         ptr::eq(pairs1, pairs2),
         "PD pair classes must be reused across policy-only reload without re-running remainders"
@@ -550,9 +561,19 @@ fn policy_only_controller_reload_reuses_pd_pairs_and_epd_encode_columns() {
 
     // A pairing mode first derived after one reload is inherited by the next reload too.
     let strict2 = holder.pair_classes(&gen2, Pairing::Strict);
+    assert_eq!(
+        take_remainders_calls(),
+        1,
+        "first Strict ask calls remainders once"
+    );
     yaml(&door, switched_by("random", None, None)).expect("second policy-only reload");
     let gen3 = holder.registry().model_generation("m").expect("model m");
     let strict3 = holder.pair_classes(&gen3, Pairing::Strict);
+    assert_eq!(
+        take_remainders_calls(),
+        0,
+        "warmed Strict ask after second policy-only reload must not call remainders"
+    );
     assert!(ptr::eq(strict2, strict3));
 
     // Card refresh builds via `Generation::of`, dropping the shared cut so pairs/encode re-derive.
@@ -565,4 +586,9 @@ fn policy_only_controller_reload_reuses_pd_pairs_and_epd_encode_columns() {
         holder.pair_classes(&gen4, Pairing::Lenient)
     ));
     assert!(!ptr::eq(encode2, holder.encode_columns(&gen4)));
+    assert_eq!(
+        take_remainders_calls(),
+        2,
+        "card refresh drops shared cut so pairs and encode re-run remainders"
+    );
 }

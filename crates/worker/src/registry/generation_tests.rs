@@ -900,3 +900,109 @@ fn publish_again_uses_generation_again_while_membership_and_card_refreshes_use_o
     });
     assert!(OF.get() > of0);
 }
+
+#[test]
+fn publish_again_during_refresh_models_updates_model_count_before_multi_model_fleet() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let worker = ready_worker("http://a:8000", "m");
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let before_fleet = registry.global_generation();
+    assert!(!before_fleet.several_models());
+    assert_eq!(registry.model_count(), 1);
+
+    let (reached, at_pause) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    registry.transition_test_hooks.lock().after_card_write = Some((reached, paused));
+
+    thread::scope(|scope| {
+        let refresh = scope.spawn(|| {
+            registry.refresh_models(&worker, vec![ModelCard::new("m"), ModelCard::new("n")])
+        });
+        at_pause
+            .recv_timeout(Duration::from_secs(10))
+            .expect("refresh pauses after writing cards");
+
+        registry.publish_again();
+        let mid_fleet = registry.global_generation();
+        assert!(mid_fleet.several_models(), "republish saw the new cards");
+        assert!(
+            Arc::ptr_eq(before_fleet.members(), mid_fleet.members()),
+            "card refresh republishes over the same member slice"
+        );
+        assert_eq!(
+            registry.model_count(),
+            2,
+            "multi-model fleet must not publish while model_count() still reports 1"
+        );
+
+        resume.send(()).expect("refresh waits");
+        assert!(refresh.join().expect("refresh ends"));
+    });
+
+    assert!(registry.global_generation().several_models());
+    assert_eq!(registry.model_count(), 2);
+
+    // While a card write is pending, publish_again builds the global value via `of`, then
+    // returns to `again` once the pending card write has been published.
+    #[derive(Debug)]
+    struct Shared {
+        members: Arc<[Arc<dyn Worker>]>,
+        shared: Arc<()>,
+    }
+
+    impl Generation for Shared {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            Self {
+                members,
+                shared: Arc::new(()),
+            }
+        }
+
+        fn again(&self) -> Self {
+            Self {
+                members: Arc::clone(&self.members),
+                shared: Arc::clone(&self.shared),
+            }
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.members
+        }
+    }
+
+    let (reached, at_pause) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let split = WorkerRegistry::<Shared>::new();
+    let w2 = ready_worker("http://b:8000", "m");
+    split.register(Arc::clone(&w2)).expect("registered");
+    let before = split.global_generation();
+    split.transition_test_hooks.lock().after_card_write = Some((reached, paused));
+    thread::scope(|scope| {
+        let refresh = scope
+            .spawn(|| split.refresh_models(&w2, vec![ModelCard::new("m"), ModelCard::new("n")]));
+        at_pause
+            .recv_timeout(Duration::from_secs(10))
+            .expect("refresh pauses after writing cards");
+        split.publish_again();
+        let mid = split.global_generation();
+        assert!(
+            !Arc::ptr_eq(&before.shared, &mid.shared),
+            "pending card refresh uses Generation::of on global snapshot"
+        );
+        assert_eq!(split.model_count(), 2);
+
+        // Pending card write was cleared by the publish above, so a second publish_again uses again.
+        split.publish_again();
+        let after = split.global_generation();
+        assert!(
+            Arc::ptr_eq(&mid.shared, &after.shared),
+            "subsequent publish_again returns to Generation::again"
+        );
+
+        resume.send(()).expect("refresh waits");
+        assert!(refresh.join().expect("refresh ends"));
+    });
+    assert_eq!(split.model_count(), 2);
+}
