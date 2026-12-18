@@ -26,10 +26,13 @@ use super::{
 use crate::{
     engine::{
         decision::Target,
-        framework::admission::{at_the_in_flight_read, over_bit, Since, CROSSED, UNCOUNTED},
+        framework::admission::{
+            at_the_in_flight_read, over_bit, put_out::Carried, Since, CROSSED, UNCOUNTED,
+        },
         RefusedPlaces,
     },
     stages::cost_terms::CostTerm,
+    tracking::lease::{Lease, Side},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -982,6 +985,242 @@ fn stand_as_skipped_runtime_resolution_does_not_mask_join() {
         !limits_if.needs_unobservable_recheck(),
         "worker with a runtime must register an observer instead of unobservable"
     );
+}
+
+#[test]
+fn restate_rollback_rejudges_racing_pick_and_closes_when_recheck_panics() {
+    // Part A: report drop raises `near` from 1 to 2; racing pick sets no mark;
+    // later rule panics in loop 2; rollback restores queued=1 and must rejudge to close.
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let reported = load_limit(
+        &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+        2.0,
+        Some(&tally),
+    );
+    let in_flight = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None)
+    };
+    let (room_a, start_a) = leaked(vec![reported, in_flight]);
+    let member_a = room_a
+        .admitted
+        .member_of(&room_a.load_limits, 0, (room_a.ids[0], 0))
+        .expect("pool-0 member");
+    let t1 = start_a + Duration::from_secs(1);
+    room_a
+        .admitted
+        .reported(&room_a.loads(&[(0, 1)], t1), &room_a.clock, t1);
+    assert!(room_a.load_limits.open());
+    assert!(!room_a.overloaded(0));
+
+    let t2 = start_a + Duration::from_secs(2);
+    let member_a_in = Arc::clone(&member_a);
+    at_the_in_flight_read(move || {
+        assert!(room_a.pick(1, 0, Part::default()));
+        assert!(
+            !member_a_in.load.rejudge.load(SeqCst),
+            "racing pick against raised near must not set rejudge"
+        );
+        assert_eq!(
+            member_a_in.load.over.load(SeqCst) & over_bit(0, 0),
+            0,
+            "racing pick against raised near must not set overload mark"
+        );
+        panic!("simulated Worker::load panic after racing pick");
+    });
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        room_a
+            .admitted
+            .reported(&room_a.loads(&[(0, 0)], t2), &room_a.clock, t2);
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(member_a.load.restating.load(SeqCst) & 1, 0);
+    assert_ne!(
+        member_a.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "rollback must rejudge restored snapshot and mark rule 0 overloaded at 2/2"
+    );
+    assert_eq!(room_a.load_limits.pools[0].free[0].load(SeqCst), 0);
+    assert!(!room_a.load_limits.open());
+    assert!(room_a.overloaded(0));
+
+    room_a.admitted.unbook(Key::Seed(1), FIRST);
+    assert!(room_a.load_limits.open());
+    assert!(!room_a.overloaded(0));
+
+    // Part B: send lands between send drain and panic in object_stated (no report change);
+    // rollback restores drained sends and must rejudge to mark 6 + 5 >= 10 overloaded.
+    let tally_b = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, Some(&tally_b));
+    let (room_b, start_b) = leaked(vec![tokens]);
+    let member_b = room_b
+        .admitted
+        .member_of(&room_b.load_limits, 0, (room_b.ids[0], 0))
+        .expect("pool-0 member");
+    let at_b = start_b + Duration::from_secs(1);
+    room_b.send(&tally_b, 0, 6, at_b);
+    assert!(room_b.load_limits.open());
+
+    let tally_b_in = Arc::clone(&tally_b);
+    let member_b_in = Arc::clone(&member_b);
+    look::on_the_look_step(move || {
+        room_b.send(&tally_b_in, 0, 5, at_b);
+        assert_eq!(
+            member_b_in.load.over.load(SeqCst) & over_bit(0, 0),
+            0,
+            "send against drained tally must not set overload mark"
+        );
+        panic!("simulated panic between send drain and stated publication");
+    });
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        room_b.admitted.swept(&room_b.clock, at_b);
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(member_b.load.restating.load(SeqCst) & 1, 0);
+    assert_ne!(
+        member_b.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "rollback must rejudge after restoring drained sends with racing send"
+    );
+    assert_eq!(room_b.load_limits.pools[0].free[0].load(SeqCst), 0);
+    assert!(!room_b.load_limits.open());
+    assert!(room_b.overloaded(0));
+
+    // Part C: persistent Worker::load panic also fails rollback's recheck;
+    // admission must stay closed until a clean restate succeeds.
+    let tally_c = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let reported_c = load_limit(
+        &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+        2.0,
+        Some(&tally_c),
+    );
+    let in_flight_c = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None)
+    };
+    let (room_c, start_c) = leaked(vec![reported_c, in_flight_c]);
+    let member_c = room_c
+        .admitted
+        .member_of(&room_c.load_limits, 0, (room_c.ids[0], 0))
+        .expect("pool-0 member");
+    let c1 = start_c + Duration::from_secs(1);
+    room_c
+        .admitted
+        .reported(&room_c.loads(&[(0, 1)], c1), &room_c.clock, c1);
+    assert!(room_c.load_limits.open());
+
+    let c2 = start_c + Duration::from_secs(2);
+    at_the_in_flight_read(move || {
+        assert!(room_c.pick(1, 0, Part::default()));
+        at_the_in_flight_read(|| panic!("persistent Worker::load panic during rollback recheck"));
+        panic!("simulated Worker::load panic in loop 2");
+    });
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        room_c
+            .admitted
+            .reported(&room_c.loads(&[(0, 0)], c2), &room_c.clock, c2);
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(member_c.load.restating.load(SeqCst) & 1, 0);
+    assert_eq!(
+        room_c.load_limits.pools[0].free[0].load(SeqCst),
+        0,
+        "failed rollback recheck must not leave worker room open"
+    );
+    assert!(
+        !room_c.load_limits.open(),
+        "failed rollback recheck must keep admission closed"
+    );
+    assert!(room_c.overloaded(0));
+
+    // Once Worker::load stops panicking and load drops, a clean restate reopens.
+    room_c.admitted.unbook(Key::Seed(1), FIRST);
+    room_c
+        .admitted
+        .swept(&room_c.clock, start_c + Duration::from_secs(3));
+    assert!(room_c.load_limits.open());
+    assert!(!room_c.overloaded(0));
+}
+
+#[test]
+fn restate_rollback_keeps_prior_parts_and_before_end_without_double_counting() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, Some(&tally));
+    let in_flight = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None)
+    };
+    let room: &'static Room = Box::leak(Box::new(room_holding(
+        look::putting_out(),
+        |_| vec![tokens, in_flight],
+        1,
+    )));
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let at = start + Duration::from_secs(1);
+
+    // Request 1 (6 tokens) is listed in a preemptible band, dispatched, and stated.
+    let victim = Part {
+        tokens: 6,
+        uncached: 0,
+    };
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    assert!(room.pick(1, 0, victim));
+    let listed = room
+        .admitted
+        .list_placed(
+            &room.load_limits,
+            (victim, FIRST, -50),
+            &target,
+            Carried::default(),
+        )
+        .expect("preemptible band is listed");
+    let lease = Lease {
+        issued_micros: room.clock.micros(at),
+        tokens: 6,
+        ..Lease::default()
+    };
+    tally.dispatched(&lease, &target, Side::Single, 0, || true);
+    assert!(room
+        .admitted
+        .sent_booked(Key::Seed(1), FIRST, (room.ids[0], 0), (victim, None)));
+    room.load_limits
+        .sent_listed(&listed, Side::Single, Some((6, 0)));
+    room.admitted.swept(&room.clock, at);
+    assert_eq!(room.first().0, 6.0);
+    assert!(!room.overloaded(0));
+
+    // Request 2 (4 tokens) fills the worker to 10/10 and marks rule 0 overloaded.
+    room.send(&tally, 0, 4, at);
+    assert_eq!(room.first().0, 10.0);
+    assert!(room.overloaded(0));
+
+    // Next restate stages 10 tokens in loop 1 then panics in loop 2; rollback restores on=4.
+    at_the_in_flight_read(|| panic!("simulated Worker::load panic after loop 1"));
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        room.admitted.swept(&room.clock, at);
+    }));
+    assert!(unwound.is_err());
+
+    let usage = room.first().0;
+    let evicted = room.load_limits.put_out(0, None);
+    assert_eq!(
+        (usage, evicted),
+        (10.0, Some(-50)),
+        "rolled-back restate must keep prior member.parts (usage 10, not 14) and before_end (evicting 6 leaves 4 <= 5)"
+    );
+
+    // Follow-up clean restate drains restored sends and keeps usage accurate.
+    let list = room
+        .load_limits
+        .put_out_list()
+        .expect("preemption list exists");
+    assert!(list.let_go(&listed));
+    room.admitted.swept(&room.clock, at);
+    assert_eq!(room.first().0, 10.0);
 }
 
 #[test]

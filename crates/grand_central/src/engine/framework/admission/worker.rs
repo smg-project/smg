@@ -1,6 +1,7 @@
 //! Each membership tracks its own load, overload marks and remaining room.
 
 use std::{
+    panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
             fence, AtomicI64, AtomicU32, AtomicU64,
@@ -21,6 +22,7 @@ use super::{
 };
 use crate::{
     engine::{
+        framework::release,
         records::{DecisionClock, WorkerVerdict},
         refused_places::RefusedSet,
         view::{Role, WorkerId},
@@ -814,6 +816,32 @@ impl Since {
     #[inline(never)]
     pub(super) fn rejudged(&self) -> bool {
         self.stabilize(true)
+    }
+
+    /// Rechecks marks on unwind; if that check panics, closes send-reading rules on this pool.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn recheck_unwind(&self, notify_resized: bool) {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+            let _ = self.stabilize(notify_resized);
+        })) {
+            release(payload);
+            let every = self.load_limits.hold.entries.every_level();
+            let marks = self
+                .load_limits
+                .rules
+                .iter()
+                .enumerate()
+                .filter(|(_, rule)| rule.pool == self.pool && rule.reads_sends())
+                .fold(0, |bits, (at, _)| bits | (every * over_bit(at, 0)));
+            if marks != 0 {
+                let was = self.load.over.fetch_or(marks, SeqCst);
+                self.load_limits.moved(self.pool, was, was | marks);
+                if self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0 {
+                    self.load_limits.close(self.pool);
+                }
+            }
+        }
     }
 
     /// Rechecks an unobservable `sent.in_flight` member (no `WorkerRuntime`
