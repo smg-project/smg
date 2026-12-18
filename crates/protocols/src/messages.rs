@@ -2590,17 +2590,28 @@ impl ListModelsResponse {
         query: &ListModelsQuery,
     ) -> Result<Self, String> {
         let mut seen = HashSet::new();
-        let entries: Vec<ModelInfo> = cards
+        let unique: Vec<ModelCard> = cards
             .into_iter()
             .filter(|card| seen.insert(card.id.clone()))
-            .filter(|_| {
-                query
-                    .lifecycle
-                    .as_deref()
-                    .is_none_or(|stage| stage == "active")
-            })
-            .map(|card| ModelInfo::from_model_card(&card))
             .collect();
+        Self::from_unique_model_cards(&unique, query)
+    }
+
+    /// Page an already-deduplicated slice of [`ModelCard`]s without cloning
+    /// cards or projecting entries outside the requested page.
+    pub fn from_unique_model_cards(
+        cards: &[ModelCard],
+        query: &ListModelsQuery,
+    ) -> Result<Self, String> {
+        let entries: &[ModelCard] = if query
+            .lifecycle
+            .as_deref()
+            .is_none_or(|stage| stage == "active")
+        {
+            cards
+        } else {
+            &[]
+        };
         let position = |field: &str, id: &str| {
             entries
                 .iter()
@@ -2624,7 +2635,10 @@ impl ListModelsResponse {
                 (0, end, end < entries.len())
             }
         };
-        let data: Vec<ModelInfo> = entries.into_iter().skip(start).take(end - start).collect();
+        let data: Vec<ModelInfo> = entries[start..end]
+            .iter()
+            .map(ModelInfo::from_model_card)
+            .collect();
         Ok(Self {
             first_id: data.first().map(|m| m.id.clone()),
             last_id: data.last().map(|m| m.id.clone()),

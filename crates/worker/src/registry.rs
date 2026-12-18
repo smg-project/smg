@@ -105,7 +105,8 @@ pub struct WorkerDescriptor {
 /// A superseded value can fall during a registry write. Its destructor
 /// must take no registry lock and call nothing of the registry.
 pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
-    /// Build the value under the model index or fleet publication guard.
+    /// Build a per-model value under its model index guard (and the fleet value
+    /// when [`Self::of_fleet`] is not overridden).
     /// Only the worker crate's routing projection reads members here.
     /// Take no lock and call nothing of the registry.
     fn of(members: Arc<[Arc<dyn Worker>]>) -> Self;
@@ -260,8 +261,11 @@ pub struct WorkerRegistry<G> {
     /// batch holds back from it ([`Self::model_count`]): raised as such a
     /// worker enters, set with each published fleet.
     fleet_models: AtomicUsize,
-    /// Set while a batch holds back a worker that edits the HTTP body
-    /// ([`Self::fleet_and_held_back_body_edit`]).
+    /// Set while a write has made something routable through the model or
+    /// alias index that the published fleet does not show yet: a body-editing
+    /// regular HTTP worker a batch holds back, any regular HTTP worker
+    /// entering outside a batch or by replacement, and each new alias.
+    /// `publish_global` clears it ([`Self::fleet_and_held_back_body_edit`]).
     unpublished_body_edit: AtomicBool,
 
     /// The worker map and its published list advance in one writer order.
@@ -1072,10 +1076,12 @@ impl<G: Generation> WorkerRegistry<G> {
         self.fleet_models.load(Ordering::Relaxed)
     }
 
-    /// The published fleet, and whether a batch holds back from it a
-    /// regular HTTP worker, which the index may route to already, that
-    /// edits the body it is sent. The flag is read first: a publication
-    /// swaps in the fleet showing that worker before it clears the flag.
+    /// The published fleet, and whether a write has made a regular HTTP worker
+    /// or model alias routable through the live indexes before the next fleet
+    /// publication shows it (a held-back body-editing worker in a batch, an
+    /// entering regular HTTP worker outside a batch or on replacement, or a
+    /// new alias). The flag is read first: a publication swaps in the fleet
+    /// before clearing the flag.
     pub fn fleet_and_held_back_body_edit(&self) -> (Arc<G>, bool) {
         let held_back = self.unpublished_body_edit.load(Ordering::SeqCst);
         #[cfg(test)]
@@ -1811,6 +1817,7 @@ impl<G: Generation> WorkerRegistry<G> {
         // For models that stayed the same, update the worker reference in the index
         for kept_model in old_models.intersection(&new_models) {
             self.add_worker_to_model_index(kept_model, new_worker.clone(), entered_origin);
+            self.drop_alias_shadowed_by_model(&mut update, kept_model);
         }
 
         // Update aliases after canonical indexes so alias removal can inspect
@@ -1823,7 +1830,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 self.add_model_alias(&mut update, &alias, &model.id);
             }
         }
-        self.membership_changed(update, None, left.is_some());
+        self.membership_changed(update, left.is_some());
 
         self.warn_on_sampling_defaults_divergence_for_worker(&new_worker);
 
@@ -2518,7 +2525,7 @@ impl<G: Generation> WorkerRegistry<G> {
             for (alias, canonical_id) in self.aliases_left_by(&worker, &emptied) {
                 self.remove_model_alias_if_unused(&mut update, &alias, &canonical_id);
             }
-            self.membership_changed(update, None, false);
+            self.membership_changed(update, false);
 
             if let Some(mut type_workers) = self.type_workers.get_mut(worker.worker_type()) {
                 type_workers.retain(|id| id != worker_id);
@@ -2795,7 +2802,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 self.add_model_alias(&mut update, &alias, &model.id);
             }
         }
-        self.membership_changed(update, None, left.is_some());
+        self.membership_changed(update, left.is_some());
         self.warn_on_sampling_defaults_divergence_for_worker(&worker);
 
         // Update type index (clone needed for DashMap key ownership)
@@ -2868,11 +2875,11 @@ impl<G: Generation> WorkerRegistry<G> {
     /// Group synchronous writes on this thread, so a pass that adds or
     /// removes several workers builds the fleet once. The batch ends before
     /// the caller can yield. Its new aliases wait for that fleet too. Until
-    /// then, what a held-back worker adds to [`Self::model_count`] and
-    /// [`Self::fleet_and_held_back_body_edit`] is counted when it enters,
-    /// as the index may route to it. A replacement, whose retired handle
-    /// shares the entering one's runtime, or a competing writer publishes
-    /// the changes so far.
+    /// publication, [`Self::model_count`] includes held-back models and
+    /// [`Self::fleet_and_held_back_body_edit`] reports held-back body edits,
+    /// non-batched or replacement HTTP entries, and replayed aliases before
+    /// they publish. A replacement, whose retired handle shares the entering
+    /// one's runtime, or a competing writer publishes the changes so far.
     pub fn batch_membership<T>(&self, count: usize, write: impl FnOnce() -> T) -> T {
         let _batch = if count > 1 {
             let mut update = self.global_routing_update.lock();
@@ -2897,17 +2904,10 @@ impl<G: Generation> WorkerRegistry<G> {
         }
     }
 
-    fn membership_changed(
-        &self,
-        mut update: MutexGuard<'_, FleetUpdate>,
-        entering: Option<&dyn Worker>,
-        replaced: bool,
-    ) {
+    fn membership_changed(&self, mut update: MutexGuard<'_, FleetUpdate>, replaced: bool) {
         update.changed = true;
         if replaced || !update.batching_here() {
             self.publish_global(update);
-        } else if let Some(worker) = entering {
-            self.note_entering(&mut update, worker, false);
         }
     }
 
@@ -2923,6 +2923,12 @@ impl<G: Generation> WorkerRegistry<G> {
         let aliases: Vec<(String, Arc<str>)> = self
             .model_alias_index
             .iter()
+            .filter(|entry| {
+                let alias = entry.key().as_str();
+                alias != UNKNOWN_MODEL_ID
+                    && !self.model_index.contains_key(alias)
+                    && self.model_index.contains_key(entry.value().as_ref())
+            })
             .map(|entry| (entry.key().clone(), Arc::clone(entry.value())))
             .collect();
         update.shown = models_shown_by(&members);

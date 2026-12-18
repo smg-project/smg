@@ -264,7 +264,7 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
                     threads.spawn(|| {
                         let update = registry.global_routing_update.lock();
                         registry.workers.remove(&ids[0]);
-                        registry.membership_changed(update, None, false);
+                        registry.membership_changed(update, false);
                     });
                 });
                 registry.remove(&ids[1]).expect("removed");
@@ -834,7 +834,7 @@ fn a_batch_publishes_served_cards_and_evicts_shadowed_held_aliases() {
     assert_eq!(registry.fleet_builds() - before, 1);
     assert!(registry.resolve_model_alias("x").is_none());
     let fleet = registry.global_generation();
-    let served = fleet.served_cards();
+    let served = fleet.served_cards().expect("fleet served cards");
     let ids: Vec<&str> = served.listed().iter().map(|c| c.id.as_str()).collect();
     assert_eq!(ids, ["m", "n", "n-alias"]);
     assert_eq!(served.card("n-alias").map(|c| c.id.as_str()), Some("n"));
@@ -843,6 +843,69 @@ fn a_batch_publishes_served_cards_and_evicts_shadowed_held_aliases() {
         .model_generation("n")
         .expect("model generation")
         .served_cards()
-        .listed()
-        .is_empty());
+        .is_none());
+}
+
+#[test]
+fn a_batch_replaying_a_replacements_alias_publishes_and_raises_body_edit_until_publish() {
+    use std::cell::RefCell;
+
+    use crate::test_support::worker_with_model_aliases;
+
+    #[derive(Debug)]
+    struct Observed(RoutingSnapshot);
+
+    type BodyEditObserver = (Arc<WorkerRegistry<Observed>>, Vec<bool>);
+
+    thread_local! {
+        static OBSERVE: RefCell<Option<BodyEditObserver>> = const { RefCell::new(None) };
+    }
+
+    impl Generation for Observed {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            Self(RoutingSnapshot::of(members))
+        }
+
+        fn of_fleet(members: Arc<[Arc<dyn Worker>]>, aliases: &[(String, Arc<str>)]) -> Self {
+            OBSERVE.with(|slot| {
+                if let Some((registry, seen)) = slot.borrow_mut().as_mut() {
+                    seen.push(registry.fleet_and_held_back_body_edit().1);
+                }
+            });
+            Self(RoutingSnapshot::of_fleet(members, aliases))
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            self.0.members()
+        }
+    }
+
+    let registry = Arc::new(WorkerRegistry::<Observed>::new());
+    let id = registry
+        .register(ready_worker("http://m:8000", "m"))
+        .expect("register m");
+    OBSERVE.with(|slot| {
+        *slot.borrow_mut() = Some((Arc::clone(&registry), Vec::new()));
+    });
+    let before = registry.fleet_builds();
+    registry.batch_membership(2, || {
+        assert!(registry.replace(
+            &id,
+            worker_with_model_aliases("http://m:8000", "m", &["a"], WorkerType::Regular),
+        ));
+    });
+    let seen = OBSERVE.with(|slot| slot.borrow_mut().take().expect("observer").1);
+    assert_eq!(registry.fleet_builds() - before, 2);
+    assert_eq!(seen, [true, true]);
+    assert_eq!(
+        registry
+            .global_generation()
+            .0
+            .served_cards()
+            .expect("fleet served cards")
+            .card("a")
+            .map(|c| c.id.as_str()),
+        Some("m")
+    );
+    assert!(!registry.fleet_and_held_back_body_edit().1);
 }

@@ -6,8 +6,6 @@
 //! registration cards with `include_external=true` requires a recognized gateway key. This
 //! option makes no upstream request, adds no external aliases and affects only the list.
 
-use std::collections::HashSet;
-
 use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -15,26 +13,20 @@ use axum::{
 };
 use futures::future::select_all;
 use openai_protocol::{
-    messages,
-    model_card::ModelCard,
-    models::{ListModelsResponse, ModelObject},
-    worker::ProviderType,
+    messages, model_card::ModelCard, models::ListModelsResponse, worker::ProviderType,
 };
 use serde::Deserialize;
 use serde_json::Value;
 use smg_external_router::{known, ExternalRouterSpec};
-use smg_worker::{identity::endpoint::Endpoint, registry::ServedCards};
+use smg_worker::identity::endpoint::Endpoint;
 use tracing::{debug, warn};
 
 use crate::{
     app_context::AppContext,
     middleware::{into_messages_envelope, AuthConfig},
     routers::{
-        common::{
-            header_utils::apply_provider_headers,
-            snapshot::{RoutingPool, WorkerRegistry},
-        },
-        error, provider_support,
+        common::{header_utils::apply_provider_headers, snapshot::WorkerRegistry},
+        error,
     },
 };
 
@@ -63,38 +55,36 @@ impl ModelShape {
         }
     }
 
-    /// Page Anthropic results locally, returning a Messages 400 for an unknown cursor.
-    /// OpenAI clients get the whole inventory.
+    /// Page an already-unique slice of cards without cloning cards or building
+    /// entries outside the requested page. OpenAI clients get the whole inventory.
     async fn list(
         self,
-        cards: impl IntoIterator<Item = ModelCard>,
+        cards: &[ModelCard],
         page: &messages::ListModelsQuery,
         request_id: String,
     ) -> Response {
         match self {
-            Self::OpenAi => Json(ListModelsResponse::from_model_cards(cards)).into_response(),
-            Self::Anthropic => match messages::ListModelsResponse::from_model_cards(cards, page) {
-                Ok(list) => Json(list).into_response(),
-                Err(why) => {
-                    self.error(
-                        error::bad_request("invalid_query_parameter", why),
-                        request_id,
-                    )
-                    .await
+            Self::OpenAi => {
+                Json(ListModelsResponse::from_unique_model_cards(cards)).into_response()
+            }
+            Self::Anthropic => {
+                match messages::ListModelsResponse::from_unique_model_cards(cards, page) {
+                    Ok(list) => Json(list).into_response(),
+                    Err(why) => {
+                        self.error(
+                            error::bad_request("invalid_query_parameter", why),
+                            request_id,
+                        )
+                        .await
+                    }
                 }
-            },
+            }
         }
     }
 
     fn single(self, card: &ModelCard) -> Response {
         match self {
-            Self::OpenAi => Json(ModelObject {
-                id: card.id.clone(),
-                object: "model".to_owned(),
-                created: 0,
-                owned_by: card.owned_by().to_owned(),
-            })
-            .into_response(),
+            Self::OpenAi => Json(card.to_model_object()).into_response(),
             Self::Anthropic => Json(messages::ModelInfo::from_model_card(card)).into_response(),
         }
     }
@@ -197,13 +187,11 @@ pub(crate) async fn list_models_with(
         if fleet.is_empty() {
             return shape.no_models(request_id).await;
         }
-        return shape
-            .list(
-                registered_inventory_cards(fleet.routing().served_cards()),
-                &page,
-                request_id,
-            )
-            .await;
+        let cards = fleet
+            .routing()
+            .served_cards()
+            .map_or(&[][..], |served| served.inventory());
+        return shape.list(cards, &page, request_id).await;
     }
 
     // Keep gateway keys, including tenant keys, out of upstream requests.
@@ -222,7 +210,7 @@ pub(crate) async fn list_models_with(
         match fetch_upstream_models(registry, client, token, shape.router(), asked).await {
             Some(UpstreamModels::Page(list)) => return Json(list).into_response(),
             Some(UpstreamModels::Cards(cards)) => {
-                return shape.list(cards, &page, request_id).await
+                return shape.list(&cards, &page, request_id).await
             }
             None => {}
         }
@@ -251,7 +239,11 @@ pub(crate) async fn retrieve_model_with(
 ) -> Response {
     let fleet = registry.global_generation();
     let shape = ModelShape::from_headers(headers);
-    match fleet.routing().served_cards().card(model_id) {
+    match fleet
+        .routing()
+        .served_cards()
+        .and_then(|served| served.card(model_id))
+    {
         Some(card) => shape.single(card),
         None => shape.not_found(model_id, request_id).await,
     }
@@ -274,18 +266,6 @@ fn external_inventory_requested(query: Option<&str>) -> Result<bool, String> {
         });
     }
     Ok(include.unwrap_or(false))
-}
-
-/// Merge published self-hosted cards and aliases with external registration cards.
-/// Local cards and aliases win id collisions because they precede external cards
-/// before the stable sort and deduplication.
-fn registered_inventory_cards(served: &ServedCards) -> Vec<ModelCard> {
-    let mut cards = Vec::with_capacity(served.listed().len() + served.external().len());
-    cards.extend_from_slice(served.listed());
-    cards.extend_from_slice(served.external());
-    cards.sort_by(|a, b| a.id.cmp(&b.id));
-    cards.dedup_by(|a, b| a.id == b.id);
-    cards
 }
 
 /// Accept `Bearer` case-insensitively per RFC 7235, falling back to Anthropic's `x-api-key`.
@@ -322,17 +302,21 @@ async fn registry_models_response(
     request_id: String,
 ) -> Response {
     let fleet = registry.global_generation();
-    let cards = fleet.routing().served_cards().listed();
+    let cards = fleet
+        .routing()
+        .served_cards()
+        .map_or(&[][..], |served| served.listed());
     if cards.is_empty() {
         shape.no_models(request_id).await
     } else {
-        shape.list(cards.iter().cloned(), page, request_id).await
+        shape.list(cards, page, request_id).await
     }
 }
 
 /// Try healthy external upstreams concurrently, restricted to providers the caller's `router`
-/// accepts. Use `provider_of` as in admission. Pass the requested page for Messages clients
-/// and `None` for OpenAI. Return the first successful inventory or `None` if all fail.
+/// accepts, using the worker crate's reached-provider grouping. Pass the requested page for
+/// Messages clients and `None` for OpenAI. Return the first successful inventory or `None`
+/// if all fail.
 async fn fetch_upstream_models(
     registry: &WorkerRegistry,
     client: &reqwest::Client,
@@ -340,17 +324,13 @@ async fn fetch_upstream_models(
     router: ExternalRouterSpec,
     page: Option<&messages::ListModelsQuery>,
 ) -> Option<UpstreamModels> {
-    let unique_urls: Vec<_> = registry
-        .global_generation()
-        .pool(RoutingPool::External)
-        .iter()
-        .filter(|w| {
-            w.is_healthy()
-                && router.takes(provider_support::provider_of(&w.metadata().spec).as_ref())
-        })
-        .map(|w| w.url().to_string())
-        .collect::<HashSet<_>>()
+    let fleet = registry.global_generation();
+    let unique_urls: Vec<String> = fleet
+        .routing()
+        .served_cards()
         .into_iter()
+        .flat_map(|served| served.healthy_external_urls(|provider| router.takes(provider)))
+        .map(str::to_owned)
         .collect();
 
     if unique_urls.is_empty() {
@@ -467,6 +447,11 @@ fn upstream_models(
     if page.is_some() {
         // A cursor names the same position whichever upstream answered.
         cards.sort_by(|a, b| a.id.cmp(&b.id));
+        cards.dedup_by(|a, b| a.id == b.id);
+    } else {
+        use std::collections::HashSet;
+        let mut seen = HashSet::new();
+        cards.retain(|card| seen.insert(card.id.clone()));
     }
     (!cards.is_empty()).then_some(UpstreamModels::Cards(cards))
 }

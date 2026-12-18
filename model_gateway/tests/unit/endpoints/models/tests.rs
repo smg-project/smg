@@ -1786,3 +1786,305 @@ async fn served_cards_follow_alias_handoff_shadowing_and_replacement() {
     assert_eq!(listed_ids(&with_ext), ["ext", "m"], "{with_ext}");
     assert_eq!(with_ext["data"][0]["owned_by"], "openai", "{with_ext}");
 }
+
+/// An alias declared only by an external worker must not appear in the
+/// self-hosted inventory or retrieval even when a local worker serves the same id.
+#[tokio::test]
+async fn external_only_alias_is_excluded_from_self_hosted_inventory() {
+    let registry = WorkerRegistry::new();
+    let local: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://local.invalid:8000")
+            .worker_type(WorkerType::Regular)
+            .models(vec![ModelCard::new("m")
+                .with_context_length(4_096)
+                .with_alias("m-local")])
+            .health_config(no_health_check())
+            .build(),
+    );
+    registry.register(Arc::clone(&local)).expect("local");
+    registry
+        .register(external_worker(serde_json::json!({
+            "url": "https://api.openai.com",
+            "runtime_type": "external",
+            "models": [{"id": "m", "aliases": ["m-pinned"]}]
+        })))
+        .expect("external");
+
+    let list = json_of(
+        registry_models_response(&registry, ModelShape::OpenAi, &Default::default(), rid()).await,
+    )
+    .await;
+    assert_eq!(listed_ids(&list), ["m", "m-local"], "{list}");
+    assert_eq!(
+        retrieve_model_with(&registry, &HeaderMap::new(), "m-pinned", rid())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        retrieve_model_with(&registry, &HeaderMap::new(), "m-local", rid())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    // Refreshing the local worker without aliases preserves its self-hosted alias claim
+    // while continuing to exclude the external-only alias.
+    assert!(registry.refresh_models(
+        &local,
+        vec![ModelCard::new("m").with_context_length(16_384)],
+    ));
+    let refreshed = json_of(
+        registry_models_response(&registry, ModelShape::OpenAi, &Default::default(), rid()).await,
+    )
+    .await;
+    assert_eq!(listed_ids(&refreshed), ["m", "m-local"], "{refreshed}");
+    assert_eq!(
+        retrieve_model_with(&registry, &HeaderMap::new(), "m-pinned", rid())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// Replacing an external worker whose refreshed cards already included an id
+/// evicts any colliding local alias instead of publishing it as self-hosted.
+#[tokio::test]
+async fn replacing_refreshed_external_worker_evicts_shadowed_local_alias() {
+    let registry = WorkerRegistry::new();
+    register_worker(
+        &registry,
+        "http://local.invalid:8000",
+        vec![ModelCard::new("m").with_alias("x")],
+    );
+    let ext = external_worker(serde_json::json!({
+        "url": "https://api.openai.com",
+        "runtime_type": "external"
+    }));
+    let ext_id = registry.register(Arc::clone(&ext)).expect("external");
+    assert!(registry.refresh_models(&ext, vec![ModelCard::new("x")]));
+
+    assert!(registry.replace(
+        &ext_id,
+        external_worker(serde_json::json!({
+            "url": "https://api.openai.com",
+            "runtime_type": "external",
+            "models": [{"id": "x"}]
+        })),
+    ));
+
+    assert!(registry.resolve_model_alias("x").is_none());
+    assert_eq!(
+        retrieve_model_with(&registry, &HeaderMap::new(), "x", rid())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let self_only = json_of(
+        registry_models_response(&registry, ModelShape::OpenAi, &Default::default(), rid()).await,
+    )
+    .await;
+    assert_eq!(listed_ids(&self_only), ["m"], "{self_only}");
+
+    let auth = AuthConfig::with_tenant_keys(Some("gateway".into()), &[]);
+    let mut headers = HeaderMap::new();
+    headers.insert(header::AUTHORIZATION, "Bearer gateway".parse().unwrap());
+    let with_ext = json_of(
+        list_models_with(
+            &registry,
+            &http_client(),
+            &auth,
+            &headers,
+            Some("include_external=true"),
+            rid(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(listed_ids(&with_ext), ["m", "x"], "{with_ext}");
+    assert_eq!(with_ext["data"][1]["owned_by"], "openai", "{with_ext}");
+
+    // Removing the external worker must not resurrect the evicted alias.
+    registry.remove(&ext_id).expect("remove external");
+    assert_eq!(
+        retrieve_model_with(&registry, &HeaderMap::new(), "x", rid())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// A refresh-only self-hosted card cannot shadow an active registered alias:
+/// retrieval and listing follow the registered canonical-id and alias precedence.
+#[tokio::test]
+async fn refreshed_self_hosted_card_does_not_shadow_active_registered_alias() {
+    let registry = WorkerRegistry::new();
+    let local: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://local.invalid:8000")
+            .worker_type(WorkerType::Regular)
+            .models(vec![ModelCard::new("m")
+                .with_context_length(4_096)
+                .with_alias("x")])
+            .health_config(no_health_check())
+            .build(),
+    );
+    registry.register(Arc::clone(&local)).expect("local");
+
+    assert!(registry.refresh_models(
+        &local,
+        vec![
+            ModelCard::new("m").with_context_length(4_096),
+            ModelCard::new("x").with_context_length(8_192),
+        ],
+    ));
+    assert_eq!(registry.resolve_model_alias("x").as_deref(), Some("m"));
+
+    let mut anthropic = HeaderMap::new();
+    anthropic.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+    let got = json_of(retrieve_model_with(&registry, &anthropic, "x", rid()).await).await;
+    assert_eq!(got["id"], "m", "{got}");
+    assert_eq!(got["max_tokens"], 4_096, "{got}");
+
+    let list = json_of(
+        registry_models_response(&registry, ModelShape::Anthropic, &Default::default(), rid())
+            .await,
+    )
+    .await;
+    assert_eq!(listed_ids(&list), ["m", "x"], "{list}");
+    assert_eq!(list["data"][1]["max_tokens"], 4_096, "{list}");
+
+    // Refreshing away the canonical card while leaving only the refresh-only
+    // name still matches routing (alias resolves to absent `m` -> 404).
+    assert!(registry.refresh_models(&local, vec![ModelCard::new("x").with_context_length(8_192)],));
+    assert_eq!(
+        retrieve_model_with(&registry, &anthropic, "x", rid())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// BYOK discovery reads zero metadata from opposite-family external workers and
+/// skips external workers that are not Ready.
+#[tokio::test]
+async fn byok_discovery_skips_opposite_family_and_unhealthy_external_workers() {
+    use smg_worker::worker::WorkerStatus;
+
+    use crate::routers::common::snapshot::test_support::counted;
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let registry = WorkerRegistry::new();
+    registry.batch_membership(513, || {
+        register_worker(
+            &registry,
+            "http://local.invalid:8000",
+            vec![ModelCard::new("m")],
+        );
+        for index in 0..512 {
+            let mut spec = WorkerSpec::new(format!("https://anthropic-{index}.invalid"));
+            spec.runtime_type = RuntimeType::External;
+            spec.provider = Some(ProviderType::Anthropic);
+            let worker = BasicWorkerBuilder::from_spec(spec)
+                .health_config(no_health_check())
+                .build();
+            registry
+                .register(counted(worker, Arc::clone(&reads)))
+                .expect("register anthropic external");
+        }
+    });
+
+    reads.store(0, Ordering::SeqCst);
+    let mut openai_byok = HeaderMap::new();
+    openai_byok.insert(header::AUTHORIZATION, "Bearer caller-key".parse().unwrap());
+    let resp = list_models_with(
+        &registry,
+        &http_client(),
+        &AuthConfig::with_tenant_keys(None, &[]),
+        &openai_byok,
+        None,
+        rid(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        0,
+        "OpenAI BYOK must not inspect Anthropic external workers"
+    );
+
+    // Symmetrically, an Anthropic BYOK request inspects zero OpenAI external workers.
+    let openai_reads = Arc::new(AtomicUsize::new(0));
+    let openai_only = WorkerRegistry::new();
+    openai_only.batch_membership(65, || {
+        register_worker(
+            &openai_only,
+            "http://local.invalid:8000",
+            vec![ModelCard::new("m")],
+        );
+        for index in 0..64 {
+            let mut spec = WorkerSpec::new(format!("https://openai-{index}.invalid"));
+            spec.runtime_type = RuntimeType::External;
+            spec.provider = Some(ProviderType::OpenAI);
+            let worker = BasicWorkerBuilder::from_spec(spec)
+                .health_config(no_health_check())
+                .build();
+            openai_only
+                .register(counted(worker, Arc::clone(&openai_reads)))
+                .expect("register openai external");
+        }
+    });
+    openai_reads.store(0, Ordering::SeqCst);
+    let mut anthropic_byok = HeaderMap::new();
+    anthropic_byok.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+    anthropic_byok.insert("x-api-key", HeaderValue::from_static("caller-key"));
+    let resp = list_models_with(
+        &openai_only,
+        &http_client(),
+        &AuthConfig::with_tenant_keys(None, &[]),
+        &anthropic_byok,
+        None,
+        rid(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        openai_reads.load(Ordering::SeqCst),
+        0,
+        "Anthropic BYOK must not inspect OpenAI external workers"
+    );
+
+    // An unhealthy same-family external worker is skipped live after transition_status.
+    let (upstream_url, seen) = recording_provider("open").await;
+    let healthy_reg = WorkerRegistry::new();
+    register_worker(
+        &healthy_reg,
+        "http://local.invalid:8000",
+        vec![ModelCard::new("local-only")],
+    );
+    let ext_id = healthy_reg
+        .register(external_worker(serde_json::json!({
+            "url": upstream_url,
+            "runtime_type": "external",
+            "provider": "openai"
+        })))
+        .expect("register openai external");
+    healthy_reg.transition_status(&ext_id, WorkerStatus::NotReady);
+
+    let fallback = json_of(
+        list_models_with(
+            &healthy_reg,
+            &http_client(),
+            &AuthConfig::with_tenant_keys(None, &[]),
+            &openai_byok,
+            None,
+            rid(),
+        )
+        .await,
+    )
+    .await;
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "unhealthy upstream was contacted"
+    );
+    assert_eq!(listed_ids(&fallback), ["local-only"], "{fallback}");
+}
