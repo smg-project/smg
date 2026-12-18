@@ -1634,17 +1634,22 @@ impl InProcess {
         // the answer is handed on. No address of the answer is taken and
         // no call stands between its making and its hand-over, so it is
         // written once, into the host's room.
-        let _owed = if let Err(Unplaced::Shed {
-            reason, emptied_by, ..
-        }) = placed
-        {
-            Some(Owed {
-                engine: self,
-                reason,
-                name: emptied_by,
-            })
-        } else {
-            None
+        let _owed = match placed {
+            Ok(_) => None,
+            Err(Unplaced::Shed {
+                reason, emptied_by, ..
+            }) => {
+                clear_selection();
+                Some(Owed {
+                    engine: self,
+                    reason,
+                    name: emptied_by,
+                })
+            }
+            Err(_) => {
+                clear_selection();
+                None
+            }
         };
         placed
     }

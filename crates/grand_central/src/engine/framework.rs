@@ -10938,6 +10938,8 @@ impl Engine {
             && self.reads_no_request[at] == standing.reads_no_request[stood]
             && self.orders[at] == standing.orders[stood]
             && self.named_by[at] == standing.named_by[stood]
+            && self.selection_thresholds[at].to_bits()
+                == standing.selection_thresholds[stood].to_bits()
             && self.row_tests[at] == standing.row_tests[stood]
             && self.head_places[at] == standing.head_places[stood]
             && asked(self, at) == asked(standing, stood)

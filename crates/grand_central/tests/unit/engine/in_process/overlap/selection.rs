@@ -217,6 +217,15 @@ fn selection_class_classifies_affinity_profile_past_index_63() {
     };
     let toks = tokens(3_000, 4);
     let hashes = hashed(&toks);
+    let miss_hashes = hashed(&tokens(3_500, 4));
+
+    // `None` token key with empty holders hits `state_miss_inline` (`tree == None`) and must fall
+    // through to the full-profile cold path for profile index 64.
+    let _ = decide_real(&bed, &rows, &pool, None, &miss_hashes, 0, &[]);
+    assert_eq!(
+        take_selection(),
+        Some(SelectionClass::new(B::ExpectedWaitFallback, O::Miss))
+    );
 
     let _ = decide_real(&bed, &rows, &pool, Some(&toks), &hashes, 1, &[]);
     assert_eq!(
@@ -257,6 +266,14 @@ fn selection_class_classifies_affinity_profile_past_index_63() {
         take_selection(),
         None,
         "non-affinity profile at index 64 must not be treated as affinity"
+    );
+    // Also exercise `state_miss_inline` (`None` token key, empty holders) for non-affinity at 64.
+    let _ = decide_real(&bed, &rows, &pool, Some(&toks), &hashes, 5, &[]);
+    let _ = decide_real(&mbed, &mrows, &pool, None, &miss_hashes, 6, &[]);
+    assert_eq!(
+        take_selection(),
+        None,
+        "non-affinity profile at index 64 must clear slot on inline-miss fallback"
     );
 }
 

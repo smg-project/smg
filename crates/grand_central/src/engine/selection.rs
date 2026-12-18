@@ -167,6 +167,12 @@ mod rt {
         LAST_SELECTION.set(0);
     }
 
+    /// Replaces the thread-local selection slot and returns its previous raw value.
+    #[inline(always)]
+    pub(crate) fn swap_selection(code: u16) -> u16 {
+        LAST_SELECTION.replace(code)
+    }
+
     /// Takes the cache-aware branch and outcome left by the last single named-holder decision on
     /// this thread (warm-up, column, host-fed, and pair/encode paths are wired in later parts).
     #[inline]
@@ -332,4 +338,6 @@ mod rt {
 #[cfg(feature = "in-process")]
 pub use rt::take_selection;
 #[cfg(feature = "in-process")]
-pub(crate) use rt::{clear_selection, state_miss_inline, state_named_slow, TableMeta};
+pub(crate) use rt::{
+    clear_selection, state_miss_inline, state_named_slow, swap_selection, TableMeta,
+};

@@ -119,7 +119,7 @@ use super::{
     lease_events,
     prompt_hashes::{HashSeeds, PromptHashes},
     records::{DecisionClock, PoolRecords},
-    selection::clear_selection,
+    selection::{clear_selection, swap_selection},
     sticky_sessions::{shards_for_this_host, SessionTable, SessionVerdict},
     view::{session_of_key, Candidate, FixedFacts, ModelFingerprint, Phase, WireModes, WorkerId},
 };
@@ -915,14 +915,17 @@ impl InProcess {
     /// `None` so the request, registration, removal or apply can continue.
     #[inline]
     fn word_caught<R>(&self, tell: impl FnOnce() -> R) -> Option<R> {
-        match catch_unwind(AssertUnwindSafe(tell)) {
+        let saved = swap_selection(0);
+        let out = match catch_unwind(AssertUnwindSafe(tell)) {
             Ok(answered) => Some(answered),
             Err(payload) => {
                 release(payload);
                 self.held.words.fetch_add(1, Ordering::Relaxed);
                 None
             }
-        }
+        };
+        let _ = swap_selection(saved);
+        out
     }
 
     /// `issuing` represents the lease's generation, including retained stages for older leases
@@ -2233,6 +2236,7 @@ impl Loaded<'_, '_> {
         now: Instant,
         sides: Option<&mut [Option<Shadowed>; 2]>,
     ) -> Result<super::decision::Decision, DecisionRefused> {
+        clear_selection();
         #[cfg(test)]
         let maker = &Handed(maker);
         let own = self;

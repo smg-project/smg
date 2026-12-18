@@ -1064,3 +1064,150 @@ fn a_prompt_is_hashed_where_a_pins_answer_is_recorded() {
     let again = engine.place(&unkeyed).expect("a placement");
     assert_eq!((again.id(), again.overlap), (pin, WHOLE));
 }
+
+/// Nested placements inside `on_decision_issued` keep the outer pick's selection class intact.
+#[test]
+fn nested_placement_at_issue_preserves_outer_selection_class() {
+    use crate::{
+        engine::{
+            take_selection, CacheAwareBranch as B, Picker, SelectionClass, SelectionOutcome as O,
+            TieBand,
+        },
+        stages::Lifecycle,
+        tracking::{EventSet, Lease},
+    };
+
+    thread_local! {
+        static NESTED_AT_ISSUE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    #[derive(Debug)]
+    struct NestedIssuePicker;
+    impl Lifecycle for NestedIssuePicker {
+        fn hears(&self) -> EventSet {
+            EventSet::LEASE
+        }
+
+        fn on_decision_issued(&self, _: &Lease, _: &Decision) {
+            if let Some(run) = NESTED_AT_ISSUE.take() {
+                run();
+            }
+        }
+    }
+    impl Picker for NestedIssuePicker {
+        fn name(&self) -> &'static str {
+            "nested-at-issue"
+        }
+
+        fn pick(
+            &self,
+            _: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            _: &[f32],
+            _: TieBand,
+            out: &mut Targets,
+        ) {
+            if let Some(&at) = kept.first() {
+                let row = &candidates[at as usize];
+                out.push(Target {
+                    id: row.id,
+                    position: at,
+                    dp_rank: row.dp_rank,
+                    pair: None,
+                });
+            }
+        }
+    }
+
+    let mut stages = StageRegistry::builtin();
+    stages
+        .picker("nested-at-issue", || Box::new(NestedIssuePicker))
+        .expect("a free name");
+    let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    document.generation = 1;
+    let rr = PolicySpec::preset("round_robin")
+        .expect("round_robin preset")
+        .profiles
+        .remove("round_robin")
+        .expect("round_robin profile");
+    document.profiles.insert("rr".to_owned(), rr);
+    document
+        .profiles
+        .get_mut("cache_aware")
+        .expect("cache_aware profile")
+        .pick = "nested-at-issue".into();
+    let mut rr_binding = document.bindings[0].clone();
+    rr_binding.matcher.model = "other-model".to_owned();
+    rr_binding.profile = Some("rr".into());
+    document.bindings.insert(0, rr_binding);
+    let spec = AppliedSpec::validate_in(&document, &stages, &[]).expect("spec validates");
+    let (engine, _tree) = lending(spec);
+    let engine = hosted(engine);
+    let members: &'static PublishedList = Box::leak(Box::new(PublishedList::new(pool(4))));
+
+    // Seed a 4-page prompt so subsequent requests hit the lent token tree.
+    let seeded: &'static [u32] = Box::leak((0..64).collect::<Vec<u32>>().into_boxed_slice());
+    let fresh: &'static [u32] =
+        Box::leak((10_000..10_064).collect::<Vec<u32>>().into_boxed_slice());
+    let seeded_entry = Entry::of(seeded);
+    let _ = engine
+        .place(&stating(members, &seeded_entry, None))
+        .expect("seed placement");
+    assert_eq!(
+        take_selection(),
+        Some(SelectionClass::new(B::ExpectedWaitFallback, O::Miss))
+    );
+
+    // Case 1: nested round-robin placement in `on_decision_issued` clears only the inner call.
+    let inner_rr = Cell::new(Some(SelectionClass::new(B::TreeMatch, O::DeepestHolder)));
+    let inner_rr_ref: &'static Cell<Option<SelectionClass>> = Box::leak(Box::new(inner_rr));
+    NESTED_AT_ISSUE.set(Some(Box::new(move || {
+        let req = PlaceRequest::of("other-model", WorkerLists::Single(members.lent()));
+        let _ = engine.place(&req).expect("inner rr placement");
+        inner_rr_ref.set(take_selection());
+    })));
+    let _ = engine
+        .place(&stating(members, &seeded_entry, None))
+        .expect("outer hit with nested rr");
+    assert_eq!(inner_rr_ref.get(), None, "inner rr sees no selection class");
+    assert_eq!(
+        take_selection(),
+        Some(SelectionClass::new(B::TreeMatch, O::DeepestHolder)),
+        "outer cache-aware class must survive nested round-robin at issue"
+    );
+
+    // Case 2: nested cache-aware miss in `on_decision_issued` preserves outer TreeMatch.
+    let inner_ca: &'static Cell<Option<SelectionClass>> = Box::leak(Box::new(Cell::new(None)));
+    NESTED_AT_ISSUE.set(Some(Box::new(move || {
+        let fresh_entry = Entry::of(fresh);
+        let _ = engine
+            .place(&stating(members, &fresh_entry, None))
+            .expect("inner ca miss");
+        inner_ca.set(take_selection());
+    })));
+    let _ = engine
+        .place(&stating(members, &seeded_entry, None))
+        .expect("outer hit with nested ca");
+    assert_eq!(
+        inner_ca.get(),
+        Some(SelectionClass::new(B::ExpectedWaitFallback, O::Miss)),
+        "inner cache-aware placement keeps its own class"
+    );
+    assert_eq!(
+        take_selection(),
+        Some(SelectionClass::new(B::TreeMatch, O::DeepestHolder)),
+        "outer cache-aware class must survive nested cache-aware placement at issue"
+    );
+
+    // Case 3: a failed placement whose picked worker is rejected by `admits` leaves no class.
+    let reject = |_: &dyn Worker| false;
+    assert!(engine
+        .place(&stating(members, &seeded_entry, Some(&reject)))
+        .is_err());
+    assert_eq!(
+        take_selection(),
+        None,
+        "unplaced request rejected by admits must leave no selection class"
+    );
+}

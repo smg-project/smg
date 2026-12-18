@@ -175,6 +175,7 @@ impl InProcess {
         let mut placement = match placed {
             Ok(placement) => placement,
             Err(unplaced) => {
+                clear_selection();
                 self.count_unplaced(&unplaced);
                 return Err(unplaced);
             }
