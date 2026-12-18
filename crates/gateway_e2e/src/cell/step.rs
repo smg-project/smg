@@ -31,6 +31,8 @@ pub enum Step {
     Leave(String),
     /// A process ended and started again on the same ports.
     Restart(String),
+    /// A worker removed, restarted on the same ports, and registered anew.
+    Replace(String),
     /// A process stopped, by name.
     Pause(String),
     /// A stopped process that goes on.
@@ -59,6 +61,7 @@ impl Step {
             Self::Join(_) => "join",
             Self::Leave(_) => "leave",
             Self::Restart(_) => "restart",
+            Self::Replace(_) => "replace",
             Self::Pause(_) => "pause",
             Self::Resume(_) => "resume",
             Self::Kill(_) => "kill",
@@ -94,6 +97,8 @@ struct StepFile {
     #[serde(default, deserialize_with = "key_written")]
     restart: Written<String>,
     #[serde(default, deserialize_with = "key_written")]
+    replace: Written<String>,
+    #[serde(default, deserialize_with = "key_written")]
     pause: Written<String>,
     #[serde(default, deserialize_with = "key_written")]
     resume: Written<String>,
@@ -128,6 +133,7 @@ impl TryFrom<StepFile> for Step {
             join,
             leave,
             restart,
+            replace,
             pause,
             resume,
             kill,
@@ -145,16 +151,17 @@ impl TryFrom<StepFile> for Step {
                 kind(wait, Step::Wait),
                 kind(until, Step::Until),
                 kind(state_load, Step::StateLoad),
+                kind(mark, Step::Mark),
                 kind(join, Step::Join),
                 kind(leave, Step::Leave),
                 kind(restart, Step::Restart),
+                kind(replace, Step::Replace),
+                kind(kill, Step::Kill),
                 kind(spec, Step::Spec),
             ],
             [
-                ("mark", kind(mark, Step::Mark)),
                 ("pause", kind(pause, Step::Pause)),
                 ("resume", kind(resume, Step::Resume)),
-                ("kill", kind(kill, Step::Kill)),
                 ("health", kind(health, Step::Health)),
                 ("reports", kind(reports, Step::Reports)),
                 ("load", kind(load, Step::Load)),
@@ -163,8 +170,8 @@ impl TryFrom<StepFile> for Step {
                 ("together", kind(together, Step::Together)),
             ],
             "a step is one of `send`, `wait`, `until`, `state_load`, `mark`, `join`, `leave`, \
-             `restart`, `pause`, `resume`, `kill`, `health`, `reports`, `spec`, `load`, \
-             `load_rate`, `end_load` and `together`",
+             `restart`, `replace`, `pause`, `resume`, `kill`, `health`, `reports`, `spec`, \
+             `load`, `load_rate`, `end_load` and `together`",
         )
     }
 }

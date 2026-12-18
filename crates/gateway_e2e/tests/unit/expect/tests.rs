@@ -362,6 +362,36 @@ fn answers_in_turn_repeat_one_round_of_workers() {
     assert!(served(&[]).is_empty());
 }
 
+/// `in_turn: false` requires every answer to name a worker and the sequence
+/// to break the turn order.
+#[test]
+fn answers_out_of_turn_must_name_workers_and_break_the_round() {
+    let served = |workers: &[Option<&str>]| {
+        let burst = workers
+            .iter()
+            .map(|worker| answer(200, *worker, 2))
+            .collect();
+        findings_of(
+            &seen_of(burst),
+            "  - answers: { of: burst, status: 200, in_turn: false }",
+        )
+    };
+    let (a, b, c) = (Some("a"), Some("b"), Some("c"));
+    let in_order = vec![
+        "`burst`: the workers served in turn, where the cell expects the turns broken".to_string(),
+    ];
+    assert!(served(&[a, a, b, c]).is_empty());
+    assert!(served(&[a, b, c, a, c, b]).is_empty());
+    assert_eq!(served(&[b, c, a, b, c, a, b]), in_order);
+    assert_eq!(served(&[a, a, a]), in_order);
+    assert_eq!(served(&[a, b]), in_order);
+    assert_eq!(served(&[]), in_order);
+    assert_eq!(
+        served(&[a, None, a]),
+        vec!["`burst`: answer 2 names no worker, so the turn order cannot be read"]
+    );
+}
+
 #[test]
 fn an_entry_of_one_status_holds_its_rules_of_those_answers_alone() {
     // The code, the header and the time hold of the two refusals, not of
@@ -388,6 +418,116 @@ fn an_entry_of_one_status_fails_where_no_answer_carries_it() {
         none,
         ["`burst`: no answer carries status 503, which the entry reads alone"]
     );
+}
+
+#[test]
+fn attempts_catches_a_lost_and_a_duplicate_request_whose_counts_cancel_out() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let mut receipts = Receipts::default();
+    let lost_id = receipts.issue("burst", 0, None, false, None, None);
+    let dup_id = receipts.issue("burst", 1, None, false, None, None);
+    receipts.ingest([
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: String::new(),
+            x_request_id: Some(dup_id.clone()),
+        },
+        Receipt {
+            worker: "b".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 200,
+            request_id: String::new(),
+            x_request_id: Some(dup_id.clone()),
+        },
+    ]);
+    let mut a1 = answer(200, Some("a"), 2);
+    a1.id = lost_id.clone();
+    let mut a2 = answer(200, Some("b"), 2);
+    a2.id = dup_id.clone();
+    let seen = Seen {
+        answers: BTreeMap::from([("burst".to_string(), vec![a1, a2])]),
+        received: BTreeMap::from([("a".to_string(), 1), ("b".to_string(), 1)]),
+        receipts,
+        ..Seen::default()
+    };
+    // Aggregate worker counts look balanced (1 each), yet attempts: 1 catches both.
+    assert!(findings_of(
+        &seen,
+        "  - answers: { of: burst, status: 200 }\n  - received: { a: 1, b: 1 }"
+    )
+    .is_empty());
+    let caught = findings_of(
+        &seen,
+        "  - answers: { of: burst, status: 200, attempts: 1 }",
+    );
+    assert_eq!(caught.len(), 1, "{caught:?}");
+    assert!(
+        caught[0].contains("2 of 2 answers did not reach a worker 1 time(s)")
+            && caught[0].contains(&lost_id),
+        "{caught:?}"
+    );
+}
+
+#[test]
+fn shared_echoed_id_does_not_merge_receipts_or_pass_attempts() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let mut receipts = Receipts::default();
+    let id_a = receipts.issue("burst", 0, None, false, None, None);
+    let id_b = receipts.issue("burst", 1, None, false, None, None);
+    // Simulates `--request-id-headers x-correlation-id` with `x-correlation-id: shared`:
+    // gateway echoes `shared` on both answers while forwarding each harness `x-request-id`.
+    receipts.rebind("burst", 0, "shared");
+    receipts.rebind("burst", 1, "shared");
+    receipts.ingest([
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: String::new(),
+            x_request_id: Some(id_a),
+        },
+        Receipt {
+            worker: "b".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 200,
+            request_id: String::new(),
+            x_request_id: Some(id_b),
+        },
+    ]);
+
+    let mut a1 = answer(200, Some("a"), 2);
+    a1.id = receipts.sent[0].id.clone();
+    let mut a2 = answer(200, Some("b"), 2);
+    a2.id = receipts.sent[1].id.clone();
+    let seen = Seen {
+        answers: BTreeMap::from([("burst".to_string(), vec![a1, a2])]),
+        received: BTreeMap::from([("a".to_string(), 1), ("b".to_string(), 1)]),
+        receipts,
+        ..Seen::default()
+    };
+
+    for want in [2, 1, 0] {
+        let caught = findings_of(
+            &seen,
+            &format!("  - answers: {{ of: burst, status: 200, attempts: {want} }}"),
+        );
+        assert_eq!(caught.len(), 1, "attempts={want}: {caught:?}");
+        assert!(
+            caught[0].contains("ambiguous") && caught[0].contains("shared"),
+            "attempts={want}: {caught:?}"
+        );
+    }
+    assert_ne!(seen.receipts.sent[0].id, seen.receipts.sent[1].id);
+    assert_eq!(seen.receipts.attempts(&seen.receipts.sent[0].id), 1);
+    assert_eq!(seen.receipts.attempts(&seen.receipts.sent[1].id), 1);
 }
 
 #[test]
@@ -428,4 +568,140 @@ fn a_metric_with_of_reads_the_named_program_or_each_gateway_alone() {
             "`gone`: no metrics page was read",
         ]
     );
+}
+
+#[test]
+fn ended_before_and_ended_after_compare_recorded_end_instants() {
+    use std::time::Duration;
+    let at = |status: u16, ms: u64| Answer {
+        status,
+        ended_at: Duration::from_millis(ms),
+        ..Answer::default()
+    };
+    let seen = Seen {
+        answers: BTreeMap::from([
+            ("fast".to_string(), vec![at(200, 300)]),
+            ("slow".to_string(), vec![at(200, 6300)]),
+            ("mixed".to_string(), vec![at(429, 200), at(200, 6500)]),
+        ]),
+        open_ended: BTreeMap::from([
+            (
+                "done-open".to_string(),
+                vec![Some(Duration::from_millis(6000))],
+            ),
+            ("still-open".to_string(), vec![None]),
+            (
+                "part-open".to_string(),
+                vec![Some(Duration::from_millis(5000)), None],
+            ),
+        ]),
+        ..Seen::default()
+    };
+    let held = findings_of(
+        &seen,
+        "
+  - answers: { of: fast, status: 200, ended_before: done-open }
+  - answers: { of: fast, status: 200, ended_before: still-open }
+  - answers: { of: fast, status: 200, ended_before: part-open }
+  - answers: { of: slow, status: 200, ended_after: done-open }
+  - answers: { of: mixed, only: 429, status: 429, ended_before: { of: mixed, status: 200 } }
+  - answers: { of: mixed, only: 200, status: 200, ended_after: { of: mixed, status: 429 } }
+",
+    );
+    assert_eq!(held, Vec::<String>::new());
+
+    // Broken orderings and an open request that has not ended.
+    let broken = findings_of(
+        &seen,
+        "
+  - answers: { of: slow, status: 200, ended_before: done-open }
+  - answers: { of: fast, status: 200, ended_after: done-open }
+  - answers: { of: slow, status: 200, ended_after: still-open }
+  - answers: { of: slow, status: 200, ended_after: part-open }
+  - answers: { of: mixed, only: 200, status: 200, ended_before: { of: mixed, status: 429 } }
+",
+    );
+    assert_eq!(broken.len(), 5, "{broken:?}");
+    assert!(
+        broken[0].contains("did not end before `done-open`"),
+        "{broken:?}"
+    );
+    assert!(
+        broken[1].contains("did not end after `done-open`"),
+        "{broken:?}"
+    );
+    assert!(
+        broken[2].contains("did not end after `still-open`"),
+        "{broken:?}"
+    );
+    assert!(
+        broken[3].contains("did not end after `part-open`"),
+        "{broken:?}"
+    );
+    assert!(
+        broken[4].contains("did not end before status 429 of `mixed`"),
+        "{broken:?}"
+    );
+}
+
+#[test]
+fn header_less_seconds_since_reads_elapsed_time_from_a_mark() {
+    use std::time::Duration;
+    let mut refused = answer(429, None, 100);
+    refused.ended_at = Duration::from_millis(6500);
+    refused
+        .headers
+        .insert("retry-after".to_string(), "24".to_string());
+    let seen = Seen {
+        answers: BTreeMap::from([("over".to_string(), vec![refused])]),
+        marks: BTreeMap::from([("start".to_string(), Duration::from_millis(1000))]),
+        ..Seen::default()
+    };
+    // 5500 ms since `start` -> 6 whole seconds -> min 30 becomes 24.
+    let ok = findings_of(
+        &seen,
+        "  - answers: { of: over, status: 429, headers: { retry-after: { min: 30, max: 30, less_seconds_since: start } } }",
+    );
+    assert_eq!(ok, Vec::<String>::new());
+
+    // With min 31 -> lowered to 25 -> 24 breaks it.
+    let low = findings_of(
+        &seen,
+        "  - answers: { of: over, status: 429, headers: { retry-after: { min: 31, max: 31, less_seconds_since: start } } }",
+    );
+    assert_eq!(low.len(), 1, "{low:?}");
+    assert!(
+        low[0].contains("it is at least 31 less the seconds since `start`"),
+        "{low:?}"
+    );
+
+    // A mark that never ran fails with its name.
+    let missing = findings_of(
+        &seen,
+        "  - answers: { of: over, status: 429, headers: { retry-after: { min: 30, less_seconds_since: gone } } }",
+    );
+    assert_eq!(missing, ["`over`: the mark `gone` did not run"]);
+
+    // At 4.1 s after `start`, min 5 lowers to 0; pairing with a separate min 1
+    // entry rejects a zero Retry-After while accepting 1.
+    let at_boundary = |hint: &str| {
+        let mut answer = answer(429, None, 100);
+        answer.ended_at = Duration::from_millis(5100);
+        answer
+            .headers
+            .insert("retry-after".to_string(), hint.to_string());
+        Seen {
+            answers: BTreeMap::from([("over".to_string(), vec![answer])]),
+            marks: BTreeMap::from([("start".to_string(), Duration::from_millis(1000))]),
+            ..Seen::default()
+        }
+    };
+    let paired = "
+  - answers: { of: over, status: 429, headers: { retry-after: { min: 5, max: 5, less_seconds_since: start } } }
+  - answers: { of: over, status: 429, headers: { retry-after: { min: 1 } } }
+";
+    assert_eq!(findings_of(&at_boundary("1"), paired), Vec::<String>::new());
+    let zero = findings_of(&at_boundary("0"), paired);
+    assert_eq!(zero.len(), 1, "{zero:?}");
+    assert!(zero[0].contains("it is at least 1"), "{zero:?}");
 }

@@ -38,7 +38,7 @@ use super::{
 #[cfg(doc)]
 use super::{PairTable, Picker, Scorer};
 #[cfg(doc)]
-use crate::{document::spec::Needs, tracking::lease::Lease};
+use crate::{document::spec::Needs, engine::decision::Target, tracking::lease::Lease};
 #[cfg(feature = "in-process")]
 use crate::{engine::view::Phase, Draw};
 use crate::{
@@ -72,6 +72,22 @@ mod shadow;
 #[inline]
 fn states_more_than_its_lists(facts: &RequestFacts<'_>, cx: &Constraints<'_>) -> bool {
     !facts.session_key.is_none() || carries_a_column(facts) || counts_no_place(cx)
+}
+
+/// Finds the held prefill by `(id, position)`: as the sole row when narrowed, at `position`
+/// when that slot carries `id`, else by scanning `prefills`.
+#[inline]
+pub(crate) fn prefill_row(
+    prefills: &[Candidate],
+    (id, position): (WorkerId, u32),
+) -> Option<&Candidate> {
+    if let [only] = prefills {
+        return (only.id == id).then_some(only);
+    }
+    if let Some(row) = prefills.get(position as usize).filter(|row| row.id == id) {
+        return Some(row);
+    }
+    prefills.iter().find(|row| row.id == id)
 }
 
 /// What a decode decided again follows its pair's first decision by, under
@@ -474,6 +490,7 @@ impl Engine {
         // place of its own first and copied in. A side run by its profile
         // is lent the room, made with the value of a room no road wrote.
         let placed = self.places_side(entry, prefill_index, PairSide::Prefill, &prefill_facts);
+        let mut prefill_full = false;
         let mut prefill = if placed {
             // A side its rule places keeps what it reads of the key
             // for the side's shadow, where the binding names one. The
@@ -484,8 +501,9 @@ impl Engine {
                 (prefill_index, prefill_profile),
                 &prefill_facts,
                 pool,
-                prefills,
+                (prefills, pools.prefill_places),
                 run_cx,
+                Some(&mut prefill_full),
                 scratch,
             )
         } else {
@@ -555,8 +573,9 @@ impl Engine {
                         (prefill_index, prefill_profile),
                         &prefill_facts,
                         pool,
-                        prefills,
+                        (prefills, pools.prefill_places),
                         run_cx,
+                        Some(&mut prefill_full),
                         scratch,
                     );
                 } else {
@@ -783,6 +802,7 @@ impl Engine {
         };
         let named_decode = !defaulted && decode_cx.target_worker.is_some();
         let mut last_shed: Option<Shed> = None;
+        let mut decode_full = false;
         for prefill_target in prefill_pick.targets.iter() {
             // A target's position is the host's; a row outside the slice
             // costs that target its turn, never the process.
@@ -815,8 +835,10 @@ impl Engine {
                     &decode_facts,
                     pool,
                     partners,
+                    pools.decode_places,
                     decode_cx,
                     binding.decode_shadow.is_some(),
+                    Some(&mut decode_full),
                     scratch,
                 );
             } else {
@@ -1261,8 +1283,12 @@ impl Engine {
     /// constraints state: it is looked for before they are read. A shed
     /// made once the decode profile resolves names that profile. `pool`
     /// holds the facts of the decode pool, where the profile places. The
-    /// decodes are held to the places `decode_cx` states. The held
-    /// prefill is found by its id, in or outside any places. Partners that
+    /// decodes are held to the places `decode_cx` states. `prefill` is the
+    /// held prefill's id and its row in `pools.prefills` as the pair's
+    /// first decision read it ([`Target::position`]). That position is a
+    /// hint: a host with no row may pass any value and the prefill is found
+    /// by id, in or outside any places; where two rows carry the id, a
+    /// matching position selects that row over the first. Partners that
     /// are all over their thresholds, or doubted, are put to the binding's
     /// all-vetoed rule, both its tiers: the rule picks afresh among them,
     /// whatever decode the first decision named. Over partners all over
@@ -1328,7 +1354,7 @@ impl Engine {
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
         pools: PairPools<'_>,
-        prefill: WorkerId,
+        prefill: (WorkerId, u32),
         first_decode: Option<(WorkerId, u16)>,
         decode_cx: &Constraints<'_>,
         scratch: &mut Scratch,
@@ -1358,7 +1384,7 @@ impl Engine {
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
         pools: PairPools<'_>,
-        prefill: WorkerId,
+        prefill: (WorkerId, u32),
         first_decode: Option<(WorkerId, u16)>,
         first_seed: u64,
         decode_cx: &Constraints<'_>,
@@ -1378,7 +1404,7 @@ impl Engine {
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
         pools: PairPools<'_>,
-        (prefill, first_decode, follows): (WorkerId, Option<(WorkerId, u16)>, FollowsBy),
+        (prefill, first_decode, follows): ((WorkerId, u32), Option<(WorkerId, u16)>, FollowsBy),
         decode_cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
@@ -1439,7 +1465,7 @@ impl Engine {
         };
         // The held prefill is looked for before any constraint is read: a
         // call whose prefill left the lists says so, whatever it states.
-        let Some(prefill) = pools.prefills.iter().find(|row| row.id == prefill) else {
+        let Some(prefill) = prefill_row(pools.prefills, prefill) else {
             // The decode profile is resolved, so the shed names it.
             let under = Trace {
                 profile: index,
@@ -1515,8 +1541,10 @@ impl Engine {
                 &decode_facts,
                 pool,
                 partners,
+                pools.decode_places,
                 decode_cx,
                 binding.decode_shadow.is_some(),
+                None,
                 scratch,
             )
         } else {

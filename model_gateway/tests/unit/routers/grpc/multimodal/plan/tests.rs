@@ -68,7 +68,7 @@ async fn placeholder_preparation_records_whether_the_language_model_reads_the_gr
             MultimodalComponents::new(registry, None, None, &MultimodalSettings::default())
                 .unwrap();
         let tokenizer = MockTokenizer::new().with_tokens(tokens);
-        let placeholders = prepare_placeholder_tokens_with_env(
+        let (placeholders, _) = prepare_placeholder_tokens_with_env(
             &image_urls(1),
             model_id,
             &tokenizer,
@@ -325,6 +325,7 @@ async fn the_specs_without_an_image_count_of_their_own_leave_the_bound_to_the_en
                     |_| None,
                 )
                 .await
+                .map(|(p, _)| p)
             }
         };
 
@@ -514,6 +515,7 @@ async fn the_specs_without_a_video_or_audio_count_of_their_own_leave_the_bound_t
                     move |requested| if requested == modality { env } else { None },
                 )
                 .await
+                .map(|(p, _)| p)
             }
         };
 
@@ -843,6 +845,7 @@ async fn a_packed_spec_applies_only_to_a_fleet_that_reads_it() {
                 |_| None,
             )
             .await
+            .map(|(p, _)| p)
         }
     };
 
@@ -893,7 +896,7 @@ async fn a_model_without_a_spec_is_worker_only_unless_the_router_must_process() 
     }]);
 
     for mode in [MmProcessingMode::Worker, MmProcessingMode::Auto] {
-        let placeholders = prepare_placeholder_tokens_with_env(
+        let (placeholders, _) = prepare_placeholder_tokens_with_env(
             &plan,
             "m6",
             &tokenizer,
@@ -1055,6 +1058,7 @@ async fn image_placeholders(
         |_| None,
     )
     .await
+    .map(|(p, _)| p)
 }
 
 #[tokio::test]

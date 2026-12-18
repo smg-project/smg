@@ -168,15 +168,11 @@ impl Run {
 /// the further words.
 pub(super) struct RunChunk {
     pub(super) runs: Box<[Run; RUN_CHUNK]>,
-    /// The first coverage words of every run, a run's words side by side: one a run where
-    /// the chunk was made before the index had more than 64 workers interned at once, else
-    /// every word up to the index's ceiling. A fleet that never passes one word holds one
-    /// word a run, not the ceiling.
+    /// First coverage words of every run, side by side: one word a run where the chunk was made
+    /// before more than 64 workers were interned at once, else every word up to the ceiling.
     base: Box<[AtomicU64]>,
-    /// Every later word of the runs' coverage up to the index's ceiling, a run's words side
-    /// by side, made when a worker of such a word first holds a whole run of this chunk:
-    /// the pool outgrew one word after the chunk was made. While it is missing those words
-    /// read as zero.
+    /// Later coverage words up to the ceiling, side by side, made when a worker of such a word
+    /// first holds a whole run of this chunk; until then they read as zero.
     side: Box<OnceLock<Box<[AtomicU64]>>>,
 }
 
@@ -276,10 +272,8 @@ pub(super) struct RunSlab {
     pub(super) next: AtomicU32,
     pub(super) free: SegQueue<u32>,
     pub(super) words: usize,
-    /// Coverage words a lookup has to read: enough for the highest worker id interned so far
-    /// (ids are handed out densely and reused), at most `words`. An index sized for a thousand
-    /// workers that serves eight reads one word per run instead of sixteen, and a chunk made
-    /// while this is at most one lays one word a run.
+    /// Coverage words a lookup reads: enough for the highest worker id interned so far (ids are
+    /// dense and reused), at most `words`.
     pub(super) live_words: AtomicUsize,
 }
 
@@ -306,10 +300,9 @@ impl RunSlab {
             }
         };
         slot.get_or_init(|| {
-            // One word a run until the index has had more than 64 workers interned at once
-            // (`live_words` only rises): a worker of a later word finds its bit in the
-            // further block. From then on a chunk lays the whole ceiling, so a lookup reads
-            // every word of a run from one place.
+            // One word a run until more than 64 workers have been interned at once (`live_words`
+            // only rises): a worker of a later word finds its bit in the further block. After that
+            // a chunk lays the whole ceiling, so a lookup reads every word of a run from one place.
             let base = if self.live_words.load(Ordering::Acquire) <= 1 {
                 1
             } else {
@@ -388,9 +381,8 @@ impl RunSlab {
         self.next.load(Ordering::Relaxed) as usize
     }
 
-    /// Bytes of chunks taken from the process allocator: the headers and the first block of
-    /// coverage words of every slot, used or not, and the further block of a chunk that made
-    /// one.
+    /// Bytes of chunks taken from the process allocator: headers and the first coverage block of
+    /// every slot, used or not, plus the further block of a chunk that made one.
     pub(super) fn chunk_bytes(&self) -> usize {
         self.first
             .iter()

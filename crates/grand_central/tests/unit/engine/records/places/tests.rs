@@ -44,8 +44,22 @@ fn a_place_read_by_id_is_the_place_a_search_of_the_sorted_ids_finds() {
                 .and_then(|at| sorted.get(at))
                 .map(|&(_, place)| place);
             assert_eq!(places.of_id(id), place, "seed {seed}, {id:?}");
+            let first = ids
+                .iter()
+                .position(|&listed| listed == id)
+                .map(|at| at as u32);
+            assert_eq!(places.first_of_id(id), first, "seed {seed}, {id:?}");
         }
         assert_eq!(places.is_empty(), sorted.is_empty(), "seed {seed}");
+        if sorted.len() < ids.len() {
+            assert!(places.by_id().is_none(), "seed {seed}");
+        } else {
+            let map = places.by_id().expect("unique ids expose map");
+            assert_eq!(map.len(), ids.len(), "seed {seed}");
+            for (&id, place) in ids.iter().zip(0u32..) {
+                assert_eq!(map.get(&id), Some(&place), "seed {seed}, {id:?}");
+            }
+        }
         #[cfg(feature = "controller")]
         assert_eq!(places.ascending(), &sorted[..], "seed {seed}");
         if sorted.len() < ids.len() {

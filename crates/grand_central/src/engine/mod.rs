@@ -26,10 +26,12 @@ pub(crate) mod framework;
 pub(crate) mod in_process;
 #[cfg(feature = "in-process")]
 pub(crate) mod lease_events;
+pub(crate) mod masks;
 pub(crate) mod prefix_pass;
 pub(crate) mod prompt_hashes;
 #[cfg(feature = "in-process")]
 pub(crate) mod records;
+pub(crate) mod refused_places;
 pub(crate) mod sticky_sessions;
 pub(crate) mod view;
 pub(crate) mod warm_up;
@@ -108,6 +110,7 @@ pub use in_process::{
 pub use prompt_hashes::{HashSeeds, PromptHashes};
 #[cfg(feature = "in-process")]
 pub use records::{decide, worker_id, worker_rank, DecisionClock, Live, PoolRecords};
+pub use refused_places::RefusedSet;
 pub use sticky_sessions::{
     DecodeVerdict, SessionExpiry, SessionPins, SessionRule, SessionSides, SessionTable,
     SessionVerdict,
@@ -144,7 +147,3 @@ impl dyn RefusedPlaces + '_ {
         Some((self, places.saturating_sub(self.refused_count())))
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/engine/refused_places.rs"]
-pub(crate) mod refused_places;

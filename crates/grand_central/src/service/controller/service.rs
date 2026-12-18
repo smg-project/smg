@@ -597,6 +597,21 @@ impl Shared {
         self.lead.led(now)
     }
 
+    /// What a watch of the rows opens under at `now`, and what the
+    /// operators' snapshot is asked under: the term this replica leads,
+    /// once its store leads it. On a standby that is synced with its
+    /// leader's log it is none ([`Follows::at`]). A standby that is not
+    /// synced refuses both, `UNAVAILABLE`, and names the leader it knows:
+    /// the `NotLeader` a write's refusal carries, in the same form. An
+    /// open watch under no term ends by the same refusal.
+    fn followed(&self, now: Instant) -> Result<Option<u64>, Status> {
+        match self.led(now) {
+            Ok(term) => Ok(Some(term)),
+            Err(NotLed::Elsewhere { .. }) => self.follows.at(now).map(|()| None),
+            Err(refused) => Err(not_led(refused, Code::Unavailable, NOT_SYNCED)),
+        }
+    }
+
     /// The term a call that writes is admitted under at `now`: the one
     /// this replica leads, once its store leads it ([`Self::led`]). A
     /// replica that does not lead refuses `FAILED_PRECONDITION`
@@ -1216,7 +1231,7 @@ fn not_led(refused: NotLed, code: Code, message: &'static str) -> Status {
 /// What a watch of the rows and the operators' snapshot ask of a replica
 /// that does not lead: whether it follows its leader in sync. The open of
 /// a watch and each read of a snapshot's standing ask it
-/// ([`Service::followed`]), and each step of a standby's open watch asks
+/// ([`Shared::followed`]), and each step of a standby's open watch asks
 /// it again ([`watch_workers::Source`]): one test and one refusal.
 #[derive(Debug)]
 pub(crate) struct Follows {
@@ -1329,35 +1344,20 @@ impl Service {
     /// does not lead: a membership write, a spec write, its dry run and a
     /// rollback, a standby's stream and its snapshot here, a regime
     /// stream's open, and a watch's open and the operators' snapshot on a
-    /// replica that leads through [`Service::followed`].
+    /// replica that leads through [`Shared::followed`].
     /// A session and a `Decide` read the fence alone.
     pub(crate) fn leading(&self, now: Instant) -> Result<u64, Status> {
         self.shared.writes_under(now)
     }
 
-    /// What a watch of the rows opens under at `now`, and what the
-    /// operators' snapshot is asked under: the term this replica leads,
-    /// once its store leads it. On a standby that is synced with its
-    /// leader's log it is none ([`Follows::at`]). A standby that is not
-    /// synced refuses both, `UNAVAILABLE`, and names the leader it knows:
-    /// the `NotLeader` a write's refusal carries, in the same form. An
-    /// open watch under no term ends by the same refusal.
-    fn followed(&self, now: Instant) -> Result<Option<u64>, Status> {
-        match self.shared.led(now) {
-            Ok(term) => Ok(Some(term)),
-            Err(NotLed::Elsewhere { .. }) => self.shared.follows.at(now).map(|()| None),
-            Err(refused) => Err(not_led(refused, Code::Unavailable, NOT_SYNCED)),
-        }
-    }
-
     /// What the operators' snapshot is told under at `now`: whether this
-    /// replica leads ([`Service::followed`]), and the term of its store.
+    /// replica leads ([`Shared::followed`]), and the term of its store.
     /// That term is one definition for both: a take sets it on a replica
     /// that leads, and a term's start or a restore raises it on a standby
     /// ([`MemoryStore::follow_term`]). A header so names the term its rows
     /// were read under, never one the election saw ahead of the log.
     fn told_under(&self, now: Instant) -> Result<(bool, u64), Status> {
-        Ok(match self.followed(now)? {
+        Ok(match self.shared.followed(now)? {
             Some(term) => (true, term),
             None => (false, self.shared.store_term()),
         })
@@ -1558,7 +1558,7 @@ impl GrandCentral for Service {
         request: Request<proto::WatchWorkersRequest>,
     ) -> Result<Response<Self::WatchWorkersStream>, Status> {
         let by = self.admit(Call::WatchWorkers, &request)?;
-        let term = self.followed(Instant::now())?;
+        let term = self.shared.followed(Instant::now())?;
         let asked = request.get_ref();
         let start = watch_workers::start(asked)?;
         let watching = self.shared.watch(term, by, start, &asked.models)?;
@@ -1598,7 +1598,7 @@ impl GrandCentral for Service {
     /// standby that is synced with its leader's log serves four: the
     /// worker rows and the spec's status as the log told them, and its own
     /// plugins and cache index's summary. One that is not synced refuses
-    /// the call as it refuses a watch's open ([`Service::followed`]).
+    /// the call as it refuses a watch's open ([`Shared::followed`]).
     ///
     /// The request's own rules come behind that, each field refused by its
     /// name, the spec slice of a controller with no spec source among

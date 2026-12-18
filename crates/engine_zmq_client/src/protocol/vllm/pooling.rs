@@ -1,13 +1,12 @@
-//! Pooling (embedding) requests on the EngineCore wire: the `PoolingParams` a
-//! pooling request carries in place of sampling params, and the pooled tensor
-//! the engine returns for it.
+//! Pooling (embedding) requests on the EngineCore wire: the `PoolingParams` a pooling request
+//! carries in place of sampling params, and the pooled tensor the engine returns for it.
 //!
-//! Mirrors `vllm/pooling_params.py` (`PoolingParams`, `LateInteractionParams`:
-//! `array_like` msgspec structs, so positional arrays whose field order is the
-//! wire contract) and the `pooling_output: torch.Tensor | None` field of
-//! `EngineCoreOutput` (`vllm/v1/engine/__init__.py`), which vLLM's
-//! `MsgpackEncoder._encode_tensor` (`vllm/v1/serial_utils.py`) writes as
-//! `(torch dtype name, shape, raw-view ext | aux frame index)`.
+//! Mirrors `vllm/pooling_params.py` (`PoolingParams`, `LateInteractionParams`: `array_like`
+//! msgspec structs, so positional arrays whose field order is the wire contract) and the
+//! `pooling_output: torch.Tensor | None` field of `EngineCoreOutput`
+//! (`vllm/v1/engine/__init__.py`), which `MsgpackEncoder._encode_tensor`
+//! (`vllm/v1/serial_utils.py`) writes as `(torch dtype name, shape, raw-view ext | aux frame
+//! index)`.
 
 use std::collections::HashMap;
 
@@ -27,8 +26,8 @@ use crate::{
     error::Result,
 };
 
-/// Which outputs a request streams. Mirrors Python `RequestOutputKind`;
-/// pooling accepts only `FinalOnly` (`PoolingParams.__post_init__`).
+/// Which outputs a request streams. Mirrors Python `RequestOutputKind`; pooling accepts only
+/// `FinalOnly` (`PoolingParams.__post_init__`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize_repr, Deserialize_repr)]
 #[repr(u8)]
 pub enum RequestOutputKind {
@@ -55,8 +54,8 @@ pub enum PoolingTask {
     EmbedAndTokenClassify,
 }
 
-/// Every pooling task name (`vllm.tasks.POOLING_TASKS`); what an engine's
-/// `get_supported_tasks` answer is filtered by to find its pooling tasks.
+/// Every pooling task name (`vllm.tasks.POOLING_TASKS`); an engine's `get_supported_tasks`
+/// answer is filtered by it to find the pooling tasks.
 pub const POOLING_TASKS: [&str; 6] = [
     "embed",
     "classify",
@@ -66,8 +65,7 @@ pub const POOLING_TASKS: [&str; 6] = [
     "embed&token_classify",
 ];
 
-/// Worker-side late-interaction scoring metadata. Mirrors Python
-/// `LateInteractionParams` (`array_like`).
+/// Worker-side late-interaction scoring metadata. Mirrors Python `LateInteractionParams`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize_tuple, Deserialize_tuple)]
 pub struct LateInteractionParams {
     pub mode: String,
@@ -76,9 +74,8 @@ pub struct LateInteractionParams {
     pub query_uses: Option<u32>,
 }
 
-/// Parameters of a pooling request. Mirrors Python `PoolingParams`, an
-/// `array_like` msgspec struct: a positional array in this field order (the
-/// wire contract, do not reorder). vLLM encodes all ten positions, defaults
+/// Parameters of a pooling request. Mirrors Python `PoolingParams`: a positional array in this
+/// field order (the wire contract, do not reorder). vLLM encodes all ten positions, defaults
 /// included, and so does this struct; a shorter array still decodes.
 #[derive(Debug, Clone, PartialEq, Default, Serialize_tuple, Deserialize_tuple)]
 pub struct PoolingParams {
@@ -107,10 +104,10 @@ pub struct PoolingParams {
     pub output_kind: RequestOutputKind,
 }
 
-/// The model's pooler config fields vLLM's frontend merges into a pooling request's unset
-/// parameters (`PoolingParams._merge_default_parameters`): `use_activation` and the Matryoshka
-/// `dimensions`, from `--pooler-config` or the model's own pooling config (a
-/// sentence-transformers model without a `Normalize` module turns the activation off).
+/// The pooler config fields vLLM's frontend merges into a pooling request's unset parameters
+/// (`PoolingParams._merge_default_parameters`): `use_activation` and the Matryoshka `dimensions`,
+/// from `--pooler-config` or the model's own pooling config (a sentence-transformers model
+/// without a `Normalize` module turns the activation off).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PoolerDefaults {
     pub use_activation: Option<bool>,
@@ -132,10 +129,8 @@ impl PoolingParams {
         }
     }
 
-    /// What vLLM's frontend hands the engine for an embedding request:
-    /// `PoolingParams(task="embed")` after `InputProcessor._validate_params` ran
-    /// `verify(model_config)`, which turns the activation (`_set_default_parameters`) and
-    /// prefix-cache reads (`_merge_default_parameters`) on. A pooler config overriding
+    /// [`Self::embed_for`] with no pooler defaults: `PoolingParams(task="embed")` after
+    /// `InputProcessor._validate_params` ran `verify(model_config)`. A pooler config overriding
     /// `use_activation` or `dimensions` is the caller's to apply on top.
     pub fn embed() -> Self {
         Self::embed_for(PoolerDefaults::default())
@@ -221,8 +216,7 @@ mod tests {
     /// vLLM 0.30.1rc1 `msgspec.msgpack.encode(PoolingParams(task="embed", use_activation=True,
     /// skip_reading_prefix_cache=False))`: the form the frontend's `verify` leaves.
     const VLLM_EMBED_PARAMS: &str = "9ac3c0c0c0a5656d626564c2c2c0c002";
-    /// `msgspec.msgpack.encode(PoolingParams(task="embed"))`: the raw form,
-    /// every default still encoded.
+    /// `msgspec.msgpack.encode(PoolingParams(task="embed"))`: the raw form, every default encoded.
     const VLLM_RAW_EMBED_PARAMS: &str = "9ac0c0c0c0a5656d626564c2c0c0c002";
 
     #[test]
@@ -248,8 +242,8 @@ mod tests {
         assert_eq!(array[9], Value::from(2)); // output_kind FINAL_ONLY
     }
 
-    /// The pooler config fills what the request left unset, as vLLM's
-    /// `_merge_default_parameters` does, before the `use_activation` default.
+    /// The pooler config fills what the request left unset (`_merge_default_parameters`),
+    /// before the `use_activation` default.
     #[test]
     fn embed_params_take_the_pooler_defaults() {
         assert_eq!(

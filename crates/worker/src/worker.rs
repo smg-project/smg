@@ -6,7 +6,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -2489,6 +2489,149 @@ impl WorkerLoadResponse {
         }
         map
     }
+
+    /// Aggregate current rows (`!verdict_excluded`) by `dp_rank` for per-rank
+    /// `smg_engine_*` gauge export.
+    pub fn rank_load_metrics(&self) -> BTreeMap<i32, RankLoadMetrics<'_>> {
+        #[derive(Default)]
+        struct PdAcc {
+            latency: (f64, usize),
+            speed: (f64, usize),
+            prefill_queue: Option<i64>,
+            decode_queue: Option<i64>,
+        }
+
+        #[derive(Default)]
+        struct RankAcc<'a> {
+            running: i64,
+            waiting: i64,
+            token_usage: f64,
+            weighted_usage: f64,
+            gen_throughput: f64,
+            cache_hit_rate: f64,
+            kv_capacity_tokens: i64,
+            sized_rows: usize,
+            rows: usize,
+            pd: Vec<(&'a str, PdAcc)>,
+        }
+
+        let add_mean = |acc: &mut (f64, usize), value: Option<f64>| {
+            if let Some(v) = value {
+                acc.0 += v;
+                acc.1 += 1;
+            }
+        };
+        let add_sum = |acc: &mut Option<i64>, value: Option<i32>| {
+            if let Some(v) = value {
+                *acc = Some(acc.unwrap_or(0) + i64::from(v));
+            }
+        };
+
+        let mut ranks = BTreeMap::<i32, RankAcc<'_>>::new();
+        for row in self.current_ranks() {
+            let agg = ranks.entry(row.dp_rank).or_default();
+            agg.running += i64::from(row.num_running_reqs);
+            agg.waiting += i64::from(row.num_waiting_reqs);
+            agg.token_usage += row.token_usage;
+            agg.gen_throughput += row.gen_throughput;
+            agg.cache_hit_rate += row.cache_hit_rate;
+            if row.max_total_num_tokens > 0 {
+                agg.kv_capacity_tokens += i64::from(row.max_total_num_tokens);
+                agg.weighted_usage += row.token_usage * f64::from(row.max_total_num_tokens);
+                agg.sized_rows += 1;
+            }
+            agg.rows += 1;
+
+            if let Some(role) = row.disagg_mode.as_deref().filter(|_| {
+                row.kv_transfer_latency_ms.is_some()
+                    || row.kv_transfer_speed_gb_s.is_some()
+                    || row.prefill_queue_reqs.is_some()
+                    || row.decode_queue_reqs.is_some()
+            }) {
+                let idx = match agg.pd.binary_search_by_key(&role, |(r, _)| *r) {
+                    Ok(i) => i,
+                    Err(i) => {
+                        agg.pd.insert(i, (role, PdAcc::default()));
+                        i
+                    }
+                };
+                let pd = &mut agg.pd[idx].1;
+                add_mean(&mut pd.latency, row.kv_transfer_latency_ms);
+                add_mean(&mut pd.speed, row.kv_transfer_speed_gb_s);
+                add_sum(&mut pd.prefill_queue, row.prefill_queue_reqs);
+                add_sum(&mut pd.decode_queue, row.decode_queue_reqs);
+            }
+        }
+
+        let mean = |(sum, count): (f64, usize)| match count {
+            0 => None,
+            1 => Some(sum),
+            n => Some(sum / n as f64),
+        };
+
+        ranks
+            .into_iter()
+            .map(|(rank, agg)| {
+                let all_sized = agg.sized_rows == agg.rows;
+                let (token_usage, cache_hit_rate) = if agg.rows == 1 {
+                    (agg.token_usage, agg.cache_hit_rate)
+                } else {
+                    let rows = agg.rows as f64;
+                    let usage = if all_sized {
+                        agg.weighted_usage / agg.kv_capacity_tokens as f64
+                    } else {
+                        agg.token_usage / rows
+                    };
+                    (usage, agg.cache_hit_rate / rows)
+                };
+                let pd = agg
+                    .pd
+                    .into_iter()
+                    .map(|(role, pd)| RankPdLoad {
+                        role,
+                        kv_transfer_latency_ms: mean(pd.latency),
+                        kv_transfer_speed_gb_s: mean(pd.speed),
+                        prefill_queue_reqs: pd.prefill_queue,
+                        decode_queue_reqs: pd.decode_queue,
+                    })
+                    .collect();
+                (
+                    rank,
+                    RankLoadMetrics {
+                        num_running_reqs: agg.running,
+                        num_waiting_reqs: agg.waiting,
+                        token_usage,
+                        gen_throughput: agg.gen_throughput,
+                        cache_hit_rate,
+                        kv_capacity_tokens: all_sized.then_some(agg.kv_capacity_tokens),
+                        pd,
+                    },
+                )
+            })
+            .collect()
+    }
+}
+
+/// Aggregated disaggregation gauges for one `(dp_rank, disagg_mode)` pair.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RankPdLoad<'a> {
+    pub role: &'a str,
+    pub kv_transfer_latency_ms: Option<f64>,
+    pub kv_transfer_speed_gb_s: Option<f64>,
+    pub prefill_queue_reqs: Option<i64>,
+    pub decode_queue_reqs: Option<i64>,
+}
+
+/// Per-rank engine load gauges aggregated across current rows sharing a rank.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RankLoadMetrics<'a> {
+    pub num_running_reqs: i64,
+    pub num_waiting_reqs: i64,
+    pub token_usage: f64,
+    pub gen_throughput: f64,
+    pub cache_hit_rate: f64,
+    pub kv_capacity_tokens: Option<i64>,
+    pub pd: Vec<RankPdLoad<'a>>,
 }
 
 #[cfg(feature = "axum")]

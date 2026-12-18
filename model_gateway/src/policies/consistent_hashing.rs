@@ -55,7 +55,9 @@ impl ConsistentHashingPolicy {
 
     #[inline]
     fn is_worker_eligible(worker: &Arc<dyn Worker>, overload_lifted: bool) -> bool {
-        if overload_lifted {
+        if super::is_pre_admitted() {
+            true
+        } else if overload_lifted {
             worker.routing_state().eligible_ignoring_overload()
         } else {
             worker.is_healthy_and_eligible()
@@ -79,7 +81,9 @@ impl ConsistentHashingPolicy {
         key: &str,
     ) -> Option<usize> {
         let eligible = |worker: &Arc<dyn Worker>| {
-            if info.overload_lifted {
+            if super::is_pre_admitted() {
+                true
+            } else if info.overload_lifted {
                 worker.routing_state().eligible_ignoring_overload()
             } else {
                 worker.is_healthy_and_eligible()
@@ -207,7 +211,7 @@ impl ConsistentHashingPolicy {
         let holds = |&idx: &usize| {
             workers
                 .get(idx)
-                .is_some_and(|worker| worker.is_healthy_and_eligible())
+                .is_some_and(|worker| super::is_pre_admitted() || worker.is_healthy_and_eligible())
         };
         Some(place.filter(holds))
     }
@@ -264,7 +268,7 @@ impl ConsistentHashingPolicy {
 
         let healthy_count = workers
             .iter()
-            .filter(|w| w.is_healthy_and_eligible())
+            .filter(|w| super::is_pre_admitted() || w.is_healthy_and_eligible())
             .count();
         if healthy_count == 0 {
             return (None, Branch::NoHealthyWorkers);
@@ -274,7 +278,7 @@ impl ConsistentHashingPolicy {
         let idx = workers
             .iter()
             .enumerate()
-            .filter(|(_, w)| w.is_healthy_and_eligible())
+            .filter(|(_, w)| super::is_pre_admitted() || w.is_healthy_and_eligible())
             .nth(random_healthy_idx)
             .map(|(i, _)| i);
 

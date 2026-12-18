@@ -313,9 +313,10 @@ pub struct Needs {
     /// column's place, each list capped at the decision's cap: the holders
     /// by depth, whole depth groups from the deepest while they fit and the
     /// group at the cap's edge by a uniform draw from the decision's seed;
-    /// the warming rows by that draw over their whole list. A host that
-    /// cannot fills the column, and the pool is read whole. The cap of a
-    /// decision is its own profile's, which
+    /// the warming rows by that draw over their whole list. For an affinity
+    /// profile whose host cannot name rows, it fills the column and the pool
+    /// is read whole; a profile with no affinity stage draws its sample on
+    /// every request. The cap of a decision is its own profile's, which
     /// [`Engine::affinity_rows_cap`](crate::engine::Engine::affinity_rows_cap)
     /// says, and it is not always this sample: a profile under a scorer
     /// that weighs every holder keeps its sample and is named every row,
@@ -1062,11 +1063,15 @@ pub struct Match {
     #[schemars(extend("pattern" = MODEL_GLOB_PATTERN))]
     pub model: String,
     /// The tenant the request resolved to: an id the document lists under
-    /// `tenants`.
+    /// `tenants`. Under an SMG gateway, an id has one of four forms:
+    /// `auth:<id>`, `header:<value>`, `ip:<address>` or `anonymous`.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub tenant: Option<String>,
-    /// The priority band the request carries, as a closed range.
+    /// The priority band the request carries, as a closed range, after its
+    /// tenant cap. With `view.priority.header` and `view.priority.values`
+    /// unwritten, the request header `x-smg-priority` maps `bulk` to -100,
+    /// `default` to 0, `interactive` to 100 and `system` to 200.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<Bounds<i32>>,
     /// A request header, present or holding one of the values.
@@ -1772,24 +1777,43 @@ impl JsonSchema for CapacityOrWindow {
     }
 }
 
-/// A load limit's schema writes `metrics` as required: the reader takes a
-/// load limit without it only to refuse its old words by path.
-fn metrics_required(schema: &mut Schema) {
-    if let Some(metrics) = schema
+/// Marks `name` required in an object schema, dropping any `"default"` that
+/// `#[serde(default)]` emitted on it. Used where serde keeps a default so
+/// validation can refuse a missing key by path.
+fn require_property(schema: &mut Schema, name: &str) {
+    if let Some(property) = schema
         .get_mut("properties")
-        .and_then(|properties| properties.get_mut("metrics"))
+        .and_then(|properties| properties.get_mut(name))
         .and_then(serde_json::Value::as_object_mut)
     {
-        metrics.remove("default");
+        property.remove("default");
     }
     if let Some(required) = schema
         .get_mut("required")
         .and_then(serde_json::Value::as_array_mut)
     {
-        required.push("metrics".into());
+        required.push(name.into());
     } else {
-        schema.insert("required".to_owned(), serde_json::json!(["metrics"]));
+        schema.insert("required".to_owned(), serde_json::json!([name]));
     }
+}
+
+/// A load limit's schema writes `metrics` as required: the reader takes a
+/// load limit without it only to refuse its old words by path.
+fn metrics_required(schema: &mut Schema) {
+    require_property(schema, "metrics");
+}
+
+/// A scheduler's schema writes `queues` as required: the reader takes an
+/// omitted list as empty so the validator refuses it by path.
+fn queues_required(schema: &mut Schema) {
+    require_property(schema, "queues");
+}
+
+/// A binding's schema writes `profile` as required: struct-level
+/// `#[serde(default)]` lets the validator refuse a missing profile by path.
+fn profile_required(schema: &mut Schema) {
+    require_property(schema, "profile");
 }
 
 /// A load limit applies separately to each worker of a role. Its load is the sum of its
@@ -2108,7 +2132,10 @@ pub struct AdmissionQueue {
     /// under it, down to the next queue: a number that is no queue's own
     /// goes to the queue above it, and a number over the highest queue is
     /// never held. Left out, on one queue at most, the queue is the top one
-    /// and holds every number above the others: alone, every priority.
+    /// and holds every number above the others: alone, every priority. With
+    /// `view.priority.header` and `view.priority.values` unwritten, the
+    /// request header `x-smg-priority` maps `bulk` to -100, `default` to 0,
+    /// `interactive` to 100 and `system` to 200.
     #[serde(
         default,
         deserialize_with = "one_priority",
@@ -2118,14 +2145,14 @@ pub struct AdmissionQueue {
     /// The most tickets of the queue's bands in one host: from 1 to 65535,
     /// and at most the scheduler's `size` where that is written. A queue
     /// that leaves it out is refused.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u16", extend("minimum" = 1))]
     pub size: Option<u16>,
     /// The longest a ticket of the queue's bands waits, from its issue, in
     /// milliseconds: from 1 to 3599999. A queue that leaves it out is
     /// refused.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u32", extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS))]
     pub timeout_ms: Option<u32>,
     /// The share of each worker's ceiling that lower bands leave free unless starved.
     /// From 0 to under 1 (default 0). The shares must total less than 1. Only a queue
@@ -2233,6 +2260,7 @@ fn one_priority<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i32
 /// the queues' priority bands never waits.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = queues_required)]
 #[non_exhaustive]
 pub struct AdmissionScheduler {
     /// Whether the admission holds, or judges and counts alone (default
@@ -2242,7 +2270,8 @@ pub struct AdmissionScheduler {
     /// The range a refusal's retry hint is drawn from, in seconds: `min`
     /// and `max`, each from 1 to 65535, `min` at or under `max`. A
     /// scheduler that leaves it out is refused.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Bounds<u16>")]
     pub retry_after_s: Option<Bounds<u16>>,
     /// The most tickets the admission holds in one host, over all its
     /// queues: from 1 to 65535. Left out, it is the sum of the queues'
@@ -2733,6 +2762,7 @@ impl From<&str> for ProfileNames {
 /// and the rules around the decision.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
+#[schemars(transform = profile_required)]
 #[non_exhaustive]
 pub struct BindingSpec {
     #[serde(rename = "match")]
@@ -2742,6 +2772,7 @@ pub struct BindingSpec {
     /// sides, which names every side of the plan (`prefill` and `decode`;
     /// `encode` too under `epd`).
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ProfileNames")]
     pub profile: Option<ProfileNames>,
     /// `single` (the default), `pd-pair` or `epd`: the sides that one
     /// decision fills. A request passes over a binding whose plan has no
@@ -3042,9 +3073,11 @@ pub struct PolicySpec {
     ))]
     pub admissions: BTreeMap<String, Admission>,
     /// What the document states of a tenant, by the tenant's id as
-    /// `match.tenant` writes one: at least one character. At most 65,536
-    /// ids. The key `"*"` stands beside them, for every request that no id
-    /// names: one of no tenant too.
+    /// `match.tenant` writes one: at least one character. Under an SMG
+    /// gateway, an id has one of four forms: `auth:<id>`, `header:<value>`,
+    /// `ip:<address>` or `anonymous`. At most 65,536 ids. The key `"*"`
+    /// stands beside them, for every request that no id names: one of no
+    /// tenant too.
     #[serde(
         default,
         deserialize_with = "keyed_once",
