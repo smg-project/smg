@@ -5,7 +5,7 @@ use smg_worker::runtime::StallReason;
 
 use super::*;
 use crate::{
-    document::spec::{OverloadSpec, ProfileNames},
+    document::spec::{OverloadSpec, ProfileNames, ShadowSpec},
     engine::decision::{LiftedVeto, ShedReason},
 };
 
@@ -1454,4 +1454,651 @@ fn a_pick_of_two_by_sessions_counts_the_keys_of_the_two_workers_it_draws() {
             assert!(apart > 0, "{state}: no two workers drawn held other counts");
         }
     }
+}
+
+/// Adds a second profile `next` to `document` and wires it as binding 0's canary (`percent`)
+/// or single shadow (`None`).
+fn with_second(
+    mut document: PolicySpec,
+    next: ProfileSpec,
+    canary_percent: Option<u8>,
+) -> PolicySpec {
+    document.profiles.insert("next".into(), next);
+    match canary_percent {
+        Some(percent) => {
+            let text = format!(r#"{{ "profile": "next", "percent": {percent} }}"#);
+            document.bindings[0].canary = Some(serde_json::from_str(&text).expect("a canary"));
+        }
+        None => {
+            document.bindings[0].shadow = Some(ShadowSpec::Profile("next".into()));
+        }
+    }
+    document
+}
+
+/// Two identical `power_of_two` profiles, wired as a 100% canary or as a twin shadow.
+fn twin_power_of_two(canary_percent: Option<u8>) -> PolicySpec {
+    let document = PolicySpec::preset("power_of_two").expect("a built-in preset");
+    let own = document
+        .profiles
+        .get("power_of_two")
+        .expect("preset profile")
+        .clone();
+    with_second(document, own, canary_percent)
+}
+
+/// Under a draw-first canary, a decision over a ready fleet from [`DRAW_FROM`] up writes only
+/// the drawn workers' records across 16, 64 and 512 workers.
+#[test]
+fn canary_draw_writes_only_the_drawn_workers_records() {
+    let canary_spec = applied_of(twin_power_of_two(Some(100)));
+    let clock = DecisionClock::new();
+    let cx = Constraints::default();
+
+    for size in [DRAW_FROM, 64, 512] {
+        let workers = fleet(size);
+        let canary_pool = PoolRecords::new(&workers, &canary_spec, &clock);
+        for seed in 1..=8u64 {
+            let live = Live::at(canary_spec.engine(), &clock, Instant::now(), None, None);
+            let mut facts = RequestFacts { seed, ..single() };
+            RECORDS_WRITTEN.with(|written| written.set(0));
+            let decision = decide_by_canary(
+                canary_spec.engine(),
+                &canary_pool,
+                &workers,
+                &live,
+                &mut facts,
+                &cx,
+            );
+            let written = RECORDS_WRITTEN.with(Cell::get);
+            assert_eq!(
+                written, 2,
+                "canary size {size} seed {seed}: wrote {written} of {size}"
+            );
+            assert!(
+                decision.trace().drew_first(),
+                "canary size {size} seed {seed}"
+            );
+        }
+    }
+}
+
+/// Under a draw-first shadow, a decision over a ready fleet from [`DRAW_FROM`] up writes only
+/// the drawn workers' records across 16, 64 and 512 workers, and never reads a worker twice.
+#[test]
+fn shadow_draw_writes_only_the_drawn_workers_records() {
+    use crate::engine::{decision::ShadowKind, explain::shadow::Shadow};
+
+    let shadow_spec = applied_of(twin_power_of_two(None));
+    let clock = DecisionClock::new();
+    let cx = Constraints::default();
+
+    for size in [DRAW_FROM, 64, 512] {
+        let workers = fleet(size);
+        let shadow_pool = PoolRecords::new(&workers, &shadow_spec, &clock);
+        let (binding, rows) = shadow_spec
+            .engine()
+            .shadow_for(MODEL, Phase::Single)
+            .expect("the binding names a shadow");
+        let lends: with_shadow::Lends<'_> = &|_| None;
+
+        for seed in 1..=8u64 {
+            let live = Live::at(shadow_spec.engine(), &clock, Instant::now(), None, None);
+            let mut facts = RequestFacts { seed, ..single() };
+            RECORDS_WRITTEN.with(|written| written.set(0));
+            let (decided, outcome) = with_shadow::decide(
+                shadow_spec.engine(),
+                &shadow_pool,
+                &workers,
+                &live,
+                &mut facts,
+                &cx,
+                (binding, rows, lends),
+            );
+            let written = RECORDS_WRITTEN.with(Cell::get);
+            assert_eq!(
+                written, 2,
+                "shadow size {size} seed {seed}: wrote {written} of {size}"
+            );
+            assert!(
+                decided.trace().drew_first(),
+                "shadow size {size} seed {seed}"
+            );
+            let Shadow::Said(said) = outcome else {
+                panic!("shadow size {size} seed {seed}: expected Shadow::Said, got {outcome:?}");
+            };
+            assert_eq!(
+                said.kind,
+                ShadowKind::Agreed,
+                "shadow size {size} seed {seed}"
+            );
+            assert_eq!(
+                said.first,
+                decided
+                    .pick()
+                    .and_then(|pick| pick.targets.first())
+                    .map(|t| t.id),
+                "shadow size {size} seed {seed}"
+            );
+        }
+    }
+
+    // Distinct draw-first shadow (`power_of_two` live + `random` shadow) writes only the union
+    // of the rows the two draws touch (at most 2 + 4 = 6 of 64).
+    let random_profile = PolicySpec::preset("random")
+        .expect("preset")
+        .profiles
+        .into_values()
+        .next()
+        .expect("profile");
+    let mixed_spec = applied_of(with_second(
+        PolicySpec::preset("power_of_two").expect("preset"),
+        random_profile,
+        None,
+    ));
+    let workers = fleet(64);
+    let pool = PoolRecords::new(&workers, &mixed_spec, &clock);
+    let (binding, rows) = mixed_spec
+        .engine()
+        .shadow_for(MODEL, Phase::Single)
+        .expect("binding names a shadow");
+    let lends: with_shadow::Lends<'_> = &|_| None;
+    for seed in 1..=16u64 {
+        let live = Live::at(mixed_spec.engine(), &clock, Instant::now(), None, None);
+        let mut facts = RequestFacts { seed, ..single() };
+        RECORDS_WRITTEN.with(|written| written.set(0));
+        let _ = with_shadow::decide(
+            mixed_spec.engine(),
+            &pool,
+            &workers,
+            &live,
+            &mut facts,
+            &cx,
+            (binding, rows, lends),
+        );
+        let written = RECORDS_WRITTEN.with(Cell::get);
+        assert!(
+            written <= 6,
+            "distinct draw-first shadow seed {seed}: wrote {written} of 64"
+        );
+    }
+}
+
+/// Seed-for-seed parity of `decide_by_canary` and `with_shadow::decide` against whole writes,
+/// including ties, `DRAW_BOUND` refusal fallbacks, `first_alone` takeback, `ShadowRows::Unnamed`,
+/// `ShadowKind::Skipped`, and non-draw-first shadows (best/ranked, assignment, session rule).
+#[test]
+fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
+    use crate::engine::{
+        decision::ShadowKind,
+        explain::shadow::{budget_left, Shadow, SHADOW_FLOOR},
+        framework::ShadowRows,
+        view::Identity,
+    };
+
+    let shadow_pair = |outcome: Shadow| match outcome {
+        Shadow::Said(said) => (Some(said.kind), said.first),
+        Shadow::NotDue => (None, None),
+        Shadow::Faulted => panic!("unexpected shadow fault"),
+    };
+
+    let check_canary = |label: &str,
+                        document: PolicySpec,
+                        workers: &[Arc<dyn Worker>],
+                        loads: Option<&Arc<LoadSnapshot>>,
+                        named: Option<AffinityRows<'_>>,
+                        first_alone: bool,
+                        cx: &Constraints<'_>,
+                        seeds: u64| {
+        let (drawing, writing) = (applied_of(document.clone()), applied_of(document));
+        let clock = DecisionClock::new();
+        let draw_pool = PoolRecords::new(workers, &drawing, &clock);
+        let whole_pool = PoolRecords::new(workers, &writing, &clock);
+        let (mut rows, mut scratch) = (Vec::new(), Scratch::default());
+        for seed in 0..seeds {
+            let now = Instant::now();
+            let base = RequestFacts {
+                seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+                named,
+                ..single()
+            };
+            let live =
+                Live::at(drawing.engine(), &clock, now, loads, None).first_alone(first_alone);
+            let mut facts = base;
+            let got =
+                decide_by_canary(drawing.engine(), &draw_pool, workers, &live, &mut facts, cx);
+
+            let live = Live::at(writing.engine(), &clock, now, loads, None);
+            let mut facts = base;
+            facts.now_micros = live.now_micros();
+            let (written, pool_facts) = whole_pool.write(workers, &live, &mut rows);
+            let expected =
+                writing
+                    .engine()
+                    .decide_by_canary(&facts, &pool_facts, written, cx, &mut scratch);
+
+            assert_eq!(targets(&got), targets(&expected), "{label} seed {seed}");
+            assert_eq!(
+                matches!(got, Decision::Shed(_)),
+                matches!(expected, Decision::Shed(_)),
+                "{label} seed {seed}"
+            );
+        }
+    };
+
+    let check_shadow = |label: &str,
+                        document: PolicySpec,
+                        workers: &[Arc<dyn Worker>],
+                        loads: Option<&Arc<LoadSnapshot>>,
+                        named: Option<AffinityRows<'_>>,
+                        session_key: Option<&str>,
+                        budget_micros: u32,
+                        expect_whole: bool,
+                        seeds: u64| {
+        let (drawing, writing) = (applied_of(document.clone()), applied_of(document));
+        let clock = DecisionClock::new();
+        let draw_pool = PoolRecords::new(workers, &drawing, &clock);
+        let whole_pool = PoolRecords::new(workers, &writing, &clock);
+        let (binding, reads) = drawing
+            .engine()
+            .shadow_for(MODEL, Phase::Single)
+            .expect("binding names a shadow");
+        let lends: with_shadow::Lends<'_> = &|_| None;
+        let cx = Constraints::default();
+        let (mut rows, mut scratch) = (Vec::new(), Scratch::default());
+        let mut saw_fallback = false;
+        let mut saw_differ = false;
+        for seed in 0..seeds {
+            let now = Instant::now();
+            let base = RequestFacts {
+                seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+                named,
+                budget_micros,
+                session_key: session_key.map_or(Identity::NONE, Identity::plain),
+                ..single()
+            };
+            let live = Live::at(drawing.engine(), &clock, now, loads, session_key);
+            let mut facts = base;
+            RECORDS_WRITTEN.with(|w| w.set(0));
+            let (got, got_shadow) = with_shadow::decide(
+                drawing.engine(),
+                &draw_pool,
+                workers,
+                &live,
+                &mut facts,
+                &cx,
+                (binding, reads, lends),
+            );
+            let written_count = RECORDS_WRITTEN.with(Cell::get) as usize;
+            if expect_whole {
+                assert_eq!(
+                    written_count,
+                    workers.len(),
+                    "{label} seed {seed}: must keep whole write"
+                );
+            }
+            if !got.trace().drew_first() {
+                saw_fallback = true;
+            }
+
+            let live = Live::at(writing.engine(), &clock, now, loads, session_key);
+            let mut facts = base;
+            facts.now_micros = live.now_micros();
+            let (written, pool_facts) = whole_pool.write(workers, &live, &mut rows);
+            let expected =
+                writing
+                    .engine()
+                    .decide_keeping(&facts, &pool_facts, written, &cx, &mut scratch);
+            let expected_shadow = if budget_left(&facts) < SHADOW_FLOOR
+                || matches!(reads, ShadowRows::Own | ShadowRows::Apart)
+            {
+                (Some(ShadowKind::Skipped), None)
+            } else {
+                let s_facts = if reads == ShadowRows::Unnamed {
+                    RequestFacts {
+                        named: None,
+                        ..facts
+                    }
+                } else {
+                    facts
+                };
+                match writing
+                    .engine()
+                    .shadow(&s_facts, &pool_facts, written, &cx, &mut scratch)
+                {
+                    Some(decision) => (
+                        Some(ShadowKind::of(&expected, &decision)),
+                        decision
+                            .pick()
+                            .and_then(|p| p.targets.first())
+                            .map(|t| t.id),
+                    ),
+                    None => (None, None),
+                }
+            };
+
+            let got_pair = shadow_pair(got_shadow);
+            if matches!(got_pair.0, Some(ShadowKind::OtherTarget)) {
+                saw_differ = true;
+            }
+            assert_eq!(
+                targets(&got),
+                targets(&expected),
+                "{label} live seed {seed}"
+            );
+            assert_eq!(got_pair, expected_shadow, "{label} shadow seed {seed}");
+        }
+        (saw_fallback, saw_differ)
+    };
+
+    // 1. Mixed fleets across pool sizes (below and above DRAW_FROM), including ties.
+    for size in [7, 8, 16, 64] {
+        let (workers, loads) = mixed_fleet(size);
+        let cx = Constraints::default();
+        check_canary(
+            &format!("canary-mixed-{size}"),
+            twin_power_of_two(Some(100)),
+            &workers,
+            Some(&loads),
+            None,
+            false,
+            &cx,
+            64,
+        );
+        check_shadow(
+            &format!("shadow-twin-mixed-{size}"),
+            twin_power_of_two(None),
+            &workers,
+            Some(&loads),
+            None,
+            None,
+            0,
+            size < DRAW_FROM,
+            64,
+        );
+    }
+
+    // 2. Heavy refusal fleet: 56 of 64 workers NotReady forces DRAW_BOUND (8) fallbacks and ties.
+    let sparse = fleet(64);
+    for (at, worker) in sparse.iter().enumerate() {
+        if at % 8 != 0 {
+            worker.set_status(WorkerStatus::NotReady);
+        }
+    }
+    let cx = Constraints::default();
+    check_canary(
+        "canary-draw-bound-fallback",
+        twin_power_of_two(Some(100)),
+        &sparse,
+        None,
+        None,
+        false,
+        &cx,
+        128,
+    );
+    let (saw_fallback, _) = check_shadow(
+        "shadow-twin-draw-bound-fallback",
+        twin_power_of_two(None),
+        &sparse,
+        None,
+        None,
+        None,
+        0,
+        false,
+        128,
+    );
+    assert!(
+        saw_fallback,
+        "sparse fleet must exercise DRAW_BOUND fallback"
+    );
+
+    // 3. Distinct draw-first shadow (power-of-two live + random shadow): writes few rows, produces Agree & Differ.
+    let random_profile = PolicySpec::preset("random")
+        .expect("preset")
+        .profiles
+        .into_values()
+        .next()
+        .expect("profile");
+    let p2_with_random = with_second(
+        PolicySpec::preset("power_of_two").expect("preset"),
+        random_profile.clone(),
+        None,
+    );
+    let (workers64, loads64) = mixed_fleet(64);
+    let (_, saw_differ) = check_shadow(
+        "shadow-random",
+        p2_with_random.clone(),
+        &workers64,
+        Some(&loads64),
+        None,
+        None,
+        0,
+        false,
+        64,
+    );
+    assert!(
+        saw_differ,
+        "distinct draw-first shadow must exercise AnotherTarget"
+    );
+    // Same distinct shadow on the sparse fleet (both live and shadow hit DRAW_BOUND fallback).
+    let (saw_fallback, _) = check_shadow(
+        "shadow-random-fallback",
+        p2_with_random,
+        &sparse,
+        None,
+        None,
+        None,
+        0,
+        false,
+        64,
+    );
+    assert!(
+        saw_fallback,
+        "sparse fleet under distinct shadow must exercise fallback"
+    );
+
+    // 4. Canary with first_alone = true still returns up to 4 targets (round-robin canary).
+    let rr_profile = PolicySpec::preset("round_robin")
+        .expect("preset")
+        .profiles
+        .into_values()
+        .next()
+        .expect("profile");
+    let p2_rr_canary = with_second(
+        PolicySpec::preset("power_of_two").expect("preset"),
+        rr_profile.clone(),
+        Some(100),
+    );
+    let ready32 = fleet(32);
+    check_canary(
+        "canary-rr-first-alone",
+        p2_rr_canary.clone(),
+        &ready32,
+        None,
+        None,
+        true,
+        &cx,
+        16,
+    );
+    let spec = applied_of(p2_rr_canary);
+    let clock = DecisionClock::new();
+    let pool = PoolRecords::new(&ready32, &spec, &clock);
+    let live = Live::at(spec.engine(), &clock, Instant::now(), None, None).first_alone(true);
+    let got = decide_by_canary(spec.engine(), &pool, &ready32, &live, &mut single(), &cx);
+    assert_eq!(
+        got.pick().expect("pick").targets.len(),
+        4,
+        "canary takes back first_alone"
+    );
+
+    // 5. Round-robin shadow does not advance the pool's turn word and matches whole write.
+    let p2_rr_shadow = with_second(
+        PolicySpec::preset("power_of_two").expect("preset"),
+        rr_profile,
+        None,
+    );
+    check_shadow(
+        "shadow-round-robin",
+        p2_rr_shadow,
+        &workers64,
+        Some(&loads64),
+        None,
+        None,
+        0,
+        false,
+        32,
+    );
+
+    // 6. Whole-pass shadows (best/ranked, assignment, session rule) and skipped budget keep whole write.
+    let best_profile = PolicySpec::preset("least_load")
+        .expect("preset")
+        .profiles
+        .into_values()
+        .next()
+        .expect("profile");
+    check_shadow(
+        "shadow-best-ranked",
+        with_second(
+            PolicySpec::preset("power_of_two").expect("preset"),
+            best_profile,
+            None,
+        ),
+        &workers64,
+        Some(&loads64),
+        None,
+        None,
+        0,
+        true,
+        32,
+    );
+
+    let manual_profile = PolicySpec::preset("manual")
+        .expect("preset")
+        .profiles
+        .into_values()
+        .next()
+        .expect("profile");
+    check_shadow(
+        "shadow-assignment",
+        with_second(
+            PolicySpec::preset("power_of_two").expect("preset"),
+            manual_profile,
+            None,
+        ),
+        &workers64,
+        Some(&loads64),
+        None,
+        None,
+        0,
+        true,
+        32,
+    );
+
+    let mut sessions_doc = PolicySpec::preset("manual").expect("preset");
+    let p2_profile = PolicySpec::preset("power_of_two")
+        .expect("preset")
+        .profiles
+        .into_values()
+        .next()
+        .expect("profile");
+    sessions_doc
+        .profiles
+        .insert("power_of_two".into(), p2_profile.clone());
+    sessions_doc.profiles.insert("next".into(), p2_profile);
+    sessions_doc.bindings[0].profile = Some(ProfileNames::One("power_of_two".into()));
+    sessions_doc.bindings[0].shadow = Some(ShadowSpec::Profile("next".into()));
+    check_shadow(
+        "shadow-sessions-keyed",
+        sessions_doc,
+        &workers64,
+        Some(&loads64),
+        None,
+        Some("talk-1"),
+        0,
+        true,
+        32,
+    );
+
+    check_shadow(
+        "shadow-skipped-budget",
+        twin_power_of_two(None),
+        &workers64,
+        Some(&loads64),
+        None,
+        None,
+        (SHADOW_FLOOR.as_micros() as u32).saturating_sub(1),
+        true,
+        16,
+    );
+
+    // 7. Unnamed canary and shadow (`named` rows present for live profile that reads affinity,
+    // while canary/shadow profile reads none).
+    let cache_doc = PolicySpec::preset("cache_aware").expect("preset");
+    let p2_profile = PolicySpec::preset("power_of_two")
+        .expect("preset")
+        .profiles
+        .into_values()
+        .next()
+        .expect("profile");
+    let holders = [AffinityHolder {
+        row: 3,
+        overlap_blocks: 8,
+        predicted_blocks: 0,
+    }];
+    let named = Some(AffinityRows {
+        holders: &holders,
+        warming: &[],
+        ..AffinityRows::default()
+    });
+    check_canary(
+        "canary-unnamed",
+        with_second(cache_doc.clone(), p2_profile.clone(), Some(100)),
+        &workers64,
+        Some(&loads64),
+        named,
+        false,
+        &cx,
+        32,
+    );
+    // With `named` rows within sample, `cache_aware` draws too: both live and shadow draw.
+    check_shadow(
+        "shadow-unnamed-drawn",
+        with_second(cache_doc.clone(), p2_profile.clone(), None),
+        &workers64,
+        Some(&loads64),
+        named,
+        None,
+        0,
+        false,
+        32,
+    );
+    // Without `named` rows, `cache_aware` takes the whole pass: shadow must keep whole write.
+    check_shadow(
+        "shadow-unnamed-whole",
+        with_second(cache_doc, p2_profile, None),
+        &workers64,
+        Some(&loads64),
+        None,
+        None,
+        0,
+        true,
+        16,
+    );
+
+    // 8. Canary held to places (`cx.places`) matches whole write seed-for-seed.
+    let places = [1u32, 3, 7, 15];
+    let held_cx = Constraints {
+        places: Some(&places),
+        ..Constraints::default()
+    };
+    check_canary(
+        "canary-held-places",
+        twin_power_of_two(Some(100)),
+        &workers64,
+        Some(&loads64),
+        None,
+        false,
+        &held_cx,
+        32,
+    );
 }

@@ -146,7 +146,7 @@ fn the_harness_own_growth_file_names_cells_of_its_table() {
     let (growth, table) = (Growth::builtin().unwrap(), Table::current().unwrap());
     assert_eq!(growth.flat_under, Some(1.02));
     assert_eq!(growth.per_candidate_under, Some(1.02));
-    assert_eq!(growth.allow.len(), 11);
+    assert_eq!(growth.allow.len(), 9);
     for cell in &growth.full_pass {
         assert!(
             table.cell(cell).is_some(),
@@ -286,11 +286,11 @@ fn growth_judges_flat_full_pass_suspect_and_allowlisted_cells() {
             &[250_000.0, 250_000.0],
         ),
         (
-            "canary-half/64/valgrind_instructions_per_decision",
+            "pair/64/valgrind_instructions_per_decision",
             &[3_890.0, 3_890.0],
         ),
         (
-            "canary-half/512/valgrind_instructions_per_decision",
+            "pair/512/valgrind_instructions_per_decision",
             &[5_915.0, 5_915.0],
         ),
     ];
@@ -303,8 +303,8 @@ fn growth_judges_flat_full_pass_suspect_and_allowlisted_cells() {
     assert_eq!(by_cell("scheduler-pass").verdict, GrowthVerdict::Over);
     assert_eq!(by_cell("all-overloaded").verdict, GrowthVerdict::Within);
     assert_eq!(by_cell("pick-best").verdict, GrowthVerdict::Over);
-    assert_eq!(by_cell("canary-half").verdict, GrowthVerdict::Allowed);
-    assert_eq!(by_cell("canary-half").allowed.as_deref(), Some("#11831"));
+    assert_eq!(by_cell("pair").verdict, GrowthVerdict::Allowed);
+    assert_eq!(by_cell("pair").allowed.as_deref(), Some("#11332"));
 
     let md = growth_markdown(&rows);
     assert!(md.starts_with("### Growth gate: FAIL"), "{md}");
@@ -313,7 +313,9 @@ fn growth_judges_flat_full_pass_suspect_and_allowlisted_cells() {
         "{md}"
     );
     assert!(
-        md.contains("| canary-half | flat | 3,890.0 | 5,915.0 | 1.5206 | 0.0000 | <= 1.02 | allowed (#11831) |"),
+        md.contains(
+            "| pair | flat | 3,890.0 | 5,915.0 | 1.5206 | 0.0000 | <= 1.02 | allowed (#11332) |"
+        ),
         "{md}"
     );
     assert!(

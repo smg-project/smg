@@ -2616,6 +2616,9 @@ impl KeptRows {
 struct Buffers {
     /// The rows a draw asks about, written one by one.
     rows: Vec<Candidate>,
+    /// Per-row generation marks for a shadowed draw so no worker is read twice.
+    written: Vec<u32>,
+    stamp: u32,
     /// Every row of the list the thread wrote whole last, kept between its
     /// decisions, and which rows they are.
     whole: Vec<Candidate>,

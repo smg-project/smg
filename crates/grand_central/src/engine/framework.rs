@@ -6449,6 +6449,20 @@ impl Drawn {
     }
 }
 
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShadowDrawn {
+    live: Drawn,
+    shadow: Drawn,
+}
+
+#[cfg(feature = "in-process")]
+impl ShadowDrawn {
+    pub(crate) const fn live(self) -> Drawn {
+        self.live
+    }
+}
+
 /// What the draw of a retry is, as [`Engine::drawn_retried`] found it.
 #[cfg(feature = "in-process")]
 #[derive(Clone, Copy, Debug)]
@@ -6479,6 +6493,11 @@ fn unwritten(fixed: &Candidate) -> Candidate {
     row.health.overloaded = true;
     row.in_flight = u32::MAX;
     row
+}
+
+#[cfg(all(debug_assertions, feature = "in-process"))]
+thread_local! {
+    static KEEP_DRAWN_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// [`run_drawn`] for a host that keeps the fixed half of its rows and
@@ -6573,8 +6592,10 @@ fn run_drawn_written<const AGAIN: bool>(
     };
     if left.is_none() {
         #[cfg(debug_assertions)]
-        for (row, fixed) in rows.iter_mut().zip(fixed) {
-            *row = unwritten(fixed);
+        if !KEEP_DRAWN_ROWS.with(|keep| keep.replace(false)) {
+            for (row, fixed) in rows.iter_mut().zip(fixed) {
+                *row = unwritten(fixed);
+            }
         }
         buf.reserve_empty(fixed.len());
     }
@@ -14090,6 +14111,121 @@ impl Engine {
             }
         }
         Some(decision)
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(super) fn profile_draws(
+        &self,
+        index: u16,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        rows: usize,
+        unnamed: bool,
+    ) -> bool {
+        let at = usize::from(index);
+        if rows < self.written_from.get(at).copied().unwrap_or(usize::MAX) {
+            return false;
+        }
+        let marks = self.marks[at];
+        if !marks.asks_nothing_first()
+            || (marks.first() & (Marks::ENGINES | Marks::OWNS) != 0 && !pool.engines.is_empty())
+        {
+            return false;
+        }
+        let ahead = marks.ahead();
+        ahead == Marks::DRAWS_FIRST
+            || (!unnamed && facts.named.is_some() && ahead & Marks::JOINED != 0)
+            || (!unnamed && ahead & Marks::EVERY_HOLDER != 0 && self.within_sample(at, facts))
+    }
+
+    /// Both draws for `binding` when both live and shadow draw first from [`DRAW_FROM`] rows up.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn drawn_for_shadow(
+        &self,
+        binding: u32,
+        unnamed: bool,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        rows: usize,
+    ) -> Option<ShadowDrawn> {
+        if rows < DRAW_FROM || !facts.affinity.is_empty() {
+            return None;
+        }
+        let (entry, live_index, _) = self.resolve_lent(facts)?;
+        let at = binding as usize;
+        let (shadow_entry, &(placing, shadow_vetoed)) =
+            self.bindings.get(at).zip(self.shadow_rules.get(at))?;
+        if !std::ptr::eq(entry, shadow_entry) {
+            return None;
+        }
+        placing?;
+        let shadow_index = entry.binding.shadow?;
+        let b = &entry.binding;
+        if (b.sessions.is_some() && !facts.session_key.is_none())
+            || matches!((b.plan, facts.phase), (Plan::Epd { .. }, Phase::Encode))
+            || !self.profile_draws(live_index, facts, pool, rows, false)
+            || !self.profile_draws(shadow_index, facts, pool, rows, unnamed)
+        {
+            return None;
+        }
+        Some(ShadowDrawn {
+            live: Drawn {
+                index: live_index,
+                vetoed: entry.vetoed,
+                claims: false,
+            },
+            shadow: Drawn {
+                index: shadow_index,
+                vetoed: shadow_vetoed,
+                claims: false,
+            },
+        })
+    }
+
+    /// Runs the shadow half of a [`ShadowDrawn`] over live's `rows`, with no pool word.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one shadow draw's inputs, as decide_drawn takes them"
+    )]
+    pub(crate) fn shadow_drawn(
+        &self,
+        drawn: ShadowDrawn,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        fixed: &[Candidate],
+        rows: &mut [Candidate],
+        write: &mut dyn FnMut(&Candidate, &mut Candidate),
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Decision {
+        let unlent = self.unlent(
+            drawn.shadow.index,
+            std::slice::from_ref(&drawn.live.index),
+            facts,
+        );
+        let facts = unlent.as_ref().unwrap_or(facts);
+        let pool = &PoolFacts {
+            word: None,
+            ..*pool
+        };
+        #[cfg(debug_assertions)]
+        KEEP_DRAWN_ROWS.with(|keep| keep.set(true));
+        run_drawn_written::<false>(
+            self,
+            drawn.shadow.index,
+            drawn.shadow.vetoed,
+            facts,
+            pool,
+            fixed,
+            rows,
+            write,
+            cx,
+            &mut scratch.single,
+        )
     }
 
     /// The body of the entries. `KEEPS` is the keeping entry's form.
