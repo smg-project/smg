@@ -77,7 +77,7 @@ def _ibv_runner(
 _TOKEN_RE = re.compile(
     r"\s*(?:"
     r"('(?:[^']|'')*')"
-    r"|(\|\||&&|!=|==|[!(),])"
+    r"|(\|\||&&|!=|==|[!(),.])"
     r"|([A-Za-z_][A-Za-z0-9_.-]*)"
     r")"
 )
@@ -145,7 +145,13 @@ def _eval_gha_expr(expr: str, ctx: dict[str, dict[str, Any]]) -> Any:
             take("!")
             val = parse_unary(active)
             return (not val) if active else None
-        return parse_primary(active)
+        value = parse_primary(active)
+        while peek() == ("OP", "."):
+            take(".")
+            key = take()[1]
+            if active:
+                value = value.get(key, "")
+        return value
 
     def parse_primary(active: bool = True) -> Any:
         tok = peek()
@@ -182,7 +188,7 @@ def _eval_gha_expr(expr: str, ctx: dict[str, dict[str, Any]]) -> Any:
         if not active:
             return None
         root, _, key = ident.partition(".")
-        return ctx[root][key]
+        return ctx[root].get(key, "")
 
     result = parse_or()
     assert idx == len(tokens), f"Trailing tokens: {tokens[idx:]!r}"
@@ -1188,6 +1194,56 @@ def test_main_swallows_unexpected_errors_only_on_non_rdma_lanes(monkeypatch):
 
     monkeypatch.setenv("E2E_PD_REQUIRE_RDMA", "1")
     assert preflight.main(["--gpu-vendor", "nvidia"]) == 1
+
+
+def test_amd_runner_pool_and_legacy_overrides():
+    def jobs(workflow):
+        path = REPO_ROOT / ".github/workflows" / f"{workflow}.yml"
+        return yaml.safe_load(path.read_text())["jobs"]
+
+    def check(expr, tier):
+        legacy = {f"SMG_RUNNER_AMD_GPU_{tier}": "previous"}
+        ctx = {"matrix": {"vendor": "amd"}, "vars": {}}
+        assert _eval_gha_expr(expr, ctx) == "mi300x"
+        ctx["vars"].update(legacy)
+        assert _eval_gha_expr(expr, ctx) == "previous"
+        ctx["vars"]["SMG_RUNNER_AMD_GPU"] = "pool"
+        assert _eval_gha_expr(expr, ctx) == "pool"
+
+    pr = jobs("pr-test-rust")
+    check(pr["e2e-1gpu-chat-amd"]["with"]["runner"], 1)
+    check(pr["benchmarks-amd"]["runs-on"], 4)
+    benchmarks = jobs("nightly-benchmark-amd")
+    for job in ("single-vllm", "single-sglang", "multi-vllm", "multi-sglang"):
+        check(benchmarks[job]["runs-on"], 4)
+    steps = jobs("nightly-bfcl")["setup"]["steps"]
+    check(next(s["env"]["AMD_RUNNER"] for s in steps if "AMD_RUNNER" in s.get("env", {})), 8)
+    pd = jobs("nightly-pd")["pd-topologies"]["with"]["runner"]
+    check(pd, 8)
+    ctx = {"matrix": {"vendor": "nvidia"}, "vars": {"SMG_RUNNER_AMD_GPU": "pool"}}
+    assert _eval_gha_expr(pd, ctx) == "4-gpu-h100"
+
+
+@pytest.mark.parametrize("count,exclusive", [(1, False), (2, False), (1, True)])
+def test_resource_container_options_remain_owned_by_the_executor(count, exclusive):
+    workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/e2e-gpu-job.yml").read_text())
+    result = _eval_gha_expr(
+        workflow["jobs"]["run"]["container"],
+        {
+            "inputs": {
+                "resources": json.dumps({"gpus_per_node": count, "exclusive": exclusive}),
+                "container_image": "",
+                "container_options": "--ipc=host",
+            },
+            "vars": {"SMG_CI_GPU_CONTAINER_IMAGE": "rocm:1"},
+        },
+    )
+    expected = {"image": "rocm:1"}
+    if exclusive:
+        expected["options"] = "--ipc=host --ulimit memlock=-1:-1"
+    else:
+        expected["env"] = {"AMD_CI_NODES": "1", "AMD_CI_GPU_COUNT": str(count)}
+    assert result == expected
 
 
 def test_workflows_configure_unlimited_memlock_and_preflight():
