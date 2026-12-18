@@ -659,6 +659,57 @@ fn encode_wire<F: RgbSource, W: StripWriter>(
     Ok(layout.num_patches() / (params.pool * params.pool))
 }
 
+/// For each position `i`, whether `sizes[i]` appears again at some `j > i`.
+fn has_later_same_size(sizes: &[(u32, u32)]) -> Vec<bool> {
+    let mut order: Vec<((u32, u32), usize)> = sizes
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(index, size)| (size, index))
+        .collect();
+    order.sort_unstable();
+    let mut later = vec![false; sizes.len()];
+    for pair in order.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            later[pair[0].1] = true;
+        }
+    }
+    later
+}
+
+/// Per-batch kernel reuse plan decided once ahead of [`stack`]'s frame loop.
+enum SharePlan {
+    None,
+    Uniform(usize),
+    Mixed(Vec<bool>),
+}
+
+impl SharePlan {
+    fn for_batch<F: RgbSource>(frames: &[F], pixels: &Pixels) -> Self {
+        if !pixels.do_resize
+            || pixels.filter != FilterType::CatmullRom
+            || frames.len() <= 1
+            || !frames.iter().all(RgbSource::has_valid_rgb)
+        {
+            return Self::None;
+        }
+        let first = frames[0].dimensions();
+        if frames[1..].iter().all(|frame| frame.dimensions() == first) {
+            return Self::Uniform(frames.len());
+        }
+        let sizes: Vec<(u32, u32)> = frames.iter().map(RgbSource::dimensions).collect();
+        Self::Mixed(has_later_same_size(&sizes))
+    }
+
+    fn repeats_after(&self, index: usize) -> bool {
+        match self {
+            Self::None => false,
+            Self::Uniform(len) => index + 1 < *len,
+            Self::Mixed(later) => later[index],
+        }
+    }
+}
+
 /// Encode a batch of images or frames along the first dimension.
 fn stack<F: RgbSource>(
     frames: &[F],
@@ -681,18 +732,13 @@ fn stack<F: RgbSource>(
     let mut values = scratch::try_take_f32_for_whole_write(elements).map_err(refused)?;
     let mut encoder = BatchEncoder::new(params, pixels);
     let mut layouts = Vec::with_capacity(count);
-    let all_valid = frames.iter().all(RgbSource::has_valid_rgb);
+    let share_plan = SharePlan::for_batch(frames, pixels);
     for (index, (frame, band)) in frames
         .iter()
         .zip(values.chunks_exact_mut(frame_values))
         .enumerate()
     {
-        let size = frame.dimensions();
-        let share = all_valid
-            && frames[index + 1..]
-                .iter()
-                .any(|next| next.dimensions() == size);
-        layouts.push(encoder.encode(frame, share, band)?);
+        layouts.push(encoder.encode(frame, share_plan.repeats_after(index), band)?);
     }
     // Release resize kernels and writer tables before allocating `positions` to keep peak live
     // bytes below the per-frame resize peak.
@@ -1826,6 +1872,45 @@ mod tests {
                     panic!("expected ShapeError for {w}x{h} len={len}");
                 }
             }
+        }
+    }
+
+    /// `has_later_same_size` matches the quadratic oracle across structured and random batches.
+    #[test]
+    fn has_later_same_size_matches_quadratic_oracle() {
+        let oracle = |sizes: &[(u32, u32)]| -> Vec<bool> {
+            (0..sizes.len())
+                .map(|i| sizes[i + 1..].contains(&sizes[i]))
+                .collect()
+        };
+        let fixed: Vec<Vec<(u32, u32)>> = vec![
+            vec![],
+            vec![(64, 64)],
+            vec![(64, 64); 8],
+            vec![(64, 64), (64, 65), (65, 64), (65, 65)],
+            vec![(10, 20), (10, 20), (30, 40), (50, 60)],
+            vec![(10, 20), (30, 40), (10, 20), (50, 60), (30, 40)],
+        ];
+        for batch in fixed {
+            assert_eq!(has_later_same_size(&batch), oracle(&batch), "{batch:?}");
+        }
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 32) as u32
+        };
+        for case in 0..256_usize {
+            let len = (case % 64) + 1;
+            let pool = (case % 16) + 1;
+            let batch: Vec<(u32, u32)> = (0..len)
+                .map(|_| {
+                    let id = next() % pool as u32;
+                    (100 + (id % 5), 200 + (id / 5))
+                })
+                .collect();
+            assert_eq!(has_later_same_size(&batch), oracle(&batch), "case {case}");
         }
     }
 }
