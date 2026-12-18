@@ -117,11 +117,11 @@ pub(crate) fn pick_drawn_ruled(
 }
 
 impl PoolRecords {
-    /// Plain draw over the list's fixed rows ([`Engine::decide_drawn`]), used by [`decide`] and
-    /// [`decide_by_canary`]: a worker's record is written when the draw asks about the worker, and
-    /// the draw's look-ups are paid toward converting the list's reports ([`super::LookUps`]).
-    /// Callers ask it of no request held to places. `rows` grows to the list's length where it is
-    /// shorter. `AGAIN` is [`decide_or_again`]'s flag, handed on to the engine.
+    /// [`decide`]'s plain draw over the list's fixed rows ([`Engine::decide_drawn`]): a worker's
+    /// record is written when the draw asks about the worker, and the draw's look-ups are paid
+    /// toward converting the list's reports ([`super::LookUps`]). [`decide`] asks it of no request
+    /// held to places. `rows` grows to the list's length where it is shorter. `AGAIN` is
+    /// [`decide_or_again`]'s flag, handed on to the engine.
     #[inline(always)]
     #[expect(
         clippy::too_many_arguments,
@@ -618,17 +618,23 @@ fn by_canary_as<const VETOED: bool>(
                 };
                 if !drawn.claims() {
                     if cx.places.is_none() {
-                        return pool.draw::<false>(
-                            engine,
+                        let (rows, written, mark, scratch) = buffers.stamped(pool.len());
+                        let singly = Singly::new(pool, workers, live);
+                        let mut write = |fixed: &Candidate, row: &mut Candidate| {
+                            singly.write_once(fixed, row, written, mark);
+                        };
+                        let decision = engine.decide_drawn::<false>(
                             drawn,
-                            workers,
-                            live,
                             facts,
                             &unsaid,
+                            &pool.fixed,
+                            rows,
+                            &mut write,
                             cx,
-                            &mut buffers.rows,
-                            &mut buffers.scratch,
+                            scratch,
                         );
+                        pool.paid(&singly);
+                        return decision;
                     }
                 } else if let Some(decision) = pool.claim(
                     engine,

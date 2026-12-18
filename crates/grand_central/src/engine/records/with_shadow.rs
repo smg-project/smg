@@ -313,35 +313,10 @@ fn draw_shadow(
     (binding, unnamed, lends): (u32, bool, Lends<'_>),
     buffers: &mut Buffers,
 ) -> (Decision, Shadow) {
-    let Buffers {
-        rows,
-        written,
-        stamp,
-        scratch,
-        ..
-    } = buffers;
-    if rows.len() < pool.len() {
-        rows.resize(pool.len(), Candidate::default());
-    }
-    if written.len() < pool.len() {
-        written.resize(pool.len(), 0);
-    }
-    *stamp = stamp.wrapping_add(1);
-    if *stamp == 0 {
-        written.fill(0);
-        *stamp = 1;
-    }
-    let mark = *stamp;
-    let (rows, written) = (&mut rows[..pool.len()], &mut written[..pool.len()]);
+    let (rows, written, mark, scratch) = buffers.stamped(pool.len());
     let singly = Singly::new(pool, workers, live);
     let mut write = |fixed: &Candidate, row: &mut Candidate| {
-        if let Some(slot) = written.get_mut(fixed.position as usize) {
-            if *slot == mark {
-                return;
-            }
-            *slot = mark;
-        }
-        singly.write(fixed, row);
+        singly.write_once(fixed, row, written, mark);
     };
     let decided = engine.decide_drawn::<false>(
         drawn.live(),
@@ -353,6 +328,7 @@ fn draw_shadow(
         cx,
         scratch,
     );
+    let all_written = !decided.trace().drew_first();
     let ran = catch_unwind(AssertUnwindSafe(|| {
         let lent = engine
             .names_a_shadow_on_a_ring()
@@ -373,6 +349,7 @@ fn draw_shadow(
         };
         engine.shadow_drawn(
             drawn,
+            all_written,
             facts,
             unsaid,
             &pool.fixed,

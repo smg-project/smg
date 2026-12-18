@@ -1902,6 +1902,9 @@ struct Buffers {
     /// between those two asks.
     #[cfg(feature = "in-process")]
     left: Option<DrawLeft>,
+    /// Whether every row carried a load report in the last [`run_drawn_written`] fallback.
+    #[cfg(feature = "in-process")]
+    fallback_reported: bool,
 }
 
 /// A draw that made no decision for a host that asks to be asked again
@@ -6542,6 +6545,12 @@ thread_local! {
     static KEEP_DRAWN_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(all(test, feature = "in-process"))]
+thread_local! {
+    /// Counts full-pool fallback scans executed by [`run_drawn_written`].
+    pub(crate) static DRAWN_FALLBACK_SCANS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// [`run_drawn`] for a host that keeps the fixed half of its rows and
 /// writes a row's record when the decision asks about the row: the picker
 /// draws over `fixed`, the rows as they stand with no live value, and the
@@ -6783,11 +6792,14 @@ fn run_drawn_written<const AGAIN: bool>(
     // The draw says nothing of the pool: the whole pass reads every row,
     // and the pool's facts say of the rows written what a host that wrote
     // them first says ([`PoolFacts::reported`]).
+    #[cfg(test)]
+    DRAWN_FALLBACK_SCANS.with(|scans| scans.set(scans.get() + 1));
     let mut reported = true;
     for (row, fixed) in rows.iter_mut().zip(fixed) {
         write(fixed, row);
         reported &= row.load.is_some();
     }
+    buf.fallback_reported = reported;
     let pool = &PoolFacts { reported, ..*pool };
     let set = Set {
         candidates: rows,
@@ -14244,7 +14256,9 @@ impl Engine {
         })
     }
 
-    /// Runs the shadow half of a [`ShadowDrawn`] over live's `rows`, with no pool word.
+    /// Runs the shadow half of a [`ShadowDrawn`] over live's `rows`, with no pool word. When
+    /// `all_written` is true (live fell back and populated every row), reuses `rows` and the saved
+    /// `reported` flag via [`run_drawn`] instead of rescanning the candidate list.
     #[cfg(feature = "in-process")]
     #[inline]
     #[expect(
@@ -14254,6 +14268,7 @@ impl Engine {
     pub(crate) fn shadow_drawn(
         &self,
         drawn: ShadowDrawn,
+        all_written: bool,
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
         fixed: &[Candidate],
@@ -14268,6 +14283,30 @@ impl Engine {
             facts,
         );
         let facts = unlent.as_ref().unwrap_or(facts);
+        if all_written {
+            let pool = &PoolFacts {
+                word: None,
+                reported: scratch.single.fallback_reported,
+                ..*pool
+            };
+            let set = Set {
+                candidates: rows,
+                class: None,
+                partnered: None,
+                fold: None,
+                encode: false,
+                vetoed: drawn.shadow.vetoed,
+            };
+            return run_drawn(
+                self,
+                drawn.shadow.index,
+                facts,
+                pool,
+                set,
+                cx,
+                &mut scratch.single,
+            );
+        }
         let pool = &PoolFacts {
             word: None,
             ..*pool

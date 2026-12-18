@@ -2484,6 +2484,18 @@ impl<'a> Singly<'a> {
         }
     }
 
+    /// Writes `fixed` into `row` at most once per decision `mark`.
+    #[inline(always)]
+    fn write_once(&self, fixed: &Candidate, row: &mut Candidate, written: &mut [u32], mark: u32) {
+        if let Some(slot) = written.get_mut(fixed.position as usize) {
+            if *slot == mark {
+                return;
+            }
+            *slot = mark;
+        }
+        self.write(fixed, row);
+    }
+
     /// [`Self::write`] where the caller has asked whether the decision's
     /// records rest, `REST`: a pair's draws ask once a decision
     /// ([`PoolRecords::decide_pair_drawn`]). A record at rest reads no
@@ -2625,7 +2637,7 @@ impl KeptRows {
 struct Buffers {
     /// The rows a draw asks about, written one by one.
     rows: Vec<Candidate>,
-    /// Per-row generation marks for a shadowed draw so no worker is read twice.
+    /// Per-row generation marks for canary and shadowed draws so no worker is read twice.
     written: Vec<u32>,
     stamp: u32,
     /// Every row of the list the thread wrote whole last, kept between its
@@ -2634,6 +2646,30 @@ struct Buffers {
     stands: Standing,
     scratch: Scratch,
     targets: Targets,
+}
+
+impl Buffers {
+    /// Prepares `rows` and per-row generation marks for one draw over `len` workers.
+    #[inline(always)]
+    fn stamped(&mut self, len: usize) -> (&mut [Candidate], &mut [u32], u32, &mut Scratch) {
+        if self.rows.len() < len {
+            self.rows.resize(len, Candidate::default());
+        }
+        if self.written.len() < len {
+            self.written.resize(len, 0);
+        }
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.written.fill(0);
+            self.stamp = 1;
+        }
+        (
+            &mut self.rows[..len],
+            &mut self.written[..len],
+            self.stamp,
+            &mut self.scratch,
+        )
+    }
 }
 
 thread_local! {
