@@ -414,11 +414,17 @@ fn write_patch_planes<W: PatchPlanesWriter>(
     }
 }
 
+type F16RoadKey = [[u64; 3]; 2];
+
 /// Validated `float16` wire formula decided once at processor construction.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct MoonVitF16Road(Option<(F16Formula, [[u8; 2]; 3])>);
+pub(crate) struct MoonVitF16Road(Option<(F16RoadKey, F16Formula, [[u8; 2]; 3])>);
 
 impl MoonVitF16Road {
+    fn key(params: &MoonVitParams) -> F16RoadKey {
+        [params.mean, params.std].map(|a| a.map(f64::to_bits))
+    }
+
     /// Validates `params`'s `float16` formula once against its wire levels.
     pub(crate) fn for_params(params: &MoonVitParams) -> Self {
         let norm = wire_norm(params);
@@ -427,7 +433,14 @@ impl MoonVitF16Road {
             return Self(None);
         }
         let pad = [levels[0][0], levels[1][0], levels[2][0]];
-        Self(F16Formula::reproducing(&norm, &levels).map(|formula| (formula, pad)))
+        let key = Self::key(params);
+        Self(F16Formula::reproducing(&norm, &levels).map(|formula| (key, formula, pad)))
+    }
+
+    /// Returns the validated formula when `params`'s normalization matches this road's key.
+    fn formula_for(self, params: &MoonVitParams) -> Option<(F16Formula, [[u8; 2]; 3])> {
+        self.0
+            .and_then(|(key, formula, pad)| (key == Self::key(params)).then_some((formula, pad)))
     }
 
     #[cfg(test)]
@@ -539,7 +552,7 @@ pub(crate) fn preprocess_wire(
     let on_wire: fn([[f32; 256]; 3]) -> WireLevels = match dtype {
         EncoderDtype::BFloat16 => on_wire::<BFLOAT16>,
         EncoderDtype::Float16 => {
-            if let Some((formula, pad)) = f16_road.0 {
+            if let Some((formula, pad)) = f16_road.formula_for(&params) {
                 return Some(preprocess_float16_wire(
                     params,
                     images,
@@ -2015,7 +2028,7 @@ mod tests {
         }
 
         // Dirty 0xA5 buffer directly into write_patch_planes and F16Formula::write_patches.
-        if let Some((formula, pad)) = default_road.0 {
+        if let Some((formula, pad)) = default_road.formula_for(&default_params) {
             for (patch, w, h) in [(14usize, 29usize, 27usize), (14, 15, 5), (16, 17, 19)] {
                 let grid = (w.div_ceil(patch), h.div_ceil(patch));
                 let rgb: Vec<u8> = (0..w * h * 3)
@@ -2053,27 +2066,58 @@ mod tests {
             }
         }
 
-        // Non-reproducing norm still matches reference `preprocess` bytes via table/fallback road.
+        // Non-reproducing norm still matches reference `preprocess` bytes via table road.
         let img = mk_img(29, 27, 3);
         let want_mm = preprocess(mismatch, &[&img], None)
             .expect("mismatch preprocess")
             .encoder_input
             .write_as(EncoderDtype::Float16);
-        if let Some(res) = super::preprocess_wire(
+        let got_mm = super::preprocess_wire(
             mismatch,
             &[&img],
             None,
             EncoderDtype::Float16,
             &MoonVitF32Road::default(),
             MoonVitF16Road::for_params(&mismatch),
-        ) {
-            let got_mm = res
-                .expect("mismatch wire")
-                .encoder_input
-                .into_bytes_as(EncoderDtype::Float16)
-                .expect("mismatch f16");
-            assert_eq!(got_mm, want_mm);
-        }
+        )
+        .expect("mismatch fixture must take table wire")
+        .expect("mismatch wire")
+        .encoder_input
+        .into_bytes_as(EncoderDtype::Float16)
+        .expect("mismatch f16");
+        assert_eq!(got_mm, want_mm);
+
+        // Stale road for different normalization falls back to the table road for `other`.
+        let mut other = default_params;
+        other.mean = [0.25; 3];
+        other.std = [0.5; 3];
+        let got_stale = super::preprocess_wire(
+            other,
+            &[&img],
+            None,
+            EncoderDtype::Float16,
+            &MoonVitF32Road::default(),
+            default_road,
+        )
+        .expect("stale f16 wire")
+        .expect("stale ok")
+        .encoder_input
+        .into_bytes_as(EncoderDtype::Float16)
+        .expect("stale f16");
+        let want_other = super::preprocess_wire(
+            other,
+            &[&img],
+            None,
+            EncoderDtype::Float16,
+            &MoonVitF32Road::default(),
+            MoonVitF16Road(None),
+        )
+        .expect("other table wire")
+        .expect("other table ok")
+        .encoder_input
+        .into_bytes_as(EncoderDtype::Float16)
+        .expect("other table f16");
+        assert_eq!(got_stale, want_other, "stale f16 road must take table road");
 
         // Overflowing element count (`elements * 2`) refuses with ReserveRefused.
         let mut huge = default_params;
