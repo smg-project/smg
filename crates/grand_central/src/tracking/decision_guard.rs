@@ -597,7 +597,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
 
     /// Joins the kind of source a single request's routing key came `from` to what the handle was
     /// told ([`Self::take_as_told`]); the placing call states it without reading the decision. The
-    /// placement reads it with the decision's verdict where it is asked its word on the key
+    /// placement reads the kind with the decision's verdict where it is asked its word on the key
     /// ([`Told::key_read`]).
     #[cfg(feature = "in-process")]
     #[inline]
