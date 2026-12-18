@@ -2749,6 +2749,95 @@ fn a_glm53_flash_refused_clip_allocates_no_more_than_the_one_off_road() {
     }
 }
 
+/// Valid resized GLM-5.3-Flash clips build one shared bicubic kernel set instead of rebuilding
+/// per frame, while unresized clips build none.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_glm53_flash_resized_video_clip_builds_shared_kernels_once() {
+    use llm_multimodal::{types::RgbFrameRef, vision::processor::VideoClipOptions};
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let config = serde_json::json!({ "model_type": "glm53_flash" });
+    let metadata = ModelMetadata {
+        model_id: "glm-5.3-flash",
+        tokenizer: &NoTokenizer,
+        config: &config,
+    };
+    let registry = ModelRegistry::new();
+    let spec = registry.lookup(&metadata).expect("the glm53_flash spec");
+    let budget =
+        PreProcessorConfig::from_json(r#"{"do_resize":true,"min_pixels":1,"max_pixels":6272}"#)
+            .unwrap();
+    let processor = spec
+        .vision_processor(&config, &budget, Modality::Video)
+        .expect("the glm53_flash video processor");
+    let clip = VideoClipOptions::sampled_at(2.0);
+
+    // Distinct prime widths keep each clip cold in KEPT_KERNELS; one-off fallback rebuilds
+    // kernels twice on frames 0 and 1, whereas shared ClipResize builds once for the clip.
+    let f1_raw = vec![11_u8; 1_999 * 1_333 * 3];
+    let f2_raw = vec![23_u8; 1_997 * 1_333 * 3];
+    let f3_raw = vec![37_u8; 1_993 * 1_333 * 3];
+    let one = [RgbFrameRef {
+        width: 1_999,
+        height: 1_333,
+        data: &f1_raw,
+    }];
+    let two = [RgbFrameRef {
+        width: 1_997,
+        height: 1_333,
+        data: &f2_raw,
+    }; 2];
+    let three = [RgbFrameRef {
+        width: 1_993,
+        height: 1_333,
+        data: &f3_raw,
+    }; 3];
+
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let (r1, c1) = counted(|| processor.preprocess_video_rgb(&one, &clip));
+    assert!(r1.is_ok(), "1-frame resized clip must succeed: {r1:?}");
+
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let (r2, c2) = counted(|| processor.preprocess_video_rgb(&two, &clip));
+    assert!(r2.is_ok(), "2-frame resized clip must succeed: {r2:?}");
+    // One-off fallback builds the kernel set on both frame 0 and frame 1 (~2 * c1);
+    // shared ClipResize builds once, adding only frame 1's per-frame resize scratch.
+    assert!(
+        c2.bytes * 3 < c1.bytes * 5 && c2.calls < c1.calls + 12,
+        "2-frame clip rebuilt kernels instead of sharing: two={c2:?} one={c1:?}"
+    );
+
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let (r3, c3) = counted(|| processor.preprocess_video_rgb(&three, &clip));
+    assert!(r3.is_ok(), "3-frame resized clip must succeed: {r3:?}");
+    let per_extra_frame = c2.bytes.saturating_sub(c1.bytes);
+    assert!(
+        c3.bytes < c1.bytes + 2 * per_extra_frame + 32_768 && c3.calls < c1.calls + 20,
+        "3-frame clip rebuilt kernels instead of sharing: three={c3:?} two={c2:?} one={c1:?}"
+    );
+
+    // An unresized clip already on the patch grid builds no kernels at all.
+    let unresized_raw = vec![5_u8; 28 * 28 * 3];
+    let unresized = [RgbFrameRef {
+        width: 28,
+        height: 28,
+        data: &unresized_raw,
+    }; 2];
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let (ru, cu) = counted(|| processor.preprocess_video_rgb(&unresized, &clip));
+    assert!(ru.is_ok(), "unresized clip must succeed: {ru:?}");
+    assert!(
+        cu.large == 0 && cu.bytes * 4 < c1.bytes,
+        "unresized clip must not build resize kernels: unresized={cu:?} one={c1:?}"
+    );
+}
+
 /// LLaVA-NeXT's one-pass wire of a 1080 x 720 image (five samples of 336 by 336) takes
 /// the same large buffers in each float dtype, counted with nothing idle in the pool
 /// ahead of each call, each call on a thread of its own so that no scratch an earlier
