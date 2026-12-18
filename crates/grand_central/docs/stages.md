@@ -552,7 +552,7 @@ These rules hold for the reports:
 
 - A `least-cost` that names a `sent.` term asks the host for load reports even where no term reads one, because a report ends sends.
 
-- A profile that sets `sent_ttl_ms` needs a stage that reads sends, and a `least-cost` with a `sent.` term is one.
+- A profile that sets `sent_ttl_ms` needs a stage or bound admission load limit that reads sends, and a `least-cost` with a `sent.` term is one.
 
 **A worker that lacks a value.**
 With `unreported: { over-least: { request_cost: 13 } }`, a row missing a named value costs 13 for each request in flight above the least reported cost.

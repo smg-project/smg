@@ -12,6 +12,7 @@ use crate::{
     encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs},
     error::TransformError,
     types::AudioClip,
+    vision::scratch,
 };
 
 pub const NEMOTRON_AUDIO_LENGTH_KEY: &str = "audio_signal_length";
@@ -231,12 +232,13 @@ impl NemotronTranscribeAudioProcessor {
             width = width.max(length);
         }
         let elements = padded_batch_elements(batch_size, width, max_bytes)?;
-        let mut samples = reserved_vec(elements, "padded audio batch")?;
-        samples.resize(elements, 0.0);
+        let mut samples = scratch::try_take_f32_from_shelf(elements)
+            .map_err(|error| reserve_refused("failed to allocate padded audio batch", error))?;
+        samples.clear();
         let mut lengths = reserved_vec(batch_size, "audio lengths")?;
         let mut counts = reserved_vec(batch_size, "audio token counts")?;
         let mut sizes = reserved_vec(batch_size, "audio item sizes")?;
-        for (clip, row) in clips.zip(samples.chunks_exact_mut(width)) {
+        for clip in clips {
             // Borrow native-rate clips; keep at most one resampled clip alive.
             let resampled;
             let waveform = if clip.sample_rate == self.params.sample_rate {
@@ -250,10 +252,16 @@ impl NemotronTranscribeAudioProcessor {
             let size = u32::try_from(length)
                 .map_err(|_| TransformError::ShapeError("audio length exceeds u32".to_string()))?;
             // Keep a mismatch in the shared resampler's sizing a typed error.
-            let target = row.get_mut(..waveform.len()).ok_or_else(|| {
-                TransformError::ShapeError("resampled audio exceeds preflight width".to_string())
-            })?;
-            target.copy_from_slice(waveform);
+            if waveform.len() > width {
+                return Err(TransformError::ShapeError(
+                    "resampled audio exceeds preflight width".to_string(),
+                ));
+            }
+            let row_end = samples.len() + width;
+            samples.extend_from_slice(waveform);
+            if samples.len() < row_end {
+                samples.resize(row_end, 0.0);
+            }
             lengths.push(i64::from(size));
             sizes.push((size, 1));
             counts.push(self.params.token_count(length));

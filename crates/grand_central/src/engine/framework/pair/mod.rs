@@ -496,6 +496,7 @@ impl Engine {
         // place of its own first and copied in. A side run by its profile
         // is lent the room, made with the value of a room no road wrote.
         let placed = self.places_side(entry, prefill_index, PairSide::Prefill, &prefill_facts);
+        let mut prefill_full = false;
         let _prefill_pins = (!placed
             && prefill_marks.session_affinity()
             && !prefill_facts.session_key.is_none())
@@ -513,6 +514,7 @@ impl Engine {
                 pool,
                 prefills,
                 run_cx,
+                Some(&mut prefill_full),
                 scratch,
             )
         } else {
@@ -584,6 +586,7 @@ impl Engine {
                         pool,
                         prefills,
                         run_cx,
+                        Some(&mut prefill_full),
                         scratch,
                     );
                 } else {
@@ -823,6 +826,7 @@ impl Engine {
         })
         .flatten();
         let mut last_shed: Option<Shed> = None;
+        let mut decode_full = false;
         for prefill_target in prefill_pick.targets.iter() {
             // A target's position is the host's; a row outside the slice
             // costs that target its turn, never the process.
@@ -857,6 +861,7 @@ impl Engine {
                     partners,
                     decode_cx,
                     binding.decode_shadow.is_some(),
+                    Some(&mut decode_full),
                     scratch,
                 );
             } else {
@@ -1565,6 +1570,7 @@ impl Engine {
                 partners,
                 decode_cx,
                 binding.decode_shadow.is_some(),
+                None,
                 scratch,
             )
         } else {

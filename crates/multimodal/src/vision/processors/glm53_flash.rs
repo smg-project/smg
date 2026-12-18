@@ -9,7 +9,7 @@ use super::qwen_vl_base::pixel_norm;
 use crate::{
     buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm},
-    pixel_convert::WireWriter,
+    pixel_convert::{F16Formula, F16FormulaVerdict, StripWriter, WireWriter},
     types::{Modality, RgbFrameRef},
     vision::{
         execution,
@@ -767,10 +767,8 @@ fn half_table_only(writer: &WireWriter) -> Option<&[[u16; 256]; 3]> {
 /// [`write_wire_blocks`] so the band split, scratch reserve, shape error, edge
 /// strips, and temporal copies live in one frame while each writer
 /// monomorphizes its own inner strip loop.
-trait RunWriter: Sync {
+trait RunWriter: StripWriter {
     const TWIN_BF16: bool = false;
-    fn element_size(&self) -> usize;
-    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize);
     /// Reached only when `Self::TWIN_BF16` is true (`write_wire_blocks`); `TwinBf16`, the sole such writer, overrides it.
     #[inline(always)]
     fn write_run_twin(&self, first: &mut [u8], copies: &mut [u8], src: &[u8], channel: usize) {
@@ -781,15 +779,26 @@ trait RunWriter: Sync {
     }
 }
 
-impl RunWriter for WireWriter {
-    #[inline(always)]
-    fn element_size(&self) -> usize {
-        WireWriter::element_size(self)
-    }
+impl RunWriter for WireWriter {}
 
-    #[inline(always)]
-    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
-        WireWriter::write_run(self, dst, src, channel);
+impl RunWriter for F16Formula {}
+
+/// Out-of-line `float16` formula band writer keeping `WireWriter`'s `bfloat16`
+/// code untouched.
+#[inline(never)]
+fn write_image_wire_f16(
+    rgb: &[u8],
+    geometry: Geometry,
+    params: Params,
+    formula: F16Formula,
+    band: &mut [u8],
+) -> Result<(), TransformError> {
+    let (grid_h, grid_w) = params.patch_grid(geometry);
+    let tasks = execution::task_count(band.len(), grid_h * grid_w, 32);
+    if splits_short_rows(params.patch) {
+        write_image_wire_in_bands_of::<true, _>(rgb, geometry, params, &formula, band, tasks)
+    } else {
+        write_image_wire_in_bands_of::<false, _>(rgb, geometry, params, &formula, band, tasks)
     }
 }
 
@@ -798,9 +807,7 @@ impl RunWriter for WireWriter {
 /// without touching [`WireWriter`] or [`HalfTables`].
 struct TwinBf16<'a>(&'a WireWriter);
 
-impl RunWriter for TwinBf16<'_> {
-    const TWIN_BF16: bool = true;
-
+impl StripWriter for TwinBf16<'_> {
     #[inline(always)]
     fn element_size(&self) -> usize {
         2
@@ -810,6 +817,10 @@ impl RunWriter for TwinBf16<'_> {
     fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
         self.0.write_run(dst, src, channel);
     }
+}
+
+impl RunWriter for TwinBf16<'_> {
+    const TWIN_BF16: bool = true;
 
     #[inline(always)]
     fn write_run_twin(&self, first: &mut [u8], second: &mut [u8], src: &[u8], channel: usize) {
@@ -823,7 +834,7 @@ impl RunWriter for TwinBf16<'_> {
 /// live set.
 struct HalfTables<'a>(&'a [[u16; 256]; 3]);
 
-impl RunWriter for HalfTables<'_> {
+impl StripWriter for HalfTables<'_> {
     #[inline(always)]
     fn element_size(&self) -> usize {
         2
@@ -838,6 +849,8 @@ impl RunWriter for HalfTables<'_> {
         }
     }
 }
+
+impl RunWriter for HalfTables<'_> {}
 
 /// Out-of-line short-row (`splits_short_rows`) band writer specialized for
 /// 16-bit table-only wires (`float16` / non-formula `bfloat16`), keeping the
@@ -1172,6 +1185,7 @@ pub struct Glm53FlashProcessor {
     modality: Modality,
     params: Params,
     pixels: Pixels,
+    f16_formula: F16FormulaVerdict,
 }
 
 impl Default for Glm53FlashProcessor {
@@ -1216,10 +1230,12 @@ impl Glm53FlashProcessor {
         if pixels.do_resize && params.max_pixels < params.factor * params.factor * params.temporal {
             return Err(shape("GLM max_pixels is smaller than one aligned patch"));
         }
+        let f16_formula = F16FormulaVerdict::for_norm(&pixels.norm);
         Ok(Self {
             modality,
             params,
             pixels,
+            f16_formula,
         })
     }
 
@@ -1248,15 +1264,16 @@ impl Glm53FlashProcessor {
         canvas_elements(params, geometry)
     }
 
-    /// [`VisionPreProcessor::preprocess`] written once through `writer`, in
+    /// [`VisionPreProcessor::preprocess`] written once through `write_band`, in
     /// `dtype`: every image's patches straight into the wire, in the order
     /// and with the values `preprocess` and the write in `dtype` give them,
     /// and no byte tensor between.
+    #[inline(never)]
     fn preprocess_into_wire(
         &self,
         images: &[&DynamicImage],
         dtype: EncoderDtype,
-        writer: &WireWriter,
+        write_band: impl Fn(&[u8], Geometry, Params, &mut [u8]) -> Result<(), TransformError>,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         TransformError::if_empty(images)?;
         let params = self.params_for(Modality::Image)?;
@@ -1268,7 +1285,7 @@ impl Glm53FlashProcessor {
             .iter()
             .map(|&geometry| canvas_elements(params, geometry))
             .collect::<Result<Vec<_>, _>>()?;
-        let len = wire_len(&elements, writer.element_size())?;
+        let len = wire_len(&elements, dtype.element_size())?;
         // A pooled buffer: its bytes are a previous request's until every
         // image's band is written, and the bands cover it.
         let mut wire = buffer_pool::try_take(len).map_err(|error| {
@@ -1280,10 +1297,10 @@ impl Glm53FlashProcessor {
             let mut rest = wire.as_mut_slice();
             for ((image, &geometry), elements) in images.iter().zip(&geometries).zip(elements) {
                 // A part of `len`, whose sum and product are checked.
-                let (band, tail) = rest.split_at_mut(elements * writer.element_size());
+                let (band, tail) = rest.split_at_mut(elements * dtype.element_size());
                 rest = tail;
                 let rgb = prepare(*image, geometry, self.pixels.filter, self.pixels.do_resize)?;
-                write_image_wire(&rgb, geometry, params, writer, band)?;
+                write_band(&rgb, geometry, params, band)?;
                 let (grid_h, grid_w) = params.patch_grid(geometry);
                 let count = grid_h * grid_w;
                 patches += count;
@@ -1405,13 +1422,24 @@ impl VisionPreProcessor for Glm53FlashProcessor {
         if self.modality != Modality::Image {
             return None;
         }
+        if dtype == EncoderDtype::Float16 {
+            if let Some(formula) = self.f16_formula.formula() {
+                return Some(self.preprocess_into_wire(
+                    images,
+                    EncoderDtype::Float16,
+                    |rgb, g, p, band| write_image_wire_f16(rgb, g, p, formula, band),
+                ));
+            }
+        }
         // Made per call: the processor keeps its normalization rather than a
         // table, and `new` takes the vector formula from it where the core
         // has one, which a writer of tables alone (`of_table`) would not.
         // Its tables, 256 values a channel, are small beside one image's
         // wire.
         let writer = WireWriter::new(&self.pixels.norm, dtype)?;
-        Some(self.preprocess_into_wire(images, dtype, &writer))
+        Some(self.preprocess_into_wire(images, dtype, |rgb, g, p, band| {
+            write_image_wire(rgb, g, p, &writer, band)
+        }))
     }
 
     fn preprocess_video(
@@ -2785,10 +2813,11 @@ mod tests {
                 let took = TOOK_SHORT_HALF_TABLE.get();
                 match dtype {
                     EncoderDtype::Float16 => {
+                        let has_formula = F16Formula::for_norm(&proc.pixels.norm).is_some();
                         assert_eq!(
                             took,
-                            usize::from(splits_short_rows(patch)),
-                            "patch={patch} {w}x{h} f16 took={took}"
+                            usize::from(!has_formula && splits_short_rows(patch)),
+                            "patch={patch} {w}x{h} f16 has_formula={has_formula} took={took}"
                         );
                     }
                     EncoderDtype::Float32 | EncoderDtype::Uint8 => {

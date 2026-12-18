@@ -123,7 +123,7 @@ pub(crate) use request_match::TenantBands;
 pub(crate) use request_match::{HeaderAsked, RequestMatch, Tenant};
 pub(crate) use request_sharing::{BesideAPair, CountedRings, HoldersNamed, OfOneModel, RingRead};
 #[cfg(feature = "in-process")]
-pub(crate) use series::{render_hosts, render_spec};
+pub(crate) use series::{render_hosts, render_session_table_full, render_spec};
 use vetoed::{AllVetoed, Count, Half};
 
 /// Drops candidates before scoring. A `soft` filter steps aside when it would
@@ -11759,9 +11759,8 @@ impl Engine {
     /// places put on it, and so is every worker by a stage that a pushed
     /// document brings ([`Self::succeed`] takes over what the standing
     /// counts hold). Each is short by those sends until a report of the
-    /// worker sampled behind them states them. No profile of such a
-    /// document writes a time limit of a send: the validation refuses one
-    /// where no stage of the profile reads the count.
+    /// worker sampled behind them states them, or until `sent_ttl_ms` lets a
+    /// counted send go where the profile bound to a load limit sets one.
     /// Under `sent.in_flight`, an unleased single placement must preserve its
     /// engine notification target even when no admission pool has listed its
     /// worker yet: a sibling admission may join the worker before the
@@ -15019,14 +15018,14 @@ impl Engine {
             // the lifted run leaves nobody is put to the liveness tier.
             return Some(match rule {
                 Some(rule) => self.decide_with_session::<true, false, false, false>(
-                    profile, index, rule, placing, facts, pool, set, cx, scratch,
+                    profile, index, rule, placing, facts, pool, set, cx, None, scratch,
                 ),
                 None => self.keep::<false>(profile, index, None, facts, pool, set, cx, scratch),
             });
         }
         if let Some(rule) = rule {
             return Some(self.decide_with_session::<false, false, false, false>(
-                profile, index, rule, placing, facts, pool, set, cx, scratch,
+                profile, index, rule, placing, facts, pool, set, cx, None, scratch,
             ));
         }
         if marks.session_affinity() && keyed {
@@ -15415,7 +15414,7 @@ impl Engine {
         scratch: &mut Scratch,
     ) -> Decision {
         self.decide_with_session::<KEPT, true, true, KEEPS>(
-            profile, index, rule, placing, facts, pool, set, cx, scratch,
+            profile, index, rule, placing, facts, pool, set, cx, None, scratch,
         )
     }
 
@@ -15480,6 +15479,7 @@ impl Engine {
         pool: &PoolFacts<'_>,
         set: Set<'_>,
         cx: &Constraints<'_>,
+        counted_full: Option<&mut bool>,
         scratch: &mut Scratch,
     ) -> Decision {
         let candidates = set.candidates;
@@ -15508,7 +15508,12 @@ impl Engine {
             "the shadow takes a reading behind a plain decision"
         );
         let pins = if WRITE_SESSIONS {
-            self.sessions.lookup(key, facts.now_micros, rule)
+            match counted_full {
+                Some(counted) => self
+                    .sessions
+                    .lookup_once(key, facts.now_micros, rule, counted),
+                None => self.sessions.lookup(key, facts.now_micros, rule),
+            }
         } else if handed {
             found.pins
         } else {
@@ -16248,6 +16253,7 @@ impl Engine {
         set: Set<'_>,
         cx: &Constraints<'_>,
         keeps: bool,
+        counted_full: Option<&mut bool>,
         scratch: &mut Scratch,
     ) -> Decision {
         // The assignment that places, as the build writes it for a binding
@@ -16270,7 +16276,7 @@ impl Engine {
             Some(rule) if !facts.session_key.is_none() => {
                 if SHADOW {
                     self.decide_with_session::<false, false, false, false>(
-                        profile, index, rule, placing, facts, pool, set, cx, scratch,
+                        profile, index, rule, placing, facts, pool, set, cx, None, scratch,
                     )
                 } else if keeps {
                     // A debug build holds a shadow to a reading that its
@@ -16284,11 +16290,29 @@ impl Engine {
                     // of its read keeps none.
                     scratch.sessions_found.forget();
                     self.decide_with_session::<false, true, DECODE, true>(
-                        profile, index, rule, placing, facts, pool, set, cx, scratch,
+                        profile,
+                        index,
+                        rule,
+                        placing,
+                        facts,
+                        pool,
+                        set,
+                        cx,
+                        counted_full,
+                        scratch,
                     )
                 } else {
                     self.decide_with_session::<false, true, DECODE, false>(
-                        profile, index, rule, placing, facts, pool, set, cx, scratch,
+                        profile,
+                        index,
+                        rule,
+                        placing,
+                        facts,
+                        pool,
+                        set,
+                        cx,
+                        counted_full,
+                        scratch,
                     )
                 }
             }
@@ -16331,6 +16355,7 @@ impl Engine {
         pool: &PoolFacts<'_>,
         prefills: &[Candidate],
         cx: &Constraints<'_>,
+        counted_full: Option<&mut bool>,
         scratch: &mut Scratch,
     ) -> Decision {
         let shown = if firsts {
@@ -16341,7 +16366,16 @@ impl Engine {
         let classes = std::mem::take(shown);
         let set = Set::side(prefills, None, Some(&classes));
         let decision = self.placed_side::<false, SHADOW>(
-            binding, index, profile, facts, pool, set, cx, keeps, scratch,
+            binding,
+            index,
+            profile,
+            facts,
+            pool,
+            set,
+            cx,
+            keeps,
+            counted_full,
+            scratch,
         );
         if firsts {
             scratch.firsts = classes;

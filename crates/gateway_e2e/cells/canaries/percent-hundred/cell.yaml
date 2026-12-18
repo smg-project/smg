@@ -28,3 +28,10 @@ expect:
       name: smg_router_request_body_path_total
       labels: { path: buffered }
       is: 10
+
+mutants:
+  - name: drop-canary
+    spec:
+      bindings:
+        - match: { model: "*" }
+          profile: stable
