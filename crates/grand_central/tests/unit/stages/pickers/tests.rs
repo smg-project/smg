@@ -1076,13 +1076,21 @@ fn a_sampled_best_and_count_first_over_rows_that_tie_take_the_ranked_draws_rows(
                     seed,
                     ..RequestFacts::default()
                 };
+                let want = ranked(&scores, band, seed);
                 for (name, picker) in pickers {
                     let mut out = Targets::new();
                     picker.pick(&facts, &pool, &kept, &scores, band, &mut out);
                     let got: Vec<usize> = out.iter().map(|t| t.position as usize).collect();
                     let said = format!("{name}: {rows} rows under {band:?}, seed {seed}");
-                    assert_eq!(got, ranked(&scores, band, seed), "{said}");
+                    assert_eq!(got, want, "{said}");
                 }
+                let mut drawn = Targets::new();
+                SampledBest::new(8).order_drawn(&facts, &pool, &kept, &scores, band, &mut drawn);
+                let got: Vec<usize> = drawn.iter().map(|t| t.position as usize).collect();
+                assert_eq!(
+                    got, want,
+                    "sampled best order_drawn: {rows} rows under {band:?}, seed {seed}"
+                );
             }
         }
     }

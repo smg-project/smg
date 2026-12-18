@@ -593,7 +593,6 @@ impl Router {
         WorkerSelector::new(&self.worker_registry)
             .select_worker(&SelectWorkerRequest {
                 model_id,
-                headers,
                 worker_type: Some(WorkerType::Regular),
                 connection_mode: Some(ConnectionMode::Http),
                 require_realtime_capable: true,

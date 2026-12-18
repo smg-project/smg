@@ -30,8 +30,7 @@ fn a_form_is_named_as_it_is_written() {
     assert_eq!(Format::named("YAML"), None);
 }
 
-/// What `document` reads as, with the bytes it built and the text among
-/// them.
+/// What `document` reads as, with the bytes it built and the text among them.
 fn weighed(document: &str) -> (Value, usize, usize) {
     let left = Left {
         built: Cell::new(usize::MAX),
@@ -51,14 +50,9 @@ fn weighed(document: &str) -> (Value, usize, usize) {
 const PAST_TEXT: &str =
     "reads as more than 2 bytes of text for each byte of the size bound (131072)";
 
-/// A YAML document reads as the values JSON writes, a key as its text.
-/// Each value weighs what it holds: its own size and its text, a key
-/// its own size, its text and its place in the map, and a list keeps no
-/// room it does not fill. What JSON does not write is refused by name: a
-/// value under a local tag, a number that is not finite, a key written
-/// twice. A global tag is read as YAML reads it: `!!str` leaves a number
-/// its text, `!!int` types a quoted one, and `!!null` refuses a text
-/// that is none. A whole number past 64 bits reads as a fraction.
+/// Reads as the values JSON writes, a key as its text. A value weighs its own size and its text,
+/// a key also its place in the map, and a list keeps no room it does not fill. Refused by name: a
+/// local tag, a number that is not finite, a key written twice.
 #[test]
 fn a_yaml_document_reads_as_the_values_json_writes() {
     let read = read_yaml(
@@ -118,12 +112,8 @@ fn a_yaml_document_reads_as_the_values_json_writes() {
     }
 }
 
-/// A local tag is refused by its name wherever it stands, on a key as on
-/// a value: at the root, in a nested map, in a flow map, on a key that
-/// is a list or a map, with an anchor on either side of the tag, on a
-/// key with nothing under it, and as `!` alone. A handle that a `%TAG`
-/// line resolves to a local name is refused by that name. The name is the
-/// tag's letters as they are written.
+/// A local tag is refused by its name (the tag's letters as written) wherever it stands, on a
+/// key as on a value; a handle that a `%TAG` line resolves to a local name is refused by that name.
 #[test]
 fn a_local_tag_is_refused_by_its_name_on_a_key_as_on_a_value() {
     for (document, tag) in [
@@ -141,8 +131,7 @@ fn a_local_tag_is_refused_by_its_name_on_a_key_as_on_a_value() {
         ("!MiNe a: 1\n", "!MiNe"),
         ("! a: 1\n", "!"),
         ("%TAG !e! !my-\n---\n!e!x a: 1\n", "!my-x"),
-        // The same tag where it was refused before: a value, a list, an
-        // item, a map and the document.
+        // The same tag in a value, a list, an item, a map and the document.
         ("a: !mine 1\n", "!mine"),
         ("a: !mine [1]\n", "!mine"),
         ("a: [!mine 1]\n", "!mine"),
@@ -160,11 +149,10 @@ fn a_local_tag_is_refused_by_its_name_on_a_key_as_on_a_value() {
     }
 }
 
-/// A global tag is read as YAML reads it, by the parser and ahead of
-/// this read. One of the four that type a scalar types it, or refuses
-/// it where its text is none. Any other reads a scalar as its text, a
-/// tag written whole and one a `%TAG` line makes global among them. On
-/// a list, a map or a key a global tag changes nothing.
+/// A global tag is read as YAML reads it, by the parser and ahead of this read. One of the four
+/// that type a scalar types it, or refuses it where its text is none; any other, written whole or
+/// made global by a `%TAG` line, reads a scalar as its text. On a list, a map or a key a global
+/// tag does nothing.
 #[test]
 fn a_global_tag_is_read_as_yaml_reads_it() {
     for (document, read) in [
@@ -222,14 +210,11 @@ fn a_global_tag_is_read_as_yaml_reads_it() {
     }
 }
 
-/// A key with no local tag reads as it did where the parser's string
-/// entry read it. A key that looks like a number, a boolean or a null is
-/// its text as written, plain and quoted, an empty key too. A key by an
-/// alias is its anchor's text. A key weighs its own size, its text and
-/// its place in the map, under a global tag too. The JSON form reads a
-/// key the same way, and a key that begins with `!` there is its text.
-/// A key that is a list or a map is refused at its own place, in the
-/// words the string entry had for it: it wants a key of text, not a tag.
+/// A key with no local tag reads as its text as written, as the parser's string entry reads it:
+/// a number-, boolean- or null-looking key, plain or quoted, an empty key, and an alias key (its
+/// anchor's text), under a global tag too. The JSON form reads a key the same; a key that begins
+/// with `!` there is its text. A list or map key is refused at its own place, in the string
+/// entry's words.
 #[test]
 fn a_key_with_no_local_tag_reads_as_its_text() {
     let texts = read_yaml(
@@ -282,8 +267,8 @@ fn a_key_with_no_local_tag_reads_as_its_text() {
             "{document}"
         );
     }
-    // The rewording is by the parser's phrase: a document that writes
-    // the phrase as a key has it reworded where a refusal quotes the key.
+    // The rewording is by the parser's phrase: a key that spells the phrase is reworded too,
+    // where a refusal quotes the key.
     let phrase = "invalid type: map, expected a YAML tag starting with '!'";
     assert_eq!(
         read_yaml(format!("{{\"{phrase}\": 1, \"{phrase}\": 2}}").as_bytes()),
@@ -291,10 +276,9 @@ fn a_key_with_no_local_tag_reads_as_its_text() {
     );
 }
 
-/// The parser bounds a nest in its own words. A list reads 128 deep and
-/// no deeper. A map that holds a key reads 127 deep, as every nest of the
-/// JSON form does: the read of a key holds one level of the parser's
-/// count. A map that holds none reads 128 deep, as a list does.
+/// The parser bounds a nest in its own words: a list reads 128 deep; a map that holds a key 127,
+/// as every JSON-form nest does, since reading a key holds one level of the parser's count; a map
+/// that holds no key 128.
 #[test]
 fn the_parser_reads_a_list_128_deep_and_a_map_127_deep() {
     let lists = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
@@ -312,9 +296,8 @@ fn the_parser_reads_a_list_128_deep_and_a_map_127_deep() {
     let json = |depth: usize| format!("{}1{}", "{\"a\":".repeat(depth), "}".repeat(depth));
     assert!(read_json(json(127).as_bytes()).is_ok());
     assert!(read_json(json(128).as_bytes()).is_err());
-    // The level held is a key's, and a map with no key in it holds none:
-    // 128 maps read where the innermost is empty. The JSON form counts the
-    // map itself, and refuses them.
+    // 128 maps read where the innermost is empty (it holds no key); the JSON form counts the map
+    // itself and refuses them.
     let hollow = |depth: usize, open: &str| {
         format!("{}{{}}{}", open.repeat(depth - 1), "}".repeat(depth - 1))
     };
@@ -323,10 +306,9 @@ fn the_parser_reads_a_list_128_deep_and_a_map_127_deep() {
     assert!(read_json(hollow(128, "{\"a\":").as_bytes()).is_err());
 }
 
-/// A document reads as no more text than twice the size bound, its keys
-/// among it: the text an alias multiplies is refused by name where the
-/// bytes it builds are under their own bound, and text written out reads
-/// as it is, an escape of two bytes for a character of three too.
+/// A document reads as no more text than twice the size bound, keys included: text an alias
+/// multiplies is refused by name though the bytes built are under their own bound; text written
+/// out reads as it is, an escape of two bytes for a character of three too.
 #[test]
 fn a_yaml_document_reads_as_no_more_text_than_the_size_bound_may() {
     let refused = |document: String| match read_yaml(document.as_bytes()) {
@@ -380,11 +362,9 @@ fn a_read_is_the_bound_and_then_the_forms_reader() {
     assert!(refusal(Format::Json, at).starts_with("not a policy spec in json: "));
 }
 
-/// A typed YAML read takes each of these, and so a host's own did. This
-/// read refuses each by its field or its place, with what a writer does
-/// about it where a plain word of YAML is the cause. A null in a list
-/// where text, a list or a map stands is an item with nothing in it,
-/// and is told so: it has no key to take out.
+/// A refusal names its field or its place, with what a writer does about it where a plain word of
+/// YAML is the cause. A null in a list where text, a list or a map stands is an item with nothing
+/// in it, and is told so: it has no key to take out.
 #[test]
 fn a_refusal_names_its_place_and_what_a_writer_does() {
     const QUOTES: &str = "text that reads as a number, a boolean or a null is written in quotes";
@@ -485,10 +465,8 @@ fn a_refusal_names_its_place_and_what_a_writer_does() {
     );
 }
 
-/// An admission that writes `key`, a name the read does not know, beside
-/// its required fields. The read refuses it by its path, in the words
-/// any such key gets. The admission is off: an old name is refused in
-/// one that does nothing too.
+/// An admission that writes `key`, a name the read does not know, beside its required fields is
+/// refused by its path, in the words any such key gets; also when the admission is off.
 fn an_admissions_key_is_unknown(key: &str) {
     let refusal_of = |key: &str| {
         let document = format!(
@@ -507,23 +485,21 @@ fn an_admissions_key_is_unknown(key: &str) {
     assert_eq!(refused, refusal_of("another").replace("another", key));
 }
 
-/// A queue's `size` was first written `max_held`. The read keeps no name
-/// for that key: it is one it does not know.
+/// `max_held`, the first name of a queue's `size`, is not a name the read keeps: it is refused as
+/// an unknown key.
 #[test]
 fn an_admission_that_writes_max_held_is_refused_as_an_unknown_key() {
     an_admissions_key_is_unknown("max_held");
 }
 
-/// A queue's `timeout_ms` was first written `max_wait_ms`, and that key
-/// is refused alike.
+/// `max_wait_ms`, the first name of a queue's `timeout_ms`, is refused alike.
 #[test]
 fn an_admission_that_writes_max_wait_ms_is_refused_as_an_unknown_key() {
     an_admissions_key_is_unknown("max_wait_ms");
 }
 
-/// A view's runtime list is written `runtimes`, and was written `engines`.
-/// The read still takes the first name, as the same list: the two
-/// documents read as one, in both forms.
+/// A view's runtime list is `runtimes`; the first name, `engines`, is still taken as the same
+/// list, so the two documents read as one, in both forms.
 #[test]
 fn a_view_that_writes_engines_reads_as_one_that_writes_runtimes() {
     let yaml = |key: &str| {
@@ -547,9 +523,8 @@ fn a_view_that_writes_engines_reads_as_one_that_writes_runtimes() {
     }
 }
 
-/// A view that writes the list under both names is refused in both forms,
-/// at the first name and by a text that names the other, whichever key
-/// the document writes first and whatever the two lists hold.
+/// A view that writes the list under both names is refused in both forms, at the first name and
+/// by a text that names the other, whichever key comes first and whatever the two lists hold.
 #[test]
 fn a_view_that_writes_engines_beside_runtimes_is_refused_by_both_names() {
     const TOLD: &str = "view.engines: the first name of `view.runtimes`, which the document \
@@ -574,9 +549,8 @@ fn a_view_that_writes_engines_beside_runtimes_is_refused_by_both_names() {
     );
 }
 
-/// `load_limits` was written `lines`, and `rate_limits` was written
-/// `limits`. The read refuses each old key at its path, by a text that
-/// names the key a writer writes now, in both forms.
+/// `lines` and `limits` are the old keys of `load_limits` and `rate_limits`: each is refused at
+/// its path, in both forms, by a text that names the key to write.
 #[test]
 fn an_admission_that_writes_a_list_under_its_old_key_is_told_the_new_one() {
     for (old, new) in [("lines", "load_limits"), ("limits", "rate_limits")] {
@@ -604,9 +578,8 @@ fn an_admission_that_writes_a_list_under_its_old_key_is_told_the_new_one() {
     );
 }
 
-/// `mode: count-only` was written with another word. The read refuses the
-/// old word as a mode it does not know, at the mode's path, by a text that
-/// names the word a writer writes now.
+/// The old word of `mode: count-only` is refused as a mode the read does not know, at the mode's
+/// path, by a text that names the word to write.
 #[test]
 fn an_admission_that_writes_the_old_word_of_its_mode_is_told_the_modes_words() {
     let old = ["log", "only"].join("-");
@@ -623,11 +596,9 @@ fn an_admission_that_writes_the_old_word_of_its_mode_is_told_the_modes_words() {
     );
 }
 
-/// The view's routing key and a binding's five blocks are optional, and
-/// the key of one with nothing under it reads as the key left out: in
-/// YAML, where the key stands bare or under `~`, and as a JSON null. The
-/// schema file states each of the six as its block or a null. So an
-/// emptied `sessions:` keeps no session, and no read says so.
+/// The view's routing key and a binding's five blocks are optional; one with nothing under it
+/// reads as the key left out (bare or `~` in YAML, null in JSON). The schema file states each of
+/// the six as its block or a null. So an emptied `sessions:` keeps no session, and no read says so.
 #[test]
 fn a_block_with_nothing_under_it_reads_as_the_key_left_out() {
     const BLOCKS: [&str; 5] = ["overload", "sessions", "shadow", "canary", "admission"];
@@ -667,9 +638,8 @@ fn a_block_with_nothing_under_it_reads_as_the_key_left_out() {
     assert_eq!(checked(Format::Json, null), left_out);
 }
 
-/// A whole number past 64 bits reads as a fraction where one stands, as
-/// the JSON form reads it: both forms read one document. Where a whole
-/// number stands, both forms refuse it by its type, in the same words.
+/// A whole number past 64 bits reads as a fraction where one stands, as in the JSON form; where a
+/// whole number stands, both forms refuse it by its type, in the same words.
 #[test]
 fn a_whole_number_past_64_bits_reads_as_a_fraction_as_the_json_form_does() {
     let yaml = "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    \
@@ -694,9 +664,8 @@ fn a_whole_number_past_64_bits_reads_as_a_fraction_as_the_json_form_does() {
     );
 }
 
-/// A limit's seconds of burst are a whole number. A fraction is refused
-/// where the document is read, in both forms: at the word's own path, and
-/// by what the word takes.
+/// A limit's seconds of burst are a whole number: a fraction is refused where the document is
+/// read, in both forms, at the word's own path and by what the word takes.
 #[test]
 fn a_fraction_of_a_limits_seconds_of_burst_is_refused_at_the_words_path() {
     let refused = "admissions.held.rate_limits[0].burst_s: invalid type: floating point `1.5`, \
@@ -715,10 +684,9 @@ fn a_fraction_of_a_limits_seconds_of_burst_is_refused_at_the_words_path() {
     );
 }
 
-/// An admission's `share` takes a number above 0, at most 1, or the word
-/// `auto`. Another word is refused where the document is read, and so is
-/// a written 0, which would read as the word: in both forms, at the key's
-/// own path, and by what the key takes.
+/// An admission's `share` takes a number above 0 and at most 1, or the word `auto`. Another word
+/// is refused where the document is read, and so is a written 0, which would read as the word: in
+/// both forms, at the key's own path, and by what the key takes.
 #[test]
 fn a_share_that_is_no_part_and_no_auto_is_refused_at_the_keys_path() {
     let takes = "expected a number above 0, at most 1, or the word `auto`";
@@ -743,8 +711,8 @@ fn a_share_that_is_no_part_and_no_auto_is_refused_at_the_keys_path() {
     }
 }
 
-/// One document in both forms, with `number` the weight of its one
-/// scorer: what the YAML form reads, which the JSON form reads too.
+/// One document in both forms, with `number` the weight of its one scorer; both forms must read
+/// it the same.
 fn weighted(number: &str) -> PolicySpec {
     let yaml = format!(
         "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    \
@@ -763,12 +731,10 @@ fn weighted(number: &str) -> PolicySpec {
     read
 }
 
-/// A number past single precision reads alike in both forms where a
-/// single stands: as infinite, which the spec's check refuses by its
-/// field. So does the whole number one under the last rounding boundary
-/// of single precision: as a double it is the boundary itself. A long
-/// number at a rounding boundary reads as one single in both forms too:
-/// each form reads a double first, and the field takes it by a cast.
+/// A number past single precision reads as infinite in both forms where a single stands, and the
+/// spec's check refuses it by its field. So does the whole number one under the last rounding
+/// boundary of single precision: as a double it is the boundary itself. A long number at a rounding
+/// boundary reads as one single in both forms: each reads a double first, and the field casts it.
 #[test]
 fn a_number_past_single_precision_reads_alike_in_both_forms() {
     for past in [
@@ -796,9 +762,8 @@ fn a_number_past_single_precision_reads_alike_in_both_forms() {
         other => panic!("{other:?}"),
     };
     assert_eq!(weight("3.4028235e38"), f32::MAX.to_bits());
-    // Just over the middle of the single 1 + 2^-22 and the next above:
-    // the nearest double is that middle, and its tie goes to the even
-    // single, the lower one.
+    // Just over the middle of the single 1 + 2^-22 and the next above: the nearest double is that
+    // middle, and its tie goes to the even single, the lower one.
     assert_eq!(
         weight("1.0000002980232238769531250000000000001"),
         (1.0 + 2.0 * f32::EPSILON).to_bits()
@@ -817,13 +782,10 @@ fn singles(schema: &Value) -> usize {
     }
 }
 
-/// Every field of single precision, at each place a spec writes it,
-/// reads a number past it alike in both forms, and the spec's check
-/// refuses it by the field's own path: no such field takes an infinite
-/// number into a decision. The rows are counted against the schema, so
-/// a new field of single precision joins them. The schema writes each
-/// field as a `float`, once: three scorers share the bare weight. The
-/// overload's usage it writes as a null alone.
+/// Every field of single precision, at each place a spec writes it, reads a number past it alike
+/// in both forms, and the spec's check refuses it by the field's own path. The rows are counted
+/// against the schema, so a new field joins them: it writes each field as a `float`, once (three
+/// scorers share the bare weight), and the overload's usage as a null alone.
 #[test]
 fn every_field_of_single_precision_refuses_a_number_past_it_in_both_forms() {
     const ABOVE: &str = "a finite number above zero";
@@ -899,8 +861,7 @@ fn every_field_of_single_precision_refuses_a_number_past_it_in_both_forms() {
         format!("bindings[0].overload.token_usage = inf is not {STATED}"),
     ));
     for (document, refused) in &rows {
-        // A JSON text is YAML's flow form too: both forms read these
-        // bytes.
+        // A JSON text is YAML's flow form too: both forms read these bytes.
         let yaml = Format::Yaml
             .read(document.as_bytes())
             .expect("the YAML form reads");
@@ -921,10 +882,8 @@ fn every_field_of_single_precision_refuses_a_number_past_it_in_both_forms() {
     );
 }
 
-/// A long number reads as the nearest double in both forms, to its last
-/// bit: which fraction a whole number past 64 bits reads as is held.
-/// 2^64 + 2049 is one past the middle of two doubles, so its lowest bit
-/// decides between them.
+/// A long number reads as the nearest double in both forms, to its last bit. 2^64 + 2049 is one
+/// past the middle of two doubles, so its lowest bit decides between them.
 #[test]
 fn a_long_number_reads_as_the_nearest_double_in_both_forms() {
     for (number, nearest) in [
@@ -949,11 +908,9 @@ fn a_long_number_reads_as_the_nearest_double_in_both_forms() {
     }
 }
 
-/// A JSON document is read into values first, as a YAML one is. A key
-/// written twice is refused by name, a field's as a map's, at the place
-/// where its map ends. What stands behind the document's value, white
-/// space apart, is refused. And the library reads 127 values deep and no
-/// deeper.
+/// A JSON document is read into values first, as a YAML one is. A key written twice is refused
+/// by name, a field's as a map's, where its map ends. What stands behind the document's value,
+/// white space apart, is refused. The library reads 127 values deep and no deeper.
 #[test]
 fn a_json_document_is_read_into_values_first() {
     const SPEC: &str = r#"{"apiVersion":"smg.policy/v1","profiles":{"default":{"pick":"random"}}}"#;
@@ -996,14 +953,11 @@ fn a_json_document_is_read_into_values_first() {
     );
 }
 
-/// A JSON document has no alias, so one of the size bound is under both
-/// bounds of the read. These are its densest forms: a list of one-digit
-/// numbers by the values it builds, one value for each two bytes; one
-/// text by the text it reads as; and keys of a number each. A key
-/// written twice to the size bound is weighed whole too, and refused by
-/// its name, not by a bound. The read is held to its two bounds all the
-/// same: a text past twice the size bound, handed to it past the size
-/// bound, is refused by the text's.
+/// A JSON document has no alias, so one of the size bound is under both bounds of the read; its
+/// densest forms are a list of one-digit numbers (one value per two bytes), one text, and keys of a
+/// number each. A key written twice to the size bound is weighed whole and refused by its name, not
+/// by a bound. The read is held to both bounds all the same: a text past twice the size bound,
+/// handed to it past the size bound, is refused by the text's.
 #[test]
 fn a_json_document_of_the_size_bound_is_under_both_bounds_of_the_read() {
     let bound = usize::try_from(MAX_DOCUMENT_BYTES).expect("the bound fits");
@@ -1043,9 +997,8 @@ fn a_json_document_of_the_size_bound_is_under_both_bounds_of_the_read() {
     }
 }
 
-/// The three numbers the two forms read apart, each by its form's own
-/// rule: a zero written `-0`, a number past a double, and a whole number
-/// in hex, octal or binary.
+/// The three numbers the forms read apart, each by its form's own rule: `-0`, a number past a
+/// double, and a whole number in hex, octal or binary.
 #[test]
 fn the_two_forms_read_three_texts_apart() {
     let read = |format: Format, generation: &str| {
@@ -1107,14 +1060,11 @@ fn the_two_forms_read_three_texts_apart() {
     assert!(read(Format::Yaml, "16").is_ok() && read(Format::Json, "16").is_ok());
 }
 
-/// The crate's manifest asks the JSON library for its exact reading
-/// (`float_roundtrip`) in its own entry of that library. No case of
-/// behaviour can hold that line: every test build of the crate has the
-/// feature on without it, by the ask of another crate that the cases'
-/// build reaches, so a case reads a long number the exact way with the
-/// line and without it. The crate built alone, and a package built on
-/// it that reaches no such crate, have the feature by this line only.
-/// So this case reads the entry itself.
+/// The manifest asks the JSON library for `float_roundtrip` in the library's own entry. No case of
+/// behaviour can hold that line: every test build of the crate has the feature on without it, by
+/// the ask of another crate that the cases' build reaches. The crate built alone, and a package
+/// built on it that reaches no such crate, have the feature by this line only. So this case reads
+/// the entry itself.
 #[test]
 fn the_crates_manifest_asks_the_json_library_for_its_exact_reading() {
     let manifest = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));

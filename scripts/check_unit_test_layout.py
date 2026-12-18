@@ -4,9 +4,11 @@ In every package, each `.rs` file under `tests` is loaded by a target of the
 package: the library, a binary, a test program, a bench or an example, as the
 manifest names it or as cargo finds it by itself where the manifest leaves that
 on (see `targets_of`). A file that no target loads is built by nobody, and its
-cases run nowhere. A `mod` line or an `include!` loads its file whatever cfg
-it stands under, and a `mod` line each file that a `cfg_attr` names by a path,
-so a test file that a cfg switches off is beyond this check's reach. No macro
+cases run nowhere. A never-true cfg (`cfg(any())`, `cfg(false)`, or `not(test)`
+on a test-gated item) on a `mod` line or an `include!` that loads a test file,
+or at a test file's head, is a fault. Any other cfg loads its file, and a `mod`
+line each file that a `cfg_attr` names under a cfg that can hold, so a test
+file under a cfg that no CI job builds stays out of this check's reach. No macro
 is expanded: a line that only an expansion writes is not read, and a line in a
 macro's input is, unless `macro_rules!` or `stringify!` quotes it. A file under
 `tests/unit` of a package that the unit rule binds is that rule's alone. The
@@ -85,7 +87,7 @@ QUOTING = re.compile(r"\b(?:macro_rules\s*!\s*" + IDENT + r"|stringify\s*!)\s*[(
 # A path match ends where `string_at` reads its literal.
 PATH_ITEM = re.compile(rf'\s*{RAW_PREFIX}path\s*=\s*(?=r#*"|")')
 CFG_ATTR = re.compile(rf"\s*{RAW_PREFIX}cfg_attr\s*\(")
-CFG = re.compile(rf"#\[\s*{RAW_PREFIX}cfg\s*\(")
+CFG_ITEM = re.compile(rf"\s*{RAW_PREFIX}cfg\s*\(")
 # No leading `\b`, so a search scans for the word fast; `Source` checks where it starts.
 INCLUDE = re.compile(r'include\s*!\s*[({\[]\s*(?=r#*"|")')
 # The word of a `mod` line or an `include!`, as a text holds it even where a
@@ -253,13 +255,106 @@ def only_in_tests(predicate):
 
 
 def gates_to_tests(attribute):
-    """Whether an attribute holds its item to test builds alone."""
+    """Whether an attribute (`#[...]` or `#![...]`) holds its item to test builds alone."""
     code = blanked(attribute)
-    head = CFG.match(code)
-    if not head:
+    inner = code[code.index("[") + 1 : -1]
+    items = call_items(CFG_ITEM, inner)
+    if not items or len(items) != 1:
         return False
-    predicate = "".join(code[head.end() :].split())
-    return predicate.endswith(")]") and only_in_tests(predicate[:-2])
+    start, stop = items[0]
+    return only_in_tests("".join(inner[start:stop].split()))
+
+
+def call_items(pattern, code):
+    """The comma-separated argument spans of a single call matching `pattern`
+    that fills `code`, or None."""
+    head = pattern.match(code)
+    if not head:
+        return None
+    end = closing(code, head.end() - 1)
+    return None if code[end:].strip() else members(code, head.end(), end - 1)
+
+
+def cfg_value(predicate, in_test=False):
+    """The truth value of a cfg predicate that holds or fails in every build
+    (or in every `cfg(test)` build where `in_test` is true), or None where a
+    build decides it."""
+    if predicate == "false":
+        return False
+    if predicate == "true" or (in_test and predicate == "test"):
+        return True
+    if not (predicate.endswith(")") and closing(predicate, 3) == len(predicate)):
+        return None
+    if predicate.startswith("not("):
+        spans = members(predicate, 4, len(predicate) - 1)
+        if len(spans) != 1:
+            return None
+        inner = cfg_value(predicate[spans[0][0] : spans[0][1]], in_test)
+        return None if inner is None else not inner
+    for name, stop, keep in (("all", False, True), ("any", True, False)):
+        if predicate.startswith(name + "("):
+            values = [
+                cfg_value(predicate[start:end], in_test)
+                for start, end in members(predicate, 4, len(predicate) - 1)
+            ]
+            if any(value is stop for value in values):
+                return stop
+            return keep if all(value is keep for value in values) else None
+    return None
+
+
+def never_holds_code(code, in_test=False):
+    """Whether an attribute's blanked content carries a cfg that can never hold."""
+    items = call_items(CFG_ITEM, code)
+    if items is not None:
+        if len(items) != 1:
+            return False
+        start, stop = items[0]
+        return cfg_value("".join(code[start:stop].split()), in_test) is False
+    items = call_items(CFG_ATTR, code)
+    if not items or len(items) < 2:
+        return False
+    start, stop = items[0]
+    if cfg_value("".join(code[start:stop].split()), in_test) is not True:
+        return False
+    return any(never_holds_code(code[begin:finish], in_test) for begin, finish in items[1:])
+
+
+def never_holds(attribute, in_test=False):
+    """Whether an attribute (`#[...]` or `#![...]`) holds a cfg that can never hold."""
+    code = blanked(attribute)
+    return never_holds_code(code[code.index("[") + 1 : -1], in_test)
+
+
+def item_head(code, at):
+    """Where a path-qualified macro call beginning at `at` starts (before any
+    leading `r#` or `path::` segments)."""
+    head = at
+    if (
+        head >= 2
+        and code[head - 2 : head] == "r#"
+        and (head == 2 or not (code[head - 3].isalnum() or code[head - 3] == "_"))
+    ):
+        head -= 2
+    while True:
+        prev = head
+        while prev > 0 and code[prev - 1].isspace():
+            prev -= 1
+        if prev < 2 or code[prev - 2 : prev] != "::":
+            break
+        colon = prev - 2
+        prev = colon
+        while prev > 0 and code[prev - 1].isspace():
+            prev -= 1
+        ident = prev
+        while ident > 0 and (code[ident - 1].isalnum() or code[ident - 1] == "_"):
+            ident -= 1
+        if ident >= 2 and code[ident - 2 : ident] == "r#":
+            ident -= 2
+        if ident == prev:
+            return colon
+        head = ident
+    return head
 
 
 def raw(name):
@@ -273,34 +368,42 @@ def quoted(code):
     return [(found.start(), closing(code, found.end() - 1)) for found in QUOTING.finditer(code)]
 
 
-def attribute_paths(text, code):
+def attribute_paths(text, code, in_test=False):
     """Each path that an attribute's content (`text`, and `code`, the same
     blanked) gives its module, with whether it gives it under every cfg. A
     `path` attribute gives its own. A `cfg_attr` gives, under its predicate,
-    those of the attributes behind the predicate. No predicate and no other
-    attribute gives one."""
+    those of the attributes behind the predicate where the predicate can hold
+    and no sibling disables the item. No predicate and no other attribute gives
+    one."""
     head = PATH_ITEM.match(code)
     if head:
         path = string_at(text, head.end())
         return [] if path is None else [(path, True)]
-    head = CFG_ATTR.match(code)
-    if not head:
+    items = call_items(CFG_ATTR, code)
+    if not items or len(items) < 2:
         return []
-    behind = members(code, head.end(), closing(code, head.end() - 1) - 1)[1:]
+    start, stop = items[0]
+    value = cfg_value("".join(code[start:stop].split()), in_test)
+    if value is False:
+        return []
+    if value is None and any(
+        never_holds_code(code[begin:finish], in_test) for begin, finish in items[1:]
+    ):
+        return []
     return [
-        (path, False)
-        for start, end in behind
-        for path, _ in attribute_paths(text[start:end], code[start:end])
+        (path, value is True and always)
+        for begin, finish in items[1:]
+        for path, always in attribute_paths(text[begin:finish], code[begin:finish], in_test)
     ]
 
 
-def module_paths(attributes):
+def module_paths(attributes, in_test=False):
     """Each path that `attributes` give their module, with whether it holds
     under every cfg (see `attribute_paths`)."""
     return [
         found
         for attribute in attributes
-        for found in attribute_paths(attribute[2:-1], blanked(attribute)[2:-1])
+        for found in attribute_paths(attribute[2:-1], blanked(attribute)[2:-1], in_test)
     ]
 
 
@@ -309,10 +412,10 @@ def path_of(attributes):
     return next((path for path, always in module_paths(attributes) if always), None)
 
 
-def paths_of(attributes):
+def paths_of(attributes, in_test=False):
     """Each path the attributes may give their module, whatever cfg a `cfg_attr`
     holds it under, and whether a path attribute gives one under every cfg."""
-    found = module_paths(attributes)
+    found = module_paths(attributes, in_test)
     return [path for path, _ in found], any(always for _, always in found)
 
 
@@ -329,7 +432,7 @@ class Source:
         self.mods = []
         # Each inline module: where its head begins, the span of its body, its name.
         self.inline = []
-        # The path of each `include!` of a literal path.
+        # Each `include!` of a literal path: where its head begins and its path.
         self.includes = []
         self.blank = None
         if not LOADING_WORD.search(text):
@@ -358,7 +461,7 @@ class Source:
             start = found.start()
             whole = start == 0 or not (text[start - 1].isalnum() or text[start - 1] == "_")
             if path is not None and whole and not self.in_macro(start):
-                self.includes.append(path)
+                self.includes.append((item_head(self.code, start), path))
 
     @property
     def code(self):
@@ -379,7 +482,7 @@ class Source:
             if not any(start <= found.start() < end for start, end in macros)
         ]
 
-    def children(self, at, own, folder):
+    def children(self, at, own, folder, in_test=False):
         """Each folder where a child of the `mod` line at `at` may stand: `own`,
         the folder of the file's first-level children, and each inline module
         the line stands in adds its name. An inline module's path names that
@@ -390,7 +493,7 @@ class Source:
         for head, start, end, name in self.inline:
             if not start < at < end:
                 continue
-            paths, always = paths_of(self.attributes(head)[0])
+            paths, always = paths_of(self.attributes(head)[0], in_test)
             inner = [
                 posixpath.normpath(posixpath.join(base, path))
                 for base, _ in places
@@ -407,11 +510,11 @@ class Source:
     def line(self, at):
         return self.text.count("\n", 0, at) + 1
 
-    def attributes(self, at):
-        """The attributes of the item whose head begins at `at`, in their
-        order, and the place where the first begins (`at` where there is none).
-        Each is read from its closing bracket back to the bracket that opens
-        it, so one that the format step wraps over lines is read whole."""
+    def attribute_spans(self, at):
+        """The outer attributes of the item whose head begins at `at`, in their
+        order, each as (place, text). Each is read from its closing bracket back
+        to the bracket that opens it, so one that the format step wraps over
+        lines is read whole."""
         out = []
         while True:
             end = at
@@ -430,10 +533,82 @@ class Source:
                 start -= 1
             if start < 1 or self.code[start - 1] != "#":
                 break
-            out.append(self.text[start - 1 : end])
+            out.append((start - 1, self.text[start - 1 : end]))
             at = start - 1
         out.reverse()
-        return out, at
+        return out
+
+    def attributes(self, at):
+        """The attributes of the item whose head begins at `at`, in their
+        order, and the place where the first begins (`at` where there is none)."""
+        spans = self.attribute_spans(at)
+        return [text for _, text in spans], (spans[0][0] if spans else at)
+
+    def inner_attributes(self, at=0):
+        """The inner attributes (`#![...]`) opening the file or block at `at`,
+        each as (place, text)."""
+        if "#!" not in self.text[at:]:
+            return []
+        out = []
+        code = self.code
+        size = len(code)
+        if at == 0:
+            if self.text.startswith("\ufeff"):
+                at = 1
+            # A Rust shebang on line 1 begins with `#!` not followed by `[`.
+            if self.text.startswith("#!", at) and not code[at + 2 :].lstrip().startswith("["):
+                newline = self.text.find("\n", at)
+                at = size if newline < 0 else newline + 1
+        while True:
+            while at < size and code[at].isspace():
+                at += 1
+            if not code.startswith("#!", at):
+                break
+            bracket = at + 2
+            while bracket < size and code[bracket].isspace():
+                bracket += 1
+            if bracket >= size or code[bracket] != "[":
+                break
+            end = closing(code, bracket)
+            out.append((at, self.text[at:end]))
+            at = end
+        return out
+
+    def file_disabled(self):
+        """Where a never-true inner cfg opens this file, as (place, text), or None."""
+        if "#!" not in self.text or "cfg" not in self.text:
+            return None
+        spans = self.inner_attributes(0)
+        in_test = any(gates_to_tests(text) for _, text in spans)
+        return next(((at, text) for at, text in spans if never_holds(text, in_test)), None)
+
+    def item_gate(self, at):
+        """The outermost never-true cfg covering the item at `at` (from the
+        file's inner attributes when the item gates to tests, an enclosing
+        inline module, or the item itself), as (place, text) or None, and
+        whether the item is gated to tests."""
+        spans = []
+        for head, start, end, _ in self.inline:
+            if start < at < end:
+                spans += self.attribute_spans(head) + self.inner_attributes(start + 1)
+        spans += self.attribute_spans(at)
+        file_inner = self.inner_attributes(0)
+        file_in_test = any(gates_to_tests(text) for _, text in file_inner)
+        item_in_test = any(gates_to_tests(text) for _, text in spans)
+        in_test = item_in_test or file_in_test
+        if (
+            file_inner
+            and item_in_test
+            and not file_in_test
+            and not any(never_holds(text) for _, text in file_inner)
+        ):
+            spans = file_inner + spans
+        dead = next(((place, text) for place, text in spans if never_holds(text, in_test)), None)
+        return dead, in_test
+
+    def disabled_gate(self, at):
+        """The outermost never-true cfg covering the item at `at`, as (place, text), or None."""
+        return self.item_gate(at)[0]
 
 
 def named_by_path(path):
@@ -443,7 +618,7 @@ def named_by_path(path):
     return path, posixpath.dirname(path)
 
 
-def loaded(package, roots, sources, includes=True):
+def loaded(package, roots, sources, includes=True, watch=None, disabled=None):
     """The files a set of roots loads, each by its path from the package's
     folder: the roots, and each file a `mod name;` line of a loaded file names.
 
@@ -457,15 +632,29 @@ def loaded(package, roots, sources, includes=True):
     stand.
 
     An `include!` of a literal path reads the file from the folder of the file
-    that holds it; without `includes` the walk passes it by. A line loads its
-    file whatever cfg it stands under, and each file a path under a `cfg_attr`
-    names. A file reached in two ways looks for its children in each of their
-    folders."""
+    that holds it; without `includes` the walk passes it by. A line under a
+    never-true cfg (such as `cfg(any())` or `cfg(false)`), and a file opening
+    with one, is skipped when `disabled` is None; otherwise, when it touches a
+    file in `watch`, the walk records `(file, line, target)` (`target` is None
+    for a file's own inner cfg) in `disabled` and still walks that file so its
+    children are not reported as unbuilt. Any other cfg loads its file, and
+    each file a path under a `cfg_attr` names where its predicate can hold. A
+    file reached in two ways looks for its children in each of their folders."""
     named = set()
     # Each file with the folder of its children, as it was reached.
     reached = set()
     queue = [named_by_path(root) for root in roots]
     home = package.as_posix()
+
+    def enqueue(file, source, dead, targets):
+        for child_file, child_dir in targets:
+            if dead is not None:
+                norm = posixpath.relpath(posixpath.join(home, child_file), home)
+                if disabled is None or watch is None or norm not in watch:
+                    continue
+                disabled.add((file, source.line(dead[0]), norm))
+            queue.append((child_file, child_dir))
+
     while queue:
         file, children = queue.pop()
         # A path that leaves the package's folder and comes back is a path in it.
@@ -474,25 +663,50 @@ def loaded(package, roots, sources, includes=True):
         if (file, children) in reached or not (package / file).is_file():
             continue
         reached.add((file, children))
-        named.add(file)
         folder = posixpath.dirname(file)
         if file not in sources:
             sources[file] = Source((package / file).read_text(encoding="utf-8"))
         source = sources[file]
+        own_gate = source.file_disabled()
+        if own_gate is not None:
+            if disabled is None or watch is None or file not in watch:
+                continue
+            disabled.add((file, source.line(own_gate[0]), None))
+        named.add(file)
         for at, name, body, chain in source.mods:
             if body:
                 continue
-            paths, always = paths_of(source.attributes(at)[0])
-            for place in source.children(at, children, folder):
-                for path in paths:
-                    queue.append(named_by_path(posixpath.join(place if chain else folder, path)))
+            dead, in_test = source.item_gate(at)
+            if dead is not None and disabled is None:
+                continue
+            paths, always = paths_of(source.attributes(at)[0], in_test)
+            for place in source.children(at, children, folder, in_test):
+                targets = [
+                    named_by_path(posixpath.join(place if chain else folder, path))
+                    for path in paths
+                ]
                 if not always:
                     own = posixpath.join(place, name)
-                    queue.append((own + ".rs", own))
-                    queue.append((posixpath.join(own, "mod.rs"), own))
-        for path in source.includes if includes else ():
-            queue.append(named_by_path(posixpath.join(folder, path)))
+                    targets += [(own + ".rs", own), (posixpath.join(own, "mod.rs"), own)]
+                enqueue(file, source, dead, targets)
+        for head, path in source.includes if includes else ():
+            dead = source.disabled_gate(head)
+            if dead is not None and disabled is None:
+                continue
+            enqueue(file, source, dead, [named_by_path(posixpath.join(folder, path))])
     return named
+
+
+def disabled_faults(label, disabled):
+    """One fault per never-true cfg recorded in `disabled`, sorted by file,
+    line and target."""
+    return [
+        f"{label}/{file}:{line}: a never-true cfg disables "
+        + ("this test file" if target is None else f"this load of {target}")
+        for file, line, target in sorted(
+            disabled, key=lambda item: (item[0], item[1], item[2] or "")
+        )
+    ]
 
 
 def manifest_of(folder):
@@ -710,6 +924,12 @@ def check_package(package, label, sources, moving=False):
                         f"the cases of {target} run nowhere"
                     )
                 else:
+                    dead = source.disabled_gate(at)
+                    if dead is not None:
+                        faults.append(
+                            f"{label}/{rel}:{source.line(dead[0])}: "
+                            f"a never-true cfg disables this load of {target}"
+                        )
                     pointers.append(target)
                 continue
             if not target.startswith("tests/") or target.startswith(UNIT + "/"):
@@ -733,10 +953,12 @@ def check_package(package, label, sources, moving=False):
                 f"{label}/{rel}:{source.line(cases[0])}: {count} under src: "
                 f"a case stands in its module's file under {UNIT}"
             )
+    unit_files = {path.relative_to(package).as_posix() for path in rust_files(package / UNIT)}
+    disabled = set()
     # The rule names a file by a pointer or a `mod` line; an `include!` names none.
-    named = loaded(package, pointers, sources, includes=False)
-    for path in rust_files(package / UNIT):
-        rel = path.relative_to(package).as_posix()
+    named = loaded(package, pointers, sources, includes=False, watch=unit_files, disabled=disabled)
+    faults += disabled_faults(label, disabled)
+    for rel in sorted(unit_files):
         if rel == f"{UNIT}/main.rs":
             faults.append(f"{label}/{rel}: cargo reads this file as a test program of its own")
         elif rel not in named:
@@ -749,18 +971,33 @@ def check_package(package, label, sources, moving=False):
 
 def check_test_files(package, label, sources, bound):
     """The faults of a package's `tests` folder: each `.rs` file there that no
-    target of the package loads. Where `bound`, the unit rule holds `tests/unit`.
-    A package nested under `tests` answers for its own files."""
+    target of the package loads, and each never-true cfg that disables one.
+    Where `bound`, the unit rule holds `tests/unit`. A package nested under
+    `tests` answers for its own files."""
     if not (package / "tests").is_dir():
         return []
-    built = loaded(package, [target.path for target in targets_of(package)], sources)
     nested = packages(package / "tests")
-    faults = []
+    test_files = set()
     for path in rust_files(package / "tests"):
         rel = path.relative_to(package).as_posix()
-        if rel in built or (bound and rel.startswith(UNIT + "/")):
+        if bound and rel.startswith(UNIT + "/"):
             continue
         if any(inner in path.parents for inner in nested):
+            continue
+        test_files.add(rel)
+    if not test_files:
+        return []
+    disabled = set()
+    built = loaded(
+        package,
+        [target.path for target in targets_of(package)],
+        sources,
+        watch=test_files,
+        disabled=disabled,
+    )
+    faults = disabled_faults(label, disabled)
+    for rel in sorted(test_files):
+        if rel in built:
             continue
         faults.append(
             f"{label}/{rel}: no target of the package loads it, so cargo builds it into nothing"

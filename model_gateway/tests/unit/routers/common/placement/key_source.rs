@@ -1,9 +1,8 @@
-//! The sticky override's count of a routing key's source
-//! (`smg_routing_key_source_total`) where Grand Central places a request:
-//! the gateway counts by what the engine's answer states of each side it
-//! placed. A case here places the same requests under the gateway's own
-//! policies and under the engine, and holds what the series gains equal by
-//! source. The last case holds one family where the two differ.
+//! The sticky override's count of a routing key's source (`smg_routing_key_source_total`)
+//! where Grand Central places a request: the gateway counts by what the engine's answer
+//! states of each side it placed. A case places the same requests under the gateway's own
+//! policies and under the engine, and holds the series' gain equal by source. The last case
+//! holds one family where the two differ.
 
 use std::collections::BTreeMap;
 
@@ -79,16 +78,16 @@ fn encode_fleet() -> WorkerRegistry {
     ])
 }
 
-/// The end of the encode handoff each worker of [`encode_fleet`] states:
-/// an encoder and a prefill meet at a rendezvous.
+/// The encode-handoff end each worker of [`encode_fleet`] states: encoder and prefill meet at
+/// a rendezvous.
 fn rendezvous(_: &dyn Worker) -> EncodeOffer {
     let mut offer = EncodeOffer::default();
     offer.handoff = EncodeHandoff::Rendezvous;
     offer
 }
 
-/// The settings of a cell: its main policy, the policies of a pair's two
-/// sides where it places pairs, and the sticky override on or off.
+/// The settings of a cell: its main policy, a pair's two side policies (only where it places
+/// pairs), and the sticky override on or off.
 fn settings(
     main: PolicyConfig,
     sides: Option<[PolicyConfig; 2]>,
@@ -115,9 +114,8 @@ fn settings(
     settings
 }
 
-/// The settings of a gateway that places encode requests under the
-/// override: round robin on a pair's two sides, and the encode side's
-/// default policy.
+/// The settings of a gateway that places encode requests under the override: round robin on
+/// a pair's two sides, the encode side's default policy.
 fn encode_settings() -> RouterConfig {
     let mut settings = settings(PolicyConfig::RoundRobin, None, true);
     settings.mode = RoutingMode::EncodePrefillDecode {
@@ -204,12 +202,10 @@ fn keyed() -> HeaderMap {
     headers
 }
 
-/// What four requests over `registry` gain the series under `policies`,
-/// by source: a key in the routing-key header, a request with an id of its
-/// own, both, and neither. A request states its id as a route states it:
-/// the key the gateway's override derives from it, and the id itself, from
-/// which the engine derives its own. Each is a single request, or a pair
-/// where `pair`, and each is placed.
+/// What four requests over `registry` gain the series under `policies`, by source: a key in
+/// the routing-key header, an id of its own, both, and neither; each is placed, as a pair where
+/// `pair`. A request states its id as a route does: the key the override derives from it, and
+/// the id itself, from which the engine derives its own.
 fn gained_over(
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
@@ -257,9 +253,8 @@ fn gained(policies: &PolicyRegistry, pair: bool) -> BTreeMap<String, u64> {
     gained_over(&registry, policies, pair)
 }
 
-/// What one request with a key in the routing-key header gains the series
-/// under `policies` over `registry`, by source, and whether it was placed:
-/// a single request, or a pair where `pair`.
+/// What one request with a key in the routing-key header gains the series under `policies`
+/// over `registry`, by source, and whether it was placed (as a pair where `pair`).
 fn one_keyed(
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
@@ -297,11 +292,8 @@ fn by_header(count: u64) -> BTreeMap<String, u64> {
     BTreeMap::from([("header".to_owned(), count)])
 }
 
-/// A single request's key is counted by its source where the override's
-/// rule places the settings' main policy, and a header's key goes before
-/// the id's. Nothing is counted with the override off, nor under either
-/// policy that reads the key itself. Under the option the series gains
-/// what it gains under the gateway's own policy.
+/// A single request's key is counted by source (header before id) where the override's rule
+/// places the main policy, and not with the override off or under `manual` or consistent hashing.
 #[test]
 fn a_single_requests_key_is_counted_as_the_gateways_own_policy_counts_it() {
     let manual = PolicyConfig::Manual {
@@ -325,16 +317,8 @@ fn a_single_requests_key_is_counted_as_the_gateways_own_policy_counts_it() {
     }
 }
 
-/// A pair's key is counted once for each side whose policy the override's
-/// rule places: twice a request where both sides run such a policy, once
-/// where one side reads the key itself, and never where both sides do or
-/// with the override off. Under the option the series gains what it gains
-/// under the gateway's own policies.
-///
-/// Two cells part the two sides' pickers: one side runs `manual`, whose
-/// own rule places it, and the other a rotation, with the override off
-/// (beside the override the settings refuse such a pair). The engine reads
-/// each side under that side's own profile, so neither states the key.
+/// A pair's key is counted once per side whose policy the override's rule places (twice if
+/// both do), and never where both sides read the key themselves or the override is off.
 #[test]
 fn a_pairs_key_is_counted_once_a_side_the_rule_places() {
     let round_robin = || PolicyConfig::RoundRobin;
@@ -343,6 +327,9 @@ fn a_pairs_key_is_counted_once_a_side_the_rule_places() {
         max_idle_secs: 0,
         assignment_mode: ManualAssignmentMode::MinLoad,
     };
+    // Two cells part the sides' pickers: one side runs `manual`, whose own rule places it, the
+    // other a rotation, with the override off (beside the override the settings refuse such a
+    // pair). The engine reads each side under its own profile, so neither states the key.
     let cells = [
         ([round_robin(), round_robin()], true, counted(4, 2)),
         (
@@ -366,11 +353,8 @@ fn a_pairs_key_is_counted_once_a_side_the_rule_places() {
     }
 }
 
-/// A keyed pair asked while every prefill stands at its admission limit
-/// counts nothing, however often its route asks: the gateway's own pass
-/// asks no policy of such a pair, and under the option the wait's answer
-/// states no key. Placed at last, the pair counts once a side. Under the
-/// option the series gains what it gains under the gateway's own policies.
+/// A keyed pair waiting at every prefill's admission limit counts nothing however often asked (the
+/// gateway's own pass asks no policy of it; the engine's wait states no key), then once a side.
 #[test]
 fn a_pair_that_waits_at_the_prefills_limit_counts_once_it_is_placed() {
     let round_robin = || PolicyConfig::RoundRobin;
@@ -421,20 +405,17 @@ fn a_pair_that_waits_at_the_prefills_limit_counts_once_it_is_placed() {
     }
 }
 
-/// An encode request's key is counted once for each side of its pair the
-/// rule places, and no item counts. The gateway's own stage asks the
-/// pair's placement for the pair, and its encode policy for each item with
-/// no key of the request's. Under the option one call of the engine places
-/// the pair and each item's encoder, and its answer states the pair's two
-/// sides. An encode request the engine misses counts nothing at that ask:
-/// its stage names a gap of the fleet or asks for the request's pair
-/// alone, and that ask counts the pair's two sides, once.
+/// An encode request's key is counted once per pair side the rule places, and no item; a
+/// request the engine misses counts nothing at that ask (see the loop below).
 #[test]
 fn an_encode_request_counts_its_pairs_two_sides_once() {
     let settings = encode_settings();
     let own = one_keyed(&encode_fleet(), &gateway(&settings, false), true);
     assert_eq!(own, (by_header(2), true), "the gateway's own pair");
-    // With an encoder the engine places the item, and with none it misses.
+    // With an encoder the engine places the item, and with none it misses. A miss counts nothing
+    // at that ask: the stage names a fleet gap or asks for the pair alone, and that ask counts
+    // the pair's two sides once. The gateway's own stage asks the pair's placement for the pair,
+    // and its encode policy for each item with no key of the request's.
     for encoder in [true, false] {
         let cell = format!("an encoder stands: {encoder}");
         let registry = if encoder {
@@ -495,11 +476,8 @@ fn an_encode_request_counts_its_pairs_two_sides_once() {
     }
 }
 
-/// A keyed single request refused ahead of its policy counts nothing: a
-/// model no worker serves, and a fleet with no worker ready under a policy
-/// the gateway's own pass filters the candidates for, which is then asked
-/// of nobody. Under the option a refusal states no key. The same fleet,
-/// ready, counts the request once either way.
+/// A keyed single request refused ahead of its policy counts nothing: no worker serves the model,
+/// or none is ready under a policy the gateway's own pass filters candidates for.
 #[test]
 fn a_single_request_refused_ahead_of_its_policy_counts_nothing() {
     let prefix_hash = PolicyConfig::PrefixHash {
@@ -533,13 +511,8 @@ fn a_single_request_refused_ahead_of_its_policy_counts_nothing() {
     }
 }
 
-/// A keyed pair with a pool whose every worker is over the overload
-/// thresholds counts the side a policy placed and no side the load default
-/// placed. With every prefill over them the gateway's own pass pairs by
-/// load and asks neither policy: nothing is counted. With every decode
-/// over them it asks the prefill's policy and takes the least loaded of
-/// the pick's partners: the prefill's side is counted alone. Under the
-/// option the series gains what it gains under the gateway's own policies.
+/// With every prefill over the overload thresholds a keyed pair counts nothing (the gateway's own
+/// pass pairs by load, asking neither policy); with every decode over them, the prefill's side.
 #[test]
 fn a_pair_an_overloaded_pools_default_places_counts_no_side_the_default_placed() {
     let round_robin = || PolicyConfig::RoundRobin;
@@ -567,13 +540,8 @@ fn a_pair_an_overloaded_pools_default_places_counts_no_side_the_default_placed()
     }
 }
 
-/// A model whose workers' `policy` label gives it a policy of its own is
-/// counted by that policy, as the gateway's own pass asks the model's
-/// policy. A label of a policy that reads the key itself silences the
-/// model under a main policy the rule places, and a label the rule places
-/// counts the model under a main policy that reads the key itself. The
-/// model's last worker takes the label with it. Under the option the
-/// series gains what it gains under the gateway's own policies.
+/// A model whose workers' `policy` label gives it a policy of its own is counted by that
+/// policy, whatever the main policy reads; the model's last worker takes the label with it.
 #[tokio::test]
 async fn a_labelled_models_key_is_counted_by_the_models_own_policy() {
     let cells = [
@@ -607,11 +575,9 @@ async fn a_labelled_models_key_is_counted_by_the_models_own_policy() {
     }
 }
 
-/// Beside a supplied policy spec the series counts what that spec's rule
-/// reads. Supplied the spec the settings mean themselves, a gateway counts
-/// under the option what its own policy counts. Supplied that spec beside
-/// the default settings, which leave the override off, it counts by the
-/// spec, where its own policy reads no spec and counts nothing.
+/// Beside a supplied spec the series counts what its rule reads: under the option the settings'
+/// own spec counts as the gateway's policy does, and beside default settings (override off) it
+/// counts by the spec where the gateway's policy counts nothing.
 #[test]
 fn beside_a_supplied_spec_the_key_is_counted_as_the_specs_rule_reads_it() {
     let mut overridden = settings(PolicyConfig::RoundRobin, None, true);
@@ -634,19 +600,16 @@ fn beside_a_supplied_spec_the_key_is_counted_as_the_specs_rule_reads_it() {
     assert_eq!(engine, (by_header(1), true), "the supplied spec's rule");
 }
 
-/// Where the two differ, held as it stands: a keyed single request that
-/// is answered ahead of the override's read, under a policy that filters
-/// availability itself. The gateway's own pass hands such a policy the
-/// candidates as they were drawn, and its sticky selection counts the key
-/// at its entry, whatever follows: a refusal where no worker is ready, and
-/// the load default's worker where every worker is over the overload
-/// thresholds. Under the option the engine answers both ahead of its
-/// rule's read, and neither answer states a key. A pair no worker is open
-/// for counts nothing either way: the gateway's own pass asks its policies
-/// of open workers alone.
+/// Where the two differ: a keyed single request answered ahead of the override's read, under a
+/// policy that filters availability itself, counts only in the gateway's own pass.
 #[test]
 fn a_single_request_answered_ahead_of_the_rules_read_counts_by_the_gateways_own_pass_alone() {
     let round_robin = || PolicyConfig::RoundRobin;
+    // The gateway's own pass hands such a policy the candidates as drawn, and its sticky
+    // selection counts the key at entry, whatever follows: a refusal where no worker is ready, the
+    // load default's worker where all are over the thresholds. The engine answers both ahead of
+    // its rule's read, and neither answer states a key. A pair no worker is open for counts
+    // nothing either way: the gateway's own pass asks its policies of open workers alone.
     // A cell's fleet: no worker ready, or every worker over the thresholds.
     let fleet = |pair: bool, over: bool| {
         let registry = if pair { pair_fleet() } else { regular_fleet() };

@@ -1108,10 +1108,11 @@ These calls belong to a host's own code, not to a spec.
 
 - That target is the first decision's own.
   One rebuilt from ids by `Target::paired` or `Pair::of` says no canary's bit, and reads as a pair its canary left.
-  A host that keeps ids alone asks by `Engine::decide_decode_held`.
+  A host that keeps ids alone asks by `Engine::decide_decode_held`, passing any prefill position hint.
 
-- The engine's own two entries take worker ids and hold no pair: they ask the canary again, of the later call's request.
-  A host on them hands the first decision's seed to `Engine::decide_decode_held`.
+- The engine's own two entries take `(WorkerId, u32)` and hold no pair: they ask the canary again, of the later call's request.
+  The `u32` is the prefill's `Target::position`, a hint; on a miss, lookup uses the id.
+  A host on them hands the first seed to `Engine::decide_decode_held`.
 
 - `Engine::decide_decode` is handed no first decision.
   A pair with no key under `percent` is decided there by the binding's own decode profile, so a host on it does not say the word.
