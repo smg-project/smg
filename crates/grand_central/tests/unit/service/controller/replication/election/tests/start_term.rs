@@ -381,7 +381,9 @@ async fn restoring_a_release_cannot_repeat_an_issued_id() -> Result<(), LeaseErr
             candidate.step_down(floor, now)?;
         }
         let store = MemoryStore::new();
-        let step = candidate.tick_taking(now, |term| super::super::taken(&store, term))?;
+        let step = candidate.tick_taking(now, |term, synced| {
+            super::super::taken(&store, term, synced)
+        })?;
         assert_eq!(taken(step), Some(expected), "start {start}, at {millis} ms");
         assert_eq!(candidate.waits_to_lead(), expected > 100);
         let opens = now + config.settings.renew_deadline;

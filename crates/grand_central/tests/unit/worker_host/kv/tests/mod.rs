@@ -28,19 +28,16 @@ const RANK: u16 = 1;
 const BLOCK_SIZE: u32 = 32;
 
 impl KvAdapter {
-    /// An adapter that writes `tables`, every batch to its stream's row. It
-    /// has no holder to state its rows: the cases that build one state
-    /// theirs to the tables themselves.
+    /// An adapter that writes `tables`, every batch to its stream's row, with no holder:
+    /// cases that build one state their rows to the tables themselves.
     fn new(tables: Arc<KvTables>) -> Self {
         Self::over(tables, None)
     }
 }
 
-/// A store's rows, the tables beside them and an adapter with no
-/// holder: the cases state a row to the tables themselves
-/// ([`Fixture::state`]), as a holder does where it lays the row. The
-/// row's feed is open on the adapter ([`open_feed`]): a stream writes
-/// only while its feed stands open.
+/// A store's rows, the tables beside them and an adapter with no holder: cases state a row
+/// to the tables themselves ([`Fixture::state`]). The row's feed is open on the adapter
+/// ([`open_feed`]); a stream writes only while its feed is open.
 struct Fixture {
     store: Arc<MemoryStore>,
     tables: Arc<KvTables>,
@@ -49,8 +46,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// A row at rank 1 of a worker of two: the adapter's cases name the
-    /// rank a batch is forwarded under.
+    /// A row at rank 1 of a worker of two, so cases can name the rank a batch is forwarded under.
     fn new() -> Self {
         Self::at(RANK, RANK + 1, Some(BLOCK_SIZE))
     }
@@ -91,8 +87,8 @@ impl Fixture {
         fixture
     }
 
-    /// State the row `id` to the tables by the facts the store holds
-    /// for it now, as a holder does where it lays the row.
+    /// States the row `id` to the tables from the store's current facts, as a holder does
+    /// where it lays the row.
     fn state(&self, id: WorkerId) {
         let row = self.store.row(id).expect("the row");
         self.tables.member(&row);
@@ -110,8 +106,7 @@ impl Fixture {
         self.tables.indexed_blocks(self.row, RANK)
     }
 
-    /// A host over a holder that was handed the fixture's tables and
-    /// has laid the store's rows.
+    /// A host over a holder given the fixture's tables, with the store's rows laid.
     fn host(&self) -> KvHost<Members> {
         let objects = Arc::new(
             Objects::new(Arc::new(WorkerRegistry::new())).with_kv_tables(Arc::clone(&self.tables)),
@@ -150,16 +145,12 @@ fn within(shown: impl Fn() -> bool) -> bool {
     false
 }
 
-/// Whether every one of `openings` stands parked in the adapter's wait
-/// on a mark, read by a wake's own count: a wake that finds as many
-/// waiters as there are openings woke each of them, and each reads its
-/// row's mark again and waits on. That wake is the helper's own, so it
-/// then gives the woken openings fifty milliseconds to park again: the
-/// wake a case holds finds them parked. A tree with that wake taken out
-/// passes a case only where an opening stalls for those fifty
-/// milliseconds on its way back into the wait. `false` where one of the
-/// openings ended, or where they were not all parked within ten seconds.
-/// The millisecond between two wakes lets a woken opening wait again.
+/// Whether every one of `openings` is parked in the adapter's wait on a mark. A wake that
+/// finds as many waiters as openings woke each of them, and each re-reads its mark and waits
+/// on; the helper then waits 50 ms for them to park again, so the wake a case holds finds them
+/// parked (a tree without that wake passes only where an opening stalls those 50 ms). Wakes
+/// are 1 ms apart so a woken opening can wait again. `false` where an opening ended or they
+/// were not all parked within ten seconds.
 fn parked<T>(sink: &KvAdapter, openings: &[&std::thread::ScopedJoinHandle<'_, T>]) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let ended = || openings.iter().any(|opening| opening.is_finished());
@@ -214,9 +205,8 @@ fn begun(sink: &KvAdapter, row: WorkerId) -> bool {
     own.is_some_and(|applied| applied.lock().emptied.is_none())
 }
 
-/// The header's facts of `batch` at `sequence`, by the collector's rule:
-/// a clear no name owns is the header's clear, and a clear a name owns
-/// is not.
+/// The header's facts of `batch` at `sequence`, by the collector's rule: a clear no name
+/// owns is the header's clear; a clear a name owns is not.
 fn facts_of(sequence: u64, batch: &KvEventBatch) -> BatchFacts {
     let clears = batch.events.iter().any(
         |event| matches!(&event.data, Some(Data::Cleared(cleared)) if cleared.ownership.is_none()),
@@ -263,14 +253,13 @@ fn removed(hashes: &[i64]) -> KvBlocksRemoved {
     }
 }
 
-/// The tokens of the block `hash` in a case: its own, so two root blocks
-/// are two blocks of the index.
+/// The tokens of the block `hash`: its own, so two root blocks are two blocks of the index.
 fn tokens_of(hash: i64) -> [u32; 2] {
     [7, u32::try_from(hash).unwrap_or_default()]
 }
 
-/// A main attention store of one block under a group number, as an
-/// engine that names its groups writes it.
+/// A main attention store of one block under a group number, as an engine that names its
+/// groups writes it.
 fn main_store(hash: i64, group: u32) -> KvBlocksStored {
     KvBlocksStored {
         blocks: vec![block(hash, &tokens_of(hash))],
@@ -280,8 +269,7 @@ fn main_store(hash: i64, group: u32) -> KvBlocksStored {
     }
 }
 
-/// A window group's store of the blocks: with their tokens, or their
-/// hashes alone.
+/// A window group's store of the blocks, with their tokens or their hashes alone.
 fn window_store(hashes: &[i64], group: u32, tokens: bool) -> KvBlocksStored {
     KvBlocksStored {
         blocks: hashes
