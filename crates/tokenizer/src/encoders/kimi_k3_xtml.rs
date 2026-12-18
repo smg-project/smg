@@ -2634,6 +2634,43 @@ mod tests {
         assert_eq!(scan_tail, map_tail);
     }
 
+    /// Small turns with non-borrowed call ids (number, array, object) take the map
+    /// road so each id converts once while matching serialized string result ids.
+    #[test]
+    fn non_string_call_ids_take_map_and_match_main_parity() {
+        let bool_calls = vec![
+            json!({"id": true, "function": {"name": "fb", "arguments": {}}}),
+            json!({"id": null, "function": {"name": "fn", "arguments": {}}}),
+            json!({"function": {"name": "fm", "arguments": {}}}),
+        ];
+        assert!(matches!(
+            ToolCallIndex::from_slice(&bool_calls),
+            ToolCallIndex::Scan(_)
+        ));
+        let non_str_calls = vec![
+            json!({"id": 42, "function": {"name": "fnum1", "arguments": {}}}),
+            json!({"id": 42, "function": {"name": "fnum2", "arguments": {}}}),
+            json!({"id": [1, 2], "function": {"name": "farr", "arguments": {}}}),
+            json!({"id": {"k": 1}, "function": {"name": "fobj", "arguments": {}}}),
+        ];
+        assert!(matches!(
+            ToolCallIndex::from_slice(&non_str_calls),
+            ToolCallIndex::Map(_)
+        ));
+        let msgs = vec![
+            json!({"role": "assistant", "content": "", "tool_calls": non_str_calls}),
+            json!({"role": "tool", "tool_call_id": "{\"k\":1}", "content": "ro"}),
+            json!({"role": "tool", "tool_call_id": "[1,2]", "content": "ra"}),
+            json!({"role": "tool", "tool_call_id": "42", "content": "rn"}),
+        ];
+        assert!(needs_tool_result_normalization(&msgs));
+        let text = apply_kimi_k3_xtml(&msgs, &params(Some(false), None)).unwrap();
+        let p_n = text.find("tool=\"fnum1\" index=\"1\"<|sep|>rn").unwrap();
+        let p_a = text.find("tool=\"farr\" index=\"2\"<|sep|>ra").unwrap();
+        let p_o = text.find("tool=\"fobj\" index=\"3\"<|sep|>ro").unwrap();
+        assert!(p_n < p_a && p_a < p_o, "got: {text}");
+    }
+
     /// Whenever `needs_tool_result_normalization` is false, rendering directly
     /// matches rendering after `normalize_xtml_tool_result_messages` on both scan and map turns.
     #[test]
@@ -2657,7 +2694,7 @@ mod tests {
         let (mut small_skip, mut large_skip, mut normalized) = (0usize, 0usize, 0usize);
         let (mut scan_convs, mut map_convs, mut scan_lookups, mut map_lookups) =
             (0usize, 0usize, 0usize, 0usize);
-        for case in 0..1_200 {
+        for case in 0..2_100 {
             let n_calls = if case % 3 == 0 {
                 TOOL_INDEX_MAP_MIN + (next() % 5)
             } else {
@@ -2720,8 +2757,12 @@ mod tests {
             }
             // Check `ToolCallIndex::match_message` against independent naive oracle on both arms.
             let tc_slice = msgs[0]["tool_calls"].as_array().unwrap();
+            let has_alloc_id = tc_slice.iter().any(|tc| {
+                raw_call_id(tc).is_some_and(|v| !matches!(v, Value::String(_) | Value::Bool(_)))
+            });
+            let expect_map = n_calls >= TOOL_INDEX_MAP_MIN || has_alloc_id;
             let idx = ToolCallIndex::from_slice(tc_slice);
-            if n_calls >= TOOL_INDEX_MAP_MIN {
+            if expect_map {
                 assert!(matches!(idx, ToolCallIndex::Map(_)));
                 map_convs += 1;
             } else {
@@ -2734,10 +2775,16 @@ mod tests {
                     naive_first_match(tc_slice, tm),
                     "oracle mismatch on case {case}: {tm:?}"
                 );
-                if n_calls >= TOOL_INDEX_MAP_MIN {
-                    map_lookups += 1;
-                } else {
-                    scan_lookups += 1;
+                let has_key = tm
+                    .get("tool_call_id")
+                    .or_else(|| tm.get("id"))
+                    .is_some_and(|v| !v.is_null());
+                if has_key {
+                    if expect_map {
+                        map_lookups += 1;
+                    } else {
+                        scan_lookups += 1;
+                    }
                 }
             }
             let p = params(Some(false), None);
@@ -2745,7 +2792,7 @@ mod tests {
                 normalized += 1;
                 continue;
             }
-            if n_calls >= TOOL_INDEX_MAP_MIN {
+            if expect_map {
                 large_skip += 1;
             } else {
                 small_skip += 1;
@@ -2762,8 +2809,7 @@ mod tests {
             }
         }
         assert!(small_skip > 100 && large_skip > 100 && normalized > 100);
-        assert_eq!(scan_convs, 800);
-        assert_eq!(map_convs, 400);
+        assert!(scan_convs > 1_000 && map_convs > 700);
         assert!(scan_lookups > 1_500 && map_lookups > 800);
         // Hostile repeated-ID large turn uses the borrowed map and preserves parity.
         let mut big_calls: Vec<Value> = (0..1_999)

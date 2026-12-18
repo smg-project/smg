@@ -1544,3 +1544,51 @@ fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
         "20-turn tool XTML render made {d_calls} allocs (main: 944)"
     );
 }
+
+/// Non-string call IDs (such as a 64 KiB object) convert at most once per turn,
+/// not once per tool result.
+#[test]
+fn kimi_k3_xtml_non_string_call_id_converts_once_pin() {
+    use serde_json::json;
+
+    let params = ChatTemplateParams {
+        add_generation_prompt: false,
+        ..Default::default()
+    };
+    let build = |first_id: serde_json::Value| {
+        let mut msgs = vec![json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": first_id, "function": {"name": "fa", "arguments": {}}},
+                {"id": "b", "function": {"name": "fb", "arguments": {}}}
+            ]
+        })];
+        for _ in 0..200 {
+            msgs.push(json!({
+                "role": "tool",
+                "tool_call_id": "b",
+                "name": "fb",
+                "content": "r"
+            }));
+        }
+        msgs
+    };
+    let str_msgs = build(json!("a"));
+    let obj_msgs = build(json!({"payload": "x".repeat(65_536)}));
+    let (str_out, str_calls) = allocations_during(|| {
+        apply_kimi_k3_xtml(&str_msgs, &params).expect("render string-id turn")
+    });
+    let (obj_out, obj_calls) = allocations_during(|| {
+        apply_kimi_k3_xtml(&obj_msgs, &params).expect("render object-id turn")
+    });
+    assert_eq!(str_out, obj_out);
+    assert!(str_calls > 0 && obj_calls >= str_calls);
+    // Single serialization of the 64 KiB object plus one 2-entry map (<= 16 allocs);
+    // re-serializing per result on 200 results adds ~800 allocations.
+    assert!(
+        obj_calls - str_calls <= 16,
+        "object call id added {} allocs across 200 results ({obj_calls} vs {str_calls})",
+        obj_calls - str_calls
+    );
+}
