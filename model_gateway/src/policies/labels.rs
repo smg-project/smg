@@ -10,7 +10,7 @@ use std::{
 
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
-    engine::{PolicyLabelHost, PolicyLabels},
+    engine::{InProcess, PolicyLabelHost, PolicyLabels},
 };
 use tracing::{debug, info, warn};
 
@@ -33,6 +33,7 @@ struct Maker {
     respec: Respec,
     workers: Arc<WorkerRegistry>,
     trees: Arc<OnceLock<Arc<LentTrees>>>,
+    engine: Arc<OnceLock<&'static InProcess>>,
 }
 
 #[derive(Default)]
@@ -46,11 +47,13 @@ impl Host {
         respec: Respec,
         workers: Arc<WorkerRegistry>,
         trees: Arc<OnceLock<Arc<LentTrees>>>,
+        engine: Arc<OnceLock<&'static InProcess>>,
     ) {
         let maker = Maker {
             respec,
             workers,
             trees,
+            engine,
         };
         if self.0.set(maker).is_err() {
             warn!("a maker of policy specs is already set: the second one is not taken");
@@ -99,7 +102,11 @@ impl PolicyLabelHost for Host {
 
     fn applied(&self, generation: u64, labels: usize) {
         if let Some(maker) = self.0.get() {
-            maker.workers.publish_again();
+            if let Some(&engine) = maker.engine.get() {
+                super::registry::publish_again_for(&maker.workers, engine);
+            } else {
+                maker.workers.publish_again();
+            }
         }
         info!(
             generation,

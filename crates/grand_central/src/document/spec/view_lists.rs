@@ -96,12 +96,11 @@ impl ViewLists {
             let mut out: Vec<_> = lists
                 .labels
                 .iter()
-                .filter_map(|s| {
-                    let hit = 1u64
-                        .checked_shl(u32::from(s.bit))
-                        .is_some_and(|b| bits & b != 0);
-                    hit.then_some((&*s.key, s.value.as_deref()))
+                .filter(|s| {
+                    1u64.checked_shl(u32::from(s.bit))
+                        .is_some_and(|b| bits & b != 0)
                 })
+                .map(|s| (&*s.key, s.value.as_deref()))
                 .collect();
             out.sort_unstable();
             out

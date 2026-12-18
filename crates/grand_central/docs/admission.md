@@ -803,7 +803,7 @@ This section is a host's own process.
 - **Across a pushed spec.**
   A ticket that keeps its place stands on the later spec's load limits.
   Live worker lists for matching admissions, models and pools carry over and are staffed before waiting tickets wake.
-  Only a pool with no live list waits for one ticket's request to ask the next list.
+  Only a room missing a live list for a required pool waits for one ticket's request to ask the next list.
 
 - **Shutdown.**
   A host closes the step as the first act of its shutdown.

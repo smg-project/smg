@@ -1930,9 +1930,10 @@ impl Held {
 }
 
 type Workers = Arc<[Arc<dyn Worker>]>;
+type LabelCut<'a> = (u64, &'a [u32]);
 
-/// Weak pool list with original positions, keys and request phase for the included workers.
-type Listed = (Weak<[Arc<dyn Worker>]>, Box<[(u32, Key)]>, Phase);
+/// Weak pool list with original positions, keys, request phase and label mask.
+type Listed = (Weak<[Arc<dyn Worker>]>, Box<[(u32, Key)]>, Phase, u64);
 
 #[derive(Debug)]
 struct Known {
@@ -2455,13 +2456,13 @@ impl Admitted {
 
     /// A list joins the pool's live lists on first use. When the host hears reports, use
     /// the latest publication across request, admission task and pool for each worker.
-    /// Only label matches contribute reports and sends. Supply their positions in ascending
-    /// order as `cut`, or `None` for the whole list.
+    /// Only label matches contribute reports and sends. Supply the label mask and matching
+    /// positions in ascending order as `cut`, or `None` for the whole list.
     pub(crate) fn staffed(
         &self,
         load_limits: &Arc<LoadLimits>,
         (pool, phase): (usize, Phase),
-        (workers, ids, cut): (&Workers, &[WorkerId], Option<&[u32]>),
+        (workers, ids, cut): (&Workers, &[WorkerId], Option<LabelCut<'_>>),
         loads: Option<&LoadSnapshot>,
         clock: &DecisionClock,
         now: Instant,
@@ -2478,6 +2479,7 @@ impl Admitted {
         else {
             return false;
         };
+        let (labels, cut) = cut.map_or((0, None), |(m, p)| (m, Some(p)));
         let ranks = workers
             .iter()
             .map(|worker| stated_rank(&worker.metadata().spec));
@@ -2505,9 +2507,9 @@ impl Admitted {
         let standing = &mut known.lists[pool];
         if !standing
             .iter()
-            .any(|(w, k, p)| w.ptr_eq(&listed) && *k == keys && *p == phase)
+            .any(|(w, _, p, l)| w.ptr_eq(&listed) && *p == phase && *l == labels)
         {
-            standing.push((listed, keys, phase));
+            standing.push((listed, keys, phase, labels));
         }
         self.restated(&mut kept, Update::Join(loads), clock, now)
     }
@@ -2689,7 +2691,7 @@ impl Admitted {
                 let unasked = !listed && known.load_limits.never_listed();
                 for (pool, lists) in known.lists.iter_mut().enumerate() {
                     lists.retain(|(list, ..)| list.strong_count() != 0);
-                    let keys = lists.iter().flat_map(|(_, keys, _)| keys.iter());
+                    let keys = lists.iter().flat_map(|(_, keys, ..)| keys.iter());
                     let before = standing.len();
                     standing.extend(keys.map(|(_, key)| (at, pool, *key)));
                     let stand = (!lists.is_empty()).then(|| standing.len() - before);
@@ -2704,7 +2706,7 @@ impl Admitted {
             // check keeps its members for this pass only, pending the next whole pass.
             let lists = known.iter().flat_map(|known| known.lists.iter().flatten());
             let alive: Vec<_> = lists
-                .filter_map(|(list, keys, _)| Some((list.upgrade()?, keys)))
+                .filter_map(|(list, keys, ..)| Some((list.upgrade()?, keys)))
                 .collect();
             let objects = alive.iter().flat_map(|(list, keys)| {
                 let places = keys.iter().map(|(place, _)| *place as usize);
@@ -3030,8 +3032,8 @@ impl Admitted {
     }
 
     /// Inherit live standing worker lists and restaff matching `(admission, model, pool)`
-    /// entries before waiting tickets are woken (`Pushing::applied`). Runs in O(known entries)
-    /// without walking tickets; called after host shares, send counts and `hear_no_report`.
+    /// entries before waiting tickets are woken (`Pushing::applied`), preserving newer observed
+    /// per-worker reports/withdrawals ahead of `standing.latest`/`newest`.
     pub(crate) fn succeed_lists(
         &self,
         standing: &Self,
@@ -3044,18 +3046,22 @@ impl Admitted {
         if !self.has_load_limits() || !standing.has_load_limits() {
             return;
         }
-        let (standing_latest, inherited) = {
+        let same_cols = standing.columns.len() == self.columns.len()
+            && standing.columns.iter().zip(&*self.columns).all(|(a, b)| {
+                (a.name(), a.unit(), a.across_ranks(), a.max_age_micros())
+                    == (b.name(), b.unit(), b.across_ranks(), b.max_age_micros())
+            });
+        let (standing_latest, inherited, mut observed) = {
             let stood = standing.kept.lock();
             if stood.known.is_empty() {
                 return;
             }
             let mut inherited = Vec::new();
             'known: for known in &stood.known {
-                let Some(own_adm) = standing
-                    .admissions
-                    .get(known.admission)
-                    .and_then(|s| self.admissions.iter().position(|o| o.name == s.name))
-                else {
+                let Some(s) = standing.admissions.get(known.admission) else {
+                    continue;
+                };
+                let Some(own_adm) = self.admissions.iter().position(|o| o.name == s.name) else {
                     continue;
                 };
                 let qpools = self.admissions[own_adm]
@@ -3067,28 +3073,32 @@ impl Admitted {
                 for (pool, lists) in known.lists.iter().enumerate() {
                     let had = !lists.is_empty()
                         || known.load_limits.members[pool].load(Relaxed) & !UNLISTED != 0;
-                    for (weak, keys, phase) in lists {
-                        let Some(workers) = weak.upgrade() else {
+                    for (weak, keys, phase, _) in lists {
+                        let Some(w) = weak
+                            .upgrade()
+                            .filter(|w| !w.is_empty() || self.schedules(own_adm))
+                        else {
                             continue;
                         };
-                        if workers.is_empty() && !self.schedules(own_adm) {
-                            continue;
-                        }
-                        let same = s_eng
+                        if let Some(((sa, _, sl), (oa, _, ol))) = s_eng
                             .admission_for(&known.model, *phase)
                             .zip(o_eng.admission_for(&known.model, *phase))
-                            .is_some_and(|((sa, _, sl), (oa, _, ol))| {
-                                sa == known.admission
-                                    && oa == own_adm
-                                    && s_lists.same_labels(sl, o_lists, ol)
-                            });
-                        if same {
-                            pools[pool].push((workers, keys.clone(), *phase));
+                        {
+                            let sr = s_eng.pool_role(&known.model, *phase, pool, sa);
+                            let or = o_eng.pool_role(&known.model, *phase, pool, oa);
+                            if sa == known.admission
+                                && oa == own_adm
+                                && sr != 0
+                                && sr == or
+                                && s_lists.same_labels(sl, o_lists, ol)
+                            {
+                                pools[pool].push((w, keys.clone(), *phase, ol));
+                            }
                         }
                     }
                     let needed = pool == 0
                         || (pool == 1
-                            && (had || pools[0].iter().any(|(.., p)| *p == Phase::Prefill)));
+                            && (had || pools[0].iter().any(|(_, _, p, _)| *p == Phase::Prefill)));
                     if needed && qpools & (1 << pool) != 0 && pools[pool].is_empty() {
                         continue 'known;
                     }
@@ -3097,7 +3107,27 @@ impl Admitted {
                     inherited.push((own_adm, known.model.clone(), pools));
                 }
             }
-            (stood.latest.clone(), inherited)
+            let mut observed = FxHashMap::default();
+            if !self.hears_no_report.load(Relaxed) {
+                for (&k, h) in &stood.workers {
+                    let snap = [stood.latest.as_deref(), newest.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|l| l.update_for(&h.worker).map(|u| u.publication()))
+                        .max()
+                        .unwrap_or(0);
+                    if h.publication > snap {
+                        let mut c = Held::of(&h.worker);
+                        (c.publication, c.report, c.samples, c.valid_through) =
+                            (h.publication, h.report, h.samples.clone(), h.valid_through);
+                        if same_cols {
+                            c.cells = h.cells.clone();
+                        }
+                        observed.insert(k, c);
+                    }
+                }
+            }
+            (stood.latest.clone(), inherited, observed)
         };
         let entries: Vec<_> = inherited
             .into_iter()
@@ -3107,44 +3137,75 @@ impl Admitted {
             return;
         }
         let mut kept = self.kept.lock();
-        let (published, given) = if standing_latest.is_some() {
-            (standing_latest, newest)
-        } else {
-            (newest, None)
-        };
-        kept.latest = published;
+        let given = standing_latest
+            .as_ref()
+            .and(newest.as_ref())
+            .map(Arc::clone);
+        kept.latest = standing_latest.or(newest);
         let wake = self.in_flight_wake.get();
         let mut ids = Vec::new();
-        let Kept {
-            known: known_list,
-            workers: held,
-            ..
-        } = &mut *kept;
+        let Kept { known, workers, .. } = &mut *kept;
         for (limits, pools) in entries {
-            let Some(known) = known_list
+            if let Some(k) = known
                 .iter_mut()
                 .find(|k| Arc::ptr_eq(&k.load_limits, &limits))
-            else {
-                continue;
-            };
-            for (pool, lists) in pools.into_iter().enumerate() {
-                for (workers, keys, phase) in lists {
-                    for &(place, key) in &keys {
-                        if let Some(w) = workers.get(place as usize) {
-                            let h = held.entry(key).or_insert_with(|| Held::of(w));
-                            if !h.holds(w) {
-                                h.stand_as(w, key, wake);
+            {
+                for (pool, lists) in pools.into_iter().enumerate() {
+                    for (list, keys, phase, labels) in lists {
+                        for &(place, key) in &keys {
+                            if let Some(w) = list.get(place as usize) {
+                                let h = workers.entry(key).or_insert_with(|| Held::of(w));
+                                if !h.holds(w) {
+                                    h.stand_as(w, key, wake);
+                                }
+                                if h.publication == 0
+                                    && observed.get(&key).is_some_and(|o| o.holds(w))
+                                {
+                                    if let Some(mut o) = observed.remove(&key) {
+                                        o.of = std::mem::take(&mut h.of);
+                                        *h = o;
+                                    }
+                                }
+                                h.join(&limits, pool, key, wake);
                             }
-                            h.join(&limits, pool, key, wake);
+                            ids.push(key.0);
                         }
-                        ids.push(key.0);
+                        k.lists[pool].push((Arc::downgrade(&list), keys, phase, labels));
                     }
-                    known.lists[pool].push((Arc::downgrade(&workers), keys, phase));
                 }
             }
         }
         self.list(ids.into_iter());
         let _ = self.restated(&mut kept, Update::Join(given.as_deref()), clock, now);
+    }
+
+    /// Replace live weak list handles after a host republishes identical membership under new
+    /// pool slices (`WorkerRegistry::publish_again`).
+    pub(crate) fn rebind_lists(&self, pairs: &[(&Workers, &Workers)]) {
+        let map: FxHashMap<_, _> = pairs
+            .iter()
+            .filter(|(o, n)| !Arc::ptr_eq(o, n) && o.len() == n.len())
+            .map(|&(o, n)| (Arc::as_ptr(o), n))
+            .collect();
+        if map.is_empty() || !self.has_load_limits() {
+            return;
+        }
+        for lists in self.kept.lock().known.iter_mut().flat_map(|k| &mut k.lists) {
+            for (w, ..) in lists.iter_mut().filter(|(w, ..)| w.strong_count() != 0) {
+                if let Some(n) = map.get(&w.as_ptr()) {
+                    *w = Arc::downgrade(n);
+                }
+            }
+            for i in (0..lists.len()).rev() {
+                let (w, _, p, l) = &lists[i];
+                if lists[..i]
+                    .iter()
+                    .any(|(sw, _, sp, sl)| sw.ptr_eq(w) && sp == p && sl == l)
+                {
+                    lists.swap_remove(i);
+                }
+            }
+        }
     }
 
     /// Run at takeover and again just before publication (`Engine::succeed_again`). Pass `None`
@@ -3351,7 +3412,7 @@ impl Admitted {
     }
 }
 
-type LiveList = (Workers, Box<[(u32, Key)]>, Phase);
+type LiveList = (Workers, Box<[(u32, Key)]>, Phase, u64);
 
 /// A pick and a listing each read one senders table for both pools.
 #[inline(always)]
@@ -3497,6 +3558,30 @@ impl Engine {
         }
         let (admission, labels) = admission?;
         Some((admission, every, labels))
+    }
+
+    /// Pool-role bitmask for bindings naming `adm` at `(model, phase)`.
+    pub(crate) fn pool_role(&self, model: &str, phase: Phase, pool: usize, adm: usize) -> u8 {
+        let role = |p: super::Plan| match pool {
+            LoadLimits::ENCODERS => u8::from(matches!(p, super::Plan::Epd { .. })),
+            1 => u8::from(p.pairs(phase)),
+            _ => u8::from(p.pairs(phase)) + 1,
+        };
+        let of = |i: usize| {
+            u32::try_from(i)
+                .ok()
+                .and_then(|i| self.admitted.as_ref()?.of_binding(i))
+        };
+        let bit = |i: usize| (of(i) == Some(adm)).then(|| role(self.bindings[i].binding.plan));
+        if self.matches_requests() {
+            self.taker_places(model, phase)
+                .filter_map(bit)
+                .fold(0, |a, b| a | b)
+        } else {
+            self.binding_position(model, phase)
+                .and_then(|i| bit(i as usize))
+                .unwrap_or(0)
+        }
     }
 }
 

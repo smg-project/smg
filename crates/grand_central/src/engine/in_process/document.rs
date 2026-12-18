@@ -21,6 +21,7 @@ use std::{
 };
 
 use parking_lot::Mutex;
+use smg_worker::identity::basic::Worker;
 use tracing::{info, warn};
 
 use super::{first_ask::FirstAsk, labels, loaded::Loaded, next_applied, InProcess};
@@ -1076,6 +1077,8 @@ impl<'d> Loaded<'_, 'd> {
     }
 }
 
+type Workers = Arc<[Arc<dyn Worker>]>;
+
 impl InProcess {
     /// Says what an engine says of `spec` where it takes a document: a warning for an estimate of
     /// uncached tokens its view reads at 256 block hashes or fewer, one for a hash ring no request
@@ -1318,6 +1321,16 @@ impl InProcess {
             object: self,
             document,
             reserved: None,
+        }
+    }
+
+    /// Rebinds live admission list handles after a host republishes identical membership.
+    pub fn rebind_lists(&self, pairs: &[(&Workers, &Workers)]) {
+        if !pairs.is_empty() {
+            let _telling = self.telling.lock();
+            if let Some(admitted) = self.document.load().spec.engine().admitted() {
+                admitted.rebind_lists(pairs);
+            }
         }
     }
 }

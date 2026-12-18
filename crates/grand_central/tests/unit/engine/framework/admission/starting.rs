@@ -215,3 +215,95 @@ async fn a_starting_record_releases_no_send() {
         assert_eq!(judged(), Some(Judged::Passed), "untold: {untold}");
     }
 }
+
+/// Across a spec reload (`succeed_lists`), a newer request-supplied withdrawal already observed
+/// on a worker must not be overwritten by an older idle snapshot still sitting in `kept.latest`.
+#[tokio::test]
+async fn succeed_lists_preserves_a_newer_request_supplied_withdrawal() {
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec},
+        stages::registry::StageRegistry,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let rank_zero = get(|| async { Json(one_rank_load_reqs_only(2, 0.0, 0.0)) });
+    let routes = Router::new().route("/v1/loads", rank_zero);
+    let mut server = JoinSet::new();
+    server.spawn(async move { axum::serve(listener, routes).await });
+    let builder = <BasicWorkerBuilder>::carrying(&ready_worker(&url, MODEL));
+    let worker: Arc<dyn Worker> = Arc::new(builder.dp_config(1, 2).build());
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let monitor = monitor(&registry);
+    monitor.start_event_loop();
+    let mut feed = monitor.subscribe();
+    let start = monitor.load_snapshot();
+    let (_, now) = start.report_for(&worker).expect("rank 1 starts idle");
+    feed.changed().await.expect("rank 0 alone answered");
+    let withdrawn = feed.borrow().clone();
+    assert!(withdrawn.report_for(&worker).is_none());
+    monitor.stop().await;
+
+    let make_spec = |generation: u64| {
+        let mut doc = PolicySpec::preset("round_robin").expect("preset");
+        doc.generation = generation;
+        doc.view.max_report_age_ms = Some(60_000);
+        let admission = serde_json::json!({
+            "load_limits": {
+                "single": [{ "limit": 2, "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }] }]
+            },
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "priority": -1, "size": 8, "timeout_ms": 60_000 }],
+            },
+        });
+        doc.admissions.insert(
+            "gate".to_owned(),
+            serde_json::from_value(admission).unwrap(),
+        );
+        doc.bindings[0].admission = Some("gate".to_owned());
+        let catalog = StageRegistry::builtin().holding_requests();
+        AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec")
+    };
+    let s1 = make_spec(1);
+    let s2 = make_spec(2);
+    let stood = s1.engine().admitted().expect("stood admitted");
+    let next = s2.engine().admitted().expect("next admitted");
+    let clock = DecisionClock::from_origin(now);
+    let limits1 = stood.load_limits(0, MODEL).expect("limits1");
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let ids = [worker_id(worker.as_ref())];
+
+    // Reporting task is behind at `start` (idle); a request supplied the newer `withdrawn`.
+    stood.reported(&start, &clock, now);
+    stood.staffed(
+        &limits1,
+        (0, Phase::Single),
+        (&workers, &ids, None),
+        Some(&withdrawn),
+        &clock,
+        now,
+    );
+    let mut before_workers = Vec::new();
+    stood.uses(|u| before_workers.push(u.workers));
+    assert_eq!(before_workers, vec![0], "withdrawn on standing spec");
+
+    // Reload: must preserve the newer withdrawal and not resurrect `start` from `stood.latest`.
+    next.succeed_lists(
+        stood,
+        (s1.engine(), s1.lists()),
+        (s2.engine(), s2.lists()),
+        Some(Arc::clone(&start)),
+        &clock,
+        now,
+    );
+    let mut after_workers = Vec::new();
+    next.uses(|u| after_workers.push(u.workers));
+    assert_eq!(
+        after_workers,
+        vec![0],
+        "reload must keep the newer withdrawal and not resurrect the older idle start report"
+    );
+}

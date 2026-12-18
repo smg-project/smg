@@ -1137,15 +1137,15 @@ async fn a_ticket_of_a_load_limit_of_whole_tokens_books_its_whole_prompt_under_t
     let [first, second, third] = [(); 3].map(|()| waits(place(None)));
 
     // The later spec keeps the admission, and its load limit reads the tokens
-    // left to prefill. One ticket's turn has the list asked, with nothing
-    // booked: the two others take theirs by the later load limit, one for
-    // each worker that has room.
+    // left to prefill. The live list carries over at apply, so the first
+    // ticket books on it; dropping the running placements then opens room for
+    // the two others, one per worker.
     let next = validated(&holding(stock("round_robin"), 2, load_limits(), 8));
     engine.apply(next).expect("a number above the standing");
     engine.sweep(Instant::now());
     assert_eq!(engine.turn(first).await, Turn::Now);
-    let asked = place(Some(first)).expect("its turn came");
-    drop((fitted, asked));
+    let booked = place(Some(first)).expect("its turn came");
+    drop((fitted, booked));
     engine.sweep(Instant::now());
     assert_eq!(
         engine.turn(second).await,

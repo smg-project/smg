@@ -1584,7 +1584,7 @@ fn the_step_holds_its_callers_word_to_the_load_limits_own() {
 /// When the new spec keeps the admission, tickets retain their order. Live worker lists
 /// carry over at apply, so the first waiting ticket books on the new limits immediately.
 #[tokio::test]
-async fn a_ticket_that_waits_across_a_pushed_spec_has_a_list_asked() {
+async fn a_ticket_that_waits_across_a_pushed_spec_books_on_the_inherited_list() {
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&holding(stock("round_robin"), 1, load_limits.clone(), 8));

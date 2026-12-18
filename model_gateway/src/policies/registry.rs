@@ -24,6 +24,7 @@ use smg_worker::{
         endpoint::Endpoint,
     },
     load::{monitor::LoadConsumer, state::LoadReceiver},
+    registry::{Generation, RoutingPool},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tracing::{debug, info, warn};
@@ -58,6 +59,39 @@ use crate::{
         snapshot::{ModelWorkerSnapshot, WorkerRegistry, WorkerRegistryExt},
     },
 };
+
+/// Republishes snapshots while preserving split-role pool handles (`PD`/`EPD`) in `engine`.
+pub(super) fn publish_again_for(workers: &WorkerRegistry, engine: &InProcess) {
+    use RoutingPool as P;
+    const POOLS: [P; P::COUNT] = [
+        P::HttpRegular,
+        P::GrpcPipelineRegular,
+        P::GrpcPrefill,
+        P::GrpcDecode,
+        P::GrpcEncode,
+        P::HttpPrefill,
+        P::HttpDecode,
+        P::External,
+    ];
+    let models = workers.get_models();
+    let snap = || {
+        std::iter::once(Some(workers.global_generation()))
+            .chain(models.iter().map(|m| workers.model_generation(m)))
+            .collect::<Vec<_>>()
+    };
+    let old = snap();
+    workers.publish_again();
+    let new = snap();
+    let pairs: Vec<_> = old
+        .iter()
+        .zip(&new)
+        .filter_map(|(o, n)| o.as_deref().zip(n.as_deref()))
+        .filter(|(o, n)| Arc::ptr_eq(o.members(), n.members()))
+        .flat_map(|(o, n)| POOLS.into_iter().map(move |p| (o.pool(p), n.pool(p))))
+        .filter(|(a, b)| !Arc::ptr_eq(a, b))
+        .collect();
+    engine.rebind_lists(&pairs);
+}
 
 /// What a gateway under a controller asks its controller through: the one
 /// link the gateway holds, and the holder of the worker objects the
@@ -1170,7 +1204,7 @@ impl PolicyRegistry {
             self.callers.set_flags(&engine.spec());
             return Err(stale);
         }
-        workers.publish_again();
+        publish_again_for(workers, engine);
         self.read_spec_again(engine);
         let shed = shed.unwrap_or_else(|differs| {
             warn!("Grand Central: the routes steer under the pushed policy spec: {differs}");
@@ -1195,9 +1229,12 @@ impl PolicyRegistry {
     /// force. The maker is handed with the cell of the lent trees, which
     /// follow each of those specs.
     pub(crate) fn set_respec(&self, respec: super::labels::Respec, workers: Arc<WorkerRegistry>) {
-        self.labels
-            .host()
-            .set_respec(respec, workers, Arc::clone(&self.lent_trees));
+        self.labels.host().set_respec(
+            respec,
+            workers,
+            Arc::clone(&self.lent_trees),
+            Arc::clone(&self.engine),
+        );
     }
 
     /// Whether the spec in force places `model_id`'s single requests by the

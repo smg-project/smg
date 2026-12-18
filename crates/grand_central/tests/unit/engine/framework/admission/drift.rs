@@ -268,7 +268,7 @@ impl Bed {
             .collect();
         self.lists[pool] = Arc::from(self.workers[pool].to_vec());
         let now = self.now();
-        let list = (&self.lists[pool], &*self.ids[pool], Some(&*cut));
+        let list = (&self.lists[pool], &*self.ids[pool], Some((1, &*cut)));
         self.admitted.staffed(
             &self.load_limits,
             (

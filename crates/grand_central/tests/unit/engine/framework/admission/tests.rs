@@ -196,7 +196,7 @@ impl Room {
     /// The room's list is asked first, under bindings that hold their
     /// workers to labels: the workers at the places of `cut` carry them.
     fn staffed_among(&self, cut: Option<&[u32]>, loads: &LoadSnapshot, now: Instant) {
-        let list = (&self.workers, &*self.ids, cut);
+        let list = (&self.workers, &*self.ids, cut.map(|places| (1, places)));
         let (admitted, clock) = (&self.admitted, &self.clock);
         admitted.staffed(
             &self.load_limits,
@@ -1156,7 +1156,7 @@ fn an_entry_takes_the_object_at_its_members_place_in_a_list_under_a_cut() {
     room.staffed_among(cut, &loads, start);
     assert_eq!(room.first(), (3.0, 20.0, 2));
     let (admitted, load_limits, clock) = (&room.admitted, &room.load_limits, &room.clock);
-    let behind = (&left, &*room.ids, cut);
+    let behind = (&left, &*room.ids, cut.map(|places| (1, places)));
     admitted.staffed(
         load_limits,
         (0, Phase::Single),
@@ -1189,7 +1189,7 @@ fn a_list_that_holds_an_object_outside_its_cut_keeps_no_entry_on_it() {
         .load_limits(0, "model-b")
         .expect("the admission");
     let both = Arc::clone(&room.workers);
-    let beside = (&both, &*room.ids, Some(&[1][..]));
+    let beside = (&both, &*room.ids, Some((1, &[1][..])));
     let (admitted, clock) = (&room.admitted, &room.clock);
     admitted.staffed(
         &other,
@@ -1660,11 +1660,11 @@ fn a_pool_between_two_lists_keeps_its_count_and_says_so_once_a_pass() {
     );
 }
 
-/// Load limits no request asked count no worker: a ticket that waits across
-/// a pushed document stands on such load limits. A whole pass says of them
-/// what it says of a pool between two lists, once: one ticket's turn has a
-/// list asked. The word ends where a list is asked. A pool never asked
-/// beside one that was says none: no request of its model asks it.
+/// Load limits no request asked (and no live list carried over to across a
+/// pushed document) count no worker. A whole pass says of them what it says of
+/// a pool between two lists, once: one ticket's turn has a list asked. The word
+/// ends where a list is asked. A pool never asked beside one that was says
+/// none: no request of its model asks it.
 #[test]
 fn load_limits_no_request_asked_say_once_a_pass_that_no_list_stands() {
     let room = room(vec![queued_and_sent(4.0)], 2);

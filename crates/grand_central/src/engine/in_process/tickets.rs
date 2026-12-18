@@ -3828,9 +3828,10 @@ impl<R: Room> Drop for LeftCleanup<'_, R> {
 }
 
 /// The spec in force lends the load limits its engine keeps for an admission and a model,
-/// where the admission enforces and the model's bindings name it. They are made at the
-/// first ask, so a ticket of an older spec keeps its place; until a list of the model is
-/// asked they count no worker.
+/// where the admission enforces and the model's bindings name it. They are made at apply
+/// where a live list of the standing spec carries over (`Admitted::succeed_lists`), else at
+/// the first ask, so a ticket of an older spec keeps its place; a room that no list carried
+/// over to counts no worker until a list of the model is asked.
 impl Rooms for InForce {
     type Room<'a> = Arc<LoadLimits>;
 

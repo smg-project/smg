@@ -9563,3 +9563,111 @@ fn with_pair_request_forwards_the_snapshots_prepared_input_bit() {
         assert_eq!(seen, prepared, "prepared={prepared}");
     }
 }
+
+/// A gateway policy reload (`put_pushed`) republishes worker snapshots immediately after
+/// `engine.apply`. For a PD model (where prefill and decode pools are sub-slices of `members`),
+/// pool handles kept by admission load limits must survive republication so a sweep before any
+/// fresh request does not mark the pools unlisted and release a held PD request past the limit.
+#[tokio::test]
+async fn a_gateway_pd_reload_keeps_held_pair_across_republication_and_sweep() {
+    use smg_grand_central::{
+        engine::{DecisionEngine, Turn, Unplaced},
+        stages::StageRegistry,
+        tracking::Placement,
+    };
+
+    use crate::config::RouterConfig;
+
+    let registry = pd_registry(&[
+        ("grpc://p:1", WorkerType::Prefill, None),
+        ("grpc://d:1", WorkerType::Decode, None),
+    ]);
+    let pd_spec = |generation: u64, decode_limit: u32| {
+        let mut doc = PolicySpec::pair_presets("round_robin", "round_robin").expect("pair preset");
+        doc.generation = generation;
+        doc.view.max_report_age_ms = Some(60_000);
+        let admission = serde_json::json!({
+            "load_limits": {
+                "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+                "decode": [{ "limit": decode_limit, "metrics": [{ "name": "sent.requests" }] }],
+            },
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "size": 8, "timeout_ms": 60_000 }],
+            },
+        });
+        doc.admissions.insert(
+            "gate".to_owned(),
+            serde_json::from_value(admission).unwrap(),
+        );
+        doc.bindings[0].admission = Some("gate".to_owned());
+        let catalog = StageRegistry::builtin().holding_requests();
+        let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid pd spec");
+        (doc, spec)
+    };
+    let policies = PolicyRegistry::of_config(&RouterConfig {
+        grand_central: true,
+        ..RouterConfig::default()
+    });
+    let (_, spec1) = pd_spec(1, 2);
+    engine_on(&policies, spec1);
+    let engine = policies.engine().expect("engine is on");
+
+    // Fill the decode limit of 2 and hold a third PD request, then drop the snapshot handles
+    // before reload just as a held route drops its selection before awaiting its turn.
+    let (first, second, held_ticket) = {
+        let pairs = pairs_of(&registry, &policies);
+        let place_pair = || {
+            with_pair_request(
+                engine,
+                &registry,
+                &policies,
+                MODEL,
+                &pairs,
+                None,
+                None,
+                None,
+                PlacementInputs::default(),
+                Stated::nothing(),
+                None::<EncodeAsk<'_>>,
+                |req| engine.place(req).map(Placement::kept),
+                no_id,
+            )
+        };
+        let first = place_pair().expect("first pair fits (decode 1/2)");
+        let second = place_pair().expect("second pair fits (decode 2/2)");
+        let Err(Unplaced::Held(ticket)) = place_pair().map(|_| ()) else {
+            panic!("third pair must be held at decode 2/2");
+        };
+        (first, second, ticket)
+    };
+
+    // Reload via put_pushed (applies gen 2 lowering decode limit to 1, then republishes workers).
+    let old_snap = registry.get_routing_snapshot(MODEL);
+    let (doc2, spec2) = pd_spec(2, 1);
+    let put = policies.put_pushed(engine, &registry, doc2, spec2);
+    assert!(put.is_ok(), "gen 2 applies");
+    let new_snap = registry.get_routing_snapshot(MODEL);
+    assert!(!Arc::ptr_eq(&old_snap, &new_snap), "snapshot republished");
+    drop(old_snap);
+    drop(new_snap);
+
+    // Sweep before any fresh request arrives: the held PD ticket must NOT wake unbooked.
+    engine.sweep(Instant::now());
+    let woke = tokio::time::timeout(Duration::from_millis(20), engine.turn(held_ticket)).await;
+    assert!(
+        woke.is_err(),
+        "sweep after gateway PD reload must not release a held pair past the lowered decode limit, got {woke:?}"
+    );
+
+    // Dropping both in-flight pairs opens decode capacity under limit 1 and wakes the ticket.
+    drop((first, second));
+    engine.sweep(Instant::now());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_millis(200), engine.turn(held_ticket))
+            .await
+            .expect("ticket wakes once decode load drops below 1"),
+        Turn::Now
+    );
+}

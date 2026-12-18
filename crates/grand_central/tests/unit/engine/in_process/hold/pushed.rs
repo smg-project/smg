@@ -249,7 +249,7 @@ async fn a_lowered_load_limit_in_a_pushed_spec_releases_no_held_request() {
     assert_eq!(
         counted(engine, AdmissionResult::Held),
         2,
-        "re-holding after lending the worker list must not double-count"
+        "keeping waiting tickets across reload must not double-count"
     );
 
     // Dropping load from 2 to 1 still meets the new limit of 1.
@@ -1562,5 +1562,198 @@ fn a_changed_label_selector_in_a_pushed_spec_does_not_inherit_the_old_cut() {
         held(engine).0,
         Vec::<f64>::new(),
         "changed binding label selector must not inherit the previous cut"
+    );
+}
+
+/// A reload preserves a newer request-supplied load snapshot already observed on a worker
+/// even when the engine's reported snapshot (`kept.latest`) is still behind it.
+#[tokio::test(start_paused = true)]
+async fn a_pushed_spec_preserves_a_newer_request_supplied_busy_report() {
+    let engine = hosted(&holding_limit(1, 2));
+    let members = PublishedList::new(pool(1));
+    let t0 = Instant::now();
+    // Reported task is at an older idle publication (load 0).
+    let idle = snapshot_at(&[0], t0);
+    engine.reported(&idle, t0);
+    // A request supplies a newer busy publication (load 2) ahead of the reporting task.
+    let busy = snapshot_at(&[2], t0);
+    let mut asks = Asks::of(stated(), Some(&members));
+    asks.request.facts.priority = -100;
+    asks.loads = Some(Arc::clone(&busy));
+    let asker = Asker {
+        ticket: None,
+        wait_left: None,
+        minted_under: LeaseId::OWN,
+        holds: true,
+        gateway: GatewayId::LOCAL,
+        body_tokens: 0,
+    };
+    let doc = engine.in_force();
+    let own = engine.under(&doc).for_ticket(None, GatewayId::LOCAL);
+    let Decision::Queue(queued) = own
+        .decide_without_lease_beside(&asks, Some(&asker), t0, None)
+        .expect("decision succeeds")
+        .0
+    else {
+        panic!("request seeing newer busy snapshot (load 2 >= limit 2) must be held");
+    };
+    let waiter = engine.tickets.waiter(queued.ticket).expect("waiter");
+
+    // Lower limit from 2 to 1 while kept.latest still has the older idle report (load 0).
+    engine
+        .apply(validated(&holding_limit(2, 1)))
+        .expect("apply gen 2");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(5), waiter.ended())
+            .await
+            .is_err(),
+        "reload must keep the newer busy report (load 2) and must not wake the held ticket on older idle pub"
+    );
+    assert_eq!(held(engine).0, vec![2.0]);
+}
+
+/// Changing a model's binding from `pd-pair` to `single` must not inherit the old prefill
+/// worker list into the single admission's pool 0.
+#[test]
+fn changing_a_binding_from_pd_pair_to_single_does_not_inherit_prefill_workers() {
+    let pair_spec = {
+        let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+        let load_limits = json!({
+            "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+            "decode": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+        });
+        let queues = json!([{ "priority": -1, "size": 8, "timeout_ms": 60_000 }]);
+        fresh(queued(holding(presets, 1, load_limits, 8), queues))
+    };
+    let single_spec = {
+        let load_limits = json!({
+            "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        });
+        let queues = json!([{ "priority": -1, "size": 8, "timeout_ms": 60_000 }]);
+        fresh(queued(
+            holding(stock("round_robin"), 2, load_limits, 8),
+            queues,
+        ))
+    };
+    let engine = hosted(&pair_spec);
+    // Two prefill workers and two decode workers; keep `sides` live across apply.
+    let sides = Sides::two();
+    let req = request(-100, 0, None, WorkerLists::Pair(sides.lists()));
+    let _in_flight_pair = engine.place(&req).expect("first pair fits on one prefill");
+
+    // Reload binding from pd-pair to single under the same admission name ("gate").
+    engine
+        .apply(validated(&single_spec))
+        .expect("apply single spec");
+
+    // A single pool with one worker: first single request fills it (limit 1); second must hold,
+    // not pass by counting the idle prefill worker from the old pd-pair list.
+    let singles = PublishedList::new(pool(1));
+    let place_single = || {
+        let r = request(-100, 0, None, WorkerLists::Single(singles.lent()));
+        engine.place(&r)
+    };
+    let _first = place_single().expect("first single fills the one single worker");
+    assert!(
+        matches!(place_single(), Err(Unplaced::Held(_))),
+        "second single must be held when the one single worker is saturated, not opened by inherited prefill workers"
+    );
+    drop(sides);
+}
+
+/// If a pair's decode list drops before apply while the prefill list stays alive, `succeed_lists`
+/// skips inheriting the partial pair so sweep still falls back to `UNLISTED` rather than stalling.
+#[tokio::test(start_paused = true)]
+async fn a_partial_pair_with_dropped_decode_list_falls_back_to_unlisted_on_apply() {
+    let pair_spec = |generation: u64| {
+        let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+        let load_limits = json!({
+            "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+            "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        });
+        let queues = json!([{ "priority": -1, "size": 8, "timeout_ms": 60_000 }]);
+        fresh(queued(holding(presets, generation, load_limits, 8), queues))
+    };
+    let engine = hosted(&pair_spec(1));
+    let prefills = PublishedList::new(side("prefill", WorkerType::Prefill, 1));
+    let decodes = PublishedList::new(side("decode", WorkerType::Decode, 1));
+    let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+    let place = |d: &PublishedList| {
+        let lists = PairLists {
+            prefill: prefills.lent(),
+            decode: d.lent(),
+            classes: &classes,
+            admission: &Open,
+            prefill_places: None,
+            decode_places: None,
+            prefill_stalled: &[],
+            prefill_held: &[],
+            decode_stalled: &[],
+            decode_held: &[],
+        };
+        let req = request(-100, 0, None, WorkerLists::Pair(lists));
+        engine.place(&req).map(Placement::kept)
+    };
+    let _in_flight = place(&decodes).expect("fills the one decode slot");
+    let Err(Unplaced::Held(first)) = place(&decodes).map(|_| ()) else {
+        panic!("first waiting pair must be held");
+    };
+    let Err(Unplaced::Held(second)) = place(&decodes).map(|_| ()) else {
+        panic!("second waiting pair must be held");
+    };
+    // Drop the decode list before apply while keeping the prefill list alive.
+    drop(decodes);
+
+    engine.apply(validated(&pair_spec(2))).expect("apply gen 2");
+    engine.sweep(Instant::now());
+    let first_waiter = engine.tickets.waiter(first.id).expect("first waiter");
+    let second_waiter = engine.tickets.waiter(second.id).expect("second waiter");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(5), first_waiter.ended())
+            .await
+            .is_ok(),
+        "one pair ticket must wake via UNLISTED fallback when decode list dropped before apply"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(5), second_waiter.ended())
+            .await
+            .is_err(),
+        "second pair ticket must stay waiting"
+    );
+    drop(prefills);
+}
+
+/// When a model's binding moves from admission A to admission B (while admission A stays active
+/// on another model), admission A must not inherit the old list for the rebound model (`oa != own_adm`).
+#[test]
+fn a_binding_moved_to_another_admission_does_not_inherit_its_old_list() {
+    let spec_with_two_admissions = |generation: u64, bound_to: &str| {
+        let mut doc = holding_limit(generation, 2);
+        let other = doc.admissions["batch"].clone();
+        doc.admissions.insert("other".to_owned(), other);
+        // Keep "batch" active on an unrelated model so `own_adm` resolves while `oa != own_adm`.
+        let mut keep = doc.bindings[0].clone();
+        keep.matcher.model = "unrelated-model".to_owned();
+        keep.admission = Some("batch".to_owned());
+        doc.bindings[0].admission = Some(bound_to.to_owned());
+        doc.bindings.insert(0, keep);
+        doc
+    };
+    let engine = hosted(&spec_with_two_admissions(1, "batch"));
+    let members = PublishedList::new(pool(1));
+    let t0 = Instant::now();
+    engine.reported(&snapshot_at(&[1], t0), t0);
+    let req = request(-100, 0, None, WorkerLists::Single(members.lent()));
+    drop(engine.place(&req).expect("room on batch"));
+    assert_eq!(held(engine).0, vec![1.0]);
+
+    // Move the binding from "batch" to "other" while keeping "batch" active on another model.
+    engine
+        .apply(validated(&spec_with_two_admissions(2, "other")))
+        .expect("apply gen 2");
+    assert_eq!(
+        held(engine).0,
+        Vec::<f64>::new(),
+        "rebound model must not inherit its old list into the old admission"
     );
 }
