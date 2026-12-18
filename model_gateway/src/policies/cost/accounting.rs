@@ -224,12 +224,17 @@ impl OptimisticAccounting {
     }
 
     fn drop_predictions(state: &mut State, url: &str) {
+        let before = state.predicted.len();
         for placements in state.predicted.values_mut() {
             placements.retain(|p| &*p.url != url);
         }
         state
             .predicted
             .retain(|_, placements| !placements.is_empty());
+        if state.predicted.len() < before {
+            let kept = &state.predicted;
+            state.predicted_order.retain(|(h, _)| kept.contains_key(h));
+        }
     }
 }
 

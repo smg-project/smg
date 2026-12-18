@@ -31,10 +31,7 @@ use crate::{
         selection_tag, CacheAwareConfig, CacheAwarePolicy, LoadBalancingPolicy, PolicyRegistry,
         SelectWorkerInfo,
     },
-    routers::{
-        common::snapshot::WorkerRegistry, gateway::Gateway,
-        grpc::backend_client::BasicWorkerBuilder,
-    },
+    routers::{gateway::Gateway, grpc::backend_client::BasicWorkerBuilder},
     server::health::ProbeState,
 };
 
@@ -459,6 +456,7 @@ async fn flush_cache_clears_pd_multi_model_and_hash_policies() {
 
 #[tokio::test]
 async fn flush_cache_cleanup_join_error_returns_500_preserving_worker_outcomes() {
+    let registry = WorkerRegistry::new();
     let ok_result = FlushCacheResult {
         successful: vec!["http://w1:8000".to_string()],
         failed: vec![],
@@ -468,12 +466,16 @@ async fn flush_cache_cleanup_join_error_returns_500_preserving_worker_outcomes()
         zmq_workers: 0,
         message: "Successfully flushed cache on all 1 workers".to_string(),
     };
-    let ok_response =
-        finish_flush_cache(ok_result.clone(), tokio::task::spawn_blocking(|| {})).await;
+    let ok_response = finish_flush_cache(
+        &registry,
+        ok_result.clone(),
+        Some(tokio::task::spawn_blocking(|| {})),
+    )
+    .await;
     assert_eq!(ok_response.status(), StatusCode::OK);
 
     let panicked = tokio::task::spawn_blocking(|| panic!("simulated cleanup panic"));
-    let response = finish_flush_cache(ok_result, panicked).await;
+    let response = finish_flush_cache(&registry, ok_result, Some(panicked)).await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
@@ -481,17 +483,18 @@ async fn flush_cache_cleanup_join_error_returns_500_preserving_worker_outcomes()
     let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
     assert_eq!(body["status"], "error");
     assert_eq!(body["workers_flushed"], 1);
+    assert_eq!(body["total_http_workers"], 1);
+    assert_eq!(body["total_grpc_workers"], 0);
+    assert_eq!(body["total_zmq_workers_skipped"], 0);
+    assert_eq!(body["total_workers"], 1);
     assert!(
         body["cache_cleanup_error"]
             .as_str()
             .is_some_and(|err| err.contains("simulated cleanup panic")),
         "expected cleanup panic detail in {body}"
     );
-    assert_eq!(
-        body["worker_flush"]["successful"],
-        serde_json::json!(["http://w1:8000"])
-    );
-    assert_eq!(body["worker_flush"]["failed"], serde_json::json!([]));
+    assert_eq!(body["successful"], serde_json::json!(["http://w1:8000"]));
+    assert_eq!(body["failed"], serde_json::json!([]));
 
     let partial = FlushCacheResult {
         successful: vec!["http://w1:8000".to_string()],
@@ -503,7 +506,7 @@ async fn flush_cache_cleanup_join_error_returns_500_preserving_worker_outcomes()
         message: "Cache flush: 1 succeeded, 1 failed".to_string(),
     };
     let panicked = tokio::task::spawn_blocking(|| panic!("simulated partial panic"));
-    let response = finish_flush_cache(partial, panicked).await;
+    let response = finish_flush_cache(&registry, partial, Some(panicked)).await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
@@ -511,13 +514,14 @@ async fn flush_cache_cleanup_join_error_returns_500_preserving_worker_outcomes()
     let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
     assert_eq!(body["status"], "error");
     assert_eq!(body["workers_flushed"], 1);
+    assert_eq!(body["total_http_workers"], 2);
+    assert_eq!(body["total_grpc_workers"], 0);
+    assert_eq!(body["total_zmq_workers_skipped"], 0);
+    assert_eq!(body["total_workers"], 2);
+    assert_eq!(body["successful"], serde_json::json!(["http://w1:8000"]));
     assert_eq!(
-        body["worker_flush"]["successful"],
-        serde_json::json!(["http://w1:8000"])
-    );
-    assert_eq!(
-        body["worker_flush"]["failed"],
-        serde_json::json!([["http://w2:8000", "timeout"]])
+        body["failed"],
+        serde_json::json!([{"worker": "http://w2:8000", "error": "timeout"}])
     );
 }
 
@@ -615,5 +619,180 @@ async fn flush_cache_clears_optimistic_predictions_behind_populated_kv_index() {
         ),
         Some(1),
         "post-flush request must pick idle peer instead of flushed ok_worker"
+    );
+}
+
+#[tokio::test]
+async fn flush_cache_redacts_worker_urls_while_clearing_raw_cache_keys() {
+    let ok_base = spawn_flush_stub(StatusCode::OK).await;
+    let fail_base = spawn_flush_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+    let ok_addr = ok_base.strip_prefix("http://").unwrap();
+    let fail_addr = fail_base.strip_prefix("http://").unwrap();
+    let ok_url = format!("http://user:oksecret@{ok_addr}?token=qok");
+    let fail_url = format!("http://admin:failsecret@{fail_addr}?token=qfail");
+
+    let policy_config = PolicyConfig::CacheAware {
+        cache_threshold: 0.3,
+        balance_abs_threshold: 32,
+        balance_rel_threshold: 1.1,
+        eviction_interval_secs: 0,
+        max_tree_size: 10_000,
+        block_size: 16,
+        balance_token_usage_threshold: 1.0,
+        overload_token_usage_threshold: 1.0,
+        overlap_decay: 0.0,
+        selection_temperature: 0.0,
+        cache_index: CacheIndexKind::Tree,
+        cache_ttl_secs: 300,
+        cache_boundaries: Vec::new(),
+        selection_policy: None,
+        selection_accounting_ttl_ms: 0,
+        balance_prefix_margin_tokens: 0,
+        balance_uncached_credit: false,
+    };
+    let policy_registry = Arc::new(PolicyRegistry::new(policy_config));
+    let context = context_with_policy(Arc::clone(&policy_registry));
+    let ok_worker = http_worker(&ok_url, "llama", WorkerType::Regular);
+    let fail_worker = http_worker(&fail_url, "llama", WorkerType::Regular);
+    context
+        .worker_registry
+        .register(Arc::clone(&ok_worker))
+        .unwrap();
+    context
+        .worker_registry
+        .register(Arc::clone(&fail_worker))
+        .unwrap();
+
+    let policy = policy_registry.get_default_policy();
+    let tokens_ok: Vec<u32> = (0..32).collect();
+    let ok_only = [Arc::clone(&ok_worker)];
+    policy.select_worker(
+        &ok_only,
+        &SelectWorkerInfo {
+            tokens: Some(&tokens_ok),
+            ..Default::default()
+        },
+    );
+
+    let response = app_of(context)
+        .oneshot(
+            http::Request::post("/flush_cache")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("body bytes");
+    let raw_text = String::from_utf8(bytes.to_vec()).expect("utf8");
+    for secret in ["oksecret", "qok", "failsecret", "qfail"] {
+        assert!(
+            !raw_text.contains(secret),
+            "206 response leaked `{secret}`: {raw_text}"
+        );
+    }
+    let body: serde_json::Value = serde_json::from_str(&raw_text).expect("json");
+    assert_eq!(
+        body["successful"],
+        serde_json::json!([format!("http://***@{ok_addr}")])
+    );
+    assert_eq!(
+        body["failed"][0]["worker"],
+        serde_json::json!(format!("http://***@{fail_addr}"))
+    );
+
+    // Raw worker URL was still used to clear the approximate tree.
+    let (after_rendered, after_outcome) = select_observing(
+        &policy,
+        &ok_only,
+        SelectWorkerInfo {
+            tokens: Some(&tokens_ok),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_branch_metric(&after_rendered, "tree_match", 0);
+    assert_eq!(after_outcome, Some(selection_tag::MISS));
+}
+
+#[tokio::test]
+async fn flush_cache_500_redacts_worker_urls_and_matches_206_shape() {
+    let registry = WorkerRegistry::new();
+    let digit_host_url = "http://pebble@2130706433";
+    registry
+        .register(http_worker(digit_host_url, "llama", WorkerType::Regular))
+        .unwrap();
+
+    let all_ok = FlushCacheResult {
+        successful: vec![
+            digit_host_url.to_string(),
+            "http://user:oksecret@w1:8000?token=qok".to_string(),
+        ],
+        failed: vec![],
+        total_workers: 2,
+        http_workers: 2,
+        grpc_workers: 0,
+        zmq_workers: 0,
+        message: "Successfully flushed cache on all 2 workers".to_string(),
+    };
+    let panicked = tokio::task::spawn_blocking(|| panic!("simulated all-ok cleanup panic"));
+    let response = finish_flush_cache(&registry, all_ok, Some(panicked)).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("body bytes");
+    let raw_text = String::from_utf8(bytes.to_vec()).expect("utf8");
+    for secret in ["pebble", "oksecret", "qok"] {
+        assert!(
+            !raw_text.contains(secret),
+            "all-ok 500 response leaked `{secret}`: {raw_text}"
+        );
+    }
+    let body: serde_json::Value = serde_json::from_str(&raw_text).expect("json");
+    assert_eq!(
+        body["successful"],
+        serde_json::json!(["http://***@2130706433", "http://***@w1:8000"])
+    );
+    assert_eq!(body["failed"], serde_json::json!([]));
+
+    let partial = FlushCacheResult {
+        successful: vec!["http://user:oksecret@w1:8000?token=qok".to_string()],
+        failed: vec![(
+            "http://admin:failsecret@w2:8000?token=qfail".to_string(),
+            "timeout".to_string(),
+        )],
+        total_workers: 2,
+        http_workers: 2,
+        grpc_workers: 0,
+        zmq_workers: 0,
+        message: "Cache flush: 1 succeeded, 1 failed".to_string(),
+    };
+    let panicked = tokio::task::spawn_blocking(|| panic!("simulated cleanup panic"));
+    let response = finish_flush_cache(&registry, partial, Some(panicked)).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("body bytes");
+    let raw_text = String::from_utf8(bytes.to_vec()).expect("utf8");
+    for secret in ["oksecret", "qok", "failsecret", "qfail"] {
+        assert!(
+            !raw_text.contains(secret),
+            "500 response leaked `{secret}`: {raw_text}"
+        );
+    }
+    let body: serde_json::Value = serde_json::from_str(&raw_text).expect("json");
+    assert_eq!(body["total_http_workers"], 2);
+    assert_eq!(body["total_grpc_workers"], 0);
+    assert_eq!(body["total_zmq_workers_skipped"], 0);
+    assert_eq!(body["total_workers"], 2);
+    assert_eq!(
+        body["successful"],
+        serde_json::json!(["http://***@w1:8000"])
+    );
+    assert_eq!(
+        body["failed"],
+        serde_json::json!([{"worker": "http://***@w2:8000", "error": "timeout"}])
     );
 }

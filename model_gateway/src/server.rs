@@ -117,7 +117,10 @@ use crate::{
         runtime_metrics,
     },
     routers::{
-        common::{placement, realtime::ws::RealtimeQueryParams, worker_selection::WorkerSelector},
+        common::{
+            placement, realtime::ws::RealtimeQueryParams, snapshot::WorkerRegistry,
+            worker_selection::WorkerSelector,
+        },
         error as route_error,
         gateway::Gateway,
         grpc::common::responses::spawn_unstored_sweeper,
@@ -823,32 +826,54 @@ async fn v1_realtime_transcription_session(
 }
 
 async fn flush_cache(State(state): State<Arc<AppState>>, _req: Request) -> Response {
-    let result = WorkerManager::flush_cache_all(&state.context.worker_registry).await;
-    if result.successful.is_empty() {
-        return result.into_response();
-    }
-    let policies = Arc::clone(&state.context.policy_registry);
-    let flushed = result.successful.clone();
-    let cleanup = tokio::task::spawn_blocking(move || policies.clear_cache_for_workers(&flushed));
-    finish_flush_cache(result, cleanup).await
+    let workers = &state.context.worker_registry;
+    let result = WorkerManager::flush_cache_all(workers).await;
+    let cleanup = (!result.successful.is_empty()).then(|| {
+        let policies = Arc::clone(&state.context.policy_registry);
+        let flushed = result.successful.clone();
+        tokio::task::spawn_blocking(move || policies.clear_cache_for_workers(&flushed))
+    });
+    finish_flush_cache(workers, result, cleanup).await
 }
 
 async fn finish_flush_cache(
-    result: smg_worker::worker::FlushCacheResult,
-    cleanup: tokio::task::JoinHandle<()>,
+    workers: &WorkerRegistry,
+    mut result: smg_worker::worker::FlushCacheResult,
+    cleanup: Option<tokio::task::JoinHandle<()>>,
 ) -> Response {
-    let Err(error) = cleanup.await else {
-        return result.into_response();
-    };
-    error!(%error, "Failed to clear policy caches after flush_cache");
-    let body = serde_json::json!({
-        "status": "error",
-        "message": format!("{}; gateway cache cleanup failed: {error}", result.message),
-        "cache_cleanup_error": error.to_string(),
-        "workers_flushed": result.successful.len(),
-        "worker_flush": result,
-    });
-    (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
+    for url in result
+        .successful
+        .iter_mut()
+        .chain(result.failed.iter_mut().map(|(u, _)| u))
+    {
+        *url = workers.get_by_url(url).map_or_else(
+            || Endpoint::redacted_url(url),
+            |w| w.redacted_url().to_string(),
+        );
+    }
+    if let Some(handle) = cleanup {
+        if let Err(error) = handle.await {
+            error!(%error, "Failed to clear policy caches after flush_cache");
+            let body = serde_json::json!({
+                "status": "error",
+                "message": format!("{}; gateway cache cleanup failed: {error}", result.message),
+                "cache_cleanup_error": error.to_string(),
+                "workers_flushed": result.successful.len(),
+                "total_http_workers": result.http_workers,
+                "total_grpc_workers": result.grpc_workers,
+                "total_zmq_workers_skipped": result.zmq_workers,
+                "total_workers": result.total_workers,
+                "successful": result.successful,
+                "failed": result
+                    .failed
+                    .into_iter()
+                    .map(|(worker, err)| serde_json::json!({"worker": worker, "error": err}))
+                    .collect::<Vec<_>>(),
+            });
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response();
+        }
+    }
+    result.into_response()
 }
 
 async fn start_profile(
