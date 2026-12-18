@@ -9,7 +9,9 @@ use super::{
     sessions::{keyed_by_binding, Host},
     *,
 };
-use crate::engine::{framework::DRAW_BOUND, in_process::request::shown, LiftedVeto};
+use crate::engine::{
+    framework::DRAW_BOUND, in_process::request::shown, records::RECORDS_WRITTEN, LiftedVeto,
+};
 
 /// A lent ring whose one owner is `owner`, with a count of its walks.
 pub(super) fn owned_by(owner: &Arc<dyn Worker>) -> Walked {
@@ -613,6 +615,12 @@ impl HeaderRead for FlipHeader {
     }
 }
 
+fn count_records<T>(ask: impl FnOnce() -> T) -> (T, u32) {
+    RECORDS_WRITTEN.with(|written| written.set(0));
+    let out = ask();
+    (out, RECORDS_WRITTEN.with(Cell::get))
+}
+
 /// Request-matched passthrough probes up to `DRAW_BOUND` workers before falling back to a decision.
 #[test]
 fn request_matched_passthrough_probes_up_to_draw_bound_before_fallback() {
@@ -644,27 +652,33 @@ fn request_matched_passthrough_probes_up_to_draw_bound_before_fallback() {
     let reads = Cell::new(0_u32);
     let gold = CountGold(&reads);
 
-    let first = pick_engine
-        .place(&PlaceRequest {
-            headers: &gold,
-            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
-        })
-        .expect("worker 0 eligible");
+    let (first, written) = count_records(|| {
+        pick_engine
+            .place(&PlaceRequest {
+                headers: &gold,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            })
+            .expect("worker 0 eligible")
+    });
     assert_eq!(first.profile, "gold");
     assert!(Arc::ptr_eq(&first.worker, &list[0]));
     assert_eq!(reads.get(), 1);
+    assert_eq!(written, 0);
 
     list[0].set_overloaded(true);
     reads.set(0);
-    let second = pick_engine
-        .place(&PlaceRequest {
-            headers: &gold,
-            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
-        })
-        .expect("worker 1 picked without fallback");
+    let (second, written) = count_records(|| {
+        pick_engine
+            .place(&PlaceRequest {
+                headers: &gold,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            })
+            .expect("worker 1 picked without fallback")
+    });
     assert_eq!(second.profile, "gold");
     assert!(Arc::ptr_eq(&second.worker, &list[1]));
     assert_eq!(reads.get(), 1);
+    assert_eq!(written, 0);
 
     // Headerless size-matched passthrough also picks worker 1 via `pick_ahead_bounded`.
     let size_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -681,14 +695,17 @@ fn request_matched_passthrough_probes_up_to_draw_bound_before_fallback() {
     let size_list = pool(16);
     size_list[0].set_overloaded(true);
     let size_members = PublishedList::new(Arc::clone(&size_list));
-    let sized = size_engine
-        .place(&PlaceRequest::of(
-            MODEL,
-            WorkerLists::Single(size_members.lent()),
-        ))
-        .expect("worker 1 picked on headerless size-matched spec");
+    let (sized, written) = count_records(|| {
+        size_engine
+            .place(&PlaceRequest::of(
+                MODEL,
+                WorkerLists::Single(size_members.lent()),
+            ))
+            .expect("worker 1 picked on headerless size-matched spec")
+    });
     assert_eq!(sized.profile, "short");
     assert!(Arc::ptr_eq(&sized.worker, &size_list[1]));
+    assert_eq!(written, 0);
     let size_loaded = size_engine.loaded();
     let short_facts = RequestFacts {
         model: MODEL,
@@ -714,19 +731,40 @@ fn request_matched_passthrough_probes_up_to_draw_bound_before_fallback() {
     );
     assert_eq!((size_picked, size_probes.get()), (Some(1), 2));
 
-    for w in &list[..bound] {
+    for w in &list[..bound - 1] {
         w.set_overloaded(true);
     }
     reads.set(0);
-    let past_bound = pick_engine
-        .place(&PlaceRequest {
-            headers: &gold,
-            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
-        })
-        .expect("worker past DRAW_BOUND eligible via fallback");
+    let (at_edge, written) = count_records(|| {
+        pick_engine
+            .place(&PlaceRequest {
+                headers: &gold,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            })
+            .expect("last worker within DRAW_BOUND picked without fallback")
+    });
+    assert_eq!(at_edge.profile, "gold");
+    assert!(Arc::ptr_eq(&at_edge.worker, &list[bound - 1]));
+    assert_eq!(reads.get(), 1);
+    assert_eq!(written, 0);
+
+    list[bound - 1].set_overloaded(true);
+    reads.set(0);
+    let (past_bound, written) = count_records(|| {
+        pick_engine
+            .place(&PlaceRequest {
+                headers: &gold,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            })
+            .expect("worker past DRAW_BOUND eligible via fallback")
+    });
     assert_eq!(past_bound.profile, "gold");
     assert!(Arc::ptr_eq(&past_bound.worker, &list[bound]));
     assert_eq!(reads.get(), 1);
+    assert!(
+        written > 0,
+        "past-bound placement must fall back to a decision"
+    );
 
     // Direct probe-count check on `pick_ahead_bounded`: O(1) bounded by `DRAW_BOUND`.
     let loaded = pick_engine.loaded();
@@ -793,15 +831,18 @@ fn header_matched_pick_fallback_keeps_single_header_snapshot() {
         second: None,
         reads: Cell::new(0),
     };
-    let placed_one = pick_engine
-        .place(&PlaceRequest {
-            headers: &worker_one_flip,
-            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
-        })
-        .expect("worker 1 selected without tripping lent binding check");
+    let (placed_one, written) = count_records(|| {
+        pick_engine
+            .place(&PlaceRequest {
+                headers: &worker_one_flip,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            })
+            .expect("worker 1 selected without tripping lent binding check")
+    });
     assert_eq!(placed_one.profile, "gold");
     assert!(Arc::ptr_eq(&placed_one.worker, &list[1]));
     assert_eq!(worker_one_flip.reads.get(), 1);
+    assert_eq!(written, 0);
 
     for w in &list[..bound] {
         w.set_overloaded(true);
@@ -811,15 +852,18 @@ fn header_matched_pick_fallback_keeps_single_header_snapshot() {
         second: None,
         reads: Cell::new(0),
     };
-    let placed_fallback = pick_engine
-        .place(&PlaceRequest {
-            headers: &fallback_flip,
-            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
-        })
-        .expect("fallback selects worker past DRAW_BOUND under original snapshot");
+    let (placed_fallback, written) = count_records(|| {
+        pick_engine
+            .place(&PlaceRequest {
+                headers: &fallback_flip,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            })
+            .expect("fallback selects worker past DRAW_BOUND under original snapshot")
+    });
     assert_eq!(placed_fallback.profile, "gold");
     assert!(Arc::ptr_eq(&placed_fallback.worker, &list[bound]));
     assert_eq!(fallback_flip.reads.get(), 1);
+    assert!(written > 0, "fallback flip must run a decision");
 
     for w in list.iter() {
         w.set_overloaded(true);
