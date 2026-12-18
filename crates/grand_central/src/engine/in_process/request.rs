@@ -615,7 +615,10 @@ impl PlaceRequest<'_> {
                     prompt_bytes_of(self.prompt.tokens, self.prompt.text),
                 )
             },
-            || self.stated_band(spec),
+            || {
+                spec.engine()
+                    .cut_band(tenant_of(self), self.stated_band(spec))
+            },
             || tenant_of(self),
             |at| spec.view_header_at(at),
             &self.headers,

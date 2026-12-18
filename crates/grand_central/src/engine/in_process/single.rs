@@ -210,27 +210,28 @@ pub(super) fn alone_by_request(
     made: &Made<'_, '_>,
     plain: Plain,
     members: &PoolMembers,
-) -> (Ahead, Option<usize>) {
+) -> (Option<AlonePick>, Option<usize>) {
     if !plain.wires.is_empty() && !plain.wires.contains(members.wires()) {
-        return (Ahead::Made, None);
+        return (None, None);
     }
     let spec = &own.document.spec;
     let Some(takers) = members.single_takers(spec, made.model()) else {
-        return (Ahead::Made, None);
+        return (None, None);
     };
     let mut absent = 0_u64;
-    let Some((at, _, word, sole)) = made.request.match_single(spec, takers, &mut absent) else {
-        return (Ahead::Made, Some(takers.past()));
+    let Some((at, word, sole)) = made.request.match_single(spec, takers, &mut absent) else {
+        return (None, Some(takers.past()));
     };
     let lent = Some(at as usize);
     let Some((profile, asks)) = word else {
-        return (Ahead::Made, lent);
+        return (None, lent);
     };
     let eligible = |state: RoutingState| state.eligible();
     let pos = match asks {
-        AloneAsks::Nothing => own.pick_ahead(profile, members, eligible),
-        AloneAsks::SessionKeyByPicker if !made.states_key_at(spec, at, sole, absent, false) => {
-            own.pick_ahead(profile, members, eligible)
+        AloneAsks::Nothing | AloneAsks::SessionKeyByPicker
+            if asks == AloneAsks::Nothing || !made.states_key_at(spec, at, sole, absent, false) =>
+        {
+            own.pick_ahead_bounded(profile, members, eligible)
         }
         AloneAsks::SessionKey | AloneAsks::RingKey
             if !made.states_key_at(spec, at, sole, absent, asks == AloneAsks::RingKey) =>
@@ -239,16 +240,14 @@ pub(super) fn alone_by_request(
         }
         _ => None,
     };
-    let ahead = pos
+    let pick = pos
         .and_then(|p| u32::try_from(p).ok())
-        .map_or(Ahead::Made, |place| {
-            Ahead::Place(AlonePick {
-                place,
-                profile: profile.0,
-                generation: spec.generation(),
-            })
+        .map(|place| AlonePick {
+            place,
+            profile: profile.0,
+            generation: spec.generation(),
         });
-    (ahead, lent)
+    (pick, lent)
 }
 
 impl PoolMembers {

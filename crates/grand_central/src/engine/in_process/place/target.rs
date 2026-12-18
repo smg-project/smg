@@ -358,13 +358,6 @@ fn number_on(
     list: LentList<'_>,
 ) -> Result<Option<Option<u32>>, DecisionRefused> {
     let spec = &engine.document.spec;
-    let bindings = spec.engine();
-    if let Some(at) = bindings.binding_position(request.model, Phase::Single) {
-        return named_under(spec, at, request, |c| taken_ahead(engine, request, c));
-    }
-    if !bindings.matches_requests() {
-        return Ok(None);
-    }
     if let Some(takers) = engine.members_of(list).single_takers(spec, request.model) {
         let mut absent = 0_u64;
         let Some((at, ..)) =

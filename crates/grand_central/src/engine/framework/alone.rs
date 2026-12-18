@@ -19,8 +19,6 @@
 
 use std::fmt;
 
-#[cfg(feature = "in-process")]
-use super::NumberHolds;
 use super::{profile_index, Binding, Engine, Marks, PairSide, Plan, Profile};
 #[cfg(feature = "in-process")]
 use super::{NumberHolds, RequestMatch};
@@ -107,14 +105,9 @@ impl ModelTakers {
     }
 }
 
-/// `(binding_index, profile, short_path_word, sole_session_view_header)`.
+/// `(binding_index, short_path_word, sole_session_view_header)`.
 #[cfg(feature = "in-process")]
-pub(crate) type MatchedTaker = (
-    u32,
-    Option<AloneProfile>,
-    Option<(AloneProfile, AloneAsks)>,
-    Option<u8>,
-);
+pub(crate) type MatchedTaker = (u32, Option<(AloneProfile, AloneAsks)>, Option<u8>);
 
 /// Single-phase bindings for one model evaluated directly against request facts and headers.
 #[cfg(feature = "in-process")]
@@ -822,9 +815,8 @@ impl Engine {
     ) -> Option<SingleTakers> {
         let (takers, past) = self.request_takers_at(model, Phase::Single, |at, entry, asks| {
             let (keyed, sole) = key_info(at);
-            let profile = self.drawn_under(Some(entry), Phase::Single);
             let word = self.alone_for_matched(at, entry, keyed);
-            (asks.clone(), (at, profile, word, sole))
+            (asks.clone(), (at, word, sole))
         })?;
         Some(SingleTakers {
             takers: takers.into(),

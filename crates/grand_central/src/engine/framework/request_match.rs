@@ -265,25 +265,28 @@ impl RequestMatch {
     #[inline]
     pub(super) fn matches_direct<'s, 'r>(
         &self,
-        prompt_size: &impl Fn() -> u32,
+        prompt_size_of: &impl Fn() -> u32,
         band: &impl Fn() -> i32,
-        tenant: &impl Fn() -> Identity<'r>,
+        tenant_of: &impl Fn() -> Identity<'r>,
         header_at: &impl Fn(u8) -> Option<(&'s str, &'s KeptName)>,
         read: &impl SourceRead<'r>,
         absent: &mut u64,
     ) -> bool {
-        debug_assert!(self.uncached.is_none(), "direct match excludes estimates");
-        if self
-            .prompt_size
-            .is_some_and(|(lo, hi)| !(lo..=hi).contains(&prompt_size()))
-            || self
-                .priority
-                .is_some_and(|(lo, hi)| !(lo..=hi).contains(&band()))
-            || self.tenant.as_ref().is_some_and(|t| !t.is(tenant()))
+        let Self {
+            prompt_size,
+            uncached,
+            tenant,
+            priority,
+            header,
+        } = self;
+        debug_assert!(uncached.is_none(), "direct match excludes estimates");
+        if prompt_size.is_some_and(|(lo, hi)| !(lo..=hi).contains(&prompt_size_of()))
+            || priority.is_some_and(|(lo, hi)| !(lo..=hi).contains(&band()))
+            || tenant.as_ref().is_some_and(|t| !t.is(tenant_of()))
         {
             return false;
         }
-        let Some(header) = &self.header else {
+        let Some(header) = header else {
             return true;
         };
         let Some((name, kept)) = header_at(header.at) else {

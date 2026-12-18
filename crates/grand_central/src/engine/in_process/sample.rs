@@ -90,7 +90,7 @@ pub(super) fn noted(
     maker: &impl RequestMaker,
     at: Instant,
     written: Option<&(DecideOutcome, bool)>,
-    binding_at: Option<u32>,
+    binding_at: Option<usize>,
 ) {
     if own.document.samples {
         asked_and_counted(own, maker, at, written, binding_at);
@@ -104,11 +104,13 @@ fn asked_and_counted(
     maker: &impl RequestMaker,
     at: Instant,
     written: Option<&(DecideOutcome, bool)>,
-    binding_at: Option<u32>,
+    binding_at: Option<usize>,
 ) {
     let id = found_by(maker, maker.request_id(&own.document.spec));
     let binding = |engine: &Engine| {
-        binding_at.or_else(|| engine.binding_position(maker.model(), Phase::Single))
+        binding_at
+            .and_then(|at| u32::try_from(at).ok())
+            .or_else(|| engine.binding_position(maker.model(), Phase::Single))
     };
     counted(own, id, binding, at, written, None);
 }
@@ -143,7 +145,7 @@ pub(super) fn place(
     pick: AlonePick,
     members: &PoolMembers,
     clock: impl FnOnce() -> Instant,
-    binding_at: Option<u32>,
+    binding_at: Option<usize>,
 ) {
     let document = own.document;
     let id = found_by(maker, maker.request_id(&document.spec));
@@ -156,7 +158,9 @@ pub(super) fn place(
     if let Some((worker, &named)) = worker.zip(records.ids().get(position)) {
         let decision = pick.decision(named, records::worker_rank(worker.as_ref()));
         let engine = document.spec.engine();
-        let binding = binding_at.or_else(|| engine.binding_position(maker.model(), Phase::Single));
+        let binding = binding_at
+            .and_then(|at| u32::try_from(at).ok())
+            .or_else(|| engine.binding_position(maker.model(), Phase::Single));
         document.keep_sample(id, binding, clock(), &decision, None);
     }
 }

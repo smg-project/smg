@@ -128,10 +128,7 @@ use crate::document::spec::Digest;
 #[cfg(doc)]
 use crate::stages::Lifecycle;
 use crate::{
-    document::{
-        spec::{AppliedSpec, Pairing},
-        KeySources,
-    },
+    document::spec::{AppliedSpec, Pairing},
     fresh_seed,
     policies::{
         passthrough::pick_in_order_by,
@@ -664,12 +661,13 @@ impl PoolMembers {
             let at = engine.binding_position(model, Phase::Single);
             let word = Self::alone_found(spec, model);
             let takers = engine.takers_of(model, Phase::Single);
-            let direct = (at.is_none() && engine.matches_requests())
+            let direct = at
+                .is_none()
                 .then(|| {
                     engine.single_takers_of(model, |binding| {
                         let sources = spec.key_sources_at(binding);
                         let sole = sources
-                            .and_then(KeySources::sole_session_header)
+                            .and_then(|sources| sources.sole_session_header())
                             .and_then(|h| spec.view_headers().position(|n| n == h))
                             .and_then(|pos| u8::try_from(pos).ok());
                         (sources.is_some(), sole)
@@ -2620,7 +2618,6 @@ impl Loaded<'_, '_> {
         let mut picked = None;
         let mut asked = None;
         let mut lent_at = None;
-        let mut picked_binding = None;
         // Borrow local lists in place to avoid copying them at every ask. Capture `late` by value
         // so host entries can eliminate the absent case.
         let single = move || match late {
@@ -2687,28 +2684,22 @@ impl Loaded<'_, '_> {
                             }
                         }
                         if let Some(made) = late.filter(|_| self.document.matches_requests) {
-                            let (ahead, matched) =
+                            let (pick, matched) =
                                 single::alone_by_request(self, made, plain, members);
                             lent_at = matched;
-                            picked_binding = matched.and_then(|at| u32::try_from(at).ok());
-                            if let single::Ahead::Place(pick) = ahead {
+                            if let Some(pick) = pick {
                                 return Ok(Some(pick));
                             }
                         }
                         None
                     }
-                    single::Ahead::Made if self.document.matches_requests => {
-                        late.and_then(|made| {
-                            let (ahead, matched) =
+                    single::Ahead::Made if late.is_some() && self.document.matches_requests => late
+                        .and_then(|made| {
+                            let (pick, matched) =
                                 single::alone_by_request(self, made, plain, members);
                             lent_at = matched;
-                            picked_binding = matched.and_then(|at| u32::try_from(at).ok());
-                            match ahead {
-                                single::Ahead::Place(pick) => Some((pick, members, plain)),
-                                _ => None,
-                            }
-                        })
-                    }
+                            pick.map(|pick| (pick, members, plain))
+                        }),
                     single::Ahead::Made => None,
                 }
             }
@@ -2760,14 +2751,14 @@ impl Loaded<'_, '_> {
             }
             // Count the place toward the thread's next sample even without a lease.
             if !document.hears_leases() {
-                sample::place(self, maker, pick, members, clock, picked_binding);
+                sample::place(self, maker, pick, members, clock, lent_at);
                 return Ok(Some(pick));
             }
             // When only sessions listen, this pick has no rule or no key for it. No worker reread
             // is needed, even for a held pick that needed no live read at rest.
             if !document.hears_leases_of(SessionVerdict::None) {
                 if document.samples {
-                    sample::place(self, maker, pick, members, clock, picked_binding);
+                    sample::place(self, maker, pick, members, clock, lent_at);
                 }
                 return Ok(Some(pick));
             }
@@ -2788,7 +2779,7 @@ impl Loaded<'_, '_> {
                 if let Some(made) = late {
                     made.pick_read(pick.place);
                 }
-                sample::noted(self, maker, now, whole.as_ref(), picked_binding);
+                sample::noted(self, maker, now, whole.as_ref(), lent_at);
                 return Ok(None);
             }
             // Missing worker or ID. Tell the call about a charged pick before construction.

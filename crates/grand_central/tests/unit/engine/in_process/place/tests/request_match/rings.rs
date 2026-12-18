@@ -1250,4 +1250,33 @@ fn header_matched_sampled_sessions_and_mixed_target_specs_use_direct_takers() {
     assert_eq!(p.profile, "ring");
     assert!(Arc::ptr_eq(&p.worker, &list[3]));
     assert_eq!(target_reads.get(), 1);
+
+    // `alone_by_request` bounds `InOrder` probes to `DRAW_BOUND`, falling back cleanly past it.
+    let bound = DRAW_BOUND as usize;
+    let wide = pool(16);
+    for w in &wide[..bound - 1] {
+        w.set_overloaded(true);
+    }
+    let wide_members = PublishedList::new(Arc::clone(&wide));
+    let (at_edge, written) = count_records(|| {
+        sampled_engine
+            .place(&PlaceRequest {
+                headers: &gold,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(wide_members.lent()))
+            })
+            .expect("within DRAW_BOUND")
+    });
+    assert!(Arc::ptr_eq(&at_edge.worker, &wide[bound - 1]));
+    assert_eq!(written, 0);
+    wide[bound - 1].set_overloaded(true);
+    let (past_bound, written) = count_records(|| {
+        sampled_engine
+            .place(&PlaceRequest {
+                headers: &gold,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(wide_members.lent()))
+            })
+            .expect("past DRAW_BOUND via fallback")
+    });
+    assert!(Arc::ptr_eq(&past_bound.worker, &wide[bound]));
+    assert!(written > 0);
 }
