@@ -369,9 +369,9 @@ async fn on_one_wire(asked: &Asked<'_>) -> Result<(), Box<dyn Error>> {
 
 /// The program over a worker that answers each request itself, first beside a worker that is not
 /// serving and then alone. The program states a rule of its own with each later attempt: a worker
-/// that answered a request itself takes no further attempt of it. Beside the other worker, its
-/// other attempts go there and the client reads that worker's status. Alone, its answer is the
-/// client's after one send: the rule leaves the next attempt no worker, and the engine says so.
+/// that answered a request itself takes no further attempt of it. Beside the other worker, the
+/// request's other attempts go there; the client reads that worker's status. Alone, its answer is
+/// the client's after one send: the rule leaves the next attempt no worker, and the engine says so.
 async fn by_rule(asked: &Asked<'_>) -> Result<(), Box<dyn Error>> {
     let fleets = [
         (&[ANSWERING, FAILING][..], "beside one that is not serving"),

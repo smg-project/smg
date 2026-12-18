@@ -12,7 +12,6 @@
 //! ([`EngineConnector`]). [`Line`] is that connection: the controller asks it the worker's
 //! health, its labels and its load ([`EngineConnection`]). Each answer goes back in the worker
 //! crate's own types, so the controller reads it as it reads an engine's own.
-//! types, so the controller reads it as it reads an engine's own.
 
 use std::{collections::HashMap, io, sync::Arc, time::Duration};
 
