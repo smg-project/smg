@@ -1606,7 +1606,6 @@ impl<G: Generation> WorkerMonitor<G> {
                 if !newer && !leaving && (version.is_none() || listed > 0) {
                     excluded |= !sample.verdict_excluded;
                     sample.verdict_excluded = true;
-                    row.verdict_excluded = true;
                 }
                 if !newer && (leaving || !sample.unpublished) {
                     return !leaving;

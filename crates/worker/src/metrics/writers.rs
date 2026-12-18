@@ -1610,9 +1610,9 @@ impl Metrics {
     // ========================================================================
 
     /// Re-export a worker's `GetLoads` snapshot as `smg_engine_*` gauges:
-    /// every current rank (`!verdict_excluded`) the report carries, as a poll's
-    /// does. A pushed record names one rank and goes through
-    /// [`Self::record_engine_rank_load`].
+    /// every current rank (`!verdict_excluded`) the report carries. The gauge
+    /// mirror (`EngineGauges` in `load/gauges.rs`) calls this with each scored
+    /// snapshot, pushed or polled.
     ///
     /// Core gauges are per DP rank (`dp_rank` bounded by dp_size) and carry
     /// `role`, the role their worker is registered in
@@ -1651,12 +1651,12 @@ impl Metrics {
         }
     }
 
-    /// Re-export one rank's figures as its `smg_engine_*` gauges: through
-    /// the handles `worker` keeps for the model and rank (built on the
-    /// rank's first sight, dropped when the worker set changes), or
-    /// through keys built per call when handles are not kept. A record
-    /// pushed at the engine's batch rate is then a few atomic stores, with
-    /// nothing built or allocated, and touches no other rank's series.
+    /// Re-export one current (`!verdict_excluded`) rank's figures as its
+    /// `smg_engine_*` gauges: through the handles `worker` keeps for the model
+    /// and rank (built on the rank's first sight, dropped when the worker set
+    /// changes), or through keys built per call when handles are not kept.
+    /// With kept handles each update is a few atomic stores, with nothing
+    /// built or allocated, and touches no other rank's series.
     pub fn record_engine_rank_load(
         worker: &dyn Worker,
         model_id: &str,
