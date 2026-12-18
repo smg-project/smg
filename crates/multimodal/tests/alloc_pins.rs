@@ -3527,6 +3527,11 @@ fn pixtral_batch_of_large_converting_images_stays_within_two_pass_peak() {
 #[test]
 fn muse_spark_ragged_video_refuses_without_building_kernels() {
     let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
     let processor = MuseSparkVisionProcessor::new();
     let clip = VideoClipOptions::sampled_at(2.0);
     let rgb_a = vec![11u8; 640 * 360 * 3];
@@ -3598,6 +3603,11 @@ fn muse_spark_ragged_video_refuses_without_building_kernels() {
 #[test]
 fn muse_spark_reuses_resized_frame_buffers_for_clips_and_batches() {
     let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
     let processor = MuseSparkVisionProcessor::new();
     let clip = VideoClipOptions::sampled_at(2.0);
     let raw: Vec<Vec<u8>> = (0..4)
@@ -3620,10 +3630,16 @@ fn muse_spark_reuses_resized_frame_buffers_for_clips_and_batches() {
     assert!(frame_bytes >= LARGE);
 
     let count_frame_allocs = |work: &dyn Fn()| -> usize {
-        let _rec = common::counting_alloc::record();
+        let recording = common::counting_alloc::record();
         work();
+        drop(recording);
         let (sizes, total) = common::counting_alloc::recorded();
-        sizes[..total.min(sizes.len())]
+        assert!(
+            total <= sizes.len(),
+            "recorded {total} large allocations, exceeding the {}-entry buffer",
+            sizes.len()
+        );
+        sizes[..total]
             .iter()
             .filter(|&&sz| sz == frame_bytes)
             .count()
