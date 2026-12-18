@@ -2957,3 +2957,155 @@ async fn retired_pool_deadlines_do_not_trigger_refresh_before_sweep() {
         "worker refreshed at t_pub must stay fresh until t_pub + MAX_AGE"
     );
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_live_expiry_before_a_retired_batch_does_not_drain_retired_expiries() {
+    const RETIRED: usize = 16;
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut retired: Vec<Arc<dyn Worker>> = Vec::with_capacity(RETIRED);
+    for at in 0..RETIRED {
+        let w = ready_worker(&format!("http://retire-batch-{at}:8000"), MODEL);
+        assert!(registry.register(Arc::clone(&w)).is_some());
+        retired.push(w);
+    }
+    let live: [Arc<dyn Worker>; 2] = [
+        ready_worker("http://live-early:8000", "model-b"),
+        ready_worker("http://live-late:8000", "model-b"),
+    ];
+    for w in &live {
+        assert!(registry.register(Arc::clone(w)).is_some());
+    }
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_secs(1);
+    let t2 = t1 + Duration::from_secs(1);
+    monitor.apply_pushed_load(&live[0], 0, &QueuedSample(1), t0);
+    for worker in &retired {
+        monitor.apply_pushed_load(worker, 0, &QueuedSample(1), t1);
+    }
+    monitor.apply_pushed_load(&live[1], 0, &QueuedSample(1), t2);
+    monitor.flush_pushed_for_test();
+    let snapshot = monitor.load_snapshot();
+
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let mut admitted = Admitted::new(3, max_age);
+    for (idx, name) in [(0, "batch-a"), (1, "batch-b"), (2, "batch-c")] {
+        admitted.admit(
+            name,
+            (i32::MIN, -1),
+            vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+            COUNT_ONLY,
+            [idx],
+        );
+    }
+    let lim_a = admitted.load_limits(0, MODEL).expect("admission a");
+    let lim_b = admitted.load_limits(1, "model-b").expect("admission b");
+    let lim_c = admitted.load_limits(2, "model-c").expect("admission c");
+    let list_a: Arc<[Arc<dyn Worker>]> = retired.clone().into();
+    let ids_a: Vec<_> = list_a.iter().map(|w| worker_id(&**w)).collect();
+    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from(live.clone());
+    let ids_b: Vec<_> = list_b.iter().map(|w| worker_id(&**w)).collect();
+    admitted.staffed(
+        &lim_a,
+        0,
+        (&list_a, &*ids_a, None),
+        Some(&snapshot),
+        &clock,
+        t2,
+    );
+    admitted.staffed(
+        &lim_b,
+        0,
+        (&list_b, &*ids_b, None),
+        Some(&snapshot),
+        &clock,
+        t2,
+    );
+    admitted.reported(&snapshot, &clock, t2);
+
+    drop(list_a);
+    let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+    admitted.staffed(&lim_c, 0, (&empty, &[], None), None, &clock, t2);
+    assert_eq!(admitted.kept.lock().expiries.len(), RETIRED + 2);
+    assert!(admitted.valid_through.load(Relaxed) < clock.micros(t1 + MAX_AGE));
+
+    let restates_live1 = admitted
+        .member_of(&lim_b, 0, (ids_b[1], 0))
+        .expect("live[1]")
+        .load
+        .restating
+        .load(Relaxed);
+    admitted.refresh(&clock, t0 + MAX_AGE + Duration::from_millis(1));
+    assert_eq!(
+        admitted
+            .verdicts(&lim_b, Some(-100))
+            .overloaded(Role::Single, (ids_b[0], 0)),
+        Some(true),
+        "live[0] must expire at its deadline"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&lim_b, Some(-100))
+            .overloaded(Role::Single, (ids_b[1], 0)),
+        Some(false)
+    );
+    assert_eq!(
+        admitted
+            .member_of(&lim_b, 0, (ids_b[1], 0))
+            .expect("live[1]")
+            .load
+            .restating
+            .load(Relaxed),
+        restates_live1,
+        "fresh live[1] must not be restated by refresh"
+    );
+    assert!(
+        admitted.valid_through.load(Relaxed)
+            > clock.micros(t1 + MAX_AGE + Duration::from_millis(1)),
+        "valid_through must advance to live[1]'s deadline, skipping retired deadlines"
+    );
+    assert_eq!(
+        admitted.kept.lock().expiries.len(),
+        RETIRED + 2,
+        "refreshing a live expiry must not drain retired future deadlines from expiries"
+    );
+
+    admitted.refresh(&clock, t1 + MAX_AGE + Duration::from_millis(1));
+    assert_eq!(admitted.kept.lock().expiries.len(), RETIRED + 2);
+    assert_eq!(
+        admitted
+            .verdicts(&lim_b, Some(-100))
+            .overloaded(Role::Single, (ids_b[1], 0)),
+        Some(false)
+    );
+
+    admitted.refresh(&clock, t2 + MAX_AGE + Duration::from_millis(1));
+    assert_eq!(
+        admitted
+            .verdicts(&lim_b, Some(-100))
+            .overloaded(Role::Single, (ids_b[1], 0)),
+        Some(true),
+        "live[1] must expire at its deadline"
+    );
+    assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
+    assert_eq!(
+        admitted.kept.lock().expiries.len(),
+        RETIRED + 2,
+        "second live expiry before sweep must still leave retired entries for sweep"
+    );
+
+    admitted.swept(&clock, t2 + MAX_AGE + Duration::from_millis(10));
+    assert_eq!(
+        admitted.kept.lock().expiries.len(),
+        0,
+        "sweep must prune retired and expired deadlines off the request path"
+    );
+}

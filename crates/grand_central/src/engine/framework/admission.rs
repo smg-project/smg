@@ -2905,9 +2905,6 @@ impl Admitted {
             }
             reopened |= self.restate_expired(workers, expiries, now_micros);
             next_live_expiry(workers, expiries)
-        } else if !whole && published.is_none() {
-            reopened |= self.restate_expired(workers, expiries, now_micros);
-            next_live_expiry(workers, expiries)
         } else {
             let force_all = whole
                 && (!is_sweep
@@ -2930,7 +2927,11 @@ impl Admitted {
                     &self.columns,
                     changed,
                 );
-                update_expiry(expiries, key, old, until);
+                if whole || published.is_some() {
+                    update_expiry(expiries, key, old, until);
+                } else if until != old && until != u64::MAX {
+                    expiries.insert((until, key));
+                }
                 through = through.min(until);
                 reopened |= woke;
             }
