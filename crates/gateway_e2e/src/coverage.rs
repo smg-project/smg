@@ -206,6 +206,7 @@ cell_file_kinds! {
         Step::Join(_) => "join",
         Step::Leave(_) => "leave",
         Step::Restart(_) => "restart",
+        Step::Replace(_) => "replace",
         Step::Pause(_) => "pause",
         Step::Resume(_) => "resume",
         Step::Kill(_) => "kill",

@@ -2398,7 +2398,7 @@ fn under_kv_pressure_a_hash_request_goes_by_load_and_is_still_written() {
 /// 0.01 and of 1.0 decide as none does. Regular workers drain at
 /// `default_throughput` (2,000 tokens a second): the quick holder waits on
 /// 10,000 tokens at 10% KV (about 5.5 s), while the slow one waits on 2,000
-/// at 99% KV, whose KV-pressure barrier (about 15 s) outweighs the shorter
+/// at 99% KV, whose KV-pressure barrier (about 4.85 s) outweighs the shorter
 /// backlog (which a decay written into the stage would rank first). The
 /// classic policy's hash decision reads no decay: it picks among the live
 /// holders of the deepest boundary by expected wait (`select_worker_hash`
