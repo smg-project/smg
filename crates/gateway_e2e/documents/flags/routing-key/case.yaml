@@ -7,3 +7,18 @@ flags:
   - x-smg-routing-key
   - --routing-key-override
 expected: spec.yaml
+decisions:
+  workers:
+    - name: idle
+      load: { num_running_reqs: 0, num_waiting_reqs: 0, token_usage: 0.1 }
+    - name: overloaded
+      load: { num_running_reqs: 4, num_waiting_reqs: 10, token_usage: 0.9 }
+  requests:
+    - headers: { x-conversation: conv-a }
+    - headers: { x-conversation: conv-b }
+    - headers: { x-conversation: conv-c }
+    - headers: { x-conversation: conv-d }
+    - headers: { x-conversation: conv-e }
+    - headers: { x-conversation: conv-f }
+    - headers: { x-conversation: conv-a }
+    - headers: { x-conversation: conv-b }

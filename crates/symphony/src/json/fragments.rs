@@ -2,17 +2,17 @@
 //! the value stopped being JSON.
 //!
 //! A value's bytes arrive in pieces cut wherever the model's chunks fell. [`Fragments`] judges
-//! them as they come ([`Prefix`]) and accounts for every byte once: a fragment for each run that
-//! keeps the value a valid JSON prefix; while the value is still open, the bytes the judge may yet
-//! go back to held until the next bytes settle them, the value closes, or the stream ends; and
-//! from the first byte a strict reader refuses, one `Malformed { InvalidArguments }` event of no
-//! bytes that says where the value stopped being JSON, then the rest of the value as fragments
-//! again, the bytes as the model wrote them. A call so carries every byte of its arguments, what
-//! the model wrote and nothing else, and says once that they are no JSON, whole and in pieces
-//! alike: a client that reads them as JSON is told rather than left to find out, and one that
-//! shows them sees what the model wrote. Cutting the fragments at the break and handing the rest
-//! back as malformed text, as the readers once did, gave a client a call cut at the first bad
-//! token and the rest of its arguments as the answer's content. The object readers of this module
+//! them as they come ([`Prefix`]) and accounts for every byte once:
+//! - a fragment for each run that keeps the value a valid JSON prefix;
+//! - while the value is open, the bytes the judge may yet go back to are held until the next
+//!   bytes settle them, the value closes, or the stream ends;
+//! - from the first byte a strict reader refuses, one `Malformed { InvalidArguments }` event of
+//!   no bytes says where the value stopped being JSON, then the rest of the value is fragments
+//!   again, the bytes as the model wrote them.
+//!
+//! A call so carries every byte of its arguments, what the model wrote and nothing else, and
+//! says once that they are no JSON, whole and in pieces alike: a client that reads them as JSON
+//! is told, and one that shows them sees what the model wrote. The object readers of this module
 //! ([`Assembler`](super::Assembler), [`named_arguments`](super::named_arguments)) keep their
 //! accounting here, so that the two say the same of the same bytes.
 
@@ -23,11 +23,10 @@ use crate::{
     json::prefix::Prefix,
 };
 
-/// The bytes of the value that arrived with the delta being read, where they stand in the
-/// value: `at` is the offset of their first byte and `text` the delta's own slice from there. A
-/// fragment that lies within them borrows the delta ([`Event::ToolCallArguments`]'s `json` and
-/// `source`), as a text event borrows it; one that reaches back into bytes an earlier delta
-/// carried, or that a reader holds past the delta, is copied.
+/// The bytes of the value that arrived with the delta being read: `at` is the offset of their
+/// first byte in the value and `text` the delta's own slice from there. A fragment within them
+/// borrows the delta ([`Event::ToolCallArguments`]'s `json` and `source`); one that reaches back
+/// into an earlier delta's bytes, or that a reader holds past the delta, is copied.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Arrived<'d> {
     pub(super) at: usize,
@@ -36,7 +35,7 @@ pub(super) struct Arrived<'d> {
 
 impl<'d> Arrived<'d> {
     /// The same bytes placed against a value that begins `start` bytes into the text they were
-    /// placed against: the part of them from the value's start on.
+    /// placed against: the part from the value's start on.
     pub(super) fn from(self, start: usize) -> Self {
         if self.at >= start {
             Self {
@@ -70,9 +69,8 @@ impl<'d> Arrived<'d> {
         }
     }
 
-    /// `bytes`, a fragment that begins `from` bytes into the value, with the raw control
-    /// characters inside strings written as their escapes ([`Prefix::escaped`]); the borrow kept
-    /// where nothing is written.
+    /// `bytes`, a fragment that begins `from` bytes into the value, with raw control characters
+    /// inside strings written as escapes ([`Prefix::escaped`]); the borrow stays where none is.
     pub(super) fn escaped(prefix: &Prefix, from: usize, bytes: &Cow<'d, str>) -> Cow<'d, str> {
         match bytes {
             Cow::Borrowed(text) => prefix.escaped(from, text),
@@ -100,27 +98,22 @@ impl Fragments {
         self.invalid_from.is_some()
     }
 
-    /// Whether the bytes judged so far are one whole JSON value a strict reader takes
-    /// ([`Prefix::whole`]).
+    /// Whether the bytes judged so far are one whole JSON value ([`Prefix::whole`]).
     pub(super) fn whole(&self) -> bool {
         self.prefix.whole()
     }
 
-    /// The bytes of `value` that arrived since the last call, judged, and the part that keeps the
-    /// value a valid JSON prefix sent as a fragment of the call at `index`. Bytes the judge may
-    /// still go back to (a word being spelled, `nu`; an escape being read, from its backslash; the
-    /// whitespace before a value at the top) are held while the value is `open`: a fragment
-    /// passed on cannot be taken back, so the pieces would say `n` where the whole says nothing.
-    /// They go once the next bytes settle them, with the value's end, or when no more bytes can
-    /// come ([`Self::send_held`]), as the prefix they are then. A string where the value should
-    /// be streams as written (`Prefix::held_from`). A fragment carries the bytes as the model
-    /// wrote them, but for a raw control character inside a string, which JSON forbids and the
-    /// fragment writes as its escape ([`Prefix::escaped`]); the fragment's `source` keeps the
-    /// byte. Where the bytes stop being a JSON prefix, the break is said once, by a
-    /// `Malformed { InvalidArguments }` event of no bytes after the prefix's last fragment, and
-    /// the bytes from there on are the caller's: to send as the model wrote them
-    /// ([`Self::send_rest`]), or to hand back. Where the sent bytes end, the held ones excluded;
-    /// `None` when every byte of `value` was accounted for already.
+    /// Judges the bytes of `value` that arrived since the last call and sends the part that keeps
+    /// it a valid JSON prefix as a fragment of the call at `index`. Returns where the sent bytes
+    /// end, the held ones excluded; `None` when every byte was accounted for already.
+    /// While `open`, bytes the judge may still go back to (a word being spelled, `nu`; an escape;
+    /// the whitespace before a top-level value) are held, since a fragment cannot be taken back:
+    /// [`Self::send_held`] sends them. A string where the value should be streams as written
+    /// (`Prefix::held_from`). A fragment keeps the model's bytes, but for a raw control character
+    /// inside a string, written as its escape ([`Prefix::escaped`]); `source` keeps the byte.
+    /// Where the bytes stop being a JSON prefix, one `Malformed { InvalidArguments }` event of no
+    /// bytes follows the last fragment; the bytes from there on are the caller's: send them as
+    /// written ([`Self::send_rest`]) or hand them back.
     pub(super) fn send<'d>(
         &mut self,
         value: &str,
@@ -167,8 +160,8 @@ impl Fragments {
         Some(valid_end)
     }
 
-    /// Past the break, the bytes of `value` not yet sent go as a fragment of the call at `index`,
-    /// as the model wrote them; before any break nothing is said, since what is not sent is held.
+    /// Past the break, sends the bytes of `value` not yet sent as a fragment of the call at
+    /// `index`, as written; before any break it sends nothing, since unsent bytes are held.
     pub(super) fn send_rest<'d>(
         &mut self,
         value: &str,
@@ -187,8 +180,8 @@ impl Fragments {
         }
     }
 
-    /// The bytes held back ([`Self::send`]), sent as the prefix they are when the value can take
-    /// no more bytes: at its end, or the stream's.
+    /// Sends the bytes held back ([`Self::send`]) as the prefix they are, once the value can take
+    /// no more: at its end, or the stream's. A broken value holds nothing.
     pub(super) fn send_held<'d>(
         &mut self,
         value: &str,

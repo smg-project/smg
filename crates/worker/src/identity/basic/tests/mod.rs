@@ -929,13 +929,13 @@ fn test_worker_circuit_breaker() {
     assert!(worker.is_available());
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
 
-    worker.record_outcome(503);
-    worker.record_outcome(503);
+    let threshold = CircuitBreakerConfig::DEFAULT.failure_threshold;
+    for _ in 1..threshold {
+        worker.record_outcome(503);
+    }
 
     assert!(worker.is_available());
 
-    worker.record_outcome(503);
-    worker.record_outcome(503);
     worker.record_outcome(503);
 
     assert!(!worker.is_available());
@@ -958,7 +958,7 @@ fn test_capacity_pushback_never_trips_circuit_breaker() {
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
 
     // ...while genuine failures still do.
-    for _ in 0..5 {
+    for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
         worker.record_outcome(500);
     }
     assert!(!worker.is_available());
@@ -1102,7 +1102,7 @@ fn test_dp_aware_worker_circuit_breaker() {
 
     assert!(dp_worker.is_available());
 
-    for _ in 0..5 {
+    for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
         dp_worker.record_outcome(503);
     }
 

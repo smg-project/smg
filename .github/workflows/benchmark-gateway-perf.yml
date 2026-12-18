@@ -44,9 +44,15 @@ permissions:
   pull-requests: write
 
 jobs:
+  comment-only:
+    uses: ./.github/workflows/_comment-only.yml
+
   gateway-perf:
     name: Gateway perf (advisory)
-    if: github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true'
+    needs: comment-only
+    if: >-
+      !cancelled() && needs.comment-only.outputs.comment-only != 'true'
+      && (github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
