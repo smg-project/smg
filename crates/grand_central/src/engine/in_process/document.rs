@@ -36,7 +36,7 @@ use crate::{
         sticky_sessions::SessionVerdict,
         view::fingerprint,
     },
-    names::numbered,
+    names::{numbered, ProfileCollapses},
     stages::Lifecycle,
     store::{GatewayId, StaleGeneration},
     tracking::{
@@ -500,10 +500,14 @@ impl InForce {
     /// What the engine holds of `spec`, under the next number of the
     /// process.
     pub(super) fn of(spec: AppliedSpec) -> Self {
-        Self::of_under(spec, None)
+        let generation = spec.generation();
+        let mut collapses = ProfileCollapses::default();
+        let document = Self::build(spec, None, &mut collapses);
+        collapses.warn(generation);
+        document
     }
 
-    fn of_under(mut spec: AppliedSpec, base: Option<u64>) -> Self {
+    fn build(mut spec: AppliedSpec, base: Option<u64>, collapses: &mut ProfileCollapses) -> Self {
         let applied = next_applied();
         let thread_keeps_under = base.unwrap_or(applied);
         // The generation says the number it is held under: a request's
@@ -524,7 +528,7 @@ impl InForce {
             name: named.name,
             document: named
                 .spec
-                .map(|spec| Self::of_under(spec, Some(thread_keeps_under))),
+                .map(|spec| Self::build(spec, Some(thread_keeps_under), collapses)),
         });
         let named = named.collect();
         let samples = spec.engine().explain_sample() != 0;
@@ -561,7 +565,7 @@ impl InForce {
         // One row a profile: its label, and what a leased placement it
         // decided is told. The document's word on an end is every row's.
         let told = |at| Told::of(tells_ends, !engine.placed_by_rule(at));
-        let labels = labels::of(&spec);
+        let labels = labels::of(&spec, collapses);
         let labels = labels.iter().zip(0u16..);
         let labels = labels.map(|(label, at)| (*label, told(at))).collect();
         let (first_ask, single_first) = FirstAsk::of(

@@ -1334,8 +1334,12 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
   Among them it tells those that hear an issue.
   It tells none where a sessions rule keeps the side from the profile.
 
-- A profile's name in a spec is kept for the life of the process, and so is the name of a header that a key source reads.
-  The exception is a profile named `<preset>:<model id>`, the id not empty, that places that model's single requests: the preset's name labels it.
+- Up to 1,024 custom profile names per process (at most 256 bytes each) are kept for the life of the process.
+  Overflow or longer names collapse to `other`, shared with a profile named `other`.
+  Built-in presets, `encode`, `prefill` and `decode` take no custom slot.
+
+- A profile named `<preset>:<model id>`, the id not empty, that places that model's single requests is labelled by its preset's name.
+  The name of a header that a key source reads is kept for the life of the process.
 
 - `Members::standing` and `Members::facts_of` can run under the lock a change of membership is told under: `InProcess::apply` calls them so.
   Neither may call `forget`, `joined` or `apply`.
