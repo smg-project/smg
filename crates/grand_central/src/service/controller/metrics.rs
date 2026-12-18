@@ -365,7 +365,8 @@ impl HeldLoads {
         page.push_str(&recorder.handle().render());
     }
 
-    /// Count each worker once per model label. Aggregate backends sharing a gateway rank.
+    /// Count each worker once per model label. Aggregate backends sharing a gateway rank,
+    /// skipping ranks the report excludes.
     fn for_each_sample(&self, mut sample: impl FnMut(Key, f64)) {
         let workers = self.registry.get_all_with_ids();
         let loads = Arc::clone(&self.loads.borrow());

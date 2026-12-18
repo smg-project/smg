@@ -338,7 +338,7 @@ fn turned(
     store.with_snapshot(|world| world.applied().sweep(Instant::now()));
     // A replica serves a later term only after it takes the lead.
     if lead > charged {
-        assert!(taken(store, lead), "the log follows no term yet");
+        assert!(taken(store, lead, true), "the log follows no term yet");
     } else {
         store.set_term(lead);
     }
@@ -434,7 +434,7 @@ fn a_held_request_asked_again_after_a_take_of_the_lead_is_charged_no_second_time
     let page = series_of(store);
     assert_eq!([row_value(&page, held), row_value(&page, counted)], [1, 1]);
 
-    assert!(taken(store, 3), "the log follows no term yet");
+    assert!(taken(store, 3, true), "the log follows no term yet");
     assert_eq!(
         row_value(&series_of(store), held),
         0,
@@ -473,7 +473,7 @@ fn a_held_request_that_fits_after_a_take_of_the_lead_is_counted_held_alone() {
         row_value(page, &row)
     };
     let before = series_of(store);
-    assert!(taken(store, 3), "the log follows no term yet");
+    assert!(taken(store, 3, true), "the log follows no term yet");
     for lease in &fitted {
         say_given_up(store, &hand, lease);
     }

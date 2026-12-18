@@ -207,7 +207,7 @@ fn a_decision_before_its_lease_must_finish_before_the_first_copy_lands() {
                 assert_eq!(at.seq, next.log.head().seq - 1);
             }
             assert_eq!(receive(), Ok(true));
-            assert!(election::taken(store, term + 1));
+            assert!(election::taken(store, term + 1, true));
             assert!(!passes(store, 17, 1, next.at), "the successor's spending");
             assert!(
                 passes(store, 7, 1, next.at),
@@ -298,7 +298,7 @@ async fn a_named_hand_off_waits_for_every_copy_of_a_policy_sent_on_an_open_strea
             let resumed = redial(&source, &leader, &follower);
             assert_eq!(resumed.said.load(Ordering::Relaxed) >= target.seq, met);
         } else if met {
-            assert!(election::taken(&store, leader.term + 1));
+            assert!(election::taken(&store, leader.term + 1, true));
             assert!(!passes(&store, 7, 0, leader.at));
             assert!(!passes(&store, 9, 1, leader.at));
         } else {
@@ -1936,7 +1936,7 @@ fn a_take_the_log_rejects_admits_no_feed_and_syncs_no_standby() {
     let at = Instant::now() + Duration::from_secs(3);
     z.lead_at(at);
     assert!(z.release().expect("z's release"));
-    let rejected = a.tick_taking(at, |_| false).expect("the take");
+    let rejected = a.tick_taking(at, |_, _| false).expect("the take");
     assert_eq!(rejected, TickOutcome::Acquired { term: 2 });
     let refused = a.observed().expect("the take").acquired_at_micros;
     for late in [0, 1, 3, 10] {
@@ -1949,7 +1949,7 @@ fn a_take_the_log_rejects_admits_no_feed_and_syncs_no_standby() {
     let (mut again, mut took) = (at, None);
     for step in 1..=10 {
         again = at + Duration::from_secs(step);
-        let tick = a.tick_taking(again, |term| {
+        let tick = a.tick_taking(again, |term, _| {
             store.set_term(term);
             true
         });
