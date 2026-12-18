@@ -2217,19 +2217,53 @@ impl<G: Generation> WorkerRegistry<G> {
     ///
     /// Returns whether the cards changed. Emits no events.
     pub fn refresh_models(&self, worker: &Arc<dyn Worker>, models: Vec<ModelCard>) -> bool {
-        if worker.models() == models {
-            return false;
-        }
+        self.write_models(worker, |held| (held != models.as_slice()).then_some(models))
+    }
+
+    /// Add to `worker`'s cards those of `models` whose id it holds none of,
+    /// as [`Self::refresh_models`] writes. Held cards stay unchanged, and a
+    /// wildcard worker holding no card keeps none.
+    ///
+    /// Returns whether the cards changed. Emits no events.
+    pub fn add_models(&self, worker: &Arc<dyn Worker>, models: Vec<ModelCard>) -> bool {
+        self.write_models(worker, |held| {
+            if held.is_empty() || models.is_empty() {
+                return None;
+            }
+            let mut ids: FxHashSet<String> = held.iter().map(|card| card.id.clone()).collect();
+            let added: Vec<ModelCard> = models
+                .into_iter()
+                .filter(|card| ids.insert(card.id.clone()))
+                .collect();
+            if added.is_empty() {
+                return None;
+            }
+            let mut merged = Vec::with_capacity(held.len() + added.len());
+            merged.extend_from_slice(held);
+            merged.extend(added);
+            Some(merged)
+        })
+    }
+
+    fn write_models(
+        &self,
+        worker: &Arc<dyn Worker>,
+        models: impl FnOnce(&[ModelCard]) -> Option<Vec<ModelCard>>,
+    ) -> bool {
         let empty = {
             let mut edge = self.hold_overload_edge();
+            // Publish the fleet before releasing the lock so a concurrent
+            // refresh that sees these cards written sees them published.
+            let publication = self.global_routing_update.lock();
             if !self.is_current_handle(worker) {
                 return false;
             }
-            // A fleet build reads the cards twice, for its count and its
-            // value, under the publication lock: they change under it too.
-            let publication = self.global_routing_update.lock();
+            let held = worker.models();
+            let Some(models) = models(&held) else {
+                return false;
+            };
             worker.set_models(models);
-            drop(publication);
+            self.publish_global(publication);
             worker
                 .is_overloaded()
                 .then(|| self.update_overload_counts(&mut edge, worker, true))
@@ -2245,7 +2279,6 @@ impl<G: Generation> WorkerRegistry<G> {
             }
         }
         drop(previous);
-        self.publish_global(self.global_routing_update.lock());
         true
     }
 

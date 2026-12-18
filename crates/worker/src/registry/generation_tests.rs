@@ -802,3 +802,68 @@ fn a_superseded_model_less_value_falls_at_the_next_membership_change() {
         .expect("second");
     assert!(previous.upgrade().is_none());
 }
+
+/// A model refresh publishes the fleet under the publication lock before
+/// releasing it, so model-index rebuilds and subsequent readers already see
+/// the refreshed fleet generation.
+#[test]
+fn a_refresh_publishes_the_fleet_before_releasing_the_publication_lock() {
+    #[derive(Debug)]
+    struct Observed(Arc<[Arc<dyn Worker>]>);
+
+    struct Watch {
+        registry: &'static WorkerRegistry<Observed>,
+        before: Arc<Observed>,
+        seen: Vec<(bool, bool)>,
+    }
+
+    thread_local! {
+        static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
+    }
+
+    impl Generation for Observed {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            WATCH.with_borrow_mut(|watch| {
+                if let Some(watch) = watch.as_mut() {
+                    let locked = watch.registry.global_routing_update.is_locked();
+                    let published =
+                        !Arc::ptr_eq(&watch.registry.global_generation(), &watch.before);
+                    watch.seen.push((locked, published));
+                }
+            });
+            Self(members)
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.0
+        }
+    }
+
+    let registry = Box::leak(Box::new(WorkerRegistry::<Observed>::new()));
+    let worker = ready_worker("http://a:8000", "m");
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let before = registry.global_generation();
+    WATCH.set(Some(Watch {
+        registry,
+        before,
+        seen: Vec::new(),
+    }));
+
+    assert!(registry.refresh_models(&worker, vec![ModelCard::new("n")]));
+    let seen = WATCH.take().expect("watch").seen;
+    assert_eq!(
+        seen,
+        vec![(true, false), (false, true)],
+        "fleet builds first under the publication lock, then model snapshots see it published"
+    );
+
+    let before = registry.global_generation();
+    WATCH.set(Some(Watch {
+        registry,
+        before,
+        seen: Vec::new(),
+    }));
+    assert!(registry.add_models(&worker, vec![ModelCard::new("o")]));
+    let seen = WATCH.take().expect("watch").seen;
+    assert_eq!(seen, vec![(true, false), (false, true)]);
+}
