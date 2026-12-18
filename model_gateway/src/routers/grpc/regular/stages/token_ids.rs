@@ -58,11 +58,11 @@ pub(crate) struct UnknownTokenId {
 /// added token (the special tokens live there), resolved by lookup. The common id costs one
 /// comparison. The headless lanes run none of the checks an engine's own HTTP front end
 /// would, so an id past the table must not leave the gateway: on the engine it is an
-/// out-of-range index, not a refused request. The table is padded past the tokenizer's last id on most models and an
-/// engine samples over the padded logits, so an id the tokenizer does not know is judged by
-/// the table size the model's workers report (`embedding_rows`, read once, only then): below
-/// it the id passes, as on the engine. When no worker reports a table the tokenizer's ids are
-/// the bound, the one case where the gateway is stricter than the engine; a tokenizer that
+/// out-of-range index, not a refused request. The table is padded past the tokenizer's last id on
+/// most models and an engine samples over the padded logits, so an id the tokenizer does not know
+/// is judged by the table size the model's workers report (`embedding_rows`, read once, only
+/// then): below it the id passes, as on the engine. When no worker reports a table the tokenizer's
+/// ids are the bound, the one case where the gateway is stricter than the engine; a tokenizer that
 /// reports no vocabulary either skips the bound rather than refusing every id.
 pub(crate) fn first_unknown_token_id(
     tokenizer: &dyn Tokenizer,

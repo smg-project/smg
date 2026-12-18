@@ -1004,9 +1004,9 @@ impl ReportedStream {
 
     /// A pair's side met a `Complete` that states these counts. Out of line: one call a
     /// `Complete` of a pair. The prefill side notes the greatest cached count so far, at once, for
-    /// the decode side's end (its reader may stop at this frame and drop the stream unread), and
-    /// counts nothing else. The decode side counts the frame's two counts and none of its cached
-    /// count.
+    /// the decode side's end (the prefill's reader may stop at this frame and drop the stream
+    /// unread), and counts nothing else. The decode side counts the frame's two counts and none of
+    /// its cached count.
     #[inline(never)]
     fn pair_side_counts(&mut self, prompt: u32, output: u32, cached: u32) {
         if self.end.side != Side::Prefill {
@@ -1022,8 +1022,8 @@ impl ReportedStream {
     /// A pair's side ended. Out of line: one call an end of a pair's side. The prefill side
     /// tells no end (it noted its part as its frames passed): the end is its decode's. The decode
     /// side takes up what the prefill side noted, where the two share a cell (a pair's prefill is
-    /// read ahead of its decode's end); one that came stamped holds its stamp's count already and
-    /// tells its end as a single stream's.
+    /// read ahead of its decode's end); one that came stamped holds its stamp's count already.
+    /// Either way, its end is then told as a single stream's.
     #[inline(never)]
     fn pair_side_ended(&mut self, failure: Option<&tonic::Status>) {
         if self.end.side == Side::Prefill {
