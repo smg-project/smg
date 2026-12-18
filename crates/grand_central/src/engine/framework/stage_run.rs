@@ -11,6 +11,7 @@ use crate::stages::filters::RowTests;
 
 /// Scorer columns batched per accumulation pass in [`combine_stages`].
 pub(super) const STAGE_BATCH: usize = 4;
+const _: () = assert!(STAGE_BATCH == 4, "combine_rest splits exactly four columns");
 
 /// Pool size ceiling for multi-column scorer batching; larger pools accumulate one column at a time.
 pub(super) const STAGE_BATCH_MAX_ROWS: usize = 2048;

@@ -2774,11 +2774,7 @@ impl Buffers {
         fn room<T>(buffer: &mut Vec<T>, rows: usize) {
             buffer.reserve(rows.saturating_sub(buffer.len()));
         }
-        let stage_rows = if rows <= STAGE_BATCH_MAX_ROWS {
-            rows.saturating_mul(STAGE_BATCH)
-        } else {
-            rows
-        };
+        let stage_rows = rows.max(rows.min(STAGE_BATCH_MAX_ROWS).saturating_mul(STAGE_BATCH));
         room(&mut self.kept, rows);
         room(&mut self.scores, rows);
         room(&mut self.stage, stage_rows);
@@ -3668,6 +3664,7 @@ fn filter(
         encode,
         ..
     } = set;
+    buf.reserve(candidates.len());
     // Once, ahead of the three ways the set opens ([`Buffers::keep_none`]).
     buf.keep_none();
     let mut intact = false;

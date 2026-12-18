@@ -1,22 +1,18 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use super::*;
 
 #[derive(Debug)]
 struct CountingFilter {
     name: &'static str,
     soft: bool,
-    soft_calls: Arc<AtomicUsize>,
     keep_mod: u32,
     drop_all: bool,
 }
 
 impl CountingFilter {
-    fn new(name: &'static str, soft: bool, soft_calls: Arc<AtomicUsize>) -> Self {
+    fn new(name: &'static str, soft: bool) -> Self {
         Self {
             name,
             soft,
-            soft_calls,
             keep_mod: 0,
             drop_all: false,
         }
@@ -29,7 +25,6 @@ impl Filter for CountingFilter {
     }
 
     fn soft(&self) -> bool {
-        self.soft_calls.fetch_add(1, Ordering::Relaxed);
         self.soft
     }
 
@@ -224,10 +219,9 @@ fn assert_decisions_bit_identical(actual: &Decision, expected: &Decision, label:
     }
 }
 
-/// Filter softness is partitioned at build time and soft filters over an intact pool copy no rows.
+/// Soft filters over an intact pool copy no rows, and a non-unit lone scorer leaves `stage` empty.
 #[test]
 fn soft_filter_over_intact_pool_copies_no_rows_as_pool_grows() {
-    let soft_calls = Arc::new(AtomicUsize::new(0));
     let mut filters: Vec<Box<dyn Filter>> = Vec::new();
     for (name, soft) in [
         ("h1", false),
@@ -237,11 +231,7 @@ fn soft_filter_over_intact_pool_copies_no_rows_as_pool_grows() {
         ("h3", false),
         ("s3", true),
     ] {
-        filters.push(Box::new(CountingFilter::new(
-            name,
-            soft,
-            Arc::clone(&soft_calls),
-        )));
+        filters.push(Box::new(CountingFilter::new(name, soft)));
     }
     let profile = Profile {
         name: "mixed".into(),
@@ -252,13 +242,17 @@ fn soft_filter_over_intact_pool_copies_no_rows_as_pool_grows() {
                 band: 1e-6,
                 values: vec![Some(0.75), None, Some(-0.0)],
             }),
-            // 49.0 * (1.0 / 49.0) != 1.0 in f32, so the one-scorer path does not skip scaling.
-            weight: 49.0,
+            // 41.0 * (1.0 / 41.0) rounds to 0.99999994 in f32, so the one-scorer path scales.
+            weight: 41.0,
         }],
         picker: Box::new(Best),
     };
+    assert_ne!(
+        profile.scorers[0].sole_share(),
+        1.0,
+        "fixture must exercise non-unit lone-scorer scaling"
+    );
     let engine = single_engine(profile);
-    soft_calls.store(0, Ordering::Relaxed);
 
     let facts = RequestFacts {
         model: "m",
@@ -306,7 +300,6 @@ fn profile_corpus_matches_reference_decisions_traces_sheds_and_draws() {
         Box::new(CountingFilter {
             name,
             soft,
-            soft_calls: Arc::new(AtomicUsize::new(0)),
             keep_mod,
             drop_all,
         }) as Box<dyn Filter>
@@ -343,7 +336,7 @@ fn profile_corpus_matches_reference_decisions_traces_sheds_and_draws() {
                     "s1",
                     2e-6,
                     vec![Some(-0.0), Some(0.25), Some(1.2), None, Some(0.25 + 1e-6)],
-                    49.0,
+                    41.0,
                 )],
                 picker: Box::new(Best),
             },
@@ -511,6 +504,13 @@ fn profile_corpus_matches_reference_decisions_traces_sheds_and_draws() {
     for (label, profile) in cases {
         let engine = single_engine(profile);
         let built = &engine.profiles()[0];
+        if label == "sole-non-unit-weight" {
+            assert_ne!(
+                built.scorers[0].sole_share(),
+                1.0,
+                "{label} must exercise non-unit lone-scorer scaling"
+            );
+        }
         for size in [1usize, 5, 8, 17, 64] {
             let candidates = pool_of(size);
             let pool = PoolFacts {
@@ -542,18 +542,16 @@ fn default_filter_retain_matches_keep_across_kept_shapes() {
     let candidates = pool_of(32);
     let facts = RequestFacts::default();
     let cx = Constraints::default();
-    let keep_all = CountingFilter::new("all", false, Arc::new(AtomicUsize::new(0)));
+    let keep_all = CountingFilter::new("all", false);
     let drop_evens = CountingFilter {
         name: "odds",
         soft: false,
-        soft_calls: Arc::new(AtomicUsize::new(0)),
         keep_mod: 2,
         drop_all: false,
     };
     let drop_all = CountingFilter {
         name: "none",
         soft: false,
-        soft_calls: Arc::new(AtomicUsize::new(0)),
         keep_mod: 0,
         drop_all: true,
     };
@@ -582,7 +580,7 @@ fn default_filter_retain_matches_keep_across_kept_shapes() {
 #[should_panic(expected = "index out of bounds")]
 fn default_filter_retain_panics_on_out_of_bounds_kept_index() {
     let candidates = pool_of(4);
-    let filter = CountingFilter::new("all", false, Arc::new(AtomicUsize::new(0)));
+    let filter = CountingFilter::new("all", false);
     let mut kept = vec![0, 1, 9, 3];
     filter.retain(
         &RequestFacts::default(),
@@ -597,11 +595,7 @@ fn default_filter_retain_panics_on_out_of_bounds_kept_index() {
 fn large_pool_above_batch_ceiling_matches_reference() {
     let profile = Profile {
         name: "large".into(),
-        filters: vec![Box::new(CountingFilter::new(
-            "h1",
-            false,
-            Arc::new(AtomicUsize::new(0)),
-        ))],
+        filters: vec![Box::new(CountingFilter::new("h1", false))],
         scorers: (0..6)
             .map(|k| WeightedScorer {
                 scorer: Box::new(PatternScorer {

@@ -250,6 +250,81 @@ fn a_decision_under_a_has_room_rule_allocates_nothing_after_the_first() {
     }
 }
 
+/// Dropping from 2,049 to 2,048 survivors switches five scorers into four-column batching
+/// (8,192 floats); neither foldable nor non-foldable profiles may reallocate on that transition.
+#[test]
+fn scorer_stage_does_not_reallocate_when_survivors_drop_into_batched_range() {
+    let filters = [
+        ("foldable", "[healthy]"),
+        (
+            "non-foldable",
+            "[healthy, {has-room: {used: {load.running: 1, load.queued: 1}, capacity_per_worker: 2000, headroom: 0.05}}]",
+        ),
+    ];
+    for (label, filter) in filters {
+        let profile = serde_yaml::from_str(&format!(
+            "filter: {filter}\nscore: [least-requests, fewest-sessions, least-load, kv-pressure, session-affinity]\npick: best",
+        ))
+        .expect("a five-scorer profile");
+        let engine = PolicySpec::new([("p".to_string(), profile)].into())
+            .validate()
+            .expect("the profile validates");
+        let n = 2049;
+        let mut view = fleet(n);
+        for row in &mut view {
+            row.health.healthy = true;
+        }
+        let cx = Constraints::default();
+        let mut scratch = Scratch::new();
+        let pool = pool(n);
+        assert!(engine
+            .decide(&facts(1), &pool, &view, &cx, &mut scratch)
+            .pick()
+            .is_some());
+        view[0].health.healthy = false;
+        let (decision, allocations) =
+            allocations_during(|| engine.decide(&facts(2), &pool, &view, &cx, &mut scratch));
+        assert!(decision.pick().is_some(), "{label} picks");
+        assert_eq!(
+            allocations, 0,
+            "{label}: 2049 -> 2048 survivor drop reallocated stage"
+        );
+    }
+}
+
+/// An intact first decision under a non-foldable soft filter skips copying rows into
+/// `before_soft`, yet must still reserve it so losing a worker later allocates nothing.
+#[test]
+fn soft_filter_backup_does_not_allocate_when_intact_pool_loses_a_row() {
+    let profile = serde_yaml::from_str(
+        "filter: [healthy, {has-room: {used: {load.running: 1, load.queued: 1}, capacity_per_worker: 2000, headroom: 0.05}}]\npick: best",
+    )
+    .expect("a non-foldable soft-filter profile");
+    let engine = PolicySpec::new([("p".to_string(), profile)].into())
+        .validate()
+        .expect("the profile validates");
+    let n = 512;
+    let mut view = fleet(n);
+    for row in &mut view {
+        row.health.healthy = true;
+    }
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let pool = pool(n);
+    assert!(engine
+        .decide(&facts(1), &pool, &view, &cx, &mut scratch)
+        .pick()
+        .is_some());
+    view[0].health.healthy = false;
+    let (decision, allocations) =
+        allocations_during(|| engine.decide(&facts(2), &pool, &view, &cx, &mut scratch));
+    assert!(decision.pick().is_some());
+    assert_eq!(
+        allocations, 0,
+        "intact -> non-intact soft filter allocated before_soft"
+    );
+}
+
 /// Ranking reuses the soft filter's backup for leading rows and the stage buffer for their sums.
 /// A draw or full pass must size both for this pool, even with soft filters removed.
 #[test]
