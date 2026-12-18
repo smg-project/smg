@@ -1,8 +1,14 @@
-use std::{fs, time::Duration};
+use std::{
+    fs,
+    sync::{mpsc, Mutex},
+    time::Duration,
+};
 
 use gateway_e2e::cell::{CELL_FILE, SPEC_FILE};
 
 use super::*;
+
+static SIGNAL_LOCK: Mutex<()> = Mutex::new(());
 
 /// The cell `name` under `cells`, under a controller where `controller` holds.
 fn cell_at(cells: &Path, name: &str, controller: &str) -> Loaded {
@@ -69,7 +75,7 @@ fn a_run_looks_for_the_controller_only_where_a_cell_it_runs_states_one() {
 
 #[test]
 fn finish_run_prints_report_keeps_folder_and_fails_on_cleanup_errors() {
-    let (out, folder) = suite::new_run_folder().unwrap();
+    let (out, _folder) = suite::new_run_folder().unwrap();
     let outcome = Outcome {
         name: "plans/one".to_string(),
         findings: vec![],
@@ -78,14 +84,12 @@ fn finish_run_prints_report_keeps_folder_and_fails_on_cleanup_errors() {
     };
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let code = finish_run(
+    let finished = finish_run(
         Run::Completed {
             outcomes: vec![outcome],
             cleanup_errors: vec!["removing worker-a.pid: permission denied".to_string()],
         },
         &out,
-        Some(folder),
-        &AtomicBool::new(false),
         &mut stdout,
         &mut stderr,
     );
@@ -94,7 +98,7 @@ fn finish_run_prints_report_keeps_folder_and_fails_on_cleanup_errors() {
 
     let stdout = String::from_utf8(stdout).unwrap();
     let stderr = String::from_utf8(stderr).unwrap();
-    assert_eq!(code, suite::CLEANUP_FAILED);
+    assert_eq!(finished, FinishOutcome::keep(suite::CLEANUP_FAILED));
     assert!(kept, "run folder was removed despite cleanup errors");
     assert!(stdout.contains("ok   plans/one"), "stdout:\n{stdout}");
     assert!(
@@ -117,17 +121,15 @@ fn finish_run_prints_report_keeps_folder_and_fails_on_cleanup_errors() {
 
 #[test]
 fn finish_run_preserves_signal_and_reports_cleanup_errors() {
-    let (out, folder) = suite::new_run_folder().unwrap();
+    let (out, _folder) = suite::new_run_folder().unwrap();
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let code = finish_run(
+    let finished = finish_run(
         Run::Stopped {
             signal: StopSignal::Terminate,
             cleanup_errors: vec!["worker-a (pid 42) did not exit within 5 s".to_string()],
         },
         &out,
-        Some(folder),
-        &AtomicBool::new(false),
         &mut stdout,
         &mut stderr,
     );
@@ -136,7 +138,10 @@ fn finish_run_preserves_signal_and_reports_cleanup_errors() {
 
     let stdout = String::from_utf8(stdout).unwrap();
     let stderr = String::from_utf8(stderr).unwrap();
-    assert_eq!(code, StopSignal::Terminate.exit_code());
+    assert_eq!(
+        finished,
+        FinishOutcome::keep(StopSignal::Terminate.exit_code())
+    );
     assert!(kept, "run folder was removed on signal stop");
     assert!(
         stderr.contains("interrupted by SIGTERM"),
@@ -175,18 +180,16 @@ fn passed_outcome(out: &Path) -> Outcome {
 
 #[test]
 fn finish_run_fails_and_keeps_folder_on_report_write_error() {
-    let (out, folder) = suite::new_run_folder().unwrap();
+    let (out, _folder) = suite::new_run_folder().unwrap();
     let outcome = passed_outcome(&out);
     let mut stdout = FailingWriter(io::ErrorKind::StorageFull);
     let mut stderr = Vec::new();
-    let code = finish_run(
+    let finished = finish_run(
         Run::Completed {
             outcomes: vec![outcome],
             cleanup_errors: vec![],
         },
         &out,
-        Some(folder),
-        &AtomicBool::new(false),
         &mut stdout,
         &mut stderr,
     );
@@ -194,7 +197,7 @@ fn finish_run_fails_and_keeps_folder_on_report_write_error() {
     let _ = fs::remove_dir_all(&out);
 
     let stderr = String::from_utf8(stderr).unwrap();
-    assert_eq!(code, NO_RUN);
+    assert_eq!(finished, FinishOutcome::keep(NO_RUN));
     assert!(kept, "run folder was removed despite report write error");
     assert!(
         stderr.contains("simulated write failure"),
@@ -208,18 +211,16 @@ fn finish_run_fails_and_keeps_folder_on_report_write_error() {
 
 #[test]
 fn finish_run_preserves_cleanup_exit_code_on_report_write_error() {
-    let (out, folder) = suite::new_run_folder().unwrap();
+    let (out, _folder) = suite::new_run_folder().unwrap();
     let outcome = passed_outcome(&out);
     let mut stdout = FailingWriter(io::ErrorKind::StorageFull);
     let mut stderr = Vec::new();
-    let code = finish_run(
+    let finished = finish_run(
         Run::Completed {
             outcomes: vec![outcome],
             cleanup_errors: vec!["removing worker-a.pid: permission denied".to_string()],
         },
         &out,
-        Some(folder),
-        &AtomicBool::new(false),
         &mut stdout,
         &mut stderr,
     );
@@ -227,7 +228,7 @@ fn finish_run_preserves_cleanup_exit_code_on_report_write_error() {
     let _ = fs::remove_dir_all(&out);
 
     let stderr = String::from_utf8(stderr).unwrap();
-    assert_eq!(code, suite::CLEANUP_FAILED);
+    assert_eq!(finished, FinishOutcome::keep(suite::CLEANUP_FAILED));
     assert!(kept, "run folder was removed despite cleanup errors");
     assert!(
         stderr.contains("simulated write failure"),
@@ -245,29 +246,42 @@ fn finish_run_preserves_cleanup_exit_code_on_report_write_error() {
 
 #[test]
 fn finish_run_ignores_broken_pipe() {
-    let (out, folder) = suite::new_run_folder().unwrap();
-    let outcome = passed_outcome(&out);
+    let (out, _folder) = suite::new_run_folder().unwrap();
     let mut stdout = FailingWriter(io::ErrorKind::BrokenPipe);
     let mut stderr = Vec::new();
-    let code = finish_run(
+    let passed = finish_run(
         Run::Completed {
-            outcomes: vec![outcome],
+            outcomes: vec![passed_outcome(&out)],
             cleanup_errors: vec![],
         },
         &out,
-        Some(folder),
-        &AtomicBool::new(false),
         &mut stdout,
         &mut stderr,
     );
-    let kept = out.exists();
-    let _ = fs::remove_dir_all(&out);
-
-    assert_eq!(code, suite::ALL_PASSED);
-    assert!(
-        !kept,
-        "passing temporary folder should still be removed on BrokenPipe"
+    assert_eq!(
+        passed,
+        FinishOutcome {
+            code: suite::ALL_PASSED,
+            remove_folder: true,
+        }
     );
+    assert!(
+        stderr.is_empty(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&stderr)
+    );
+
+    let failed = finish_run(
+        Run::Completed {
+            outcomes: vec![failed_outcome(&out)],
+            cleanup_errors: vec![],
+        },
+        &out,
+        &mut stdout,
+        &mut stderr,
+    );
+    let _ = fs::remove_dir_all(&out);
+    assert_eq!(failed, FinishOutcome::keep(suite::A_CELL_FAILED));
     assert!(
         stderr.is_empty(),
         "stderr:\n{}",
@@ -276,35 +290,300 @@ fn finish_run_ignores_broken_pipe() {
 }
 
 #[test]
-fn finish_run_keeps_folder_when_interrupted_during_reporting() {
-    let (out, folder) = suite::new_run_folder().unwrap();
-    let outcome = passed_outcome(&out);
+fn finish_run_prints_failed_cell_and_keeps_folder() {
+    let (out, _folder) = suite::new_run_folder().unwrap();
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let _code = finish_run(
+    let finished = finish_run(
         Run::Completed {
-            outcomes: vec![outcome],
+            outcomes: vec![failed_outcome(&out)],
             cleanup_errors: vec![],
         },
         &out,
-        Some(folder),
-        &AtomicBool::new(true),
         &mut stdout,
         &mut stderr,
     );
-    let kept = out.exists();
     let _ = fs::remove_dir_all(&out);
-    assert!(kept, "run folder must not be removed once interrupted");
+
+    let stdout = String::from_utf8(stdout).unwrap();
+    assert_eq!(finished, FinishOutcome::keep(suite::A_CELL_FAILED));
+    assert!(
+        stderr.is_empty(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&stderr)
+    );
+    assert!(stdout.contains("FAIL plans/fail"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("     - expected 200, got 503"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("1 cell: 0 passed, 1 failed"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("the run folder is kept:"),
+        "stdout:\n{stdout}"
+    );
+}
+
+fn failed_outcome(out: &Path) -> Outcome {
+    Outcome {
+        name: "plans/fail".to_string(),
+        findings: vec!["expected 200, got 503".to_string()],
+        took: Duration::from_millis(200),
+        dir: out.join("plans/fail"),
+    }
+}
+
+struct FailOnSubstring {
+    needle: &'static str,
+    kind: io::ErrorKind,
+    written: Vec<u8>,
+}
+
+impl FailOnSubstring {
+    fn new(needle: &'static str, kind: io::ErrorKind) -> Self {
+        Self {
+            needle,
+            kind,
+            written: Vec::new(),
+        }
+    }
+}
+
+impl Write for FailOnSubstring {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let chunk = String::from_utf8_lossy(buf);
+        if chunk.contains(self.needle) {
+            return Err(io::Error::new(self.kind, "simulated write failure"));
+        }
+        self.written.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct RaiseOnFlush;
+
+impl Write for RaiseOnFlush {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(buf.len())
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "test raises SIGTERM during stdout flush to exercise signal vs folder removal"
+    )]
+    fn flush(&mut self) -> io::Result<()> {
+        // SAFETY: SIGTERM is handled by the installed Tokio signal listener.
+        let rc = unsafe { libc::raise(libc::SIGTERM) };
+        assert_eq!(rc, 0, "raise(SIGTERM) failed");
+        Ok(())
+    }
 }
 
 #[test]
 fn report_to_propagates_non_broken_pipe_errors() {
     let root = tempfile::tempdir().unwrap();
-    let outcomes = [passed_outcome(root.path())];
-    let err = report_to(&outcomes, &mut FailingWriter(io::ErrorKind::StorageFull)).unwrap_err();
+    let passed = [passed_outcome(root.path())];
+    let failed = [failed_outcome(root.path())];
+    let err = report_to(&passed, &mut FailingWriter(io::ErrorKind::StorageFull)).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::StorageFull);
     assert_eq!(
-        report_to(&outcomes, &mut FailingWriter(io::ErrorKind::BrokenPipe)).unwrap(),
+        report_to(&passed, &mut FailingWriter(io::ErrorKind::BrokenPipe)).unwrap(),
         suite::ALL_PASSED
+    );
+    assert_eq!(
+        report_to(&failed, &mut FailingWriter(io::ErrorKind::BrokenPipe)).unwrap(),
+        suite::A_CELL_FAILED
+    );
+}
+
+#[test]
+fn finish_run_exits_no_run_when_kept_folder_write_fails() {
+    let (out, _folder) = suite::new_run_folder().unwrap();
+    let outcome = failed_outcome(&out);
+    let mut stdout = FailOnSubstring::new("the run folder is kept:", io::ErrorKind::StorageFull);
+    let mut stderr = Vec::new();
+    let finished = finish_run(
+        Run::Completed {
+            outcomes: vec![outcome],
+            cleanup_errors: vec![],
+        },
+        &out,
+        &mut stdout,
+        &mut stderr,
+    );
+    let kept = out.exists();
+    let _ = fs::remove_dir_all(&out);
+
+    let stderr = String::from_utf8(stderr).unwrap();
+    assert_eq!(finished, FinishOutcome::keep(NO_RUN));
+    assert!(kept, "run folder was removed after failed cell");
+    assert!(
+        stderr.contains("the run folder is kept:"),
+        "stderr did not report kept folder:\n{stderr}"
+    );
+}
+
+#[test]
+fn finish_documents_reports_kept_folder_and_exits_no_run_on_write_errors() {
+    let (out, folder) = suite::new_run_folder().unwrap();
+    let outcomes = [passed_outcome(&out)];
+    let mut stderr = Vec::new();
+    let code = finish_documents(
+        &out,
+        Some(folder),
+        &outcomes,
+        &mut FailingWriter(io::ErrorKind::StorageFull),
+        &mut stderr,
+    );
+    let kept = out.exists();
+    let _ = fs::remove_dir_all(&out);
+
+    let stderr = String::from_utf8(stderr).unwrap();
+    assert_eq!(code, NO_RUN);
+    assert!(kept, "documents run folder was removed after report error");
+    assert!(
+        stderr.contains("the run folder is kept:") && stderr.contains(&out.display().to_string()),
+        "stderr did not name retained documents folder:\n{stderr}"
+    );
+
+    let (out, folder) = suite::new_run_folder().unwrap();
+    let outcomes = [failed_outcome(&out)];
+    let mut stdout = FailOnSubstring::new("the run folder is kept:", io::ErrorKind::StorageFull);
+    let mut stderr = Vec::new();
+    let code = finish_documents(&out, Some(folder), &outcomes, &mut stdout, &mut stderr);
+    let kept = out.exists();
+    let _ = fs::remove_dir_all(&out);
+
+    let stderr = String::from_utf8(stderr).unwrap();
+    assert_eq!(code, NO_RUN);
+    assert!(kept, "documents run folder was removed after failed case");
+    assert!(
+        stderr.contains("the run folder is kept:"),
+        "stderr did not report kept folder:\n{stderr}"
+    );
+}
+
+#[test]
+fn finish_run_cleanup_error_falls_back_to_stderr_when_kept_folder_write_fails() {
+    let (out, _folder) = suite::new_run_folder().unwrap();
+    let outcome = passed_outcome(&out);
+    let mut stdout = FailOnSubstring::new("the run folder is kept:", io::ErrorKind::StorageFull);
+    let mut stderr = Vec::new();
+    let finished = finish_run(
+        Run::Completed {
+            outcomes: vec![outcome],
+            cleanup_errors: vec!["removing worker-a.pid: permission denied".to_string()],
+        },
+        &out,
+        &mut stdout,
+        &mut stderr,
+    );
+    let kept = out.exists();
+    let _ = fs::remove_dir_all(&out);
+
+    let stderr = String::from_utf8(stderr).unwrap();
+    assert_eq!(finished, FinishOutcome::keep(suite::CLEANUP_FAILED));
+    assert!(kept, "run folder was removed despite cleanup errors");
+    assert!(
+        stderr.contains("the run folder is kept:"),
+        "stderr did not report kept folder fallback:\n{stderr}"
+    );
+}
+
+#[test]
+fn finish_interruptibly_skips_folder_removal_when_interrupted() {
+    let _serial = SIGNAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (out, folder) = suite::new_run_folder().unwrap();
+    let runtime = Builder::new_multi_thread().enable_all().build().unwrap();
+    let signals = runtime.block_on(async { Signals::install() }).unwrap();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let mut after_ran = false;
+    let code = finish_interruptibly(
+        runtime,
+        signals,
+        move || {
+            #[expect(unsafe_code, reason = "test raises SIGTERM while reporting is blocked")]
+            // SAFETY: SIGTERM is handled by the installed Tokio signal listener.
+            let rc = unsafe { libc::raise(libc::SIGTERM) };
+            assert_eq!(rc, 0, "raise(SIGTERM) failed");
+            let _ = release_rx.recv();
+            FinishOutcome {
+                code: suite::ALL_PASSED,
+                remove_folder: true,
+            }
+        },
+        |outcome| {
+            after_ran = true;
+            if outcome.remove_folder {
+                let _ = suite::close_run_folder(&out, Some(folder), &[]);
+            }
+            outcome.code
+        },
+    );
+    drop(release_tx);
+    let kept = out.exists();
+    let _ = fs::remove_dir_all(&out);
+
+    assert_eq!(code, ExitCode::from(StopSignal::Terminate.exit_code()));
+    assert!(!after_ran, "folder removal ran despite signal interrupt");
+    assert!(kept, "run folder must not be removed once interrupted");
+}
+
+#[test]
+fn finish_interruptibly_does_not_delete_folder_when_signaled_during_report() {
+    let _serial = SIGNAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (out, folder) = suite::new_run_folder().unwrap();
+    for index in 0..400 {
+        fs::write(out.join(format!("entry-{index}")), "x").unwrap();
+    }
+    let outcome = passed_outcome(&out);
+    let runtime = Builder::new_multi_thread().enable_all().build().unwrap();
+    let signals = runtime.block_on(async { Signals::install() }).unwrap();
+    let out_for_task = out.clone();
+    let code = finish_interruptibly(
+        runtime,
+        signals,
+        move || {
+            let mut stdout = RaiseOnFlush;
+            let mut stderr = Vec::new();
+            finish_run(
+                Run::Completed {
+                    outcomes: vec![outcome],
+                    cleanup_errors: vec![],
+                },
+                &out_for_task,
+                &mut stdout,
+                &mut stderr,
+            )
+        },
+        |finished| {
+            if finished.remove_folder {
+                let _ = close_folder(
+                    suite::close_run_folder(&out, Some(folder), &[]),
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                );
+            }
+            finished.code
+        },
+    );
+    let exists = out.exists();
+    let _ = fs::remove_dir_all(&out);
+
+    assert!(
+        (code == ExitCode::from(suite::ALL_PASSED) && !exists)
+            || (code == ExitCode::from(StopSignal::Terminate.exit_code()) && exists),
+        "inconsistent exit code {code:?} vs folder exists={exists}"
     );
 }

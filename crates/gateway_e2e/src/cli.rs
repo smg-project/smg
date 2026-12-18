@@ -10,10 +10,6 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
     thread,
 };
 
@@ -168,13 +164,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let runtime = Builder::new_current_thread().enable_all().build()?;
             let (out, made, outcomes) =
                 runtime.block_on(documents::run_with(&programs, &names, out.as_deref(), jobs))?;
-            let code = report(&outcomes)?;
-            let _ = close_folder(
-                suite::close_run_folder(&out, made, &outcomes),
+            Ok(ExitCode::from(finish_documents(
+                &out,
+                made,
+                &outcomes,
                 &mut io::stdout(),
                 &mut io::stderr(),
-            );
-            Ok(code)
+            )))
         }
     }
 }
@@ -251,22 +247,26 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
         .build()
         .context("building the async runtime")?;
     let (signals, result) = runtime.block_on(run_until_signal(cells, &args.names, settings))?;
+    let report_out = out.clone();
     Ok(finish_interruptibly(
         runtime,
         signals,
-        move |interrupted| match result {
-            Ok(result) => finish_run(
-                result,
-                &out,
-                made,
-                &interrupted,
-                &mut io::stdout(),
-                &mut io::stderr(),
-            ),
+        move || match result {
+            Ok(result) => finish_run(result, &report_out, &mut io::stdout(), &mut io::stderr()),
             Err(error) => {
                 let _ = writeln!(io::stderr(), "gateway-e2e: {error:#}");
-                NO_RUN
+                FinishOutcome::keep(NO_RUN)
             }
+        },
+        |outcome| {
+            if outcome.remove_folder {
+                let _ = close_folder(
+                    suite::close_run_folder(&out, made, &[]),
+                    &mut io::stdout(),
+                    &mut io::stderr(),
+                );
+            }
+            outcome.code
         },
     ))
 }
@@ -276,6 +276,30 @@ fn ignore_broken_pipe(result: io::Result<()>) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         other => other,
     }
+}
+
+fn finish_documents(
+    out: &Path,
+    made: Option<RunFolder>,
+    outcomes: &[Outcome],
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> u8 {
+    let code = match report_to(outcomes, stdout) {
+        Ok(code) => code,
+        Err(error) => {
+            let _ = writeln!(
+                stderr,
+                "gateway-e2e: writing report: {error}\nthe run folder is kept: {}",
+                out.display()
+            );
+            return NO_RUN;
+        }
+    };
+    if !close_folder(suite::close_run_folder(out, made, outcomes), stdout, stderr) {
+        return NO_RUN;
+    }
+    code
 }
 
 // A folder that could not be removed leaves the run's verdict as it is.
@@ -302,48 +326,64 @@ fn close_folder(
     }
 }
 
-fn finish_interruptibly(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FinishOutcome {
+    code: u8,
+    remove_folder: bool,
+}
+
+impl FinishOutcome {
+    const fn keep(code: u8) -> Self {
+        Self {
+            code,
+            remove_folder: false,
+        }
+    }
+}
+
+fn finish_interruptibly<T: Send + 'static>(
     runtime: Runtime,
     mut signals: Signals,
-    finish: impl FnOnce(Arc<AtomicBool>) -> u8 + Send + 'static,
+    report: impl FnOnce() -> T + Send + 'static,
+    after_report: impl FnOnce(T) -> u8,
 ) -> ExitCode {
-    let interrupted = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&interrupted);
-    let (code, stopped) = runtime.block_on(async move {
-        let mut task = tokio::task::spawn_blocking(move || finish(flag));
+    let outcome = runtime.block_on(async {
+        let mut task = tokio::task::spawn_blocking(report);
         tokio::select! {
-            result = &mut task => (
-                match result {
-                    Ok(code) => code,
-                    Err(error) => {
-                        let _ = writeln!(io::stderr(), "gateway-e2e: reporting failed: {error}");
-                        NO_RUN
-                    }
-                },
-                false,
-            ),
-            signal = signals.next() => {
-                interrupted.store(true, Ordering::SeqCst);
-                (signal.exit_code(), true)
-            }
+            result = &mut task => match result {
+                Ok(value) => Ok(value),
+                Err(error) => {
+                    let _ = writeln!(io::stderr(), "gateway-e2e: reporting failed: {error}");
+                    Err((NO_RUN, false))
+                }
+            },
+            signal = signals.next() => Err((signal.exit_code(), true)),
         }
     });
-    // Reporting may still be blocked on an undrained pipe after a signal; exit
-    // without waiting for that blocking thread to return.
-    if stopped {
-        runtime.shutdown_background();
+    match outcome {
+        Ok(value) => {
+            let code = after_report(value);
+            drop(signals);
+            ExitCode::from(code)
+        }
+        Err((code, stopped)) => {
+            drop(signals);
+            // Reporting may still be blocked on an undrained pipe after a signal; exit
+            // without waiting for that blocking thread to return.
+            if stopped {
+                runtime.shutdown_background();
+            }
+            ExitCode::from(code)
+        }
     }
-    ExitCode::from(code)
 }
 
 fn finish_run(
     result: Run<StopSignal>,
     out: &Path,
-    made: Option<RunFolder>,
-    interrupted: &AtomicBool,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
-) -> u8 {
+) -> FinishOutcome {
     match result {
         Run::Completed {
             outcomes,
@@ -352,18 +392,20 @@ fn finish_run(
             let report_error = match report_to(&outcomes, stdout) {
                 Ok(code) => {
                     if cleanup_errors.is_empty() {
-                        if interrupted.load(Ordering::SeqCst) {
-                            return code;
+                        if code == suite::ALL_PASSED {
+                            return FinishOutcome {
+                                code,
+                                remove_folder: true,
+                            };
                         }
-                        if close_folder(
-                            suite::close_run_folder(out, made, &outcomes),
+                        if !close_folder(
+                            suite::close_run_folder(out, None, &outcomes),
                             stdout,
                             stderr,
-                        ) || code != suite::ALL_PASSED
-                        {
-                            return code;
+                        ) {
+                            return FinishOutcome::keep(NO_RUN);
                         }
-                        return NO_RUN;
+                        return FinishOutcome::keep(code);
                     }
                     None
                 }
@@ -379,16 +421,17 @@ fn finish_run(
                     "gateway-e2e: failed to clean up every bed program:\n{}",
                     cleanup_errors.join("\n")
                 );
+                let kept = format!("the run folder is kept: {}", out.display());
                 if report_error.is_some() {
-                    let _ = writeln!(stderr, "the run folder is kept: {}", out.display());
+                    let _ = writeln!(stderr, "{kept}");
                 } else {
-                    let _ = writeln!(stdout, "the run folder is kept: {}", out.display());
+                    let _ = close_folder(Ok(Some(kept)), stdout, stderr);
                 }
-                return suite::CLEANUP_FAILED;
+                return FinishOutcome::keep(suite::CLEANUP_FAILED);
             }
             // Keep the run folder when the report could not be written so logs are not lost.
             let _ = writeln!(stderr, "the run folder is kept: {}", out.display());
-            NO_RUN
+            FinishOutcome::keep(NO_RUN)
         }
         Run::Stopped {
             signal,
@@ -405,7 +448,7 @@ fn finish_run(
                 );
             }
             let _ = writeln!(stdout, "the run folder is kept: {}", out.display());
-            signal.exit_code()
+            FinishOutcome::keep(signal.exit_code())
         }
     }
 }
@@ -510,11 +553,6 @@ fn program(named: Option<&Path>, default: &str) -> Result<PathBuf> {
 
 /// Prints one line a cell and each finding, then the count, and gives the
 /// run's exit code.
-fn report(outcomes: &[Outcome]) -> Result<ExitCode> {
-    let code = report_to(outcomes, &mut io::stdout()).context("writing report")?;
-    Ok(ExitCode::from(code))
-}
-
 fn report_to(outcomes: &[Outcome], out: &mut impl Write) -> io::Result<u8> {
     ignore_broken_pipe(write_report(outcomes, out))?;
     Ok(suite::exit_code(outcomes))

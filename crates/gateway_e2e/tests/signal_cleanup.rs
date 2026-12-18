@@ -638,10 +638,50 @@ fn fill_pipe_preserving_blocking(writer: &mut File) -> Result<()> {
     Ok(())
 }
 
-fn read_line_unbuffered(reader: &mut File) -> Result<String> {
+#[expect(
+    unsafe_code,
+    reason = "tests poll the banner pipe with a deadline so early harness exit cannot hang"
+)]
+fn read_line_with_timeout(
+    reader: &mut File,
+    harness_pid: u32,
+    timeout: Duration,
+) -> Result<String> {
+    let deadline = Instant::now() + timeout;
     let mut bytes = Vec::new();
     let mut byte = [0_u8; 1];
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!(
+                "timed out waiting for banner line (partial: {:?})",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+        let wait_ms = i32::try_from(remaining.as_millis().clamp(1, 50)).unwrap_or(50);
+        let mut pollfd = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pollfd` points to one valid `libc::pollfd` for the open pipe reader.
+        let ready = unsafe { libc::poll(&raw mut pollfd, 1, wait_ms) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error.into());
+        }
+        if ready == 0 {
+            if has_exited(harness_pid)? {
+                bail!(
+                    "harness exited before printing banner (partial: {:?})",
+                    String::from_utf8_lossy(&bytes)
+                );
+            }
+            continue;
+        }
         match reader.read(&mut byte) {
             Ok(0) => bail!("EOF before newline: {:?}", String::from_utf8_lossy(&bytes)),
             Ok(_) => {
@@ -718,22 +758,26 @@ fn assert_signal_interrupts_blocked_run_report(signal: i32, expected_code: i32) 
     let (mut pipe_read, mut pipe_write) = create_pipe()?;
     let child_stdout = pipe_write.try_clone()?;
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_gateway-e2e"));
-    command
-        .args(["run", "--jobs", "1", "--cells"])
-        .arg(&cells)
-        .arg("--out")
-        .arg(&out)
-        .arg("--gateway-bin")
-        .arg(&stand_in)
-        .arg("--mock-worker-bin")
-        .arg(&stand_in)
-        .stdout(Stdio::from(child_stdout))
-        .stderr(Stdio::piped());
-    let mut guard = ChildGuard::new(spawn_harness(&mut command)?)?;
+    let mut guard = {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gateway-e2e"));
+        command
+            .args(["run", "--jobs", "1", "--cells"])
+            .arg(&cells)
+            .arg("--out")
+            .arg(&out)
+            .arg("--gateway-bin")
+            .arg(&stand_in)
+            .arg("--mock-worker-bin")
+            .arg(&stand_in)
+            .stdout(Stdio::from(child_stdout))
+            .stderr(Stdio::piped());
+        ChildGuard::new(spawn_harness(&mut command)?)?
+    };
+    let mut harness_stderr = guard.harness.stderr.take().context("missing stderr")?;
 
     // Drain the banner line so the harness is inside the signal-installed run.
-    let banner = read_line_unbuffered(&mut pipe_read)?;
+    let banner =
+        read_line_with_timeout(&mut pipe_read, guard.harness.id(), Duration::from_secs(15))?;
     ensure!(
         banner.contains("the run folder:"),
         "unexpected banner: {banner:?}"
@@ -769,14 +813,24 @@ fn assert_signal_interrupts_blocked_run_report(signal: i32, expected_code: i32) 
     );
 
     send_signal(guard.pgid, signal)?;
-    guard.wait_until_exited(Duration::from_secs(5))?;
+    if let Err(error) = guard.wait_until_exited(Duration::from_secs(5)) {
+        let _ = guard.kill_group_and_reap();
+        let mut stderr = String::new();
+        let _ = harness_stderr.read_to_string(&mut stderr);
+        bail!("{error} (stderr: {stderr:?})");
+    }
     let status = guard.reap_clean()?;
     drop(pipe_read);
+    let mut stderr = String::new();
+    harness_stderr.read_to_string(&mut stderr)?;
     ensure!(
         status.code() == Some(expected_code),
-        "unexpected exit status interrupting blocked run report: {status}"
+        "unexpected exit status interrupting blocked run report: {status} (stderr: {stderr:?})"
     );
-    ensure!(out.is_dir(), "run folder was not retained on interrupt");
+    ensure!(
+        !stderr.contains("interrupted by"),
+        "signal stopped the suite before reporting started (stderr: {stderr:?})"
+    );
     Ok(())
 }
 
@@ -824,6 +878,40 @@ fn run_fails_when_stdout_is_full() -> Result<()> {
     ensure!(
         !stderr.trim().is_empty(),
         "expected write error on stderr when stdout is /dev/full"
+    );
+    Ok(())
+}
+
+#[test]
+fn documents_report_write_error_names_kept_folder() -> Result<()> {
+    let dev_full = Path::new("/dev/full");
+    if !dev_full.exists() {
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let out = root.path().join("out");
+    let stand_in = root.path().join("stand-in");
+    fs::write(&stand_in, "#!/bin/sh\nexit 1\n")?;
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755))?;
+    let stdout = fs::OpenOptions::new().write(true).open(dev_full)?;
+    let output = Command::new(env!("CARGO_BIN_EXE_gateway-e2e"))
+        .args(["documents", "--out"])
+        .arg(&out)
+        .arg("--gateway-bin")
+        .arg(&stand_in)
+        .arg("syntax/unknown-key")
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::piped())
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.code() == Some(2),
+        "expected exit 2 writing documents report to /dev/full, got {} (stderr: {stderr:?})",
+        output.status
+    );
+    ensure!(
+        stderr.contains("the run folder is kept:") && stderr.contains(&out.display().to_string()),
+        "stderr did not name retained documents run folder:\n{stderr}"
     );
     Ok(())
 }
