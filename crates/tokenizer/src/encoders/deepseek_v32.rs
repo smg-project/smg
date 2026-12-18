@@ -355,18 +355,45 @@ fn tool_call_id(tc: &Value) -> &str {
         .unwrap_or("")
 }
 
+enum ToolRunOrder {
+    Unchanged,
+    Reordered(Vec<usize>),
+    UnrepresentableGap { offset: usize, pos: usize },
+}
+
 // V3.2 emits `<result>` without call IDs, so matching-count IDs reserve their
-// call slots in arrival order and remaining results fill free slots; runs with
-// a reserved slot past `run_len` stay in request order so holes never shift
-// results left. Departs from `encoding_dsv32.py` (which emits request order).
+// call slots in arrival order and remaining results fill free slots; a
+// reserved slot past `run_len` has an unfillable gap and is rejected so holes
+// never shift results left. Departs from `encoding_dsv32.py` (request order).
 fn order_tool_run<'a>(
     call_ids: impl ExactSizeIterator<Item = Cow<'a, str>>,
     result_ids: impl ExactSizeIterator<Item = Cow<'a, str>>,
     run_start: usize,
-) -> Option<Vec<usize>> {
+) -> ToolRunOrder {
     let (run_len, call_len) = (result_ids.len(), call_ids.len());
-    if run_len <= 1 || call_len == 0 {
-        return None;
+    if run_len == 0 || call_len == 0 {
+        return ToolRunOrder::Unchanged;
+    }
+    if run_len == 1 {
+        let Some(res_id) = result_ids.into_iter().next() else {
+            return ToolRunOrder::Unchanged;
+        };
+        if res_id.is_empty() {
+            return ToolRunOrder::Unchanged;
+        }
+        let mut matched_pos = None;
+        for (pos, call_id) in call_ids.enumerate() {
+            if call_id == res_id {
+                if matched_pos.is_some() {
+                    return ToolRunOrder::Unchanged;
+                }
+                matched_pos = Some(pos);
+            }
+        }
+        return match matched_pos {
+            Some(pos) if pos >= 1 => ToolRunOrder::UnrepresentableGap { offset: 0, pos },
+            _ => ToolRunOrder::Unchanged,
+        };
     }
     let mut groups: HashMap<Cow<'a, str>, (Vec<usize>, Vec<usize>)> =
         HashMap::with_capacity(call_len);
@@ -376,7 +403,7 @@ fn order_tool_run<'a>(
         }
     }
     if groups.is_empty() {
-        return None;
+        return ToolRunOrder::Unchanged;
     }
     let mut matched = false;
     for (offset, id) in result_ids.enumerate() {
@@ -386,20 +413,27 @@ fn order_tool_run<'a>(
         }
     }
     if !matched {
-        return None;
+        return ToolRunOrder::Unchanged;
     }
     let mut slots: Vec<Option<usize>> = vec![None; call_len.min(run_len)];
     let mut reserved = vec![false; run_len];
+    let mut first_gap: Option<(usize, usize)> = None;
     for (call_positions, result_offsets) in groups.into_values() {
         if call_positions.len() == result_offsets.len() {
             for (pos, offset) in call_positions.into_iter().zip(result_offsets) {
                 if pos >= run_len {
-                    return None;
+                    if first_gap.is_none_or(|(best_off, _)| offset < best_off) {
+                        first_gap = Some((offset, pos));
+                    }
+                    continue;
                 }
                 slots[pos] = Some(run_start + offset);
                 reserved[offset] = true;
             }
         }
+    }
+    if let Some((offset, pos)) = first_gap {
+        return ToolRunOrder::UnrepresentableGap { offset, pos };
     }
     let mut remaining = (0..run_len)
         .filter(|&i| !reserved[i])
@@ -411,22 +445,27 @@ fn order_tool_run<'a>(
         }
     }
     order.extend(remaining);
-    order
+    if order
         .iter()
         .enumerate()
         .any(|(i, &idx)| idx != run_start + i)
-        .then_some(order)
+    {
+        ToolRunOrder::Reordered(order)
+    } else {
+        ToolRunOrder::Unchanged
+    }
 }
 
-fn ordered_tool_run(run_start: usize, run_end: usize, messages: &[Value]) -> Option<Vec<usize>> {
-    if run_end - run_start <= 1 {
-        return None;
-    }
-    let calls = messages
-        .get(run_start.checked_sub(1)?)
-        .filter(|m| text(m, "role") == "assistant")?
-        .get("tool_calls")?
-        .as_array()?;
+fn ordered_tool_run(run_start: usize, run_end: usize, messages: &[Value]) -> ToolRunOrder {
+    let Some(calls) = run_start
+        .checked_sub(1)
+        .and_then(|prev| messages.get(prev))
+        .filter(|m| text(m, "role") == "assistant")
+        .and_then(|m| m.get("tool_calls"))
+        .and_then(Value::as_array)
+    else {
+        return ToolRunOrder::Unchanged;
+    };
     order_tool_run(
         calls.iter().map(|tc| Cow::Borrowed(tool_call_id(tc))),
         messages[run_start..run_end]
@@ -436,56 +475,53 @@ fn ordered_tool_run(run_start: usize, run_end: usize, messages: &[Value]) -> Opt
     )
 }
 
-fn reorder_tool_runs_in_place(messages: &mut [Value]) {
-    let mut idx = 0;
-    while idx < messages.len() {
-        if text(&messages[idx], "role") == "tool" {
-            let run_end = idx
-                + messages[idx..]
-                    .iter()
-                    .take_while(|m| text(m, "role") == "tool")
-                    .count();
-            if let Some(order) = ordered_tool_run(idx, run_end, messages) {
-                let mut moved: Vec<Value> = order
-                    .into_iter()
-                    .map(|msg_idx| std::mem::take(&mut messages[msg_idx]))
-                    .collect();
-                messages[idx..run_end].swap_with_slice(&mut moved);
-            }
-            idx = run_end;
-        } else {
-            idx += 1;
-        }
-    }
-}
-
-/// Mirrors [`ordered_tool_run`] and [`render_messages`] (which reorders before
-/// `drop_thinking_messages`, matching V4/V4.1): a change to either changes this.
+/// Mirrors [`ordered_tool_run`] and [`render_messages`] (including runs made
+/// contiguous when `drop_thinking_messages` removes intervening turns): a
+/// change to either changes this.
 pub(crate) fn rendered_tool_result_order(turns: &[ToolTurn<'_>]) -> Option<Vec<usize>> {
+    // Only `ToolTurn::Other` before the last user/developer turn can be dropped
+    // in thinking mode; a kept `Other` before a tool result makes rendering fail.
+    let last_drop_bound = turns
+        .iter()
+        .rposition(|t| matches!(t, ToolTurn::User | ToolTurn::Other));
+    let surviving: Vec<(usize, &ToolTurn<'_>)> = turns
+        .iter()
+        .enumerate()
+        .filter(|&(i, t)| {
+            !matches!(t, ToolTurn::Other) || last_drop_bound.is_none_or(|last| i >= last)
+        })
+        .collect();
     let mut order: Option<Vec<usize>> = None;
     let mut idx = 0;
-    while idx < turns.len() {
-        if !matches!(turns[idx], ToolTurn::Result(_)) {
+    while idx < surviving.len() {
+        if !matches!(surviving[idx].1, ToolTurn::Result(_)) {
             idx += 1;
             continue;
         }
         let run_end = idx
-            + turns[idx..]
+            + surviving[idx..]
                 .iter()
-                .take_while(|t| matches!(t, ToolTurn::Result(_)))
+                .take_while(|&(_, t)| matches!(t, ToolTurn::Result(_)))
                 .count();
-        if let Some(ToolTurn::Calls(calls)) = idx.checked_sub(1).and_then(|p| turns.get(p)) {
-            let run_order = order_tool_run(
+        if let Some(&(_, ToolTurn::Calls(calls))) =
+            idx.checked_sub(1).and_then(|p| surviving.get(p))
+        {
+            match order_tool_run(
                 calls.iter().map(|&id| marks::strip(id)),
-                turns[idx..run_end].iter().map(|t| match t {
+                surviving[idx..run_end].iter().map(|&(_, t)| match t {
                     ToolTurn::Result(id) => marks::strip(id),
                     _ => Cow::Borrowed(""),
                 }),
-                idx,
-            );
-            if let Some(run_order) = run_order {
-                let perm = order.get_or_insert_with(|| (0..turns.len()).collect());
-                perm[idx..run_end].copy_from_slice(&run_order);
+                0,
+            ) {
+                ToolRunOrder::Reordered(run_order) => {
+                    let perm = order.get_or_insert_with(|| (0..turns.len()).collect());
+                    for (&(slot_idx, _), offset) in surviving[idx..run_end].iter().zip(run_order) {
+                        perm[slot_idx] = surviving[idx + offset].0;
+                    }
+                }
+                ToolRunOrder::UnrepresentableGap { .. } => return None,
+                ToolRunOrder::Unchanged => {}
             }
         }
         idx = run_end;
@@ -603,14 +639,10 @@ pub(crate) fn render_messages(
     const KEPT: &[&str] = &["user", "system", "tool"];
     let clean = marks::without_marks(messages);
     let owned_dropped;
-    let mut pre_reordered = false;
     let full_messages: &[Value] = if thinking_mode.is_thinking() && params.drop_thinking {
         let last_user_idx = find_last_user_index(&clean);
         if drop_thinking_would_change(&clean, last_user_idx, KEPT) {
-            let mut owned = clean.into_owned();
-            reorder_tool_runs_in_place(&mut owned);
-            owned_dropped = drop_thinking_messages(owned, last_user_idx, KEPT);
-            pre_reordered = true;
+            owned_dropped = drop_thinking_messages(clean.into_owned(), last_user_idx, KEPT);
             &owned_dropped
         } else {
             &clean
@@ -629,33 +661,45 @@ pub(crate) fn render_messages(
     let last_user_idx = find_last_user_index(full_messages);
     let mut idx = 0;
     while idx < full_messages.len() {
-        if !pre_reordered && text(&full_messages[idx], "role") == "tool" {
+        if text(&full_messages[idx], "role") == "tool" {
             let run_end = idx
                 + full_messages[idx..]
                     .iter()
                     .take_while(|m| text(m, "role") == "tool")
                     .count();
-            if let Some(order) = ordered_tool_run(idx, run_end, full_messages) {
-                let first = tool_result_position(idx, full_messages)?;
-                if order.len() > first.count {
-                    return Err(DsEncodingError::NoToolCalls);
+            match ordered_tool_run(idx, run_end, full_messages) {
+                ToolRunOrder::Reordered(order) => {
+                    let first = tool_result_position(idx, full_messages)?;
+                    if order.len() > first.count {
+                        return Err(DsEncodingError::NoToolCalls);
+                    }
+                    let opens_thinking =
+                        at_or_after_last_user(idx, last_user_idx) && thinking_mode.is_thinking();
+                    for (offset, msg_idx) in order.into_iter().enumerate() {
+                        render_tool(
+                            prompt,
+                            ToolResultPosition {
+                                order: offset + 1,
+                                count: first.count,
+                            },
+                            text(&full_messages[msg_idx], "content"),
+                            opens_thinking,
+                        );
+                    }
                 }
-                let opens_thinking =
-                    at_or_after_last_user(idx, last_user_idx) && thinking_mode.is_thinking();
-                for (offset, msg_idx) in order.into_iter().enumerate() {
-                    render_tool(
-                        prompt,
-                        ToolResultPosition {
-                            order: offset + 1,
-                            count: first.count,
-                        },
-                        text(&full_messages[msg_idx], "content"),
-                        opens_thinking,
-                    );
+                ToolRunOrder::UnrepresentableGap { offset, pos } => {
+                    let run_len = run_end - idx;
+                    return Err(DsEncodingError::InvalidToolMessages {
+                        index: idx + offset,
+                        context: format!(
+                            "tool result for call slot {pos} cannot be represented in a run of {run_len} results"
+                        ),
+                    });
                 }
-            } else {
-                for i in idx..run_end {
-                    render_message(prompt, i, full_messages, last_user_idx, thinking_mode)?;
+                ToolRunOrder::Unchanged => {
+                    for i in idx..run_end {
+                        render_message(prompt, i, full_messages, last_user_idx, thinking_mode)?;
+                    }
                 }
             }
             idx = run_end;
@@ -1498,13 +1542,11 @@ mod tests {
             tool_result(Some("c"), "rc"),
             tool_result(Some("d"), "d2"),
         ];
-        let out =
-            encode_messages(&missing_first, ThinkingMode::Chat, &EncodeParams::default()).unwrap();
+        let err = encode_messages(&missing_first, ThinkingMode::Chat, &EncodeParams::default())
+            .unwrap_err();
         assert!(
-            out.contains(
-                "<result>d1</result>\n<result>rb</result>\n<result>rc</result>\n<result>d2</result>"
-            ),
-            "{out}"
+            matches!(err, DsEncodingError::InvalidToolMessages { .. }),
+            "{err}"
         );
 
         let three_calls = json!({
@@ -1522,11 +1564,11 @@ mod tests {
             tool_result(Some("c"), "rc"),
             tool_result(Some("b"), "rb"),
         ];
-        let out =
-            encode_messages(&gap_before_bc, ThinkingMode::Chat, &EncodeParams::default()).unwrap();
+        let err = encode_messages(&gap_before_bc, ThinkingMode::Chat, &EncodeParams::default())
+            .unwrap_err();
         assert!(
-            out.contains("<result>rc</result>\n<result>rb</result>"),
-            "{out}"
+            matches!(err, DsEncodingError::InvalidToolMessages { .. }),
+            "{err}"
         );
 
         let trailing_gap_only = [
@@ -1556,6 +1598,53 @@ mod tests {
                 tool_call(Some("d"), "f4", "{}"),
             ]
         });
+        let missing_c_with_ab_swapped = [
+            user("missing c with a and b swapped"),
+            four_calls.clone(),
+            tool_result(Some("b"), "rb"),
+            tool_result(Some("a"), "ra"),
+            tool_result(Some("d"), "rd"),
+        ];
+        let err = encode_messages(
+            &missing_c_with_ab_swapped,
+            ThinkingMode::Chat,
+            &EncodeParams::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, DsEncodingError::InvalidToolMessages { .. }),
+            "{err}"
+        );
+
+        let missing_c_with_thinking_drop = [
+            user("missing c after drop_thinking"),
+            json!({
+                "role": "assistant",
+                "reasoning_content": "plan",
+                "content": "",
+                "tool_calls": [
+                    tool_call(Some("a"), "f1", "{}"),
+                    tool_call(Some("b"), "f2", "{}"),
+                    tool_call(Some("c"), "f3", "{}"),
+                    tool_call(Some("d"), "f4", "{}"),
+                ]
+            }),
+            tool_result(Some("b"), "rb"),
+            tool_result(Some("a"), "ra"),
+            tool_result(Some("d"), "rd"),
+            user("follow-up"),
+        ];
+        let err = encode_messages(
+            &missing_c_with_thinking_drop,
+            ThinkingMode::Thinking,
+            &EncodeParams::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, DsEncodingError::InvalidToolMessages { .. }),
+            "{err}"
+        );
+
         let interior_gap_before_d = [
             user("interior gap before d"),
             four_calls.clone(),
@@ -1563,15 +1652,15 @@ mod tests {
             tool_result(Some("unknown"), "ru"),
             tool_result(Some("b"), "rb"),
         ];
-        let out = encode_messages(
+        let err = encode_messages(
             &interior_gap_before_d,
             ThinkingMode::Chat,
             &EncodeParams::default(),
         )
-        .unwrap();
+        .unwrap_err();
         assert!(
-            out.contains("<result>rd</result>\n<result>ru</result>\n<result>rb</result>"),
-            "{out}"
+            matches!(err, DsEncodingError::InvalidToolMessages { .. }),
+            "{err}"
         );
 
         let filled_interior_trailing_gap = [
@@ -1589,6 +1678,59 @@ mod tests {
         .unwrap();
         assert!(
             out.contains("<result>ra</result>\n<result>ru</result>\n<result>rc</result>"),
+            "{out}"
+        );
+
+        let single_result_missing_first = [
+            user("single result for second call"),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    tool_call(Some("a"), "f1", "{}"),
+                    tool_call(Some("b"), "f2", "{}"),
+                ]
+            }),
+            tool_result(Some("b"), "rb"),
+        ];
+        let err = encode_messages(
+            &single_result_missing_first,
+            ThinkingMode::Chat,
+            &EncodeParams::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, DsEncodingError::InvalidToolMessages { .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn thinking_drop_reorders_newly_contiguous_tool_results() {
+        let split_by_developer = [
+            user("first"),
+            json!({
+                "role": "assistant",
+                "reasoning_content": "plan",
+                "content": "",
+                "tool_calls": [
+                    tool_call(Some("a"), "f1", "{}"),
+                    tool_call(Some("b"), "f2", "{}"),
+                ]
+            }),
+            tool_result(Some("b"), "rb"),
+            json!({ "role": "developer", "content": "interlude" }),
+            tool_result(Some("a"), "ra"),
+            user("next"),
+        ];
+        let out = encode_messages(
+            &split_by_developer,
+            ThinkingMode::Thinking,
+            &EncodeParams::default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains("<result>ra</result>\n<result>rb</result>"),
             "{out}"
         );
     }

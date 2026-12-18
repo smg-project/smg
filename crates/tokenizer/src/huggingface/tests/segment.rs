@@ -943,7 +943,7 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
     let v41 = v41_like(&ADDED);
     let v4 = v4_like(&ADDED);
     let v32 = v32_like(&ADDED);
-    let rows: [(&str, &HuggingFaceTokenizer, Vec<Value>); 13] = [
+    let rows: [(&str, &HuggingFaceTokenizer, Vec<Value>); 9] = [
         (
             "a user message inside a run, an unknown id, two runs",
             &v41,
@@ -1047,55 +1047,12 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
                 result("b", note(4)),
             ],
         ),
-        (
-            "text results under V3.2",
-            &v32,
-            vec![
-                ask.clone(),
-                calls(&["a", "b", "c"]),
-                result("c", note(2)),
-                result("a", note(3)),
-                result("b", note(4)),
-            ],
-        ),
-        (
-            "repeated ids under V3.2",
-            &v32,
-            vec![
-                ask.clone(),
-                calls(&["a", "a", "b", "b", "c"]),
-                result("c", note(2)),
-                result("b", note(3)),
-                result("b", note(4)),
-                result("a", note(5)),
-                result("a", note(6)),
-            ],
-        ),
-        (
-            "ids compared without marks under V3.2",
-            &v32,
-            vec![
-                ask.clone(),
-                calls(&["x", &marked]),
-                result(&marked, note(2)),
-                result("x", note(3)),
-            ],
-        ),
-        (
-            "two runs with an already ordered run under V3.2",
-            &v32,
-            vec![
-                ask.clone(),
-                calls(&["a", "b"]),
-                result("a", note(2)),
-                result("b", note(3)),
-                calls(&["c", "d"]),
-                result("d", note(5)),
-                result("c", note(6)),
-            ],
-        ),
     ];
-    let check = |row: &str, tok: &HuggingFaceTokenizer, thinking: bool, messages: &[Value]| {
+    let check = |row: &str,
+                 tok: &HuggingFaceTokenizer,
+                 thinking: bool,
+                 messages: &[Value],
+                 expected_prompt: Option<&[usize]>| {
         let params = ChatTemplateParams {
             add_generation_prompt: true,
             thinking: Some(thinking),
@@ -1110,6 +1067,9 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
             .skip(1)
             .filter_map(|behind| behind.split(';').next()?.parse().ok())
             .collect();
+        if let Some(expected) = expected_prompt {
+            assert_eq!(in_prompt, expected, "{row}");
+        }
         let turns: Vec<ToolTurn<'_>> = messages.iter().map(tool_turn).collect();
         let order = tok.rendered_tool_result_order(&turns);
         let request_order: Vec<usize> = (0..messages.len()).collect();
@@ -1124,13 +1084,63 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
         assert_eq!(order.is_some(), moved, "{row}");
     };
     for (row, tok, messages) in rows {
-        check(row, tok, false, &messages);
+        check(row, tok, false, &messages, None);
     }
 
-    let thinking_rows: [(&str, &HuggingFaceTokenizer, bool, Vec<Value>); 3] = [
+    let v32_expected_rows: [(&str, bool, Vec<Value>, &[usize]); 9] = [
+        (
+            "text results under V3.2",
+            false,
+            vec![
+                ask.clone(),
+                calls(&["a", "b", "c"]),
+                result("c", note(2)),
+                result("a", note(3)),
+                result("b", note(4)),
+            ],
+            &[3, 4, 2],
+        ),
+        (
+            "repeated ids under V3.2",
+            false,
+            vec![
+                ask.clone(),
+                calls(&["a", "a", "b", "b", "c"]),
+                result("c", note(2)),
+                result("b", note(3)),
+                result("b", note(4)),
+                result("a", note(5)),
+                result("a", note(6)),
+            ],
+            &[5, 6, 3, 4, 2],
+        ),
+        (
+            "ids compared without marks under V3.2",
+            false,
+            vec![
+                ask.clone(),
+                calls(&["x", &marked]),
+                result(&marked, note(2)),
+                result("x", note(3)),
+            ],
+            &[2, 3],
+        ),
+        (
+            "two runs with an already ordered run under V3.2",
+            false,
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                result("a", note(2)),
+                result("b", note(3)),
+                calls(&["c", "d"]),
+                result("d", note(5)),
+                result("c", note(6)),
+            ],
+            &[2, 3, 6, 5],
+        ),
         (
             "thinking drop of developer before results under V3.2",
-            &v32,
             true,
             vec![
                 ask.clone(),
@@ -1142,10 +1152,36 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
                 result("a", note(6)),
                 ask.clone(),
             ],
+            &[5, 6, 3, 4],
+        ),
+        (
+            "thinking drop of developer splitting results under V3.2",
+            true,
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                result("b", note(2)),
+                json!({"role": "developer", "content": "go on"}),
+                result("a", note(4)),
+                ask.clone(),
+            ],
+            &[4, 2],
+        ),
+        (
+            "thinking drop of developer before results ending with developer under V3.2",
+            true,
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                json!({"role": "developer", "content": "early"}),
+                result("b", note(3)),
+                result("a", note(4)),
+                json!({"role": "developer", "content": "last"}),
+            ],
+            &[4, 3],
         ),
         (
             "thinking drop of earlier reasoning keeps reordered results under V3.2",
-            &v32,
             true,
             vec![
                 ask.clone(),
@@ -1163,13 +1199,29 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
                 json!({"role": "assistant", "reasoning_content": "done", "content": "ok"}),
                 ask.clone(),
             ],
+            &[3, 2],
         ),
         (
-            "incomplete run with unfillable gap under V3.2",
-            &v32,
+            "incomplete run with trailing gap only under V3.2",
             false,
             vec![
-                ask,
+                ask.clone(),
+                calls(&["a", "b", "c"]),
+                result("b", note(2)),
+                result("a", note(3)),
+            ],
+            &[3, 2],
+        ),
+    ];
+    for (row, thinking, messages, expected) in v32_expected_rows {
+        check(row, &v32, thinking, &messages, Some(expected));
+    }
+
+    let v32_unrepresentable_rows: [(&str, Vec<Value>); 2] = [
+        (
+            "incomplete run with unfillable gap under V3.2",
+            vec![
+                ask.clone(),
                 calls(&["a", "b", "c", "d", "d"]),
                 result("d", note(2)),
                 result("b", note(3)),
@@ -1177,8 +1229,29 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
                 result("d", note(5)),
             ],
         ),
+        (
+            "incomplete run missing interior slot with swapped prefix under V3.2",
+            vec![
+                ask,
+                calls(&["a", "b", "c", "d"]),
+                result("b", note(2)),
+                result("a", note(3)),
+                result("d", note(4)),
+            ],
+        ),
     ];
-    for (row, tok, thinking, messages) in thinking_rows {
-        check(row, tok, thinking, &messages);
+    for (row, messages) in v32_unrepresentable_rows {
+        let params = ChatTemplateParams {
+            add_generation_prompt: true,
+            thinking: Some(false),
+            ..Default::default()
+        };
+        assert!(
+            v32.apply_chat_template_with_encoding(&messages, params, None)
+                .is_err(),
+            "{row}"
+        );
+        let turns: Vec<ToolTurn<'_>> = messages.iter().map(tool_turn).collect();
+        assert_eq!(v32.rendered_tool_result_order(&turns), None, "{row}");
     }
 }
