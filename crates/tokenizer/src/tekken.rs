@@ -129,9 +129,36 @@ pub(crate) struct ModelSettingsBuilder {
     pub(crate) json_schema: Option<JsonSchemaBuilder>,
 }
 
+/// The reference's `ReasoningEffort` names, the values a reasoning-effort
+/// builder may list.
+const REASONING_EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// The reference's `ValidatorType` names, the kinds a builder may declare.
+const BUILDER_KINDS: [&str; 2] = ["enum", "json_schema"];
+
 impl ModelSettingsBuilder {
     fn validate(&self) -> Result<()> {
+        let kinds = [
+            self.reasoning_effort
+                .as_ref()
+                .and_then(|re| re.kind.as_deref()),
+            self.json_schema.as_ref().and_then(|js| js.kind.as_deref()),
+        ];
+        if let Some(kind) = kinds
+            .into_iter()
+            .flatten()
+            .find(|kind| !BUILDER_KINDS.contains(kind))
+        {
+            bail!("model_settings_builder names an unknown builder type {kind:?}");
+        }
         if let Some(re) = &self.reasoning_effort {
+            if let Some(value) = re
+                .values
+                .iter()
+                .find(|value| !REASONING_EFFORTS.contains(&value.as_str()))
+            {
+                bail!("model_settings_builder.reasoning_effort lists {value:?}, which is not a reasoning effort");
+            }
             if !re.accepts_none {
                 bail!("model_settings_builder.reasoning_effort must accept none");
             }
@@ -1281,6 +1308,21 @@ mod tests {
             model_settings_builder(Some(&serde_json::value::to_raw_value(&builder).unwrap()))
                 .expect_err("invalid model_settings_builder must fail")
         };
+
+        let unknown_effort = make_v15(json!({
+            "reasoning_effort": {"type": "enum", "default": "turbo", "values": ["turbo"]}
+        }));
+        assert!(
+            format!("{unknown_effort:#}").contains("not a reasoning effort"),
+            "{unknown_effort:#}"
+        );
+        let unknown_kind = make_v15(json!({
+            "reasoning_effort": {"type": "fast", "default": "high", "values": ["high"]}
+        }));
+        assert!(
+            format!("{unknown_kind:#}").contains("unknown builder type"),
+            "{unknown_kind:#}"
+        );
 
         let bad_default = make_v15(json!({
             "reasoning_effort": {
