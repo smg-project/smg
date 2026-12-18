@@ -61,7 +61,6 @@ impl BucketPolicy {
     }
 
     pub fn init_prefill_worker_urls(&self, prefill_workers: &[Arc<dyn Worker>]) {
-        // Group workers by model
         let mut model_workers: HashMap<String, Vec<&Arc<dyn Worker>>> = HashMap::new();
         for worker in prefill_workers {
             let model_key = normalize_model_key(worker.model_id());
@@ -70,7 +69,6 @@ impl BucketPolicy {
                 .or_default()
                 .push(worker);
         }
-        // Initialize bucket for each model
         for (model_key, model_workers) in model_workers {
             let bucket = self
                 .buckets
@@ -101,16 +99,15 @@ impl LoadBalancingPolicy for BucketPolicy {
             return None;
         }
 
-        // Request-size signal: token count for pre-tokenized requests, else
-        // chars. Boundaries adapt to whichever unit the traffic carries.
+        // Request size: the token count of a pre-tokenized request, else its characters. The
+        // boundaries adapt to whichever unit the traffic carries.
         let char_count = match (info.tokens, info.request_text) {
             (Some(tokens), _) => tokens.len(),
             (None, Some(text)) => text.chars().count(),
             (None, None) => 0,
         };
 
-        // Determine the model for this set of workers (router pre-filters by model)
-        // All workers should be from the same model
+        // The router pre-filters by model, so all workers should be of one model.
         let model_key = normalize_model_key(workers[healthy_indices[0]].model_id());
 
         let bucket = self
@@ -121,10 +118,9 @@ impl LoadBalancingPolicy for BucketPolicy {
             // The bucket chooses among the workers it lists; the caller offers
             // the ones available now (on a retry, the ones not yet tried).
             let is_offered = |url: &str| healthy_indices.iter().any(|&i| workers[i].url() == url);
-            // The imbalance test and the spill weigh the offered healthy
-            // workers alone: a listed worker nobody offers drains to zero and
-            // would otherwise drag the minimum down and draw every spill to a
-            // worker that cannot serve.
+            // The imbalance test and the spill weigh the offered healthy workers alone: a listed
+            // worker nobody offers drains to zero and would drag the minimum down, drawing every
+            // spill to a worker that cannot serve.
             let (choiced_url, loads) = {
                 let buc = bucket.read();
                 let choiced_url = buc.find_offered_boundary(char_count, is_offered);
@@ -168,8 +164,8 @@ impl LoadBalancingPolicy for BucketPolicy {
                 }
             };
 
-            // Every branch above names an offered worker, and the load is
-            // booked to the worker that serves the request.
+            // Every branch above names an offered worker; the load is booked to the one that
+            // serves the request.
             let position = healthy_indices
                 .iter()
                 .copied()
@@ -223,7 +219,7 @@ impl LoadBalancingPolicy for BucketPolicy {
     }
 
     fn needs_request_text(&self) -> bool {
-        true // Bucket policy needs request text
+        true
     }
 
     /// The size signal is the token count when the ids are there and the
@@ -238,10 +234,8 @@ impl LoadBalancingPolicy for BucketPolicy {
     }
 }
 
-/// The declared span of request sizes a listing of the workers splits evenly
-/// among them; the last range is open-ended regardless. A constant, so that no
-/// path can widen it: the adjustment learns the real sizes from the requests
-/// seen.
+/// The span an even split divides among the workers (the last range is open-ended regardless).
+/// A constant, so no path can widen it; the adjustment learns the real sizes from the requests.
 const L_MAX: usize = 4096;
 
 #[derive(Debug, Clone)]
@@ -275,9 +269,9 @@ impl Boundary {
     }
 }
 
-/// A boundary's debug form names its worker's address masked: the boundary
-/// table is written whole at info, when the prefill workers are listed and
-/// around every adjustment, and an address may carry a credential.
+/// Debug names the worker's address masked: the boundary table is written whole at info, when
+/// the prefill workers are listed and around every adjustment, and an address may carry a
+/// credential.
 impl fmt::Debug for Boundary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Boundary")
@@ -323,17 +317,13 @@ impl Bucket {
         }
     }
 
-    /// List the prefill workers the bucket partitions the sizes over, as the
-    /// registration step does whenever a worker joins (it hands the bucket
-    /// every prefill worker again). The same set again, in any order, is a
-    /// no-op: the partition and the load counters stay. A changed set keeps
-    /// the counters of the workers that stay, starts the newcomers at zero
-    /// and splits the declared span [`L_MAX`] evenly among all of them with
-    /// the last range open-ended, exactly as the first split does; the span
-    /// is a constant, so no later split divides the open end. The even split
-    /// is provisional: the next adjustment rebuilds it from the sizes seen
-    /// without waiting for the per-worker load to double
-    /// ([`Self::adjust_boundary`]).
+    /// List the prefill workers the bucket partitions the sizes over; the registration step
+    /// hands it every prefill worker again whenever a worker joins. The same set again, in any
+    /// order, is a no-op: the partition and the load counters stay. A changed set keeps the
+    /// counters of the workers that stay, starts the newcomers at zero and splits the span
+    /// [`L_MAX`] evenly among all of them, the last range open-ended, exactly as the first split
+    /// does. The even split is provisional: the next adjustment rebuilds it from the sizes seen
+    /// without waiting for the per-worker load to double ([`Self::adjust_boundary`]).
     pub fn init_prefill_worker_urls(&mut self, prefill_worker_urls: Vec<String>) {
         {
             let mut urls = self.prefill_worker_urls.lock();
@@ -378,9 +368,9 @@ impl Bucket {
 
     pub fn post_process_request(&mut self, char_cnt: usize, prefill_url: String) {
         {
-            // Only a worker the bucket counts takes the load: a selection that
-            // overlapped the worker's removal must not put its counter back,
-            // where it would draw the spill towards a URL no caller offers.
+            // Only a worker the bucket counts takes the load: a selection that overlapped the
+            // worker's removal must not put its counter back, where it would draw the spill
+            // towards a URL no caller offers.
             let mut map = self.chars_per_url.lock();
             if let Some(count) = map.get_mut(&prefill_url) {
                 *count += char_cnt;
@@ -422,14 +412,12 @@ impl Bucket {
         self.load_total = self.load_total.saturating_add(char_cnt);
     }
 
-    /// Forget `url`: its place among the workers, its load counter and its
-    /// range, which the previous neighbour takes over (the next one when it
-    /// was first). The partition stays contiguous until the next adjustment
-    /// rebuilds it from the request sizes seen: the reference load of the
-    /// last rebuild is cleared, so that tick re-partitions among the workers
-    /// left instead of holding a partition whose per-worker load moved by
-    /// less than the factor of two it otherwise waits for. Whether the bucket
-    /// held it.
+    /// Forget `url`: its place among the workers, its load counter and its range, which the
+    /// previous neighbour takes over (the next one when it was first). The partition stays
+    /// contiguous until the next adjustment rebuilds it from the request sizes seen. The
+    /// reference load of the last rebuild is cleared, so that adjustment re-partitions among
+    /// the workers left instead of waiting for a per-worker load move of a factor of two.
+    /// Returns whether the bucket held it.
     pub fn remove_prefill_worker_url(&mut self, url: &str) -> bool {
         let listed = {
             let mut urls = self.prefill_worker_urls.lock();
@@ -469,34 +457,27 @@ impl Bucket {
             .ok()
     }
 
-    /// The owner of the range a size of `char_count` falls in, offered or
-    /// not: the tests read the partition through it.
+    /// The owner of the range a size of `char_count` falls in, offered or not.
     #[cfg(test)]
     fn find_boundary(&self, char_count: usize) -> Option<String> {
         self.range_index(char_count)
             .map(|i| self.boundary[i].url.clone())
     }
 
-    /// The worker that serves a size of `char_count` among the workers
-    /// `is_offered` admits: the owner of its range, or, when the owner is not
-    /// offered, the nearest offered worker below it in the partition, else
-    /// the nearest above. The worker below is the one
-    /// [`Self::remove_prefill_worker_url`] hands the range to, so a draining
-    /// worker's range moves once, at the first request it cannot take, and
-    /// is where the removal leaves it. `None` when the size has no range or
-    /// no listed worker is offered.
+    /// The worker that serves a size of `char_count` among the workers `is_offered` admits: the
+    /// owner of its range, or, when the owner is not offered, the nearest offered worker below
+    /// it in the partition, else the nearest above. Below is where
+    /// [`Self::remove_prefill_worker_url`] hands the range, so a draining worker's range moves
+    /// once, at the first request it cannot take. `None` when the size has no range or no
+    /// listed worker is offered.
     ///
-    /// "Offered" is the caller's word, and it covers more than a drain before
-    /// a removal, an unhealthy worker or one tried already on a retry: the
-    /// overload veto, a stall and an open circuit breaker take a worker out
-    /// of the offer too, for as long as they last. The walk treats those the
-    /// same way, so an overloaded owner's whole range goes to its neighbour
-    /// for that while, where the spread over every offered worker scattered
-    /// it before. With the imbalance spill at its defaults the neighbour's
-    /// extra load is spread again almost at once; a deployment that turns
-    /// the spill off for strict size affinity (a large absolute threshold)
-    /// trades that correction for the affinity, and an overloaded owner's
-    /// range then rests on its neighbour until the owner is offered again.
+    /// "Offered" is the caller's word: besides a drain before a removal, an unhealthy worker or
+    /// one tried already on a retry, the overload veto, a stall and an open circuit breaker take
+    /// a worker out of the offer while they last. The walk treats them alike, so an overloaded
+    /// owner's whole range goes to its neighbour meanwhile. With the imbalance spill at its
+    /// defaults that extra load is spread again almost at once; with the spill off for strict
+    /// size affinity (a large absolute threshold) the range rests on the neighbour until the
+    /// owner is offered again.
     pub fn find_offered_boundary(
         &self,
         char_count: usize,
@@ -557,20 +538,17 @@ impl Bucket {
         }
     }
 
-    /// Re-partition the sizes among the workers from the requests of the
-    /// last window, once the per-worker share of the load moved by a factor
-    /// of two since the last rebuild (or the membership changed). The walk
-    /// is over the size histogram in ascending order: each worker but the
-    /// last takes whole size classes until its share is reached and its
-    /// range ends at the last class it took; the last worker takes the open
-    /// end, as after the first split. Every bound is a size seen, the size
-    /// after one, or the open end. A class is never split between two
-    /// workers, so with few distinct sizes the shares stay coarse; a worker
-    /// stops short of its share when the classes left are no more than the
-    /// workers after it, so each of them owns a seen size while classes
-    /// remain, and only with fewer classes than workers does a worker own
-    /// no range until the next adjustment; the load spill of
-    /// [`BucketPolicy::select_worker`] evens the load out meanwhile.
+    /// Re-partition the sizes among the workers from the requests of the last window, once the
+    /// per-worker share of the load moved by a factor of two since the last rebuild (or the
+    /// membership changed). It walks the size histogram in ascending order: each worker but the
+    /// last takes whole size classes until its share is reached and its range ends at the last
+    /// class it took; the last worker takes the open end, as after the first split. Every bound
+    /// is a size seen, the size after one, or the open end. A class is never split between two
+    /// workers, so with few distinct sizes the shares stay coarse. A worker stops short of its
+    /// share when the classes left are no more than the workers after it, so each owns a seen
+    /// size while classes remain, and only with fewer classes than workers does a worker own no
+    /// range until the next adjustment; the load spill of [`BucketPolicy::select_worker`] evens
+    /// the load out meanwhile.
     pub fn adjust_boundary(&mut self) {
         if self.request_list.is_empty() {
             return;
@@ -593,8 +571,7 @@ impl Bucket {
 
         info!("Before adjusting boundary | {:?}", self.boundary);
         self.bucket_load = new_single_bucket_load;
-        // The size histogram of the window: each distinct size with the load
-        // its requests add up to.
+        // The window's size histogram: each distinct size with the load its requests add up to.
         let mut histogram: BTreeMap<usize, usize> = BTreeMap::new();
         for req in &self.request_list {
             *histogram.entry(req.char_cnt).or_default() += req.char_cnt;
@@ -609,8 +586,7 @@ impl Bucket {
                 new_boundary.push(Boundary::new(url.clone(), [lower, usize::MAX]));
                 break;
             }
-            // The workers after this one, each owed a class while classes
-            // remain.
+            // The workers after this one, each owed a class while classes remain.
             let workers_after = worker_urls.len() - i - 1;
             let mut share = 0;
             let mut upper = None;
@@ -618,18 +594,14 @@ impl Bucket {
                 share += load;
                 upper = Some(size);
                 classes_left -= 1;
-                // The class that crosses the share goes whole to this worker,
-                // but not the classes the workers after it are owed: with no
-                // more classes left than workers after this one, each of
-                // them takes one, and the last worker holds the largest size
-                // instead of an open end no seen size reaches. The spill
-                // evens the load out from there.
+                // Stop at the share, or once no more classes are left than workers after this
+                // one: each of them takes one, and the last holds the largest size instead of
+                // an open end no seen size reaches.
                 if share >= new_single_bucket_load || classes_left <= workers_after {
                     break;
                 }
             }
-            // A worker that finds the classes used up (fewer classes than
-            // workers) owns no range until the next adjustment.
+            // Classes used up (fewer classes than workers): this worker owns no range.
             if let Some(size) = upper {
                 new_boundary.push(Boundary::new(url.clone(), [lower, size]));
                 lower = size.saturating_add(1);
@@ -673,9 +645,8 @@ mod tests {
     use super::*;
     use crate::routers::common::snapshot::test_support::worker_of;
 
-    /// The boundary lines name each worker's address masked. The table is
-    /// written whole at info, when the prefill workers are listed and around
-    /// every adjustment, and an address may carry a credential.
+    /// The boundary lines name each worker's address masked: the table is written whole at info,
+    /// and an address may carry a credential.
     #[test]
     fn the_boundary_lines_name_each_address_masked() {
         use crate::observability::logging::test_support::every_line;
@@ -754,7 +725,6 @@ mod tests {
         let policy = BucketPolicy::with_config(config);
         let workers = prefill_workers(&["http://w1:8000", "http://w2:8000", "http://w3:8000"]);
 
-        // Initialize the policy with the prefill workers
         policy.init_prefill_worker_urls(&workers);
 
         // === Phase S1: Construct bucket boundaries ===
@@ -793,7 +763,7 @@ mod tests {
         select(&policy, &workers, 20).unwrap(); // worker1: 20
         select(&policy, &workers, 8).unwrap(); // worker1: 8
 
-        // Next request should not use bucket scheduling (no load balancing)
+        // The next request is placed by its bucket: no spill.
         let idx = select(&policy, &workers, 7).unwrap();
         assert_eq!(
             idx, 0,
@@ -815,7 +785,7 @@ mod tests {
         select(&policy, &workers, 5).unwrap(); // worker2: 5
         select(&policy, &workers, 10).unwrap(); // worker3: 10
 
-        // Next request should use bucket scheduling (load balancing)
+        // The next request is placed by its bucket: no spill.
         let idx = select(&policy, &workers, 7).unwrap();
         assert_eq!(
             idx, 0,
@@ -829,8 +799,7 @@ mod tests {
 
         first_phase(&policy, &workers).await;
 
-        // ===Phase S2: Second set of  requests to trigger boundary adjustment ===
-        // Send requests with lengths: [10, 20, 30, 40, 45, 57] (total = 202)
+        // ===Phase S2: second set of requests, sizes [10, 20, 30, 40, 45, 57] (total = 202) ===
         select(&policy, &workers, 10).unwrap();
         select(&policy, &workers, 20).unwrap();
         select(&policy, &workers, 30).unwrap();
@@ -851,7 +820,6 @@ mod tests {
     async fn test_adjust_boundary_2() {
         let (policy, workers) = adjusting_policy_over_three_prefill_workers();
 
-        // Send requests with char_count 20
         select(&policy, &workers, 20).unwrap();
 
         tokio::time::sleep(Duration::from_secs(4)).await;
@@ -902,11 +870,10 @@ mod tests {
             .collect()
     }
 
-    /// The first phase both boundary tests start from: six requests of sizes
-    /// 5, 10, 15, 20, 24 and 26 (a total of 100), the adjustment interval
-    /// waited out, and the boundaries at [0, 20], [21, 24], [25, MAX]: a share
-    /// of 33; the second worker stops at 24 because the one class left, 26,
-    /// is the third worker's (an open end no seen size reaches is never
+    /// The first phase both boundary tests start from: six requests of sizes 5, 10, 15, 20, 24
+    /// and 26 (a total of 100), the adjustment interval waited out, and the boundaries at
+    /// [0, 20], [21, 24], [25, MAX]: a share of 33. The second worker stops at 24 because the
+    /// one class left, 26, is the third worker's (an open end no seen size reaches is never
     /// written while a class remains).
     async fn first_phase(policy: &BucketPolicy, workers: &[Arc<dyn Worker>]) {
         select(policy, workers, 5).unwrap();
@@ -973,9 +940,8 @@ mod tests {
         )
     }
 
-    /// A removed worker leaves the bucket with its range: a request of a size
-    /// it owned goes to the neighbour that took the range over, not to no
-    /// worker because a boundary still named a departed URL.
+    /// A removed worker leaves the bucket with its range: a size it owned goes to the neighbour
+    /// that took the range over, not to no worker.
     #[test]
     fn a_removed_worker_leaves_the_boundaries_and_a_neighbour_takes_its_range() {
         let policy = boundary_only_policy();
@@ -1017,9 +983,8 @@ mod tests {
         assert_eq!(bucket.bucket_cnt, 2);
     }
 
-    /// At either end the one neighbour takes the range; the last worker
-    /// standing owns every size; an emptied bucket still selects among the
-    /// workers the caller offers; a URL the bucket never held is a no-op.
+    /// At either end the one neighbour takes the range; the last worker standing owns every size;
+    /// an emptied bucket still selects among the offered; an unknown URL is a no-op.
     #[test]
     fn removal_at_either_end_hands_the_range_to_the_one_neighbour() {
         let policy = boundary_only_policy();
@@ -1051,11 +1016,8 @@ mod tests {
         assert_eq!(select(&policy, &newcomer, 2000), Some(0));
     }
 
-    /// After a removal the next adjustment re-partitions among the workers
-    /// left: the reference load of the last rebuild is cleared, so the skip
-    /// for a per-worker load that moved by less than a factor of two (three
-    /// workers to two is a factor of one and a half) does not hold the merged
-    /// range in place.
+    /// A removal clears the reference load, so the next adjustment re-partitions the survivors even
+    /// if the per-worker load moved less than a factor of two.
     #[test]
     fn a_removal_lets_the_next_adjustment_re_partition_among_the_survivors() {
         let policy = boundary_only_policy();
@@ -1127,9 +1089,8 @@ mod tests {
         );
     }
 
-    /// A worker the bucket lists but the caller does not offer (not available
-    /// now, or already tried on a retry) gives way to an offered worker, and
-    /// the load is booked to the worker that serves the request.
+    /// A worker the bucket lists but the caller does not offer gives way to an offered one, and the
+    /// load is booked to the worker that serves.
     #[test]
     fn a_listed_worker_the_caller_does_not_offer_gives_way_to_an_offered_one() {
         let policy = boundary_only_policy();
@@ -1152,9 +1113,8 @@ mod tests {
         assert_eq!(counted.get(served.as_str()), Some(&2000));
     }
 
-    /// The imbalance test and the spill weigh the offered workers alone: a
-    /// listed worker nobody offers drains to zero and must neither trip the
-    /// spill on every request nor receive it.
+    /// The imbalance test and the spill weigh the offered workers alone: a listed worker nobody
+    /// offers must neither trip the spill on every request nor receive it.
     #[test]
     fn the_spill_weighs_the_offered_workers_alone() {
         for _ in 0..8 {
@@ -1192,11 +1152,8 @@ mod tests {
             .collect()
     }
 
-    /// A prefill worker that joins after the first split is re-listed with
-    /// the others (the registration step hands the bucket every prefill
-    /// worker again): the sizes split among all of them as the first split
-    /// did. A mid-size request reaches the second worker and a large one the
-    /// newcomer; the first worker does not take every size.
+    /// A worker that joins after the first split is re-listed and the sizes split among all as at
+    /// first: a mid-size request reaches the second worker, a large one the newcomer.
     #[test]
     fn a_prefill_worker_re_listed_after_the_first_split_takes_its_share_of_the_sizes() {
         let policy = boundary_only_policy();
@@ -1233,10 +1190,8 @@ mod tests {
         }
     }
 
-    /// A registration pass that changed nothing about the prefill workers
-    /// (a decode worker joined, say) re-lists the same URLs, in whatever
-    /// order the registry returns them: the partition and the load counters
-    /// stay as they were.
+    /// A registration pass that changed no prefill worker (a decode worker joined, say) re-lists
+    /// the same URLs in any order: the partition and the counters stay.
     #[test]
     fn re_listing_the_same_prefill_workers_keeps_the_partition_and_the_counters() {
         let policy = boundary_only_policy();
@@ -1262,13 +1217,8 @@ mod tests {
         assert_eq!(bucket.bucket_cnt, 3);
     }
 
-    /// A changed membership leaves the even split provisional: the next
-    /// adjustment rebuilds the partition from the sizes seen, as the first
-    /// adjustment does, without waiting for the per-worker load to double.
-    /// The sizes seen are 100, 200, 300, 2000, 2100 and 2200; with three
-    /// workers a third of their sum, 2300, is one worker's share, and the
-    /// second worker stops short of its share at 2100 so that the third
-    /// holds the largest size instead of an open end no size reaches.
+    /// A changed membership leaves the even split provisional: the next adjustment rebuilds it from
+    /// the sizes seen without waiting for the load to double.
     #[test]
     fn a_changed_membership_lets_the_next_adjustment_re_split_from_the_sizes_seen() {
         let url = |n: usize| format!("http://w{n}:8000");
@@ -1311,10 +1261,8 @@ mod tests {
         );
     }
 
-    /// A listed worker the caller does not offer (draining before its removal,
-    /// or already tried on a retry) hands its range to the neighbour the
-    /// removal will hand it to: the previous range's owner, the next one when
-    /// it was first. Every request of the range goes there, none at random.
+    /// A listed worker the caller does not offer hands its range to the neighbour the removal would
+    /// pick: the previous one, the next if it was first.
     #[test]
     fn an_unoffered_workers_range_goes_to_the_neighbour_the_removal_would_pick() {
         use crate::observability::logging::test_support::every_line;
@@ -1343,11 +1291,8 @@ mod tests {
         assert!(!logs.contain("randomly selecting"));
     }
 
-    /// The adjustment walks the size histogram and every bound it writes is
-    /// a size: four workers over four equally frequent sizes own one class
-    /// each, the last of them as the open end (the last worker's, as after
-    /// the first split), the first three stopping short of their share for
-    /// the workers after them. No bound is a load sum.
+    /// Every bound the adjustment writes is a size, not a load sum: four workers over four equally
+    /// frequent sizes own one class each, the last the open end.
     #[test]
     fn an_adjusted_partitions_bounds_are_sizes_and_each_worker_owns_one_class() {
         let url = |n: usize| format!("http://w{n}:8000");
@@ -1371,12 +1316,8 @@ mod tests {
         );
     }
 
-    /// Fewer classes than workers: the workers that find the classes used
-    /// up own no range until the next adjustment, the partition stays
-    /// contiguous around them (the last worker's open end follows the last
-    /// class), and the size-domain check accepts it. Four workers over the
-    /// sizes 101 and 2001: the first two own one class each, the third
-    /// nothing, the fourth the open end.
+    /// Four workers over the sizes 101 and 2001: one class each for the first two, none for the
+    /// third, the open end for the fourth; the partition stays contiguous.
     #[test]
     fn a_worker_that_finds_the_classes_used_up_owns_no_range_and_the_partition_stays_contiguous() {
         let url = |n: usize| format!("http://w{n}:8000");
@@ -1399,10 +1340,8 @@ mod tests {
         );
     }
 
-    /// A size class goes whole to one worker: the worker after it starts at
-    /// the next size, its range is never widened by a load share. Three
-    /// workers over the sizes 33, 34 and 34 (a share of 33) own [0, 33],
-    /// [34, 34] and the open end.
+    /// A size class goes whole to one worker, and the next starts at the next size: sizes 33, 34,
+    /// 34 (a share of 33) give [0, 33], [34, 34] and the open end.
     #[test]
     fn a_size_class_that_crosses_the_share_goes_whole_to_one_worker() {
         let url = |n: usize| format!("http://w{n}:8000");

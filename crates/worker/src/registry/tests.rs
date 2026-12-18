@@ -8,7 +8,7 @@ use super::*;
 use crate::test_support::WorkerRegistry;
 use crate::{
     health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
-    identity::basic::WorkerLoadGuard,
+    identity::basic::{BasicWorker, WorkerLoadGuard},
     metrics::{series as worker_series, series::WorkerSeriesRecorder},
     model_card::ModelCard,
     registry::event::WorkerConnected,
@@ -2075,7 +2075,7 @@ fn test_promotion_back_to_ready_closes_the_circuit_breaker() {
     assert!(registry
         .transition_status_if_revision(&worker_id, revision, WorkerStatus::NotReady)
         .is_some());
-    for _ in 0..8 {
+    for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
         worker.record_circuit_breaker_outcome(false);
     }
     assert!(!worker.circuit_breaker_can_execute());
@@ -2572,7 +2572,7 @@ fn test_replace_preserves_runtime_state_and_circuit_breaker() {
     first.increment_processed();
     let load_guard = WorkerLoadGuard::with_key(first.clone(), Some("sticky-key"));
 
-    for _ in 0..5 {
+    for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
         first.record_outcome(503);
     }
     assert_eq!(first.circuit_breaker_state(), CircuitState::Open);
@@ -5054,4 +5054,281 @@ fn mesh_import_skips_https_inference_pool_workers_and_keeps_http_or_manual_https
         serde_json::to_vec(&manual_https).unwrap(),
     ));
     assert!(registry.get_by_url("https://10.0.0.12:8443").is_some());
+}
+
+/// Mesh-imported workers take the shared default circuit breaker (10 / 3 / 60 s / 120 s),
+/// matching locally built workers on stock gateway settings for both bare and spec imports.
+#[test]
+fn mesh_imported_worker_uses_shared_default_circuit_breaker() {
+    use crate::worker::WorkerSpec;
+
+    let registry = WorkerRegistry::new();
+    let expected = CircuitBreakerConfig {
+        failure_threshold: 10,
+        success_threshold: 3,
+        timeout_duration: std::time::Duration::from_secs(60),
+        window_duration: std::time::Duration::from_secs(120),
+    };
+    let spec = WorkerSpec::new("http://remote-spec:8080");
+    let spec_bytes = serde_json::to_vec(&spec).expect("spec encodes");
+
+    registry.on_remote_worker_state(&remote_state(
+        "peer-bare",
+        "http://remote-bare:8080",
+        true,
+        vec![],
+    ));
+    registry.on_remote_worker_state(&remote_state(
+        "peer-spec",
+        "http://remote-spec:8080",
+        true,
+        spec_bytes,
+    ));
+
+    let local = BasicWorkerBuilder::new("http://local:8080").build();
+    assert_eq!(local.circuit_breaker_config(), expected);
+
+    for url in ["http://remote-bare:8080", "http://remote-spec:8080"] {
+        let imported = registry.get_by_url(url).expect("imported worker");
+        let basic = imported
+            .as_any()
+            .downcast_ref::<BasicWorker>()
+            .expect("BasicWorker");
+        assert_eq!(
+            basic.circuit_breaker_config(),
+            local.circuit_breaker_config(),
+            "{url}"
+        );
+        assert_eq!(basic.circuit_breaker_config(), expected, "{url}");
+    }
+}
+
+fn count_worker_id_eqs<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let before = WORKER_ID_EQ_CALLS.with(std::cell::Cell::get);
+    let out = f();
+    let after = WORKER_ID_EQ_CALLS.with(std::cell::Cell::get);
+    (out, after - before)
+}
+
+#[test]
+fn worker_id_index_insert_and_remove_are_o1_with_fixed_ids() {
+    for fleet_size in [8usize, 64, 512] {
+        let mut index = WorkerIdIndex::default();
+        let mut ids = Vec::with_capacity(fleet_size);
+        for i in 0..fleet_size {
+            let id = WorkerId::from_string(format!("worker-{i}"));
+            index.insert(id.clone());
+            ids.push(id);
+        }
+
+        let extra = WorkerId::from_string(format!("worker-extra-{fleet_size}"));
+        let ((), insert_eqs) = count_worker_id_eqs(|| index.insert(extra.clone()));
+        assert_eq!(index.len(), fleet_size + 1);
+
+        let ((), dup_eqs) = count_worker_id_eqs(|| index.insert(extra.clone()));
+        assert_eq!(index.len(), fleet_size + 1);
+        assert!(
+            dup_eqs > 0,
+            "WorkerId::eq is not counting comparisons; bounds below would pass vacuously"
+        );
+
+        let mid_idx = fleet_size / 2;
+        let back_idx = fleet_size * 3 / 4;
+        let (removed_mid, remove_mid_eqs) = count_worker_id_eqs(|| index.remove(&ids[mid_idx]));
+        assert!(removed_mid);
+        let (removed_back, remove_back_eqs) = count_worker_id_eqs(|| index.remove(&ids[back_idx]));
+        assert!(removed_back);
+        assert!(index.remove(&extra));
+        assert!(!index.remove(&extra));
+        assert_eq!(index.len(), fleet_size - 2);
+
+        assert!(
+            insert_eqs <= 4 && dup_eqs <= 4,
+            "inserting into a {fleet_size}-worker index compared {insert_eqs}/{dup_eqs} worker ids"
+        );
+        assert!(
+            remove_mid_eqs > 0 && remove_back_eqs > 0,
+            "WorkerId::eq is not counting comparisons; bounds below would pass vacuously"
+        );
+        assert!(
+            remove_mid_eqs <= 8 && remove_back_eqs <= 8,
+            "removing interior entries from a {fleet_size}-worker index compared {remove_mid_eqs}/{remove_back_eqs} worker ids"
+        );
+    }
+}
+
+#[test]
+fn removing_or_retyping_a_worker_does_not_scan_type_or_connection_indexes() {
+    let mut leave_512 = 0;
+    let mut retype_512 = 0;
+
+    for fleet_size in [8usize, 64, 512] {
+        let registry = WorkerRegistry::new();
+        let mut ids = Vec::with_capacity(fleet_size);
+        for index in 0..fleet_size {
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(format!("http://127.0.0.1:{}", 10_000 + index))
+                    .worker_type(WorkerType::Regular)
+                    .model(ModelCard::new(format!("model-{index}")))
+                    .build(),
+            );
+            ids.push(registry.register(worker).expect("worker registers"));
+        }
+
+        let retype_idx = fleet_size / 2;
+        let remove_idx = fleet_size * 3 / 4;
+
+        let retyped: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(format!("http://127.0.0.1:{}", 10_000 + retype_idx))
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new(format!("model-{retype_idx}")))
+                .build(),
+        );
+        let (replaced, retype_eqs) = registry.batch_membership(2, || {
+            count_worker_id_eqs(|| registry.replace(&ids[retype_idx], retyped))
+        });
+        assert!(replaced);
+
+        let (removed, leave_eqs) = registry.batch_membership(2, || {
+            count_worker_id_eqs(|| registry.remove(&ids[remove_idx]))
+        });
+        assert!(removed.is_some());
+
+        if fleet_size == 512 {
+            leave_512 = leave_eqs;
+            retype_512 = retype_eqs;
+        }
+    }
+
+    assert!(
+        leave_512 > 0 && retype_512 > 0,
+        "WorkerId::eq is not counting comparisons; the bounds below would pass vacuously"
+    );
+    assert!(
+        leave_512 <= 64,
+        "leaving a 512-worker fleet compared {leave_512} worker ids (linear scan)"
+    );
+    assert!(
+        retype_512 <= 64,
+        "retyping a worker in a 512-worker fleet compared {retype_512} worker ids (linear scan)"
+    );
+}
+
+#[test]
+fn worker_id_index_swap_remove_updates_moved_entry_and_handles_retype() {
+    let registry = WorkerRegistry::new();
+    let mut ids = Vec::new();
+    for index in 0..3 {
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(format!("http://127.0.0.1:{}", 11_000 + index))
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new("m"))
+                .build(),
+        );
+        ids.push(registry.register(worker).expect("worker registers"));
+    }
+
+    // Removing slot 0 swap-removes slot 2 into slot 0; removing slot 2 next
+    // must still find it via its updated position.
+    assert!(registry.remove(&ids[0]).is_some());
+    assert_eq!(registry.get_by_type(WorkerType::Regular).len(), 2);
+    assert_eq!(registry.get_by_connection(ConnectionMode::Http).len(), 2);
+    assert_eq!(
+        registry
+            .type_workers
+            .get(&WorkerType::Regular)
+            .expect("regular bucket")
+            .ids,
+        vec![ids[2].clone(), ids[1].clone()]
+    );
+    assert_eq!(
+        registry
+            .connection_workers
+            .get(&ConnectionMode::Http)
+            .expect("http bucket")
+            .ids,
+        vec![ids[2].clone(), ids[1].clone()]
+    );
+
+    assert!(registry.remove(&ids[2]).is_some());
+    assert_eq!(registry.get_by_type(WorkerType::Regular).len(), 1);
+    assert_eq!(registry.get_by_connection(ConnectionMode::Http).len(), 1);
+    assert_eq!(
+        registry
+            .type_workers
+            .get(&WorkerType::Regular)
+            .expect("regular bucket")
+            .ids,
+        vec![ids[1].clone()]
+    );
+    assert_eq!(
+        registry
+            .connection_workers
+            .get(&ConnectionMode::Http)
+            .expect("http bucket")
+            .ids,
+        vec![ids[1].clone()]
+    );
+    assert_eq!(registry.get_worker_distribution(), (1, 0));
+
+    // Replacing the remaining worker moves it between both type and connection indexes.
+    let retyped: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://127.0.0.1:11001")
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .build(),
+    );
+    assert!(registry.replace(&ids[1], retyped));
+    assert_eq!(registry.get_by_type(WorkerType::Regular).len(), 0);
+    assert_eq!(registry.get_by_type(WorkerType::Prefill).len(), 1);
+    assert_eq!(registry.get_by_connection(ConnectionMode::Http).len(), 0);
+    assert_eq!(registry.get_by_connection(ConnectionMode::Grpc).len(), 1);
+    assert!(registry
+        .type_workers
+        .get(&WorkerType::Regular)
+        .expect("regular bucket")
+        .ids
+        .is_empty());
+    assert_eq!(
+        registry
+            .type_workers
+            .get(&WorkerType::Prefill)
+            .expect("prefill bucket")
+            .ids,
+        vec![ids[1].clone()]
+    );
+    assert!(registry
+        .connection_workers
+        .get(&ConnectionMode::Http)
+        .expect("http bucket")
+        .ids
+        .is_empty());
+    assert_eq!(
+        registry
+            .connection_workers
+            .get(&ConnectionMode::Grpc)
+            .expect("grpc bucket")
+            .ids,
+        vec![ids[1].clone()]
+    );
+    assert_eq!(registry.get_worker_distribution(), (0, 1));
+
+    assert!(registry.remove(&ids[1]).is_some());
+    assert_eq!(registry.get_by_type(WorkerType::Prefill).len(), 0);
+    assert_eq!(registry.get_by_connection(ConnectionMode::Grpc).len(), 0);
+    assert!(registry
+        .type_workers
+        .get(&WorkerType::Prefill)
+        .expect("prefill bucket")
+        .ids
+        .is_empty());
+    assert!(registry
+        .connection_workers
+        .get(&ConnectionMode::Grpc)
+        .expect("grpc bucket")
+        .ids
+        .is_empty());
+    assert_eq!(registry.get_worker_distribution(), (0, 0));
 }
