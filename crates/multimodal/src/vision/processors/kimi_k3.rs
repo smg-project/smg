@@ -381,8 +381,7 @@ mod tests {
             .extra
             .insert("transparent_bg_config".to_string(), Value::Null);
 
-        let p = KimiK3Processor::new();
-        assert_eq!(p.resolved_transparent_bg(&config), None);
+        assert_eq!(KimiK3Processor::resolved_transparent_bg(&config), None);
 
         let image = DynamicImage::from(RgbaImage::from_pixel(56, 56, Rgba([0, 0, 0, 0])));
         let result = KimiK3Processor::from_preprocessor_config(&config)
