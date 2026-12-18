@@ -64,7 +64,7 @@ impl ReleaseTokenizerStep {
         for worker in removed {
             for model_id in WorkerRegistry::policy_model_ids(worker) {
                 if !asked.insert(model_id.clone())
-                    || app_context.worker_registry.contains_model(&model_id)
+                    || app_context.worker_registry.model_has_workers(&model_id)
                 {
                     continue;
                 }
@@ -97,7 +97,7 @@ impl ReleaseTokenizerStep {
         else {
             return false;
         };
-        if app_context.worker_registry.contains_model(model_id) {
+        if app_context.worker_registry.model_has_workers(model_id) {
             #[expect(
                 clippy::disallowed_methods,
                 reason = "a put-back of a tokenizer a racing registration still needs; nothing waits for it at shutdown, and one cut short is redone by the next start's registration"
@@ -153,7 +153,7 @@ impl ReleaseTokenizerStep {
     /// in `worker_loaded_tokenizers` before publishing the name. This puts the ownership
     /// record in place before [`Self::release`] can remove the published entry.
     pub(crate) fn release_if_unserved(app_context: &Arc<AppContext>, model_id: &str) {
-        if app_context.worker_registry.contains_model(model_id) {
+        if app_context.worker_registry.model_has_workers(model_id) {
             return;
         }
         let Some(entry) = app_context.tokenizer_registry.get_by_name(model_id) else {

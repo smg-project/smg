@@ -5,8 +5,9 @@
 use std::sync::Arc;
 
 use smg_worker::{
-    identity::basic::Worker,
+    identity::basic::{ConnectionMode, Worker},
     registry::{event::WorkerEvent, worker_model_ids, WorkerId, WorkerOrigin},
+    worker::WorkerStatus,
 };
 use tokio::sync::broadcast::error::RecvError;
 
@@ -47,7 +48,7 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                 _ if !manages_tokenizers => {}
                 None => {
                     for (worker_id, worker) in context.worker_registry.get_all_with_ids() {
-                        load_tokenizer_of_import(&context, &worker_id, &worker).await;
+                        load_tokenizer_of_import(&context, &worker_id, &worker, false).await;
                     }
                     // A removal that had no reader left its model's tokenizer.
                     for entry in context.tokenizer_registry.list() {
@@ -55,14 +56,14 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                     }
                 }
                 Some(WorkerEvent::Registered { worker_id, worker }) => {
-                    load_tokenizer_of_import(&context, &worker_id, &worker).await;
+                    load_tokenizer_of_import(&context, &worker_id, &worker, false).await;
                 }
                 Some(WorkerEvent::Replaced {
                     worker_id,
                     old,
                     new,
                 }) => {
-                    load_tokenizer_of_import(&context, &worker_id, &new).await;
+                    load_tokenizer_of_import(&context, &worker_id, &new, false).await;
                     for model_id in WorkerRegistry::policy_model_ids(&old) {
                         ReleaseTokenizerStep::release_if_unserved(&context, &model_id);
                     }
@@ -73,6 +74,16 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                     for model_id in WorkerRegistry::policy_model_ids(&worker) {
                         ReleaseTokenizerStep::release_if_unserved(&context, &model_id);
                     }
+                }
+                Some(WorkerEvent::StatusChanged {
+                    worker_id,
+                    worker,
+                    old_status,
+                    new_status,
+                }) if !matches!(old_status, WorkerStatus::Ready | WorkerStatus::Pending)
+                    && matches!(new_status, WorkerStatus::Ready | WorkerStatus::Pending) =>
+                {
+                    load_tokenizer_of_import(&context, &worker_id, &worker, true).await;
                 }
                 Some(WorkerEvent::StatusChanged { .. }) => {}
             }
@@ -101,10 +112,14 @@ async fn load_tokenizer_of_import(
     context: &AppContext,
     worker_id: &WorkerId,
     worker: &Arc<dyn Worker>,
+    only_missing_worker_failures: bool,
 ) {
-    if !worker.connection_mode().uses_grpc_pipeline()
-        || !registered_by_no_workflow(context, worker_id)
-    {
+    let eligible_mode = if only_missing_worker_failures {
+        *worker.connection_mode() == ConnectionMode::Grpc
+    } else {
+        worker.connection_mode().uses_grpc_pipeline()
+    };
+    if !eligible_mode || !registered_by_no_workflow(context, worker_id) {
         return;
     }
     let Some(job_queue) = context.worker_job_queue.get() else {
@@ -113,6 +128,14 @@ async fn load_tokenizer_of_import(
     let spec = &worker.metadata().spec;
     for model_id in worker_model_ids(worker) {
         if context.tokenizer_registry.contains(&model_id) {
+            continue;
+        }
+        if only_missing_worker_failures
+            && !context
+                .tokenizer_load_failures
+                .get(&model_id)
+                .is_some_and(|failure| failure.lacked_eligible_worker())
+        {
             continue;
         }
         // The card's template is a path on the owner's node: it is the model's own

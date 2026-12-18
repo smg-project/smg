@@ -520,8 +520,9 @@ impl ProbeState {
         };
 
         // A worker reports healthy (engine SERVING) as soon as its process is
-        // up, but the gateway autoloads each gRPC-pipeline worker's tokenizer
-        // asynchronously afterward (`SubmitTokenizerJobStep`,
+        // up, but the gateway autoloads the tokenizer of each model the worker
+        // advertises asynchronously afterward (`SubmitTokenizerJobStep`, or
+        // `load_tokenizer_of_import` for a mesh or controller import;
         // fire-and-forget). Until that lands, generation requests are answered
         // 503 `tokenizer_not_ready` (503 `tokenizer_load_failed` once a load
         // was skipped or failed for good, or the tokenizer was removed), so

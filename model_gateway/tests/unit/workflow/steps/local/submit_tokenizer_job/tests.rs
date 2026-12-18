@@ -357,3 +357,151 @@ async fn a_multi_model_grpc_worker_loads_gates_readiness_and_releases_every_adve
     let (served, ()) = tokio::join!(serve, followed);
     served.expect("controller stops");
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn imported_not_ready_worker_retries_missing_secondary_tokenizer_on_ready() {
+    use std::{sync::Arc, time::Duration};
+
+    use llm_tokenizer::{mock::MockTokenizer, traits::Tokenizer};
+    use openai_protocol::{model_card::ModelCard, worker::WorkerSpec};
+    use smg_worker::{
+        identity::basic::ConnectionMode,
+        registry::{RemoteWorkerState, WorkerRegistry},
+        test_support::RefusedAddress,
+        worker::WorkerStatus,
+    };
+
+    use crate::{
+        app_context::testing::app_context_for_tests,
+        config::RouterConfig,
+        workflow::{
+            note_tokenizer_removed, tokenizer_registration::test_support::tokenizer_dir,
+            worker_events::spawn_worker_event_reactions, JobQueue, JobQueueConfig,
+            TokenizerLoadFailure, WorkflowEngines,
+        },
+    };
+
+    let app = app_context_for_tests(RouterConfig::default(), Arc::new(WorkerRegistry::new()));
+    app.worker_job_queue
+        .set(JobQueue::new(
+            JobQueueConfig::default(),
+            Arc::downgrade(&app),
+        ))
+        .ok();
+    app.workflow_engines
+        .set(WorkflowEngines::new(&app.router_config))
+        .ok();
+    spawn_worker_event_reactions(&app);
+    tokio::task::yield_now().await;
+
+    // Primary model "a" is already loaded.
+    app.tokenizer_registry
+        .load("tok-a", "a", "mock", || async {
+            Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>)
+        })
+        .await
+        .expect("preload primary a");
+
+    // Source directory is absent while the imported worker is NotReady, so the initial
+    // autoload falls back to GetTokenizer and exhausts retries with no eligible worker.
+    let parent = tempfile::tempdir().expect("tempdir");
+    let late_dir = parent.path().join("tok");
+    let late_path = late_dir.to_str().expect("utf-8").to_owned();
+
+    let refused = RefusedAddress::reserve();
+    let url = format!("grpc://{}", refused.addr());
+    let mut spec = WorkerSpec::new(&url);
+    spec.connection_mode = ConnectionMode::Grpc;
+    spec.models = vec![
+        ModelCard::new("a"),
+        ModelCard::new("b"),
+        ModelCard::new("c"),
+        ModelCard::new("d"),
+    ]
+    .into();
+    spec.labels.insert("model_path".to_owned(), late_path);
+    let spec_bytes = serde_json::to_vec(&spec).expect("encode spec");
+
+    let not_ready = RemoteWorkerState {
+        worker_id: "mesh-multi-1".to_owned(),
+        model_id: "a".to_owned(),
+        url: url.clone(),
+        health: false,
+        version: 1,
+        spec: spec_bytes.clone(),
+    };
+    app.worker_registry.on_remote_worker_state(&not_ready);
+    let id = app.worker_registry.get_id_by_url(&url).expect("imported");
+    assert_eq!(
+        app.worker_registry.get(&id).expect("worker").status(),
+        WorkerStatus::NotReady
+    );
+
+    // Wait for all three secondary models to exhaust retries while NotReady.
+    let failed = tokio::time::timeout(Duration::from_secs(15), async {
+        while app.tokenizer_load_failures.get("b").is_none()
+            || app.tokenizer_load_failures.get("c").is_none()
+            || app.tokenizer_load_failures.get("d").is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert!(
+        failed.is_ok(),
+        "secondary models must exhaust retries while imported worker is NotReady"
+    );
+
+    // Mark c as operator-removed and d as a non-eligible-worker failure; neither may retry.
+    note_tokenizer_removed(&app.tokenizer_load_failures, &app.worker_registry, "c");
+    app.tokenizer_load_failures.record(
+        "d",
+        TokenizerLoadFailure::Failed("bundle extraction/load failed: corrupt".to_owned()),
+    );
+
+    // Make the tokenizer source available and promote the imported worker NotReady -> Ready.
+    let valid = tokenizer_dir();
+    std::fs::create_dir_all(&late_dir).expect("create late_dir");
+    std::fs::copy(
+        valid.path().join("tokenizer.json"),
+        late_dir.join("tokenizer.json"),
+    )
+    .expect("copy tokenizer.json");
+
+    let ready = RemoteWorkerState {
+        health: true,
+        ..not_ready
+    };
+    app.worker_registry.on_remote_worker_state(&ready);
+    assert_eq!(
+        app.worker_registry.get(&id).expect("worker").status(),
+        WorkerStatus::Ready
+    );
+
+    let loaded = tokio::time::timeout(Duration::from_secs(5), async {
+        while !app.tokenizer_registry.contains("b") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        loaded.is_ok(),
+        "secondary model b must retry and load when its imported worker promotes to Ready"
+    );
+
+    // Give the event loop a moment to ensure c and d were not retried.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !app.tokenizer_registry.contains("c"),
+        "operator-removed tokenizer c must not be reloaded on worker promotion"
+    );
+    assert_eq!(
+        app.tokenizer_load_failures.get("c"),
+        Some(TokenizerLoadFailure::Removed)
+    );
+    assert!(
+        !app.tokenizer_registry.contains("d"),
+        "unrelated tokenizer load failure d must not be retried on worker promotion"
+    );
+}

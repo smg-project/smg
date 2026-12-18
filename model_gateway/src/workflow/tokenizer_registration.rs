@@ -86,6 +86,8 @@ pub enum TokenizerLoadFailure {
     Removed,
 }
 
+const NO_ELIGIBLE_WORKER_ERR: &str = "No ready or pending gRPC worker available to fetch tokenizer";
+
 impl TokenizerLoadFailure {
     /// Expose only the failure class in responses. Paths and error text belong in the gateway log.
     pub fn reason(&self) -> &'static str {
@@ -96,6 +98,10 @@ impl TokenizerLoadFailure {
             Self::Failed(_) => "the load failed; see the gateway log",
             Self::Removed => "the tokenizer was removed; register one again",
         }
+    }
+
+    pub(crate) fn lacked_eligible_worker(&self) -> bool {
+        matches!(self, Self::Failed(error) if error.contains(NO_ELIGIBLE_WORKER_ERR))
     }
 }
 
@@ -513,6 +519,13 @@ fn try_load_multimodal_config(tokenizer_dir: &std::path::Path) -> Option<Multimo
     ))
 }
 
+pub(crate) fn has_eligible_tokenizer_worker(registry: &WorkerRegistry, model_id: &str) -> bool {
+    registry.get_by_model(model_id).iter().any(|worker| {
+        *worker.connection_mode() == ConnectionMode::Grpc
+            && matches!(worker.status(), WorkerStatus::Ready | WorkerStatus::Pending)
+    })
+}
+
 /// Lists the model's ready gRPC workers, then its pending ones. A newly
 /// registered worker can serve its tokenizer before health checks promote it.
 fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn Worker>> {
@@ -541,9 +554,7 @@ async fn fetch_tokenizer_from_worker(
     let workers = tokenizer_workers(&app_context.worker_registry, model_id);
 
     if workers.is_empty() {
-        return Err(format!(
-            "No ready or pending gRPC worker available to fetch tokenizer for model '{model_id}'"
-        ));
+        return Err(format!("{NO_ELIGIBLE_WORKER_ERR} for model '{model_id}'"));
     }
 
     // A failed job retains its error. Keep just the first failure to bound its size.
