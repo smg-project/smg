@@ -41,6 +41,7 @@ from smg_grpc_proto.generated import common_pb2
 
 from smg_grpc_servicer.engine_status import abort_for_constraint_failure
 from smg_grpc_servicer.health_probe import await_probe
+from smg_grpc_servicer.load_record import stream_load_records
 from smg_grpc_servicer.redact import redact_secrets
 from smg_grpc_servicer.sglang.compat import (
     get_disaggregation_types,
@@ -55,7 +56,7 @@ from smg_grpc_servicer.sglang.hidden_states import (
     refuse_hidden_states_above_server_mode,
     refuse_hidden_states_on_this_servicer,
 )
-from smg_grpc_servicer.sglang.kv_events import subscribe_kv_events
+from smg_grpc_servicer.sglang.kv_events import dp_rank_count, subscribe_kv_events
 from smg_grpc_servicer.sglang.loads import (
     convert_loads_to_protobuf,
     effective_running_window,
@@ -1102,7 +1103,16 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         context: grpc.aio.ServicerContext,
     ) -> AsyncIterator[common_pb2.KvEventBatch]:
         """Relay the scheduler's ZMQ KV cache events, every DP rank's publisher,
-        as one gRPC stream (see ``smg_grpc_servicer.kv_relay``)."""
+        as one gRPC stream (see ``smg_grpc_servicer.kv_relay``), or stream load
+        records alone when ``request.loads_only`` is set."""
+        if request.loads_only:
+            async for batch in stream_load_records(
+                self._load_record,
+                context,
+                ranks=range(dp_rank_count(resolved_server_args(self.server_args))),
+            ):
+                yield batch
+            return
         if self._kv_events_config is None:
             await context.abort(
                 grpc.StatusCode.UNIMPLEMENTED,
@@ -1117,6 +1127,7 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
             request.start_sequence_number,
             context,
             load_source=self._load_record,
+            load_records_before_first_batch=request.load_records_before_first_batch,
         ):
             yield batch
 

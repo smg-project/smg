@@ -442,3 +442,70 @@ def test_the_poll_timeout_without_a_recorder_is_the_receive_timeout():
     recorder = load_record.LoadRecorder.optional(lambda rank: None, load_tick=0.1)
     assert load_record.poll_timeout_for(recorder, 1.0) == pytest.approx(0.1)
     assert load_record.poll_timeout_for(recorder, 0.05) == pytest.approx(0.05)
+
+
+def test_records_before_first_batch_emits_sequence_zero_load_only_heartbeats():
+    source, clock = Source(), Clock()
+    recorder = load_record.LoadRecorder(
+        source,
+        load_tick=0.1,
+        heartbeat_interval=1.0,
+        heartbeat_backoff=5.0,
+        records_before_first_batch=True,
+        ranks=(0, 1),
+        clock=clock,
+    )
+    first = recorder.heartbeats()
+    assert [(b.dp_rank, b.sequence_number, b.events) for b in first] == [
+        (0, 0, []),
+        (1, 0, []),
+    ]
+    assert [b.load.sample for b in first] == [1, 2]
+    assert all(b.load.load_only and b.load.cache_hit_rate == 0.5 for b in first)
+    clock.now += 0.5
+    assert recorder.heartbeats() == []
+    clock.now += 0.5
+    beats = recorder.heartbeats()
+    assert [(b.dp_rank, b.sequence_number) for b in beats] == [(0, 0), (1, 0)]
+    # Once rank 0 receives a real batch, rank 0 repeats that sequence while rank 1 stays at 0.
+    recorder.stamp(_batch(5, rank=0))
+    clock.now += 1.0
+    after = recorder.heartbeats()
+    assert [(b.dp_rank, b.sequence_number) for b in after] == [(0, 5), (1, 0)]
+
+
+@pytest.mark.asyncio
+async def test_stream_load_records_streams_load_only_batches_with_no_events():
+    source = Source()
+    metadata_sent = []
+    delivered = 0
+
+    class Context:
+        def cancelled(self):
+            return delivered >= 4
+
+        async def send_initial_metadata(self, metadata):
+            metadata_sent.append(metadata)
+
+    batches = []
+    async for batch in load_record.stream_load_records(
+        source,
+        Context(),
+        ranks=(0, 1),
+        load_tick=0.01,
+        heartbeat_interval=0.05,
+        heartbeat_backoff=0.2,
+    ):
+        delivered += 1
+        batches.append(batch)
+        if delivered == 2:
+            source.record.running_requests = 4
+
+    assert metadata_sent == [()]
+    assert [(b.dp_rank, b.sequence_number, list(b.events)) for b in batches[:2]] == [
+        (0, 0, []),
+        (1, 0, []),
+    ]
+    assert all(b.load.load_only and b.load.cache_hit_rate == 0.5 for b in batches)
+    assert [b.load.sample for b in batches] == [1, 2, 3, 4]
+    assert [b.load.running_requests for b in batches[2:]] == [4, 4]
