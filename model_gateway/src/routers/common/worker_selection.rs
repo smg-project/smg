@@ -228,7 +228,7 @@ impl<'a> WorkerSelector<'a> {
             .cloned()
             .collect();
         let candidates = match &req.router {
-            Some(router) => filter_by_router(workers, router),
+            Some(router) => filter_by_router(workers, router, req.model_id),
             None => workers,
         };
         candidates
@@ -275,7 +275,7 @@ impl<'a> WorkerSelector<'a> {
             .cloned()
             .collect();
         let candidates = match &req.router {
-            Some(router) => filter_by_router(workers, router),
+            Some(router) => filter_by_router(workers, router, req.model_id),
             None => workers,
         };
         candidates.iter().any(|w| {
@@ -328,11 +328,11 @@ impl<'a> WorkerSelector<'a> {
     }
 }
 
-/// In multi-provider setups, keep only the workers `router` takes. In
-/// single-provider (or no-provider) setups, return all workers unchanged.
+/// Keep workers supporting `model_id`, scoped to `router` in multi-provider setups.
 fn filter_by_router(
-    workers: Vec<Arc<dyn Worker>>,
+    mut workers: Vec<Arc<dyn Worker>>,
     router: &ExternalRouterSpec,
+    model_id: &str,
 ) -> Vec<Arc<dyn Worker>> {
     let mut first_provider: Option<Option<ProviderType>> = None;
     let has_multiple_providers = workers.iter().any(|w| {
@@ -345,11 +345,14 @@ fn filter_by_router(
             Some(ref first) => *first != provider,
         }
     });
+    workers.retain(|w| w.supports_model(model_id));
 
-    if has_multiple_providers {
+    let first = first_provider.as_ref().and_then(Option::as_ref);
+    let differs = |w: &Arc<dyn Worker>| w.provider_for_model(model_id) != first;
+    if has_multiple_providers || workers.iter().any(differs) {
         workers
             .into_iter()
-            .filter(|w| router.takes(w.default_provider()))
+            .filter(|w| router.takes(w.provider_for_model(model_id)))
             .collect()
     } else {
         workers
@@ -1192,5 +1195,153 @@ mod tests {
         );
         assert_eq!(openai_seen.lock().expect("openai lock").len(), 1);
         assert_eq!(anthropic_seen.lock().expect("anthropic lock").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn filter_by_router_uses_effective_per_model_provider_for_selection_and_availability() {
+        use axum::http::StatusCode;
+        use smg_worker::{
+            health::circuit_breaker::CircuitBreakerConfig, test_support::RefusedAddress,
+        };
+
+        let refused = RefusedAddress::reserve();
+        let build = |spec: serde_json::Value| -> Arc<dyn Worker> {
+            let spec: WorkerSpec = serde_json::from_value(spec).expect("worker spec");
+            Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .circuit_breaker_config(CircuitBreakerConfig {
+                        failure_threshold: 1,
+                        ..Default::default()
+                    })
+                    .health_config(no_health_check())
+                    .build(),
+            )
+        };
+
+        // 1. Generic-URL proxy with an Anthropic card alongside an OpenAI worker.
+        let generic_ant_url = format!("{}/litellm", refused.http_url());
+        let openai_url = format!("{}/openai", refused.http_url());
+        let registry = WorkerRegistry::new();
+        registry
+            .register(build(serde_json::json!({
+                "url": generic_ant_url,
+                "runtime_type": "external",
+                "models": [{"id": "proxied-ant", "provider": "anthropic"}],
+            })))
+            .unwrap();
+        registry
+            .register(build(serde_json::json!({
+                "url": openai_url,
+                "runtime_type": "external",
+                "provider": "openai",
+                "models": [{"id": "gpt-4o"}],
+            })))
+            .unwrap();
+
+        let selector = WorkerSelector::new(&registry);
+        let picked = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "proxied-ant",
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .expect("Anthropic router selects generic proxy via its card provider");
+        assert_eq!(picked.url(), generic_ant_url);
+
+        let wrong_router = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "proxied-ant",
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await
+            .expect_err("OpenAI router rejects an Anthropic-tagged card");
+        assert_eq!(wrong_router.status(), StatusCode::NOT_FOUND);
+
+        // 2. Per-card OpenAI override on an Anthropic-default worker: selection and 503 availability.
+        let override_ant_url = format!("{}/anthropic", refused.http_url());
+        let override_worker = build(serde_json::json!({
+            "url": override_ant_url,
+            "runtime_type": "external",
+            "provider": "anthropic",
+            "models": [
+                {"id": "claude-3"},
+                {"id": "override-gpt", "provider": "openai"},
+            ],
+        }));
+        registry.register(Arc::clone(&override_worker)).unwrap();
+
+        let picked_override = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "override-gpt",
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await
+            .expect("OpenAI router selects per-card override on Anthropic worker");
+        assert_eq!(picked_override.url(), override_ant_url);
+
+        let override_wrong_router = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "override-gpt",
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .expect_err("Anthropic router rejects per-card OpenAI override");
+        assert_eq!(override_wrong_router.status(), StatusCode::NOT_FOUND);
+
+        override_worker.record_outcome(500);
+        let unavailable = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "override-gpt",
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await
+            .expect_err("tripped breaker reports unavailable, not missing");
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // 3. Two generic-URL proxies (both default_provider None) with overlapping model ID.
+        let overlap_registry = WorkerRegistry::new();
+        let proxy_ant_url = format!("{}/proxy-ant", refused.http_url());
+        let proxy_openai_url = format!("{}/proxy-openai", refused.http_url());
+        let proxy_ant = build(serde_json::json!({
+            "url": proxy_ant_url,
+            "runtime_type": "external",
+            "models": [{"id": "shared-id", "provider": "anthropic"}],
+        }));
+        let proxy_openai = build(serde_json::json!({
+            "url": proxy_openai_url,
+            "runtime_type": "external",
+            "models": [{"id": "shared-id", "provider": "openai"}],
+        }));
+        for _ in 0..4 {
+            proxy_ant.increment_load();
+        }
+        overlap_registry.register(proxy_ant).unwrap();
+        overlap_registry.register(proxy_openai).unwrap();
+
+        let overlap_selector = WorkerSelector::new(&overlap_registry);
+        let picked_ant = overlap_selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "shared-id",
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .expect("Anthropic router picks anthropic-card proxy over lower-load openai proxy");
+        assert_eq!(picked_ant.url(), proxy_ant_url);
+
+        let picked_openai = overlap_selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "shared-id",
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await
+            .expect("OpenAI router picks openai-card proxy");
+        assert_eq!(picked_openai.url(), proxy_openai_url);
     }
 }

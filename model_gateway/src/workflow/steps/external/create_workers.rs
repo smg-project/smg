@@ -3,7 +3,10 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
+use openai_protocol::{
+    model_card::ModelCard,
+    worker::{HealthCheckConfig, ProviderType, WorkerSpec},
+};
 use smg_worker::{
     connection::{engine::EngineConnector, http_client::LazyHttpClient},
     health::{
@@ -20,7 +23,7 @@ use tracing::{debug, info};
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use crate::{
-    routers::grpc::backend_client::BasicWorkerBuilder,
+    routers::{grpc::backend_client::BasicWorkerBuilder, provider_support},
     workflow::data::{require_app_context, WorkerWorkflowData},
 };
 
@@ -38,9 +41,10 @@ fn normalize_external_url(url: &str) -> String {
 struct ExternalWorkerParts<'a> {
     /// The endpoint, normalized to `https://`.
     url: &'a str,
+    provider: Option<ProviderType>,
     engine_connector: Arc<dyn EngineConnector>,
-    /// The discovered models; none for a wildcard worker, which accepts any
-    /// model and forwards the user's auth.
+    /// The worker's models (discovered or declared); none for a wildcard worker,
+    /// which accepts any model and forwards the user's auth.
     model_cards: &'a [ModelCard],
     api_key: Option<&'a str>,
     labels: &'a HashMap<String, String>,
@@ -59,7 +63,9 @@ struct ExternalWorkerParts<'a> {
 /// if health-checked, Ready if not.
 fn build_external_worker(parts: ExternalWorkerParts<'_>) -> BasicWorker {
     // No cards is the wildcard worker: the builder reads an empty list so.
-    let mut builder = BasicWorkerBuilder::new(parts.url)
+    let mut spec = WorkerSpec::new(parts.url);
+    spec.provider = parts.provider;
+    let mut builder = BasicWorkerBuilder::from_spec(spec)
         .engine_connector(parts.engine_connector)
         .models(parts.model_cards.to_vec())
         .worker_type(WorkerType::Regular)
@@ -162,7 +168,7 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
             );
         } else {
             debug!(
-                "Creating one external worker with {} discovered models for {}",
+                "Creating one external worker with {} models for {}",
                 model_cards.len(),
                 Endpoint::redacted_str(&config.url)
             );
@@ -170,6 +176,7 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
 
         let worker = Arc::new(build_external_worker(ExternalWorkerParts {
             url: &normalized_url,
+            provider: provider_support::provider_of(config),
             engine_connector: app_context.engine_connector(),
             model_cards,
             api_key: config.api_key.as_deref(),
@@ -191,7 +198,7 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
             );
         } else {
             info!(
-                "Created external worker at {} with {} discovered models",
+                "Created external worker at {} with {} models",
                 Endpoint::redacted_str(&normalized_url),
                 model_cards.len()
             );
