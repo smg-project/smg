@@ -1,9 +1,7 @@
-//! What the gateway's start hands the Grand Central it starts: the worker
-//! registry, whose events the engine's task follows, and the monitor of the
-//! workers' cache events. And what a start under a supplied document builds
-//! its worker objects with: the overload thresholds of its own settings,
-//! under the switch that document's bindings say, with the routes' shed word
-//! theirs too.
+//! What the gateway's start hands the Grand Central it starts: the worker registry, whose events
+//! the engine's task follows, and the monitor of the workers' cache events. And what a start under
+//! a supplied document builds its worker objects with: the overload thresholds of its own settings,
+//! under the switch that document's bindings say, with the routes' shed word theirs too.
 
 use std::{
     sync::{
@@ -60,8 +58,8 @@ const BLOCKS: usize = 32;
 const PROMPTS: u32 = 32;
 /// The host's stage, as its table and its document name it.
 const STAGE: &str = "hears-workers";
-/// How long the engine's task may take to tell a stage a change of the
-/// registry: far more than a busy machine needs.
+/// How long the engine's task may take to tell a stage a registry change: far more than a busy
+/// machine needs.
 const TOLD_WITHIN: Duration = Duration::from_secs(10);
 
 fn register(app: &AppContext, url: &str) {
@@ -113,8 +111,8 @@ impl Scorer for HearsWorkers {
     }
 }
 
-/// What the stage was told once it holds `words` words, or what it holds
-/// when [`TOLD_WITHIN`] has passed: the engine's task is a task of its own.
+/// What the stage was told once it holds `words` words, or what it holds when [`TOLD_WITHIN`] has
+/// passed: the engine's task runs on its own.
 async fn told_of(told: &Told, words: usize) -> Vec<(&'static str, WorkerId)> {
     let asked = Instant::now();
     loop {
@@ -126,10 +124,8 @@ async fn told_of(told: &Told, words: usize) -> Vec<(&'static str, WorkerId)> {
     }
 }
 
-/// The gateway hands the engine it started its worker registry, and the
-/// engine's task follows the registry's events with no call of the gateway's:
-/// a host's stage is told a worker registered behind the start as joined, and
-/// the same worker as left once the registry removed it.
+/// The engine's task follows the registry's events with no call of the gateway's: a host's stage is
+/// told a worker registered behind the start as joined, and as left once the registry removed it.
 #[tokio::test]
 async fn the_started_engine_tells_a_stage_a_worker_that_joins_and_one_that_leaves() {
     let told = Told::default();
@@ -167,10 +163,8 @@ async fn the_started_engine_tells_a_stage_a_worker_that_joins_and_one_that_leave
     );
 }
 
-/// A gateway started under Grand Central builds its worker objects with
-/// no threshold of their own, under a supplied document or under the one
-/// its flags mean: the document's load limits judge overload. A threshold
-/// off its default beside a supplied document ends the start.
+/// Under Grand Central workers carry no threshold of their own: the document's load limits judge
+/// overload. A threshold off its default beside a supplied document ends the start.
 #[tokio::test]
 async fn the_started_gateway_builds_its_workers_with_no_overload_threshold() {
     for supplied in [true, false] {
@@ -196,9 +190,8 @@ async fn the_started_gateway_builds_its_workers_with_no_overload_threshold() {
     );
 }
 
-/// The stock document with one binding for each of `blocks`, under that
-/// `overload` block: the last binding is the stock one, and each binding
-/// ahead of it matches a model of its own.
+/// The stock document with one binding for each of `blocks` under that `overload` block: the last
+/// binding is the stock one, each earlier one matches a model of its own.
 fn bound(blocks: &[OverloadSpec]) -> PolicySpec {
     let mut document = PolicySpec::preset("round_robin").expect("a stock policy");
     let stock = document.bindings.remove(0);
@@ -241,10 +234,8 @@ fn said(enabled: bool, shed: bool) -> OverloadSpec {
 /// The thresholds at their defaults, which a supplied document leaves be.
 const DEFAULTS: (Option<usize>, Option<f64>) = (Some(8), Some(0.8));
 
-/// A gateway started under a supplied document reads the shed word from
-/// that document, once, and the registry the routes ask sheds by it. The
-/// block's switch is read by no one: the workers carry no threshold either
-/// way.
+/// A supplied document's shed word is read once and the registry the routes ask sheds by it; the
+/// block's switch is read by no one, and the workers carry no threshold either way.
 #[tokio::test]
 async fn the_started_gateway_reads_its_documents_shed_word() {
     for (enabled, shed) in [(false, true), (true, false), (true, true), (false, false)] {
@@ -264,10 +255,8 @@ async fn the_started_gateway_reads_its_documents_shed_word() {
     }
 }
 
-/// A supplied document whose bindings differ on the shed word ends the
-/// start, in the refusal's own words, and so does a block that is on over
-/// a profile with no `not-overloaded`. Bindings that differ on the switch
-/// alone start: the gateway reads no switch.
+/// A document whose bindings differ on the shed word, or an on block over a profile without
+/// `not-overloaded`, ends the start in the refusal's words; differing on the switch alone does not.
 #[tokio::test]
 async fn a_document_whose_overload_words_this_gateway_refuses_ends_the_start() {
     let (waiting, usage) = DEFAULTS;
@@ -326,12 +315,8 @@ fn stored(event_id: u64, tokens: &[u32]) -> KvCacheEvent {
     }
 }
 
-/// The gateway hands the engine it started the monitor of its workers'
-/// cache events. Under the cache-aware policy at its flags' defaults the
-/// engine reads the model's block size from the monitor, and a prompt whose
-/// blocks one worker's events stored is placed on that worker: 32 prompts of
-/// tokens of their own all land on the holder, where an engine that read no
-/// index would have no reason to.
+/// Under the cache-aware policy at its flag defaults the engine reads the block size from the
+/// monitor: 32 prompts with tokens of their own all land on the holder of their blocks.
 #[tokio::test]
 async fn the_started_engine_places_by_the_cache_events_the_monitor_applied() {
     let config = RouterConfig {
@@ -467,12 +452,10 @@ impl Picker for GoesOver {
     }
 }
 
-/// Under a supplied document whose shed word is on, the route's own check at
-/// dispatch sheds a request whose chosen worker went over its thresholds
-/// after the engine's pick: it answers 503 by the overload shed's code,
-/// sends the request to no worker and picks no second one. The profile
-/// lists `not-overloaded`, so the next request goes to the other worker.
-/// Under the same document with the shed word off both requests are sent.
+/// With the shed word on, the route's dispatch check sheds a request whose chosen worker went over
+/// its thresholds after the pick: 503 by the shed's code, sent nowhere, no second pick. The profile
+/// lists `not-overloaded`, so the next request goes to the other worker. With the shed word off
+/// both are sent.
 #[tokio::test]
 async fn a_pick_overloaded_at_dispatch_is_shed_under_a_documents_shed_word() {
     for shed in [true, false] {
