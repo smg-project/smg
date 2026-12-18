@@ -700,6 +700,473 @@ async fn a_grpc_replay_on_a_pinned_worker_ignores_a_placeholder() {
     check_window(&monitor, &worker, 4);
 }
 
+#[tokio::test]
+async fn a_grpc_replay_does_not_raise_the_first_window_at_a_narrower_width() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    push_window(&monitor, &worker, at, 0, &[4, 4]);
+    monitor.apply_pushed_load(&worker, 0, &window_record(1, 16, 50), at);
+    check_window(&monitor, &worker, 8);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_cannot_undo_a_narrower_reduction() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    push_window(&monitor, &worker, at, 0, &[4, 4]);
+    check_window(&monitor, &worker, 8);
+    for (width, age) in [(1, 50), (2, 100)] {
+        monitor.apply_pushed_load(&worker, 0, &window_record(width, 2, age), at);
+        check_window(&monitor, &worker, 6);
+    }
+}
+
+#[tokio::test]
+async fn a_grpc_replay_corrected_at_a_narrower_width_survives_a_heartbeat() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    push_window(&monitor, &worker, at, 50, &[4, 16, 16]);
+    push_window(&monitor, &worker, at, 100, &[16, 4, 4]);
+    check_window(&monitor, &worker, 24);
+    for (rank, width, limit, age) in [(0, 2, 16, 150), (1, 3, 16, 50), (2, 3, 4, 0)] {
+        monitor.apply_pushed_load(&worker, rank, &window_record(width, limit, age), at);
+    }
+    check_window(&monitor, &worker, 24);
+    monitor.apply_pushed_load(&worker, 0, &window_record(3, 4, 0), at);
+    check_window(&monitor, &worker, 24);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_after_an_empty_poll_cannot_hide_a_reduction() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() + Duration::from_secs(1);
+    push_window(&monitor, &worker, at, 0, &[4, 16]);
+    check_window(&monitor, &worker, 20);
+    poll_window(&monitor, &worker, 2, &[]);
+    let later = at + Duration::from_millis(1);
+    for (rank, limit, age) in [(0, 0, 50), (0, 4, 100), (1, 4, 0)] {
+        monitor.apply_pushed_load(&worker, rank, &window_record(2, limit, age), later);
+    }
+    check_window(&monitor, &worker, 8);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_can_arrive_before_the_first_publication() {
+    for width in [2, 3] {
+        let (monitor, worker) = window_worker();
+        let at = Instant::now();
+        monitor.apply_pushed_load(&worker, 0, &window_record(width, 4, 0), at);
+        monitor.apply_pushed_load(&worker, 1, &window_record(width, 16, 0), at);
+        push_window(&monitor, &worker, at, 50, &[16, 4]);
+        check_window(&monitor, &worker, 20);
+    }
+}
+
+#[tokio::test]
+async fn a_grpc_replay_at_a_narrow_width_does_not_cap_a_wider_set() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 16, 50), at);
+    monitor.apply_pushed_load(&worker, 0, &window_record(1, 4, 100), at);
+    check_window(&monitor, &worker, 4);
+    push_window(&monitor, &worker, at, 50, &[16, 4]);
+    check_window(&monitor, &worker, 20);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_cannot_combine_partial_confirmations() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    for (rank, width, limit, age) in [(0, 2, 16, 50), (0, 1, 4, 100), (1, 2, 16, 0)] {
+        monitor.apply_pushed_load(&worker, rank, &window_record(width, limit, age), at);
+    }
+    check_window(&monitor, &worker, 20);
+    push_window(&monitor, &worker, at, 150, &[16, 4]);
+    check_window(&monitor, &worker, 20);
+    monitor.apply_pushed_load(
+        &worker,
+        1,
+        &window_record(2, 4, 0),
+        at + Duration::from_millis(1),
+    );
+    check_window(&monitor, &worker, 20);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_after_a_placeholder_keeps_the_last_real_sample() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    push_window(&monitor, &worker, at, 0, &[16, 4]);
+    check_window(&monitor, &worker, 20);
+    monitor.apply_pushed_load(&worker, 1, &window_record(0, 0, 100), at);
+    push_window(&monitor, &worker, at, 50, &[4, 16]);
+    check_window(&monitor, &worker, 20);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_cannot_carry_a_zero_across_widths() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    push_window(&monitor, &worker, at, 200, &[16]);
+    check_window(&monitor, &worker, 16);
+    push_window(&monitor, &worker, at, 150, &[0]);
+    monitor.flush_pushed();
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 16, 50), at);
+    monitor.apply_pushed_load(&worker, 0, &window_record(1, 4, 100), at);
+    check_window(&monitor, &worker, 4);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_does_not_split_a_transfer_across_widths() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    push_window(&monitor, &worker, at, 50, &[4, 16]);
+    check_window(&monitor, &worker, 20);
+    monitor.apply_pushed_load(&worker, 0, &window_record(3, 16, 0), at);
+    push_window(&monitor, &worker, at, 25, &[16, 4]);
+    check_window(&monitor, &worker, 20);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_after_a_published_width_conflict_keeps_a_reduction() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    push_window(&monitor, &worker, at, 50, &[4, 16]);
+    check_window(&monitor, &worker, 20);
+    monitor.apply_pushed_load(&worker, 0, &window_record(3, 4, 25), at);
+    push_window(&monitor, &worker, at, 100, &[4, 4]);
+    check_window(&monitor, &worker, 8);
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 4, 0), at);
+    check_window(&monitor, &worker, 8);
+}
+
+fn poll_window(
+    monitor: &WorkerMonitor,
+    worker: &Arc<dyn Worker>,
+    width: i32,
+    ranks: &[(i32, i32)],
+) {
+    let loads = ranks
+        .iter()
+        .map(|&(dp_rank, max_running_requests)| SchedulerLoadSnapshot {
+            dp_rank,
+            max_running_requests,
+            max_total_num_tokens: 1000,
+            ..Default::default()
+        })
+        .collect();
+    polled(
+        monitor,
+        worker,
+        WorkerLoadResponse {
+            dp_rank_count: width,
+            loads,
+            ..Default::default()
+        },
+    );
+}
+
+#[tokio::test]
+async fn a_grpc_replay_cannot_replace_a_limit_polled_before_the_first_push() {
+    for (monitor, worker) in [window_worker(), pinned_window_worker()] {
+        let at = Instant::now() - Duration::from_secs(1);
+        poll_window(&monitor, &worker, 1, &[(0, 4)]);
+        check_window(&monitor, &worker, 4);
+        push_window(&monitor, &worker, at, 0, &[16]);
+        check_window(&monitor, &worker, 4);
+    }
+}
+
+#[tokio::test]
+async fn a_grpc_replay_cannot_combine_opposite_sides_of_a_poll() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() - Duration::from_secs(1);
+    monitor.apply_pushed_load(&worker, 0, &window_record(0, 0, 0), at);
+    poll_window(&monitor, &worker, 2, &[(1, 4), (0, 16)]);
+    push_window(&monitor, &worker, at, 0, &[4, 16]);
+    check_window(&monitor, &worker, 20);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_cannot_hide_a_reduction_with_a_stale_zero() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    push_window(&monitor, &worker, at, 100, &[16]);
+    check_window(&monitor, &worker, 16);
+    push_window(&monitor, &worker, at, 0, &[4]);
+    push_window(&monitor, &worker, at, 50, &[0]);
+    check_window(&monitor, &worker, 4);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_cannot_fill_an_unknown_after_a_conflicting_rank() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    push_window(&monitor, &worker, at, 50, &[6, 4]);
+    check_window(&monitor, &worker, 10);
+    monitor.apply_pushed_load(&worker, 1, &window_record(2, 0, 0), at);
+    monitor.apply_pushed_load(&worker, 0, &window_record(3, 6, 0), at);
+    push_window(&monitor, &worker, at, 100, &[32, 16]);
+    check_window(&monitor, &worker, 10);
+    let snapshot = monitor.load_state.snapshot();
+    assert_eq!(
+        snapshot.get(worker.url()).unwrap().loads[1].max_running_requests,
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_grpc_replay_after_a_partial_poll_keeps_both_sides_of_a_transfer() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() + Duration::from_secs(1);
+    push_window(&monitor, &worker, at, 50, &[16, 4]);
+    check_window(&monitor, &worker, 20);
+    push_window(&monitor, &worker, at, 0, &[4, 16]);
+    check_window(&monitor, &worker, 20);
+    poll_window(&monitor, &worker, 2, &[(1, 16)]);
+    push_window(&monitor, &worker, at, 50, &[16, 4]);
+    check_window(&monitor, &worker, 20);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_cannot_restore_a_queued_increase_after_a_poll() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() + Duration::from_secs(1);
+    push_window(&monitor, &worker, at, 50, &[4]);
+    check_window(&monitor, &worker, 4);
+    push_window(&monitor, &worker, at, 0, &[16]);
+    push_window(&monitor, &worker, at, 50, &[4]);
+    poll_window(&monitor, &worker, 1, &[]);
+    assert_eq!(worker.max_running_requests(), Some(4));
+    push_window(&monitor, &worker, at, 50, &[4]);
+    check_window(&monitor, &worker, 4);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_waits_for_the_missing_rank_before_raising_a_limit() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    for (age, limits) in [(100, [16, 4]), (50, [4, 16])] {
+        push_window(&monitor, &worker, at, age, &limits);
+        monitor.flush_pushed();
+    }
+    monitor.apply_pushed_load(&worker, 0, &window_record(3, 12, 0), at);
+    check_window(&monitor, &worker, 20);
+    for limits in [[16, 16], [16, 4]] {
+        push_window(&monitor, &worker, at, 100, &limits);
+        check_window(&monitor, &worker, 20);
+    }
+    monitor.apply_pushed_load(&worker, 2, &window_record(3, 4, 0), at);
+    check_window(&monitor, &worker, 32);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_cannot_restore_an_unpublished_first_push() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() - Duration::from_secs(1);
+    monitor.apply_pushed_load(&worker, 1, &window_record(2, 4, 0), at);
+    monitor.flush_pushed();
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 16, 0), at);
+    poll_window(&monitor, &worker, 2, &[]);
+    monitor.apply_pushed_load(&worker, 0, &window_record(1, 4, 50), at);
+    check_window(&monitor, &worker, 8);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_cannot_revive_an_increase_omitted_by_a_poll() {
+    for placeholder in [false, true] {
+        let (monitor, worker) = window_worker();
+        let at = Instant::now() - Duration::from_secs(1);
+        monitor.apply_pushed_load(&worker, 0, &window_record(1, 4, 50), at);
+        monitor.flush_pushed();
+        monitor.apply_pushed_load(&worker, 0, &window_record(1, 16, 0), at);
+        if placeholder {
+            monitor.apply_pushed_load(&worker, 0, &window_record(0, 0, 0), at);
+        }
+        poll_window(&monitor, &worker, 1, &[]);
+        assert_eq!(worker.max_running_requests(), Some(4));
+        monitor.apply_pushed_load(&worker, 0, &window_record(1, 4, 50), at);
+        check_window(&monitor, &worker, 4);
+        for (limit, age) in [(32, 25), (16, 0)] {
+            monitor.apply_pushed_load(&worker, 0, &window_record(1, limit, age), at);
+            check_window(&monitor, &worker, 4);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_grpc_replay_keeps_the_partial_limit_when_a_poll_discards_an_increase() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() - Duration::from_secs(1);
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 4, 50), at);
+    monitor.flush_pushed();
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 16, 0), at);
+    poll_window(&monitor, &worker, 2, &[]);
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 12, 100), at);
+    monitor.apply_pushed_load(&worker, 1, &window_record(2, 4, 0), at);
+    check_window(&monitor, &worker, 8);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_retains_a_reduction_when_the_poll_lists_ranks_in_reverse() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() + Duration::from_secs(1);
+    push_window(&monitor, &worker, at, 0, &[16, 4]);
+    check_window(&monitor, &worker, 20);
+    push_window(&monitor, &worker, at, 50, &[4, 4]);
+    poll_window(&monitor, &worker, 2, &[(1, 4), (0, 4)]);
+    assert_eq!(worker.max_running_requests(), Some(8));
+    push_window(&monitor, &worker, at, 50, &[4, 4]);
+    check_window(&monitor, &worker, 8);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_keeps_the_polled_reduction_when_a_push_wins_by_receipt() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() - Duration::from_secs(1);
+    push_window(&monitor, &worker, at, 0, &[16, 4]);
+    check_window(&monitor, &worker, 20);
+    monitor.apply_pushed_load(
+        &worker,
+        0,
+        &window_record(2, 4, 2100),
+        at + Duration::from_secs(2),
+    );
+    poll_window(&monitor, &worker, 2, &[(0, 4), (1, 4)]);
+    assert_eq!(worker.max_running_requests(), Some(8));
+    monitor.apply_pushed_load(
+        &worker,
+        0,
+        &window_record(2, 12, 2200),
+        at + Duration::from_secs(2),
+    );
+    monitor.apply_pushed_load(
+        &worker,
+        1,
+        &window_record(2, 4, 0),
+        at + Duration::from_secs(2),
+    );
+    check_window(&monitor, &worker, 8);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_cannot_revive_a_limit_after_a_placeholder_wins_a_poll() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() - Duration::from_secs(1);
+    push_window(&monitor, &worker, at, 0, &[16, 4]);
+    check_window(&monitor, &worker, 20);
+    monitor.apply_pushed_load(
+        &worker,
+        0,
+        &window_record(0, 0, 3000),
+        at + Duration::from_secs(2),
+    );
+    monitor.flush_pushed();
+    poll_window(&monitor, &worker, 2, &[(0, 4), (1, 8)]);
+    push_window(&monitor, &worker, at, 50, &[4, 8]);
+    check_window(&monitor, &worker, 12);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_stays_capped_in_a_partial_report() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    let push = |rank, width, age_ms, limit| {
+        let record = window_record(width, limit, age_ms);
+        monitor.apply_pushed_load(&worker, rank, &record, at);
+    };
+    push(0, 2, 0, 4);
+    push(1, 2, 0, 4);
+    monitor.flush_pushed();
+    push(0, 2, 80, 16);
+    check_window(&monitor, &worker, 8);
+    push(1, 3, 0, 4);
+    monitor.flush_pushed();
+    let snapshot = monitor.load_state.snapshot();
+    let report = snapshot.get(worker.url()).unwrap();
+    assert_eq!(report.dp_rank_count, 3);
+    assert_eq!(report.loads[0].max_running_requests, 4);
+
+    push(0, 3, 90, 12);
+    monitor.flush_pushed();
+    let snapshot = monitor.load_state.snapshot();
+    assert_eq!(
+        snapshot.get(worker.url()).unwrap().loads[0].max_running_requests,
+        4
+    );
+}
+
+#[tokio::test]
+async fn a_grpc_replay_keeps_a_transfer_whole_when_a_poll_omits_both_ranks() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() - Duration::from_secs(1);
+    for (rank, limit) in [(0, 4), (1, 16)] {
+        monitor.apply_pushed_load(&worker, rank, &window_record(3, limit, 100), at);
+    }
+    monitor.flush_pushed();
+    for (rank, limit) in [(0, 16), (1, 4)] {
+        monitor.apply_pushed_load(&worker, rank, &window_record(3, limit, 0), at);
+    }
+    poll_window(&monitor, &worker, 3, &[]);
+    push_window(&monitor, &worker, at, 100, &[4, 16, 4]);
+    check_window(&monitor, &worker, 24);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_cannot_confirm_a_placeholder_with_a_stale_receipt() {
+    for fresh in [false, true] {
+        let (monitor, worker) = window_worker();
+        let now = Instant::now();
+        let before = now - Duration::from_secs(1);
+        push_window(&monitor, &worker, before, 50, &[4, 4]);
+        check_window(&monitor, &worker, 8);
+        monitor.apply_pushed_load(&worker, 0, &window_record(3, 16, 0), before);
+        check_window(&monitor, &worker, 8);
+        let age = if fresh { 0 } else { 2100 };
+        monitor.apply_pushed_load(
+            &worker,
+            1,
+            &window_record(2, 4, age),
+            now + Duration::from_secs(1),
+        );
+        let mut answer = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: (0..2)
+                .map(|dp_rank| SchedulerLoadSnapshot {
+                    dp_rank,
+                    max_total_num_tokens: 1000,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        answer.loads[0].max_running_requests = 16;
+        answer.loads[1].is_placeholder = true;
+        polled(&monitor, &worker, answer);
+        check_window(&monitor, &worker, if fresh { 20 } else { 8 });
+    }
+}
+
+#[tokio::test]
+async fn a_grpc_replay_cannot_widen_a_legacy_push_after_a_confirmed_poll() {
+    let (monitor, worker) = window_worker();
+    let now = Instant::now();
+    let mut record = window_record(1, 16, 0);
+    record.dp_rank_count = None;
+    monitor.apply_pushed_load(&worker, 0, &record, now - Duration::from_secs(1));
+    check_window(&monitor, &worker, 16);
+    poll_window(&monitor, &worker, 1, &[(0, 16)]);
+    monitor.apply_pushed_load(
+        &worker,
+        0,
+        &window_record(2, 16, 3000),
+        now + Duration::from_secs(1),
+    );
+    record.max_running_requests = 4;
+    monitor.apply_pushed_load(&worker, 0, &record, now + Duration::from_secs(2));
+    check_window(&monitor, &worker, 4);
+}
+
 /// A record for a worker the registry no longer holds as this incarnation
 /// is dropped at publish by the fence, like a late poll.
 #[tokio::test]
