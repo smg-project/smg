@@ -222,22 +222,33 @@ fn serve_gateway(port: u16, workers_body: String, mid_cell: mpsc::Sender<()>) ->
     Ok(())
 }
 
-fn write_cells(root: &Path, names: &[&str]) -> Result<PathBuf> {
+fn write_cells(root: &Path, names: &[&str], mutant: Option<&str>) -> Result<PathBuf> {
     let cells = root.join("cells");
+    let mutant_block = mutant.map_or_else(String::new, |name| {
+        format!(
+            "mutants:\n\
+             \x20 - name: {name}\n\
+             \x20   spec:\n\
+             \x20     apiVersion: v2\n"
+        )
+    });
     for name in names {
         let cell = cells.join(name);
         fs::create_dir_all(&cell)?;
         fs::write(
             cell.join("cell.yaml"),
-            "shows: Interrupt a running cell.\n\
-             workers:\n\
-             \x20 - name: a\n\
-             \x20 - name: b\n\
-             script:\n\
-             \x20 - send: { as: probe }\n\
-             \x20 - wait: { ms: 60000 }\n\
-             expect:\n\
-             \x20 - answers: { of: probe, status: 200 }\n",
+            format!(
+                "shows: Interrupt a running cell.\n\
+                 workers:\n\
+                 \x20 - name: a\n\
+                 \x20 - name: b\n\
+                 script:\n\
+                 \x20 - send: {{ as: probe }}\n\
+                 \x20 - wait: {{ ms: 60000 }}\n\
+                 expect:\n\
+                 \x20 - answers: {{ of: probe, status: 200 }}\n\
+                 {mutant_block}"
+            ),
         )?;
         fs::write(cell.join("spec.yaml"), "apiVersion: smg.policy/v1\n")?;
     }
@@ -270,7 +281,16 @@ fn start_mid_cell(
     root: &Path,
     cell_names: &[&str],
 ) -> Result<(ChildGuard, PathBuf, BTreeMap<PathBuf, i32>)> {
-    let cells = write_cells(root, cell_names)?;
+    start_mid_command(root, "run", cell_names, None)
+}
+
+fn start_mid_command(
+    root: &Path,
+    subcommand: &str,
+    cell_names: &[&str],
+    mutant: Option<&str>,
+) -> Result<(ChildGuard, PathBuf, BTreeMap<PathBuf, i32>)> {
+    let cells = write_cells(root, cell_names, mutant)?;
     let out = root.join("out");
     let fifo = root.join("started");
     ensure!(Command::new("mkfifo").arg(&fifo).status()?.success());
@@ -293,7 +313,12 @@ fn start_mid_cell(
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_gateway-e2e"));
     command
-        .args(["run", "--jobs", &cell_names.len().to_string(), "--cells"])
+        .args([
+            subcommand,
+            "--jobs",
+            &cell_names.len().to_string(),
+            "--cells",
+        ])
         .arg(&cells)
         .arg("--out")
         .arg(&out)
@@ -351,7 +376,10 @@ fn start_mid_cell(
 
     let mut pid_files = BTreeMap::new();
     for name in cell_names {
-        let dir = out.join(name);
+        let dir = match mutant {
+            Some(mutant) => out.join(name).join(mutant),
+            None => out.join(name),
+        };
         for program in ["worker-a", "worker-b", "gateway"] {
             let path = dir.join(format!("{program}.pid"));
             let recorded = read_pid_file(&path)?;
@@ -379,11 +407,23 @@ fn assert_signal_ends_every_child(
     signal_name: &str,
     expected_code: i32,
 ) -> Result<()> {
+    assert_signal_ends_every_child_for("run", cell_names, None, signal, signal_name, expected_code)
+}
+
+fn assert_signal_ends_every_child_for(
+    subcommand: &str,
+    cell_names: &[&str],
+    mutant: Option<&str>,
+    signal: i32,
+    signal_name: &str,
+    expected_code: i32,
+) -> Result<()> {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let root = tempfile::tempdir()?;
-    let (mut guard, out, pid_files) = start_mid_cell(root.path(), cell_names)?;
+    let (mut guard, out, pid_files) =
+        start_mid_command(root.path(), subcommand, cell_names, mutant)?;
 
     send_signal(guard.pgid, signal)?;
     guard.wait_until_exited(Duration::from_secs(10))?;
@@ -696,7 +736,12 @@ fn read_line_with_timeout(
     }
 }
 
-fn assert_signal_interrupts_blocked_run_report(signal: i32, expected_code: i32) -> Result<()> {
+fn assert_signal_interrupts_blocked_report(
+    subcommand: &str,
+    mutant: Option<&str>,
+    signal: i32,
+    expected_code: i32,
+) -> Result<()> {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -704,15 +749,26 @@ fn assert_signal_interrupts_blocked_run_report(signal: i32, expected_code: i32) 
     let cells = root.path().join("cells");
     let cell = cells.join("signal/blocked");
     fs::create_dir_all(&cell)?;
+    let mutant_block = mutant.map_or_else(String::new, |name| {
+        format!(
+            "mutants:\n\
+             \x20 - name: {name}\n\
+             \x20   spec:\n\
+             \x20     apiVersion: v2\n"
+        )
+    });
     fs::write(
         cell.join("cell.yaml"),
-        "shows: Interrupt a blocked report.\n\
-         workers:\n\
-         \x20 - name: a\n\
-         script:\n\
-         \x20 - send: { as: probe }\n\
-         expect:\n\
-         \x20 - answers: { of: probe, status: 200 }\n",
+        format!(
+            "shows: Interrupt a blocked report.\n\
+             workers:\n\
+             \x20 - name: a\n\
+             script:\n\
+             \x20 - send: {{ as: probe }}\n\
+             expect:\n\
+             \x20 - answers: {{ of: probe, status: 200 }}\n\
+             {mutant_block}"
+        ),
     )?;
     fs::write(cell.join("spec.yaml"), "apiVersion: smg.policy/v1\n")?;
 
@@ -761,7 +817,7 @@ fn assert_signal_interrupts_blocked_run_report(signal: i32, expected_code: i32) 
     let mut guard = {
         let mut command = Command::new(env!("CARGO_BIN_EXE_gateway-e2e"));
         command
-            .args(["run", "--jobs", "1", "--cells"])
+            .args([subcommand, "--jobs", "1", "--cells"])
             .arg(&cells)
             .arg("--out")
             .arg(&out)
@@ -797,7 +853,10 @@ fn assert_signal_interrupts_blocked_run_report(signal: i32, expected_code: i32) 
     writeln!(release_file, "go")?;
     release_file.flush()?;
 
-    let pid_file = out.join("signal/blocked/worker-a.pid");
+    let pid_file = match mutant {
+        Some(name) => out.join("signal/blocked").join(name).join("worker-a.pid"),
+        None => out.join("signal/blocked/worker-a.pid"),
+    };
     let teardown_deadline = Instant::now() + Duration::from_secs(10);
     while guard.owns_alive(worker_pid) || pid_file.exists() {
         ensure!(
@@ -825,7 +884,7 @@ fn assert_signal_interrupts_blocked_run_report(signal: i32, expected_code: i32) 
     harness_stderr.read_to_string(&mut stderr)?;
     ensure!(
         status.code() == Some(expected_code),
-        "unexpected exit status interrupting blocked run report: {status} (stderr: {stderr:?})"
+        "unexpected exit status interrupting blocked {subcommand} report: {status} (stderr: {stderr:?})"
     );
     ensure!(
         !stderr.contains("interrupted by"),
@@ -836,12 +895,22 @@ fn assert_signal_interrupts_blocked_run_report(signal: i32, expected_code: i32) 
 
 #[test]
 fn sigint_interrupts_blocked_run_report() -> Result<()> {
-    assert_signal_interrupts_blocked_run_report(libc::SIGINT, 130)
+    assert_signal_interrupts_blocked_report("run", None, libc::SIGINT, 130)
 }
 
 #[test]
 fn sigterm_interrupts_blocked_run_report() -> Result<()> {
-    assert_signal_interrupts_blocked_run_report(libc::SIGTERM, 143)
+    assert_signal_interrupts_blocked_report("run", None, libc::SIGTERM, 143)
+}
+
+#[test]
+fn sigint_interrupts_blocked_mutant_report() -> Result<()> {
+    assert_signal_interrupts_blocked_report("mutants", Some("break-v"), libc::SIGINT, 130)
+}
+
+#[test]
+fn sigterm_interrupts_blocked_mutant_report() -> Result<()> {
+    assert_signal_interrupts_blocked_report("mutants", Some("break-v"), libc::SIGTERM, 143)
 }
 
 #[test]
@@ -851,7 +920,7 @@ fn run_fails_when_stdout_is_full() -> Result<()> {
         return Ok(());
     }
     let root = tempfile::tempdir()?;
-    let cells = write_cells(root.path(), &["plans/full"])?;
+    let cells = write_cells(root.path(), &["plans/full"], None)?;
     let out = root.path().join("out");
     let stand_in = root.path().join("stand-in");
     fs::write(&stand_in, "#!/bin/sh\nexit 0\n")?;
@@ -915,6 +984,131 @@ fn documents_report_write_error_names_kept_folder() -> Result<()> {
     ensure!(
         stderr.contains("the run folder is kept:") && stderr.contains(&out.display().to_string()),
         "stderr did not name retained documents run folder:\n{stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn sigint_mid_mutant_ends_every_child() -> Result<()> {
+    assert_signal_ends_every_child_for(
+        "mutants",
+        &["signal/mid-mutant"],
+        Some("break-v"),
+        libc::SIGINT,
+        "SIGINT",
+        130,
+    )
+}
+
+#[test]
+fn sigterm_mid_mutant_ends_every_child() -> Result<()> {
+    assert_signal_ends_every_child_for(
+        "mutants",
+        &["signal/mid-mutant"],
+        Some("break-v"),
+        libc::SIGTERM,
+        "SIGTERM",
+        143,
+    )
+}
+
+#[test]
+fn mutants_empty_plan_fails_when_stdout_is_full() -> Result<()> {
+    let dev_full = Path::new("/dev/full");
+    if !dev_full.exists() {
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let cells = write_cells(root.path(), &["plans/unmutated"], None)?;
+    let stdout = fs::OpenOptions::new().write(true).open(dev_full)?;
+    let output = Command::new(env!("CARGO_BIN_EXE_gateway-e2e"))
+        .args(["mutants", "--cells"])
+        .arg(&cells)
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::piped())
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.code() == Some(2),
+        "expected exit 2 writing empty mutant report to /dev/full, got {} (stderr: {stderr:?})",
+        output.status
+    );
+    ensure!(
+        stderr.contains("writing report"),
+        "expected report write error on stderr when stdout is /dev/full, got {stderr:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn mutants_fails_when_stdout_is_full() -> Result<()> {
+    let dev_full = Path::new("/dev/full");
+    if !dev_full.exists() {
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let cells = write_cells(root.path(), &["plans/full"], Some("break-v"))?;
+    let out = root.path().join("out");
+    let stand_in = root.path().join("stand-in");
+    fs::write(&stand_in, "#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755))?;
+    let stdout = fs::OpenOptions::new().write(true).open(dev_full)?;
+    let output = Command::new(env!("CARGO_BIN_EXE_gateway-e2e"))
+        .args(["mutants", "--cells"])
+        .arg(&cells)
+        .arg("--out")
+        .arg(&out)
+        .arg("--gateway-bin")
+        .arg(&stand_in)
+        .arg("--mock-worker-bin")
+        .arg(&stand_in)
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::piped())
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.code() == Some(2),
+        "expected exit 2 writing mutant output to /dev/full, got {} (stderr: {stderr:?})",
+        output.status
+    );
+    ensure!(
+        stderr.contains("writing run banner"),
+        "expected banner write error on stderr when stdout is /dev/full, got {stderr:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn mutants_banner_ignores_broken_pipe() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let cells = write_cells(root.path(), &["plans/closed"], Some("break-v"))?;
+    let out = root.path().join("out");
+    let stand_in = root.path().join("stand-in");
+    fs::write(&stand_in, "#!/bin/sh\nexit 1\n")?;
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755))?;
+    let (pipe_read, pipe_write) = create_pipe()?;
+    drop(pipe_read);
+    let output = Command::new(env!("CARGO_BIN_EXE_gateway-e2e"))
+        .args(["mutants", "--cells"])
+        .arg(&cells)
+        .arg("--out")
+        .arg(&out)
+        .arg("--gateway-bin")
+        .arg(&stand_in)
+        .arg("--mock-worker-bin")
+        .arg(&stand_in)
+        .stdout(Stdio::from(pipe_write))
+        .stderr(Stdio::piped())
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.code() == Some(1),
+        "expected exit 1 (no panic) with closed stdout pipe, got {} (stderr: {stderr:?})",
+        output.status
+    );
+    ensure!(
+        stderr.trim().is_empty(),
+        "unexpected stderr on broken pipe: {stderr:?}"
     );
     Ok(())
 }
