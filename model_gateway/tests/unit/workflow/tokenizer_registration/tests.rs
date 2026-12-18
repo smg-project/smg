@@ -3563,9 +3563,10 @@ async fn worker_bundle_failover_without_multimodal_config_does_not_reopen_reject
     );
 }
 
-/// Selecting a nested Hub `config.json` subdirectory at a non-hex commit
-/// revision fails explicitly rather than silently dropping the subdirectory to
-/// unpinned root resolution, while flat root layouts continue to succeed.
+/// A nested Hub `config.json` subdirectory at a revision that is not a commit
+/// loads in the shared factory, which reports it, and fails registration rather
+/// than dropping the subdirectory to unpinned root resolution; a flat root
+/// layout keeps working.
 #[tokio::test]
 async fn nested_hub_config_subdir_rejects_non_hex_revision_while_flat_layout_succeeds() {
     const NON_HEX_REV: &str = "release-1";
@@ -3587,13 +3588,25 @@ async fn nested_hub_config_subdir_rejects_non_hex_revision_while_flat_layout_suc
     let home = tempfile::tempdir().unwrap();
     {
         let _env = HubEnv::set(home.path(), &nested_endpoint).await;
-        let err = factory::create_tokenizer_async_with_chat_template_and_config_source(
+        // The shared factory still loads the tokenizer and reports what it found.
+        let loaded = factory::create_tokenizer_async_with_chat_template_and_config_source(
             "mistralai/nested-non-hex",
             None,
         )
         .await
-        .err()
-        .expect("nested config subdir with non-hex revision must fail explicitly");
+        .expect("the factory loads a nested layout at any revision");
+        assert_eq!(
+            loaded.config_source,
+            factory::ModelConfigSource::PinnedHubConfig {
+                revision: NON_HEX_REV.to_string(),
+                subdir: "tokenizer".to_string(),
+            }
+        );
+        // Registration, which needs a commit for the lazy media load, refuses it.
+        let err = load_from_source_with_multimodal("mistralai/nested-non-hex", None, None)
+            .await
+            .err()
+            .expect("nested config subdir with non-hex revision must fail registration");
         let msg = err.to_string();
         assert!(
             msg.contains("tokenizer") && msg.contains(NON_HEX_REV),

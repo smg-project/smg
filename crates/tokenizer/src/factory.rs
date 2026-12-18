@@ -450,11 +450,13 @@ pub enum ModelConfigSource {
     /// A Hub checkpoint ships `config.json` at `subdir` (`""` for the
     /// repository root, or a nested subdirectory such as `"tokenizer"`) at the
     /// pinned commit `revision`. Lazy multimodal loading must resolve
-    /// `config.json` and processor configs from `subdir` at `revision`.
+    /// `config.json` and processor configs from `subdir` at `revision`. A
+    /// nested `subdir` is reported whatever `revision` looks like; the caller
+    /// that needs a commit refuses one that is not.
     PinnedHubConfig { revision: String, subdir: String },
-    /// A local `config.json` applies (or a Hub `config.json` without a hex
-    /// commit SHA); standard resolution loads it with precedence over
-    /// `tekken.json`.
+    /// A local `config.json` applies (or a Hub root `config.json` at a
+    /// revision that is not a hex commit SHA); standard resolution loads it
+    /// with precedence over `tekken.json`.
     ConfigJson,
     /// No `config.json` applies (neither adjacent nor at the Hub root), and the
     /// tokenizer was opened from this exact Tekken file: derive multimodal
@@ -651,19 +653,16 @@ async fn load_tokenizer(
                     .revision
                     .bytes()
                     .all(|byte| byte.is_ascii_hexdigit());
+            // The factory reports what it found; a nested subdirectory at a revision that is
+            // not a commit is the gateway's to refuse, as only its lazy media load needs one.
             let config_source = match snapshot.config_subdir {
-                Some(subdir) if valid_sha => ModelConfigSource::PinnedHubConfig {
-                    revision: snapshot.revision,
-                    subdir,
-                },
-                Some(subdir) if subdir.is_empty() => ModelConfigSource::ConfigJson,
-                Some(subdir) => {
-                    return Err(Error::msg(format!(
-                        "Hub model '{model_name_or_path}' selected nested config subdirectory \
-                         '{subdir}' at non-commit revision '{}'",
-                        snapshot.revision
-                    )));
+                Some(subdir) if valid_sha || !subdir.is_empty() => {
+                    ModelConfigSource::PinnedHubConfig {
+                        revision: snapshot.revision,
+                        subdir,
+                    }
                 }
+                Some(_) => ModelConfigSource::ConfigJson,
                 None => match tekken_file {
                     Some(path) => ModelConfigSource::TekkenFile(path),
                     None => ModelConfigSource::None,

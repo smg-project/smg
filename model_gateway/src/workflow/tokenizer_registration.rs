@@ -1201,6 +1201,16 @@ async fn load_from_source_with_multimodal(
             ))
         }
         factory::ModelConfigSource::PinnedHubConfig { revision, subdir } => {
+            // The lazy media load reads `snapshots/<revision>/<subdir>`: a nested config at a
+            // revision that is not a commit cannot be pinned, so registration tries the workers.
+            if !subdir.is_empty()
+                && (revision.is_empty() || !revision.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                anyhow::bail!(
+                    "Hub model '{source}' keeps its config in '{subdir}' at revision \
+                     '{revision}', which is not a commit"
+                );
+            }
             PreloadedMultimodal::PinnedHubConfig { revision, subdir }
         }
         factory::ModelConfigSource::ConfigJson | factory::ModelConfigSource::None => {
