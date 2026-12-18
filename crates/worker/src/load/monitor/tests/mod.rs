@@ -6075,8 +6075,8 @@ async fn release_reservation_same_url_prefill_race_stops_regular_group() {
         .expect("removal paused right after leaving workers");
 
     // A concurrent failed registration frees the URL as soon as `workers` drops
-    // the ID; a same-URL prefill registration for `m-orig` then evicts `regular`
-    // from `worker_indexed_models` before removal reaches its deindex loop.
+    // the ID; a same-URL prefill registration reclaims the URL before removal
+    // reaches `url_to_id.remove_if` and then waits on the fleet publication lock.
     registry.release_reservation(url);
     let prefill_polls = Arc::new(AtomicUsize::new(0));
     let prefill = make(
@@ -6086,10 +6086,29 @@ async fn release_reservation_same_url_prefill_race_stops_regular_group() {
         Some(6),
         Arc::clone(&prefill_polls),
     );
-    let prefill_id = registry.register(Arc::clone(&prefill)).unwrap();
+    let reg_prefill = Arc::clone(&registry);
+    let prefill_thread = Arc::clone(&prefill);
+    let prefill_handle = std::thread::spawn(move || reg_prefill.register(prefill_thread).unwrap());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let claimed_id = loop {
+        if let Some(id) = registry.get_id_by_url_or_reservation(url) {
+            break id;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "concurrent registration did not claim released URL"
+        );
+        std::thread::yield_now();
+    };
 
     resume_tx.send(()).expect("resume removal");
     handle.join().expect("removal completes");
+    let prefill_id = prefill_handle.join().expect("registration completes");
+    assert_eq!(
+        prefill_id, claimed_id,
+        "resumed removal must preserve the URL binding claimed by the concurrent registration"
+    );
 
     let (tx, rx) = broadcast::channel(8);
     while let Ok(ev) = events_rx.try_recv() {
