@@ -78,9 +78,8 @@ use crate::{
 
 pub(crate) type StreamResult = Result<ProtoStream, tonic::Status>;
 
-/// One side's owned dispatch. Owned (rather than borrowed from the client
-/// selection) so the side still in flight when its partner fails can be moved
-/// off the request path — see [`retire_pd_side`].
+/// One side's owned dispatch: owned so the side still in flight when its partner fails can be moved
+/// off the request path ([`retire_pd_side`]).
 pub(crate) type SideDispatch = Pin<Box<dyn Future<Output = StreamResult> + Send>>;
 
 /// How the two parallel sides resolved.
@@ -96,11 +95,9 @@ enum PdDispatchOutcome {
     },
 }
 
-/// Backend requests one plan dispatches — one per batched prompt, times the
-/// PD fan-out width where a parallel PD request asks for n>1 samples.
-///
-/// This is both the load-guard scale and the number of PD bootstrap rooms the
-/// plan will post, which is why admission and the guards read the same count.
+/// Backend requests one plan dispatches: one per batched prompt, times the PD fan-out width where a
+/// parallel PD request asks for n>1 samples. Admission and the load guards read this same count,
+/// which is also the number of PD bootstrap rooms the plan posts.
 fn plan_sub_requests(plan: &ExecutionPlan, workers: Option<&WorkerSelection>) -> usize {
     plan_sub_requests_on(
         plan,
@@ -133,19 +130,12 @@ fn plan_sub_requests_on(plan: &ExecutionPlan, runtime: Option<RuntimeType>) -> u
     }
 }
 
-/// Fan-out width for a parallel PD dispatch: `n` when the request asks for
-/// more than one sample of a text-only prompt, else `None`.
+/// Fan-out width for a parallel PD dispatch: `n` for a text-only request asking for n>1 samples,
+/// else `None`.
 ///
-/// A rendezvous room serves one sample. The engines that rendezvous on a
-/// room broadcast the request's single room to every sample of an n>1
-/// request: each of the decode's children then pre-allocates against the
-/// same room, and the prefill either rejects the repeats (TokenSpeed) or
-/// serves one child while the rest wait on KV that never comes. So each
-/// sample becomes its own single-sample PD dispatch with its own room, and
-/// the merged streams stamp every child's position as the choice index. A
-/// multimodal payload travels as one SHM segment that the prefill unlinks on
-/// read, so it cannot be handed to n prefills; those requests keep the
-/// single dispatch.
+/// Engines that rendezvous on a room broadcast the request's one room to every sample, so each
+/// sample needs a dispatch and room of its own. A multimodal payload is one SHM segment the prefill
+/// unlinks on read, so it cannot go to n prefills and keeps the single dispatch.
 fn pd_fanout_width(request: &ProtoGenerateRequest, protocol: PdProtocol) -> Option<u32> {
     if protocol.dispatch != PdDispatch::Parallel
         || request.has_mm_inputs()
@@ -220,11 +210,9 @@ fn fan_out_pd_request(
         .collect()
 }
 
-/// The sub-requests [`execute_fanout_pd`] dispatches for an n>1 request: each
-/// gets the PD metadata and a room of its own, moved into `room_residue`'s
-/// class when the request's sticky key pinned its prefill rank (see
-/// [`pin_grouped_dp_prefill_room`]), so every sample runs on the key's
-/// prefill engine.
+/// The sub-requests [`execute_fanout_pd`] dispatches for an n>1 request: each gets the PD metadata
+/// and a room of its own, moved into `room_residue`'s class when the sticky key pinned its prefill
+/// rank (see [`pin_grouped_dp_prefill_room`]).
 fn pd_fanout_requests(
     request: &ProtoGenerateRequest,
     n: u32,
@@ -256,23 +244,20 @@ fn pd_side_labels(workers: &WorkerSelection) -> (&'static str, &'static str) {
     }
 }
 
-/// Dispatch one attempt of the retained plan: create the attempt's load
-/// guards, fan out encode jobs on the first EPD dispatch, and store the
-/// execution result on the context for response processing.
+/// Dispatch one attempt of the retained plan: create the attempt's load guards, fan out encode jobs
+/// on the first EPD dispatch, and store the execution result on the context.
 ///
-/// `last_attempt` says whether a plan is still retained for a replay, which
-/// is what decides when the media bytes stop counting against the in-flight
-/// budget. `request_timeout` is `--grpc-request-timeout-secs`: the attempt's
-/// deadline, counted from its dispatch (after the admission gate below,
-/// which has a bound of its own) over the calls that open the streams and
-/// over every message on them (see [`RequestDeadline`]); `None` leaves the
-/// attempt unbounded. `grouped_dp_sticky` is `--grouped-dp-sticky`: whether,
-/// and how, a sticky request to a grouped data-parallel worker is pinned to
-/// one of its engines (see [`pin_grouped_dp_rank`]), and a disaggregated
-/// one's bootstrap room to its grouped prefill rank (see
-/// [`pin_grouped_dp_prefill_room`]). `selection` is the selection stage,
-/// which states a pair's request again where its decode is asked again
-/// behind its prefill (see [`DecodeBehindPrefill`]).
+/// - `last_attempt` says whether a plan is still retained for a replay; it decides when the media
+///   bytes stop counting against the in-flight budget.
+/// - `request_timeout` is `--grpc-request-timeout-secs`: the attempt's deadline, counted from
+///   dispatch (after the admission gate, which has its own bound) over the calls that open the
+///   streams and every message on them (see [`RequestDeadline`]); `None` leaves the attempt
+///   unbounded.
+/// - `grouped_dp_sticky` is `--grouped-dp-sticky`: whether, and how, a sticky request is pinned to
+///   one engine of a grouped data-parallel worker ([`pin_grouped_dp_rank`]) and a disaggregated
+///   one's bootstrap room to its grouped prefill rank ([`pin_grouped_dp_prefill_room`]).
+/// - `selection` states a pair's request again where its decode is asked again behind its prefill
+///   (see [`DecodeBehindPrefill`]).
 #[expect(
     clippy::manual_async_fn,
     reason = "an inline mark on an async fn stops at the function that makes the future; on the async block it reaches the body"
@@ -285,10 +270,9 @@ pub(crate) fn execute_plan<'a>(
     grouped_dp_sticky: GroupedDpSticky,
     selection: &'a WorkerSelectionStage,
 ) -> impl Future<Output = Result<(), Response>> + Send + 'a {
-    // Always in line: the pipeline's `run_attempt` is the one caller and
-    // awaits this on every request's path. The optimizer leaves a body of
-    // this size out of its caller, and each poll then pays an entry and an
-    // exit.
+    // Inlined: `run_attempt` is the one caller and awaits this on every request's path; the
+    // optimizer would leave a body this size out of its caller, and each poll would pay an entry
+    // and an exit.
     #[inline(always)]
     async move {
         // Post-selection backstop for Gateway API InferencePool scopes:
@@ -312,21 +296,16 @@ pub(crate) fn execute_plan<'a>(
                 }
             }
         }
-        // One bootstrap room per backend request the plan will post: a batched
-        // completion fans out one PD dispatch per sub-request, so admission has
-        // to claim for all of them or the siblings walk past a gate that only
-        // ever asked about one.
+        // One bootstrap room per backend request the plan posts: admission must claim for all of a
+        // batched completion's sub-requests, or the siblings walk past a gate that asked about one.
         let sub_requests = plan_sub_requests(&execution_plan, ctx.workers.as_ref());
 
-        // Admission runs before this attempt claims anything else. The decode
-        // side's engine window is what clears the prefill's bootstrap deadline, so
-        // a request the decode cannot admit yet waits here rather than in the
-        // engine's queue — where it would burn the prefill's deadline and strand
-        // both rooms. Waiting ahead of the encode take below also keeps the
-        // encode jobs' SHM unclaimed for the duration: under the burst this gate
-        // targets, holding it would queue a second scarce resource behind the
-        // decode window and throw the finished encode work away on a shed. The
-        // gate abstains when the engine reports no window.
+        // Admission runs before this attempt claims anything else. A request the decode cannot
+        // admit yet waits here, not in the engine's queue, where it would burn the prefill's
+        // bootstrap deadline and strand both rooms. Waiting ahead of the encode take also keeps the
+        // encode jobs' SHM unclaimed: holding it would queue a second scarce resource behind the
+        // decode window and throw the finished encode work away on a shed. The gate abstains when
+        // the engine reports no window.
         let admission = match ctx
             .workers
             .as_ref()
@@ -345,10 +324,9 @@ pub(crate) fn execute_plan<'a>(
             None => None,
         };
 
-        // `None` for non-EPD, text-only EPD, or an EPD retry (the first dispatch
-        // consumed it). Taking it transfers a rendezvous plan's encode jobs and
-        // their SHM Drop guards here: dispatch consumes them, while an early
-        // error before dispatch drops them and reclaims the SHM.
+        // `None` for non-EPD, text-only EPD, or an EPD retry (the first dispatch consumed it).
+        // Taking it moves a rendezvous plan's encode jobs and their SHM Drop guards here: dispatch
+        // consumes them, while an early error before dispatch drops them and reclaims the SHM.
         let encode = ctx.encode_outputs.take();
         // The watch on a rendezvous plan's encode dispatch: made by the first
         // attempt's launch, read by its replays (see `prepare_epd_attempt`).
@@ -356,21 +334,17 @@ pub(crate) fn execute_plan<'a>(
 
         let clients = stage_output(ctx.clients.as_mut(), "execute_plan")?;
 
-        // Create load guards for worker load tracking (increment load when created)
-        // They will be automatically dropped (and decrement load) when the
-        // dispatch context (or the streaming body they are attached to) drops.
+        // Load guards raise the worker's load when created and lower it when dropped, with the
+        // dispatch context or the streaming body they are attached to.
         let workers = stage_output(ctx.workers.as_ref(), "execute_plan")?;
-        // Every breaker sample of this attempt goes through the request's
-        // ledger, which charges a worker once per request however often the
-        // request retried on it.
+        // Every breaker sample of this attempt goes through the request's ledger, which charges a
+        // worker once per request however often the request retried on it.
         let ledger = &ctx.ledger;
 
-        // A pair's decode goes out with the dispatch, and its guard says so
-        // where it is made. A decode Grand Central placed is the exception
-        // where its dispatch may refuse the request, or wait for the
-        // prefill, ahead of the decode's send
-        // ([`decode_guard_is_made_ahead`]): the guard is made ahead of that
-        // send, and the dispatch says the send where the decode goes out. A
+        // A pair's decode goes out with the dispatch, and its guard says so where it is made. A
+        // decode Grand Central placed may have its dispatch refuse the request, or wait for the
+        // prefill, ahead of the decode's send ([`decode_guard_is_made_ahead`]): then the guard is
+        // made ahead of that send, and the dispatch says the send where the decode goes out. A
         // classic pair is owed nothing there and takes the rule.
         let ahead = decode_guard_is_made_ahead(&execution_plan, workers);
         let sticky_key = ctx.sticky_key.as_deref();
@@ -385,10 +359,9 @@ pub(crate) fn execute_plan<'a>(
         // The selection that names the decode the dispatch sent, where a second
         // ask moved it.
         let mut moved = None;
-        // The dispatch below borrows this slot and a pair arm takes the hold out
-        // of it: moved in, the hold would sit in every request's dispatch future.
-        // A batch's dispatch is handed the slot, and says its decode's send
-        // from the hold.
+        // The pair arms take the hold out of this slot: moved in, it would sit in every request's
+        // dispatch future. A batch's dispatch is handed the slot and says its decode's send from
+        // the hold.
         let mut behind = ahead.then(|| DecodeBehindPrefill {
             stage: selection,
             model_id: ctx.model_id.as_str(),
@@ -443,10 +416,10 @@ pub(crate) fn execute_plan<'a>(
             );
         }
 
-        // The upstream span: the dispatch, then the response stream (it closes
-        // with the load guards, which the response body holds to its last frame;
-        // see `LoadGuards::traced`). A failed dispatch sets its status to ERROR;
-        // success is left unset, as the RPC conventions have it.
+        // The upstream span covers the dispatch, then the response stream (it closes with the load
+        // guards, which the response body holds to its last frame; see `LoadGuards::traced`). A
+        // failed dispatch sets its status to ERROR; success is left unset, as the RPC conventions
+        // have it.
         let span = info_span!(
             target: "smg::otel-trace",
             "grpc_execute",
@@ -457,10 +430,9 @@ pub(crate) fn execute_plan<'a>(
             otel.status_code = tracing::field::Empty,
         );
 
-        // The deadline runs from here: the admission wait above is the gateway's
-        // own queueing, bounded by its own setting, not time the worker had. The
-        // instant is read once: the single dispatch's booking and its stream's
-        // generation duration run from the same one.
+        // The deadline runs from here: the admission wait above is the gateway's own queueing,
+        // bounded by its own setting, not time the worker had. The instant is read once, so the
+        // single dispatch's booking and its stream's generation duration run from the same one.
         let dispatched_at = tokio::time::Instant::now();
         let deadline =
             request_timeout.map(|timeout| RequestDeadline::after_from(dispatched_at, timeout));
@@ -489,10 +461,9 @@ pub(crate) fn execute_plan<'a>(
                 ExecutionPlan::EmbedBatch { requests, .. } => {
                     execute_embed(requests, clients, workers, ledger).await
                 }
-                // The two disaggregated arms are boxed: their futures are over ten
-                // times the single arm's, and by value they would size every
-                // attempt's dispatch future (and the run's one box) for a path the
-                // request does not take.
+                // The two disaggregated arms are boxed: their futures are over ten times the single
+                // arm's, and by value they would size every attempt's dispatch future for a path
+                // the request does not take.
                 ExecutionPlan::PrefillDecode(req) => {
                     let prefill = require_prefill_guard(prefill_guard)?;
                     Box::pin(execute_pd_dispatch(
@@ -563,25 +534,21 @@ pub(crate) fn execute_plan<'a>(
             },
             None => dispatch.await,
         };
-        // Grand Central hears a single request's end and a pair's decode from
-        // here: the plan holds the guards their handle is asked of. A pair's
-        // prefill is told inside its dispatch, through its load. No await
-        // lies between the dispatch's return and this. So a stream takes its
-        // layer ahead of any reader's watch for its client (see
-        // `ProtoStream::put_report_layer`), and a failed call is told ahead
-        // of its retry's backoff. The selection's test stands here in line: a
-        // request the classic policies placed pays it and no more.
+        // Grand Central hears a single request's end and a pair's decode from here: the plan holds
+        // the guards their handle is asked of. A pair's prefill is told inside its dispatch,
+        // through its load. No await lies between the dispatch's return and this, so a stream takes
+        // its layer ahead of any reader's watch for its client (see
+        // `ProtoStream::put_report_layer`) and a failed call is told ahead of its retry's backoff.
+        // A request the classic policies placed pays the `tells_end` test and no more.
         match workers {
             WorkerSelection::Single { worker } => {
                 if worker.tells_end() {
                     tell_end(&mut result, workers.end(ctx.load_guards.as_ref()));
                 }
             }
-            // A pair's decode is told through its own handle, by a test and a
-            // teller of its own. A single request reads one worker's word here
-            // and nothing of a pair. The hint lays the pair's arm out of the
-            // single request's line, which then runs no jump past it. A pair
-            // pays the jump to its arm and nothing else for the hint.
+            // A pair's decode is told through its own handle, by a test and a teller of its own. A
+            // single request reads one worker's word here and nothing of a pair; the hint lays the
+            // pair's arm out of the single request's line, so that line runs no jump past it.
             WorkerSelection::Disaggregated { decode, .. } => {
                 std::hint::cold_path();
                 if decode.tells_end() {
@@ -623,26 +590,17 @@ pub(crate) fn execute_plan<'a>(
             ctx.load_guards = Some(LoadGuards::traced(span, guards));
         }
 
-        // Store result in context for response processing
         ctx.response.execution_result = Some(result);
         Ok(())
     }
 }
 
-/// What one attempt's dispatch tells Grand Central of its request's
-/// end, through `end`, the handle the plan asked of the attempt's guards
-/// ([`WorkerSelection::end`]). The plan calls it once, behind the dispatch's
-/// return, for a request that tells its end
-/// ([`WorkerSelection::tells_end`]): a classic request never comes here, so
-/// it stands out of line. A pair comes here with its decode's handle
-/// ([`tell_decode_end`]).
-///
-/// A dispatch that answered hands the handle to its result, which tells its
-/// own end from here on ([`ExecutionResult::report_through`]). A dispatch
-/// that failed opened no stream to tell it: its answer bears the end it
-/// owes ([`UntoldEnd`]), which is taken off the answer and told. The
-/// deadline's answer bears its timeout the same way
-/// ([`dispatch_timed_out`]).
+/// Tell Grand Central a request's end through `end`, the handle the plan asked of the attempt's
+/// guards ([`WorkerSelection::end`]). Called once behind the dispatch's return, for a request that
+/// tells its end ([`WorkerSelection::tells_end`]), so it stays out of line. An answered dispatch
+/// hands `end` to its result ([`ExecutionResult::report_through`]); a failed one opened no stream,
+/// so its answer bears the end it owes ([`UntoldEnd`], [`dispatch_timed_out`]), taken off and told
+/// here.
 #[inline(never)]
 fn tell_end(result: &mut Result<ExecutionResult, Response>, end: RequestEnd) {
     match result {
@@ -656,9 +614,8 @@ fn tell_end(result: &mut Result<ExecutionResult, Response>, end: RequestEnd) {
 }
 
 /// [`tell_end`] for a pair: its decode's end, through the decode's handle
-/// ([`WorkerSelection::decode_end`]). The plan calls it for a pair whose
-/// decode tells its end. It is a teller of its own, out of line: the plan's
-/// code for a single request holds nothing of a pair's.
+/// ([`WorkerSelection::decode_end`]), for a pair whose decode tells its end. A teller of its own,
+/// out of line: the plan's code for a single request holds nothing of a pair's.
 #[inline(never)]
 fn tell_decode_end(
     result: &mut Result<ExecutionResult, Response>,
@@ -668,15 +625,13 @@ fn tell_decode_end(
     tell_end(result, workers.decode_end(guards));
 }
 
-/// A request's end that its dispatch owes Grand Central and cannot
-/// tell: a dispatch holds no guard to ask the handle of. A dispatch that
-/// fails puts the end on the client's answer it makes ([`Self::mark`]), and
-/// the plan, which holds the guards, takes it off that answer and tells it
+/// A request's end that its dispatch owes Grand Central and cannot tell, because a dispatch holds
+/// no guard to ask the handle of. A failed dispatch puts it on the client's answer
+/// ([`Self::mark`]); the plan, which holds the guards, takes it off that answer and tells it
 /// ([`tell_end`]). No answer leaves the stage with it.
 ///
-/// It holds the status the circuit breaker sampled for the request and
-/// whether the worker itself answered it: the two words of
-/// `RequestEnd::report`.
+/// It holds the status the circuit breaker sampled for the request and whether the worker itself
+/// answered it: the two words of `RequestEnd::report`.
 #[derive(Clone, Copy)]
 struct UntoldEnd {
     status: u16,
@@ -684,13 +639,10 @@ struct UntoldEnd {
 }
 
 impl UntoldEnd {
-    /// The end a dispatch under `workers` owes where it fails, as `read`
-    /// answers it: the status and whether the worker answered. `read` is
-    /// asked only for a request that tells its end
-    /// ([`WorkerSelection::tells_end`]): a request the classic policies
-    /// placed pays that test, and its answer takes no mark. `None` from
-    /// `read` is a failure that says nothing about its worker: nobody tells
-    /// it.
+    /// The end a dispatch under `workers` owes where it fails, as `read` answers it: the status and
+    /// whether the worker answered. `read` is asked only for a request that tells its end
+    /// ([`WorkerSelection::tells_end`]); a request the classic policies placed takes no mark.
+    /// `None` from `read` is a failure that says nothing about its worker: nobody tells it.
     #[inline]
     fn owed(workers: &WorkerSelection, read: impl FnOnce() -> Option<(u16, bool)>) -> Option<Self> {
         if !workers.tells_end() {
@@ -711,15 +663,12 @@ impl UntoldEnd {
     }
 }
 
-/// Mark `response`, the client's answer for a pair's decode that failed,
-/// with the end that decode owes Grand Central ([`UntoldEnd`]). `read`
-/// answers it as the circuit breaker samples the failure on the decode.
-/// The mark follows the side the breaker charges, not the name the failure
-/// arrives under. A pair's answers are made in this file and in the
-/// sequential dispatch's: this is the one maker of their mark. `read` is
-/// asked only for a pair whose decode tells its end
-/// ([`WorkerSelection::decode_tells_end`]): a single request's answer takes
-/// no mark here.
+/// Mark `response`, the client's answer for a pair's decode that failed, with the end that decode
+/// owes Grand Central ([`UntoldEnd`]). `read` answers it as the circuit breaker samples the failure
+/// on the decode; the mark follows the side the breaker charges, not the name the failure arrives
+/// under. This is the one maker of the mark for a pair's answers, made in this file and in the
+/// sequential dispatch's. `read` is asked only for a pair whose decode tells its end
+/// ([`WorkerSelection::decode_tells_end`]); a single request's answer takes no mark here.
 pub(in crate::routers::grpc) fn owe_decode_end(
     response: &mut Response,
     workers: &WorkerSelection,
@@ -747,12 +696,10 @@ pub(in crate::routers::grpc) fn tell_prefill_failure(guard: &PrefillLoadGuard, e
     }
 }
 
-/// [`tell_prefill_failure`] for a prefill sent beside its decode, where the
-/// circuit breaker sampled the failure on the prefill. A dispatch that ended
-/// with its request's failed encode dispatch, or with the verdict on its
-/// stalled decode, is no sample of the prefill: nobody is told through its
-/// load. Answers whether the failure was the prefill's own sample. Cold and
-/// out of line: a dispatch whose prefill answers well never comes here.
+/// [`tell_prefill_failure`] for a prefill sent beside its decode, where the circuit breaker sampled
+/// the failure on the prefill. A dispatch that ended with its request's failed encode dispatch, or
+/// with the verdict on its stalled decode, is no sample of the prefill: nobody is told through its
+/// load. Answers whether the failure was the prefill's own sample.
 #[cold]
 #[inline(never)]
 fn tell_sampled_prefill_failure(guard: &PrefillLoadGuard, e: &tonic::Status) -> bool {
@@ -763,12 +710,10 @@ fn tell_sampled_prefill_failure(guard: &PrefillLoadGuard, e: &tonic::Status) -> 
     sampled
 }
 
-/// The client's answer where both dispatches of a pair failed: the prefill's.
-/// It takes the end the decode's answer owed where the prefill's failure was
-/// its own sample (`sampled_apart`). Beside a prefill dispatch that was no
-/// sample of the prefill, the decode's failure is none either: the answer
-/// keeps what it bears. Cold and out of line: a pair with a side that
-/// answers never comes here.
+/// The client's answer where both dispatches of a pair failed: the prefill's. It takes the end the
+/// decode's answer owed where the prefill's failure was its own sample (`sampled_apart`). Beside a
+/// prefill dispatch that was no sample of the prefill, the decode's failure is none either: the
+/// answer keeps what it bears.
 #[cold]
 #[inline(never)]
 fn both_sides_failed(mut prefill: Response, mut decode: Response, sampled_apart: bool) -> Response {
@@ -778,24 +723,19 @@ fn both_sides_failed(mut prefill: Response, mut decode: Response, sampled_apart:
     prefill
 }
 
-/// The client's answer for an attempt whose deadline passed before the
-/// worker answered the call that opens the stream (a worker that took the
-/// request and never spoke; on a disaggregated pair, a side the pair's own
-/// silence bounds did not cover): the HTTP path's 504 for its client
-/// timeout. The timeout is charged, as a failed dispatch of the status is
-/// (the breaker sample and the worker-error count), to the one worker the
-/// attempt waited on: the single worker, or the decode side of a pair. The
-/// decode side is the one a pair's answer waits on in every shape: on the
-/// sequential one the prefill side has answered and recorded its outcome
-/// before the decode side is dispatched, and on the parallel one the
-/// prefill side's first response waits for the decode side; a prefill side
-/// that is itself silent is the prefill silence bound's to charge, which
-/// fires before this deadline when it is on. The dropped call is what
-/// cancels the request on the worker(s). The answer bears the end the
-/// request owes Grand Central, the timeout as the breaker samples it
-/// ([`UntoldEnd`]): the plan takes it off the answer and tells it. A
-/// pair's is its decode's, told through the decode's guard once its send
-/// was said: a decode still behind its prefill is told nothing.
+/// The client's answer for an attempt whose deadline passed before the worker answered the call
+/// that opens the stream (a worker that took the request and never spoke; on a pair, a side the
+/// pair's own silence bounds did not cover): the HTTP path's 504 for its client timeout.
+///
+/// The timeout is charged, as a failed dispatch of that status is (breaker sample and worker-error
+/// count), to the one worker the attempt waited on: the single worker, or a pair's decode side,
+/// which a pair's answer waits on in every shape. A silent prefill side is the prefill silence
+/// bound's to charge, which fires before this deadline when it is on. The dropped call cancels the
+/// request on the worker(s).
+///
+/// The answer bears the end the request owes Grand Central, the timeout as the breaker samples it
+/// ([`UntoldEnd`]); the plan takes it off and tells it. A pair's is its decode's, told through the
+/// decode's guard once its send was said: a decode still behind its prefill is told nothing.
 fn dispatch_timed_out(
     deadline: RequestDeadline,
     workers: &WorkerSelection,
@@ -898,21 +838,19 @@ impl PrefillSend for SubRequestLoad {
 }
 
 /// Whether the plan's decode guards are made ahead of the decode's send
-/// ([`LoadGuards::behind_prefill`]), which the dispatch then says from what
-/// the plan holds for it ([`DecodeBehindPrefill`]): a pair Grand Central
-/// placed ([`Placed::owed_behind_prefill`]) whose dispatch may refuse the
-/// request, or wait for the prefill, ahead of that send. That is a pair's
-/// request or batch under a runtime whose protocol sends the two sides one
-/// behind the other, and under a runtime with no pair protocol. One request
-/// of the first is asked its decode again once the prefill has answered and
-/// says the send there, and a batch says it once, behind what refuses a
-/// sub-request ahead of its send ([`pd_batch_refusal`]). The second's
-/// dispatch refuses the request and says nothing. Both sides of the
-/// parallel shape go out with the dispatch, which refuses nothing ahead of
-/// them: that guard says its send where it is made. A decode the classic
-/// policies picked, and a request with no decode, leave at the answer's
-/// test: the guard is whole where it is made, and the dispatch holds
-/// nothing for it.
+/// ([`LoadGuards::behind_prefill`]), which the dispatch then says from what the plan holds
+/// ([`DecodeBehindPrefill`]): a pair Grand Central placed ([`Placed::owed_behind_prefill`]) whose
+/// dispatch may refuse the request, or wait for the prefill, ahead of that send.
+///
+/// - A request or batch under a runtime whose protocol sends the two sides one behind the other:
+///   one request is asked its decode again once the prefill has answered and says the send there; a
+///   batch says it once, behind what refuses a sub-request ahead of its send
+///   ([`pd_batch_refusal`]).
+/// - A runtime with no pair protocol: the dispatch refuses the request and says nothing.
+///
+/// Otherwise the guard says its send where it is made: both sides of the parallel shape go out with
+/// the dispatch, which refuses nothing ahead of them; a decode the classic policies picked, and a
+/// request with no decode, leave at the answer's test.
 fn decode_guard_is_made_ahead(plan: &ExecutionPlan, workers: &WorkerSelection) -> bool {
     workers.decode().is_some_and(Placed::owed_behind_prefill)
         && match plan {
@@ -931,9 +869,7 @@ fn decode_guard_is_made_ahead(plan: &ExecutionPlan, workers: &WorkerSelection) -
 
 /// What answers a pair's request whose selection is no pair's, which is
 /// the pipeline's own fault.
-// Always in line: these words stood in one request's dispatch, on every
-// pair request's path, before a batch's ask said them too. The log line
-// keeps the dispatch's name.
+// Always in line: on every pair request's path. The log line keeps the dispatch's name.
 #[inline(always)]
 fn pd_selection_missing() -> Response {
     error!(
@@ -962,17 +898,13 @@ fn pd_runtime_unsupported(runtime_type: &RuntimeType) -> Response {
     )
 }
 
-/// What the dispatch of a pair's sub-request refuses ahead of its prefill's
-/// send ([`execute_pd_dispatch`]), asked of every sub-request of a batch:
-/// the runtime's refusals and, where the two sides go out one behind the
-/// other, the sequential plan's, by the check that builds no plan
-/// ([`SequentialPlan::refuses`]). A batch asks this ahead of its words of
-/// its two sends, where those words say anything
-/// ([`PrefillAhead::ahead_of_its_send`]). `language_model_reads_grids` is
-/// the model's answer the routing snapshot keeps, as the dispatch asks it
-/// ([`execute_pd_dispatch`]).
-// Out of line: a batch of a classic answer never comes here, and its
-// dispatch keeps the body it had.
+/// What the dispatch of a pair's sub-request refuses ahead of its prefill's send
+/// ([`execute_pd_dispatch`]), asked of every sub-request of a batch: the runtime's refusals and,
+/// where the two sides go out one behind the other, the sequential plan's, by the check that builds
+/// no plan ([`SequentialPlan::refuses`]). A batch asks this ahead of its sends' words, where those
+/// say anything ([`PrefillAhead::ahead_of_its_send`]). `language_model_reads_grids` is the routing
+/// snapshot's answer, as the dispatch asks it ([`execute_pd_dispatch`]). Out of line: a batch of a
+/// classic answer never comes here.
 #[inline(never)]
 fn pd_batch_refusal(
     requests: &[ProtoGenerateRequest],
@@ -993,19 +925,15 @@ fn pd_batch_refusal(
     }
 }
 
-/// A batch that goes out says its decode's send, once, where its decode
-/// guards were made ahead of that send: `behind` is the plan's slot for
-/// what it holds of them, empty where the guards said the send as they were
-/// made. The first decode guard takes the answer's side
-/// ([`LoadGuards::map_decode`]), as the first guard made of an answer does.
-/// A batch asks this behind its refusals ([`pd_batch_refusal`]): a batch
-/// refused there leaves the slot as it is, and its guards are dropped
-/// unsent.
+/// A batch that goes out says its decode's send, once, where its decode guards were made ahead of
+/// that send: `behind` is the plan's slot for what it holds of them, empty where the guards said
+/// the send as they were made. The first decode guard takes the answer's side
+/// ([`LoadGuards::map_decode`]). A batch asks this behind its refusals ([`pd_batch_refusal`]): a
+/// batch refused there leaves the slot as it is, and its guards are dropped unsent.
 ///
-/// Answers the instant read just after `map_decode` says that send, which
-/// the batch's shared time to a first token runs from, or `None` where it
-/// said nothing. Reading the clock after the send keeps the stated time
-/// within the decode outcome's span when a failed batch's end moves to a
+/// Answers the instant read just after `map_decode` says that send, which the batch's shared time
+/// to a first token runs from, or `None` where it said nothing. Reading the clock after the send
+/// keeps the stated time within the decode outcome's span when a failed batch's end moves to a
 /// sibling's first-token read.
 // Out of line: a batch of a classic answer never comes here.
 #[inline(never)]
@@ -1021,23 +949,19 @@ fn batch_decode_sent(
 }
 
 /// Dispatch one disaggregated request in its runtime's shape.
-/// `room_residue` is the prefill rank the request's sticky key pinned its
-/// room to ([`pin_grouped_dp_prefill_room`]), which the rooms of an n>1
-/// request's samples take too.
-/// `encode` is the watch on an EPD request's encode dispatch (see
-/// [`launch_encode_dispatch`]), `None` for every other request.
-/// `behind` is what one request holds for its decode where the decode's
-/// guard was made ahead of its send (see [`DecodeBehindPrefill`]): the
-/// sequential shape asks the decode again and says the send behind its
-/// prefill, and a request refused here drops what it holds unsent. `None`
-/// for every dispatch whose decode's send is said already: by the guard
-/// where it was made, or by the batch for its sub-requests.
-/// `prefill` is the prefill's load as the dispatch was handed it
-/// ([`PrefillSend`]): one request's send is said here, where the shape is
-/// dispatched.
-/// `language_model_reads_grids` is the model's answer the routing snapshot
-/// keeps (`RoutingSnapshot::language_model_reads_grids`), read where the
-/// sequential shape's plan is decided.
+///
+/// - `room_residue` is the prefill rank the request's sticky key pinned its room to
+///   ([`pin_grouped_dp_prefill_room`]); the rooms of an n>1 request's samples take it too.
+/// - `encode` is the watch on an EPD request's encode dispatch ([`launch_encode_dispatch`]), `None`
+///   for every other request.
+/// - `behind` is what one request holds for its decode where the decode's guard was made ahead of
+///   its send ([`DecodeBehindPrefill`]): the sequential shape asks the decode again and says the
+///   send behind its prefill, and a refused request drops it unsent. `None` where the send is said
+///   already: by the guard where it was made, or by the batch.
+/// - `prefill` is the prefill's load as handed in ([`PrefillSend`]); one request's send is said
+///   here.
+/// - `language_model_reads_grids` is the routing snapshot's answer
+///   (`RoutingSnapshot::language_model_reads_grids`), read where the sequential plan is decided.
 #[expect(clippy::too_many_arguments)]
 pub(super) async fn execute_pd_dispatch(
     proto_request: ProtoGenerateRequest,
@@ -1060,20 +984,16 @@ pub(super) async fn execute_pd_dispatch(
     };
     let streaming = proto_request.stream();
     let batch_dispatched_at = prefill.batch_dispatched_at();
-    // Dispatch shape comes from the per-runtime PD protocol table (see
-    // `PdProtocol::for_runtime`): sequential sides relay the KV handoff
-    // through the router, parallel sides rendezvous on bootstrap info
-    // carried in the request.
+    // Dispatch shape comes from the per-runtime PD protocol table (see `PdProtocol::for_runtime`):
+    // sequential sides relay the KV handoff through the router, parallel sides rendezvous on
+    // bootstrap info carried in the request.
     //
-    // The prefill goes out with the shape's dispatch, so one request's
-    // send is said here ([`PrefillSend::sent`]), behind every refusal of
-    // the request: the runtime's above, and the sequential plan's. What
-    // still stands between that word and the client's call is the
-    // pipeline's own fault alone, a client selection that is no pair's. A
-    // batch said its send once, ahead of its sub-requests' dispatches
-    // ([`execute_batch_dispatch`]): for one of those the word is said
-    // already. Where that word says anything, the batch asked these
-    // refusals ahead of it ([`pd_batch_refusal`]), so none comes behind it.
+    // The prefill goes out with the shape's dispatch, so one request's send is said here
+    // ([`PrefillSend::sent`]), behind every refusal of the request: the runtime's above and the
+    // sequential plan's. Only the pipeline's own fault, a client selection that is no pair's, still
+    // stands between that word and the client's call. A batch said its send once, ahead of its
+    // sub-requests' dispatches ([`execute_batch_dispatch`]), and asked these refusals ahead of it
+    // where that word says anything ([`pd_batch_refusal`]), so none comes behind it.
     let result = match protocol.dispatch {
         PdDispatch::Sequential => {
             let plan = SequentialPlan::decide(&proto_request, workers, language_model_reads_grids)?;
@@ -1130,20 +1050,15 @@ pub(super) async fn execute_pd_dispatch(
     ))
 }
 
-/// Pair each side's stream of a disaggregated dispatch with the worker it was
-/// sent to, so a failure of the stream can be charged to that worker wherever
-/// the stream is read: the streamed answer knows its sides from the request's
-/// selection, the buffered one reads the streams alone and had no worker to
-/// charge. Each response then counts as that worker's token progress for the
-/// liveness monitor, as a regular dispatch's does. The sides join no tracked
-/// pile and add no prefill backlog: those are the regular dispatch's rules,
-/// and a disaggregated request is admitted through its prefill guard. The
-/// decode side's dispatch success is sampled on its worker's breaker at the
-/// side's first response (see [`ProtoStream::tracked_decode_side`]). The
-/// sequential dispatch's prefill stream is drained already; the wrapper is a
-/// no-op on it. A `streaming` request's decode side times its first output
-/// token from `batch_dispatched_at` (for a batch sharing one decode lease) or
-/// the decode's dispatch.
+/// Pair each side's stream of a disaggregated dispatch with the worker it was sent to, so a failure
+/// of the stream is charged to that worker wherever the stream is read: the streamed answer knows
+/// its sides from the request's selection, the buffered one reads the streams alone. Each response
+/// then counts as that worker's token progress for the liveness monitor. The sides join no tracked
+/// pile and add no prefill backlog: a disaggregated request is admitted through its prefill guard.
+/// The decode side's dispatch success is sampled on its worker's breaker at its first response
+/// ([`ProtoStream::tracked_decode_side`]). The sequential prefill stream is drained already, so the
+/// wrapper is a no-op on it. A `streaming` request's decode side times its first output token from
+/// `batch_dispatched_at` (a batch sharing one decode lease) or the decode's dispatch.
 fn attribute_pd_sides(
     result: ExecutionResult,
     workers: &WorkerSelection,
@@ -1315,14 +1230,12 @@ async fn execute_fanout_pd(
     })
 }
 
-/// Dispatch an EPD request by the encode stage's plan: a push plan's encoder
-/// completes before the prefill/decode pair is sent; a rendezvous plan's
-/// encode jobs launch beside the pair, and a failure of their dispatch ends
-/// the prefill side's wait (see [`launch_encode_dispatch`]) on this attempt
-/// and on a replay (see [`prepare_epd_attempt`]). `encode_watch` is the
-/// dispatch context's slot for the watch on that dispatch.
-/// `language_model_reads_grids` is the model's answer the routing snapshot
-/// keeps, for the pair's decode side ([`execute_pd_dispatch`]).
+/// Dispatch an EPD request by the encode stage's plan: a push plan's encoder completes before the
+/// prefill/decode pair is sent; a rendezvous plan's encode jobs launch beside the pair, and a
+/// failure of their dispatch ends the prefill side's wait on this attempt and on a replay
+/// ([`launch_encode_dispatch`], [`prepare_epd_attempt`]). `encode_watch` is the dispatch context's
+/// slot for that watch. `language_model_reads_grids` is the routing snapshot's answer, for the
+/// pair's decode side ([`execute_pd_dispatch`]).
 #[expect(clippy::too_many_arguments)]
 pub(super) async fn execute_epd_dispatch(
     mut proto_request: ProtoGenerateRequest,
@@ -1406,20 +1319,21 @@ pub(super) async fn execute_epd_dispatch(
     })
 }
 
-/// Ready an EPD attempt's prefill request for its encode handoff, and leave
-/// the watch its prefill side races on `carried`, the dispatch context's
-/// slot. A push plan's encoder answers first: its completion has replaced
-/// the pixels by the time the prefill side sees the prompt, and its
-/// cleanups come back armed until the pair's dispatch is in. A rendezvous
-/// plan's first attempt launches the encode jobs beside the pair and makes
-/// the watch; the prefill side drops its pixels, its embeddings come from
-/// the encode workers. A replay gets `None` (the first attempt took the
-/// plan) and waits at the same rooms on the same jobs, so the watch the
-/// first attempt left stands: a send that fails after the first attempt
-/// returned ends the replay's wait as it would have the first attempt's.
-/// Text-only leaves nothing. The encoders' sends share the count the
-/// request owes with `prefill`'s: the first leg handed to its client makes
-/// it.
+/// Ready an EPD attempt's prefill request for its encode handoff, and leave the watch its prefill
+/// side races on `carried`, the dispatch context's slot.
+///
+/// - A push plan's encoder answers first: its completion has replaced the pixels by the time the
+///   prefill side sees the prompt, and its cleanups come back armed until the pair's dispatch is
+///   in.
+/// - A rendezvous plan's first attempt launches the encode jobs beside the pair and makes the
+///   watch; the prefill side drops its pixels, its embeddings come from the encode workers.
+/// - A replay gets `None` (the first attempt took the plan) and waits at the same rooms on the same
+///   jobs, so the watch the first attempt left stands: a send that fails after the first attempt
+///   returned ends the replay's wait as it would have the first attempt's.
+/// - Text-only leaves nothing.
+///
+/// The encoders' sends share the count the request owes with `prefill`'s: the first leg handed to
+/// its client makes it.
 async fn prepare_epd_attempt(
     proto_request: &mut ProtoGenerateRequest,
     workers: &WorkerSelection,
@@ -1498,18 +1412,14 @@ impl EncodeRace {
     }
 }
 
-/// Launch a rendezvous plan's encode jobs beside the prefill/decode pair and
-/// supervise them in the background. The prefill side blocks on the
-/// embedding receive; a job the encoder never took (the connection failed,
-/// the RPC was refused, the request was not accepted) leaves nothing at the
-/// rendezvous, so the first such failure is published on the returned watch
-/// the moment it lands and the prefill side's wait ends on it (the dispatch
-/// phase in [`dispatch_pd_sides`], the first-response phase in
-/// [`first_prefill_response_within`]) instead of running to its silence
-/// bound. `None` for an empty plan. The jobs end with their request, as its
-/// generate streams do: a send still in flight is dropped once nothing of
-/// the request holds the watch (see [`supervise_encode_sends`]). The first
-/// job handed to its encoder's client makes `count`.
+/// Launch a rendezvous plan's encode jobs beside the prefill/decode pair and supervise them in the
+/// background. The prefill side blocks on the embedding receive, and a job the encoder never took
+/// (connection failed, RPC refused, request not accepted) leaves nothing at the rendezvous: the
+/// first such failure is published on the returned watch as it lands, which ends the prefill side's
+/// wait ([`dispatch_pd_sides`], [`first_prefill_response_within`]) before its silence bound. `None`
+/// for an empty plan. The jobs end with their request: a send still in flight is dropped once
+/// nothing of the request holds the watch ([`supervise_encode_sends`]). The first job handed to its
+/// encoder's client makes `count`.
 #[expect(
     clippy::disallowed_methods,
     reason = "EPD encode dispatch is intentionally supervised in the background while the prefill side blocks on embedding receive."
@@ -1575,12 +1485,10 @@ fn launch_prepared_encode(
     watch
 }
 
-/// Supervise an EPD request's encode sends: the first failure among
-/// `outcomes` goes on `failed` the moment it lands, a sibling still in
-/// flight notwithstanding; later failures are logged. Nobody listening (the
-/// side answered, or failed on its own) is fine while the request holds the
-/// watch. Once nothing holds it the request is over: the supervisor goes,
-/// and the sends still in flight are dropped with `outcomes`.
+/// Supervise an EPD request's encode sends: the first failure among `outcomes` goes on `failed` as
+/// it lands, a sibling still in flight notwithstanding; later failures are logged. Nobody listening
+/// is fine while the request holds the watch. Once nothing holds it the request is over: the
+/// supervisor goes, and the sends still in flight are dropped with `outcomes`.
 async fn supervise_encode_sends(
     mut outcomes: impl Stream<Item = Result<(), EncodeDispatchFailure>> + Unpin,
     failed: watch::Sender<Option<EncodeDispatchFailure>>,
@@ -1651,15 +1559,12 @@ fn is_prepared_layout_export_cancelled(status: &tonic::Status) -> bool {
     status.code() == tonic::Code::Cancelled && status.message() == PREPARED_LAYOUT_EXPORT_FAILED
 }
 
-/// Dispatch one backend request per batched prompt concurrently, preserving
-/// prompt order. Fail-fast: the first failed dispatch fails the batch and
-/// drops the remaining streams (abort-on-drop reclaims them backend-side).
-/// `behind` is the plan's slot for what it holds of a pair's decode guards
-/// made ahead of their send (see [`DecodeBehindPrefill`]): a batch that
-/// goes out says that send from it. The slot is empty for every other
-/// batch. `language_model_reads_grids` is the model's answer the routing
-/// snapshot keeps, for every pair sub-request's decode side
-/// ([`execute_pd_dispatch`]).
+/// Dispatch one backend request per batched prompt concurrently, preserving prompt order.
+/// Fail-fast: the first failed dispatch fails the batch and drops the remaining streams
+/// (abort-on-drop reclaims them backend-side). `behind` is the plan's slot for a pair's decode
+/// guards made ahead of their send ([`DecodeBehindPrefill`]): a batch that goes out says that send
+/// from it; the slot is empty for every other batch. `language_model_reads_grids` is the routing
+/// snapshot's answer, for every pair sub-request's decode side ([`execute_pd_dispatch`]).
 #[expect(clippy::too_many_arguments)]
 pub(super) async fn execute_batch_dispatch(
     kind: ExecutionPlanKind,
@@ -1674,17 +1579,14 @@ pub(super) async fn execute_batch_dispatch(
     behind: &mut Option<DecodeBehindPrefill<'_>>,
     language_model_reads_grids: bool,
 ) -> Result<ExecutionResult, Response> {
-    // One Prefill handle per PD sub-request, all on the one admission slot.
-    // The batch's prefills go out with the dispatches below: the send is
-    // said here, once, ahead of the handles made of the load. Where that
-    // word says anything, for an answer of Grand Central, what a
-    // sub-request's dispatch refuses ahead of its send is asked first
-    // ([`pd_batch_refusal`]): a batch refused there sent nothing, and its
-    // load and its decode guards are dropped as they were acquired. Behind
-    // the refusals the decode's send is said too, where its guards were
-    // made ahead of it ([`batch_decode_sent`]). A classic answer's send
-    // says nothing and asks nothing here: its sub-requests make their
-    // refusals as before.
+    // One Prefill handle per PD sub-request, all on the one admission slot. The batch's prefills go
+    // out with the dispatches below, so the send is said here, once, ahead of the handles made of
+    // the load. Where that word says anything (an answer of Grand Central), what a sub-request's
+    // dispatch refuses ahead of its send is asked first ([`pd_batch_refusal`]): a batch refused
+    // there sent nothing, and its load and decode guards are dropped as acquired. Behind the
+    // refusals the decode's send is said too, where its guards were made ahead of it
+    // ([`batch_decode_sent`]). A classic answer's send says nothing and asks nothing here: its
+    // sub-requests make their own refusals.
     let mut decode_dispatched_at = dispatched_at;
     let (prefill_guards, count): (Vec<Option<PrefillLoadGuard>>, _) = match kind {
         ExecutionPlanKind::Single => (
@@ -1765,23 +1667,20 @@ pub(super) async fn execute_batch_dispatch(
     Ok(ExecutionResult::Batch { results })
 }
 
-/// A grouped data-parallel worker (one ZMQ socket set that several engines
-/// dial, no `dp_rank`) leaves each request to the connector's least-loaded
-/// pick, which scatters one conversation's turns over the ranks' separate
-/// prefix caches. With a sticky key, pin the plan's single generate request
-/// to the key's rank instead, stable per key as dp-aware expansion pins gRPC
-/// and HTTP rank workers: under `sticky`, the key's hash rank. A batch's
-/// prompts, an embedding and a disaggregated request (on TokenSpeed, its
-/// bootstrap room carries its prefill rank instead; see
-/// [`pin_grouped_dp_prefill_room`]) are left as they are. The ranks are the worker's `dp_size`, or, for a
-/// worker given no count (its engines declare the group at the handshake),
-/// the ranks its connection places a pin on, fixed for the connection's
+/// A grouped data-parallel worker (one ZMQ socket set that several engines dial, no `dp_rank`)
+/// leaves each request to the connector's least-loaded pick, which scatters one conversation's
+/// turns over the ranks' separate prefix caches. With a sticky key, pin the plan's single generate
+/// request to the key's rank instead (under `sticky`, the key's hash rank). A batch's prompts, an
+/// embedding and a disaggregated request (on TokenSpeed its bootstrap room carries its prefill
+/// rank; see [`pin_grouped_dp_prefill_room`]) are left as they are.
+///
+/// The ranks are the worker's `dp_size` or, for a worker given no count (its engines declare the
+/// group at the handshake), the ranks its connection places a pin on, fixed for the connection's
 /// life: `pinnable_ranks` reads them, when the connection says (see
-/// [`BackendClient::pinnable_ranks`]), and only for a request that may be
-/// pinned. A key whose rank is not below `pinnable_ranks` (on vLLM, one at
-/// or past the first index the group's engines lack) is left to the
-/// connector's pick, which takes any engine, rather than pinned where the
-/// connector may refuse it; each such request is logged at debug.
+/// [`BackendClient::pinnable_ranks`]), and only for a request that may be pinned. A key whose rank
+/// is not below `pinnable_ranks` (on vLLM, at or past the first index the group's engines lack) is
+/// left to the connector's pick, which takes any engine, rather than pinned where the connector may
+/// refuse it; each such request is logged at debug.
 fn pin_grouped_dp_rank(
     plan: &mut ExecutionPlan,
     workers: &WorkerSelection,
@@ -1843,26 +1742,23 @@ impl RoomResidue {
     }
 }
 
-/// The disaggregated counterpart of [`pin_grouped_dp_rank`]. A grouped
-/// data-parallel prefill worker (a ZMQ worker several engines dial, no
-/// `dp_rank`) runs a TokenSpeed request on the rank its bootstrap room's
-/// residue names, modulo the engines its connection connected: on the
-/// prefill side a rank pin yields to the room, and the decode side reads the
-/// KV from that rank. The room is minted at random, which scatters one
-/// conversation's turns over the prefill engines' separate prefix caches.
-/// With a sticky key, the room moves into the residue class of the key's
-/// rank under `sticky` instead. This runs on every attempt, over the room
-/// the attempt minted for its own prefill worker. The ranks are
-/// `prefill_engines`, the engines the prefill side's connection connected
-/// (the modulus the engine places by), or, where the connection does not
-/// say, the worker's `dp_size`. The decode side gets the same room and,
-/// unpinned, places the request on its residue modulo its own engines, so a
-/// decode group the size of the prefill group follows the prefill rank.
+/// The disaggregated counterpart of [`pin_grouped_dp_rank`]. A grouped data-parallel prefill worker
+/// (a ZMQ worker several engines dial, no `dp_rank`) runs a TokenSpeed request on the rank its
+/// bootstrap room's residue names, modulo the engines its connection connected: a rank pin yields
+/// to the room on the prefill side, and the decode side reads the KV from that rank. The room is
+/// minted at random, which scatters one conversation's turns over the prefill engines' separate
+/// prefix caches, so with a sticky key the room moves into the residue class of the key's rank
+/// under `sticky`. This runs on every attempt, over the room the attempt minted for its own prefill
+/// worker.
 ///
-/// Returns the residue, for the rooms of an n>1 request's samples (see
-/// [`pd_fanout_requests`]). Nothing is pinned for a dp-aware prefill worker,
-/// whose minted room already carries its rank, or for one with a single
-/// engine. A batched or EPD request, or one on a runtime other than
+/// The ranks are `prefill_engines`, the engines the prefill side's connection connected (the
+/// modulus the engine places by), or, where the connection does not say, the worker's `dp_size`.
+/// The decode side gets the same room and, unpinned, places the request on its residue modulo its
+/// own engines, so a decode group the size of the prefill group follows the prefill rank.
+///
+/// Returns the residue, for the rooms of an n>1 request's samples (see [`pd_fanout_requests`]).
+/// Nothing is pinned for a dp-aware prefill worker, whose minted room already carries its rank, or
+/// for one with a single engine. A batched or EPD request, or one on a runtime other than
 /// TokenSpeed, keeps its random room, which is logged once.
 fn pin_grouped_dp_prefill_room(
     plan: &mut ExecutionPlan,
@@ -1944,9 +1840,8 @@ pub(super) async fn execute_single(
     if let Some(worker) = worker {
         WorkerMetrics::record_worker_request(worker.as_ref());
     }
-    // The call's future is boxed, as the disaggregated sides' are: it is the
-    // large part of the dispatch, and inlined in the pipeline's future it
-    // put that future over the size bound.
+    // The call's future is boxed, as the disaggregated sides' are: it is the large part of the
+    // dispatch, and inlined in the pipeline's future it would put that future over the size bound.
     let result = dispatch_single_booked(
         Box::pin(client.generate_with_cache_session(proto_request, Some(session_headers), count)),
         worker,
@@ -1986,20 +1881,19 @@ pub(super) async fn execute_single(
     })
 }
 
-/// Dispatch one generation to `worker` (the `call`), booked on the worker
-/// before the call is polled; the call's stream takes the booking over.
-/// Every generation to one worker is tracked: each response on it is
-/// progress for the worker (liveness), the one answer of a non-streaming
-/// generation included, and its prompt is pending prefill there from the
-/// dispatch until the first response. Only a streaming generation joins the
-/// worker's pile: a non-streaming one shows nothing between dispatch and
-/// completion, and the pile rule never judges a worker by requests it cannot
-/// see progress on. The booking comes first because the gRPC servicers
-/// answer the call together with the first message: booked at the call's
-/// return, the prompt was never pending while its prefill ran, every busy
-/// span was about zero, the worker learned a prefill rate many times its
-/// real one and the wedge bound never covered a prefill in progress (see
-/// `PrefillTicket::book`). A call that fails gives the booking back.
+/// Dispatch one generation to `worker` (the `call`), booked on the worker before the call is
+/// polled; the call's stream takes the booking over. Every generation to one worker is tracked:
+/// each response is progress for the worker (liveness), the one answer of a non-streaming
+/// generation included, and its prompt is pending prefill there from dispatch until the first
+/// response. Only a streaming generation joins the worker's pile: a non-streaming one shows nothing
+/// between dispatch and completion, and the pile rule never judges a worker by requests it cannot
+/// see progress on.
+///
+/// The booking comes first because the gRPC servicers answer the call together with the first
+/// message: booked at the call's return, the prompt was never pending while its prefill ran, every
+/// busy span was about zero, the worker learned a prefill rate far above the real one, and the
+/// wedge bound never covered a prefill in progress (see `PrefillTicket::book`). A call that fails
+/// gives the booking back.
 async fn dispatch_single_booked(
     call: impl Future<Output = StreamResult>,
     worker: Option<&Arc<dyn Worker>>,
@@ -2084,10 +1978,8 @@ pub(crate) fn start_failure_response(
     response
 }
 
-/// The embed calls a request holds open on its worker at once. A batch of
-/// this many inputs or fewer goes out whole; a longer one keeps this many in
-/// flight, wide enough that the engine still fills its own batches from
-/// them, and the worker's queue is no longer one request's to fill.
+/// The embed calls a request holds open on its worker at once: wide enough for the engine to fill
+/// its own batches, short of one request filling the worker's queue.
 pub(crate) const MAX_IN_FLIGHT_EMBED_CALLS: usize = 256;
 
 /// The calls of a batch past the window, at most the window of them in
@@ -2121,29 +2013,25 @@ where
     answers.into_iter().map(|(_, answer)| answer).collect()
 }
 
-/// The embed calls of a request, one per input, at most
-/// [`MAX_IN_FLIGHT_EMBED_CALLS`] of them in flight together on the one worker
-/// and answered in the inputs' order (the wire takes one input per call). The
-/// first failure fails the request as a failed single call does, once every
-/// call has answered: a sibling in flight is never dropped mid-way, so the
-/// worker's own account of the calls it admitted stays whole.
-/// The worker's request count takes one per call, as the batched completions
-/// route counts its sub-requests.
-/// The circuit breaker takes one sample for the request, the worst answer by
-/// the worker's reading ([`batch_breaker_status`]). The request opens no
-/// stream, so that sample is the end Grand Central hears, and the plan
-/// tells it ([`tell_end`]): a request that fails marks its answer with it
-/// ([`embed_end_owed`]), on its failure path alone, and one whose answers
-/// are all good is told as the worker's 200, which is its sample.
+/// The embed calls of a request, one per input, at most [`MAX_IN_FLIGHT_EMBED_CALLS`] in flight
+/// together on the one worker and answered in the inputs' order (the wire takes one input per
+/// call). The first failure fails the request as a failed single call does, once every call has
+/// answered: a sibling in flight is never dropped mid-way, so the worker's own account of the calls
+/// it admitted stays whole. The worker's request count takes one per call, as batched completions
+/// count sub-requests.
+///
+/// The circuit breaker takes one sample for the request, the worst answer by the worker's reading
+/// ([`batch_breaker_status`]). The request opens no stream, so that sample is the end Grand Central
+/// hears, and the plan tells it ([`tell_end`]): a request that fails marks its answer with it
+/// ([`embed_end_owed`]), on its failure path alone; one whose answers are all good is told as the
+/// worker's 200, which is its sample.
 async fn execute_embed(
     requests: Vec<ProtoEmbedRequest>,
     clients: &mut ClientSelection,
     workers: &WorkerSelection,
     ledger: &AttemptLedger,
 ) -> Result<ExecutionResult, Response> {
-    // The file's own `join_all` import goes with the last other call that
-    // uses it; this one names the function here, so the call stands whether
-    // or not that import remains.
+    // Named here so the call stands whether or not the file's own `join_all` import remains.
     use futures::future::join_all;
 
     let client = &*clients.single_or_mismatch("execute_embed")?;
@@ -2196,24 +2084,22 @@ async fn execute_embed(
     Ok(ExecutionResult::Embedding { responses })
 }
 
-/// The end a failed embedding owes Grand Central. Its status is
-/// `sample`, the breaker's one sample for the request: a sample of 200 is
-/// the good answers' alone, and it or none owes nothing. Who answered is
-/// the word of `first`, the failure the client's answer is made of. Where
-/// the inputs of one request fail in different ways and the first failure
-/// is not the sample's, the class told is the first failure's.
+/// The end a failed embedding owes Grand Central. Its status is `sample`, the breaker's one sample
+/// for the request: a sample of 200 is the good answers' alone, and it or none owes nothing. Who
+/// answered is the word of `first`, the failure the client's answer is made of: where the inputs
+/// fail in different ways and the first failure is not the sample's, the class told is the first
+/// failure's.
 fn embed_end_owed(sample: Option<u16>, first: &tonic::Status) -> Option<(u16, bool)> {
     let status = sample.filter(|&status| status != 200)?;
     Some((status, !first.is_no_answer()))
 }
 
-/// The circuit breaker's one sample for a request the gateway dispatched as
-/// several calls, one per input: the worst answer by the worker's own
-/// reading, a failure it charges over its capacity pushback over the
-/// request's own fault (a rejection of one input) over the successes, so a
-/// worker failure counts whatever its place in the batch and a rejection
-/// ahead of it hides nothing; `None` when no answer says anything about the
-/// worker (a media fault, a constraint the engine could not continue under).
+/// The circuit breaker's one sample for a request dispatched as several calls, one per input: the
+/// worst answer by the worker's own reading, a failure it charges over its capacity pushback over
+/// the request's own fault (a rejection of one input) over the successes, so a worker failure
+/// counts whatever its place in the batch and a rejection ahead of it hides nothing. `None` when no
+/// answer says anything about the worker (a media fault, a constraint the engine could not continue
+/// under).
 fn batch_breaker_status<T>(
     answers: &[Result<T, tonic::Status>],
     worker: &dyn Worker,
@@ -2525,12 +2411,10 @@ fn parallel_pd_requests(
     proto_request: ProtoGenerateRequest,
     workers: &WorkerSelection,
 ) -> (ProtoGenerateRequest, ProtoGenerateRequest) {
-    // Decode consumes the KV handoff from prefill, but TokenSpeed still
-    // needs multimodal metadata to pad placeholders and compute MRoPE in
-    // the same way as prefill. Drop raw pixels and prefill-only encode
-    // rooms, but keep the per-item metadata. The pixel-free side is the
-    // clone, so pixel tensors are never duplicated, nor the prompt a
-    // prepared decode side never sends.
+    // Decode consumes the KV handoff from prefill, but TokenSpeed still needs multimodal metadata
+    // to pad placeholders and compute MRoPE as prefill does. Drop raw pixels and prefill-only
+    // encode rooms, but keep the per-item metadata. The pixel-free side is the clone, so pixel
+    // tensors, and the prompt a prepared decode side never sends, are not duplicated.
     let mut prefill_request = proto_request;
     let mut decode_request = prefill_request.clone_without_mm_pixels_or_prepared_prompt();
     decode_request.clear_encode_bootstrap_info();
@@ -2588,20 +2472,17 @@ async fn parallel_sides_answered(
         decode_result.map_err(|e| pd_side_error(PdSide::Decode, sides.decode_label, &e, workers));
     let (prefill_stream, mut decode_stream) = match (prefill, decode) {
         (Ok(prefill), Ok(decode)) => (prefill, decode),
-        // A prefill given up on for a verdict (its own silence, its
-        // stalled decode partner's, or its request's failed encode
-        // dispatch) may yet start the handoff into the decode's
-        // room: the decode's abort is deferred until its first item,
-        // as the other two paths of the verdict defer it (30 s at
-        // most), not fired by the drop.
+        // A prefill given up on for a verdict (its own silence, its stalled decode partner's, or
+        // its request's failed encode dispatch) may yet start the handoff into the decode's room:
+        // the decode's abort is deferred until its first item (30 s at most), as on the verdict's
+        // other two paths, not fired by the drop.
         (Err(response), Ok(decode)) if prefill_silence => {
             drop(decode.defer_abort_until_first_item());
             return Err(response);
         }
-        // Both sides failed: the client sees the prefill's answer, which
-        // takes the end the decode's answer owed. The dispatch hands on its
-        // first failure alone today, so no request reaches this arm: it
-        // keeps the rule for a join that hands on both.
+        // Both sides failed: the client sees the prefill's answer, which takes the end the decode's
+        // answer owed. The dispatch hands on its first failure alone, so no request reaches this
+        // arm; it keeps the rule for a join that hands on both.
         (Err(response), Err(decode)) => {
             return Err(both_sides_failed(response, decode, sampled_apart));
         }
@@ -2610,13 +2491,11 @@ async fn parallel_sides_answered(
         (Err(response), Ok(_)) | (Ok(_), Err(response)) => return Err(response),
     };
 
-    // The prefill side's prompt has been pending prefill on its worker
-    // since its dispatch, until its first response (which teaches the
-    // worker's rate); the stream takes the booking over. What is left
-    // of the side's bound is spent waiting for that response here,
-    // before the response to the client begins, so a silent prefill
-    // fails the attempt where the retry layer can still take the
-    // request to another prefill worker.
+    // The prefill side's prompt has been pending prefill on its worker since its dispatch, until
+    // its first response (which teaches the worker's rate); the stream takes the booking over. What
+    // is left of the side's bound is spent waiting for that response here, before the client's
+    // response begins, so a silent prefill fails the attempt where the retry layer can still take
+    // the request to another prefill worker.
     let prefill_worker = workers.prefill_worker();
     let mut prefill_stream = match prefill_worker {
         Some(worker) => {
@@ -2671,21 +2550,17 @@ async fn parallel_sides_answered(
         Ok(FirstItem::Failure | FirstItem::End) => {}
     }
 
-    // A client disconnect drops both side streams, which normally fires an
-    // immediate abort to each worker. The decode side must not be aborted
-    // while it is still receiving the KV handoff from prefill — tearing
-    // the request down mid-transfer can crash or leak on the engine — so
-    // its abort is deferred until the first decode response (the proof
-    // the handoff completed). A non-streaming request's first decode
-    // response is its whole answer, so a client that left would hold the
-    // decode engine for the answer's length (the house cap at most); its
-    // wait is bounded instead by the pair's decode bound, taken as the
-    // estimate of the handoff's length (set once the prefill side answered,
-    // after the transfer on this shape): a shorter protection window than
-    // the cap, by design. A plain side has no silence verdict of its own,
-    // and a streaming side keeps the cap. The prefill side keeps the
-    // immediate abort: if prefill is still running there is nothing to
-    // hand off yet, and stopping it promptly frees capacity.
+    // A client disconnect drops both side streams, which normally fires an immediate abort to each
+    // worker. The decode side must not be aborted while it still receives the KV handoff from
+    // prefill (tearing the request down mid-transfer can crash or leak on the engine), so its abort
+    // is deferred until the first decode response, the proof the handoff completed. A non-streaming
+    // request's first decode response is its whole answer, so a client that left would hold the
+    // decode engine for the answer's length (the house cap at most); its wait is bounded instead by
+    // the pair's decode bound, taken as the estimate of the handoff's length (set once the prefill
+    // side answered, after the transfer on this shape): a shorter protection window than the cap,
+    // by design. A plain side has no silence verdict of its own, and a streaming side keeps the
+    // cap. The prefill side keeps the immediate abort: with prefill still running there is nothing
+    // to hand off yet, and stopping it promptly frees capacity.
     let decode_stream = match plain_decode_bound {
         Some(bound) => decode_stream.defer_abort_within(bound),
         None => decode_stream.defer_abort_until_first_item(),
@@ -2740,14 +2615,11 @@ fn parallel_side_failed_first(
         }
     };
     if let Some(worker) = partner_worker {
-        // The partner of a prefill that fell silent is retired with
-        // its abort deferred (that prefill may yet start the handoff
-        // the decode is waiting for) and uncharged: a late failure
-        // of a handoff that never came is not the decode's fault.
-        // The decode partner the verdict charged for stalling is
-        // retired the same way: charged once, at the verdict. A
-        // prefill given up on for its request's failed encode
-        // dispatch leaves its partner the same way: a job the
+        // The partner of a prefill that fell silent is retired with its abort deferred (that
+        // prefill may yet start the handoff the decode is waiting for) and uncharged: a late
+        // failure of a handoff that never came is not the decode's fault. The decode partner the
+        // verdict charged for stalling is retired the same way: charged once, at the verdict. So is
+        // the partner of a prefill given up on for its request's failed encode dispatch: a job the
         // encoder took after all could still start the handoff.
         let retirement = if is_prefill_silence(error)
             || is_decode_silence(error)
@@ -2770,21 +2642,17 @@ fn parallel_side_failed_first(
 
 /// Dispatch both sides together and answer with the first failure.
 ///
-/// The sides rendezvous on one bootstrap room, so a side that cannot start
-/// leaves its partner's room unreachable — and the engine holding that room
-/// for the whole of its own deadline. Waiting for the second verdict before
-/// reporting the first failure is what turned a 120 s prefill bootstrap
-/// timeout into a 300 s decode transfer timeout for the client, with the
-/// pair's slot held throughout. A side that has already answered is never
-/// discarded, so the success path is byte-for-byte what a join produced.
+/// The sides rendezvous on one bootstrap room, so a side that cannot start leaves its partner's
+/// room unreachable, and the engine holding that room waits out its own deadline. Reporting the
+/// first failure at once, not after the second verdict, avoids that wait (a 120 s prefill bootstrap
+/// timeout would otherwise become a 300 s decode transfer timeout for the client, with the pair's
+/// slot held throughout). A side that has already answered is never discarded.
 ///
-/// While the prefill side is still dispatching, the decode side's first item
-/// is pulled ahead and held for its reader as it was: output is a handoff of
-/// `handoff_to`'s, the prefill worker the side's silence rule judges (see
-/// [`liveness::prefill_side_reprieve`]). While the decode side is still
-/// dispatching, the prefill stream's first item is pulled ahead the same
-/// way: a failure there is the side's answer at once
-/// ([`PdDispatchOutcome::FailedFirst`]), anything else is held for its
+/// While the prefill side is still dispatching, the decode side's first item is pulled ahead and
+/// held for its reader: output is a handoff of `handoff_to`'s, the prefill worker the side's
+/// silence rule judges (see [`liveness::prefill_side_reprieve`]). While the decode side is still
+/// dispatching, the prefill stream's first item is pulled ahead the same way: a failure there is
+/// the side's answer at once ([`PdDispatchOutcome::FailedFirst`]); anything else is held for its
 /// reader.
 async fn dispatch_pd_sides(
     mut prefill: SideDispatch,
@@ -3042,18 +2910,15 @@ fn pd_side_error(
     response
 }
 
-/// The client answer for a disaggregated side that failed to start, under the
-/// side's start code (see [`start_failure_response`]). A status the side's
-/// worker answered for the payload itself (its own `INTERNAL`, definitive for
-/// the retry layer) names that worker as the failed side, so the retry window
-/// closes on it alone and the answer stands when no other worker of its kind
-/// is available (see `attempt_ledger::FailedSide`): one side's own 500 is not
-/// its partner's, and a free worker of the side's kind still takes the
-/// request. Left unnamed, the definitive answer closed the window on both
-/// workers of the pair while a worker of the other kind still counted as an
-/// alternative, so the retry found no pair to admit and the client read a
-/// `no_available_workers` refusal in place of the worker's own answer. Any
-/// other status names no side and is replayed as before.
+/// The client answer for a disaggregated side that failed to start, under the side's start code
+/// (see [`start_failure_response`]). A status the side's worker answered for the payload itself
+/// (its own `INTERNAL`, definitive for the retry layer) names that worker as the failed side, so
+/// the retry window closes on it alone and the answer stands when no other worker of its kind is
+/// available (see `attempt_ledger::FailedSide`): one side's own 500 is not its partner's, and a
+/// free worker of the side's kind still takes the request. Left unnamed, the definitive answer
+/// would close the window on both workers of the pair, the retry would find no pair to admit, and
+/// the client would read a `no_available_workers` refusal in place of the worker's own answer. Any
+/// other status names no side and is replayed.
 pub(crate) fn pd_start_failure_response(
     side: PdSide,
     worker: Option<&Arc<dyn Worker>>,
@@ -3079,31 +2944,23 @@ pub(crate) fn pd_start_failure_response(
 /// record.
 #[derive(Clone, Debug)]
 pub(crate) enum Retirement {
-    /// Its partner failed to start, and the request with it. The side's own
-    /// late failure is still this request's one word on its worker: sampled
-    /// on the breaker through the request's charges, so the attempts of one
-    /// request charge the worker once, and counted as a dispatch's is. A late
-    /// stream is aborted and earns no success: the side never produced
-    /// anything.
+    /// Its partner failed to start, and the request with it. Its own late failure is still this
+    /// request's one word on its worker: sampled on the breaker through the request's charges (so
+    /// one request charges the worker once) and counted as a dispatch's is. A late stream is
+    /// aborted and earns no success.
     PartnerFailed(Charges),
-    /// Its partner, the prefill, fell silent: the request charged that
-    /// prefill where its bound passed, and this side's late result is not its
-    /// worker's fault (the handoff it waited for never came), so it is
-    /// neither sampled nor counted. Its abort is deferred: the prefill may
-    /// yet start the handoff, which must not be torn down mid-write.
+    /// Its partner, the prefill, fell silent and was charged where its bound passed, so this side's
+    /// late result is neither sampled nor counted (the handoff it waited for never came). Its abort
+    /// is deferred: the prefill may yet start the handoff, which must not be torn down mid-write.
     PartnerSilent,
-    /// Its own silence bound passed. The request charged a worker once,
-    /// where the bound passed (the breaker sample through the ledger, the
-    /// `timeout` worker error): this side's, or its decode partner's when
-    /// the partner had stalled mid-stream (see [`decode_partner_silent`]).
-    /// Its late result is neither sampled nor counted, whatever it is. A
-    /// late stream is aborted, a late error noted.
+    /// Its own silence bound passed, and the request charged a worker once there (breaker sample
+    /// through the ledger, `timeout` worker error): this side's, or its decode partner's when the
+    /// partner had stalled mid-stream ([`decode_partner_silent`]). Its late result is neither
+    /// sampled nor counted; a late stream is aborted, a late error noted.
     Silent,
-    /// Its own first-token bound passed while a KV handoff may still be
-    /// written into it (the decode side of the sequential dispatch): charged
-    /// as [`Self::Silent`] is, and its abort deferred as
-    /// [`Self::PartnerSilent`]'s, since the handoff must not be torn down
-    /// mid-write.
+    /// Its own first-token bound passed while a KV handoff may still be written into it (the decode
+    /// side of the sequential dispatch): charged as [`Self::Silent`] is, abort deferred as
+    /// [`Self::PartnerSilent`]'s, since the handoff must not be torn down mid-write.
     HandoffSilent,
 }
 
@@ -3130,22 +2987,18 @@ impl Retirement {
     }
 }
 
-/// Finish off a side that was still dispatching when its request gave up on
-/// it: its partner failed, or its own silence bound passed
-/// ([`Retirement`]).
+/// Finish off a side that was still dispatching when its request gave up on it: its partner failed,
+/// or its own silence bound passed ([`Retirement`]).
 ///
-/// The request is already answered; what is left is the engine-side room,
-/// which the abandoned side will allocate the moment its dispatch lands and
-/// then hold for its own deadline. Dropping the side's stream as soon as it
-/// arrives is the abort path the router already uses on a client disconnect,
-/// and it is the only thing that releases that room early. The abort is
-/// deferred only when a KV handoff may still be written into the side: the
-/// decode partner of a prefill that fell silent rather than failed; a peer
-/// that failed to start writes nothing. A late failure is sampled and
-/// counted only when it is the request's one word on the worker; a side
-/// given up on for its silence charged its worker when the bound passed.
-/// A late stream earns no success either way: the side is aborted before it
-/// produced anything.
+/// The request is already answered; what is left is the engine-side room, which the abandoned side
+/// allocates the moment its dispatch lands and then holds for its own deadline. Dropping the side's
+/// stream as soon as it arrives is the abort path used on a client disconnect, and the only thing
+/// that releases that room early. The abort is deferred only when a KV handoff may still be written
+/// into the side: the decode partner of a prefill that fell silent rather than failed; a peer that
+/// failed to start writes nothing. A late failure is sampled and counted only when it is the
+/// request's one word on the worker; a side given up on for its silence charged its worker when the
+/// bound passed. A late stream earns no success either way: the side is aborted before it produced
+/// anything.
 #[expect(
     clippy::disallowed_methods,
     reason = "the abandoned PD side is retired off the request path; its dispatch is bounded by the engine's own deadline"
@@ -3204,9 +3057,8 @@ pub(crate) fn retire_pd_side(
     });
 }
 
-/// The message a prefill side's silence verdict starts with (see
-/// [`prefill_side_silent`]); it tells the verdict from an engine's own
-/// `DEADLINE_EXCEEDED`.
+/// Start of a prefill side's silence verdict message ([`prefill_side_silent`]); tells it from an
+/// engine's own `DEADLINE_EXCEEDED`.
 const PREFILL_SILENCE_MESSAGE: &str = "prefill side produced nothing within";
 
 /// The message of the verdict that puts a prefill side's silence on its
@@ -3223,10 +3075,8 @@ pub(crate) struct PrefillBound {
     dispatched: Instant,
     deadline: Instant,
     bound: Duration,
-    /// The silence a stalled decode partner is judged by (see
-    /// [`stalled_decode_partner`]): a decode side's bound for the same
-    /// prompt, which counts its prefill time once where `bound` counts it
-    /// twice (see [`liveness::decode_side_bound`]).
+    /// Silence a stalled decode partner is judged by ([`stalled_decode_partner`]): a decode side's
+    /// bound for the prompt, counting prefill time once where `bound` counts it twice.
     partner_bound: Duration,
     backlog: Arc<OnceLock<Duration>>,
 }
@@ -3314,22 +3164,19 @@ struct PrefillSilence {
     window: Duration,
 }
 
-/// The verdict on a prefill side that produced nothing within its bound, in
-/// `phase` (`dispatch`: the call returned no stream; `first_response`: the
-/// stream yielded nothing), while its worker answered no other side for its
-/// window either: the bound, or the time the backlog of a run that had not
-/// answered takes (see [`liveness::prefill_side_reprieve`]). One WARN naming
-/// the worker, the request, how long the side waited, how long the worker
-/// had answered nothing against which window and how long ago it last
-/// answered anything or showed a decode side a handoff (a handoff only
-/// reprieves, so the silence a verdict names is the worker's own), the
-/// worker-error counter under the timeout class, and
-/// the status the side's failure is reported with. Nothing else bounds this
-/// wait below the request's own timeout: the engine's health probes keep
-/// passing, the queue timeout ended at worker selection, and the admission
-/// gate only gates the dispatch. The attempt fails here; the retry layer
-/// takes the request to another prefill worker when one is available (see
-/// [`prefill_silence_response`]).
+/// The verdict on a prefill side that produced nothing within its bound, in `phase` (`dispatch`:
+/// the call returned no stream; `first_response`: the stream yielded nothing), while its worker
+/// answered no other side for its window either: the bound, or the time the backlog of a run that
+/// had not answered takes ([`liveness::prefill_side_reprieve`]). One WARN names the worker, the
+/// request, how long the side waited, how long the worker had answered nothing against which
+/// window, and how long ago it last answered anything or showed a decode side a handoff (a handoff
+/// only reprieves, so the silence named is the worker's own); the worker-error counter counts it
+/// under the timeout class.
+///
+/// Nothing else bounds this wait below the request's own timeout: the engine's health probes keep
+/// passing, the queue timeout ended at worker selection, and the admission gate only gates the
+/// dispatch. The attempt fails here; the retry layer may take the request to another prefill worker
+/// ([`prefill_silence_response`]).
 fn prefill_side_silent(
     worker: &Arc<dyn Worker>,
     connection: &'static str,
@@ -3389,10 +3236,8 @@ pub(crate) fn is_prefill_silence(status: &tonic::Status) -> bool {
 /// The words a prefill side's verdict for a failed encode dispatch begins with.
 const ENCODE_DISPATCH_FAILED_MESSAGE: &str = "the request's encode dispatch failed";
 
-/// Internal trailer attached to a typed encoder `tonic::Status` when it is
-/// surfaced as the prefill side's encode-dispatch verdict. Keeps the encoder's
-/// status code, message, and media trailers intact while marking the verdict
-/// for [`is_encode_dispatch_failure`] so neither prefill nor decode is charged.
+/// Trailer marking a typed encoder status as the prefill side's encode-dispatch verdict
+/// ([`is_encode_dispatch_failure`]), so neither prefill nor decode is charged.
 const ENCODE_VERDICT_METADATA_KEY: &str = "x-smg-encode-verdict";
 
 /// Whether an encoder worker's gRPC status represents a request/media fault
@@ -3407,19 +3252,16 @@ fn is_client_media_encode_status(status: &tonic::Status) -> bool {
         && status.http_status() == http::StatusCode::BAD_REQUEST
 }
 
-/// The verdict on a prefill side whose request's encode dispatch failed, in
-/// `phase` (the phases of [`prefill_side_silent`]): the embedding the side
-/// waits for at its rendezvous is not coming, so the side is given up on
-/// at once instead of at its silence bound. One WARN naming the worker,
-/// the request and the encode's failure; nothing is charged to the prefill
-/// worker, which never got to answer (see [`record_pd_dispatch_outcomes`]).
+/// The verdict on a prefill side whose request's encode dispatch failed, in `phase` (as in
+/// [`prefill_side_silent`]): the embedding the side waits for at its rendezvous is not coming, so
+/// the side is given up on at once, not at its silence bound. One WARN names the worker, the
+/// request and the encode's failure; nothing is charged to the prefill worker, which never got to
+/// answer ([`record_pd_dispatch_outcomes`]).
 ///
-/// When the encoder returned a typed client/media gRPC status (such as
-/// `smg-media-fault`, `media_too_large`, `invalid_multimodal_request`, or
-/// `INVALID_ARGUMENT`), that status and its trailers are preserved with
-/// [`ENCODE_VERDICT_METADATA_KEY`] so [`encode_dispatch_failure_response_for`]
-/// answers with the media/client error instead of a generic 502.
-/// Genuine encoder transport/infra/internal failures keep the generic
+/// A typed client/media gRPC status from the encoder (such as `smg-media-fault`, `media_too_large`,
+/// `invalid_multimodal_request` or `INVALID_ARGUMENT`) is preserved with its trailers under
+/// [`ENCODE_VERDICT_METADATA_KEY`], so [`encode_dispatch_failure_response_for`] answers with the
+/// media/client error. Genuine encoder transport, infra or internal failures keep the generic
 /// [`ENCODE_DISPATCH_FAILED_MESSAGE`] verdict (502).
 fn encode_failure_verdict(
     worker: &Arc<dyn Worker>,
@@ -3457,11 +3299,9 @@ pub(crate) fn is_encode_dispatch_failure(status: &tonic::Status) -> bool {
             && status.message().starts_with(ENCODE_DISPATCH_FAILED_MESSAGE))
 }
 
-/// The client answer for a failed encode dispatch: when `status` carries a
-/// typed client/media verdict preserved from the encoder worker (marked by
-/// [`ENCODE_VERDICT_METADATA_KEY`]), answer with that media/client HTTP status
-/// and error code instead of collapsing it into a generic 502; otherwise answer
-/// with the fixed 502 `encode_dispatch_failed` response. All encode-dispatch
+/// The client answer for a failed encode dispatch: a typed client/media verdict preserved from the
+/// encoder worker (marked by [`ENCODE_VERDICT_METADATA_KEY`]) answers with its HTTP status and
+/// error code; otherwise the fixed 502 `encode_dispatch_failed` response. All encode-dispatch
 /// answers are final for the retry layer.
 fn encode_dispatch_failure_response_for(status: &tonic::Status) -> Response {
     if status.metadata().contains_key(ENCODE_VERDICT_METADATA_KEY) {
@@ -3476,14 +3316,12 @@ fn encode_dispatch_failure_response_for(status: &tonic::Status) -> Response {
     encode_dispatch_failure_response()
 }
 
-/// The client answer for a failed encode dispatch: a 502 under its own
-/// error code with one fixed message, final for the retry layer. The
-/// failure's own words name the encode worker's address as registered, so
-/// they stay in the log, where the dispatch was supervised and the verdict
-/// was logged; the client learns that the embedding is not coming and
-/// nothing about the worker. The plan's encode jobs are spent (their items
-/// and SHM went with them), so a replay on another prefill worker would
-/// wait for the same embedding; the client retries with the request.
+/// The client answer for a failed encode dispatch: a 502 under its own error code with one fixed
+/// message, final for the retry layer. The failure's own words name the encode worker's address as
+/// registered, so they stay in the log; the client learns that the embedding is not coming and
+/// nothing about the worker. The plan's encode jobs are spent (their items and SHM went with them),
+/// so a replay on another prefill worker would wait for the same embedding; the client retries with
+/// the request.
 pub(crate) fn encode_dispatch_failure_response() -> Response {
     let mut response = error::bad_gateway(
         "encode_dispatch_failed",
@@ -3493,19 +3331,16 @@ pub(crate) fn encode_dispatch_failure_response() -> Response {
     response
 }
 
-/// The decode partner of a prefill side whose silence bound passed, when the
-/// silence is the partner's: on the parallel dispatch shape the prefill
-/// side's first response waits for the decode side, so a decode worker that
-/// stopped producing makes every prefill side look silent and the prefill
-/// worker answer no side at all. A decode worker that still holds streams it
-/// had been producing for and has produced nothing for `bound` (a decode
-/// side's bound for the prompt, see [`PrefillBound`]) has stalled
-/// ([`Worker::output_silence`]); one that is still producing, or
-/// holds no such stream (its streams ended, or its in-flight work has shown
-/// nothing yet: a frozen prefill in front of an idle decode looks like that,
-/// and the prefill keeps the verdict as before), is not read as the cause.
-/// `None` without a partner (the sequential shape sends the decode side
-/// after the prefill answered, so a silent prefill there is its own).
+/// The decode partner of a prefill side whose silence bound passed, when the silence is the
+/// partner's: on the parallel shape the prefill side's first response waits for the decode side, so
+/// a stalled decode worker makes every prefill side look silent and the prefill worker answer no
+/// side at all. A decode worker that still holds streams it had been producing for and has produced
+/// nothing for `bound` (a decode side's bound for the prompt, see [`PrefillBound`]) has stalled
+/// ([`Worker::output_silence`]); one that is still producing, or holds no such stream (its streams
+/// ended, or its in-flight work has shown nothing yet: a frozen prefill in front of an idle decode
+/// looks like that, and the prefill keeps the verdict), is not read as the cause. `None` without a
+/// partner (the sequential shape sends the decode side after the prefill answered, so a silent
+/// prefill there is its own).
 fn stalled_decode_partner(
     partner: Option<&Arc<dyn Worker>>,
     bound: Duration,
@@ -3517,14 +3352,12 @@ fn stalled_decode_partner(
     Some((Arc::clone(decode), silence))
 }
 
-/// The verdict on a prefill side that produced nothing within its bound
-/// while its decode partner had stalled mid-stream (see
-/// [`stalled_decode_partner`]): one WARN naming the decode worker, the
-/// prefill worker and the request, the worker-error counter under the
-/// timeout class for the DECODE worker, and the status the attempt fails
-/// with, which the retry layer may take to another decode worker (see
-/// [`decode_silence_response`]). Nothing is charged to the prefill worker,
-/// which was waiting on its partner.
+/// The verdict on a prefill side that produced nothing within its bound while its decode partner
+/// had stalled mid-stream ([`stalled_decode_partner`]): one WARN names the decode worker, the
+/// prefill worker and the request; the worker-error counter counts it under the timeout class for
+/// the DECODE worker; the attempt fails with a status the retry layer may take to another decode
+/// worker ([`decode_silence_response`]). Nothing is charged to the prefill worker, which was
+/// waiting on its partner.
 fn decode_partner_silent(
     prefill: &Arc<dyn Worker>,
     decode: &Arc<dyn Worker>,
@@ -3579,17 +3412,15 @@ pub(crate) fn decode_silence_response(
     response
 }
 
-/// The breaker samples of a parallel dispatch whose two sides both answered
-/// (client errors don't count as failures). A dispatch that succeeded is
-/// sampled once the side's first response is in: the prefill's where its
-/// first response is awaited, as the sequential path samples it after the
-/// drain; the decode's by the tracked side (`attribute_pd_sides`), since its
-/// first response waits for the handoff. A side that was accepted into
-/// silence, or whose stream fails at once, is one failure of its worker,
-/// not a success and then a failure, which would reset the breaker's streak
-/// every time. A prefill dispatch that ended with the decode verdict (its
-/// partner had stalled while the decode's own call had already returned its
-/// stream) is charged where the verdict put it, the decode.
+/// The breaker samples of a parallel dispatch whose two sides both answered (client errors don't
+/// count as failures). A dispatch that succeeded is sampled once the side's first response is in:
+/// the prefill's where its first response is awaited, as the sequential path samples it after the
+/// drain; the decode's by the tracked side (`attribute_pd_sides`), since its first response waits
+/// for the handoff. A side accepted into silence, or whose stream fails at once, is one failure of
+/// its worker, not a success and then a failure, which would reset the breaker's streak every time.
+/// A prefill dispatch that ended with the decode verdict (its partner had stalled while the
+/// decode's own call had already returned its stream) is charged where the verdict put it, the
+/// decode.
 fn record_pd_dispatch_outcomes(
     workers: &WorkerSelection,
     ledger: &AttemptLedger,
@@ -3654,19 +3485,15 @@ pub(crate) fn prefill_silence_response(
 /// round it ended is void (see [`void_round`]).
 const LATE_POLL_TOLERANCE: Duration = Duration::from_millis(250);
 
-/// Until when a side waits on, unjudged, when the timer of its silence
-/// bound was polled later than `deadline` by more than
-/// [`LATE_POLL_TOLERANCE`]: the router itself did not run across the
-/// deadline, so the round says nothing about the worker, whose answer may
-/// sit unread. Nothing is judged and nothing is charged: the side waits on
-/// for the lateness, where an answer that sat unread ends the wait at once.
-/// `voided` is what the void rounds of this wait have added so far: they add
-/// up to one `bound` at most, so a worker that is silent gets its verdict
-/// at most one `bound` later, however late the router's timers stay. `None`
-/// when the timer was polled on time, or the wait has spent that `bound`:
-/// the round is judged. The clock is read behind an elapsed timer alone; a
-/// void round is told in one DEBUG line with the request, the worker and
-/// the lateness.
+/// Until when a side waits on, unjudged, when the timer of its silence bound was polled later than
+/// `deadline` by more than [`LATE_POLL_TOLERANCE`]: the router itself did not run across the
+/// deadline, so the round says nothing about the worker, whose answer may sit unread. Nothing is
+/// judged or charged; an answer that sat unread ends the wait at once. `voided` is what the void
+/// rounds of this wait have added so far: they add up to one `bound` at most, so a silent worker
+/// gets its verdict at most one `bound` later, however late the router's timers stay. `None` when
+/// the timer was polled on time, or the wait has spent that `bound`: the round is judged. The clock
+/// is read behind an elapsed timer alone; a void round is logged in one DEBUG line with the
+/// request, the worker and the lateness.
 pub(crate) fn void_round(
     deadline: Instant,
     bound: Duration,
@@ -3693,14 +3520,12 @@ pub(crate) fn void_round(
     Some(now + more)
 }
 
-/// One check of a prefill side past its deadline, in `phase`: how much
-/// longer it waits (see [`liveness::prefill_side_reprieve`]), or the
-/// verdict that takes its place. Once its worker has answered nothing
-/// within the side's bound, a decode `partner` that had stalled mid-stream
-/// takes the verdict at once (see [`stalled_decode_partner`]; the parallel
-/// shape passes the decode worker, the sequential shape none), whatever the
-/// worker's backlog; otherwise the prefill's verdict, once the worker has
-/// been silent for its window.
+/// One check of a prefill side past its deadline, in `phase`: how much longer it waits
+/// ([`liveness::prefill_side_reprieve`]), or the verdict that takes its place. Once its worker has
+/// answered nothing within the side's bound, a decode `partner` that had stalled mid-stream takes
+/// the verdict at once ([`stalled_decode_partner`]; the parallel shape passes the decode worker,
+/// the sequential shape none), whatever the worker's backlog; otherwise the prefill's verdict, once
+/// the worker has been silent for its window.
 fn judge_prefill_side(
     worker: &Arc<dyn Worker>,
     partner: Option<&Arc<dyn Worker>>,
@@ -3743,26 +3568,21 @@ fn judge_prefill_side(
     }
 }
 
-/// Await a prefill side's dispatch within its bound. Past the deadline the
-/// side waits on while its worker keeps answering other sides, or while the
-/// worker's current run of prompts has not answered yet and has not gone
-/// unanswered for the time its backlog takes (see [`judge_prefill_side`]);
-/// once it is judged silent, the still-pending call is retired off the
-/// request path (its room is aborted when it lands) and the silence verdict
-/// takes its place: the prefill's, or its decode `partner`'s when the
-/// partner had stalled mid-stream. Without a bound or a worker to charge,
-/// the call is awaited as it is. The request's encode dispatch, when one is
-/// watched (`wait`), is raced beside both sides' dispatches by the caller
-/// ([`dispatch_pd_sides`]), bound or not, and here beside the call: once it
-/// has failed the caller has given the side up and retired it off the
-/// request path, so from then on the call is awaited as it is, with no
-/// silence verdict to charge the worker for the embedding that is not
-/// coming, and without the watch: held by a retired call it would keep the
-/// request's other encode sends alive past the request (see
-/// [`supervise_encode_sends`]). The first-response phase races the watch
-/// again ([`first_prefill_response_within`], through its own
-/// [`PrefillWait`]). In both phases a round whose timer was polled late is
-/// void and judges nothing (see [`void_round`]).
+/// Await a prefill side's dispatch within its bound. Past the deadline the side waits on while its
+/// worker keeps answering other sides, or while the worker's current run of prompts has not
+/// answered yet and has not gone unanswered for the time its backlog takes
+/// ([`judge_prefill_side`]); once judged silent, the still-pending call is retired off the request
+/// path (its room is aborted when it lands) and the silence verdict takes its place: the prefill's,
+/// or its decode `partner`'s when the partner had stalled mid-stream. Without a bound or a worker
+/// to charge, the call is awaited as it is.
+///
+/// The request's encode dispatch, when watched (`wait`), is raced beside both sides' dispatches by
+/// the caller ([`dispatch_pd_sides`]), bound or not, and here beside the call: once it has failed,
+/// the caller has retired the side, so the call is awaited as it is, with no silence verdict for an
+/// embedding that is not coming, and without the watch: held by a retired call, it would keep the
+/// request's other encode sends alive past the request ([`supervise_encode_sends`]). The
+/// first-response phase races the watch again ([`first_prefill_response_within`], through its own
+/// [`PrefillWait`]). In both phases a round whose timer was polled late is void ([`void_round`]).
 pub(crate) async fn dispatch_prefill_within(
     wait: PrefillWait,
     mut dispatch: SideDispatch,
@@ -3964,9 +3784,8 @@ pub(crate) mod tests {
     /// A boxed encode send, as the supervisor's tests build them.
     type EncodeSend = Pin<Box<dyn Future<Output = Result<(), EncodeDispatchFailure>> + Send>>;
 
-    /// The void rounds of one wait add up to one bound at most: late polls
-    /// are void until the wait has spent it, and the late poll after that is
-    /// judged, as a poll on time is.
+    /// The void rounds of one wait add up to one bound at most: late polls are void until the wait
+    /// has spent it, then judged like an on-time poll.
     #[test]
     fn the_void_rounds_of_one_wait_add_up_to_one_bound() {
         let bound = Duration::from_secs(1);
@@ -4000,10 +3819,8 @@ pub(crate) mod tests {
         assert_eq!(unspent, Duration::ZERO, "a poll on time is judged");
     }
 
-    /// A decode side retired because its prefill fell silent is not charged
-    /// for failing late: the handoff it waited for never came, and the
-    /// request charged the prefill where the bound passed. A partner that
-    /// failed to start still charges, as before.
+    /// A decode side retired because its prefill fell silent is not charged for failing late (the
+    /// handoff it waited for never came); a partner that failed to start still charges.
     #[tokio::test]
     async fn the_partner_of_a_silent_prefill_is_not_charged_for_its_late_failure() {
         let decode: Arc<dyn Worker> = Arc::new(
@@ -4038,10 +3855,8 @@ pub(crate) mod tests {
         assert!(Retirement::Silent.charges().is_none());
     }
 
-    /// A side retired because its partner failed to start samples only a late
-    /// failure on its worker: its late stream is aborted and earns no success
-    /// (the side never produced anything), so a failure before it stands and
-    /// the next one opens a breaker set to two.
+    /// A side retired because its partner failed to start samples only a late failure, and earns no
+    /// success from its late stream: the next failure opens a breaker set to two.
     #[tokio::test]
     async fn the_late_stream_of_a_side_retired_for_its_partners_failure_earns_no_breaker_success() {
         use smg_worker::health::circuit_breaker::CircuitState;
@@ -4075,10 +3890,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// Two attempts of one request each retire the decode side after the
-    /// prefill failed to start: the side's late failures are that request's
-    /// one word on its worker, so a breaker set to two stays closed and the
-    /// next request's failure opens it.
+    /// Two attempts of one request retire the decode side after the prefill failed to start: their
+    /// late failures are one word on the worker, so a breaker set to two stays closed.
     #[tokio::test]
     async fn the_retired_sides_of_one_request_charge_one_breaker_failure() {
         let decode: Arc<dyn Worker> = Arc::new(
@@ -4266,9 +4079,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A side whose dispatch fails with the engine's rendezvous verdict is
-    /// counted under the rendezvous family, by side and phase; any other
-    /// dispatch failure of a side is not.
+    /// A side whose dispatch fails with the engine's rendezvous verdict is counted under the
+    /// rendezvous family, by side and phase; any other dispatch failure is not.
     #[test]
     fn a_side_that_fails_its_rendezvous_at_dispatch_is_counted() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -4339,12 +4151,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// A worker's refusal of a constraint its engine cannot enforce is the
-    /// request's 400 under `unsupported_constraint`, in the worker's words
-    /// alone: on a single worker it is not `start_generation_failed`, on a
-    /// disaggregated pair not the prefill's `prefill_worker_failed_to_start`,
-    /// and no other worker is tried. On `/v1/messages` it leaves in the
-    /// messages envelope, the code in the header alone.
+    /// A worker's constraint refusal is the request's 400 `unsupported_constraint` in the worker's
+    /// words, tried on no other worker; `/v1/messages` gets the messages envelope.
     #[tokio::test]
     async fn a_refused_constraint_at_start_is_the_requests_400_under_no_sides_code() {
         use smg_grpc_client::constraint_refused_status;
@@ -4441,10 +4249,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// A side's start the worker cancelled (its connection closed under
-    /// the call) is the worker's failure, not a rejection of the request: a
-    /// 502 under the side's code, which the retry layer replays on another
-    /// worker, never a 400 the client would read as its own mistake.
+    /// A side's start the worker cancelled (its connection closed under the call) is the worker's
+    /// failure: a 502 under the side's code, replayed on another worker, never a 400.
     #[test]
     fn a_side_start_the_worker_cancelled_is_a_retryable_502_not_a_rejection() {
         use crate::routers::common::retry::is_retryable_response;
@@ -4466,10 +4272,8 @@ pub(crate) mod tests {
         assert!(is_retryable_response(&cancelled));
     }
 
-    /// A side start that failed in the HTTP/2 layer (the connection to the
-    /// worker went away under the call) is the worker's transport failure: a
-    /// retryable 502, not the worker's own answer for the payload, whatever
-    /// code tonic picked from the frame's reason.
+    /// A side start that failed in the HTTP/2 layer (the connection went away under the call) is
+    /// the worker's transport failure: a retryable 502, whatever code tonic picked.
     #[test]
     fn a_side_start_lost_to_an_http2_fault_is_a_retryable_502_not_the_workers_answer() {
         use smg_grpc_client::h2::{Error, Reason};
@@ -4492,13 +4296,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// A side's own `INTERNAL` before its first byte is the worker's
-    /// definitive answer for the payload, and names the side's worker as the
-    /// failed side: the retry window closes on that worker alone, its partner
-    /// stays selectable, the request moves to another worker of the side's
-    /// kind when one is available, and the answer stands when none is. A
-    /// status that is not the worker's own answer names no side and is
-    /// replayed as before.
+    /// A side's own `INTERNAL` before its first byte names its worker as the failed side: the
+    /// window closes on it alone, and the answer stands when no other worker of the kind is
+    /// available.
     #[test]
     fn a_sides_own_500_before_its_first_byte_closes_the_window_on_its_worker_alone() {
         use crate::routers::common::attempt_ledger::is_definitive_failure;
@@ -4769,9 +4569,8 @@ pub(crate) mod tests {
         })
     }
 
-    /// A prefill that times out must be reported without waiting for the
-    /// decode side, and the decode's dispatch must come back so its room can
-    /// be released instead of being left to the engine's own deadline.
+    /// A prefill that times out is reported without waiting for the decode side, and the decode's
+    /// dispatch comes back so its room is released, not left to the engine's own deadline.
     #[tokio::test(start_paused = true)]
     async fn a_failed_prefill_answers_without_waiting_for_the_decode_side() {
         let started = tokio::time::Instant::now();
@@ -4792,10 +4591,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A prefill whose call returned a stream that fails at its first item
-    /// (the call's status, or an engine's error finish) is answered the same
-    /// way: the decode call is not waited for. A first item that is a
-    /// response fails nothing: it stays held for its reader.
+    /// A prefill stream that fails at its first item is answered without waiting for the decode
+    /// call; a first item that is a response fails nothing and stays held for its reader.
     #[tokio::test]
     async fn a_prefill_stream_that_fails_at_once_answers_without_waiting_for_the_decode_call() {
         for (first, status) in [(Vec::new(), "13"), (vec![complete(0, "error")], "0")] {
@@ -4850,9 +4647,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// While the prefill side dispatches, the decode side's first item is
-    /// pulled ahead and held for its reader, booked on nothing; only output
-    /// is a handoff of the prefill worker's (an end is not).
+    /// While the prefill side dispatches, the decode side's first item is pulled ahead and held for
+    /// its reader, booked on nothing; only output counts as a handoff, an end does not.
     #[tokio::test(start_paused = true)]
     async fn the_decode_sides_first_item_is_pulled_ahead_while_the_prefill_dispatches() {
         let workers = tokenspeed_pair();
@@ -4918,13 +4714,9 @@ pub(crate) mod tests {
         )));
     }
 
-    /// The request's encode dispatch fails while both sides still dispatch,
-    /// no bound on either (the silence rule off): the prefill side is given
-    /// up on the moment the failure is known, the decode dispatch comes
-    /// back as its partner, and the attempt answers a 502 under its own
-    /// code that the retry layer does not replay (the plan's encode jobs
-    /// are spent), names no failed side and carries neither the encode
-    /// worker's address nor the failure's words.
+    /// The encode dispatch fails while both sides still dispatch, unbounded: the prefill is given
+    /// up on, the decode dispatch comes back, and the answer is a final 502 naming no side or
+    /// encode address.
     #[tokio::test(start_paused = true)]
     async fn a_pd_dispatch_whose_encode_dispatch_failed_is_given_up_on_at_once() {
         let workers = tokenspeed_pair();
@@ -4996,11 +4788,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// The prefill side answered its dispatch first (a servicer that returns
-    /// on submission) and the decode side still dispatches (one that holds
-    /// its headers until the KV arrives): the encode's failure still ends
-    /// the dispatch, the answered prefill stream dropped, the decode
-    /// dispatch handed back as the partner.
+    /// The prefill side answered first (a servicer that returns on submission) while the decode
+    /// side still dispatches: the encode's failure still ends the dispatch, the decode dispatch
+    /// handed back.
     #[tokio::test(start_paused = true)]
     async fn an_encode_dispatch_failure_after_the_prefill_answered_still_ends_the_dispatch() {
         let workers = tokenspeed_pair();
@@ -5028,10 +4818,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// The decode side answered first and the prefill still dispatches: the
-    /// encode's failure ends the dispatch with both verdicts in, the
-    /// prefill's being the encode verdict and the decode's answer kept for
-    /// its deferred abort.
+    /// The decode side answered first while the prefill still dispatches: the encode's failure ends
+    /// the dispatch with both verdicts in, the decode's answer kept for its deferred abort.
     #[tokio::test(start_paused = true)]
     async fn an_encode_dispatch_failure_after_the_decode_answered_ends_the_dispatch_with_both_in() {
         let workers = tokenspeed_pair();
@@ -5056,9 +4844,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// One refused send is published while a sibling send is still in
-    /// flight: the supervisor reads the outcomes as they land, not after
-    /// the last one.
+    /// One refused send is published while a sibling send is still in flight: the supervisor reads
+    /// outcomes as they land, not after the last.
     #[tokio::test(start_paused = true)]
     async fn the_first_failed_encode_send_is_published_while_a_sibling_is_still_pending() {
         let (failed_tx, mut failed_rx) = watch::channel(None);
@@ -5117,11 +4904,9 @@ pub(crate) mod tests {
         assert!(is_prefill_silence(&failure(result)));
     }
 
-    /// A prefill dispatch whose request's encode dispatch failed is retired
-    /// by the caller ([`dispatch_pd_sides`]) and awaited off the request
-    /// path as it is: past its bound it is not judged silent, so the
-    /// embedding that is not coming charges its worker neither the timeout
-    /// error nor the warning.
+    /// A prefill dispatch whose request's encode dispatch failed is retired by the caller
+    /// ([`dispatch_pd_sides`]) and awaited as it is: past its bound it is not judged silent, so its
+    /// worker gets neither the timeout error nor the warning.
     #[tokio::test(start_paused = true)]
     async fn a_prefill_dispatch_behind_a_failed_encode_is_not_judged_silent_past_its_bound() {
         let workers = tokenspeed_pair();
@@ -5186,12 +4971,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// The decode side fails to start while the prefill side still
-    /// dispatches behind its request's encode watch: the prefill side is
-    /// dropped, not retired. Its call is cancelled, its worker is neither
-    /// sampled nor counted for it, and the request's encode sends end once
-    /// the request lets go of the watch. With no encode stage the prefill
-    /// side is retired as before.
+    /// The decode side fails to start while the prefill still dispatches behind its encode watch:
+    /// the prefill is dropped, not retired (call cancelled, worker neither sampled nor counted).
+    /// With no encode stage it is retired.
     #[test]
     fn a_prefill_side_behind_an_encode_watch_is_dropped_when_its_decode_partner_fails_first() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -5323,9 +5105,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// The encode verdict is its own kind: neither a prefill nor a decode
-    /// silence, so no silence accounting applies to it, and its client
-    /// answer is a final 502 under its own code. Its breaker accounting is
+    /// The encode verdict is its own kind, neither a prefill nor a decode silence: no silence
+    /// accounting, and a final 502 under its own code. Its breaker accounting is
     /// `the_encode_verdict_charges_neither_sides_breaker`.
     #[test]
     fn the_encode_verdict_is_neither_a_silence_nor_a_sides_fault() {
@@ -5343,12 +5124,9 @@ pub(crate) mod tests {
         assert!(!is_retryable_response(&response));
     }
 
-    /// The first-response phase races the watch too, ahead of the stream:
-    /// a failure already reported ends the wait at the first poll with the
-    /// `first_response` phase named, before the stream is read. (No engine
-    /// stream can be held open in a unit test without its transport, so the
-    /// stream here would end at once; the timing of the race is the
-    /// dispatch test's and the bed's.)
+    /// The first-response phase races the watch ahead of the stream: a failure already reported
+    /// ends the wait at the first poll, before the stream (which ends at once here: no engine
+    /// stream stays open without its transport) is read, with the `first_response` phase named.
     #[tokio::test]
     async fn a_prefill_first_response_wait_ends_on_a_reported_encode_dispatch_failure() {
         let workers = tokenspeed_pair();
@@ -5376,10 +5154,9 @@ pub(crate) mod tests {
         assert!(!is_prefill_silence(&status) && !is_decode_silence(&status));
     }
 
-    /// With the rule off there is no bound, and still a prefill side behind
-    /// an encode worker does not wait for an embedding that is not coming:
-    /// its first response is awaited beside the watch alone, and a failure
-    /// reported on it ends the wait with the `first_response` phase named.
+    /// With the rule off, a prefill side behind an encode worker still does not wait for an
+    /// embedding that is not coming: a failure on the watch ends the wait with the `first_response`
+    /// phase named.
     #[tokio::test]
     async fn a_prefill_first_response_wait_without_a_bound_still_ends_on_an_encode_failure() {
         let workers = tokenspeed_pair();
@@ -5431,10 +5208,8 @@ pub(crate) mod tests {
         assert!(matches!(first, FirstItem::Response), "{first:?}");
     }
 
-    /// A replay gets `None` (the first attempt took the plan) and races the
-    /// watch the first attempt left on the context: an encode send that
-    /// fails after the first attempt returned ends the replay's wait as it
-    /// would have the first attempt's.
+    /// A replay gets `None` (the first attempt took the plan) and races the watch the first attempt
+    /// left: an encode send failing after the first attempt returned ends the replay's wait.
     #[tokio::test(start_paused = true)]
     async fn a_replay_races_the_watch_the_first_attempt_left() {
         let (first_attempts_watch, failed_tx) = encode_watch();
@@ -5484,10 +5259,9 @@ pub(crate) mod tests {
         EncodeDispatchFailure::Status(Box::new(status))
     }
 
-    /// Typed client/media gRPC statuses returned by a managed encoder worker are
-    /// surfaced with their own HTTP status and error code (non-retryable, uncharged
-    /// to P/D), while genuine encoder internal/unavailable/transport failures stay
-    /// 502 `encode_dispatch_failed`.
+    /// Typed client/media statuses from an encoder worker surface with their own HTTP status and
+    /// code (non-retryable, uncharged to P/D); genuine encoder failures stay 502
+    /// `encode_dispatch_failed`.
     #[tokio::test]
     async fn encoder_client_media_verdicts_preserve_status_while_infra_stays_502() {
         let workers = tokenspeed_pair();
@@ -5594,9 +5368,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// When Prefill fails first with a cascading abort (e.g. 500 from encoder
-    /// `notify_forget`), the grace window lets the encoder's in-flight typed
-    /// client/media error win deterministically instead of surfacing a 500.
+    /// When Prefill fails first with a cascading abort (e.g. 500 from encoder `notify_forget`), the
+    /// grace window lets the encoder's typed client/media error win.
     #[tokio::test(start_paused = true)]
     async fn prefill_cascading_abort_waits_briefly_for_typed_encode_failure() {
         let workers = tokenspeed_pair();
@@ -5644,9 +5417,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// When Decode fails locally with `P layout export failed` (either before or
-    /// after Prefill opened stream headers), the grace window lets the encoder's
-    /// typed media fault win so neither Decode nor Prefill surfaces a spurious 502/500.
+    /// When Decode fails locally with `P layout export failed` (before or after Prefill opened
+    /// stream headers), the grace window lets the encoder's typed media fault win.
     #[tokio::test(start_paused = true)]
     async fn decode_layout_export_cancel_waits_for_typed_encode_failure() {
         let workers = tokenspeed_pair();
@@ -5704,9 +5476,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// When Prefill fails on its own after the encoder supervisor already
-    /// finished cleanly, the grace helper returns immediately without waiting
-    /// out `ENCODE_FAILURE_GRACE`.
+    /// When Prefill fails on its own after the encoder supervisor finished cleanly, the grace
+    /// helper returns at once, without waiting out `ENCODE_FAILURE_GRACE`.
     #[tokio::test(start_paused = true)]
     async fn prefill_failure_after_clean_encode_returns_without_grace_delay() {
         let workers = tokenspeed_pair();
@@ -5731,10 +5502,9 @@ pub(crate) mod tests {
         assert_eq!(error.code(), tonic::Code::Internal);
     }
 
-    /// When Prefill's first stream item is `FirstItem::Failure` while the
-    /// encoder's typed client/media fault is arriving, `first_prefill_response_within`
-    /// surfaces the encoder's verdict (with or without a silence bound) rather than
-    /// leaving Prefill's cascading 500.
+    /// When Prefill's first item is `FirstItem::Failure` while the encoder's typed media fault
+    /// arrives, `first_prefill_response_within` surfaces the encoder's verdict, with or without a
+    /// bound.
     #[tokio::test]
     async fn first_prefill_failure_waits_for_typed_encode_failure() {
         let workers = tokenspeed_pair();
@@ -5774,8 +5544,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A text-only EPD request has no encode dispatch to watch, on its first
-    /// attempt or a replay: both are judged by their bounds as before.
+    /// A text-only EPD request has no encode dispatch to watch, on its first attempt or a replay:
+    /// both are judged by their bounds.
     #[tokio::test]
     async fn a_text_only_attempt_and_its_replay_race_no_watch() {
         let mut carried = None;
@@ -5901,12 +5671,9 @@ pub(crate) mod tests {
             .is_err());
     }
 
-    /// The encode verdict charges neither side's breaker: the prefill worker
-    /// never got to answer and its decode partner waited for a handoff that
-    /// could not come. The verdict's 400 would count as a breaker success if
-    /// it were sampled, so each breaker starts one failure short of opening:
-    /// a sampled success would reset that streak, and the one failure after
-    /// the recorders would not open it.
+    /// The encode verdict charges neither side's breaker: the prefill never got to answer and its
+    /// decode partner waited for a handoff that could not come. Its 400 would sample as a success,
+    /// so each breaker starts one failure short of opening and must still open on the next one.
     #[test]
     fn the_encode_verdict_charges_neither_sides_breaker() {
         let worker = |url: &str, worker_type: WorkerType| -> Arc<dyn Worker> {
@@ -5951,10 +5718,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// A prefill call that has returned no stream by its bound is given up on
-    /// at the bound, not at the request's timeout: the verdict names the
-    /// silence, and the attempt answers a 504 under its own code that the
-    /// retry layer may take to another prefill worker, this one excluded.
+    /// A prefill call that returned no stream by its bound is given up on at the bound, not the
+    /// request's timeout: a 504 under its own code that the retry layer may take to another prefill
+    /// worker.
     #[tokio::test(start_paused = true)]
     async fn a_prefill_dispatch_past_its_bound_is_given_up_on_at_the_bound() {
         let workers = tokenspeed_pair();
@@ -6006,12 +5772,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// The first media prompt of a fresh deployment (95 tokens) dispatched to
-    /// a prefill worker that has answered nothing, with the encoder's first
-    /// forward in front of its answer: the side as `dispatch_prefill_within`
-    /// drives it under `bound`, answering as `side` does (the stubs answer
-    /// with a failure of their own, which passes through as a late side's
-    /// does, or never).
+    /// The first media prompt of a fresh deployment (95 tokens) sent to a prefill worker that has
+    /// answered nothing, with the encoder's first forward in front of its answer, as
+    /// `dispatch_prefill_within` drives it under `bound`.
     async fn first_media_prompt(
         prefill: &Arc<dyn Worker>,
         bound: PrefillBound,
@@ -6032,12 +5795,9 @@ pub(crate) mod tests {
         .await
     }
 
-    /// The first media request of a fresh encode-prefill-decode deployment:
-    /// the prefill side's first response waits on the encoder's first
-    /// forward and the transfer before the prefill worker's own, and its
-    /// worker has answered nothing. A plain side's bound (a request that
-    /// carries no encode rooms) gives it up at the threshold while the
-    /// encoder still runs.
+    /// The first media request of a fresh EPD deployment: the prefill's first response waits on the
+    /// encoder's forward and the transfer. A plain side's bound (no encode rooms) gives it up at
+    /// the threshold while the encoder still runs.
     #[tokio::test(start_paused = true)]
     async fn a_first_prefill_dispatch_under_a_plain_bound_is_given_up_on_while_the_encoder_runs() {
         let workers = tokenspeed_pair();
@@ -6062,10 +5822,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// The same first media request behind an encode worker: the side's
-    /// bound is the cold-shape grace, so the answer that comes at 3.5 s
-    /// passes through, and a stalled decode partner is still judged by a
-    /// decode side's bound.
+    /// The same request behind an encode worker: the side's bound is the cold-shape grace, so the
+    /// answer at 3.5 s passes through, and a stalled decode partner is still judged by a decode
+    /// side's bound.
     #[tokio::test(start_paused = true)]
     async fn a_first_prefill_dispatch_behind_an_encode_worker_waits_out_the_encoders_first_forward()
     {
@@ -6099,9 +5858,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// A first media request behind an encode worker whose prefill side
-    /// never answers is still given up on, at the grace and not later, with
-    /// the verdict naming the window it was judged against.
+    /// A first media request behind an encode worker whose prefill never answers is given up on at
+    /// the grace, not later, with the verdict naming the window it was judged against.
     #[tokio::test(start_paused = true)]
     async fn a_first_prefill_dispatch_behind_an_encode_worker_that_never_answers_is_given_up_on_at_the_grace(
     ) {
@@ -6151,9 +5909,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// A prefill that answers, or fails on its own, within its bound passes
-    /// through as it is; an engine's own deadline is not the verdict; without
-    /// a bound the call is awaited as before.
+    /// A prefill that answers, or fails on its own, within its bound passes through; an engine's
+    /// own deadline is not the verdict; without a bound the call is awaited.
     #[tokio::test(start_paused = true)]
     async fn a_prefill_that_answers_within_its_bound_passes_through() {
         let workers = tokenspeed_pair();
@@ -6196,9 +5953,8 @@ pub(crate) mod tests {
         assert_eq!(status.message(), "refused");
     }
 
-    /// A prefill stream that answers (here: ends) within its bound is left
-    /// for its reader as it was, and what came is named: the end is not a
-    /// response the breaker would sample a success for.
+    /// A prefill stream that answers (here: ends) within its bound is left for its reader, and what
+    /// came is named: an end is not a response the breaker would sample a success for.
     #[tokio::test]
     async fn a_prefill_stream_that_answers_within_its_bound_is_left_for_its_reader() {
         let workers = tokenspeed_pair();
@@ -6223,12 +5979,9 @@ pub(crate) mod tests {
         assert!(stream.next().await.is_none(), "the end is replayed");
     }
 
-    /// A prefill call past its bound waits on while its worker answers other
-    /// sides: the verdict is on the worker, not the side. The worker answers
-    /// another side half a second in, so the call is given up on a bound
-    /// after that answer, not at its own bound. (Real time: the worker's
-    /// stamps are on the gateway clock, which a paused runtime does not
-    /// move.)
+    /// A call past its bound waits on while its worker answers other sides (the verdict is on the
+    /// worker): answered at 0.5 s, it is given up on a bound after that. (Real time: stamps are on
+    /// the gateway clock.)
     #[tokio::test]
     async fn a_prefill_dispatch_past_its_bound_waits_on_while_its_worker_answers() {
         let workers = tokenspeed_pair();
@@ -6271,12 +6024,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// A side's bound is read at its dispatch. The longest prompt yet landing
-    /// on the worker behind it blocks the engine for the side too while it
-    /// builds, so the side is not given up on at its own bound: it waits out
-    /// the cold-shape grace a bound at a time, and once the shape is shown
-    /// (the longer prompt's first token) it is judged by the worker's
-    /// answers as before, a bound after that answer. (Real time, as above.)
+    /// A side's bound is read at its dispatch. The longest prompt yet landing on its worker blocks
+    /// the engine too while it builds, so the side waits out the cold-shape grace a bound at a
+    /// time, then is judged by the worker's answers. (Real time, as above.)
     #[tokio::test]
     async fn a_prefill_dispatch_in_flight_before_a_longer_prompt_waits_through_the_build() {
         let workers = tokenspeed_pair();
@@ -6329,17 +6079,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// A worker that answered its last prompt and then sat idle, longer
-    /// than the backlog of its next run takes, gets that run: two 10k
-    /// prompts (two seconds at the cold prior), no longer than it has
-    /// answered (no cold shape). The first side was dispatched to an empty
-    /// book, so its bound is short, and the engine need not answer it first.
-    /// The idle spell is no silence: the run has gone unanswered for one
-    /// second at the side's bound, short of its backlog's two, so the side
-    /// waits on and its call lands (here with a failure of its own, which
-    /// passes through) instead of the silence verdict at its bound. Counted
-    /// from the answer before the idle spell, the worker would have been
-    /// silent past both. (Real time, as above.)
+    /// A worker idle (after answering) for longer than its next run's backlog takes gets that run
+    /// (two 10k prompts, no cold shape): the idle spell is no silence, so the side waits on instead
+    /// of the verdict at its bound. (Real time, as above.)
     #[tokio::test]
     async fn a_prefill_dispatch_in_a_burst_after_an_idle_spell_waits_on_past_its_bound() {
         let workers = tokenspeed_pair();
@@ -6382,10 +6124,9 @@ pub(crate) mod tests {
         assert_eq!(status.message(), "late side");
     }
 
-    /// A burst on a worker that has answered nothing yet (a gateway that
-    /// just started, or a fresh worker): its run waits for its first answer
-    /// from the burst, and the side waits on while the burst has the time
-    /// it needs. (Real time, as above.)
+    /// A burst on a worker that has answered nothing yet (fresh gateway or worker): the run waits
+    /// for its first answer, and the side waits on while the burst has the time it needs. (Real
+    /// time, as above.)
     #[tokio::test]
     async fn a_prefill_dispatch_in_a_burst_on_a_worker_that_never_answered_waits_on_past_its_bound()
     {
@@ -6420,12 +6161,9 @@ pub(crate) mod tests {
         assert_eq!(status.message(), "late side");
     }
 
-    /// A frozen worker is still given up on: with 20k prompt tokens pending
-    /// (two seconds at the cold prior) and nothing ever answered, a side
-    /// bounded at one second waits until the run has gone unanswered for the
-    /// time that backlog takes, and no longer: prompts that go on arriving
-    /// once the backlog was read at the side's bound do not extend it.
-    /// (Real time, as above.)
+    /// A frozen worker is still given up on: with 20k tokens pending (two seconds at the cold
+    /// prior) and nothing answered, a one-second side waits for that backlog only; later prompts do
+    /// not extend it. (Real time, as above.)
     #[tokio::test]
     async fn a_prefill_dispatch_on_a_frozen_worker_is_given_up_on_once_its_backlog_had_its_time() {
         let workers = tokenspeed_pair();
@@ -6489,11 +6227,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// A worker that was answering, then froze in the middle of a run while
-    /// prompts go on arriving faster than it ever prefilled: its run has
-    /// answered, so the side is judged by the worker's latest answer alone,
-    /// and given up on a bound after it whatever the backlog, as before the
-    /// run's first answer was allowed for. (Real time, as above.)
+    /// A worker that was answering, then froze mid-run while prompts arrive faster than it
+    /// prefilled: its run has answered, so the side is judged by the worker's latest answer alone,
+    /// a bound after it. (Real time, as above.)
     #[tokio::test]
     async fn a_prefill_dispatch_on_a_worker_frozen_mid_run_is_given_up_on_a_bound_after_its_last_answer(
     ) {
@@ -6544,12 +6280,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// The same freeze at the start of a run (the answer that emptied the
-    /// worker's book was its last), prompts arriving at 40k tokens/s on a
-    /// worker that prefilled 18k/s: the run has not answered, so the side
-    /// waits for the backlog the worker held at its bound, read once, and
-    /// is given up on then; the backlog that keeps growing does not extend
-    /// the wait. (Real time, as above.)
+    /// The same freeze at the start of a run (40k tokens/s arriving at a worker that prefilled
+    /// 18k/s): the run has not answered, so the side waits for the backlog read once at its bound,
+    /// which growth does not extend. (Real time, as above.)
     #[tokio::test]
     async fn a_prefill_dispatch_on_a_worker_frozen_at_a_runs_start_is_given_up_on_its_backlog_at_the_bound(
     ) {
@@ -6600,12 +6333,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// Parallel shape: the decode partner stalls mid-stream, so the prefill
-    /// worker answers nothing while its prompts pile up, here at the start
-    /// of a run. Once the worker has answered nothing within the side's
-    /// bound, the stalled decode takes the verdict at once (504
-    /// `decode_worker_silent`), as it did, instead of waiting out the
-    /// growing backlog. (Real time, as above.)
+    /// Parallel shape: the decode partner stalls mid-stream while the prefill worker answers
+    /// nothing and its prompts pile up: once the worker has answered nothing within the bound, the
+    /// stalled decode takes the verdict at once (504 `decode_worker_silent`). (Real time, as
+    /// above.)
     #[tokio::test]
     async fn a_stalled_decode_partner_behind_a_growing_prefill_backlog_is_charged_at_the_bound() {
         let workers = tokenspeed_pair();
@@ -6660,11 +6391,9 @@ pub(crate) mod tests {
         decode.runtime_state().unwrap().note_output_ended();
     }
 
-    /// The partner is judged by a decode side's bound for the prompt, which
-    /// counts its prefill time once, not by the prefill side's, which counts
-    /// it twice (see `PrefillBound`): past the prefill side's bound, a
-    /// decode quiet for the one and not the other takes the verdict. (Real
-    /// time, as above.)
+    /// The partner is judged by a decode side's bound for the prompt (prefill time counted once),
+    /// not the prefill side's (twice; see `PrefillBound`): past the prefill's bound, a decode quiet
+    /// for one and not the other takes the verdict. (Real time, as above.)
     #[test]
     fn a_stalled_decode_partner_is_judged_by_a_decode_sides_bound() {
         let workers = tokenspeed_pair();
@@ -6694,16 +6423,11 @@ pub(crate) mod tests {
         decode.runtime_state().unwrap().note_output_ended();
     }
 
-    /// On the parallel shape a prefill side's first response waits for the
-    /// decode side, so a decode worker that stopped producing mid-stream
-    /// makes the prefill look silent. At the prefill's exhausted reprieve
-    /// the decode partner is read: holding a stream it had been producing
-    /// for and quiet for the bound, it takes the verdict (504
-    /// `decode_worker_silent`, the retry window closing on the decode
-    /// worker, one `timeout` on the decode's worker-error family and none on
-    /// the prefill's); a decode still producing, or one with no open
-    /// producing stream, leaves the verdict on the prefill as before. (Real
-    /// time: the workers' clocks are the gateway's.)
+    /// A decode that stopped producing mid-stream makes the prefill look silent: at the exhausted
+    /// reprieve, a decode holding a stream it had been producing for and quiet for the bound takes
+    /// the verdict (504 `decode_worker_silent`, window closing on the decode worker, one `timeout`
+    /// on its worker-error family, none on the prefill's); one still producing, or with no
+    /// producing stream, leaves it on the prefill. (Real time.)
     #[test]
     fn a_parallel_prefill_past_its_bound_is_charged_to_a_decode_partner_that_stalled_mid_stream() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -6840,12 +6564,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// When the decode's call returned its stream before the prefill's
-    /// dispatch ended with a verdict, both sides answered and the dispatch's
-    /// samples are taken together: a decode verdict is the decode worker's
-    /// breaker failure and no success for its dispatch, the prefill
-    /// untouched; a prefill verdict stays the prefill's, with the decode's
-    /// dispatch sampled as before.
+    /// When the decode's call returned its stream before the prefill's dispatch ended with a
+    /// verdict, both sides answered and the samples are taken together: a decode verdict is the
+    /// decode worker's breaker failure, the prefill untouched; a prefill verdict stays the
+    /// prefill's.
     #[test]
     fn a_decode_verdict_on_the_prefills_dispatch_is_charged_to_the_decode_when_both_sides_answered()
     {
@@ -6927,9 +6649,8 @@ pub(crate) mod tests {
         assert_eq!(decode.circuit_breaker_state(), CircuitState::Closed);
     }
 
-    /// Admission and the load guards read the same count, so a batched plan
-    /// claims one room per prompt instead of walking past a gate that only
-    /// asked about one.
+    /// Admission and the load guards read the same count, so a batched plan claims one room per
+    /// prompt, not one for the batch.
     #[test]
     fn plan_sub_requests_counts_every_batched_prompt() {
         let single = ExecutionPlan::PrefillDecode(ProtoGenerateRequest::Vllm(Box::default()));
@@ -6945,13 +6666,9 @@ pub(crate) mod tests {
         assert_eq!(plan_sub_requests(&batch, None), 4);
     }
 
-    /// A pair's dispatch holds something for its decode where Grand Central
-    /// placed the pair and the dispatch may refuse the request, or wait for
-    /// the prefill, ahead of the decode's send: one request and a batch of
-    /// the sequential shape, and of a runtime with no pair protocol. A pair
-    /// the classic policies picked is owed nothing there, so its dispatch
-    /// holds nothing and makes the guard it made with no engine. The
-    /// parallel shape holds nothing for either.
+    /// Where Grand Central placed the pair and the dispatch may refuse or wait before the decode's
+    /// send (sequential shape, runtime with no pair protocol), the dispatch holds a guard for it;
+    /// classic pairs and the parallel shape hold nothing.
     #[test]
     fn a_sequential_dispatch_holds_nothing_for_a_classic_pairs_decode() {
         use crate::{
@@ -7035,10 +6752,9 @@ pub(crate) mod tests {
         ));
     }
 
-    /// A batch's ask reads the selection and every sub-request: a batch
-    /// whose second sub-request alone the sequential plan refuses is
-    /// refused by that sub-request's code, and a selection that is no
-    /// pair's is the pipeline's own fault.
+    /// A batch's ask reads the selection and every sub-request: a batch whose second sub-request
+    /// alone the sequential plan refuses is refused by that sub-request's code; a selection that is
+    /// no pair's is the pipeline's own fault.
     #[test]
     fn a_batchs_ask_reads_the_selection_and_every_sub_request() {
         use smg_worker::labels::SUPPORTS_VISION_LABEL;
@@ -7176,10 +6892,8 @@ pub(crate) mod tests {
         assert!(decode.mm_inputs.is_none());
     }
 
-    /// The clone for a side whose references another side's answer replaces
-    /// leaves them, and the pixels, on the original: the clone has neither,
-    /// and keeps the rest of the request (its prompt ids and the batch's
-    /// identity among it).
+    /// The clone for a side whose references another side's answer replaces leaves them, and the
+    /// pixels, on the original: the clone has neither and keeps the rest of the request.
     #[test]
     fn clone_without_mm_pixels_or_media_refs_leaves_both_on_the_original() {
         let mut request = media_refs_request("pd-refs-out", 1);
@@ -7663,11 +7377,9 @@ pub(crate) mod tests {
         assert_eq!(taken.map(|json| json.len()), Some(1024));
     }
 
-    /// The regular dispatch books the request on its worker before its call
-    /// is polled: the gRPC servicers answer the call together with the first
-    /// message, so a prefill in progress on the worker sees the prompt
-    /// pending and a streaming request in the pile the whole time; the
-    /// stream takes the booking over, a failed call gives it back.
+    /// The regular dispatch books the request on its worker before its call is polled (servicers
+    /// answer with the first message), so a prefill in progress sees the prompt pending; the stream
+    /// takes the booking over, a failed call gives it back.
     #[tokio::test]
     async fn a_single_dispatch_is_booked_on_its_worker_before_its_call_answers() {
         let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://w1:30000").build());
@@ -7746,10 +7458,9 @@ pub(crate) mod tests {
         request.data_parallel_rank
     }
 
-    /// One attempt of a single generate request (sticky `key`) to `workers`,
-    /// pinned as `execute_plan` pins it under `sticky`: the rank the request
-    /// carries. The worker's connection does not say which ranks it places a
-    /// pin on.
+    /// One attempt of a single generate request (sticky `key`) to `workers`, pinned as
+    /// `execute_plan` pins it under `sticky`; the worker's connection does not say which ranks it
+    /// places a pin on.
     fn attempt(
         sticky: GroupedDpSticky,
         workers: &WorkerSelection,
@@ -7802,11 +7513,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// A key whose rank the worker's connection places no pin on (on vLLM, one
-    /// at or past the first index the group's engines lack) is left to the
-    /// connector's pick, which takes any engine, rather than pinned where the
-    /// connector may refuse it, and each such request is logged at debug; a
-    /// key whose rank the connection places keeps it.
+    /// A key whose rank the connection places no pin on (on vLLM, at or past the first index the
+    /// group's engines lack) is left to the connector's pick and logged at debug; a key whose rank
+    /// it places keeps it.
     #[test]
     fn a_key_whose_rank_the_connection_cannot_place_is_left_to_the_connector() {
         use crate::observability::logging::test_support::every_line;
@@ -7854,11 +7563,9 @@ pub(crate) mod tests {
         });
     }
 
-    /// A worker given no count has no `dp_size`: its ranks are the ones its
-    /// connection places a pin on (on TokenSpeed, every engine of the group
-    /// its engines declared at the handshake), and a sticky key is pinned to
-    /// its hash rank among them. A connection with one engine has none to
-    /// choose.
+    /// A worker given no count has no `dp_size`: its ranks are those its connection places a pin on
+    /// (on TokenSpeed, every engine of the declared group), and a sticky key takes its hash rank
+    /// among them.
     #[test]
     fn a_group_its_engines_declared_is_pinned_by_the_engines_connected() {
         let workers = WorkerSelection::Single {
@@ -7880,10 +7587,8 @@ pub(crate) mod tests {
         assert_eq!(hash(1, "conv"), None, "one engine");
     }
 
-    /// Only a grouped worker is pinned: a rank-expanded worker carries its
-    /// own rank (set at dispatch), a worker without a group or with one
-    /// engine has none to choose, and a disaggregated pair's ranks are its
-    /// protocol's.
+    /// Only a grouped worker is pinned: a rank-expanded worker carries its own rank, one without a
+    /// group or with one engine has none to choose, and a pair's ranks are its protocol's.
     #[test]
     fn only_a_grouped_worker_is_pinned() {
         let single = |builder: BasicWorkerBuilder| WorkerSelection::Single {
@@ -7930,9 +7635,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// A TokenSpeed pair on the ZMQ lane: its prefill worker grouped with
-    /// `prefill` engines (`None`: given no count), its decode worker with
-    /// `decode`.
+    /// A TokenSpeed pair on the ZMQ lane: its prefill worker grouped with `prefill` engines
+    /// (`None`: given no count), its decode worker with `decode`.
     fn grouped_pair(prefill: Option<usize>, decode: Option<usize>) -> WorkerSelection {
         let worker = |url: &str, worker_type, engines: Option<usize>| -> Arc<dyn Worker> {
             let mut builder = BasicWorkerBuilder::new(url)
@@ -7964,11 +7668,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// One attempt of a single PD request (sticky `key`) to `workers`, its
-    /// room minted as request building and a retry's re-stamp mint it, then
-    /// pinned as `execute_plan` pins it under `sticky`, through a prefill
-    /// connection that connected `engines` (when it says): the residue the
-    /// pin returned, which the room is checked to carry, and the room.
+    /// One attempt of a single PD request (sticky `key`) to `workers`, its room minted as request
+    /// building and a retry's re-stamp mint it, then pinned as `execute_plan` pins it; returns the
+    /// pin's residue and the room.
     fn pd_attempt(
         sticky: GroupedDpSticky,
         workers: &WorkerSelection,
@@ -7991,10 +7693,9 @@ pub(crate) mod tests {
         (residue, room)
     }
 
-    /// A grouped prefill worker of a PD pair runs a request on the engine
-    /// `room % engines`: with hash placement the room carries the key's hash
-    /// rank on every attempt, a fresh room each time, and with pinning off it
-    /// is left as minted.
+    /// A grouped prefill worker runs a request on the engine `room % engines`: with hash placement
+    /// the room carries the key's hash rank on every attempt, with pinning off it is left as
+    /// minted.
     #[test]
     fn a_pd_prefill_room_carries_the_sticky_keys_rank() {
         for size in [2, 4, 8] {
@@ -8024,12 +7725,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// A prefill worker given no count (no `dp_size`: a gateway whose decode
-    /// engines are TP, where no one `--engine-count` fits both pools) is
-    /// pinned by the engines its connection connected. That count, the
-    /// modulus the engine places by, also wins over a `dp_size`, which sizes
-    /// the ranks only where the connection does not say; with neither, the
-    /// room stays random.
+    /// A prefill worker given no count (no `dp_size`) is pinned by the engines its connection
+    /// connected; that count, the modulus the engine places by, also wins over a `dp_size`. With
+    /// neither, the room stays random.
     #[test]
     fn an_unsized_pd_prefill_room_is_pinned_by_its_engine_count() {
         let unsized_pair = grouped_pair(None, None);
@@ -8055,10 +7753,8 @@ pub(crate) mod tests {
         assert_eq!(unpinned.len(), 4, "the room stays random");
     }
 
-    /// Each sample of a sticky n>1 PD request is dispatched with a room of
-    /// its own, every one in the residue class of the key's prefill rank, so
-    /// all the samples prefill on the key's engine; unpinned, the samples'
-    /// rooms stay random.
+    /// Each sample of a sticky n>1 PD request gets a room of its own in the key's prefill-rank
+    /// residue class, so all samples prefill on the key's engine; unpinned, the rooms stay random.
     #[test]
     fn every_sample_of_a_sticky_pd_request_carries_the_keys_prefill_rank() {
         let workers = grouped_pair(Some(4), Some(4));
@@ -8097,11 +7793,9 @@ pub(crate) mod tests {
         assert_eq!(unpinned.len(), 4, "unpinned samples' rooms stay random");
     }
 
-    /// Only a single TokenSpeed PD request with a sticky key to a grouped
-    /// prefill worker has its room pinned: a dp-aware prefill worker's room
-    /// carries the worker's own rank already, a prefill worker of one engine
-    /// has none to choose, and a batched, an EPD or another runtime's request
-    /// keeps the room it was minted.
+    /// Only a single TokenSpeed PD request with a sticky key to a grouped prefill worker has its
+    /// room pinned: a dp-aware or one-engine prefill worker has none to choose; batched, EPD and
+    /// other-runtime requests keep their minted room.
     #[test]
     fn only_a_single_tokenspeed_pd_request_to_a_grouped_prefill_worker_is_pinned() {
         let workers = grouped_pair(Some(4), Some(4));
@@ -8162,12 +7856,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// The batch's one breaker sample is the worst answer by the worker's own
-    /// reading, whatever the answers' order: a failure the worker charges over
-    /// its capacity pushback over the request's own fault over a success; an
-    /// answer that says nothing about the worker (a media fault) is not in
-    /// the running, so a success beside it is credited; an operator's
-    /// capacity set moves a status out of the failure rank.
+    /// The batch's one breaker sample is the worst answer by the worker's own reading, whatever the
+    /// order: a failure it charges over capacity pushback over the request's own fault over a
+    /// success; an answer that says nothing about the worker (a media fault) is out of the running;
+    /// an operator's capacity set moves a status out of the failure rank.
     #[test]
     fn the_batch_breaker_sample_is_the_worst_answer_by_the_workers_reading() {
         use tonic::{Code, Status};
@@ -8229,12 +7921,9 @@ pub(crate) mod tests {
         heard.lock().expect("the stage heard").clone()
     }
 
-    /// The plan's one telling behind a failed dispatch. The answer bears
-    /// the end its dispatch owes: the plan takes it off the answer and tells
-    /// it, with the status and with who answered as the mark says them. An
-    /// answer that bears none tells nothing. A request the classic policies
-    /// placed owes no end, single or pair, and its failure is not read for
-    /// one.
+    /// The plan's one telling behind a failed dispatch: the answer bears the end its dispatch owes,
+    /// which the plan takes off and tells with the status and who answered; an answer that bears
+    /// none tells nothing. A request the classic policies placed owes no end.
     #[test]
     fn the_plan_takes_the_end_a_failed_dispatch_owes_off_its_answer_and_tells_it() {
         let failed = || error::internal_error("stub_failed", "the stub's answer");
@@ -8304,12 +7993,9 @@ pub(crate) mod tests {
         ends
     }
 
-    /// A silence verdict is told to the side the circuit breaker charges with
-    /// it, whichever name it arrives under. The prefill's own silence is told
-    /// through the prefill's load, and its answer bears no end for the decode.
-    /// A prefill given up on for its decode's stall arrives under the prefill's
-    /// name and charges the decode. Its answer bears the decode's end, the plan
-    /// tells it, and the prefill is told nothing.
+    /// A silence verdict is told to the side the breaker charges, whichever name it arrives under:
+    /// the prefill's own through the prefill's load, with no end for the decode; a prefill given up
+    /// on for its decode's stall charges the decode, whose end the answer bears and the plan tells.
     #[test]
     fn a_silence_verdict_is_told_to_the_side_the_breaker_charges() {
         let verdict =
@@ -8349,14 +8035,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// Two dispatches that both answered with a failure tell each side its own,
-    /// as the circuit breaker samples each. The prefill is told through its
-    /// load. The decode is told by the end the client's answer bears, which is
-    /// the prefill's answer here. A prefill dispatch that ended with its
-    /// request's failed encode dispatch is no sample of either side, and nobody
-    /// is told. One that ended with the verdict on its decode charges the
-    /// decode once, with the verdict. The case takes the steps the dispatch
-    /// takes with two failures in hand.
+    /// Two dispatches that both answered with a failure tell each side its own, as the breaker
+    /// samples each: the prefill through its load, the decode by the end the client's answer bears
+    /// (the prefill's here). A prefill dispatch that ended with its encode dispatch's failure is no
+    /// sample of either side; one that ended with the decode's verdict charges the decode once.
     #[test]
     fn two_failed_dispatches_tell_each_side_as_the_breaker_samples_it() {
         let encode_failed = tonic::Status::failed_precondition(format!(
@@ -8433,12 +8115,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// A batch's streams tell one end, its one placement's. The first
-    /// failure one of them meets stands against a sibling's good end behind
-    /// it: a streaming reader waits on its flush behind a failure, and a
-    /// sibling may reach its end meanwhile. The worker's 200 is told once
-    /// every stream ended well, so a batch whose client left one of them
-    /// unread is told by nobody.
+    /// A batch's streams tell one end: the first failure one of them meets stands against a
+    /// sibling's good end behind it. The worker's 200 is told once every stream ended well, so a
+    /// batch whose client left one unread is told by nobody.
     #[tokio::test]
     async fn a_batchs_streams_tell_one_end_and_its_first_failure_stands() {
         // Each stream's gRPC status (13: the engine's own report), the
@@ -8485,11 +8164,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// A batch's stream may hold its end before its layer is put: a decode
-    /// sent behind its prefill is waited for, and may end with nothing on
-    /// it. The layer meets that end where it is put. Every reader has its
-    /// share by then, so that end is no good end of the batch, and a
-    /// sibling that fails behind it is told.
+    /// A batch's stream may hold its end before its layer is put (a decode sent behind its prefill
+    /// may end with nothing on it): that end is no good end of the batch, and a sibling that fails
+    /// behind it is told.
     #[tokio::test]
     async fn a_batchs_stream_that_ended_ahead_of_its_layer_waits_for_its_siblings() {
         let (heard, guard, end) = heard_request();
@@ -8753,9 +8430,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// A behind-prefill sequential PD batch placed by Grand Central anchors shared TTFT
-    /// at or after `batch_decode_sent` (so `ttft_micros <= duration_micros`) and before
-    /// each prompt's per-RPC `decode_sent` (covering the prefill delay).
+    /// A behind-prefill sequential PD batch placed by Grand Central anchors shared TTFT at or after
+    /// `batch_decode_sent` and before each prompt's per-RPC `decode_sent`.
     #[tokio::test]
     #[expect(
         clippy::disallowed_methods,
@@ -9087,13 +8763,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// A failed embedding owes Grand Central the breaker's one sample,
-    /// and for who answered the word of its first failure, the one the
-    /// client's answer is made of. Where a request's inputs fail in
-    /// different ways and the first failure is not the sample's, the class
-    /// told is the first failure's: a failed connection's 502 reads as the
-    /// server's error behind an input the worker refused itself. A sample
-    /// of 200 or none owes nothing.
+    /// A failed embedding owes Grand Central the breaker's one sample, and for who answered the
+    /// word of its first failure: where the inputs fail in different ways and the first failure is
+    /// not the sample's, the class told is the first failure's. A sample of 200 or none owes
+    /// nothing.
     #[test]
     fn a_failed_embedding_owes_its_sample_and_its_first_failures_word() {
         let engine = tonic::Status::internal("the engine failed");
@@ -9108,11 +8781,9 @@ pub(crate) mod tests {
         assert_eq!(embed_end_owed(None, &refused), None);
     }
 
-    /// What a result in hand tells once the plan hands it the handle. An
-    /// embedding's answers are all good, so the worker's 200 is told at
-    /// once, behind their prompt counts summed: an embedding has no output.
-    /// A classification's answers are the same message. An embedding of no
-    /// answer tells nothing, as the breaker takes no sample of it.
+    /// What a result in hand tells once the plan hands it the handle: an embedding's answers are
+    /// all good, so the worker's 200 is told at once, behind their prompt counts summed; one with
+    /// no answer tells nothing.
     #[test]
     fn an_embedding_in_hand_tells_the_workers_200_and_one_of_no_answer_nothing() {
         let answer = |prompt_tokens| {
@@ -9224,9 +8895,9 @@ pub(crate) mod tests {
             }
         }
 
-        /// The first answer of the prefill side gives the relay the layout bytes
-        /// of a control item; every other first answer is refused with its code
-        /// and words, and the side's own error passes as it is.
+        /// The first answer of the prefill side gives the relay the layout bytes of a control item;
+        /// every other first answer is refused with its code and words, and the side's own error
+        /// passes as it is.
         #[tokio::test]
         async fn relay_takes_the_layout_of_a_control_item_and_refuses_the_rest() {
             type First = Option<Result<ProtoGenerateResponse, Status>>;
@@ -9315,10 +8986,9 @@ pub(crate) mod tests {
             ProtoGenerateRequest::Sglang(Box::new(decode))
         }
 
-        /// The decode side takes the layout the prefill side exported and a
-        /// fresh time left; a layout over the size bound, a prefill side that
-        /// left, a wait past the deadline and a control that does not parse are
-        /// each refused with their code and words.
+        /// The decode side takes the layout the prefill side exported and a fresh time left; an
+        /// oversized layout, a prefill side that left, a wait past the deadline and an unparsable
+        /// control are each refused.
         #[tokio::test]
         async fn attach_lays_the_layout_on_the_decode_request_and_refuses_the_rest() {
             fn soon() -> tokio::time::Instant {
