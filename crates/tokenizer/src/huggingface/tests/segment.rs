@@ -1095,14 +1095,14 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
             ],
         ),
     ];
-    for (row, tok, messages) in rows {
+    let check = |row: &str, tok: &HuggingFaceTokenizer, thinking: bool, messages: &[Value]| {
         let params = ChatTemplateParams {
             add_generation_prompt: true,
-            thinking: Some(false),
+            thinking: Some(thinking),
             ..Default::default()
         };
         let prompt = tok
-            .apply_chat_template_with_encoding(&messages, params, None)
+            .apply_chat_template_with_encoding(messages, params, None)
             .expect("the renderer renders the conversation")
             .text;
         let in_prompt: Vec<usize> = prompt
@@ -1122,5 +1122,63 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
         assert_eq!(named, in_prompt, "{row}");
         let moved = in_prompt.windows(2).any(|pair| pair[0] > pair[1]);
         assert_eq!(order.is_some(), moved, "{row}");
+    };
+    for (row, tok, messages) in rows {
+        check(row, tok, false, &messages);
+    }
+
+    let thinking_rows: [(&str, &HuggingFaceTokenizer, bool, Vec<Value>); 3] = [
+        (
+            "thinking drop of developer before results under V3.2",
+            &v32,
+            true,
+            vec![
+                ask.clone(),
+                calls(&["a", "a", "b", "b"]),
+                json!({"role": "developer", "content": "go on"}),
+                result("b", note(3)),
+                result("b", note(4)),
+                result("a", note(5)),
+                result("a", note(6)),
+                ask.clone(),
+            ],
+        ),
+        (
+            "thinking drop of earlier reasoning keeps reordered results under V3.2",
+            &v32,
+            true,
+            vec![
+                ask.clone(),
+                json!({
+                    "role": "assistant",
+                    "reasoning_content": "plan",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "a", "type": "function", "function": {"name": "shot", "arguments": "{}"}},
+                        {"id": "b", "type": "function", "function": {"name": "shot", "arguments": "{}"}}
+                    ]
+                }),
+                result("b", note(2)),
+                result("a", note(3)),
+                json!({"role": "assistant", "reasoning_content": "done", "content": "ok"}),
+                ask.clone(),
+            ],
+        ),
+        (
+            "incomplete run with unfillable gap under V3.2",
+            &v32,
+            false,
+            vec![
+                ask,
+                calls(&["a", "b", "c", "d", "d"]),
+                result("d", note(2)),
+                result("b", note(3)),
+                result("c", note(4)),
+                result("d", note(5)),
+            ],
+        ),
+    ];
+    for (row, tok, thinking, messages) in thinking_rows {
+        check(row, tok, thinking, &messages);
     }
 }

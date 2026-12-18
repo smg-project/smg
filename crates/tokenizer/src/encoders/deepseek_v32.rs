@@ -355,10 +355,10 @@ fn tool_call_id(tc: &Value) -> &str {
         .unwrap_or("")
 }
 
-// V3.2 emits `<result>` without call IDs, so each ID whose call and result
-// counts match reserves its call slots in arrival order, and remaining results
-// fill free slots in arrival order. This departs from `encoding_dsv32.py`
-// (which emits request order).
+// V3.2 emits `<result>` without call IDs, so matching-count IDs reserve their
+// call slots in arrival order and remaining results fill free slots; runs with
+// a reserved slot past `run_len` stay in request order so holes never shift
+// results left. Departs from `encoding_dsv32.py` (which emits request order).
 fn order_tool_run<'a>(
     call_ids: impl ExactSizeIterator<Item = Cow<'a, str>>,
     result_ids: impl ExactSizeIterator<Item = Cow<'a, str>>,
@@ -388,11 +388,14 @@ fn order_tool_run<'a>(
     if !matched {
         return None;
     }
-    let mut slots: Vec<Option<usize>> = vec![None; call_len];
+    let mut slots: Vec<Option<usize>> = vec![None; call_len.min(run_len)];
     let mut reserved = vec![false; run_len];
     for (call_positions, result_offsets) in groups.into_values() {
         if call_positions.len() == result_offsets.len() {
             for (pos, offset) in call_positions.into_iter().zip(result_offsets) {
+                if pos >= run_len {
+                    return None;
+                }
                 slots[pos] = Some(run_start + offset);
                 reserved[offset] = true;
             }
@@ -433,6 +436,31 @@ fn ordered_tool_run(run_start: usize, run_end: usize, messages: &[Value]) -> Opt
     )
 }
 
+fn reorder_tool_runs_in_place(messages: &mut [Value]) {
+    let mut idx = 0;
+    while idx < messages.len() {
+        if text(&messages[idx], "role") == "tool" {
+            let run_end = idx
+                + messages[idx..]
+                    .iter()
+                    .take_while(|m| text(m, "role") == "tool")
+                    .count();
+            if let Some(order) = ordered_tool_run(idx, run_end, messages) {
+                let mut moved: Vec<Value> = order
+                    .into_iter()
+                    .map(|msg_idx| std::mem::take(&mut messages[msg_idx]))
+                    .collect();
+                messages[idx..run_end].swap_with_slice(&mut moved);
+            }
+            idx = run_end;
+        } else {
+            idx += 1;
+        }
+    }
+}
+
+/// Mirrors [`ordered_tool_run`] and [`render_messages`] (which reorders before
+/// `drop_thinking_messages`, matching V4/V4.1): a change to either changes this.
 pub(crate) fn rendered_tool_result_order(turns: &[ToolTurn<'_>]) -> Option<Vec<usize>> {
     let mut order: Option<Vec<usize>> = None;
     let mut idx = 0;
@@ -575,10 +603,14 @@ pub(crate) fn render_messages(
     const KEPT: &[&str] = &["user", "system", "tool"];
     let clean = marks::without_marks(messages);
     let owned_dropped;
+    let mut pre_reordered = false;
     let full_messages: &[Value] = if thinking_mode.is_thinking() && params.drop_thinking {
         let last_user_idx = find_last_user_index(&clean);
         if drop_thinking_would_change(&clean, last_user_idx, KEPT) {
-            owned_dropped = drop_thinking_messages(clean.into_owned(), last_user_idx, KEPT);
+            let mut owned = clean.into_owned();
+            reorder_tool_runs_in_place(&mut owned);
+            owned_dropped = drop_thinking_messages(owned, last_user_idx, KEPT);
+            pre_reordered = true;
             &owned_dropped
         } else {
             &clean
@@ -597,7 +629,7 @@ pub(crate) fn render_messages(
     let last_user_idx = find_last_user_index(full_messages);
     let mut idx = 0;
     while idx < full_messages.len() {
-        if text(&full_messages[idx], "role") == "tool" {
+        if !pre_reordered && text(&full_messages[idx], "role") == "tool" {
             let run_end = idx
                 + full_messages[idx..]
                     .iter()
@@ -1441,6 +1473,122 @@ mod tests {
             out.contains(
                 "<result>a1</result>\n<result>b1</result>\n<result>a2</result>\n<result>b2</result>"
             ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn incomplete_tool_run_rejects_unfillable_gap_before_reserved_slots() {
+        let five_calls = json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                tool_call(Some("a"), "f1", "{}"),
+                tool_call(Some("b"), "f2", "{}"),
+                tool_call(Some("c"), "f3", "{}"),
+                tool_call(Some("d"), "f4", "{}"),
+                tool_call(Some("d"), "f5", "{}"),
+            ]
+        });
+        let missing_first = [
+            user("missing first slot"),
+            five_calls,
+            tool_result(Some("d"), "d1"),
+            tool_result(Some("b"), "rb"),
+            tool_result(Some("c"), "rc"),
+            tool_result(Some("d"), "d2"),
+        ];
+        let out =
+            encode_messages(&missing_first, ThinkingMode::Chat, &EncodeParams::default()).unwrap();
+        assert!(
+            out.contains(
+                "<result>d1</result>\n<result>rb</result>\n<result>rc</result>\n<result>d2</result>"
+            ),
+            "{out}"
+        );
+
+        let three_calls = json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                tool_call(Some("a"), "f1", "{}"),
+                tool_call(Some("b"), "f2", "{}"),
+                tool_call(Some("c"), "f3", "{}"),
+            ]
+        });
+        let gap_before_bc = [
+            user("gap before b and c"),
+            three_calls.clone(),
+            tool_result(Some("c"), "rc"),
+            tool_result(Some("b"), "rb"),
+        ];
+        let out =
+            encode_messages(&gap_before_bc, ThinkingMode::Chat, &EncodeParams::default()).unwrap();
+        assert!(
+            out.contains("<result>rc</result>\n<result>rb</result>"),
+            "{out}"
+        );
+
+        let trailing_gap_only = [
+            user("trailing gap only"),
+            three_calls,
+            tool_result(Some("b"), "rb"),
+            tool_result(Some("a"), "ra"),
+        ];
+        let out = encode_messages(
+            &trailing_gap_only,
+            ThinkingMode::Chat,
+            &EncodeParams::default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains("<result>ra</result>\n<result>rb</result>"),
+            "{out}"
+        );
+
+        let four_calls = json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                tool_call(Some("a"), "f1", "{}"),
+                tool_call(Some("b"), "f2", "{}"),
+                tool_call(Some("c"), "f3", "{}"),
+                tool_call(Some("d"), "f4", "{}"),
+            ]
+        });
+        let interior_gap_before_d = [
+            user("interior gap before d"),
+            four_calls.clone(),
+            tool_result(Some("d"), "rd"),
+            tool_result(Some("unknown"), "ru"),
+            tool_result(Some("b"), "rb"),
+        ];
+        let out = encode_messages(
+            &interior_gap_before_d,
+            ThinkingMode::Chat,
+            &EncodeParams::default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains("<result>rd</result>\n<result>ru</result>\n<result>rb</result>"),
+            "{out}"
+        );
+
+        let filled_interior_trailing_gap = [
+            user("filled interior with trailing gap"),
+            four_calls,
+            tool_result(Some("c"), "rc"),
+            tool_result(Some("unknown"), "ru"),
+            tool_result(Some("a"), "ra"),
+        ];
+        let out = encode_messages(
+            &filled_interior_trailing_gap,
+            ThinkingMode::Chat,
+            &EncodeParams::default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains("<result>ra</result>\n<result>ru</result>\n<result>rc</result>"),
             "{out}"
         );
     }
