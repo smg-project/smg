@@ -232,7 +232,7 @@ pub(crate) async fn retrieve_model_with(
     model_id: &str,
     request_id: String,
 ) -> Response {
-    let canonical = registry.resolve_self_hosted_model_alias(model_id);
+    let canonical = registry.resolve_model_alias(model_id);
     let wanted = canonical.as_deref().unwrap_or(model_id);
     let card = self_hosted_card(registry, wanted);
     let shape = ModelShape::from_headers(headers);
@@ -334,26 +334,26 @@ fn self_hosted_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
         .collect()
 }
 
-/// List cards first, then their routable self-hosted aliases so clients can discover each name
-/// they can use. Sort each group by id because registry order varies and cursors must work
-/// across replicas. Aliases come from the registry's self-hosted registration claims rather than
-/// live cards, so refreshes and external-only declarations stay consistent with retrieval.
+/// List cards first, then their routable aliases so clients can discover each name they can use.
+/// Sort each group by id because registry order varies and cursors must work across replicas.
+/// List an alias only under the model it resolves to. This excludes registered ids, losing
+/// claims to a contested alias and the reserved wildcard.
 fn listed_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
     let mut cards = self_hosted_cards(registry);
     cards.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut aliased: Vec<ModelCard> = registry
-        .self_hosted_model_aliases()
-        .into_iter()
-        .filter_map(|(alias, canonical_id)| {
-            let idx = cards.partition_point(|card| card.id.as_str() < canonical_id.as_ref());
-            let card = cards
-                .get(idx)
-                .filter(|card| card.id == canonical_id.as_ref())?;
-            Some(ModelCard {
-                id: alias,
-                aliases: Vec::new(),
-                ..card.clone()
-            })
+    let mut aliased: Vec<ModelCard> = cards
+        .iter()
+        .flat_map(|card| {
+            card.aliases
+                .iter()
+                .filter(|alias| {
+                    registry.resolve_model_alias(alias).as_deref() == Some(card.id.as_str())
+                })
+                .map(|alias| ModelCard {
+                    id: alias.clone(),
+                    aliases: Vec::new(),
+                    ..card.clone()
+                })
         })
         .collect();
     aliased.sort_by(|a, b| a.id.cmp(&b.id));

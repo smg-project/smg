@@ -4163,7 +4163,6 @@ fn external_and_self_hosted_alias_claims_track_ownership_and_handoff() {
     let ext_id = registry.register(ext).unwrap();
     assert_eq!(registry.resolve_model_alias("x").as_deref(), Some("m"));
     assert_eq!(registry.resolve_self_hosted_model_alias("x"), None);
-    assert!(registry.self_hosted_model_aliases().is_empty());
 
     // Adding a self-hosted claimant promotes `self_hosted`; replacing its runtime
     // to external demotes it back without losing routing resolution.
@@ -4176,10 +4175,6 @@ fn external_and_self_hosted_alias_claims_track_ownership_and_handoff() {
     assert_eq!(
         registry.resolve_self_hosted_model_alias("x").as_deref(),
         Some("m")
-    );
-    assert_eq!(
-        registry.self_hosted_model_aliases(),
-        vec![("x".to_string(), Arc::from("m"))]
     );
 
     // Refreshing with a brand-new alias leaves registration-time claims unchanged.
@@ -4300,6 +4295,52 @@ fn canonical_model_registered_later_in_batch_warns_when_evicting_pending_alias()
     assert!(logs_contain(
         "Dropping model alias that collides with a registered model ID"
     ));
+}
+
+/// Conflicting alias declarations in the same batch warn for each distinct
+/// losing target when the batch flushes, while keeping them for handoff.
+#[test]
+#[tracing_test::traced_test]
+fn conflicting_aliases_in_same_batch_warn_for_distinct_losing_targets() {
+    let registry = WorkerRegistry::new();
+    let a_id = registry.batch_membership(4, || {
+        let a: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://batch-a:8080")
+                .model(ModelCard::new("A").with_alias("x"))
+                .build(),
+        );
+        let b1: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://batch-b1:8080")
+                .model(ModelCard::new("B").with_alias("x"))
+                .build(),
+        );
+        let b2: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://batch-b2:8080")
+                .model(ModelCard::new("B").with_alias("x"))
+                .build(),
+        );
+        let c: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://batch-c:8080")
+                .model(ModelCard::new("C").with_alias("x"))
+                .build(),
+        );
+        let a_id = registry.register(a).unwrap();
+        registry.register(b1).unwrap();
+        registry.register(b2).unwrap();
+        registry.register(c).unwrap();
+        a_id
+    });
+
+    assert_eq!(registry.resolve_model_alias("x").as_deref(), Some("A"));
+    assert!(logs_contain(
+        "Model alias already maps to a different canonical model"
+    ));
+    assert!(logs_contain("ignored_canonical_id=\"B\""));
+    assert!(logs_contain("ignored_canonical_id=\"C\""));
+
+    // Losing claimants stay recorded for handoff once A leaves.
+    assert!(registry.remove(&a_id).is_some());
+    assert_eq!(registry.resolve_model_alias("x").as_deref(), Some("B"));
 }
 
 /// A removal frees its URL ahead of its walk of the index, so a
