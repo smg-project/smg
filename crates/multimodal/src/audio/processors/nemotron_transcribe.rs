@@ -605,4 +605,125 @@ mod tests {
             .unwrap();
         assert!(output.encoder_input.as_f32().iter().all(|s| s.abs() < 1e-6));
     }
+    /// Pins cross-thread poisoned-shelf reuse, wire-drop recycling, and right-padded batches.
+    #[test]
+    fn cross_thread_poisoned_shelf_and_padded_batch_match_fresh() {
+        use crate::encoder_inputs::EncoderDtype;
+
+        let _guard = scratch::SHELF_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        scratch::trim_shelf_if_quiet();
+        scratch::trim_shelf_if_quiet();
+        let clip_a = DecodedAudio {
+            samples: (0..16_000 * 30)
+                .map(|i| (i as f32 * 0.011).cos() * 0.4)
+                .collect(),
+            sample_rate: 16_000,
+        };
+        let clip_b = DecodedAudio {
+            samples: (0..16_000 * 10)
+                .map(|i| (i as f32 * 0.017).sin() * 0.3)
+                .collect(),
+            sample_rate: 16_000,
+        };
+        let processor = NemotronTranscribeAudioProcessor::from_config(&config()).unwrap();
+        let fresh_single: Vec<u32> = processor
+            .preprocess_decoded(std::slice::from_ref(&clip_a))
+            .unwrap()
+            .encoder_input
+            .as_f32()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        let fresh_batch: Vec<u32> = processor
+            .preprocess_decoded(&[clip_b.clone(), clip_a.clone()])
+            .unwrap()
+            .encoder_input
+            .as_f32()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+
+        let elem_len = fresh_single.len();
+        let dirty_ptr = std::thread::spawn(move || {
+            let dirty = vec![f32::NAN; elem_len];
+            let ptr = dirty.as_ptr() as usize;
+            scratch::give_f32(dirty);
+            ptr
+        })
+        .join()
+        .unwrap();
+
+        let (out1, ptr1) = std::thread::spawn({
+            let clip_a = clip_a.clone();
+            move || {
+                let proc = NemotronTranscribeAudioProcessor::from_config(&config()).unwrap();
+                let out = proc.preprocess_decoded(&[clip_a]).unwrap();
+                let ptr = out.encoder_input.as_f32().as_slice().unwrap().as_ptr() as usize;
+                (out, ptr)
+            }
+        })
+        .join()
+        .unwrap();
+        assert_eq!(ptr1, dirty_ptr, "must reuse shelf buffer across threads");
+        let bits1: Vec<u32> = out1
+            .encoder_input
+            .as_f32()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(bits1, fresh_single);
+
+        std::thread::spawn(move || {
+            let wire = out1
+                .encoder_input
+                .into_wire_bytes_as(EncoderDtype::Float32)
+                .unwrap();
+            drop(wire);
+        })
+        .join()
+        .unwrap();
+
+        let (bits2, ptr2) = std::thread::spawn({
+            let clip_a = clip_a.clone();
+            move || {
+                let proc = NemotronTranscribeAudioProcessor::from_config(&config()).unwrap();
+                let out = proc.preprocess_decoded(&[clip_a]).unwrap();
+                let ptr = out.encoder_input.as_f32().as_slice().unwrap().as_ptr() as usize;
+                let bits: Vec<u32> = out
+                    .encoder_input
+                    .as_f32()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect();
+                (bits, ptr)
+            }
+        })
+        .join()
+        .unwrap();
+        assert_eq!(ptr2, dirty_ptr, "must reuse wire-dropped buffer via shelf");
+        assert_eq!(bits2, fresh_single);
+
+        // Poison shelf at batch size and verify right-padded tail zeros overwrite NaN.
+        let batch_len = fresh_batch.len();
+        std::thread::spawn(move || scratch::give_f32(vec![f32::NAN; batch_len]))
+            .join()
+            .unwrap();
+        let bits_b: Vec<u32> = std::thread::spawn(move || {
+            let proc = NemotronTranscribeAudioProcessor::from_config(&config()).unwrap();
+            proc.preprocess_decoded(&[clip_b, clip_a])
+                .unwrap()
+                .encoder_input
+                .as_f32()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(bits_b, fresh_batch);
+        scratch::trim_shelf_if_quiet();
+        scratch::trim_shelf_if_quiet();
+    }
 }

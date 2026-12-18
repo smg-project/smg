@@ -1746,4 +1746,91 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("output limit"), "{error}");
     }
+    /// Pins that `MelScratch` above its `n_fft` cap is dropped, not kept.
+    #[test]
+    fn a_mel_scratch_above_its_bound_is_not_kept() {
+        std::thread::spawn(|| {
+            let wide = Qwen3AudioProcessor::with_params(Qwen3AudioParams {
+                n_fft: 4096,
+                ..Qwen3AudioParams::default()
+            });
+            let clip = DecodedAudio {
+                samples: vec![0.1; 16_000],
+                sample_rate: 16_000,
+            };
+            wide.preprocess_decoded_clips(&[&clip]).unwrap();
+            MEL_SCRATCH.with(|slot| {
+                assert!(
+                    slot.borrow().is_none(),
+                    "oversized scratch must not be kept"
+                );
+            });
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Pins `MelScratch` reuse across back-to-back clips and mixed `n_fft` sizes.
+    #[test]
+    fn mel_scratch_reuse_matches_fresh_across_lengths_and_n_fft() {
+        std::thread::spawn(|| {
+            let p_def = Qwen3AudioProcessor::default();
+            let p_wide = Qwen3AudioProcessor::with_params(Qwen3AudioParams {
+                n_fft: 1024,
+                ..Qwen3AudioParams::default()
+            });
+            let c1 = DecodedAudio {
+                samples: (0..16_000)
+                    .map(|i| (i as f32 * 0.013).sin() * 0.3)
+                    .collect(),
+                sample_rate: 16_000,
+            };
+            let c2 = DecodedAudio {
+                samples: (0..4_123).map(|i| (i as f32 * 0.029).cos() * 0.5).collect(),
+                sample_rate: 16_000,
+            };
+            let want1: Vec<u32> = p_def
+                .preprocess_decoded_clips(&[&c1])
+                .unwrap()
+                .encoder_input
+                .as_f32()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            let _ = p_wide.preprocess_decoded_clips(&[&c1]).unwrap();
+            let got2: Vec<u32> = p_def
+                .preprocess_decoded_clips(&[&c2])
+                .unwrap()
+                .encoder_input
+                .as_f32()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            let got1: Vec<u32> = p_def
+                .preprocess_decoded_clips(&[&c1])
+                .unwrap()
+                .encoder_input
+                .as_f32()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            assert_eq!(got1, want1);
+            // Compare c2 against a fresh thread with no prior MelScratch.
+            let want2: Vec<u32> = std::thread::spawn(move || {
+                Qwen3AudioProcessor::default()
+                    .preprocess_decoded_clips(&[&c2])
+                    .unwrap()
+                    .encoder_input
+                    .as_f32()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect()
+            })
+            .join()
+            .unwrap();
+            assert_eq!(got2, want2);
+        })
+        .join()
+        .unwrap();
+    }
 }

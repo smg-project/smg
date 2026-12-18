@@ -988,4 +988,124 @@ mod tests {
             clone.frontend.get().expect("shared")
         ));
     }
+    /// Pins cross-thread poisoned-shelf reuse, shorter-clip truncation, and `LogMelScratch` cap.
+    #[test]
+    fn cross_thread_poisoned_shelf_and_log_mel_scratch_bound_match_fresh() {
+        use crate::encoder_inputs::EncoderDtype;
+
+        let _guard = scratch::SHELF_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        scratch::trim_shelf_if_quiet();
+        scratch::trim_shelf_if_quiet();
+        let clip_30 = DecodedAudio {
+            samples: (0..16_000 * 30)
+                .map(|i| (i as f32 * 0.017).sin() * 0.4)
+                .collect(),
+            sample_rate: 16_000,
+        };
+        let clip_22 = DecodedAudio {
+            samples: (0..16_000 * 22)
+                .map(|i| (i as f32 * 0.019).cos() * 0.35)
+                .collect(),
+            sample_rate: 16_000,
+        };
+        let processor = ParakeetAudioProcessor::default();
+        let fresh_30: Vec<u32> = processor
+            .preprocess_decoded_clips(&[&clip_30])
+            .unwrap()
+            .encoder_input
+            .as_f32()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        let fresh_22: Vec<u32> = processor
+            .preprocess_decoded_clips(&[&clip_22])
+            .unwrap()
+            .encoder_input
+            .as_f32()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+
+        let elem_len = fresh_30.len();
+        let dirty_ptr = std::thread::spawn(move || {
+            let dirty = vec![f32::NAN; elem_len];
+            let ptr = dirty.as_ptr() as usize;
+            scratch::give_f32(dirty);
+            ptr
+        })
+        .join()
+        .unwrap();
+
+        let (out1, ptr1) = std::thread::spawn({
+            let clip_30 = clip_30.clone();
+            move || {
+                let proc = ParakeetAudioProcessor::default();
+                let out = proc.preprocess_decoded_clips(&[&clip_30]).unwrap();
+                let ptr = out.encoder_input.as_f32().as_slice().unwrap().as_ptr() as usize;
+                (out, ptr)
+            }
+        })
+        .join()
+        .unwrap();
+        assert_eq!(ptr1, dirty_ptr, "must reuse shelf buffer across threads");
+        let bits1: Vec<u32> = out1
+            .encoder_input
+            .as_f32()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(bits1, fresh_30);
+
+        std::thread::spawn(move || {
+            let wire = out1
+                .encoder_input
+                .into_wire_bytes_as(EncoderDtype::Float32)
+                .unwrap();
+            drop(wire);
+        })
+        .join()
+        .unwrap();
+
+        // Shorter 22 s clip reuses the 30 s shelf buffer and truncates to its own length.
+        let (bits2, ptr2) = std::thread::spawn(move || {
+            let proc = ParakeetAudioProcessor::default();
+            let out = proc.preprocess_decoded_clips(&[&clip_22]).unwrap();
+            let ptr = out.encoder_input.as_f32().as_slice().unwrap().as_ptr() as usize;
+            let bits: Vec<u32> = out
+                .encoder_input
+                .as_f32()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            (bits, ptr)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            ptr2, dirty_ptr,
+            "shorter clip must reuse wire-dropped shelf buffer"
+        );
+        assert_eq!(bits2, fresh_22);
+
+        // Oversized n_mels must not be kept in LOG_MEL_SCRATCH.
+        std::thread::spawn(|| {
+            let wide = ParakeetAudioProcessor::new(ParakeetAudioParams {
+                n_mels: MAX_KEPT_MELS + 1,
+                ..ParakeetAudioParams::default()
+            });
+            let c1 = DecodedAudio {
+                samples: vec![0.1; 16_000],
+                sample_rate: 16_000,
+            };
+            wide.preprocess_decoded_clips(&[&c1]).unwrap();
+            LOG_MEL_SCRATCH
+                .with(|s| assert!(s.borrow().is_none(), "oversized scratch must not be kept"));
+        })
+        .join()
+        .unwrap();
+        scratch::trim_shelf_if_quiet();
+        scratch::trim_shelf_if_quiet();
+    }
 }
