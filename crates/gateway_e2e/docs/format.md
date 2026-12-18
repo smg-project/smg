@@ -38,7 +38,7 @@ The harness reads the gateway's worker list with no credential, so such a gatewa
 
 ## The steps of `script`
 
-Each step is a map of one key: `send`, `wait`, `until`, `state_load`, `join`, `leave`, `restart` or `spec`, or one of the keys of the last table of this section, which are not supported yet.
+Each step is a map of one key: `send`, `wait`, `until`, `state_load`, `mark`, `join`, `leave`, `restart` or `spec`, or one of the keys of the last table of this section, which are not supported yet.
 
 **`send`** sends requests.
 
@@ -141,11 +141,14 @@ An open request that fails while the step waits fails the step.
 The step fails too where the gateway has neither taken nor refused the file within ten seconds.
 `spec` under `controller` or with more than one gateway is not supported yet.
 
+**`mark`** names a point of the script, recorded when the step runs: `mark: start`.
+A mark's name is small letters, digits and dashes, and no two marks share a name.
+A header's `less_seconds_since` reads elapsed time from a mark that stands before its send.
+
 **These steps are not supported yet.**
 
 | Step | What it is |
 |---|---|
-| `mark` | A name: a point of the script that the expected answers read from or to. |
 | `pause`, `resume` | A process, by name, stopped and let go on. |
 | `kill` | A process, by name, or `{ process, at }` with `at` `after-renewal` or `before-renewal` for a controller replica. |
 | `health` | `{ worker, serving }`: the worker's health route answers as stated. |
@@ -175,10 +178,10 @@ Nor are `under`, the cases that read the entry, and `why`, written beside the ke
 | `took_ms` | How long each answer took, in milliseconds. |
 | `only` | A status: the entry reads the answers of that status alone, and its `status` names that one. So one send's refusals can carry a code and headers its other answers do not. Such an entry fails where no answer carries the status, and it does not count as the send's entry. |
 | `stream` | `{ events, done, error }`: what the client read of each streamed answer. Not supported yet. |
-| `ended_before`, `ended_after` | A send, or `{ of, status }`: every answer ended before the first, or after the last, answer of that send. Not supported yet. |
+| `ended_before`, `ended_after` | A send, or `{ of, status }`: every answer ended before the first, or after the last, answer of that send. For an open send, a request still open at the script's end counts as ending after every answer recorded during the script. |
 | `still_open` | How many requests of an open send stand open at the script's end. Not supported yet. |
 
-A header's map may also hold `less_seconds_since`, a mark that lowers `min` by the seconds since it; that is not supported yet.
+A header's map may also hold `less_seconds_since`, a mark before the send that lowers `min` by the whole seconds (rounded up) elapsed from the mark to each answer's end. Requires `min`.
 
 Every send whose answers are read has an entry, and every entry states `status`.
 So no other rule passes answers whose status the cell did not name.
