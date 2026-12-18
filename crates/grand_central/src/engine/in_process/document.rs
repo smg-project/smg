@@ -1002,6 +1002,19 @@ impl InForce {
         last.under(self.applied);
         self.shadow_counts(|count| each(count, last.grew(count)));
     }
+
+    fn profile_labels(&self) -> Vec<&'static str> {
+        let mut labels = Vec::new();
+        for &(label, _) in &self.labels {
+            push_unique(&mut labels, label);
+        }
+        for named in self.named_documents() {
+            for &(label, _) in &named.labels {
+                push_unique(&mut labels, label);
+            }
+        }
+        labels
+    }
 }
 
 /// The policy document an engine decides under, as it stood when it was asked for
@@ -1039,16 +1052,7 @@ impl SpecHandle {
     /// Distinct labels of the profiles in this document, including override variants.
     #[must_use]
     pub fn profile_labels(&self) -> Vec<&'static str> {
-        let mut labels = Vec::new();
-        for &(label, _) in &self.0.labels {
-            push_unique(&mut labels, label);
-        }
-        for named in self.0.named_documents() {
-            for &(label, _) in &named.labels {
-                push_unique(&mut labels, label);
-            }
-        }
-        labels
+        self.0.profile_labels()
     }
 
     /// Weak witness that stays alive until every thread releases this spec generation.
@@ -1113,22 +1117,6 @@ fn push_unique(labels: &mut Vec<&'static str>, label: &'static str) {
 }
 
 impl InProcess {
-    /// Distinct profile labels that `spec` produces when applied, including override variants.
-    #[must_use]
-    pub fn labels_of(spec: &AppliedSpec) -> Box<[&'static str]> {
-        let mut collapses = ProfileCollapses::default();
-        let mut labels = Vec::new();
-        for &label in &labels::of(spec, &mut collapses) {
-            push_unique(&mut labels, label);
-        }
-        for named in spec.named_specs() {
-            for &label in &labels::of(named, &mut collapses) {
-                push_unique(&mut labels, label);
-            }
-        }
-        labels.into_boxed_slice()
-    }
-
     /// Says what an engine says of `spec` where it takes a document: a warning for an estimate of
     /// uncached tokens its view reads at 256 block hashes or fewer, one for a hash ring no request
     /// of its binding can key, one for a pair's binding behind a `single` one, one for a binding
@@ -1186,7 +1174,33 @@ impl InProcess {
     /// [`Members::standing`]: super::membership::Members::standing
     /// [`Members::facts_of`]: super::membership::Members::facts_of
     /// [`Engine::succeed`]: crate::engine::Engine::succeed
-    pub fn apply(&self, mut spec: AppliedSpec) -> Result<(), StaleGeneration> {
+    pub fn apply(&self, spec: AppliedSpec) -> Result<(), StaleGeneration> {
+        self.apply_inner(spec, |_| {})
+    }
+
+    /// As [`Self::apply`], calling `before_publish` with the built document's distinct profile
+    /// labels (including surviving override variants) after override validation and before
+    /// publication. Not called when `spec` is refused as stale.
+    ///
+    /// Runs under the apply/membership lock; `before_publish` must not call back into mutating
+    /// methods on this engine or block.
+    ///
+    /// # Errors
+    ///
+    /// [`StaleGeneration`] where `spec`'s number is not above the standing document's.
+    pub fn apply_before_publish(
+        &self,
+        spec: AppliedSpec,
+        before_publish: impl FnOnce(&[&'static str]),
+    ) -> Result<(), StaleGeneration> {
+        self.apply_inner(spec, |next| before_publish(&next.profile_labels()))
+    }
+
+    fn apply_inner(
+        &self,
+        mut spec: AppliedSpec,
+        before_publish: impl FnOnce(&InForce),
+    ) -> Result<(), StaleGeneration> {
         let _held = self.telling.lock();
         let standing = self.document.load_full();
         let (stood, offered) = (standing.spec.generation(), spec.generation());
@@ -1203,6 +1217,7 @@ impl InProcess {
         spec.share_sessions(Arc::clone(&self.sessions));
         spec.keep_from(&standing.spec);
         let next = Arc::new(InForce::of(spec).behind(Some(&*standing)));
+        before_publish(&next);
         if let Some(admitted) = next.spec.engine().admitted() {
             if admitted.reads_in_flight() {
                 admitted.share_in_flight_wake(

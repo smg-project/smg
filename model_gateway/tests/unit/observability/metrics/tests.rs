@@ -2695,13 +2695,8 @@ fn returning_profile_records_immediately_after_apply_before_post_apply_sync() {
             model,
             "apply_win_a",
         );
-        // A refused apply preserves the retired state.
-        let refused = tracker.apply_with(&engine, spec_named("apply_win_a", 3), |_, _| {
-            Err(smg_grand_central::store::StaleGeneration {
-                standing: 2,
-                offered: 3,
-            })
-        });
+        // A refused stale apply preserves the retired state without calling reactivation.
+        let refused = tracker.apply(&engine, spec_named("apply_win_a", 2));
         assert!(refused.is_err());
         Metrics::record_worker_selection(
             metrics_labels::WORKER_REGULAR,
@@ -2722,15 +2717,14 @@ fn returning_profile_records_immediately_after_apply_before_post_apply_sync() {
 
         // Record immediately after engine.apply publishes g3, before post-apply sync runs.
         tracker
-            .apply_with(&engine, spec_named("apply_win_a", 3), |engine, spec| {
-                engine.apply(spec)?;
+            .apply_with(&engine, spec_named("apply_win_a", 3), || {
+                assert_eq!(engine.spec().generation(), 3);
                 Metrics::record_worker_selection(
                     metrics_labels::WORKER_REGULAR,
                     metrics_labels::CONNECTION_GRPC,
                     model,
                     "apply_win_a",
                 );
-                Ok(())
             })
             .expect("apply g3");
         handles::reset();

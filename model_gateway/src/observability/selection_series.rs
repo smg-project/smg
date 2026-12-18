@@ -201,52 +201,31 @@ impl SpecPolicyTracker {
         engine: &InProcess,
         spec: AppliedSpec,
     ) -> Result<(), StaleGeneration> {
-        self.apply_with(engine, spec, |engine, spec| engine.apply(spec))
+        self.apply_with(engine, spec, || {})
     }
 
-    pub(crate) fn apply_with<F>(
+    pub(crate) fn apply_with(
         &self,
         engine: &InProcess,
         spec: AppliedSpec,
-        apply_fn: F,
-    ) -> Result<(), StaleGeneration>
-    where
-        F: FnOnce(&InProcess, AppliedSpec) -> Result<(), StaleGeneration>,
-    {
+        after_apply: impl FnOnce(),
+    ) -> Result<(), StaleGeneration> {
         let mut active = self.active.lock();
-        let (offered, reactivated) = if spec.generation() > engine.spec().generation() {
-            let offered = InProcess::labels_of(&spec);
-            let reactivated = INSTALLED
-                .get()
-                .map(|series| series.reactivate(&offered))
-                .unwrap_or_default();
-            (offered, reactivated)
-        } else {
-            (Box::default(), Vec::new())
-        };
-        let result = apply_fn(engine, spec);
-        if result.is_err() {
-            if !reactivated.is_empty() {
-                if let Some(series) = INSTALLED.get() {
-                    let live = engine.spec().profile_labels();
-                    let restore: Vec<(&str, Vec<Witness>)> = reactivated
-                        .into_iter()
-                        .filter(|label| !live.contains(label))
-                        .map(|label| (label, Vec::new()))
-                        .collect();
-                    series.sync(&[], &restore);
-                }
+        let mut reactivated = Vec::new();
+        engine.apply_before_publish(spec, |labels| {
+            if let Some(series) = INSTALLED.get() {
+                reactivated = series.reactivate(labels);
             }
-            return result;
-        }
-        Self::commit_spec(&mut active, engine, &offered);
+        })?;
+        after_apply();
+        Self::commit_spec(&mut active, engine, &reactivated);
         Ok(())
     }
 
     fn commit_spec(
         active: &mut HashMap<&'static str, Vec<Witness>>,
         engine: &InProcess,
-        offered: &[&'static str],
+        reactivated: &[&'static str],
     ) {
         let spec = engine.spec();
         let current = spec.profile_labels();
@@ -273,7 +252,7 @@ impl SpecPolicyTracker {
             .into_iter()
             .filter_map(|label| active.remove(label).map(|w| (label, w)))
             .collect();
-        for &label in offered {
+        for &label in reactivated {
             if !current.contains(&label) && !retired.iter().any(|(seen, _)| *seen == label) {
                 retired.push((label, Vec::new()));
             }
