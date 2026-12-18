@@ -5,8 +5,6 @@
 
 use std::cell::RefCell;
 
-use smg_worker::test_support::without_runtime_state;
-
 use super::*;
 use crate::{
     document::spec::{Needs, ScoreSpec},
@@ -26,9 +24,10 @@ fn moved_onto_another_state(worker: &Arc<dyn Worker>, in_flight: usize) {
     assert_eq!(worker.load(), in_flight);
 }
 
-/// Wrap workers so `PoolRecords` falls back to object-by-object reads.
-fn opaque_list(workers: &[Arc<dyn Worker>]) -> Vec<Arc<dyn Worker>> {
-    workers.iter().cloned().map(without_runtime_state).collect()
+/// Advance the publication word but leave the fleet available for the next check.
+fn word_moved_by(worker: &Arc<dyn Worker>) {
+    assert!(worker.set_overloaded(true));
+    assert!(worker.set_overloaded(false));
 }
 
 /// In-flight counts for the first two workers.
@@ -122,7 +121,7 @@ fn a_read_of_one_record_reads_its_workers_object_and_asks_no_worker() {
     let alone = || pool.read(&workers, &live, 0).expect("a worker").in_flight;
 
     assert_eq!(alone(), 2, "the object's count");
-    assert!(pool.stands(), "summary stands without any scan");
+    assert!(!pool.stood(published_word()), "the read asked no worker");
     let mut rows = Vec::new();
     let (written, _) = pool.write(&workers, &live, &mut rows);
     assert_eq!(
@@ -167,10 +166,8 @@ fn a_record_read_of_its_workers_state_is_the_record_its_object_states() {
     assert!(grouped.engine().needs().active_sessions);
     let (loads, _) = reports(&[10, 20, 30, 40], Duration::from_millis(5));
     let at = Instant::now();
-    let opaque = opaque_list(&workers);
     for spec in [&plain, &grouped] {
         let pool = PoolRecords::new(&workers, spec, &clock);
-        let opaque_pool = PoolRecords::new(&opaque, spec, &clock);
         let live = Live::at(spec.engine(), &clock, at, Some(&loads), None);
         let keyed = Live {
             counted_key: Some("key-a"),
@@ -181,10 +178,14 @@ fn a_record_read_of_its_workers_state_is_the_record_its_object_states() {
             ..keyed
         };
         for live in [&live, &keyed, &bare] {
-            assert!(pool.counted().is_some(), "the list stands");
+            assert!(pool.counted(&workers).is_some(), "the list stands");
             let by_state = every_record(&pool, &workers, live);
-            assert!(opaque_pool.counted().is_none(), "each object is read");
-            let by_object = every_record(&opaque_pool, &opaque, live);
+            // With a new word and a busy claim, read every object without waiting or rechecking.
+            word_moved_by(&workers[0]);
+            let claim = pool.asking.lock();
+            assert!(pool.counted(&workers).is_none(), "each object is read");
+            let by_object = every_record(&pool, &workers, live);
+            drop(claim);
             assert_eq!(by_state, by_object);
         }
     }
@@ -196,7 +197,7 @@ fn a_list_hands_its_states_where_it_stands_and_nowhere_else() {
     let clock = DecisionClock::new();
     let workers = fleet(3);
     let pool = PoolRecords::new(&workers, &spec, &clock);
-    let states = pool.counted().expect("the list stands");
+    let states = pool.counted(&workers).expect("the list stands");
     assert_eq!(states.len(), workers.len());
     for (state, worker) in states.iter().zip(&workers) {
         let own = worker.runtime_state().expect("the worker's state");
@@ -204,30 +205,29 @@ fn a_list_hands_its_states_where_it_stands_and_nowhere_else() {
     }
 
     assert!(workers[1].set_overloaded(true));
-    assert!(pool.counted().is_none(), "a published veto");
+    assert!(pool.counted(&workers).is_none(), "a published veto");
     assert!(workers[1].set_overloaded(false));
-    assert!(pool.counted().is_some(), "the veto lifted");
+    assert!(pool.counted(&workers).is_some(), "the veto lifted");
 
-    // Unrelated worker publications bump published_word without invalidating this pool.
-    let unrelated = ready_worker("http://unrelated-model:8000", "other-model");
-    let before = published_word();
-    assert!(unrelated.set_overloaded(true));
-    assert!(published_word() > before);
-    assert!(
-        pool.counted().is_some(),
-        "unrelated publications leave standing pool unaffected"
-    );
+    word_moved_by(&workers[1]);
+    let claim = pool.asking.lock();
+    assert!(pool.counted(&workers).is_none(), "the claim is taken");
+    drop(claim);
+    assert!(pool.counted(&workers).is_some(), "the claim is free");
 
     let unpublished = <BasicWorkerBuilder>::new(url(3))
         .health_config(no_health_check())
         .build();
     let mixed: [Arc<dyn Worker>; 2] = [Arc::clone(&workers[0]), Arc::new(unpublished)];
     let pool = PoolRecords::new(&mixed, &spec, &clock);
-    assert!(pool.counted().is_none(), "a worker that publishes none");
+    assert!(
+        pool.counted(&mixed).is_none(),
+        "a worker that publishes none"
+    );
 
     let none: [Arc<dyn Worker>; 0] = [];
     let pool = PoolRecords::new(&none, &spec, &clock);
-    assert!(pool.counted().is_none(), "no worker");
+    assert!(pool.counted(&none).is_none(), "no worker");
 }
 
 thread_local! {
@@ -303,28 +303,29 @@ fn a_hosts_own_stage_that_alone_reads_the_session_counts_is_shown_them_by_either
     for (worker, key) in [(0, "key-a"), (0, "key-a"), (2, "key-a"), (2, "key-b")] {
         workers[worker].increment_routing_key_load(key);
     }
-    let opaque = opaque_list(&workers);
-    let opaque_pool = PoolRecords::new(&opaque, &spec, &clock);
     let cx = Constraints::default();
-    let shown = |pool: &PoolRecords, list: &[Arc<dyn Worker>]| {
+    let shown = || {
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, Some("key-a"));
         let mut facts = single();
-        let decision = decide(spec.engine(), pool, list, &live, &mut facts, &cx);
+        let decision = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
         assert!(decision.pick().is_some(), "a pick");
         SHOWN.take()
     };
     let _ = SHOWN.take();
     // The first worker's keys were raised on its object's new state.
     assert_eq!(
-        shown(&pool, &workers),
+        shown(),
         [(0, 0, 0, 0), (1, 1, 0, 0), (2, 0, 1, 2)],
         "the list stands"
     );
+    word_moved_by(&workers[1]);
+    let claim = pool.asking.lock();
     assert_eq!(
-        shown(&opaque_pool, &opaque),
+        shown(),
         [(0, 2, 2, 1), (1, 1, 0, 0), (2, 0, 1, 2)],
         "each object is read"
     );
+    drop(claim);
 }
 
 /// The next value of a xorshift stream: a case's seeded draws.
@@ -373,7 +374,7 @@ fn a_list_that_stands_writes_the_session_counts_its_objects_state_seed_for_seed(
             }
         }
         let pool = PoolRecords::new(&workers, &spec, &clock);
-        assert!(pool.counted().is_some(), "the list stands");
+        assert!(pool.counted(&workers).is_some(), "the list stands");
         let (loads, _) = reports(&vec![0; workers.len()], Duration::from_millis(5));
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
         for counted_key in [None, Some("key-0")] {
@@ -403,15 +404,23 @@ fn a_list_that_stands_writes_the_session_counts_its_objects_state_seed_for_seed(
             seed: next(&mut state) | 1,
             ..single()
         };
-        let opaque = opaque_list(&workers);
-        let opaque_pool = PoolRecords::new(&opaque, &spec, &clock);
-        let pick = |pool: &PoolRecords, list: &[Arc<dyn Worker>]| {
+        let pick = || {
             let mut facts = request;
-            picked(&decide(spec.engine(), pool, list, &live, &mut facts, &cx))
+            picked(&decide(
+                spec.engine(),
+                &pool,
+                &workers,
+                &live,
+                &mut facts,
+                &cx,
+            ))
         };
-        let by_state = pick(&pool, &workers);
-        assert!(opaque_pool.counted().is_none(), "each object is read");
-        let by_object = pick(&opaque_pool, &opaque);
+        let by_state = pick();
+        word_moved_by(&workers[0]);
+        let claim = pool.asking.lock();
+        assert!(pool.counted(&workers).is_none(), "each object is read");
+        let by_object = pick();
+        drop(claim);
         assert_eq!(by_state, by_object, "seed {seed}");
         let fewest = workers.iter().map(|worker| worker.routing_key_load()).min();
         let winner = workers[by_state.0 as usize].routing_key_load();

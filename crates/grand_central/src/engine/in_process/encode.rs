@@ -546,7 +546,9 @@ impl EncodeLists<'_> {
                     && pair.prefill_stalled.is_empty()
                     && pair.decode_stalled.is_empty()
                     && self.encoders_stalled.is_empty()
-                    && prefill_records.all_three_stand(decode_records, records)
+                    && prefill_records.stands(workers, word)
+                    && decode_records.stands(decode_workers, word)
+                    && records.stands(encode_workers, word)
             });
             let (prefills, pool) = prefill_records.write_kept(workers, &live, prefills);
             // The decodes' records read the key's count under their own name and the encoders'

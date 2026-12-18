@@ -7,11 +7,10 @@
 //! trait and `BasicWorker` in `basic.rs` read and write it.
 
 use std::{
-    any::Any,
     collections::{BTreeMap, VecDeque},
     fmt,
     sync::{
-        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering},
+        atomic::{fence, AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering},
         Arc, OnceLock, Weak,
     },
     time::{Duration, Instant},
@@ -52,8 +51,11 @@ impl Drop for LoadObserverGuard {
 
 type LoadObserverEntry = (u64, Arc<dyn WorkerLoadObserver>);
 
+// The trait is named only by the doc links of this module.
+#[cfg(doc)]
+use crate::identity::basic::Worker;
 use crate::{
-    identity::basic::{BasicWorker, Worker, WorkerRoutingKeyLoad},
+    identity::basic::WorkerRoutingKeyLoad,
     kv_events::{
         port::ResyncReason,
         stats::{KvBatchDisposition, KvEventStats, KvEventTotals, KvGapOutcome},
@@ -169,22 +171,21 @@ const _: () = assert!(matches!(
 const PENDING_CODE: u8 = 2;
 const DRAINING_CODE: u8 = 5;
 const OVERLOADED_CODE: u8 = 6;
-const _: () = assert!(matches!(
-    ROUTING_STATE_SERIES[PENDING_CODE as usize - 1].1.as_bytes(),
-    b"pending"
-));
-const _: () = assert!(matches!(
-    ROUTING_STATE_SERIES[DRAINING_CODE as usize - 1]
-        .1
-        .as_bytes(),
-    b"draining"
-));
-const _: () = assert!(matches!(
-    ROUTING_STATE_SERIES[OVERLOADED_CODE as usize - 1]
-        .1
-        .as_bytes(),
-    b"overloaded"
-));
+const _: () = {
+    let s = ROUTING_STATE_SERIES;
+    assert!(matches!(
+        s[PENDING_CODE as usize - 1].1.as_bytes(),
+        b"pending"
+    ));
+    assert!(matches!(
+        s[DRAINING_CODE as usize - 1].1.as_bytes(),
+        b"draining"
+    ));
+    assert!(matches!(
+        s[OVERLOADED_CODE as usize - 1].1.as_bytes(),
+        b"overloaded"
+    ));
+};
 
 /// The bit an instance the registry retired sets on the published code when
 /// a fact it still writes moves (a trip of the breaker it may share with its
@@ -209,11 +210,11 @@ pub enum PublishedRouting {
     /// Ready with no overload, stall, or open circuit breaker.
     Available = 0,
     /// Ready and overloaded, with the circuit breaker permitting execution.
-    Overloaded = 16,
+    Overloaded = 1,
     /// Not ready, or ready and overloaded with an open circuit breaker.
-    Unavailable = 32,
+    Unavailable = 2,
     /// Unpublished, stale, stalled-only, or breaker-open without overload.
-    Other = 48,
+    Other = 3,
 }
 
 #[inline]
@@ -231,39 +232,36 @@ const fn classify_published_state(code: u8) -> PublishedRouting {
     }
 }
 
-#[inline]
-const fn routing_unit(state: PublishedRouting) -> u64 {
-    1u64 << (state as u32)
-}
-
-#[inline]
-const fn routing_delta(before: PublishedRouting, after: PublishedRouting) -> u64 {
-    routing_unit(after).wrapping_sub(routing_unit(before))
-}
-
-/// Atomic snapshot of one pool's published routing-state counts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Coherent snapshot of one pool's published routing-state counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PoolRoutingSnapshot {
-    len: u16,
-    packed: u64,
+    len: usize,
+    counts: [usize; 4],
 }
 
 impl PoolRoutingSnapshot {
+    /// Number of pool members in `state` at the snapshot instant.
     #[inline]
-    pub const fn count(self, state: PublishedRouting) -> u16 {
-        ((self.packed >> (state as u32)) & 0xFFFF) as u16
+    pub const fn count(self, state: PublishedRouting) -> usize {
+        self.counts[state as usize]
     }
 
+    /// Whether every member is [`PublishedRouting::Available`] (true if empty).
     #[inline]
     pub const fn all_available(self) -> bool {
-        self.packed == self.len as u64
+        self.count(PublishedRouting::Available) == self.len
     }
 
+    /// Whether at least one member is [`PublishedRouting::Available`].
     #[inline]
     pub const fn any_available(self) -> bool {
         self.count(PublishedRouting::Available) > 0
     }
 
+    /// Whether at least one member is [`PublishedRouting::Overloaded`] with no
+    /// `Available` or `Other` members. `Unavailable` members (non-ready workers
+    /// and overloaded workers with an open breaker) are allowed because health
+    /// and breaker filters exclude them before overload checks.
     #[inline]
     pub const fn all_overloaded(self) -> bool {
         self.count(PublishedRouting::Overloaded) > 0
@@ -272,86 +270,96 @@ impl PoolRoutingSnapshot {
     }
 }
 
+/// Low 20 bits of `seq` count in-flight writers; high 44 bits hold the epoch.
+const IN_FLIGHT_BITS: u32 = 20;
+const IN_FLIGHT_MASK: u64 = (1u64 << IN_FLIGHT_BITS) - 1;
+const EPOCH_STEP: u64 = 1u64 << IN_FLIGHT_BITS;
+
 /// Per-pool O(1) routing-state summary updated by worker publish transitions.
+///
+/// Writers run three passes across all live summaries attached to a runtime:
+/// (1) add `EPOCH_STEP + 1` to `seq`, `fence(Release)`, and store `published_state`;
+/// (2) decrement `counts[before]` before incrementing `counts[after]` by coalesced weight;
+/// (3) decrement `seq` by `1` (`Release`).
 #[derive(Debug)]
 pub struct PoolRoutingSummary {
-    len: u16,
-    counts: AtomicU64,
+    len: usize,
+    counts: [AtomicUsize; 4],
     seq: AtomicU64,
 }
 
 impl PoolRoutingSummary {
-    /// Attach to each worker's runtime; `None` if any worker is not a
-    /// `BasicWorker` or the pool exceeds `u16::MAX` members.
-    pub fn new(workers: &[Arc<dyn Worker>]) -> Option<Arc<Self>> {
-        fn as_basic(w: &Arc<dyn Worker>) -> Option<&BasicWorker> {
-            (&**w as &dyn Any).downcast_ref::<BasicWorker>()
-        }
-        let len = u16::try_from(workers.len()).ok()?;
-        if !workers.iter().all(|w| as_basic(w).is_some()) {
-            return None;
-        }
+    /// Attach to every runtime in `runtimes` (coalescing duplicates by weight), with no size cap.
+    pub fn from_runtimes(runtimes: &[Arc<WorkerRuntime>]) -> Arc<Self> {
         let summary = Arc::new(Self {
-            len,
-            counts: AtomicU64::new(0),
+            len: runtimes.len(),
+            counts: std::array::from_fn(|_| AtomicUsize::new(0)),
             seq: AtomicU64::new(0),
         });
-        let initial = workers.iter().fold(0u64, |acc, w| {
-            let state = as_basic(w)
-                .map(|b| {
-                    b.runtime
-                        .load()
-                        .attach_routing_summary(Arc::downgrade(&summary))
-                })
-                .unwrap_or(PublishedRouting::Other);
-            acc.wrapping_add(routing_unit(state))
-        });
-        if initial != 0 {
-            summary.counts.fetch_add(initial, Ordering::AcqRel);
+        let mut initial = [0usize; 4];
+        for rt in runtimes {
+            initial[rt.attach_routing_summary(Arc::downgrade(&summary)) as usize] += 1;
         }
-        Some(summary)
+        for (bucket, count) in initial.into_iter().enumerate().filter(|&(_, c)| c != 0) {
+            summary.counts[bucket].fetch_add(count, Ordering::AcqRel);
+        }
+        summary
     }
 
-    /// Attach to pre-extracted member runtimes; `None` past `u16::MAX` members.
-    pub fn from_runtimes(runtimes: &[Arc<WorkerRuntime>]) -> Option<Arc<Self>> {
-        let len = u16::try_from(runtimes.len()).ok()?;
-        let summary = Arc::new(Self {
-            len,
-            counts: AtomicU64::new(0),
-            seq: AtomicU64::new(0),
-        });
-        let initial = runtimes.iter().fold(0u64, |acc, rt| {
-            let state = rt.attach_routing_summary(Arc::downgrade(&summary));
-            acc.wrapping_add(routing_unit(state))
-        });
-        if initial != 0 {
-            summary.counts.fetch_add(initial, Ordering::AcqRel);
-        }
-        Some(summary)
-    }
-
+    /// Whether every member is [`PublishedRouting::Available`] in one atomic load
+    /// (writers decrement `counts[before]` before incrementing `counts[after]`).
     #[inline]
-    pub fn snapshot(&self) -> PoolRoutingSnapshot {
-        PoolRoutingSnapshot {
-            len: self.len,
-            packed: self.counts.load(Ordering::Acquire),
-        }
+    pub fn all_available(&self) -> bool {
+        self.counts[PublishedRouting::Available as usize].load(Ordering::Acquire) == self.len
     }
 
-    /// Read two pools' summaries coherently without touching `published_word`.
-    /// Returns `None` if `first` changed between the two reads.
+    /// Non-blocking coherent read across `N` summaries (no retry loop).
+    ///
+    /// Loads each pool's `seq` (`Acquire`, rejecting `in_flight != 0`) and counts
+    /// before `fence(Acquire)`, then re-checks every pool's `seq` (`Relaxed`).
+    /// Paired with the writer's three-pass protocol, accepted snapshots come from
+    /// one common quiescent instant across all `N` pools.
+    #[inline]
+    fn read_coherent<const N: usize>(pools: [&Self; N]) -> Option<[PoolRoutingSnapshot; N]> {
+        let mut seqs = [0u64; N];
+        let mut snaps = [PoolRoutingSnapshot::default(); N];
+        for i in 0..N {
+            let seq = pools[i].seq.load(Ordering::Acquire);
+            if seq & IN_FLIGHT_MASK != 0 {
+                return None;
+            }
+            seqs[i] = seq;
+            snaps[i] = PoolRoutingSnapshot {
+                len: pools[i].len,
+                counts: pools[i]
+                    .counts
+                    .each_ref()
+                    .map(|c| c.load(Ordering::Relaxed)),
+            };
+            summary_hook(i as u8);
+        }
+        fence(Ordering::Acquire);
+        (0..N)
+            .all(|i| pools[i].seq.load(Ordering::Relaxed) == seqs[i])
+            .then_some(snaps)
+    }
+
+    /// Non-blocking snapshot of all four counts; `None` if a writer is in flight or raced.
+    #[inline]
+    pub fn try_snapshot(&self) -> Option<PoolRoutingSnapshot> {
+        Self::read_coherent([self]).map(|[s]| s)
+    }
+
+    /// Non-blocking coherent snapshot of two pools without touching [`published_word`].
     #[inline]
     pub fn coherent_pair(
         first: &Self,
         second: &Self,
     ) -> Option<(PoolRoutingSnapshot, PoolRoutingSnapshot)> {
-        let seq = first.seq.load(Ordering::Acquire);
-        let a = first.snapshot();
-        let b = second.snapshot();
-        (first.seq.load(Ordering::Acquire) == seq).then_some((a, b))
+        Self::read_coherent([first, second]).map(|[a, b]| (a, b))
     }
 
-    /// Read three pools' summaries coherently without touching `published_word`.
+    /// Non-blocking coherent snapshot of three pools without touching [`published_word`].
     #[inline]
     pub fn coherent_triple(
         first: &Self,
@@ -362,52 +370,93 @@ impl PoolRoutingSummary {
         PoolRoutingSnapshot,
         PoolRoutingSnapshot,
     )> {
-        let seq_a = first.seq.load(Ordering::Acquire);
-        let seq_b = second.seq.load(Ordering::Acquire);
-        let a = first.snapshot();
-        let b = second.snapshot();
-        let c = third.snapshot();
-        (first.seq.load(Ordering::Acquire) == seq_a && second.seq.load(Ordering::Acquire) == seq_b)
-            .then_some((a, b, c))
+        Self::read_coherent([first, second, third]).map(|[a, b, c]| (a, b, c))
     }
 }
 
 #[derive(Debug, Default)]
 struct RoutingSummaries {
-    inline: [Option<Weak<PoolRoutingSummary>>; 4],
-    overflow: Vec<Weak<PoolRoutingSummary>>,
+    inline: [Option<(Weak<PoolRoutingSummary>, usize)>; 4],
+    overflow: Vec<(Weak<PoolRoutingSummary>, usize)>,
 }
 
 impl RoutingSummaries {
-    #[inline]
     fn push(&mut self, observer: Weak<PoolRoutingSummary>) -> Option<Weak<PoolRoutingSummary>> {
-        for slot in &mut self.inline {
-            if slot.as_ref().is_none_or(|weak| weak.strong_count() == 0) {
-                return slot.replace(observer);
+        for (weak, weight) in self.inline.iter_mut().flatten().chain(&mut self.overflow) {
+            if weak.ptr_eq(&observer) {
+                *weight += 1;
+                return Some(observer);
             }
         }
-        self.overflow.retain(|weak| weak.strong_count() > 0);
-        self.overflow.push(observer);
+        for slot in &mut self.inline {
+            if slot.as_ref().is_none_or(|(w, _)| w.strong_count() == 0) {
+                return slot.replace((observer, 1)).map(|(old, _)| old);
+            }
+        }
+        self.overflow.retain(|(w, _)| w.strong_count() > 0);
+        self.overflow.push((observer, 1));
         None
     }
 
-    fn notify(&mut self, delta: u64) {
-        let apply = |weak: &Weak<PoolRoutingSummary>| -> bool {
-            let Some(summary) = weak.upgrade() else {
-                return false;
-            };
-            summary.counts.fetch_add(delta, Ordering::AcqRel);
-            summary.seq.fetch_add(1, Ordering::Release);
-            true
-        };
+    fn notify(
+        &mut self,
+        before: PublishedRouting,
+        after: PublishedRouting,
+        publish: impl FnOnce(),
+    ) {
+        let mut inline = [const { None }; 4];
+        let mut n = 0;
         for slot in &mut self.inline {
-            if slot.as_ref().is_some_and(|weak| !apply(weak)) {
-                *slot = None;
+            if let Some((w, wt)) = slot.as_ref() {
+                if let Some(s) = w.upgrade() {
+                    inline[n] = Some((s, *wt));
+                    n += 1;
+                } else {
+                    *slot = None;
+                }
             }
         }
-        if !self.overflow.is_empty() {
-            self.overflow.retain(apply);
+        let mut overflow = Vec::new();
+        self.overflow.retain(|(w, wt)| {
+            w.upgrade().is_some_and(|s| {
+                overflow.push((s, *wt));
+                true
+            })
+        });
+        if n == 0 && overflow.is_empty() {
+            return publish();
         }
+        let live = || inline[..n].iter().flatten().chain(&overflow);
+        for (s, _) in live() {
+            s.seq.fetch_add(EPOCH_STEP + 1, Ordering::Relaxed);
+        }
+        fence(Ordering::Release);
+        publish();
+        summary_hook(9);
+        for (s, w) in live() {
+            s.counts[before as usize].fetch_sub(*w, Ordering::Relaxed);
+            summary_hook(10);
+            s.counts[after as usize].fetch_add(*w, Ordering::Release);
+            summary_hook(11);
+        }
+        for (s, _) in live() {
+            s.seq.fetch_sub(1, Ordering::Release);
+            summary_hook(12);
+        }
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static SUMMARY_HOOK: std::cell::Cell<Option<fn(u8)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[inline(always)]
+fn summary_hook(_point: u8) {
+    #[cfg(test)]
+    if let Some(f) = SUMMARY_HOOK.get() {
+        f(_point);
     }
 }
 
@@ -551,6 +600,8 @@ pub struct WorkerRuntime {
     /// series table's index plus one; 0 = none yet), so the series the
     /// worker leaves is set to zero when the next is set to one. Shared
     /// with a same-URL replacement like the facts the series summarises.
+    /// Carries `BREAKER_OPEN_BIT` when the breaker is open and `STALE_BIT`
+    /// when a retired instance marked it (`SERIES_MASK` isolates the series).
     published_state: AtomicU8,
     /// Serializes the publishes of the `smg_worker_state` series, from the
     /// read of the facts to the last gauge write: two publishes racing on
@@ -1230,7 +1281,7 @@ impl WorkerRuntime {
 
     /// The code of the `smg_worker_state` series published last (0 when
     /// none was), with the stale bit (`STALE_BIT`) set when a retired
-    /// instance marked it.
+    /// instance marked it and `BREAKER_OPEN_BIT` when the breaker is open.
     pub fn published_state(&self) -> u8 {
         self.published_state.load(Ordering::Acquire)
     }
@@ -1241,50 +1292,51 @@ impl WorkerRuntime {
         classify_published_state(self.published_state())
     }
 
-    #[inline]
     fn attach_routing_summary(&self, observer: Weak<PoolRoutingSummary>) -> PublishedRouting {
-        let (replaced, code) = {
-            let mut summaries = self.routing_summaries.lock();
-            let replaced = summaries.push(observer);
-            let code = self.published_state.load(Ordering::Relaxed);
-            (replaced, code)
-        };
+        let mut summaries = self.routing_summaries.lock();
+        let replaced = summaries.push(observer);
+        let code = self.published_state.load(Ordering::Relaxed);
+        drop(summaries);
         drop(replaced);
         classify_published_state(code)
     }
 
+    fn update_published_state(&self, next: impl FnOnce(u8) -> Option<u8>) -> u8 {
+        let mut summaries = self.routing_summaries.lock();
+        let previous = self.published_state.load(Ordering::Relaxed);
+        let Some(code) = next(previous) else {
+            return previous;
+        };
+        let (before, after) = (
+            classify_published_state(previous),
+            classify_published_state(code),
+        );
+        let store = || self.published_state.store(code, Ordering::Release);
+        if before == after {
+            store();
+        } else {
+            summaries.notify(before, after, store);
+        }
+        PUBLISHED_WORD.0.fetch_add(1, Ordering::AcqRel);
+        previous
+    }
+
     /// Mark the published code stale (the `STALE_BIT`). Called under
     /// [`Self::publish_lock`], so it lands before or after a whole publish.
-    /// A mark that changes the code updates attached summaries before moving
-    /// [`published_word`].
+    /// A mark that changes the code updates attached summaries and moves the
+    /// process's word ([`published_word`]).
     pub fn mark_published_stale(&self) {
-        let mut summaries = self.routing_summaries.lock();
-        let previous = self.published_state.fetch_or(STALE_BIT, Ordering::AcqRel);
-        if previous & STALE_BIT == 0 {
-            let before = classify_published_state(previous);
-            if before != PublishedRouting::Other {
-                summaries.notify(routing_delta(before, PublishedRouting::Other));
-            }
-            PUBLISHED_WORD.0.fetch_add(1, Ordering::AcqRel);
-        }
+        self.update_published_state(|prev| (prev & STALE_BIT == 0).then_some(prev | STALE_BIT));
     }
 
     /// Remember `code` as the published `smg_worker_state` series; the code
     /// published before it comes back (0 when none was). Called under
     /// [`Self::publish_lock`]. A code that differs from the one before it
-    /// updates attached summaries before moving [`published_word`].
+    /// updates attached summaries and moves the process's word
+    /// ([`published_word`]), after the code is written: a reader that finds
+    /// the word unmoved has missed no code.
     pub fn swap_published_state(&self, code: u8) -> u8 {
-        let mut summaries = self.routing_summaries.lock();
-        let previous = self.published_state.swap(code, Ordering::AcqRel);
-        if previous != code {
-            let before = classify_published_state(previous);
-            let after = classify_published_state(code);
-            if before != after {
-                summaries.notify(routing_delta(before, after));
-            }
-            PUBLISHED_WORD.0.fetch_add(1, Ordering::AcqRel);
-        }
-        previous
+        self.update_published_state(|prev| (prev != code).then_some(code))
     }
 
     /// The lock a publish of the `smg_worker_state` series holds from the

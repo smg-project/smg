@@ -1473,7 +1473,7 @@ impl BasicWorker {
     /// Whether the breaker permits execution. A breaker that moves from open
     /// to half-open on this read (its timeout) moves the worker's routing
     /// state with it, and the breaker has no view of that state: the series
-    /// is published here, only when the one published was `circuit_open`.
+    /// is published here whenever the published code carries `BREAKER_OPEN_BIT`.
     fn breaker_allows(&self, rt: &WorkerRuntime) -> bool {
         let allows = self.circuit_breaker.load().can_execute();
         if allows && rt.published_state() & BREAKER_OPEN_BIT != 0 {

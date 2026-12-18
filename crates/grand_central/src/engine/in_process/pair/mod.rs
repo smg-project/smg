@@ -762,10 +762,14 @@ impl<'a> PairLists<'a> {
             // A later decode checks only saved prefill availability under the same
             // published state, since it normally needs just one prefill.
             let stands = spec.engine().pair_rows_stand(facts);
-            let mut live = live.rested_where(stands, |_| {
+            let mut live = live.rested_where(stands, |word| {
                 self.prefill_stalled.is_empty()
                     && self.decode_stalled.is_empty()
-                    && prefill_records.both_stand(decode_records)
+                    && match held {
+                        Some(_) => prefill_records.stood(word),
+                        None => prefill_records.stands(workers, word),
+                    }
+                    && decode_records.stands(decode_workers, word)
             });
             let mut decode_live = live.for_side(Role::Decode, decode_key);
             // Check `PoolRecords::pair_drawn_now` before asking for sets. Draws require
@@ -845,8 +849,10 @@ impl<'a> PairLists<'a> {
                 if buffers.gates.asked() {
                     read = Some(&buffers.gates);
                     // Gate calls can change availability on either list.
-                    live = live
-                        .rested_where(live.rests(), |_| prefill_records.both_stand(decode_records));
+                    live = live.rested_where(live.rests(), |word| {
+                        prefill_records.stands(workers, word)
+                            && decode_records.stands(decode_workers, word)
+                    });
                     decode_live = live.for_side(Role::Decode, decode_key);
                     if buffers.gates.refused() {
                         prefill_records.refused_draw(&fallback, facts.now_micros);

@@ -12,7 +12,7 @@
 
 use std::{ops::ControlFlow, sync::Arc};
 
-use smg_worker::identity::basic::Worker;
+use smg_worker::{identity::basic::Worker, runtime::published_word};
 
 use super::{keep_left, vetoes, with_buffers, Buffers, Live, PoolRecords, Singly};
 use crate::engine::{
@@ -271,12 +271,14 @@ impl PoolRecords {
     /// state available ([`Self::stands`]), the request is held to no places and its host states
     /// no exclusion and no veto beside the records, so every filter of a row's health keeps every
     /// row. A list that holds an engine's ranks does not rest: the whole pass reads them.
-    fn rests(&self, cx: &Constraints<'_>) -> bool {
+    fn rests(&self, workers: &[Arc<dyn Worker>], cx: &Constraints<'_>) -> bool {
+        // The word is read ahead of the question the list asks its workers
+        // under it ([`Self::stands`]).
         cx.places.is_none()
             && cx.excluded.is_empty()
             && cx.stalled.is_empty()
             && !self.has_ranks()
-            && self.stands()
+            && self.stands(workers, published_word())
     }
 
     /// Whether a retry over this list under `cx` is decided by the form
@@ -293,8 +295,13 @@ impl PoolRecords {
     /// first attempt's code, that code keeps its registers.
     #[cold]
     #[inline(never)]
-    pub(crate) fn turns_a_retry(&self, engine: &Engine, cx: &Constraints<'_>) -> bool {
-        engine.every_retry_turns() && (engine.asks_a_retry(self.len()) || self.rests(cx))
+    pub(crate) fn turns_a_retry(
+        &self,
+        engine: &Engine,
+        workers: &[Arc<dyn Worker>],
+        cx: &Constraints<'_>,
+    ) -> bool {
+        engine.every_retry_turns() && (engine.asks_a_retry(self.len()) || self.rests(workers, cx))
     }
 
     /// What [`decide_retried`] asks of a retry ahead of its records ([`Engine::drawn_retried`]).
@@ -307,13 +314,14 @@ impl PoolRecords {
     fn retried(
         &self,
         engine: &Engine,
+        workers: &[Arc<dyn Worker>],
         live: &Live<'_>,
         facts: &RequestFacts<'_>,
         unsaid: &PoolFacts<'_>,
         cx: &Constraints<'_>,
     ) -> ControlFlow<Decision, Option<Drawn>> {
         let asked = engine.asks_a_retry(self.len());
-        let fixed = || live.can_rest(|| self.rests(cx));
+        let fixed = || live.can_rest(|| self.rests(workers, cx));
         let rested = !asked && engine.every_retry_turns() && fixed();
         if !asked && !rested {
             return ControlFlow::Continue(None);
@@ -476,14 +484,14 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
         // asked only where no filter refuses a row (else its pick may differ from the pass's), of
         // no session key and no list with ranks; tested first, the binding is resolved once.
         let drawn = if RETRY {
-            match pool.retried(engine, live, facts, &unsaid, cx) {
+            match pool.retried(engine, workers, live, facts, &unsaid, cx) {
                 ControlFlow::Break(decision) => return decision,
                 ControlFlow::Continue(drawn) => drawn,
             }
         } else if engine.asks_standing(pool.len())
             && !(facts.tried.is_empty()
                 && facts.session_key.is_none()
-                && live.can_rest(|| pool.rests(cx)))
+                && live.can_rest(|| pool.rests(workers, cx)))
         {
             None
         } else if ASKED {
