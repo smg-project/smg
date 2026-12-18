@@ -1231,10 +1231,10 @@ fn gemma4_shared_wide_kernel_drops_before_unrelated_later_images() {
     );
 }
 
-/// Retrying `[good, short]` leaves `KEPT_KERNELS` identical to retrying a one-frame one-off call:
-/// first call evicts nothing, second evicts only the oldest slot.
+/// Retrying the same malformed `[good, short]` Gemma 4 clip resizes no frame and evicts no
+/// kept kernel set from `KEPT_KERNELS` on any target.
 #[test]
-fn gemma4_retried_malformed_clip_matches_one_off_cache_behavior() {
+fn gemma4_retried_malformed_clip_evicts_no_kept_kernels() {
     let _window = window();
     assert_eq!(
         configure_parallelism(Parallelism::Inline),
@@ -1248,70 +1248,56 @@ fn gemma4_retried_malformed_clip_matches_one_off_cache_behavior() {
     };
     let img =
         |w: u32, h: u32| DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, rgb(w, h)).expect("rgb"));
-    let prime_four = |sizes: [(u32, u32); 4]| -> (Vec<DynamicImage>, [usize; 4]) {
-        let imgs: Vec<DynamicImage> = sizes.iter().map(|&(w, h)| img(w, h)).collect();
-        let mut hits = [0_usize; 4];
-        for (idx, (&(w, h), src)) in sizes.iter().zip(&imgs).enumerate() {
-            let first = counted(|| resize_bicubic_pil(src, 256, 160)).1.calls;
-            drop(resize_bicubic_pil(src, 256, 160));
-            let third = counted(|| resize_bicubic_pil(src, 256, 160)).1.calls;
-            assert!(third < first, "slot {idx} ({w}x{h}) must be cached");
-            hits[idx] = third;
-        }
-        (imgs, hits)
-    };
-    let hit_mask = |imgs: &[DynamicImage], hits: [usize; 4]| -> [bool; 4] {
-        std::array::from_fn(|i| {
-            counted(|| resize_bicubic_pil(&imgs[i], 256, 160)).1.calls == hits[i]
-        })
-    };
+    let kept_sizes = [(569_u32, 353_u32), (571, 359), (577, 367), (587, 373)];
+    let kept_imgs: Vec<DynamicImage> = kept_sizes.iter().map(|&(w, h)| img(w, h)).collect();
+    let mut hit_calls = [0_usize; 4];
+    for (idx, (&(w, h), src)) in kept_sizes.iter().zip(&kept_imgs).enumerate() {
+        let first = counted(|| resize_bicubic_pil(src, 256, 160)).1.calls;
+        drop(resize_bicubic_pil(src, 256, 160));
+        let third = counted(|| resize_bicubic_pil(src, 256, 160)).1.calls;
+        assert!(third < first, "slot {idx} ({w}x{h}) must be cached");
+        hit_calls[idx] = third;
+    }
+
     let processor =
         Gemma4Processor::from_config_for(&PreProcessorConfig::default(), Modality::Video)
             .expect("video processor");
     let clip = VideoClipOptions::sampled_at(2.0);
-
-    // Arm 1: retry `[good(677x461), short]` twice.
-    let (kept_a, hits_a) = prime_four([(569, 353), (571, 359), (577, 367), (587, 373)]);
-    let good_a = rgb(677, 461);
-    let short_a = vec![11_u8; 677 * 461 * 3 - 3];
+    let batch_tensor_bytes = 2 * 630 * 768 * size_of::<f32>();
+    let good = rgb(677, 461);
+    let short = vec![11_u8; 677 * 461 * 3 - 3];
     let bad_clip = [
         RgbFrameRef {
             width: 677,
             height: 461,
-            data: &good_a,
+            data: &good,
         },
         RgbFrameRef {
             width: 677,
             height: 461,
-            data: &short_a,
+            data: &short,
         },
     ];
-    assert!(matches!(
-        processor.preprocess_video_rgb(&bad_clip, &clip),
-        Err(TransformError::ShapeError(_))
-    ));
-    assert_eq!(hit_mask(&kept_a, hits_a), [true, true, true, true]);
-    assert!(matches!(
-        processor.preprocess_video_rgb(&bad_clip, &clip),
-        Err(TransformError::ShapeError(_))
-    ));
-    let retry_mask = hit_mask(&kept_a, hits_a);
-
-    // Arm 2: retry one-frame one-off `[good(683x463)]` twice on four fresh kept slots.
-    let (kept_b, hits_b) = prime_four([(593, 379), (599, 383), (601, 389), (607, 397)]);
-    let good_b = rgb(683, 463);
-    let one_frame = [RgbFrameRef {
-        width: 683,
-        height: 463,
-        data: &good_b,
-    }];
-    assert!(processor.preprocess_video_rgb(&one_frame, &clip).is_ok());
-    assert_eq!(hit_mask(&kept_b, hits_b), [true, true, true, true]);
-    assert!(processor.preprocess_video_rgb(&one_frame, &clip).is_ok());
-    let one_off_mask = hit_mask(&kept_b, hits_b);
-
-    assert_eq!(retry_mask, one_off_mask);
-    assert_eq!(retry_mask, [false, true, true, true]);
+    for attempt in 1..=3 {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (res, count) = counted(|| processor.preprocess_video_rgb(&bad_clip, &clip));
+        assert!(
+            matches!(res, Err(TransformError::ShapeError(_))),
+            "attempt {attempt}: expected ShapeError, got {res:?}"
+        );
+        assert!(
+            count.large <= 1 && count.bytes < batch_tensor_bytes + 2_048,
+            "attempt {attempt}: malformed clip resized a frame or built kernels: {count:?}"
+        );
+        for (idx, (&(w, h), src)) in kept_sizes.iter().zip(&kept_imgs).enumerate() {
+            let after = counted(|| resize_bicubic_pil(src, 256, 160)).1.calls;
+            assert_eq!(
+                after, hit_calls[idx],
+                "attempt {attempt}: kept slot {idx} ({w}x{h}) evicted: expected {}, got {after}",
+                hit_calls[idx]
+            );
+        }
+    }
 }
 
 /// The Inkling processor's rescaled path walks the resized image where the resize left it:
