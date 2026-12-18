@@ -956,3 +956,100 @@ fn a_retained_window_expires_on_refresh_before_the_next_upkeep_sweep() {
         "valid_through advances to the partial report's deadline after expiring the window once"
     );
 }
+
+#[test]
+fn a_window_only_refresh_touches_only_due_workers() {
+    let start = Instant::now();
+    let t3 = start + Duration::from_secs(3);
+    let t12 = start + Duration::from_secs(12);
+    let t13 = start + Duration::from_secs(13);
+    let after_w0 = start + MAX_AGE + Duration::from_millis(20);
+    let after_w1 = t3 + MAX_AGE + Duration::from_millis(20);
+
+    let room = windowed(
+        load_limit(&[(RUNNING, 1.0)], 1.0, None),
+        100,
+        &[Some(64), Some(64), Some(64), Some(64)],
+    );
+    let (feed, rx) = feed_pair();
+    let url = |i: usize| room.workers[i].url().to_owned();
+    let snap = |items: Vec<(String, WorkerLoadResponse)>| publish_reports(&feed, &rx, items);
+
+    // Worker 0 gets a complete 256-slot report at t0; workers 1..4 start complete at t0 too.
+    room.staffed(
+        &snap(vec![
+            (url(0), ranked_report(4, &[(10, 64); 4], start)),
+            (url(1), ranked_report(4, &[(10, 64); 4], start)),
+            (url(2), ranked_report(4, &[(10, 64); 4], start)),
+            (url(3), ranked_report(4, &[(10, 64); 4], start)),
+        ]),
+        start,
+    );
+
+    // Worker 1 refreshes its complete window at t3.
+    room.admitted.reported(
+        &snap(vec![
+            (url(0), ranked_report(4, &[(10, 64); 4], start)),
+            (url(1), ranked_report(4, &[(10, 64); 4], t3)),
+            (url(2), ranked_report(4, &[(10, 64); 4], t3)),
+            (url(3), ranked_report(4, &[(10, 64); 4], t3)),
+        ]),
+        &room.clock,
+        t3,
+    );
+
+    // At t12, workers 0 and 1 send fresh partial reports (80 running, 27s report deadline) while
+    // workers 2 and 3 send complete reports (27s deadline). Window deadlines: w0 at 15s, w1 at 18s.
+    room.admitted.reported(
+        &snap(vec![
+            (url(0), ranked_report(4, &[(80, 64)], t12)),
+            (url(1), ranked_report(4, &[(80, 64)], t12)),
+            (url(2), ranked_report(4, &[(10, 64); 4], t12)),
+            (url(3), ranked_report(4, &[(10, 64); 4], t12)),
+        ]),
+        &room.clock,
+        t12,
+    );
+    assert!(!room.overloaded(0));
+    assert!(!room.overloaded(1));
+    assert_eq!(
+        room.admitted.valid_through.load(Relaxed),
+        room.clock.micros(start + MAX_AGE)
+    );
+
+    // Window-only refresh past w0's 15s expiry must touch only worker 0, not scan all 4 workers.
+    room.admitted.refresh_visits.store(0, Relaxed);
+    room.admitted.refresh(&room.clock, after_w0);
+    assert_eq!(
+        room.admitted.refresh_visits.load(Relaxed),
+        1,
+        "window-only refresh must touch only due workers"
+    );
+    assert!(room.overloaded(0), "w0 must drop to its 64-slot label");
+    assert!(!room.overloaded(1), "w1 window is still fresh until 18s");
+    assert_eq!(
+        room.admitted.valid_through.load(Relaxed),
+        room.clock.micros(t3 + MAX_AGE),
+        "valid_through advances to w1's window deadline"
+    );
+
+    // Giving worker 1 a fresh complete report at t13 removes its 18s window deadline so
+    // valid_through advances straight to 27s and refresh at 18.02s touches 0 workers.
+    room.admitted.reported(
+        &snap(vec![
+            (url(0), ranked_report(4, &[(80, 64)], t12)),
+            (url(1), ranked_report(4, &[(10, 64); 4], t13)),
+            (url(2), ranked_report(4, &[(10, 64); 4], t12)),
+            (url(3), ranked_report(4, &[(10, 64); 4], t12)),
+        ]),
+        &room.clock,
+        t13,
+    );
+    assert_eq!(
+        room.admitted.valid_through.load(Relaxed),
+        room.clock.micros(t12 + MAX_AGE)
+    );
+    room.admitted.refresh_visits.store(0, Relaxed);
+    room.admitted.refresh(&room.clock, after_w1);
+    assert_eq!(room.admitted.refresh_visits.load(Relaxed), 0);
+}

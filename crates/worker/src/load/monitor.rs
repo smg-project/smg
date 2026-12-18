@@ -772,6 +772,13 @@ impl PushedFile {
             == poll.polled
     }
 
+    /// Whether more distinct rank IDs have been observed than the widest pushed
+    /// advertisement, as during a `[2,3]` -> `[0,1]` remap before a poll retires old IDs.
+    fn has_conflicting_remap_width(&self) -> bool {
+        let advertised = self.advertised_pushed_dp_ranks();
+        advertised > 0 && self.coverage.observed.count_ones() as usize > advertised
+    }
+
     /// The rank count a report of `rows` rows publishes at least, from the
     /// pushes on file: the widest positive `dp_rank_count` a rank on file
     /// last pushed and, while an unpinned rank still has a placeholder
@@ -814,7 +821,12 @@ impl PushedFile {
                 .max(self.pushed_dp_ranks(load.loads.len())),
         )
         .unwrap_or(i32::MAX);
-        Some(LoadOutcome::report(Arc::new(load)))
+        let outcome = LoadOutcome::report(Arc::new(load));
+        Some(if self.has_conflicting_remap_width() {
+            outcome.transient_window()
+        } else {
+            outcome
+        })
     }
 
     fn stamp(&mut self, load: &mut WorkerLoadResponse, timestamp: &mut Option<String>) {
@@ -1538,10 +1550,8 @@ impl<G: Generation> WorkerMonitor<G> {
         };
         // Fresh pushes can name an entirely different frontend. Ask for
         // membership until a poll reconciles the historical rank IDs.
-        let advertised = file.advertised_pushed_dp_ranks();
-        if advertised > 0
-            && file.report.loads.len() >= advertised
-            && file.coverage.observed.count_ones() as usize > advertised
+        if file.has_conflicting_remap_width()
+            && file.report.loads.len() >= file.advertised_pushed_dp_ranks()
         {
             return PollMode::Fallback;
         }
@@ -1938,6 +1948,14 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
                 let load = Arc::new(load);
                 let mut report = LoadOutcome::report(Arc::clone(&load));
+                if load.dp_rank_count_unverified
+                    && reports
+                        .get(worker.url())
+                        .filter(|file| file.pushed_by(&worker))
+                        .is_some_and(PushedFile::has_conflicting_remap_width)
+                {
+                    report = report.transient_window();
+                }
                 if failures.contains_key(&Arc::as_ptr(&worker).addr()) {
                     report = report.retired();
                 }
@@ -9376,6 +9394,117 @@ mod native_loads_tests {
         let reconciled = engine[0].1.as_ref().unwrap();
         assert_eq!(shape(reconciled), (2, 2, true));
         assert_eq!(stated_running_window(reconciled), StatedWindow::Known(128));
+    }
+
+    #[tokio::test]
+    async fn remap_union_window_is_transient_for_subsequent_partial_polls() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let at = Instant::now();
+        let t1 = at + Duration::from_secs(1);
+        let t2 = at + Duration::from_secs(2);
+        let t3 = at + Duration::from_secs(3);
+        let t4 = at + Duration::from_secs(4);
+        let rank_load = crate::common_proto::EngineLoad {
+            dp_rank_count: Some(2),
+            running_requests: 40,
+            max_running_requests: 64,
+            ..Default::default()
+        };
+        let make_poll = |ranks: &[i32], unverified: bool, sampled_at: Instant| {
+            let mut poll = dp_poll(2, ranks, 0);
+            poll.dp_rank_count_unverified = unverified;
+            poll.sampled_at = Some(sampled_at);
+            for row in &mut poll.loads {
+                row.num_running_reqs = 40;
+                row.max_running_requests = 64;
+                row.sampled_at = Some(sampled_at);
+            }
+            poll
+        };
+        let deliver = |w: &Arc<dyn Worker>, asked: Instant, poll: WorkerLoadResponse| {
+            let run = mon.polls.lock().run;
+            assert!(mon.publish_polled(
+                run,
+                w.model_id(),
+                std::slice::from_ref(w),
+                vec![PollAnswer::new(
+                    asked,
+                    None,
+                    vec![(Arc::clone(w), Some(poll))]
+                )],
+            ));
+        };
+
+        // Case 1: pushed remap union -> unverified partial poll inherits 128, not 256.
+        let w1 = reg_worker(&reg, "grpc://remap-transient-push.invalid:50051", |b| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+        });
+        for rank in [2, 3] {
+            mon.apply_pushed_load(&w1, rank, &rank_load, at);
+        }
+        mon.flush_pushed();
+        assert_eq!(w1.max_running_requests(), Some(128));
+        for rank in [0, 1] {
+            mon.apply_pushed_load(&w1, rank, &rank_load, t1);
+        }
+        mon.flush_pushed();
+        let union = mon.load_snapshot();
+        let union_sample = union.sample_for(&w1).unwrap();
+        assert_eq!(union_sample.running_window.map(|(w, _)| w), Some(256));
+        assert_eq!(w1.max_running_requests(), Some(128));
+
+        deliver(&w1, t2, make_poll(&[0, 1], true, t2));
+        let partial = mon.load_snapshot();
+        let partial_sample = partial.sample_for(&w1).unwrap();
+        let partial_running: i32 = partial_sample
+            .load
+            .current_ranks()
+            .map(|r| r.num_running_reqs)
+            .sum();
+        assert_eq!(shape(partial_sample.load), (2, 4, false));
+        assert_eq!(partial_running, 80);
+        assert_eq!(
+            partial_sample.running_window.map(|(w, _)| w),
+            Some(128),
+            "unverified partial poll after pushed remap union must inherit 128, not 256"
+        );
+
+        // Verified poll reconciles membership to [0, 1] and updates the retained window.
+        deliver(&w1, t3, make_poll(&[0, 1], false, t3));
+        let settled = mon.load_snapshot();
+        let settled_sample = settled.sample_for(&w1).unwrap();
+        assert_eq!(shape(settled_sample.load), (2, 2, true));
+        assert_eq!(settled_sample.running_window, Some((128, t3)));
+
+        // Case 2: poll for [2, 3] racing newer [0, 1] pushes merges 4/4 union -> subsequent
+        // unverified partial poll still inherits 128, not 256.
+        let w2 = reg_worker(&reg, "grpc://remap-transient-poll.invalid:50051", |b| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+        });
+        for rank in [2, 3] {
+            mon.apply_pushed_load(&w2, rank, &rank_load, at);
+        }
+        mon.flush_pushed();
+        for rank in [0, 1] {
+            mon.apply_pushed_load(&w2, rank, &rank_load, t2);
+        }
+        deliver(&w2, t1, make_poll(&[2, 3], false, t1));
+        let raced = mon.load_snapshot();
+        let raced_sample = raced.sample_for(&w2).unwrap();
+        assert_eq!(shape(raced_sample.load), (4, 4, true));
+        assert_eq!(raced_sample.running_window.map(|(w, _)| w), Some(256));
+
+        deliver(&w2, t4, make_poll(&[0, 1], true, t4));
+        let after_race = mon.load_snapshot();
+        let after_race_sample = after_race.sample_for(&w2).unwrap();
+        assert_eq!(shape(after_race_sample.load), (2, 4, false));
+        assert_eq!(
+            after_race_sample.running_window.map(|(w, _)| w),
+            Some(128),
+            "unverified partial poll after poll-merged remap union must inherit 128, not 256"
+        );
     }
 
     #[tokio::test]

@@ -95,6 +95,17 @@ impl LoadOutcome {
         }
         self
     }
+
+    /// Mark a complete window from an unreconciled remap union as transient:
+    /// it still pairs with this snapshot's rows, while later incomplete reports
+    /// inherit the last uncontested window instead.
+    pub(super) fn transient_window(mut self) -> Self {
+        if let Self::Report(sample) = &mut self {
+            sample.window_transient = true;
+            sample.retained_window = None;
+        }
+        self
+    }
 }
 
 #[cfg_attr(test, derive(Debug))]
@@ -115,7 +126,9 @@ pub(super) struct Reading {
     /// unknown or built from synthetic test fixtures without live workers).
     local_at_sample: Option<usize>,
     running_window: Option<(u32, Instant)>,
+    retained_window: Option<(u32, Instant)>,
     window_incomplete: bool,
+    window_transient: bool,
     state: SampleState,
     busy: bool,
 }
@@ -137,7 +150,9 @@ impl Reading {
             sampled_at,
             local_at_sample: None,
             running_window,
+            retained_window: running_window,
             window_incomplete,
+            window_transient: false,
             state,
             busy,
         }
@@ -146,6 +161,9 @@ impl Reading {
     fn inherit_window(&mut self, earlier: Option<(u32, Instant)>) {
         if self.window_incomplete {
             self.running_window = earlier;
+            self.retained_window = earlier;
+        } else if self.window_transient {
+            self.retained_window = earlier;
         }
     }
 
@@ -272,8 +290,9 @@ pub struct LoadSample<'a> {
     /// A starting record, which no engine stated: it says the worker is idle,
     /// but not which sends its engine has seen.
     pub starting: bool,
-    /// Last complete running window and its oldest rank's sample instant,
-    /// preserved across incomplete reports and failed polls.
+    /// Complete running window for this sample (or the last uncontested
+    /// complete window across incomplete reports and failed polls) with its
+    /// oldest rank's sample instant.
     pub running_window: Option<(u32, Instant)>,
 }
 
@@ -390,7 +409,7 @@ impl LoadSnapshot {
         self.entries
             .get(url)
             .and_then(|entry| entry.sample.as_ref())
-            .and_then(|sample| sample.running_window)
+            .and_then(|sample| sample.retained_window)
     }
 
     /// Test reports with no live source match by URL in `sample_for`.
@@ -696,7 +715,9 @@ impl<G: Generation> LoadState<G> {
                     Some(Reading::new(idle, now, SampleState::Starting))
                 }
                 LoadOutcome::Report(mut report) => {
-                    worker.record_running_window(&report.load);
+                    if !report.window_transient {
+                        worker.record_running_window(&report.load);
+                    }
                     let earlier = snapshot
                         .entries
                         .get(url)
@@ -705,7 +726,7 @@ impl<G: Generation> LoadState<G> {
                     if let Some(earlier) = earlier {
                         report.local_at_sample =
                             resolve_local_at_sample(earlier, &report.load, report.local_at_sample);
-                        report.inherit_window(earlier.running_window);
+                        report.inherit_window(earlier.retained_window);
                     }
                     Some(report)
                 }
@@ -2180,6 +2201,61 @@ mod tests {
         assert_eq!(
             state.snapshot().sample_for(&next).unwrap().running_window,
             None
+        );
+    }
+
+    #[test]
+    fn transient_window_pairs_with_current_rows_without_replacing_retained_window() {
+        let (registry, state) = setup();
+        let worker = ready_worker("http://w-transient:8080", "m");
+        registry.register(Arc::clone(&worker)).unwrap();
+        let t0 = Instant::now();
+        let t1 = t0 + time::Duration::from_secs(1);
+        let t2 = t0 + time::Duration::from_secs(2);
+
+        // Cold-start transient union pairs 256 with its 4 rows but leaves retained window None.
+        let _ = state.publish(vec![(
+            Arc::clone(&worker),
+            windowed_outcome(4, &[(64, t0, false); 4], t0).transient_window(),
+        )]);
+        assert_eq!(
+            state.snapshot().sample_for(&worker).unwrap().running_window,
+            Some((256, t0))
+        );
+        let _ = state.publish(vec![(
+            Arc::clone(&worker),
+            windowed_outcome(4, &[(64, t1, false); 2], t1),
+        )]);
+        assert_eq!(
+            state.snapshot().sample_for(&worker).unwrap().running_window,
+            None
+        );
+
+        // Prior uncontested 128 window survives a transient 256 union and Failed poll.
+        let _ = state.publish(vec![(
+            Arc::clone(&worker),
+            windowed_outcome(2, &[(64, t0, false); 2], t0),
+        )]);
+        let _ = state.publish(vec![(
+            Arc::clone(&worker),
+            windowed_outcome(4, &[(64, t1, false); 4], t1).transient_window(),
+        )]);
+        assert_eq!(
+            state.snapshot().sample_for(&worker).unwrap().running_window,
+            Some((256, t1))
+        );
+        let _ = state.publish(vec![(Arc::clone(&worker), Failed)]);
+        assert_eq!(
+            state.snapshot().sample_for(&worker).unwrap().running_window,
+            Some((256, t1))
+        );
+        let _ = state.publish(vec![(
+            Arc::clone(&worker),
+            windowed_outcome(4, &[(64, t2, false); 2], t2),
+        )]);
+        assert_eq!(
+            state.snapshot().sample_for(&worker).unwrap().running_window,
+            Some((128, t0))
         );
     }
 }
