@@ -318,6 +318,7 @@ async fn an_edit_that_asks_a_requests_id_under_a_spec_that_asks_none_is_refused(
 async fn a_held_request_waits_on_across_an_edit_and_goes_where_an_edit_ends_the_hold() {
     // The spec holds a request behind one send a worker: a first request takes the send, and
     // the next takes a ticket and waits. At the turn the request ahead still keeps its send.
+    // Placed under the first spec, it ends as any other under the third (`drop(ahead)`).
     let holding = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");
     let file = spec_file("routing.json", &holding.to_string());
     let app = started_with(&file.path).await;
@@ -380,8 +381,8 @@ async fn a_held_request_goes_where_an_edit_switches_its_admission_off() {
     drop(ahead);
 }
 
-/// The path is a link into a version's directory, and a mounted volume's update turns that
-/// link to the next version: the gateway reads the next version's spec at the swap.
+/// The path links through the volume's `data` link into a version's directory. An update turns
+/// `data`, not the path's own link, to the next version: the gateway reads its spec at the swap.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_file_a_mounted_volume_swaps_is_read_at_the_swap() {

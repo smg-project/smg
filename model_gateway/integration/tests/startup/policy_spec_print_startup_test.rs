@@ -1,7 +1,8 @@
 //! `--print-policy-spec` starts nothing. It prints the policy document of a command line alone
-//! on stdout with a zero exit, or one sentence on stderr with a failing exit. It reads the
-//! routing part of the line and, where the line names it, the priority scheduler's file,
-//! whose caps the document holds.
+//! on stdout with a zero exit, or one sentence on stderr with a failing exit. A document this
+//! gateway's check refuses is printed too, ahead of that sentence. It reads the routing part of
+//! the line and, where the line names it, the priority scheduler's file, whose caps the
+//! document holds.
 
 use std::{
     io,
@@ -22,7 +23,8 @@ fn text(bytes: &[u8]) -> String {
 }
 
 /// Whether `stderr` is one `error: ` line that begins with `head` and ends in one line break.
-/// The words after `head` are the Grand Central crate's, so no case here pins them.
+/// The words after `head` are Grand Central's, the config check's or the OS's, so no case here
+/// pins them.
 fn is_one_sentence_headed(stderr: &str, head: &str) -> bool {
     stderr
         .strip_prefix("error: ")
@@ -74,8 +76,8 @@ fn the_print_is_the_document_alone_on_stdout_and_a_zero_exit() {
     }
     assert_eq!(document, preset);
 
-    // A pair mode under the sticky override: its rule stands on the pair's binding and on
-    // the binding of single requests behind it.
+    // A pair mode under the sticky override: the override's rule stands on the pair's binding
+    // and on the binding of single requests behind it.
     let answer = print(&[
         "--pd-disaggregation",
         "--prefill",
