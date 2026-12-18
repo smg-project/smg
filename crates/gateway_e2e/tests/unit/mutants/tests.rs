@@ -245,6 +245,123 @@ fn every_mutant_in_the_cells_patches_its_spec() {
     );
 }
 
+#[test]
+fn pilot_mutants_change_only_their_pinned_spec_paths() {
+    fn diff_paths(
+        prefix: &str,
+        base: &serde_json::Value,
+        patched: &serde_json::Value,
+        out: &mut Vec<String>,
+    ) {
+        if base == patched {
+            return;
+        }
+        let join = |key: String| {
+            if prefix.is_empty() {
+                key
+            } else {
+                format!("{prefix}.{key}")
+            }
+        };
+        match (base, patched) {
+            (serde_json::Value::Object(a), serde_json::Value::Object(b)) => {
+                let mut keys: Vec<&String> = a.keys().chain(b.keys()).collect();
+                keys.sort();
+                keys.dedup();
+                for key in keys {
+                    let path = join(key.clone());
+                    match (a.get(key), b.get(key)) {
+                        (Some(va), Some(vb)) => diff_paths(&path, va, vb, out),
+                        _ => out.push(path),
+                    }
+                }
+            }
+            (serde_json::Value::Array(a), serde_json::Value::Array(b)) => {
+                for index in 0..a.len().max(b.len()) {
+                    let path = join(index.to_string());
+                    match (a.get(index), b.get(index)) {
+                        (Some(va), Some(vb)) => diff_paths(&path, va, vb, out),
+                        _ => out.push(path),
+                    }
+                }
+            }
+            _ => out.push(prefix.to_string()),
+        }
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("cells");
+    let expected: &[(&str, &str, &[&str])] = &[
+        (
+            "canaries/canary-vetoed",
+            "drop-filter",
+            &["profiles.next.filter"],
+        ),
+        (
+            "canaries/canary-with-shadow",
+            "drop-shadow",
+            &["bindings.0.shadow"],
+        ),
+        (
+            "canaries/header-values",
+            "drop-green",
+            &["bindings.0.canary.header.values.1"],
+        ),
+        (
+            "canaries/percent-hundred",
+            "drop-canary",
+            &["bindings.0.canary"],
+        ),
+        (
+            "canaries/percent-split",
+            "drop-canary",
+            &["bindings.0.canary"],
+        ),
+        (
+            "canaries/percent-split",
+            "percent-hundred",
+            &["bindings.0.canary.percent"],
+        ),
+        (
+            "canaries/shadow-disagrees",
+            "drop-twin-filter",
+            &["profiles.twin.filter"],
+        ),
+        (
+            "canaries/shadow-not-sent",
+            "drop-live-filter",
+            &["profiles.live.filter"],
+        ),
+        (
+            "canaries/shadow-refuses",
+            "no-refuse",
+            &["profiles.refuse.filter.1"],
+        ),
+        (
+            "canaries/tenants-list",
+            "drop-globex",
+            &["bindings.0.canary.tenants.1"],
+        ),
+    ];
+    for &(cell_name, mutant_name, want) in expected {
+        let loaded = cell::load(&root, &root.join(cell_name)).unwrap();
+        let base = cell::read_spec(&loaded.spec_text).unwrap();
+        let planned = plan(&[loaded], &[]).unwrap();
+        let case = planned
+            .cases
+            .iter()
+            .find(|c| c.mutant == mutant_name)
+            .unwrap_or_else(|| panic!("missing mutant `{mutant_name}` on `{cell_name}`"));
+        let patched = cell::read_spec(&case.spec_text).unwrap();
+        let mut changed = Vec::new();
+        diff_paths("", &base, &patched, &mut changed);
+        let want: Vec<String> = want.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(
+            changed, want,
+            "mutant `{cell_name} [{mutant_name}]` changed unexpected spec paths"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_bed_that_does_not_come_up_fails_the_mutant_instead_of_killing_it() {
     let root = tempfile::tempdir().unwrap();

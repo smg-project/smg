@@ -1655,6 +1655,7 @@ async fn stop_program_handles_exited_child_and_keeps_child_tracked_on_error() {
         name: "worker-done".to_string(),
         log: root.path().join("worker-done.log"),
         child: done,
+        stopping: false,
     });
     bed.stop_program("worker-done").await.unwrap();
     assert!(bed.programs.is_empty());
@@ -1666,6 +1667,7 @@ async fn stop_program_handles_exited_child_and_keeps_child_tracked_on_error() {
         name: "worker-gone".to_string(),
         log: root.path().join("worker-gone.log"),
         child: gone,
+        stopping: false,
     });
     reap_externally(pid);
     let err = format!("{:#}", bed.stop_program("worker-gone").await.unwrap_err());
@@ -1743,4 +1745,28 @@ expect: [{ answers: { of: one, status: 200 } }]
         .unwrap();
     assert_eq!(ran.len(), 1);
     assert_eq!(ran[0].name, "first");
+}
+
+pub(crate) async fn spawn_test_program(bed: &mut Bed, name: &str, command: Command, dir: &Path) {
+    bed.spawn(name.to_string(), command, dir).await.unwrap();
+}
+
+pub(crate) async fn stop_test_program(bed: &mut Bed, name: &str) -> Result<()> {
+    bed.stop_program(name).await
+}
+
+pub(crate) fn configure_mock_worker(bed: &mut Bed, dir: PathBuf, mock: PathBuf) {
+    bed.dir = dir;
+    bed.paths.mock_worker = mock;
+}
+
+pub(crate) fn set_worker_ports(bed: &mut Bed, name: &str, ports: (u16, u16)) {
+    bed.worker_mut(name).unwrap().place.ports = ports;
+}
+
+pub(crate) fn add_later_worker(bed: &mut Bed, name: &str, ports: (u16, u16)) {
+    bed.later.push(WorkerPlace {
+        spec: serde_yaml::from_str(&format!("{{ name: {name}, joins: later }}")).unwrap(),
+        ports,
+    });
 }

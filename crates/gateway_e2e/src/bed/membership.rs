@@ -2,7 +2,7 @@
 //! for in-process gateways.
 
 use std::{
-    slice,
+    fmt, slice,
     time::{Duration, Instant},
 };
 
@@ -16,11 +16,36 @@ use crate::http;
 
 /// How long a gateway may take to show a joined, removed or restarted worker.
 const MEMBERSHIP_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long one `/workers` poll may take before it is treated as a failed
+/// observation rather than letting a stalled read sit until the wait expires.
+const LIST_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// An observed membership mismatch: the gateway answered with valid `/workers`
+/// lists, and the waited condition never held before the deadline.
+#[derive(Debug)]
+pub(crate) struct MembershipMismatch(String);
+
+impl fmt::Display for MembershipMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MembershipMismatch {}
+
+enum LastPoll {
+    Observed(String),
+    Failed(String),
+}
 
 impl Bed {
     /// Starts a worker stated for later and registers it on every gateway via
     /// `POST /workers`, waiting until each lists it as healthy.
     pub async fn join_worker(&mut self, name: &str) -> Result<()> {
+        self.join_worker_within(name, MEMBERSHIP_TIMEOUT).await
+    }
+
+    pub(crate) async fn join_worker_within(&mut self, name: &str, within: Duration) -> Result<()> {
         self.start_later(name).await?;
         let url = self.worker(name)?.url.clone();
         let client = self.client.clone();
@@ -34,11 +59,11 @@ impl Bed {
             .await
             .with_context(|| format!("registering `{name}` on {gateway}"))?;
         }
-        let deadline = Instant::now() + MEMBERSHIP_TIMEOUT;
+        let deadline = Instant::now() + within;
         for gateway in &gateways {
             let expired = format!(
                 "within {} s {gateway} did not list `{name}` ({url}) as healthy",
-                MEMBERSHIP_TIMEOUT.as_secs()
+                within.as_secs()
             );
             self.until_listed(&client, gateway, &url, deadline, &expired, |list| {
                 all_healthy(list, slice::from_ref(&url))
@@ -52,6 +77,10 @@ impl Bed {
     /// Removes a worker from every gateway via `DELETE /workers/{id}`, waiting
     /// until each drops it from `GET /workers`. Its process keeps running.
     pub async fn leave_worker(&mut self, name: &str) -> Result<()> {
+        self.leave_worker_within(name, MEMBERSHIP_TIMEOUT).await
+    }
+
+    pub(crate) async fn leave_worker_within(&mut self, name: &str, within: Duration) -> Result<()> {
         let url = self.worker(name)?.url.clone();
         let client = self.client.clone();
         let gateways = self.gateway_urls();
@@ -63,11 +92,11 @@ impl Bed {
                 .await
                 .with_context(|| format!("removing `{name}` ({id}) from {gateway}"))?;
         }
-        let deadline = Instant::now() + MEMBERSHIP_TIMEOUT;
+        let deadline = Instant::now() + within;
         for gateway in &gateways {
             let expired = format!(
                 "within {} s {gateway} still listed `{name}` ({url})",
-                MEMBERSHIP_TIMEOUT.as_secs()
+                within.as_secs()
             );
             self.until_listed(&client, gateway, &url, deadline, &expired, |list| {
                 absent(list, &url)
@@ -81,6 +110,14 @@ impl Bed {
     /// Ends a worker process and starts it again on the same ports, preserving
     /// its earlier received count for expectations.
     pub async fn restart_worker(&mut self, name: &str) -> Result<()> {
+        self.restart_worker_within(name, MEMBERSHIP_TIMEOUT).await
+    }
+
+    pub(crate) async fn restart_worker_within(
+        &mut self,
+        name: &str,
+        within: Duration,
+    ) -> Result<()> {
         let client = self.client.clone();
         let worker = self.worker(name)?.clone();
         let total = self.received(&client, &worker).await?;
@@ -108,11 +145,11 @@ impl Bed {
             }
         }
         if worker.listed {
-            let deadline = Instant::now() + MEMBERSHIP_TIMEOUT;
+            let deadline = Instant::now() + within;
             for gateway in self.gateway_urls() {
                 let expired = format!(
                     "within {} s {gateway} did not list restarted `{name}` ({}) as healthy",
-                    MEMBERSHIP_TIMEOUT.as_secs(),
+                    within.as_secs(),
                     worker.url
                 );
                 self.until_listed(&client, &gateway, &worker.url, deadline, &expired, |list| {
@@ -140,40 +177,128 @@ impl Bed {
         expired: &str,
         holds: impl Fn(&str) -> bool,
     ) -> Result<()> {
+        self.until_listed_with(
+            client,
+            gateway,
+            url,
+            deadline,
+            LIST_READ_TIMEOUT,
+            expired,
+            holds,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the test seam adds only the per-read observation timeout"
+    )]
+    async fn until_listed_with(
+        &mut self,
+        client: &Client,
+        gateway: &str,
+        url: &str,
+        deadline: Instant,
+        read_timeout: Duration,
+        expired: &str,
+        holds: impl Fn(&str) -> bool,
+    ) -> Result<()> {
         let endpoint = format!("{gateway}/workers");
-        let mut last = None;
-        let waited = timeout_at(deadline.into(), async {
-            loop {
-                match http::get_text(client, &endpoint).await {
-                    Ok(list) if holds(&list) => return Ok(()),
-                    Ok(list) => last = Some(last_row(&list, url)),
-                    Err(error) => last = Some(format!("{error:#}")),
-                }
-                self.all_alive()?;
-                sleep(POLL).await;
+        let deadline = tokio::time::Instant::from_std(deadline);
+        let mut last: Option<LastPoll> = None;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
             }
-        })
-        .await;
-        waited.unwrap_or_else(|_| {
-            let detail = last.unwrap_or_else(|| "no answer".to_string());
-            bail!(
+            let had_observed = matches!(last, Some(LastPoll::Observed(_)));
+            let read_cutoff = if had_observed {
+                now + read_timeout
+            } else {
+                (now + read_timeout).min(deadline)
+            };
+            match timeout_at(read_cutoff, http::get_text(client, &endpoint)).await {
+                Ok(Ok(list)) => {
+                    let in_time = tokio::time::Instant::now() < deadline;
+                    if holds(&list) {
+                        if in_time {
+                            return Ok(());
+                        }
+                        bail!(
+                            "{expired}; condition held only after the deadline\n{}",
+                            self.program_tails()
+                        );
+                    }
+                    match classify_list(&list, url) {
+                        LastPoll::Observed(detail) if in_time || had_observed => {
+                            last = Some(LastPoll::Observed(detail));
+                        }
+                        LastPoll::Observed(_) => {
+                            last = Some(LastPoll::Failed(
+                                "no `/workers` read finished before the deadline".to_string(),
+                            ));
+                        }
+                        LastPoll::Failed(detail) => last = Some(LastPoll::Failed(detail)),
+                    }
+                }
+                Ok(Err(error)) => last = Some(LastPoll::Failed(format!("{error:#}"))),
+                Err(_) => {
+                    let at_deadline = tokio::time::Instant::now() >= deadline;
+                    if at_deadline && matches!(last, Some(LastPoll::Failed(_))) {
+                        break;
+                    }
+                    let detail = if at_deadline && !had_observed {
+                        "no `/workers` read finished before the deadline".to_string()
+                    } else {
+                        format!("reading `/workers` did not answer within {read_timeout:?}")
+                    };
+                    last = Some(LastPoll::Failed(detail));
+                }
+            }
+            self.all_alive()?;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            sleep(POLL.min(remaining)).await;
+        }
+        self.all_alive()?;
+        match last {
+            Some(LastPoll::Observed(detail)) => Err(MembershipMismatch(format!(
                 "{expired}; it last listed: {detail}\n{}",
                 self.program_tails()
-            )
-        })
+            ))
+            .into()),
+            Some(LastPoll::Failed(detail)) => bail!(
+                "{expired}; it last listed: {detail}\n{}",
+                self.program_tails()
+            ),
+            None => bail!(
+                "{expired}; it last listed: no answer\n{}",
+                self.program_tails()
+            ),
+        }
     }
 }
 
-fn last_row(list: &str, url: &str) -> String {
+fn classify_list(list: &str, url: &str) -> LastPoll {
     let parsed = serde_json::from_str::<Value>(list).ok();
     let Some(workers) = parsed.as_ref().and_then(|v| v["workers"].as_array()) else {
         let head: String = list.chars().take(200).collect();
-        return format!("unexpected `{head}`");
+        return LastPoll::Failed(format!("unexpected `{head}`"));
     };
-    workers
+    let row = workers
         .iter()
         .find(|row| same_url(row, url))
-        .map_or_else(|| "absent".to_string(), Value::to_string)
+        .map_or_else(|| "absent".to_string(), Value::to_string);
+    LastPoll::Observed(row)
+}
+
+#[cfg(test)]
+fn last_row(list: &str, url: &str) -> String {
+    match classify_list(list, url) {
+        LastPoll::Observed(detail) | LastPoll::Failed(detail) => detail,
+    }
 }
 
 fn same_url(row: &Value, url: &str) -> bool {

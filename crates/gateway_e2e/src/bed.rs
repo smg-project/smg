@@ -13,7 +13,7 @@
 
 mod controller;
 mod gateway;
-mod membership;
+pub(crate) mod membership;
 mod ports;
 mod run_folder;
 mod tokenizer;
@@ -125,6 +125,7 @@ pub(crate) struct Program {
     pub(crate) name: String,
     log: PathBuf,
     child: Child,
+    stopping: bool,
 }
 
 /// The programs of one cell, up.
@@ -385,6 +386,9 @@ impl Bed {
     /// Fails where a program of the bed has ended, with the end of its log.
     pub fn all_alive(&mut self) -> Result<()> {
         for program in &mut self.programs {
+            if program.stopping {
+                continue;
+            }
             if let Some(status) = program.child.try_wait()? {
                 bail!("{} ended: {status}\n{}", program.name, program.tail());
             }
@@ -400,16 +404,20 @@ impl Bed {
             .iter()
             .position(|program| program.name == name)
             .ok_or_else(|| anyhow!("the bed has no running program `{name}`"))?;
-        let child = &mut self.programs[at].child;
-        if child
+        let program = &mut self.programs[at];
+        if program
+            .child
             .try_wait()
             .with_context(|| format!("checking `{name}`"))?
             .is_none()
         {
-            child
+            program
+                .child
                 .start_kill()
                 .with_context(|| format!("stopping `{name}`"))?;
-            child
+            program.stopping = true;
+            program
+                .child
                 .wait()
                 .await
                 .with_context(|| format!("waiting for `{name}` to end"))?;
@@ -498,7 +506,12 @@ impl Program {
         let child = spawn_past_busy_file(&mut command)
             .await
             .with_context(|| format!("starting {name}: {:?}", command.as_std().get_program()))?;
-        Ok(Self { name, log, child })
+        Ok(Self {
+            name,
+            log,
+            child,
+            stopping: false,
+        })
     }
 
     /// Ends the program and waits for it to be gone.

@@ -162,10 +162,12 @@ impl Seen {
 #[derive(Debug)]
 pub(crate) enum Failure {
     /// A gateway-side behavioral failure: an open request to the gateway
-    /// failed, or a waited condition never held despite observations.
+    /// failed, or a waited condition (including membership `/workers` polls)
+    /// never held despite valid observations.
     Behavior(anyhow::Error),
-    /// A harness, bed, or observation error: a process died, a worker admin or
-    /// gateway metrics/workers read failed, or a direct-to-worker send failed.
+    /// A harness, bed, or observation error: a process died, a worker admin,
+    /// membership management call, or gateway metrics/`/workers` read failed,
+    /// or a direct-to-worker send failed.
     Harness(anyhow::Error),
 }
 
@@ -221,13 +223,11 @@ pub(crate) async fn execute(cell: &Cell, bed: &mut Bed, client: &Client) -> Resu
     for (index, step) in cell.script.iter().enumerate() {
         let at = || format!("step {} of the script", index + 1);
         let step_result = match step {
-            Step::Send(send) => {
-                send::run(
-                    send, bed, client, started, &mut open, &mut own, &mut held, &mut seen,
-                )
-                .await
-                .map_err(|error| error.context(at()))
-            }
+            Step::Send(send) => send::run(
+                send, bed, client, started, &mut open, &mut own, &mut held, &mut seen,
+            )
+            .await
+            .map_err(|error| error.context(at())),
             Step::Wait(wait) => {
                 sleep(Duration::from_millis(wait.ms)).await;
                 Ok(())

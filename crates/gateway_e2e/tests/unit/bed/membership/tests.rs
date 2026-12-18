@@ -478,9 +478,8 @@ async fn until_listed_reports_last_row_and_error_on_timeout() {
     let mut bed = bed_of(&[]);
     let client = http::client().unwrap();
 
-    let err = format!(
-        "{:#}",
-        bed.until_listed(
+    let err = bed
+        .until_listed(
             &client,
             &unhealthy_gw,
             url,
@@ -489,14 +488,17 @@ async fn until_listed_reports_last_row_and_error_on_timeout() {
             |_| false,
         )
         .await
-        .unwrap_err()
+        .unwrap_err();
+    assert!(
+        err.chain().any(|cause| cause.is::<MembershipMismatch>()),
+        "observed mismatch must return MembershipMismatch, got: {err:#}"
     );
+    let err = format!("{err:#}");
     assert!(err.contains("\"is_healthy\":false"), "{err}");
     assert!(err.contains("\"status\":\"pending\""), "{err}");
 
-    let err = format!(
-        "{:#}",
-        bed.until_listed(
+    let err = bed
+        .until_listed(
             &client,
             &failing_gw,
             url,
@@ -505,9 +507,48 @@ async fn until_listed_reports_last_row_and_error_on_timeout() {
             |_| false,
         )
         .await
-        .unwrap_err()
+        .unwrap_err();
+    assert!(
+        !err.chain().any(|cause| cause.is::<MembershipMismatch>()),
+        "HTTP 503 failure must not return MembershipMismatch, got: {err:#}"
     );
+    let err = format!("{err:#}");
     assert!(err.contains("HTTP 503"), "{err}");
+
+    // A valid mismatch followed by a stalled `/workers` read fails observation, not mismatch.
+    let stalled_after_mismatch = {
+        let count = Arc::new(AtomicUsize::new(0));
+        let url_copy = url.to_string();
+        mock_server(move |_, _| {
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                ok(&json!({
+                    "workers": [{ "id": "wid-b", "url": url_copy, "is_healthy": false }]
+                })
+                .to_string())
+            } else {
+                thread::sleep(Duration::from_secs(2));
+                String::new()
+            }
+        })
+        .0
+    };
+    let err = bed
+        .until_listed_with(
+            &client,
+            &stalled_after_mismatch,
+            url,
+            Instant::now() + Duration::from_millis(200),
+            Duration::from_millis(120),
+            "timed out waiting for b",
+            |_| false,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        !err.chain().any(|cause| cause.is::<MembershipMismatch>()),
+        "stalled read after mismatch must not return MembershipMismatch, got: {err:#}"
+    );
 
     assert_eq!(last_row(r#"{"workers":[]}"#, url), "absent");
     assert_eq!(last_row("{}", url), "unexpected `{}`");

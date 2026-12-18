@@ -33,6 +33,7 @@ Each entry names two keys:
 | `spec` | A YAML merge patch applied to the cell's `spec.yaml`. |
 
 The merge patch replaces scalars and lists, merges nested maps recursively, and deletes any key set to `null`.
+A list is replaced whole: a mutant that changes one entry of a list, such as a binding, restates the entry's other keys, and must change with it whenever `spec.yaml` changes that entry, or the mutant breaks more than its name says.
 A mutant is refused before any program starts when:
 
 - `mutants` is `null` or an empty list `[]`;
@@ -44,8 +45,8 @@ A mutant is refused before any program starts when:
 
 For each mutant, the harness writes the patched `spec.yaml` into `<out>/<cell>/<mutant>/` and starts the cell's bed against it.
 
-- A mutant is **killed** when the bed comes up healthy and the cell then fails on gateway behavior: a waited condition never holds, an open request to the gateway fails, an expectation does not hold, or an invariant finds a fault.
-- A mutant **fails** the run when the cell still passes, when the cell times out past 120 s, when the bed fails to come up, or when the harness fails to observe the bed (a program dies mid-script, or a worker count, metrics page, or at-rest rule read fails).
+- A mutant is **killed** when the bed comes up healthy and the cell then fails on gateway behavior: a waited condition never holds (including a `join`, `leave`, or `restart` whose valid `/workers` polls never reach the expected state), an open request to the gateway fails, an expectation does not hold, or an invariant finds a fault.
+- A mutant **fails** the run when the cell still passes, when the cell times out past 120 s, when the bed fails to come up, or when the harness fails to observe the bed (a program dies mid-script, a worker count, metrics page, `/workers`, or at-rest rule read fails, or a membership step fails to start, stop, or reach a program).
 
 Refusing a bed that did not come up catches an invalid mutated spec.
 A spec the gateway rejects at startup never exercises the cell's script or expectations, so it cannot prove the cell catches broken behavior.
