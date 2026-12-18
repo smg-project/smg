@@ -196,19 +196,21 @@ async fn snapshot_from(
         info.siblings.iter().any(|file| file.rfilename == rfilename)
             || disk_root.is_some_and(|root| cached_file(root, &rfilename).is_some())
     };
-    // Resolve each config file independently: prefer the copy adjacent to a
-    // nested tokenizer directory, falling back to the repository root when no
-    // adjacent copy exists. That preserves `tokenizer/generation_config.json`
-    // (EOS ids read beside the vocabulary) even when `config.json` sits at the root.
+    // For `config.json`, prefer the copy adjacent to a nested tokenizer
+    // directory and fall back to the repository root so a root model config is
+    // never hidden. For `generation_config.json`, EOS loaders read only the
+    // selected tokenizer directory (`subdir`), so fetch it only from `subdir`.
     let config_files: Vec<String> = CONFIG_FILES
         .into_iter()
         .map(|file| {
-            let folder =
-                if !subdir.is_empty() && has_file_in(&subdir, file, cached_snapshot.as_deref()) {
-                    subdir.as_str()
-                } else {
-                    ""
-                };
+            let folder = if file == "config.json"
+                && !subdir.is_empty()
+                && !has_file_in(&subdir, file, cached_snapshot.as_deref())
+            {
+                ""
+            } else {
+                subdir.as_str()
+            };
             adjacent_rfilename(folder, file)
         })
         .collect();
@@ -1143,7 +1145,37 @@ mod tests {
             "no file fetched after failed size check"
         );
 
-        // 4. Nested tokenizer/tekken.json with neither adjacent nor root
+        // 4. Root `generation_config.json` is never fetched or size-checked
+        // for a nested tokenizer (EOS loaders read only the nested dir).
+        let (endpoint_root_gen, _) = start_hub(vec![
+            ("tokenizer/tekken.json", br#"{"vocab":[]}"#),
+            ("tokenizer/config.json", br#"{"model_type":"mistral3"}"#),
+            ("generation_config.json", br#"{"eos_token_id":[2,99]}"#),
+        ]);
+        let nested_root_gen = snapshot_from(
+            build_api(&endpoint_root_gen),
+            cache.path(),
+            std::path::Path::new("stub/nested-ignores-root-gen"),
+            Readings::Released,
+        )
+        .await
+        .expect("nested snapshot ignoring root generation_config loads");
+        assert!(nested_root_gen.dir.ends_with("tokenizer"));
+        assert!(
+            !nested_root_gen
+                .dir
+                .parent()
+                .unwrap()
+                .join("generation_config.json")
+                .exists(),
+            "root generation_config.json must not be fetched for a nested tokenizer"
+        );
+        assert!(
+            !nested_root_gen.dir.join("generation_config.json").exists(),
+            "absent adjacent generation_config.json stays absent"
+        );
+
+        // 5. Nested tokenizer/tekken.json with neither adjacent nor root
         // config.json (even when another unrelated subfolder has config.json):
         // config_subdir == None.
         let (endpoint_no_cfg, _) = start_hub(vec![

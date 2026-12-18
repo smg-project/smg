@@ -656,7 +656,14 @@ async fn load_tokenizer(
                     revision: snapshot.revision,
                     subdir,
                 },
-                Some(_) => ModelConfigSource::ConfigJson,
+                Some(subdir) if subdir.is_empty() => ModelConfigSource::ConfigJson,
+                Some(subdir) => {
+                    return Err(Error::msg(format!(
+                        "Hub model '{model_name_or_path}' selected nested config subdirectory \
+                         '{subdir}' at non-commit revision '{}'",
+                        snapshot.revision
+                    )));
+                }
                 None => match tekken_file {
                     Some(path) => ModelConfigSource::TekkenFile(path),
                     None => ModelConfigSource::None,

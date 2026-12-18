@@ -1177,8 +1177,10 @@ enum PreloadedMultimodal {
 /// - for Hub checkpoints shipping `config.json` (at the root or a nested
 ///   subdirectory), carry the pinned `(revision, subdir)` so lazy `get_or_load`
 ///   resolves that exact revision rather than `refs/main`;
-/// - for non-Tekken tokenizers (`ConfigJson` or `None`), record `ConfigJsonOnly`
-///   so lazy `get_or_load` never derives from an unselected sibling `tekken.json`.
+/// - for `ConfigJson` (a local `config.json`, which takes precedence over any
+///   sibling `tekken.json`) or `None`, record `ConfigJsonOnly` so lazy
+///   `get_or_load` resolves `config.json` only and never derives from a
+///   `tekken.json`.
 async fn load_from_source_with_multimodal(
     source: &str,
     chat_template: Option<&str>,
@@ -1595,15 +1597,22 @@ async fn install_bundle(
         load_tokenizer_from_bundle(&bundle, chat_template_path.as_deref(), trust_remote_code)
     })
     .await?;
-    if let Some(cfg) = mm_config {
-        app_context
-            .multimodal_config_registry
-            .insert(tokenizer_id.to_string(), Arc::new(cfg));
-        info!(
-            tokenizer_id = %tokenizer_id,
-            tokenizer_name = %model_id,
-            "Preloaded multimodal config from GetTokenizer bundle"
-        );
+    match mm_config {
+        Some(cfg) => {
+            app_context
+                .multimodal_config_registry
+                .insert(tokenizer_id.to_string(), Arc::new(cfg));
+            info!(
+                tokenizer_id = %tokenizer_id,
+                tokenizer_name = %model_id,
+                "Preloaded multimodal config from GetTokenizer bundle"
+            );
+        }
+        None => {
+            app_context
+                .multimodal_config_registry
+                .register_config_json_only(tokenizer_id.to_string());
+        }
     }
     Ok(tokenizer)
 }

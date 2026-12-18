@@ -53,8 +53,8 @@ pub async fn resolve_model_config_dir(source: &str) -> anyhow::Result<PathBuf> {
 
 /// Resolve a model source to a local directory containing `config.json`,
 /// without falling back to `tekken.json`. Used when tokenizer registration
-/// selected a non-Tekken tokenizer so an unselected sibling `tekken.json`
-/// cannot affect multimodal resolution.
+/// resolved `config.json` (which wins over a sibling `tekken.json`) or a
+/// non-Tekken tokenizer so lazy resolution never derives from `tekken.json`.
 pub async fn resolve_model_config_json_dir(source: &str) -> anyhow::Result<PathBuf> {
     resolve_within_mode(source, HUB_FETCH_TIMEOUT, false).await
 }
@@ -336,24 +336,9 @@ impl HubRepo {
         };
 
         let config_error = match tokio::time::timeout(bound, fetch_pinned("config.json")).await {
-            Ok(Ok(_)) => {
-                for config_file in PROCESSOR_CONFIG_FILES {
-                    match tokio::time::timeout(bound, fetch_pinned(config_file)).await {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(error)) if is_absent(&error) => {}
-                        Ok(Err(error)) if is_refused(&error) => {
-                            return Err(unreadable(source, config_file, error));
-                        }
-                        Ok(Err(error)) => {
-                            return Err(HubFetchError::failed(source, config_file, &error).into());
-                        }
-                        Err(_) => {
-                            return Err(HubFetchError::elapsed(source, config_file, bound).into());
-                        }
-                    }
-                }
-                return Ok(snapshot_dir);
-            }
+            // `main` advanced past the 404 to a commit that ships `config.json`:
+            // resolve it and its processor configs at that commit.
+            Ok(Ok(_)) => return resolve_pinned_within(source, &sha, "", bound).await,
             Ok(Err(error)) if is_absent(&error) => error,
             Ok(Err(error)) if is_refused(&error) => {
                 return Err(unreadable(source, "config.json", error));

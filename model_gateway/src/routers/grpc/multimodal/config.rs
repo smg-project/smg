@@ -451,9 +451,11 @@ enum RegisteredConfigSource {
     /// Resolve `config.json` and optional processor configs from this pinned
     /// Hub commit and subdirectory (`""` for the repository root).
     PinnedHub { revision: String, subdir: String },
-    /// Registration selected a non-Tekken tokenizer (with or without a local
-    /// `config.json`): resolve `config.json` only and never fall back to an
-    /// unselected sibling `tekken.json`.
+    /// Registration reported `ModelConfigSource::ConfigJson` (a local
+    /// `config.json`, which wins over a `tekken.json` beside it),
+    /// `ModelConfigSource::None`, or a worker bundle without a preloaded
+    /// multimodal config: resolve `config.json` only and never derive from a
+    /// `tekken.json`.
     ConfigJsonOnly,
 }
 
@@ -527,9 +529,10 @@ impl MultimodalConfigRegistry {
         );
     }
 
-    /// Record that `tokenizer_id` was loaded from a non-Tekken tokenizer so
-    /// lazy loading resolves `config.json` only and never derives from an
-    /// unselected sibling `tekken.json`.
+    /// Record that `tokenizer_id` must resolve `config.json` only during lazy
+    /// loading and never derive multimodal settings from a `tekken.json` (used
+    /// when registration resolved `config.json`, a non-Tekken tokenizer, or a
+    /// worker bundle without a preloaded multimodal config).
     pub(crate) fn register_config_json_only(&self, tokenizer_id: String) {
         self.config_sources
             .insert(tokenizer_id, RegisteredConfigSource::ConfigJsonOnly);
