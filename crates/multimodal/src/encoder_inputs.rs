@@ -2014,23 +2014,7 @@ mod tests {
             .iter()
             .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
             .collect();
-        let has_f16c = {
-            #[cfg(all(
-                target_arch = "x86_64",
-                not(all(target_feature = "avx2", target_feature = "f16c"))
-            ))]
-            {
-                std::arch::is_x86_feature_detected!("avx2")
-                    && std::arch::is_x86_feature_detected!("f16c")
-            }
-            #[cfg(not(all(
-                target_arch = "x86_64",
-                not(all(target_feature = "avx2", target_feature = "f16c"))
-            )))]
-            {
-                false
-            }
-        };
+        let has_f16c = f16c_kernel_runs();
         for len in [7usize, 8, 9, 15, 16, 17, 24, 31, 32, 33] {
             let src = &distinct[..len];
             let mut raw = vec![0xA5_u8; 2 * len];
@@ -2082,9 +2066,27 @@ mod tests {
         }
     }
 
+    fn f16c_kernel_runs() -> bool {
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
+        {
+            std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("f16c")
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        )))]
+        {
+            false
+        }
+    }
+
     /// Padded and short destinations write every counted value and leave bytes past them untouched.
     #[test]
-    fn write_f16_words_handles_padded_and_short_destinations() {
+    fn a_padded_or_short_destination_takes_the_words_that_fit_and_nothing_past_them() {
         let src: Vec<f32> = (0..33usize)
             .map(|i| (i as f32) * 0.625 - 7.5 + (i as f32) * 0.00390625)
             .collect();
@@ -2092,23 +2094,7 @@ mod tests {
             .iter()
             .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
             .collect();
-        let has_f16c = {
-            #[cfg(all(
-                target_arch = "x86_64",
-                not(all(target_feature = "avx2", target_feature = "f16c"))
-            ))]
-            {
-                std::arch::is_x86_feature_detected!("avx2")
-                    && std::arch::is_x86_feature_detected!("f16c")
-            }
-            #[cfg(not(all(
-                target_arch = "x86_64",
-                not(all(target_feature = "avx2", target_feature = "f16c"))
-            )))]
-            {
-                false
-            }
-        };
+        let has_f16c = f16c_kernel_runs();
         // Padded `dst`: 24 values into 64 bytes (and other padded lengths) must write the 8-wide
         // tail as well as 16-wide chunks and leave every padding byte untouched.
         for (src_len, dst_len) in [
@@ -2119,34 +2105,64 @@ mod tests {
             (25, 64),
             (33, 96),
         ] {
+            let case = format!("padded src={src_len} dst={dst_len}");
             let mut dst = vec![0xA5_u8; dst_len];
             let done = write_f16_words(&mut dst, &src[..src_len]);
             let want_done = if has_f16c { (src_len / 8) * 8 } else { 0 };
-            assert_eq!(done, want_done, "padded src={src_len} dst={dst_len}");
-            assert_eq!(&dst[..done * 2], &want[..done * 2]);
-            assert!(dst[done * 2..].iter().all(|&b| b == 0xA5));
+            assert_eq!(done, want_done, "{case}: write_f16_words count");
+            assert_eq!(
+                &dst[..done * 2],
+                &want[..done * 2],
+                "{case}: write_f16_words bytes up to done"
+            );
+            assert!(
+                dst[done * 2..].iter().all(|&b| b == 0xA5),
+                "{case}: write_f16_words untouched past done"
+            );
 
             let mut full = vec![0xA5_u8; dst_len];
             write_f16_floats(&mut full, &src[..src_len]);
-            assert_eq!(&full[..src_len * 2], &want[..src_len * 2]);
-            assert!(full[src_len * 2..].iter().all(|&b| b == 0xA5));
+            assert_eq!(
+                &full[..src_len * 2],
+                &want[..src_len * 2],
+                "{case}: write_f16_floats bytes up to src_len"
+            );
+            assert!(
+                full[src_len * 2..].iter().all(|&b| b == 0xA5),
+                "{case}: write_f16_floats untouched past src_len"
+            );
         }
         // Short `dst`: never over-report written count or panic; bytes past `done * 2` stay 0xA5.
         for dst_len in [0usize, 1, 14, 15, 16, 17, 20, 31, 32, 33, 47] {
             let src_len = 24usize;
             let usable = src_len.min(dst_len / 2);
+            let case = format!("short src={src_len} dst={dst_len}");
             let mut dst = vec![0xA5_u8; dst_len];
             let done = write_f16_words(&mut dst, &src[..src_len]);
             let want_done = if has_f16c { (usable / 8) * 8 } else { 0 };
-            assert_eq!(done, want_done, "short src={src_len} dst={dst_len}");
-            assert!(done * 2 <= dst_len);
-            assert_eq!(&dst[..done * 2], &want[..done * 2]);
-            assert!(dst[done * 2..].iter().all(|&b| b == 0xA5));
+            assert_eq!(done, want_done, "{case}: write_f16_words count");
+            assert!(done * 2 <= dst_len, "{case}: done within dst_len");
+            assert_eq!(
+                &dst[..done * 2],
+                &want[..done * 2],
+                "{case}: write_f16_words bytes up to done"
+            );
+            assert!(
+                dst[done * 2..].iter().all(|&b| b == 0xA5),
+                "{case}: write_f16_words untouched past done"
+            );
 
             let mut full = vec![0xA5_u8; dst_len];
             write_f16_floats(&mut full, &src[..src_len]);
-            assert_eq!(&full[..usable * 2], &want[..usable * 2]);
-            assert!(full[usable * 2..].iter().all(|&b| b == 0xA5));
+            assert_eq!(
+                &full[..usable * 2],
+                &want[..usable * 2],
+                "{case}: write_f16_floats bytes up to usable"
+            );
+            assert!(
+                full[usable * 2..].iter().all(|&b| b == 0xA5),
+                "{case}: write_f16_floats untouched past usable"
+            );
         }
     }
 
