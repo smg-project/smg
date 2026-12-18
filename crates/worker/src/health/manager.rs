@@ -1975,7 +1975,10 @@ impl WorkerManager {
     pub async fn flush_cache_all<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
     ) -> FlushCacheResult {
-        let all_workers = worker_registry.get_all();
+        Self::flush_cache_workers(worker_registry.get_all()).await
+    }
+
+    pub async fn flush_cache_workers(all_workers: Vec<Arc<dyn Worker>>) -> FlushCacheResult {
         let total_workers = all_workers.len();
         let http_workers = all_workers
             .iter()

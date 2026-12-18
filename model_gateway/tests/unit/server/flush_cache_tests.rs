@@ -31,7 +31,10 @@ use crate::{
         selection_tag, CacheAwareConfig, CacheAwarePolicy, LoadBalancingPolicy, PolicyRegistry,
         SelectWorkerInfo,
     },
-    routers::{gateway::Gateway, grpc::backend_client::BasicWorkerBuilder},
+    routers::{
+        common::snapshot::WorkerRegistry, gateway::Gateway,
+        grpc::backend_client::BasicWorkerBuilder,
+    },
     server::health::ProbeState,
 };
 
@@ -454,9 +457,18 @@ async fn flush_cache_clears_pd_multi_model_and_hash_policies() {
     );
 }
 
+fn redacted_map(urls: &[&str]) -> HashMap<String, String> {
+    urls.iter()
+        .map(|url| {
+            let worker = http_worker(url, "llama", WorkerType::Regular);
+            (worker.url().to_string(), worker.redacted_url().to_string())
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn flush_cache_cleanup_join_error_returns_500_preserving_worker_outcomes() {
-    let registry = WorkerRegistry::new();
+    let redacted = redacted_map(&["http://w1:8000", "http://w2:8000"]);
     let ok_result = FlushCacheResult {
         successful: vec!["http://w1:8000".to_string()],
         failed: vec![],
@@ -467,7 +479,7 @@ async fn flush_cache_cleanup_join_error_returns_500_preserving_worker_outcomes()
         message: "Successfully flushed cache on all 1 workers".to_string(),
     };
     let ok_response = finish_flush_cache(
-        &registry,
+        &redacted,
         ok_result.clone(),
         Some(tokio::task::spawn_blocking(|| {})),
     )
@@ -475,7 +487,7 @@ async fn flush_cache_cleanup_join_error_returns_500_preserving_worker_outcomes()
     assert_eq!(ok_response.status(), StatusCode::OK);
 
     let panicked = tokio::task::spawn_blocking(|| panic!("simulated cleanup panic"));
-    let response = finish_flush_cache(&registry, ok_result, Some(panicked)).await;
+    let response = finish_flush_cache(&redacted, ok_result, Some(panicked)).await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
@@ -506,7 +518,7 @@ async fn flush_cache_cleanup_join_error_returns_500_preserving_worker_outcomes()
         message: "Cache flush: 1 succeeded, 1 failed".to_string(),
     };
     let panicked = tokio::task::spawn_blocking(|| panic!("simulated partial panic"));
-    let response = finish_flush_cache(&registry, partial, Some(panicked)).await;
+    let response = finish_flush_cache(&redacted, partial, Some(panicked)).await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
@@ -719,17 +731,13 @@ async fn flush_cache_redacts_worker_urls_while_clearing_raw_cache_keys() {
 
 #[tokio::test]
 async fn flush_cache_500_redacts_worker_urls_and_matches_206_shape() {
-    let registry = WorkerRegistry::new();
     let digit_host_url = "http://pebble@2130706433";
-    registry
-        .register(http_worker(digit_host_url, "llama", WorkerType::Regular))
-        .unwrap();
+    let ok_url = "http://user:oksecret@w1:8000?token=qok";
+    let fail_url = "http://admin:failsecret@w2:8000?token=qfail";
+    let redacted = redacted_map(&[digit_host_url, ok_url, fail_url]);
 
     let all_ok = FlushCacheResult {
-        successful: vec![
-            digit_host_url.to_string(),
-            "http://user:oksecret@w1:8000?token=qok".to_string(),
-        ],
+        successful: vec![digit_host_url.to_string(), ok_url.to_string()],
         failed: vec![],
         total_workers: 2,
         http_workers: 2,
@@ -738,7 +746,7 @@ async fn flush_cache_500_redacts_worker_urls_and_matches_206_shape() {
         message: "Successfully flushed cache on all 2 workers".to_string(),
     };
     let panicked = tokio::task::spawn_blocking(|| panic!("simulated all-ok cleanup panic"));
-    let response = finish_flush_cache(&registry, all_ok, Some(panicked)).await;
+    let response = finish_flush_cache(&redacted, all_ok, Some(panicked)).await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
@@ -758,11 +766,8 @@ async fn flush_cache_500_redacts_worker_urls_and_matches_206_shape() {
     assert_eq!(body["failed"], serde_json::json!([]));
 
     let partial = FlushCacheResult {
-        successful: vec!["http://user:oksecret@w1:8000?token=qok".to_string()],
-        failed: vec![(
-            "http://admin:failsecret@w2:8000?token=qfail".to_string(),
-            "timeout".to_string(),
-        )],
+        successful: vec![ok_url.to_string()],
+        failed: vec![(fail_url.to_string(), "timeout".to_string())],
         total_workers: 2,
         http_workers: 2,
         grpc_workers: 0,
@@ -770,7 +775,7 @@ async fn flush_cache_500_redacts_worker_urls_and_matches_206_shape() {
         message: "Cache flush: 1 succeeded, 1 failed".to_string(),
     };
     let panicked = tokio::task::spawn_blocking(|| panic!("simulated cleanup panic"));
-    let response = finish_flush_cache(&registry, partial, Some(panicked)).await;
+    let response = finish_flush_cache(&redacted, partial, Some(panicked)).await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
@@ -794,5 +799,89 @@ async fn flush_cache_500_redacts_worker_urls_and_matches_206_shape() {
     assert_eq!(
         body["failed"],
         serde_json::json!([{"worker": "http://***@w2:8000", "error": "timeout"}])
+    );
+
+    let unmapped = FlushCacheResult {
+        successful: vec![digit_host_url.to_string()],
+        failed: vec![],
+        total_workers: 1,
+        http_workers: 1,
+        grpc_workers: 0,
+        zmq_workers: 0,
+        message: "Successfully flushed cache on all 1 workers".to_string(),
+    };
+    let panicked = tokio::task::spawn_blocking(|| panic!("simulated unmapped panic"));
+    let response = finish_flush_cache(&HashMap::new(), unmapped, Some(panicked)).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("body bytes");
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(body["successful"], serde_json::json!(["<redacted>"]));
+}
+
+#[tokio::test]
+async fn flush_cache_redacts_digit_host_worker_removed_during_fan_out() {
+    let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let context = context_with_policy(policy_registry);
+    let digit_host_url = "http://pebble@2130706433";
+    context
+        .worker_registry
+        .register(http_worker(digit_host_url, "llama", WorkerType::Regular))
+        .unwrap();
+
+    let registry_for_hook = Arc::clone(&context.worker_registry);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route(
+        "/flush_cache",
+        post(move || {
+            let registry = Arc::clone(&registry_for_hook);
+            async move {
+                assert!(
+                    registry.remove_by_url(digit_host_url).is_some(),
+                    "digit-host worker should still be registered when fan-out starts"
+                );
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        }),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stub server lives for the duration of the test"
+    )]
+    spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let hook_url = format!("http://{addr}");
+    context
+        .worker_registry
+        .register(http_worker(&hook_url, "llama", WorkerType::Regular))
+        .unwrap();
+
+    let response = app_of(Arc::clone(&context))
+        .oneshot(
+            http::Request::post("/flush_cache")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert!(
+        context.worker_registry.get_by_url(digit_host_url).is_none(),
+        "digit-host worker must be removed during fan-out"
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("body bytes");
+    let raw_text = String::from_utf8(bytes.to_vec()).expect("utf8");
+    assert!(
+        !raw_text.contains("pebble"),
+        "206 response leaked `pebble` after mid-fan-out removal: {raw_text}"
+    );
+    assert!(
+        raw_text.contains("http://***@2130706433"),
+        "expected redacted digit-host URL in response: {raw_text}"
     );
 }

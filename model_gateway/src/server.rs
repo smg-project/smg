@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     convert::Infallible,
     future::Future,
     num::NonZeroU32,
@@ -117,10 +118,7 @@ use crate::{
         runtime_metrics,
     },
     routers::{
-        common::{
-            placement, realtime::ws::RealtimeQueryParams, snapshot::WorkerRegistry,
-            worker_selection::WorkerSelector,
-        },
+        common::{placement, realtime::ws::RealtimeQueryParams, worker_selection::WorkerSelector},
         error as route_error,
         gateway::Gateway,
         grpc::common::responses::spawn_unstored_sweeper,
@@ -826,18 +824,22 @@ async fn v1_realtime_transcription_session(
 }
 
 async fn flush_cache(State(state): State<Arc<AppState>>, _req: Request) -> Response {
-    let workers = &state.context.worker_registry;
-    let result = WorkerManager::flush_cache_all(workers).await;
+    let all_workers = state.context.worker_registry.get_all();
+    let redacted_by_url: HashMap<String, String> = all_workers
+        .iter()
+        .map(|w| (w.url().to_string(), w.redacted_url().to_string()))
+        .collect();
+    let result = WorkerManager::flush_cache_workers(all_workers).await;
     let cleanup = (!result.successful.is_empty()).then(|| {
         let policies = Arc::clone(&state.context.policy_registry);
         let flushed = result.successful.clone();
         tokio::task::spawn_blocking(move || policies.clear_cache_for_workers(&flushed))
     });
-    finish_flush_cache(workers, result, cleanup).await
+    finish_flush_cache(&redacted_by_url, result, cleanup).await
 }
 
 async fn finish_flush_cache(
-    workers: &WorkerRegistry,
+    redacted_by_url: &HashMap<String, String>,
     mut result: smg_worker::worker::FlushCacheResult,
     cleanup: Option<tokio::task::JoinHandle<()>>,
 ) -> Response {
@@ -846,10 +848,10 @@ async fn finish_flush_cache(
         .iter_mut()
         .chain(result.failed.iter_mut().map(|(u, _)| u))
     {
-        *url = workers.get_by_url(url).map_or_else(
-            || Endpoint::redacted_url(url),
-            |w| w.redacted_url().to_string(),
-        );
+        *url = redacted_by_url
+            .get(url.as_str())
+            .cloned()
+            .unwrap_or_else(|| "<redacted>".to_string());
     }
     if let Some(handle) = cleanup {
         if let Err(error) = handle.await {
