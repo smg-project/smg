@@ -5,8 +5,8 @@ use std::{collections::VecDeque, ops::Range};
 
 use super::{Atom, Class, End, Pattern, Slot};
 
-/// The most a matcher holds undecided by default, in bytes: 8 KiB. A pattern whose decision needs
-/// more text than this, a header longer than any a template writes, is no match.
+/// The most a matcher holds undecided by default, in bytes (8 KiB); a pattern needing more is no
+/// match.
 pub const HOLD_CAP: usize = 8 * 1024;
 
 /// What the text fed so far says about the pattern.
@@ -29,8 +29,7 @@ pub struct Match {
 }
 
 impl Match {
-    /// Where the match ends. The bytes from here on follow it: they are not part of it, a
-    /// lookahead's included.
+    /// Where the match ends; the bytes from here on are not part of it, a lookahead's included.
     pub fn end(&self) -> usize {
         self.end
     }
@@ -56,28 +55,25 @@ impl Match {
     }
 }
 
-/// A pattern run over text as it arrives.
+/// A pattern run over text as it arrives. The answer is Python's `regex` one: `match` under
+/// `DOTALL` of the pattern, then one of its ends, at the start of the whole text. That is the first
+/// match in backtracking order: a greedy run takes one more character where a lazy one stops, an
+/// optional literal is taken before it is skipped, the first end in the list is tried first. Every
+/// alternative stays alive at once, one thread per place in the pattern (a small Pike VM), so each
+/// character is read once and no text is held but what is fed. Fed past its answer, it keeps the
+/// text and gives the same answer.
 ///
-/// The answer is the one Python's `regex` module gives when it matches the pattern, followed by
-/// one of its ends, at the start of the whole text: `match` under `DOTALL`, the dialect response
-/// templates are written in. That is the first match in backtracking order: a greedy run would
-/// rather take one more character and a lazy one would rather stop, an optional literal is taken
-/// before it is skipped, and of the ends the first in the list is tried first. The matcher keeps
-/// every alternative alive at once, in that order, one thread per place in the pattern (a small
-/// Pike VM), so it reads each character once and holds no text but what it is fed.
+/// # Invariants
 ///
 /// It answers as soon as no continuation of the text can change the answer:
 ///
-/// - a match, when a thread has reached the end of the pattern and no thread before it in that
-///   order is still alive: `\w+` that has read `get` waits for the character after it, while a
-///   pattern that ends in a literal is decided by the literal's last character;
-/// - no match, when every thread has died;
-/// - `\b` at the edge of the text fed so far waits for the next character, or for the end of the
-///   text; it is never read as false for want of one;
-/// - past [`HOLD_CAP`] bytes still undecided, or the cap [`hold_cap`](Self::hold_cap) sets, no
-///   match.
-///
-/// Fed past its answer, it keeps the text and gives the same answer.
+/// - a match, when a thread has reached the pattern's end and no thread before it in priority is
+///   alive: `\w+` that has read `get` waits for the next character, while a pattern ending in a
+///   literal is decided by the literal's last character;
+/// - no match, when every thread has died, or past [`HOLD_CAP`] bytes undecided (or the cap
+///   [`hold_cap`](Self::hold_cap) sets);
+/// - `\b` at the edge of the text fed waits for the next character or the text's end; it is never
+///   read as false for want of one.
 #[derive(Clone, Debug)]
 pub struct Matcher<'p> {
     machine: Machine<'p>,
@@ -90,8 +86,8 @@ pub struct Matcher<'p> {
     before: Option<char>,
     /// The threads alive at `at`, in priority order, each at the instruction it reads next.
     threads: Vec<Thread>,
-    /// The best match found so far. Every thread in `threads` comes before it in priority, and
-    /// it stands once they have all died.
+    /// The best match found so far; every thread in `threads` has priority over it, and it stands
+    /// once they have all died.
     found: Option<Match>,
     /// The answer, once there is one: the match, or none.
     answer: Option<Option<Match>>,
@@ -107,7 +103,7 @@ pub struct Matcher<'p> {
     restarted: usize,
     /// The spans the places of `restarts` keep, from the first place that keeps one on.
     kept: Option<Box<Kept>>,
-    /// The threads of a new matcher started behind an opener fed again and read beside this one:
+    /// The threads of a new matcher started behind an opener fed again and read beside this one;
     /// empty once the two stand alike or no longer can.
     fresh: Vec<Thread>,
     /// The place the matcher of `fresh` started at, in `held`.
@@ -390,9 +386,8 @@ impl<'p> Matcher<'p> {
     }
 
     /// Append `opener`, the text this matcher started right after, written again, and say what
-    /// the text fed so far decides. A new matcher of the same pattern would start behind it; where
-    /// this one comes to stand as that one does, there or further on,
-    /// [`restart`](Self::restart) can move it there.
+    /// the text fed so far decides. A new matcher would start behind it; where this one comes to
+    /// stand as that one does, there or further on, [`restart`](Self::restart) can move it there.
     pub(crate) fn feed_opener(&mut self, opener: &str) -> Verdict {
         let verdict = self.feed(opener);
         // Noted also where the cap ended the reading inside the opener: started again, this
@@ -410,15 +405,15 @@ impl<'p> Matcher<'p> {
     }
 
     /// Once there is no match: become the matcher that started behind the first opener fed
-    /// ([`feed_opener`](Self::feed_opener)) behind which this one came to stand as that new
-    /// matcher does, and that has been fed every byte after it. The bytes before that place leave and are returned;
-    /// the cap is counted from it, and the answer is the one the remaining text decides. `None`,
-    /// and nothing moves, where there is a match, no answer yet, or no such place.
+    /// ([`feed_opener`](Self::feed_opener)) behind which this one came to stand as that new matcher
+    /// does, and that has been fed every byte after it. The bytes before that place leave and are
+    /// returned; the cap is counted from it, and the answer is the one the remaining text decides.
+    /// `None`, and nothing moves, where there is a match, no answer yet, or no such place.
     ///
-    /// From such a place on the two matchers read alike: the same threads in the same order with
-    /// the same captures, but for the spans this one noted before it, which become the new
-    /// matcher's, and no match found before it. So a caller that would give every byte back and
-    /// read them again from each opener in turn steps each byte at most twice.
+    /// From such a place on the two read alike: the same threads in the same order with the same
+    /// captures, but for the spans this one noted before it, which become the new matcher's, and no
+    /// match found before it. So a caller that would give every byte back and read them again from
+    /// each opener in turn steps each byte at most twice.
     pub(crate) fn restart(&mut self) -> Option<String> {
         if !matches!(self.answer, Some(None)) {
             return None;
@@ -540,15 +535,14 @@ impl<'p> Matcher<'p> {
         None
     }
 
-    /// With a new matcher read beside this one, `fresh` holding its leaves at this place: where
-    /// this matcher's leaves just followed are those, as many, in the same order, each as its
-    /// counterpart ([`Thread::stands_as`]), and no match is found yet, the two read alike from
-    /// here on, so the place the new one started at is one [`restart`](Self::restart) can move
-    /// to. The span of a slot stands as its counterpart's too, or every thread here noted it
-    /// before that place and every new thread holds the same one, which the place keeps for
-    /// [`restart`](Self::restart) to put in: no instruction reads a span. Otherwise the new one
-    /// reads `next` as well, until a match of either parts the two for good or an opener fed
-    /// later starts another, so no character is read more than twice.
+    /// With a new matcher read beside this one, `fresh` holding its leaves at this place: if this
+    /// matcher's leaves just followed are those, one for one in order ([`Thread::stands_as`]), no
+    /// match is found yet, and each slot's span stands as its counterpart's, or every thread here
+    /// noted it before this place and every new thread holds the same one (kept for
+    /// [`restart`](Self::restart) to put in; no instruction reads a span), the two read alike from
+    /// here and the place is one `restart` can move to. Otherwise the new one reads `next` too,
+    /// until a match of either parts them for good or an opener fed later starts another: no
+    /// character is read more than twice.
     fn read_beside(&mut self, next: char) {
         let machine = &self.machine;
         let from = self.fresh_from;
@@ -647,23 +641,16 @@ fn take_span(span: &mut Option<(usize, usize)>, taken: Option<(usize, usize)>, p
     }
 }
 
-/// A pattern searched for by where its match ends.
-///
-/// Fed a text as it arrives, a search starts the pattern at every place of it, and says, for the
-/// text fed so far, where the earliest match that ends exactly at its end starts, given the
-/// character that comes next, which a `\b` at the end reads. That is the start Python's `regex`
-/// module gives when it searches the text for the pattern followed by what comes next (under
-/// `DOTALL`, with that next part matched where the text ends): a region whose closing pattern is
-/// text before a marker (`</function>\s*` before `</tool_call>`) closes at the marker only where
-/// that text ends right at it, and the search says where it began. Of two matches ending there the
-/// one that starts first wins, as a search tries the places in order; which of the pattern's
-/// alternatives took the bytes does not matter, so nothing is captured.
-///
-/// Every thread keeps the place it started at. Of two threads at one place in the pattern only
-/// the one that started first is kept, since they would go on alike: so the search reads each
-/// character once and holds one thread per place in the pattern, whatever the text's length. A
-/// match longer than the cap, [`HOLD_CAP`] by default, is none: its threads are dropped once the
-/// text has run past it.
+/// A pattern searched for by where its match ends. Fed text as it arrives, a search starts the
+/// pattern at every place and says where the earliest match that ends exactly at the text's end
+/// starts, given the next character (which a `\b` at the end reads). That is the start Python's
+/// `regex` gives searching for the pattern followed by what comes next (`DOTALL`, that next part
+/// matched where the text ends): a region whose
+/// closing pattern is text before a marker (`</function>\s*` before `</tool_call>`) closes there
+/// only where that text ends right at it. The first-starting of two matches wins; nothing is
+/// captured. Of two threads at one place in the pattern only the earlier-started is kept, so each
+/// character is read once and one thread per place is held. A match longer than the cap
+/// ([`HOLD_CAP`] by default) is none: its threads are dropped once the text has run past it.
 #[derive(Clone, Debug)]
 pub struct Suffix<'p> {
     machine: Machine<'p>,
@@ -953,8 +940,7 @@ mod tests {
     }
 
     /// The verdict for `text` fed whole, cut once at every place, and a character at a time, then
-    /// finished: one verdict, whatever the cuts, which this returns. A verdict given before the end
-    /// must be the final one.
+    /// finished: one verdict, whatever the cuts, which this returns; one given early must be final.
     fn verdict(pattern: &Pattern, ends: &[End], before: Option<char>, text: &str) -> Verdict {
         let word = word();
         let starts: Vec<usize> = text.char_indices().map(|(at, _)| at).skip(1).collect();
@@ -1531,9 +1517,8 @@ mod tests {
         Matcher::new(pattern, &[], word, OPENER.chars().next_back()).hold_cap(Some(cap))
     }
 
-    /// Feeds `pieces` to a matcher after the opener, the opener among them as one, and starts it
-    /// again whenever it fails and can. After every step it must say what a new matcher fed the
-    /// text it holds says, and no byte may be lost. Returns how often it started again.
+    /// Feeds `pieces` to a matcher after the opener, starting it again whenever it fails and can:
+    /// each step must say what a new matcher fed its text says, losing no byte. Returns the starts.
     fn started_again(pattern: &Pattern, pieces: &[&str], cap: usize) -> usize {
         let word = word();
         let said_new = |held: &str| after_opener(pattern, &word, cap).feed(held);
@@ -1577,8 +1562,7 @@ mod tests {
     }
 
     /// [`started_again`] over every row of up to six of `alphabet`'s pieces, under a cap the
-    /// openers pass, one a header passes and one nothing here passes. Returns how often the rows
-    /// started again.
+    /// openers pass, one a header passes and one nothing here passes; returns the restarts.
     fn started_again_in_rows(pattern: &Pattern, alphabet: [&str; 6]) -> usize {
         let mut count = 0;
         for length in 1..=6_u32 {
@@ -1599,29 +1583,27 @@ mod tests {
         // The opener stands after other attributes (a place to start again), inside the name and
         // behind a header that ended (none).
         let alphabet = [OPENER, " ", "id=\"7\" ", "name=\"", "n", "\">"];
-        // A run counts 19,063.
         let count = started_again_in_rows(&named(), alphabet);
         assert!(count > 10_000, "the cases start again: {count} times");
     }
 
     #[test]
     fn a_header_that_begins_with_a_captured_run_starts_again_a_character_behind_its_opener() {
-        // The opener written again is name characters. Behind it a new matcher stands at the
-        // name's first character and this one inside the name; one character on both stand inside
-        // it, this one with a name that began earlier. Started again, its name begins where the
-        // new one's does.
+        // The opener written again is name characters: behind it a new matcher stands at the name's
+        // first character and this one inside the name; one character on, both stand inside it,
+        // this one with a name that began earlier. Started again, its name begins where the new
+        // one's does.
         let name = pattern([captured(Slot::Name, &none_of(">"), 1, None, true), lit(">")]);
         let again = started_again(&name, &[OPENER, OPENER, OPENER, "x>"], 8);
         assert_eq!(again, 2, "behind the second opener and behind the third");
 
-        // The same with anything skipped behind the name, in every row: a blank ends the name,
-        // and the opener comes whole or in two parts.
+        // The same with anything skipped behind the name, in every row: a blank ends the name; the
+        // opener comes whole or in two parts.
         let name_led = pattern([
             captured(Slot::Name, &none_of(" >"), 1, None, true),
             run(&none_of(""), 0, None, false),
             lit(">"),
         ]);
-        // A run counts 16,330.
         let count = started_again_in_rows(&name_led, [OPENER, "n", " ", ">", "<", "call"]);
         assert!(count > 1_000, "the cases start again: {count} times");
     }
@@ -1639,8 +1621,8 @@ mod tests {
             Verdict::NoMatch,
             "the thirteenth byte is past the cap"
         );
-        // Behind the first opener: the cap is counted from there, so the two openers after it
-        // are held again, and the header that follows them is read.
+        // Behind the first opener: the cap counts from there, so the two openers after it are held
+        // again and the header that follows them is read.
         assert_eq!(matcher.restart().as_deref(), Some(OPENER));
         assert_eq!(matcher.held(), "<call<call");
         assert_eq!(matcher.feed(""), Verdict::Pending);
@@ -1651,8 +1633,8 @@ mod tests {
         );
         assert_eq!(matcher.restart().as_deref(), Some(OPENER));
         assert_eq!(matcher.restart(), None, "the answer is open again");
-        // The header that comes at last is past the cap behind two openers and behind one, and
-        // is read behind none: its places are those of the text that is left.
+        // The header that comes at last is past the cap behind two openers and behind one, and is
+        // read behind none: its places are those of the text that is left.
         assert_eq!(matcher.feed(" name=\"n\">rest"), Verdict::NoMatch);
         assert_eq!(matcher.restart().as_deref(), Some(OPENER));
         assert_eq!(matcher.feed(""), Verdict::NoMatch);
