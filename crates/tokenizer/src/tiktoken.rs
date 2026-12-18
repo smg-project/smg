@@ -57,9 +57,10 @@ enum Renderer {
     /// Kimi-K3 and Kimi-K3.1 render their prompt entirely in the native XTML
     /// encoder (no Jinja chat template). See [`crate::encoders::kimi_k3_xtml`].
     KimiXtml(KimiXtml),
-    /// Mistral v15 `tekken.json` checkpoints (`config.version == "v15"`) ship
-    /// no Jinja chat template and render prompts natively with `[MODEL_SETTINGS]`.
-    /// See [`crate::encoders::mistral_v15`].
+    /// Mistral v15 `tekken.json` checkpoints (`config.version == "v15"`) that
+    /// ship no chat template (NemoChonk) render prompts natively with
+    /// `[MODEL_SETTINGS]`; a template shipped, given at load or set later takes
+    /// precedence. See [`crate::encoders::mistral_v15`].
     MistralV15,
 }
 
@@ -469,7 +470,7 @@ struct FileVocabulary<K> {
     /// `tekken.json`'s `config.version`, when present (e.g. `"v15"`).
     tekken_version: Option<String>,
     /// `tekken.json`'s `model_settings_builder` block as written, when present.
-    model_settings_builder: Option<serde_json::Value>,
+    model_settings_builder: Option<Box<serde_json::value::RawValue>>,
 }
 
 /// Supported Tiktoken models
@@ -925,7 +926,7 @@ impl TiktokenTokenizer {
         // checkpoint that renders through its template loads whatever it holds.
         let model_settings_builder = match renderer {
             Renderer::MistralV15 => Some(tekken::model_settings_builder(
-                model_settings_builder.as_ref(),
+                model_settings_builder.as_deref(),
             )?),
             Renderer::Jinja | Renderer::KimiK25Tools | Renderer::KimiXtml(_) => None,
         };

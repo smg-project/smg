@@ -1,9 +1,10 @@
 //! Native Mistral v15 chat-template renderer (`InstructTokenizerV15`).
 //!
 //! Ported from `mistral_common` 2.0.0rc1 (`InstructRequestNormalizerV15` and
-//! `InstructTokenizerV15` over its V13/V11/V7/V3/V2 hierarchy). V15 checkpoints
-//! ship only `tekken.json` (`config.version == "v15"`, `model_settings_builder`)
-//! with no Jinja template.
+//! `InstructTokenizerV15` over its V13/V11/V7/V3/V2 hierarchy). It renders the
+//! v15 checkpoints that ship only `tekken.json` (`config.version == "v15"`,
+//! `model_settings_builder`) and no chat template; a v15 checkpoint with a
+//! template renders through the template.
 //!
 //! Prompt layout:
 //! ```text

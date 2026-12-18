@@ -27,6 +27,7 @@ use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 
 use crate::{tiktoken::RankFile, traits::TokenIdType};
 
@@ -99,10 +100,11 @@ struct File<'a> {
     vocab: Vec<Token<'a>>,
     #[serde(default)]
     special_tokens: Option<Vec<SpecialToken>>,
-    /// Read as written and checked only where the native v15 renderer is
-    /// selected ([`model_settings_builder`]): no other render or encode reads it.
+    /// Kept as its source text and parsed only where the native v15 renderer
+    /// is selected ([`model_settings_builder`]): no other render or encode
+    /// reads it, and the typed read there refuses a repeated key.
     #[serde(default)]
-    model_settings_builder: Option<serde_json::Value>,
+    model_settings_builder: Option<Box<RawValue>>,
 }
 
 #[derive(Deserialize)]
@@ -226,9 +228,9 @@ pub(crate) struct Vocabulary {
     pub(crate) specials: HashMap<String, TokenIdType>,
     /// The `config.version` field (e.g. `"v13"`, `"v15"`), when present.
     pub(crate) version: Option<String>,
-    /// The `model_settings_builder` block as written, when present and not
+    /// The `model_settings_builder` block's source text, when present and not
     /// null; [`model_settings_builder`] reads it.
-    pub(crate) model_settings_builder: Option<serde_json::Value>,
+    pub(crate) model_settings_builder: Option<Box<RawValue>>,
 }
 
 impl Vocabulary {
@@ -492,6 +494,15 @@ fn vocabulary(file: File<'_>) -> Result<Vocabulary> {
         special_tokens,
         model_settings_builder,
     } = file;
+    // The builder is a v15 block: a file of another version that holds one
+    // is refused by presence alone. Its shape is read only where the native
+    // v15 renderer is selected ([`model_settings_builder`]).
+    if model_settings_builder.is_some() && !is_v15(config.version.as_deref()) {
+        bail!(
+            "model_settings_builder is not supported for version {:?}",
+            config.version
+        );
+    }
     let num_special = config.default_num_special_tokens;
     let Some(inner) = config.default_vocab_size.checked_sub(num_special) else {
         bail!(
@@ -604,19 +615,17 @@ fn vocabulary(file: File<'_>) -> Result<Vocabulary> {
 /// Stricter than the reference, which loads such a file and refuses every
 /// chat render: refused at load, the fault shows at startup and not on each
 /// request.
-pub(crate) fn model_settings_builder(
-    raw: Option<&serde_json::Value>,
-) -> Result<ModelSettingsBuilder> {
+pub(crate) fn model_settings_builder(raw: Option<&RawValue>) -> Result<ModelSettingsBuilder> {
     let raw = raw.context("a v15 file needs a model_settings_builder block")?;
-    let builder = ModelSettingsBuilder::deserialize(raw)
+    let builder: ModelSettingsBuilder = serde_json::from_str(raw.get())
         .context("model_settings_builder is not a builder the reference reads")?;
     builder.validate()?;
     Ok(builder)
 }
 
-/// Whether `version` is the v15 tekken format (`"v15"`), which renders chat
-/// prompts through the native Mistral v15 encoder and supports
-/// `model_settings_builder`.
+/// Whether `version` is the v15 tekken format (`"v15"`), the one that may
+/// hold `model_settings_builder` and that the native Mistral v15 encoder
+/// renders when the checkpoint ships no chat template.
 pub(crate) fn is_v15(version: Option<&str>) -> bool {
     version == Some("v15")
 }
@@ -1234,7 +1243,7 @@ mod tests {
         let dir = testing::dir_with(&text);
         let vocab = read(&dir.path().join(FILE_NAME)).unwrap();
         assert_eq!(vocab.version.as_deref(), Some("v15"));
-        let builder = model_settings_builder(vocab.model_settings_builder.as_ref())
+        let builder = model_settings_builder(vocab.model_settings_builder.as_deref())
             .expect("model_settings_builder");
         let re = builder.reasoning_effort.as_ref().expect("reasoning_effort");
         assert!(re.accepts_none);
@@ -1253,8 +1262,22 @@ mod tests {
 
     #[test]
     fn model_settings_builder_refuses_what_the_reference_refuses() {
+        let pre_v15 = testing::dir_with(
+            &json!({
+                "config": serde_json::from_str::<serde_json::Value>(&testing::minimal())
+                    .unwrap()["config"],
+                "vocab": [],
+                "model_settings_builder": {}
+            })
+            .to_string(),
+        );
+        let err = read(&pre_v15.path().join(FILE_NAME))
+            .err()
+            .expect("pre-v15 with model_settings_builder must fail");
+        assert!(format!("{err:#}").contains("not supported"), "{err:#}");
+
         let make_v15 = |builder: serde_json::Value| {
-            model_settings_builder(Some(&builder))
+            model_settings_builder(Some(&serde_json::value::to_raw_value(&builder).unwrap()))
                 .expect_err("invalid model_settings_builder must fail")
         };
 
@@ -1334,13 +1357,34 @@ mod tests {
         }
     }
 
+    /// A builder that repeats a key is refused where the native renderer
+    /// reads it, as a typed read refuses it, not read with the last value.
+    #[test]
+    fn a_builder_that_repeats_a_key_is_refused() {
+        let mut v: serde_json::Value = serde_json::from_str(&testing::minimal()).unwrap();
+        v["config"]["version"] = "v15".into();
+        v["model_settings_builder"] = "BUILDER".into();
+        let text = v.to_string().replace(
+            r#""BUILDER""#,
+            r#"{"reasoning_effort": {"type": "enum", "accepts_none": true, "values": ["low", "high"], "default": "low", "default": "high"}}"#,
+        );
+        let dir = testing::dir_with(&text);
+        let err = TiktokenTokenizer::from_tekken_file(&dir.path().join(FILE_NAME))
+            .err()
+            .expect("a builder with a repeated key must fail");
+        assert!(format!("{err:#}").contains("duplicate field"), "{err:#}");
+    }
+
     /// `reasoning_effort.accepts_none` is `true` when left out, as the
     /// reference's default is.
     #[test]
     fn reasoning_effort_accepts_none_when_the_key_is_left_out() {
-        let builder = model_settings_builder(Some(&json!({
-            "reasoning_effort": {"type": "enum", "default": "high", "values": ["high"]}
-        })))
+        let builder = model_settings_builder(Some(
+            &serde_json::value::to_raw_value(&json!({
+                "reasoning_effort": {"type": "enum", "default": "high", "values": ["high"]}
+            }))
+            .unwrap(),
+        ))
         .unwrap();
         assert!(
             builder
