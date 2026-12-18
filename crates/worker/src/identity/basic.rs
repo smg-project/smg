@@ -923,6 +923,18 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         self.metadata().provider_for_model(model_id)
     }
 
+    /// Provider recorded for `model_id` across active and spec cards (O(1) on `BasicWorker`).
+    fn known_card_provider(&self, model_id: &str) -> Option<Option<ProviderType>> {
+        self.metadata()
+            .find_model(model_id)
+            .map(|c| c.provider.clone())
+    }
+
+    /// Single provider shared by every registered spec card, if non-empty and uniform.
+    fn single_spec_provider(&self) -> Option<&ProviderType> {
+        shared_card_provider(self.metadata().spec.models.all())
+    }
+
     /// Check if this worker supports a specific model.
     ///
     /// `BasicWorker` overrides this to consult its lazy-discovered
@@ -1201,6 +1213,43 @@ pub(crate) enum ZmqRankDiscovery {
     },
 }
 
+pub(crate) struct CardProviders {
+    spec: HashMap<String, Option<ProviderType>>,
+    active: ArcSwap<HashMap<String, Option<ProviderType>>>,
+    single_spec: Option<ProviderType>,
+}
+
+impl CardProviders {
+    pub(crate) fn from_spec(cards: &[ModelCard]) -> Self {
+        Self {
+            spec: index_card_providers(cards),
+            active: ArcSwap::from_pointee(HashMap::new()),
+            single_spec: shared_card_provider(cards).cloned(),
+        }
+    }
+}
+
+fn index_card_providers(cards: &[ModelCard]) -> HashMap<String, Option<ProviderType>> {
+    let mut out: HashMap<String, Option<ProviderType>> = HashMap::with_capacity(cards.len());
+    for card in cards {
+        for name in std::iter::once(&card.id).chain(&card.aliases) {
+            let slot = out.entry(name.clone()).or_default();
+            if slot.is_none() {
+                slot.clone_from(&card.provider);
+            }
+        }
+    }
+    out
+}
+
+fn shared_card_provider(cards: &[ModelCard]) -> Option<&ProviderType> {
+    let first = cards.first()?.provider.as_ref()?;
+    cards
+        .iter()
+        .all(|c| c.provider.as_ref() == Some(first))
+        .then_some(first)
+}
+
 /// Basic worker implementation
 pub struct BasicWorker {
     pub(crate) grpc_dial: OnceLock<Result<EngineDial, &'static str>>,
@@ -1254,6 +1303,7 @@ pub struct BasicWorker {
     /// When not `Wildcard`, overrides metadata.models for routing decisions.
     /// Uses `ArcSwap` for lock-free reads on the hot path (`supports_model`).
     pub models_override: Arc<ArcSwap<WorkerModels>>,
+    pub(crate) card_providers: Arc<CardProviders>,
     /// The KV transfer engine id in force, seeded from the spec and replaced
     /// when a recovered engine reports a new one (see
     /// [`Worker::refresh_kv_engine_id`]). A metadata update shares this state
@@ -1302,6 +1352,7 @@ impl Clone for BasicWorker {
             zmq_connect_abort: Arc::clone(&self.zmq_connect_abort),
             connect_signal_tx: self.connect_signal_tx.clone(),
             models_override: Arc::clone(&self.models_override),
+            card_providers: Arc::clone(&self.card_providers),
             kv_engine_id: Arc::new(ArcSwapOption::new(self.kv_engine_id.load_full())),
             kv_engine_id_unconfirmed: Arc::new(AtomicBool::new(
                 self.kv_engine_id_unconfirmed.load(Ordering::Relaxed),
@@ -2315,6 +2366,18 @@ impl Worker for BasicWorker {
         self.with_model_cards(|cards| cards.iter().any(pred))
     }
 
+    fn known_card_provider(&self, model_id: &str) -> Option<Option<ProviderType>> {
+        let active = self.card_providers.active.load();
+        match (active.get(model_id), self.card_providers.spec.get(model_id)) {
+            (Some(a), Some(s)) => Some(a.clone().or_else(|| s.clone())),
+            (a, s) => a.or(s).cloned(),
+        }
+    }
+
+    fn single_spec_provider(&self) -> Option<&ProviderType> {
+        self.card_providers.single_spec.as_ref()
+    }
+
     fn context_length(&self, model_id: &str) -> Option<u32> {
         let overridden = self.models_override.load();
         if overridden.is_wildcard() {
@@ -2330,6 +2393,9 @@ impl Worker for BasicWorker {
             models.len(),
             self.metadata.redacted_url
         );
+        self.card_providers
+            .active
+            .store(Arc::new(index_card_providers(&models)));
         self.models_override
             .store(Arc::new(WorkerModels::from(models)));
     }

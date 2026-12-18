@@ -3,8 +3,6 @@
 //! Single public API: [`WorkerSelector::select_worker`].
 
 use std::{
-    collections::HashMap,
-    iter,
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -23,16 +21,13 @@ use smg_worker::{
 };
 use tokio::sync::OnceCell;
 
-use crate::{
-    routers::{
-        common::{
-            header_utils::{apply_provider_headers, extract_auth_header},
-            overload,
-            snapshot::{WorkerRegistry, WorkerRegistryExt},
-        },
-        error, provider_support,
+use crate::routers::{
+    common::{
+        header_utils::{apply_provider_headers, extract_auth_header},
+        overload,
+        snapshot::{WorkerRegistry, WorkerRegistryExt},
     },
-    workflow::steps::external::infer_provider_from_id,
+    error, provider_support,
 };
 
 /// Holds references to shared infrastructure needed for worker selection.
@@ -443,54 +438,32 @@ async fn refresh_worker_models(
     }
 }
 
-/// Keep each card's provider across a refresh: active or spec card first,
-/// then the worker's declared/URL provider, then external id inference or
-/// the single provider shared by all spec cards.
+/// Resolve providerless refreshed cards: known card, worker/URL, then
+/// external id inference or the uniform spec-card provider.
 fn preserve_card_providers(worker: &dyn Worker, mut cards: Vec<ModelCard>) -> Vec<ModelCard> {
-    if cards.iter().all(|card| card.provider.is_some()) {
-        return cards;
-    }
-    let previous = worker.models();
+    use crate::workflow::steps::external::infer_provider_from_id;
+
     let spec = &worker.metadata().spec;
-    let mut prior: HashMap<&str, Option<&ProviderType>> =
-        HashMap::with_capacity(previous.len() + spec.models.all().len());
-    for prev in previous.iter().chain(spec.models.iter()) {
-        let provider = prev.provider.as_ref();
-        for name in iter::once(prev.id.as_str()).chain(prev.aliases.iter().map(String::as_str)) {
-            let slot = prior.entry(name).or_insert(provider);
-            *slot = slot.or(provider);
-        }
-    }
     let worker_provider = provider_support::provider_of(spec);
     let is_external = spec.runtime_type == RuntimeType::External;
-    let spec_provider = (is_external && worker_provider.is_none())
-        .then(|| single_spec_provider(spec.models.all()))
-        .flatten();
+    let spec_provider = worker
+        .single_spec_provider()
+        .filter(|_| is_external && worker_provider.is_none());
     for card in &mut cards {
         if card.provider.is_none() {
-            let known = prior.get(card.id.as_str()).copied();
+            let known = worker.known_card_provider(&card.id);
+            let unseen = known.is_none();
             card.provider = known
                 .flatten()
-                .cloned()
                 .or_else(|| worker_provider.clone())
                 .or_else(|| {
-                    (is_external && known.is_none())
-                        .then(|| {
-                            infer_provider_from_id(&card.id).or_else(|| spec_provider.cloned())
-                        })
-                        .flatten()
+                    (is_external && unseen).then(|| {
+                        infer_provider_from_id(&card.id).or_else(|| spec_provider.cloned())
+                    })?
                 });
         }
     }
     cards
-}
-
-fn single_spec_provider(cards: &[ModelCard]) -> Option<&ProviderType> {
-    let first = cards.first()?.provider.as_ref()?;
-    cards
-        .iter()
-        .all(|card| card.provider.as_ref() == Some(first))
-        .then_some(first)
 }
 
 #[cfg(test)]
@@ -1261,6 +1234,215 @@ mod tests {
         let mixed_cards =
             preserve_card_providers(mixed.as_ref(), vec![ModelCard::new("private-unknown")]);
         assert_eq!(mixed_cards[0].provider, None);
+    }
+
+    #[tokio::test]
+    async fn providerless_refresh_does_not_mislabel_openai_vendor_models_on_initially_anthropic_proxy(
+    ) {
+        use axum::{routing::get, Json, Router};
+
+        use crate::workflow::steps::external::{group_models_into_cards, ModelInfo};
+
+        let app = Router::new().route(
+            "/v1/models",
+            get(|| async {
+                Json(serde_json::json!({
+                    "data": [
+                        {"id": "claude-x"},
+                        {"id": "o4-mini"},
+                        {"id": "openai/gpt-4.1"},
+                        {"id": "private-ant-v2"}
+                    ]
+                }))
+            }),
+        );
+        let (addr, server) = spawn_stub_server(app).await;
+
+        let discovered = group_models_into_cards(vec![ModelInfo {
+            id: "claude-x".to_owned(),
+            object: "model".to_owned(),
+            created: None,
+            owned_by: None,
+        }]);
+        let proxy: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(format!("http://{addr}"))
+                .worker_type(WorkerType::Regular)
+                .runtime_type(RuntimeType::External)
+                .models(discovered)
+                .health_config(no_health_check())
+                .build(),
+        );
+        let registry = WorkerRegistry::new();
+        registry
+            .register(Arc::clone(&proxy))
+            .expect("register proxy");
+
+        // Two refreshes confirm a second refresh preserves the first refresh's providers.
+        refresh_worker_models(&registry, &proxy, None)
+            .await
+            .expect("first refresh succeeds");
+        refresh_worker_models(&registry, &proxy, None)
+            .await
+            .expect("second refresh succeeds");
+        server.abort();
+
+        let provider_of = |id: &str| {
+            proxy
+                .models()
+                .into_iter()
+                .find(|card| card.id == id)
+                .unwrap_or_else(|| panic!("missing refreshed card {id}"))
+                .provider
+        };
+        assert_eq!(provider_of("claude-x"), Some(ProviderType::Anthropic));
+        assert_eq!(
+            provider_of("o4-mini"),
+            Some(ProviderType::OpenAI),
+            "o4-mini must not be mislabeled by single-spec-provider fallback"
+        );
+        assert_eq!(
+            provider_of("openai/gpt-4.1"),
+            Some(ProviderType::OpenAI),
+            "openai/gpt-4.1 must not be mislabeled by single-spec-provider fallback"
+        );
+        assert_eq!(provider_of("private-ant-v2"), Some(ProviderType::Anthropic));
+    }
+
+    #[test]
+    fn preserve_card_providers_uses_keyed_lookup_without_cloning_models() {
+        use std::any::Any;
+
+        use async_trait::async_trait;
+        use smg_worker::{
+            connection::engine::EngineConnection,
+            health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+            identity::{
+                basic::{BasicWorker, ConnectionMode, WorkerMetadata},
+                error::WorkerResult,
+            },
+            worker::WorkerStatus,
+        };
+
+        #[derive(Debug)]
+        struct NoModelsClone(BasicWorker);
+
+        #[async_trait]
+        impl Worker for NoModelsClone {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn url(&self) -> &str {
+                self.0.url()
+            }
+            fn api_key(&self) -> Option<&String> {
+                self.0.api_key()
+            }
+            fn worker_type(&self) -> &WorkerType {
+                self.0.worker_type()
+            }
+            fn connection_mode(&self) -> &ConnectionMode {
+                self.0.connection_mode()
+            }
+            fn status(&self) -> WorkerStatus {
+                self.0.status()
+            }
+            fn set_status(&self, status: WorkerStatus) {
+                self.0.set_status(status);
+            }
+            fn load(&self) -> usize {
+                self.0.load()
+            }
+            fn increment_load(&self) {
+                self.0.increment_load();
+            }
+            fn decrement_load(&self) {
+                self.0.decrement_load();
+            }
+            fn routing_key_load(&self) -> usize {
+                self.0.routing_key_load()
+            }
+            fn routing_key_inflight(&self, routing_key: &str) -> usize {
+                self.0.routing_key_inflight(routing_key)
+            }
+            fn increment_routing_key_load(&self, routing_key: &str) {
+                self.0.increment_routing_key_load(routing_key);
+            }
+            fn decrement_routing_key_load(&self, routing_key: &str) {
+                self.0.decrement_routing_key_load(routing_key);
+            }
+            fn processed_requests(&self) -> usize {
+                self.0.processed_requests()
+            }
+            fn increment_processed(&self) {
+                self.0.increment_processed();
+            }
+            fn metadata(&self) -> &WorkerMetadata {
+                self.0.metadata()
+            }
+            fn circuit_breaker_state(&self) -> CircuitState {
+                self.0.circuit_breaker_state()
+            }
+            fn circuit_breaker_can_execute(&self) -> bool {
+                self.0.circuit_breaker_can_execute()
+            }
+            fn record_circuit_breaker_outcome(&self, success: bool) {
+                self.0.record_circuit_breaker_outcome(success);
+            }
+            fn resilience(&self) -> &ResolvedResilience {
+                self.0.resilience()
+            }
+            fn http_client(&self) -> Arc<reqwest::Client> {
+                self.0.http_client()
+            }
+            fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+                self.0.http_client_handle_if_initialized()
+            }
+            fn models(&self) -> Vec<ModelCard> {
+                panic!("preserve_card_providers must not clone worker.models()");
+            }
+            fn any_model(&self, _pred: &mut dyn FnMut(&ModelCard) -> bool) -> bool {
+                panic!("preserve_card_providers must not scan worker cards");
+            }
+            fn known_card_provider(&self, model_id: &str) -> Option<Option<ProviderType>> {
+                self.0.known_card_provider(model_id)
+            }
+            fn single_spec_provider(&self) -> Option<&ProviderType> {
+                self.0.single_spec_provider()
+            }
+            async fn check_health_async(&self) -> WorkerResult<()> {
+                self.0.check_health_async().await
+            }
+            async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+                self.0.engine_connection().await
+            }
+        }
+
+        let inner = BasicWorkerBuilder::new("http://127.0.0.1:18102")
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::External)
+            .model(
+                ModelCard::new("private-ant")
+                    .with_alias("private-ant-2026-01-01")
+                    .with_provider(ProviderType::Anthropic),
+            )
+            .health_config(no_health_check())
+            .build();
+        inner.set_models(vec![
+            ModelCard::new("private-ant").with_provider(ProviderType::Gemini)
+        ]);
+        let wrapped = NoModelsClone(inner);
+
+        let refreshed = preserve_card_providers(
+            &wrapped,
+            vec![
+                ModelCard::new("private-ant"),
+                ModelCard::new("private-ant-2026-01-01"),
+                ModelCard::new("private-ant-v2"),
+            ],
+        );
+        assert_eq!(refreshed[0].provider, Some(ProviderType::Gemini));
+        assert_eq!(refreshed[1].provider, Some(ProviderType::Anthropic));
+        assert_eq!(refreshed[2].provider, Some(ProviderType::Anthropic));
     }
 
     #[tokio::test]
