@@ -6526,6 +6526,95 @@ fn unwritten(fixed: &Candidate) -> Candidate {
     row
 }
 
+/// Sets `pos`'s bit in `bits` and reports whether it was previously unset.
+#[cfg(feature = "in-process")]
+#[inline(always)]
+fn mark_row_fresh(bits: &mut [u32], pos: u32) -> bool {
+    let Some(slot) = bits.get_mut((pos >> 5) as usize) else {
+        return true;
+    };
+    let bit = 1u32 << (pos & 31);
+    let fresh = *slot & bit == 0;
+    *slot |= bit;
+    fresh
+}
+
+#[cfg(feature = "in-process")]
+#[cold]
+#[inline(never)]
+fn ensure_written_bits(bits: &mut Vec<u32>, len: usize) {
+    if bits.is_empty() {
+        bits.resize(len.div_ceil(32), 0);
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[cold]
+#[inline(never)]
+fn mark_first_refusal(bits: &mut Vec<u32>, len: usize, last_kept: u32, pos: u32) {
+    ensure_written_bits(bits, len);
+    if last_kept != u32::MAX {
+        let _ = mark_row_fresh(bits, last_kept);
+    }
+    let _ = mark_row_fresh(bits, pos);
+}
+
+#[cfg(feature = "in-process")]
+#[cold]
+#[inline(never)]
+fn write_once_marked(
+    bits: &mut [u32],
+    fixed: &Candidate,
+    row: &mut Candidate,
+    write: &mut dyn FnMut(&Candidate, &mut Candidate),
+) {
+    if mark_row_fresh(bits, fixed.position) {
+        write(fixed, row);
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[cold]
+#[inline(never)]
+fn mark_kept_rows(bits: &mut [u32], kept: &[u32]) {
+    for &pos in kept {
+        let _ = mark_row_fresh(bits, pos);
+    }
+}
+
+/// Writes every row whose bit is unset in `bits` and reports whether every row carries a load
+/// report. Out of line so the draw hot path and the fallback loop each keep their registers.
+#[cfg(feature = "in-process")]
+#[cold]
+#[inline(never)]
+fn write_unmarked(
+    bits: &[u32],
+    fixed: &[Candidate],
+    rows: &mut [Candidate],
+    write: &mut dyn FnMut(&Candidate, &mut Candidate),
+) -> bool {
+    debug_assert_eq!(bits.len(), fixed.len().div_ceil(32));
+    let mut reported = true;
+    for ((row_chunk, fixed_chunk), &word) in rows.chunks_mut(32).zip(fixed.chunks(32)).zip(bits) {
+        if word == 0 {
+            for (row, src) in row_chunk.iter_mut().zip(fixed_chunk) {
+                write(src, row);
+                reported &= row.load.is_some();
+            }
+        } else {
+            let mut mask = word;
+            for (row, src) in row_chunk.iter_mut().zip(fixed_chunk) {
+                if mask & 1 == 0 {
+                    write(src, row);
+                }
+                mask >>= 1;
+                reported &= row.load.is_some();
+            }
+        }
+    }
+    reported
+}
+
 /// [`run_drawn`] for a host that keeps the fixed half of its rows and
 /// writes a row's record when the decision asks about the row: the picker
 /// draws over `fixed`, the rows as they stand with no live value, and the
@@ -6622,6 +6711,7 @@ fn run_drawn_written<const AGAIN: bool>(
             *row = unwritten(fixed);
         }
         buf.reserve_empty(fixed.len());
+        buf.before_soft.clear();
     }
     let mut draw = Draw::new(facts.seed);
     let masked = tests.is_some_and(|tests| tests.masked(cx));
@@ -6636,20 +6726,88 @@ fn run_drawn_written<const AGAIN: bool>(
         draw = Draw::new(left.state);
         left.drew
     } else {
-        // The row a draw lands on, written at its place: the written
-        // record is the one the filters are asked about.
-        let mut ask = |fixed: &Candidate| {
-            let Some(row) = rows.get_mut(fixed.position as usize) else {
-                return false;
-            };
-            write(fixed, row);
-            let row = &*row;
-            match tests {
-                Some(tests) => tests.keeps(facts, row, cx) && !(masked && cx.masks(row.position)),
-                None => profile.filters.iter().all(|f| f.keep(facts, row, cx)),
+        let (bits, kept) = (&mut buf.before_soft, &mut buf.kept);
+        let picker = &*profile.picker;
+        let asked = tests.map(|tests| tests.asked(facts, cx));
+        match asked {
+            Some(asked) if asked == RowTests::none() && !masked && fixed.len() >= 2 => {
+                let rows_ref = &mut *rows;
+                let write_ref = &mut *write;
+                let mut ask = move |fixed: &Candidate| {
+                    let Some(row) = rows_ref.get_mut(fixed.position as usize) else {
+                        return false;
+                    };
+                    write_ref(fixed, row);
+                    true
+                };
+                picker.draw_first(facts, pool, fixed, &mut ask, kept, &mut draw)
             }
-        };
-        buf.draw_first(&*profile.picker, facts, pool, fixed, &mut ask, &mut draw)
+            Some(asked) if !masked && !asked.tests_tried() => {
+                let rows_ref = &mut *rows;
+                let write_ref = &mut *write;
+                let bits_ref = &mut *bits;
+                let mut marked = false;
+                let mut last_kept = u32::MAX;
+                let mut ask = move |fixed: &Candidate| {
+                    let pos = fixed.position;
+                    let Some(row) = rows_ref.get_mut(pos as usize) else {
+                        return false;
+                    };
+                    if marked {
+                        write_once_marked(bits_ref, fixed, row, write_ref);
+                    } else {
+                        write_ref(fixed, row);
+                    }
+                    if asked.keeps_row(row) {
+                        last_kept = pos;
+                        true
+                    } else {
+                        if !marked {
+                            marked = true;
+                            mark_first_refusal(bits_ref, rows_ref.len(), last_kept, pos);
+                        }
+                        false
+                    }
+                };
+                picker.draw_first(facts, pool, fixed, &mut ask, kept, &mut draw)
+            }
+            _ => {
+                let rows_ref = &mut *rows;
+                let write_ref = &mut *write;
+                let bits_ref = &mut *bits;
+                let mut marked = false;
+                let mut last_kept = u32::MAX;
+                let mut ask = move |fixed: &Candidate| {
+                    let pos = fixed.position;
+                    let Some(row) = rows_ref.get_mut(pos as usize) else {
+                        return false;
+                    };
+                    if marked {
+                        write_once_marked(bits_ref, fixed, row, write_ref);
+                    } else {
+                        write_ref(fixed, row);
+                    }
+                    let row = &*row;
+                    let ok = match asked {
+                        Some(tests) => {
+                            tests.keeps(facts, row, cx) && !(masked && cx.masks(row.position))
+                        }
+                        None => profile.filters.iter().all(|f| f.keep(facts, row, cx)),
+                    };
+                    if ok {
+                        last_kept = pos;
+                        true
+                    } else {
+                        if !marked {
+                            marked = true;
+                            mark_first_refusal(bits_ref, rows_ref.len(), last_kept, pos);
+                        }
+                        false
+                    }
+                };
+                picker.draw_first(facts, pool, fixed, &mut ask, kept, &mut draw)
+            }
+        }
     };
     // The host caps both lists at the profile's sample, as it does for a
     // draw over written rows: a debug build alone asserts it.
@@ -6677,9 +6835,17 @@ fn run_drawn_written<const AGAIN: bool>(
             Some(named) if profile.picker.joined_by_named() => {
                 // The rows named are few: each is written before the join
                 // asks about it, but a row the draw kept, which is written.
+                if !buf.before_soft.is_empty() || (AGAIN && named.asks_again()) {
+                    ensure_written_bits(&mut buf.before_soft, fixed.len());
+                    mark_kept_rows(&mut buf.before_soft, &buf.kept);
+                }
                 let holders = named.holders.iter().map(|holder| holder.row);
                 for place in holders.chain(named.warming.iter().copied()) {
-                    if buf.keeps(place) {
+                    if buf.before_soft.is_empty() {
+                        if buf.keeps(place) {
+                            continue;
+                        }
+                    } else if !mark_row_fresh(&mut buf.before_soft, place) {
                         continue;
                     }
                     let at = place as usize;
@@ -6739,6 +6905,8 @@ fn run_drawn_written<const AGAIN: bool>(
     // the stream where this draw left it.
     if AGAIN {
         if let Some(named) = &after.named {
+            let (bits, kept) = (&mut buf.before_soft, &buf.kept);
+            let len = fixed.len();
             // The filters' word on the holder at a place, its record
             // written first: asked behind a draw that kept nobody, under a
             // picker that the rows named join.
@@ -6747,13 +6915,16 @@ fn run_drawn_written<const AGAIN: bool>(
                 let (Some(fixed), Some(row)) = (fixed.get(at), rows.get_mut(at)) else {
                     return false;
                 };
-                write(fixed, row);
+                ensure_written_bits(bits, len);
+                if mark_row_fresh(bits, place) {
+                    write(fixed, row);
+                }
                 let row = &*row;
                 profile.filters.iter().all(|f| f.keep(facts, row, cx))
             };
             let joined = profile.picker.joined_by_named();
             let passes: Option<&mut dyn FnMut(u32) -> bool> = joined.then_some(&mut passes);
-            if let Some(again) = again_behind_draw(index, named, drew, &buf.kept, passes) {
+            if let Some(again) = again_behind_draw(index, named, drew, kept, passes) {
                 buf.leave(DrawOf::of(profile, facts, fixed), draw.state(), drew);
                 return again;
             }
@@ -6762,11 +6933,20 @@ fn run_drawn_written<const AGAIN: bool>(
     // The draw says nothing of the pool: the whole pass reads every row,
     // and the pool's facts say of the rows written what a host that wrote
     // them first says ([`PoolFacts::reported`]).
-    let mut reported = true;
-    for (row, fixed) in rows.iter_mut().zip(fixed) {
-        write(fixed, row);
-        reported &= row.load.is_some();
-    }
+    let reported = if buf.before_soft.is_empty() && buf.kept.is_empty() {
+        let mut reported = true;
+        for (row, fixed) in rows.iter_mut().zip(fixed) {
+            write(fixed, row);
+            reported &= row.load.is_some();
+        }
+        reported
+    } else {
+        ensure_written_bits(&mut buf.before_soft, fixed.len());
+        mark_kept_rows(&mut buf.before_soft, &buf.kept);
+        let reported = write_unmarked(&buf.before_soft, fixed, rows, write);
+        buf.before_soft.clear();
+        reported
+    };
     let pool = &PoolFacts { reported, ..*pool };
     let set = Set {
         candidates: rows,
