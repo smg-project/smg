@@ -1038,14 +1038,11 @@ fn write_f32(array: &ArrayViewD<'_, f32>, row: usize, dtype: EncoderDtype, out: 
     }
 }
 
-/// Floats written as `dtype`: their own bytes for `Float32`, rounded to
-/// nearest even for the half widths, the rounded and clamped value for
-/// `Uint8`. The dtype is matched once outside the loop, so the conversion
-/// inlines into it, except for a `BFloat16` run of
-/// [`BF16_WORDS_OUT_OF_LINE`] values or more, which goes to the out-of-line
-/// [`write_bf16_words`]. A processor that writes its floats straight into a
-/// wire calls this too, so a value's word is the one the two-pass write
-/// gives it.
+/// Floats written as `dtype`: raw bytes for `Float32`, nearest-even for half widths, rounded
+/// and clamped for `Uint8`. The dtype matches once outside the loop so the conversion inlines,
+/// except for `BFloat16` runs of [`BF16_WORDS_OUT_OF_LINE`] or more ([`write_bf16_words`]) and
+/// every `Float16` run, which goes to the cold [`write_f16_floats`]. Direct-to-wire processors
+/// call this too so every value matches the two-pass wire encoding.
 pub(crate) fn write_floats(dst: &mut [u8], src: &[f32], dtype: EncoderDtype) {
     debug_assert_eq!(dst.len(), src.len() * dtype.element_size());
     match dtype {
@@ -1054,8 +1051,31 @@ pub(crate) fn write_floats(dst: &mut [u8], src: &[f32], dtype: EncoderDtype) {
             write_words(dst, src, |v| f32_to_bf16_bits(v).to_le_bytes());
         }
         EncoderDtype::BFloat16 => write_bf16_words(dst, src),
-        EncoderDtype::Float16 => write_words(dst, src, |v| f32_to_f16_bits(v).to_le_bytes()),
+        EncoderDtype::Float16 => write_f16_floats(dst, src),
         EncoderDtype::Uint8 => write_words(dst, src, |v| [v.round().clamp(0.0, 255.0) as u8]),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static F16_SCALAR_TAIL_VALUES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Out-of-line cold `float16` float writer: owns the threshold, AVX2+F16C chunk
+/// dispatch, and scalar tail so callers keep their hot `f32`/`bf16` layout.
+#[cold]
+#[inline(never)]
+fn write_f16_floats(dst: &mut [u8], src: &[f32]) {
+    let done = if src.len() >= F16_WORDS_DISPATCH_MIN {
+        write_f16_words(dst, src)
+    } else {
+        0
+    };
+    let tail = &src[done..];
+    #[cfg(test)]
+    F16_SCALAR_TAIL_VALUES.with(|c| c.set(c.get() + tail.len()));
+    for (d, &v) in dst[done * 2..].as_chunks_mut::<2>().0.iter_mut().zip(tail) {
+        *d = f32_to_f16_bits(v).to_le_bytes();
     }
 }
 
@@ -1064,6 +1084,10 @@ pub(crate) fn write_floats(dst: &mut [u8], src: &[f32], dtype: EncoderDtype) {
 /// pointer; from here on the out-of-line function costs no more than the
 /// inline loop, by count.
 const BF16_WORDS_OUT_OF_LINE: usize = 32;
+
+/// Shortest `float16` run [`write_f16_floats`] sends through [`write_f16_words`]; every `float16`
+/// run is already out of line there, and shorter runs skip the dispatch call for its scalar loop.
+const F16_WORDS_DISPATCH_MIN: usize = 8;
 
 /// [`f32_to_bf16_bits`] of every float of `src`, in turn, as the two-byte
 /// words of `dst`. The rounding is integer steps on each value alone, which
@@ -1080,6 +1104,100 @@ fn write_bf16_words(dst: &mut [u8], src: &[f32]) {
     for (d, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
         *d = f32_to_bf16_bits(v).to_le_bytes();
     }
+}
+
+/// Writes whole 8-float chunks of the floats of `src` that fit in `dst` as `float16` bytes and
+/// returns how many it wrote, never more than `src.len().min(dst.len() / 2)`. Returns `0` when
+/// `avx2` and `f16c` are globally enabled so the caller's scalar loop runs safely.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "f16c"
+))]
+fn write_f16_words(_dst: &mut [u8], _src: &[f32]) -> usize {
+    0
+}
+
+/// Writes whole 8-float chunks of the floats of `src` that fit in `dst` as `float16` bytes and
+/// returns how many it wrote, never more than `src.len().min(dst.len() / 2)`. Uses F16C
+/// round-to-nearest-even (`_MM_FROUND_TO_NEAREST_INT`, ignoring MXCSR) and clears NaN payload
+/// bits so every `f32` bit pattern matches [`f32_to_f16_bits`]; returns `0` without F16C.
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(target_feature = "avx2", target_feature = "f16c"))
+))]
+#[multiversion::multiversion(targets("x86_64+avx2+f16c"))]
+fn write_f16_words(dst: &mut [u8], src: &[f32]) -> usize {
+    multiversion::target::match_target! {
+        "x86_64+avx2+f16c" => write_f16_words_f16c(dst, src),
+        _ => {
+            let _ = (dst, src);
+            0
+        }
+    }
+}
+
+/// Returns `0` off x86-64 so the caller's scalar loop converts `src` through [`f32_to_f16_bits`].
+#[cfg(not(target_arch = "x86_64"))]
+fn write_f16_words(_dst: &mut [u8], _src: &[f32]) -> usize {
+    0
+}
+
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    not(all(target_feature = "avx2", target_feature = "f16c"))
+))]
+thread_local! {
+    static F16C_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Vectorized `f32` to `float16` chunk writer matching [`f32_to_f16_bits`] on every `f32`.
+/// Clamps to `src.len().min(dst.len() / 2)` so the returned count never exceeds `dst`, and
+/// masks NaN payload bits `[8:0]` after `vcvtps2ph` so NaNs canonicalize to `sign | 0x7e00`.
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(target_feature = "avx2", target_feature = "f16c"))
+))]
+#[target_feature(enable = "avx2,f16c")]
+fn write_f16_words_f16c(dst: &mut [u8], src: &[f32]) -> usize {
+    #[cfg(test)]
+    F16C_CALLS.with(|c| c.set(c.get() + 1));
+    use core::arch::x86_64::{
+        __m256, _mm256_and_si256, _mm256_andnot_si256, _mm256_cmpgt_epi16, _mm256_cvtps_ph,
+        _mm256_set1_epi16, _mm256_set_m128i, _mm_and_si128, _mm_andnot_si128, _mm_cmpgt_epi16,
+        _mm_set1_epi16, _MM_FROUND_TO_NEAREST_INT,
+    };
+    let mask_abs_256 = _mm256_set1_epi16(0x7fff);
+    let inf_bits_256 = _mm256_set1_epi16(0x7c00);
+    let mask_payload_256 = _mm256_set1_epi16(0x01ff);
+    let usable = src.len().min(dst.len() / 2);
+    let src = &src[..usable];
+    let dst = &mut dst[..usable * 2];
+    let (chunks16, rest16) = src.as_chunks::<16>();
+    let (out16, out_rest16) = dst.as_chunks_mut::<32>();
+    for (chunk, slot) in chunks16.iter().zip(out16.iter_mut()) {
+        let [v0, v1]: [__m256; 2] = bytemuck::must_cast(*chunk);
+        let h0 = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(v0);
+        let h1 = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(v1);
+        let h = _mm256_set_m128i(h1, h0);
+        let is_nan = _mm256_cmpgt_epi16(_mm256_and_si256(h, mask_abs_256), inf_bits_256);
+        let h = _mm256_andnot_si256(_mm256_and_si256(is_nan, mask_payload_256), h);
+        *slot = bytemuck::must_cast(h);
+    }
+    let (chunks8, _rest) = rest16.as_chunks::<8>();
+    let (out8, _out_rest) = out_rest16.as_chunks_mut::<16>();
+    let mask_abs = _mm_set1_epi16(0x7fff);
+    let inf_bits = _mm_set1_epi16(0x7c00);
+    let mask_payload = _mm_set1_epi16(0x01ff);
+    for (chunk, slot) in chunks8.iter().zip(out8.iter_mut()) {
+        let v: __m256 = bytemuck::must_cast(*chunk);
+        let h = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(v);
+        let is_nan = _mm_cmpgt_epi16(_mm_and_si128(h, mask_abs), inf_bits);
+        let h = _mm_andnot_si128(_mm_and_si128(is_nan, mask_payload), h);
+        *slot = bytemuck::must_cast(h);
+    }
+    chunks16.len() * 16 + chunks8.len() * 8
 }
 
 /// `word` of every float of `src`, in turn, as the `N`-byte words of `dst`.
@@ -1809,6 +1927,242 @@ mod tests {
                     "{start}+{len}"
                 );
             }
+        }
+    }
+
+    /// Pin `write_floats` on `Float16` against `f32_to_f16_bits` across zeros, subnormals,
+    /// ties-to-even, overflows, infinities, NaN payloads, seeded floats, and every chunk length.
+    #[test]
+    fn floats_on_the_float16_wire_take_the_word_of_each_value_alone() {
+        let mut values = Vec::new();
+        for sign in [0_u32, 1 << 31] {
+            // Zeros, subnormal boundaries (2^-25, 2^-24, 3*2^-25), max half, overflow, infs, NaNs.
+            for bits in [
+                0x0000_0000_u32,
+                0x32ff_ffff,
+                0x3300_0000,
+                0x3300_0001,
+                0x3340_0000,
+                0x3380_0000,
+                0x33c0_0000,
+                0x387f_efff,
+                0x387f_f000,
+                0x3880_0000,
+                0x477f_e000,
+                0x477f_efff,
+                0x477f_f000,
+                0x4780_0000,
+                0x7f80_0000,
+                0x7f80_0001,
+                0x7f80_2000,
+                0x7fbf_ffff,
+                0x7fc0_0000,
+                0x7fc0_2000,
+                0x7fff_ffff,
+            ] {
+                values.push(f32::from_bits(sign | bits));
+            }
+            for exponent in 0_u32..=255 {
+                for mantissa in [
+                    0_u32, 1, 0x0fff, 0x1000, 0x1001, 0x1fff, 0x2000, 0x2fff, 0x3000, 0x3001,
+                    0x40_0000, 0x7f_dfff, 0x7f_e000, 0x7f_ffff,
+                ] {
+                    values.push(f32::from_bits(sign | exponent << 23 | mantissa));
+                }
+            }
+        }
+        let mut state = 0x9e37_79b9_u32;
+        values.extend((0..20_000).map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            f32::from_bits(state)
+        }));
+        let expected: Vec<u8> = values
+            .iter()
+            .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
+            .collect();
+        let mut wire = vec![0xA5_u8; 2 * values.len()];
+        write_floats(&mut wire, &values, EncoderDtype::Float16);
+        assert_eq!(wire, expected, "the whole run");
+        const {
+            assert!(
+                F16_WORDS_DISPATCH_MIN >= 8,
+                "runs below 8 skip F16C dispatch and take write_f16_floats' scalar loop"
+            );
+        };
+        let max_len = 2 * F16_WORDS_DISPATCH_MIN + 25;
+        for start in (0..values.len() - max_len).step_by(61) {
+            for len in 0..=max_len {
+                let src = &values[start..start + len];
+                let mut wire = vec![0xA5_u8; 2 * len];
+                write_floats(&mut wire, src, EncoderDtype::Float16);
+                assert_eq!(
+                    wire,
+                    expected[2 * start..2 * (start + len)],
+                    "{start}+{len}"
+                );
+            }
+        }
+        // Distinct values at every position across chunk and tail boundaries into
+        // dirty `0xA5` destinations, pinning both `write_f16_words`'s returned
+        // count and the exact scalar tail length.
+        let distinct: Vec<f32> = (0..40usize)
+            .map(|i| (i as f32) * 0.375 - 6.125 + (i as f32) * 0.001953125)
+            .collect();
+        let distinct_want: Vec<u8> = distinct
+            .iter()
+            .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
+            .collect();
+        let has_f16c = f16c_kernel_runs();
+        for len in [7usize, 8, 9, 15, 16, 17, 24, 31, 32, 33] {
+            let src = &distinct[..len];
+            let mut raw = vec![0xA5_u8; 2 * len];
+            let done = write_f16_words(&mut raw, src);
+            let want_done = if has_f16c { (len / 8) * 8 } else { 0 };
+            assert_eq!(done, want_done, "write_f16_words count at len={len}");
+            assert_eq!(
+                &raw[..done * 2],
+                &distinct_want[..done * 2],
+                "write_f16_words prefix bytes at len={len}"
+            );
+            assert!(
+                raw[done * 2..].iter().all(|&b| b == 0xA5),
+                "write_f16_words must not touch tail past done={done} at len={len}"
+            );
+
+            let tail_before = F16_SCALAR_TAIL_VALUES.with(std::cell::Cell::get);
+            let mut wire = vec![0xA5_u8; 2 * len];
+            write_floats(&mut wire, src, EncoderDtype::Float16);
+            let tail_used = F16_SCALAR_TAIL_VALUES.with(std::cell::Cell::get) - tail_before;
+            assert_eq!(
+                wire,
+                distinct_want[..2 * len],
+                "write_floats distinct len={len}"
+            );
+            let want_tail = if has_f16c && len >= 8 { len % 8 } else { len };
+            assert_eq!(tail_used, want_tail, "scalar tail count at len={len}");
+        }
+        // Zero-row and zero-column tensors stay empty into a dirty destination.
+        for shape in [vec![1, 3, 0, 16], vec![1, 3, 16, 0], vec![0, 3, 16, 16]] {
+            let input = EncoderInput::F32(ArrayD::zeros(IxDyn(&shape)));
+            assert!(input.write_as(EncoderDtype::Float16).is_empty());
+        }
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
+        if has_f16c {
+            for (len, want_calls) in [(7usize, 0usize), (8, 1), (9, 1)] {
+                let before = F16C_CALLS.with(std::cell::Cell::get);
+                let mut buf = vec![0xA5_u8; 2 * len];
+                write_floats(&mut buf, &distinct[..len], EncoderDtype::Float16);
+                assert_eq!(
+                    F16C_CALLS.with(std::cell::Cell::get) - before,
+                    want_calls,
+                    "F16C dispatch cutoff at len={len}"
+                );
+            }
+        }
+    }
+
+    fn f16c_kernel_runs() -> bool {
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
+        {
+            std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("f16c")
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        )))]
+        {
+            false
+        }
+    }
+
+    /// Padded and short destinations write every counted value and leave bytes past them untouched.
+    #[test]
+    fn a_padded_or_short_destination_takes_the_words_that_fit_and_nothing_past_them() {
+        let src: Vec<f32> = (0..33usize)
+            .map(|i| (i as f32) * 0.625 - 7.5 + (i as f32) * 0.00390625)
+            .collect();
+        let want: Vec<u8> = src
+            .iter()
+            .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
+            .collect();
+        let has_f16c = f16c_kernel_runs();
+        // Padded `dst`: 24 values into 64 bytes (and other padded lengths) must write the 8-wide
+        // tail as well as 16-wide chunks and leave every padding byte untouched.
+        for (src_len, dst_len) in [
+            (8usize, 32usize),
+            (16, 48),
+            (24, 50),
+            (24, 64),
+            (25, 64),
+            (33, 96),
+        ] {
+            let case = format!("padded src={src_len} dst={dst_len}");
+            let mut dst = vec![0xA5_u8; dst_len];
+            let done = write_f16_words(&mut dst, &src[..src_len]);
+            let want_done = if has_f16c { (src_len / 8) * 8 } else { 0 };
+            assert_eq!(done, want_done, "{case}: write_f16_words count");
+            assert_eq!(
+                &dst[..done * 2],
+                &want[..done * 2],
+                "{case}: write_f16_words bytes up to done"
+            );
+            assert!(
+                dst[done * 2..].iter().all(|&b| b == 0xA5),
+                "{case}: write_f16_words untouched past done"
+            );
+
+            let mut full = vec![0xA5_u8; dst_len];
+            write_f16_floats(&mut full, &src[..src_len]);
+            assert_eq!(
+                &full[..src_len * 2],
+                &want[..src_len * 2],
+                "{case}: write_f16_floats bytes up to src_len"
+            );
+            assert!(
+                full[src_len * 2..].iter().all(|&b| b == 0xA5),
+                "{case}: write_f16_floats untouched past src_len"
+            );
+        }
+        // Short `dst`: never over-report written count or panic; bytes past `done * 2` stay 0xA5.
+        for dst_len in [0usize, 1, 14, 15, 16, 17, 20, 31, 32, 33, 47] {
+            let src_len = 24usize;
+            let usable = src_len.min(dst_len / 2);
+            let case = format!("short src={src_len} dst={dst_len}");
+            let mut dst = vec![0xA5_u8; dst_len];
+            let done = write_f16_words(&mut dst, &src[..src_len]);
+            let want_done = if has_f16c { (usable / 8) * 8 } else { 0 };
+            assert_eq!(done, want_done, "{case}: write_f16_words count");
+            assert!(done * 2 <= dst_len, "{case}: done within dst_len");
+            assert_eq!(
+                &dst[..done * 2],
+                &want[..done * 2],
+                "{case}: write_f16_words bytes up to done"
+            );
+            assert!(
+                dst[done * 2..].iter().all(|&b| b == 0xA5),
+                "{case}: write_f16_words untouched past done"
+            );
+
+            let mut full = vec![0xA5_u8; dst_len];
+            write_f16_floats(&mut full, &src[..src_len]);
+            assert_eq!(
+                &full[..usable * 2],
+                &want[..usable * 2],
+                "{case}: write_f16_floats bytes up to usable"
+            );
+            assert!(
+                full[usable * 2..].iter().all(|&b| b == 0xA5),
+                "{case}: write_f16_floats untouched past usable"
+            );
         }
     }
 
