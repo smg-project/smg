@@ -46,7 +46,7 @@ pub struct SelectWorkerRequest<'a> {
     pub model_id: &'a str,
 
     /// Caller's HTTP headers — used to extract the auth token for
-    /// upstream `/v1/models` refresh on cache miss.
+    /// upstream `/v1/models` refresh on cache miss when `router` is set.
     pub headers: Option<&'a HeaderMap>,
 
     /// The router selecting, so only workers it takes are candidates: a

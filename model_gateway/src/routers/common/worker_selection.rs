@@ -196,7 +196,7 @@ impl<'a> WorkerSelector<'a> {
             "No worker found, refreshing external worker models"
         );
 
-        let auth = extract_auth_header(req.headers, None);
+        let auth = extract_auth_header(req.router.as_ref().and(req.headers), None);
         let external_workers = self.external_model_workers(req.router.as_ref());
         self.refresh_external_models(&external_workers, auth.as_ref())
             .await;
@@ -1243,5 +1243,330 @@ mod tests {
             "Failed to parse models response from http://127.0.0.1:{port}/v1/models: "
         )));
         assert!(!logs.contain("s3cret"));
+    }
+
+    fn recorded_credentials(headers: &http::HeaderMap) -> Vec<String> {
+        ["authorization", "x-api-key", "x-goog-api-key"]
+            .into_iter()
+            .filter_map(|name| {
+                headers
+                    .get(name)
+                    .and_then(|value| value.to_str().ok())
+                    .map(|value| format!("{name}={value}"))
+            })
+            .collect()
+    }
+
+    fn external_spec_worker(
+        url: &str,
+        provider: &str,
+        model: &str,
+        api_key: Option<&str>,
+    ) -> Arc<dyn Worker> {
+        let spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+            "url": url,
+            "runtime_type": "external",
+            "provider": provider,
+            "models": [{"id": model}],
+            "api_key": api_key,
+        }))
+        .expect("worker spec");
+        Arc::new(
+            BasicWorkerBuilder::from_spec(spec)
+                .health_config(no_health_check())
+                .build(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_miss_without_router_scope_never_forwards_caller_credentials_to_external_workers() {
+        use std::sync::Mutex;
+
+        use axum::{
+            http::{header::AUTHORIZATION, HeaderMap, StatusCode},
+            routing::get,
+            Json, Router,
+        };
+
+        let openai_seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let anthropic_seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let gemini_seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let record = |seen: Arc<Mutex<Vec<Vec<String>>>>| {
+            get(move |headers: HeaderMap| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    seen.lock()
+                        .expect("seen lock")
+                        .push(recorded_credentials(&headers));
+                    Json(serde_json::json!({"data": []}))
+                }
+            })
+        };
+        let app = Router::new()
+            .route("/openai/v1/models", record(Arc::clone(&openai_seen)))
+            .route("/anthropic/v1/models", record(Arc::clone(&anthropic_seen)))
+            .route(
+                "/googleapis.com/v1/models",
+                record(Arc::clone(&gemini_seen)),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "owned loopback stub aborted at test end"
+        )]
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        let registry = WorkerRegistry::new();
+        registry
+            .register(external_spec_worker(
+                &format!("http://{addr}/openai"),
+                "openai",
+                "gpt-4o",
+                None,
+            ))
+            .expect("register openai");
+        registry
+            .register(external_spec_worker(
+                &format!("http://{addr}/anthropic"),
+                "anthropic",
+                "claude-3",
+                Some("worker-anthropic-key"),
+            ))
+            .expect("register anthropic");
+        registry
+            .register(external_spec_worker(
+                &format!("http://{addr}/googleapis.com"),
+                "gemini",
+                "gemini-2",
+                None,
+            ))
+            .expect("register gemini");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer caller-secret"),
+        );
+        let err = WorkerSelector::new(&registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "missing-model",
+                headers: Some(&headers),
+                router: None,
+                ..Default::default()
+            })
+            .await
+            .expect_err("unknown model must miss");
+        server.abort();
+
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            *openai_seen.lock().expect("openai lock"),
+            vec![Vec::<String>::new()]
+        );
+        assert_eq!(
+            *anthropic_seen.lock().expect("anthropic lock"),
+            vec![vec!["x-api-key=worker-anthropic-key".to_owned()]]
+        );
+        assert_eq!(
+            *gemini_seen.lock().expect("gemini lock"),
+            vec![Vec::<String>::new()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scoped_miss_preserves_byok_passthrough_within_its_router_alone() {
+        use std::sync::Mutex;
+
+        use axum::{
+            http::{header::AUTHORIZATION, HeaderMap, StatusCode},
+            routing::get,
+            Json, Router,
+        };
+
+        let openai_seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let anthropic_seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let gemini_seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let app = Router::new()
+            .route(
+                "/openai/v1/models",
+                get({
+                    let seen = Arc::clone(&openai_seen);
+                    move |headers: HeaderMap| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            let creds = recorded_credentials(&headers);
+                            let authorized = creds
+                                .iter()
+                                .any(|c| c == "authorization=Bearer caller-openai-key");
+                            seen.lock().expect("openai lock").push(creds);
+                            if authorized {
+                                Ok(Json(
+                                    serde_json::json!({"data": [{"id": "byok-openai-model"}]}),
+                                ))
+                            } else {
+                                Err(StatusCode::UNAUTHORIZED)
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/anthropic/v1/models",
+                get({
+                    let seen = Arc::clone(&anthropic_seen);
+                    move |headers: HeaderMap| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            let creds = recorded_credentials(&headers);
+                            let authorized =
+                                creds.iter().any(|c| c == "x-api-key=caller-anthropic-key");
+                            seen.lock().expect("anthropic lock").push(creds);
+                            if authorized {
+                                Ok(Json(
+                                    serde_json::json!({"data": [{"id": "byok-claude-model"}]}),
+                                ))
+                            } else {
+                                Err(StatusCode::UNAUTHORIZED)
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/googleapis.com/v1/models",
+                get({
+                    let seen = Arc::clone(&gemini_seen);
+                    move |headers: HeaderMap| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            let creds = recorded_credentials(&headers);
+                            let authorized = creds
+                                .iter()
+                                .any(|c| c == "x-goog-api-key=caller-gemini-key");
+                            seen.lock().expect("gemini lock").push(creds);
+                            if authorized {
+                                Ok(Json(
+                                    serde_json::json!({"data": [{"id": "byok-gemini-model"}]}),
+                                ))
+                            } else {
+                                Err(StatusCode::UNAUTHORIZED)
+                            }
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "owned loopback stub aborted at test end"
+        )]
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        let registry = WorkerRegistry::new();
+        let openai_url = format!("http://{addr}/openai");
+        let anthropic_url = format!("http://{addr}/anthropic");
+        let gemini_url = format!("http://{addr}/googleapis.com");
+        registry
+            .register(external_spec_worker(
+                &openai_url,
+                "openai",
+                "declared-openai",
+                None,
+            ))
+            .expect("register openai");
+        registry
+            .register(external_spec_worker(
+                &anthropic_url,
+                "anthropic",
+                "declared-claude",
+                None,
+            ))
+            .expect("register anthropic");
+        registry
+            .register(external_spec_worker(
+                &gemini_url,
+                "gemini",
+                "declared-gemini",
+                None,
+            ))
+            .expect("register gemini");
+
+        let mut openai_headers = HeaderMap::new();
+        openai_headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer caller-openai-key"),
+        );
+        let picked_openai = WorkerSelector::new(&registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "byok-openai-model",
+                headers: Some(&openai_headers),
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await
+            .expect("OpenAI BYOK refresh discovers model");
+        assert_eq!(picked_openai.url(), openai_url);
+        assert_eq!(
+            *openai_seen.lock().expect("openai lock"),
+            vec![vec!["authorization=Bearer caller-openai-key".to_owned()]]
+        );
+        assert!(anthropic_seen.lock().expect("anthropic lock").is_empty());
+        assert!(gemini_seen.lock().expect("gemini lock").is_empty());
+
+        let mut anthropic_headers = HeaderMap::new();
+        anthropic_headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer caller-anthropic-key"),
+        );
+        let picked_anthropic = WorkerSelector::new(&registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "byok-claude-model",
+                headers: Some(&anthropic_headers),
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .expect("Anthropic BYOK refresh discovers model");
+        assert_eq!(picked_anthropic.url(), anthropic_url);
+        assert_eq!(
+            *anthropic_seen.lock().expect("anthropic lock"),
+            vec![vec!["x-api-key=caller-anthropic-key".to_owned()]]
+        );
+        assert_eq!(openai_seen.lock().expect("openai lock").len(), 1);
+        assert!(gemini_seen.lock().expect("gemini lock").is_empty());
+
+        let mut gemini_headers = HeaderMap::new();
+        gemini_headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer caller-gemini-key"),
+        );
+        let picked_gemini = WorkerSelector::new(&registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "byok-gemini-model",
+                headers: Some(&gemini_headers),
+                router: Some(known::GEMINI),
+                ..Default::default()
+            })
+            .await
+            .expect("Gemini BYOK refresh discovers model");
+        server.abort();
+
+        assert_eq!(picked_gemini.url(), gemini_url);
+        assert_eq!(
+            *gemini_seen.lock().expect("gemini lock"),
+            vec![vec!["x-goog-api-key=caller-gemini-key".to_owned()]]
+        );
+        assert_eq!(openai_seen.lock().expect("openai lock").len(), 1);
+        assert_eq!(anthropic_seen.lock().expect("anthropic lock").len(), 1);
     }
 }
