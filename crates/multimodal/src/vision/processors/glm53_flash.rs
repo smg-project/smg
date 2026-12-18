@@ -64,6 +64,9 @@ struct Patches {
 
 trait RgbSource {
     fn dimensions(&self) -> (u32, u32);
+    fn is_valid_rgb(&self) -> bool {
+        true
+    }
     fn rgb(&self) -> Result<Cow<'_, [u8]>, TransformError>;
 }
 
@@ -81,6 +84,10 @@ impl RgbSource for DynamicImage {
 impl RgbSource for RgbFrameRef<'_> {
     fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    fn is_valid_rgb(&self) -> bool {
+        validate_rgb(self.width as usize, self.height as usize, self.data.len()).is_ok()
     }
 
     fn rgb(&self) -> Result<Cow<'_, [u8]>, TransformError> {
@@ -438,6 +445,21 @@ impl Pixels {
     }
 }
 
+/// Whether `frames` may share one clip resize kernel: at least two frames,
+/// every frame matching the first's dimensions and valid RGB byte length.
+fn can_share_clip_kernels<F: RgbSource>(frames: &[F]) -> bool {
+    let Some(first) = frames.first() else {
+        return false;
+    };
+    if frames.len() <= 1 {
+        return false;
+    }
+    let size = first.dimensions();
+    frames
+        .iter()
+        .all(|frame| frame.dimensions() == size && frame.is_valid_rgb())
+}
+
 /// Shared bicubic kernels checked against both source and target sizes.
 struct ClipResize {
     kernels: ClipBicubic,
@@ -615,7 +637,7 @@ fn encode<const IS_VIDEO: bool, F: RgbSource>(
     }
     let norm = pixels.norm;
     let filter = pixels.filter;
-    let mut init_shared = IS_VIDEO && frames.len() > 1;
+    let mut init_shared = IS_VIDEO && can_share_clip_kernels(frames);
     let mut shared: Option<ClipResize> = None;
     let merged_patch = params.merge * params.patch;
     let splitter = RgbSplitter::detect();
