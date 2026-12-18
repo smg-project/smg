@@ -2573,9 +2573,11 @@ fn a_glm53_flash_malformed_video_frame_builds_no_resize_kernels() {
     let short = vec![17_u8; 64 * 64 * 3 - 3];
     let long = vec![17_u8; 64 * 64 * 3 + 3];
 
+    // 20,000 x 20,000 x 3 = 1.2e9 fits in 32-bit usize so both 32- and 64-bit hit
+    // InvalidShape while a premature kernel build would still exceed LARGE (256 KiB).
     let oversized = [RgbFrameRef {
-        width: 200_000,
-        height: 200_000,
+        width: 20_000,
+        height: 20_000,
         data: &[],
     }; 2];
     let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
