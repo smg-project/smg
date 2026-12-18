@@ -1,5 +1,9 @@
 shows: At equal queue cost, resident-work picks the worker with fewer resident tokens even though it has more requests in flight.
 
+not_under:
+  - file: not-under-least-requests.yaml
+    why: Least-requests sends every probe to a, which holds no request in flight.
+
 workers:
   - name: a
   - name: b
