@@ -4391,6 +4391,7 @@ impl TokenizerTrait for HuggingFaceTokenizer {
 
     fn rendered_tool_result_order(&self, turns: &[ToolTurn<'_>]) -> Option<Vec<usize>> {
         match self.renderer {
+            Renderer::DeepseekV32 => deepseek_v32::rendered_tool_result_order(turns),
             Renderer::DeepseekV4 | Renderer::DeepseekV41(_) => tool_results_in_call_order(turns),
             _ => None,
         }

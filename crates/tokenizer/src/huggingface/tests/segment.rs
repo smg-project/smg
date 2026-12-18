@@ -942,7 +942,8 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
     let marked = format!("x{}", marks::START);
     let v41 = v41_like(&ADDED);
     let v4 = v4_like(&ADDED);
-    let rows: [(&str, &HuggingFaceTokenizer, Vec<Value>); 9] = [
+    let v32 = v32_like(&ADDED);
+    let rows: [(&str, &HuggingFaceTokenizer, Vec<Value>); 13] = [
         (
             "a user message inside a run, an unknown id, two runs",
             &v41,
@@ -1044,6 +1045,53 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
                 result("c", note(2)),
                 result("a", note(3)),
                 result("b", note(4)),
+            ],
+        ),
+        (
+            "text results under V3.2",
+            &v32,
+            vec![
+                ask.clone(),
+                calls(&["a", "b", "c"]),
+                result("c", note(2)),
+                result("a", note(3)),
+                result("b", note(4)),
+            ],
+        ),
+        (
+            "repeated ids under V3.2",
+            &v32,
+            vec![
+                ask.clone(),
+                calls(&["a", "a", "b", "b", "c"]),
+                result("c", note(2)),
+                result("b", note(3)),
+                result("b", note(4)),
+                result("a", note(5)),
+                result("a", note(6)),
+            ],
+        ),
+        (
+            "ids compared without marks under V3.2",
+            &v32,
+            vec![
+                ask.clone(),
+                calls(&["x", &marked]),
+                result(&marked, note(2)),
+                result("x", note(3)),
+            ],
+        ),
+        (
+            "two runs with an already ordered run under V3.2",
+            &v32,
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                result("a", note(2)),
+                result("b", note(3)),
+                calls(&["c", "d"]),
+                result("d", note(5)),
+                result("c", note(6)),
             ],
         ),
     ];

@@ -5,7 +5,7 @@
 // checkpoint's file, and the copies agree with each other byte for byte
 // (see `render_tools_template`).
 
-use std::{collections::HashMap, fmt::Write as _};
+use std::{borrow::Cow, collections::HashMap, fmt::Write as _};
 
 use serde_json::Value;
 
@@ -25,7 +25,7 @@ use super::{
 };
 use crate::{
     chat_template::{ThinkingKeyName, ThinkingToggle},
-    traits::RendererCapabilities,
+    traits::{RendererCapabilities, ToolTurn},
 };
 
 /// Mode for thinking/reasoning rendering.
@@ -348,60 +348,53 @@ fn tool_result_position(
     })
 }
 
-fn tool_call_id(tc: &Value) -> Option<&str> {
+fn tool_call_id(tc: &Value) -> &str {
     tc.get("id")
         .and_then(Value::as_str)
         .or_else(|| tc.get("function")?.get("id")?.as_str())
-        .filter(|id| !id.is_empty())
+        .unwrap_or("")
 }
 
-// V3.2 emits `<result>` without call IDs, so each uniquely matched result
-// reserves its call's slot and remaining results fill free slots in arrival
-// order. This departs from `encoding_dsv32.py` (which uses request order);
-// `rendered_tool_result_order` is omitted because V3.2 is text-only.
-fn ordered_tool_run(run_start: usize, run_end: usize, messages: &[Value]) -> Option<Vec<usize>> {
-    let run_len = run_end - run_start;
-    if run_len <= 1 {
+// V3.2 emits `<result>` without call IDs, so each ID whose call and result
+// counts match reserves its call slots in arrival order, and remaining results
+// fill free slots in arrival order. This departs from `encoding_dsv32.py`
+// (which emits request order).
+fn order_tool_run<'a>(
+    call_ids: impl ExactSizeIterator<Item = Cow<'a, str>>,
+    result_ids: impl ExactSizeIterator<Item = Cow<'a, str>>,
+    run_start: usize,
+) -> Option<Vec<usize>> {
+    let (run_len, call_len) = (result_ids.len(), call_ids.len());
+    if run_len <= 1 || call_len == 0 {
         return None;
     }
-    let calls = messages
-        .get(run_start.checked_sub(1)?)
-        .filter(|m| text(m, "role") == "assistant")?
-        .get("tool_calls")?
-        .as_array()?;
-    let mut call_slot: HashMap<&str, Option<usize>> = HashMap::with_capacity(calls.len());
-    for (pos, tc) in calls.iter().enumerate() {
-        if let Some(id) = tool_call_id(tc) {
-            call_slot
-                .entry(id)
-                .and_modify(|s| *s = None)
-                .or_insert(Some(pos));
+    let mut groups: HashMap<Cow<'a, str>, (Vec<usize>, Vec<usize>)> =
+        HashMap::with_capacity(call_len);
+    for (pos, id) in call_ids.enumerate() {
+        if !id.is_empty() {
+            groups.entry(id).or_default().0.push(pos);
         }
     }
-    if !call_slot.values().any(Option::is_some) {
+    if groups.is_empty() {
         return None;
     }
-    // `None` = empty, `Some(usize::MAX)` = duplicate result ID for that call.
-    let mut slots: Vec<Option<usize>> = vec![None; calls.len()];
+    let mut matched = false;
+    for (offset, id) in result_ids.enumerate() {
+        if let Some((_, offsets)) = groups.get_mut(id.as_ref()) {
+            offsets.push(offset);
+            matched = true;
+        }
+    }
+    if !matched {
+        return None;
+    }
+    let mut slots: Vec<Option<usize>> = vec![None; call_len];
     let mut reserved = vec![false; run_len];
-    for (offset, msg) in messages[run_start..run_end].iter().enumerate() {
-        let Some(pos) = msg
-            .get("tool_call_id")
-            .and_then(Value::as_str)
-            .and_then(|id| call_slot.get(id).copied().flatten())
-        else {
-            continue;
-        };
-        match slots[pos] {
-            None => {
+    for (call_positions, result_offsets) in groups.into_values() {
+        if call_positions.len() == result_offsets.len() {
+            for (pos, offset) in call_positions.into_iter().zip(result_offsets) {
                 slots[pos] = Some(run_start + offset);
                 reserved[offset] = true;
-            }
-            Some(prev) => {
-                if prev != usize::MAX {
-                    reserved[prev - run_start] = false;
-                }
-                slots[pos] = Some(usize::MAX);
             }
         }
     }
@@ -410,10 +403,7 @@ fn ordered_tool_run(run_start: usize, run_end: usize, messages: &[Value]) -> Opt
         .map(|i| run_start + i);
     let mut order = Vec::with_capacity(run_len);
     for slot in slots {
-        if let Some(idx) = slot
-            .filter(|&i| i != usize::MAX)
-            .or_else(|| remaining.next())
-        {
+        if let Some(idx) = slot.or_else(|| remaining.next()) {
             order.push(idx);
         }
     }
@@ -423,6 +413,56 @@ fn ordered_tool_run(run_start: usize, run_end: usize, messages: &[Value]) -> Opt
         .enumerate()
         .any(|(i, &idx)| idx != run_start + i)
         .then_some(order)
+}
+
+fn ordered_tool_run(run_start: usize, run_end: usize, messages: &[Value]) -> Option<Vec<usize>> {
+    if run_end - run_start <= 1 {
+        return None;
+    }
+    let calls = messages
+        .get(run_start.checked_sub(1)?)
+        .filter(|m| text(m, "role") == "assistant")?
+        .get("tool_calls")?
+        .as_array()?;
+    order_tool_run(
+        calls.iter().map(|tc| Cow::Borrowed(tool_call_id(tc))),
+        messages[run_start..run_end]
+            .iter()
+            .map(|m| Cow::Borrowed(text(m, "tool_call_id"))),
+        run_start,
+    )
+}
+
+pub(crate) fn rendered_tool_result_order(turns: &[ToolTurn<'_>]) -> Option<Vec<usize>> {
+    let mut order: Option<Vec<usize>> = None;
+    let mut idx = 0;
+    while idx < turns.len() {
+        if !matches!(turns[idx], ToolTurn::Result(_)) {
+            idx += 1;
+            continue;
+        }
+        let run_end = idx
+            + turns[idx..]
+                .iter()
+                .take_while(|t| matches!(t, ToolTurn::Result(_)))
+                .count();
+        if let Some(ToolTurn::Calls(calls)) = idx.checked_sub(1).and_then(|p| turns.get(p)) {
+            let run_order = order_tool_run(
+                calls.iter().map(|&id| marks::strip(id)),
+                turns[idx..run_end].iter().map(|t| match t {
+                    ToolTurn::Result(id) => marks::strip(id),
+                    _ => Cow::Borrowed(""),
+                }),
+                idx,
+            );
+            if let Some(run_order) = run_order {
+                let perm = order.get_or_insert_with(|| (0..turns.len()).collect());
+                perm[idx..run_end].copy_from_slice(&run_order);
+            }
+        }
+        idx = run_end;
+    }
+    order
 }
 
 /// A tool message: the block's opener before its first result, the result
@@ -1313,6 +1353,94 @@ mod tests {
             encode_messages(&dup_result_id, ThinkingMode::Chat, &EncodeParams::default()).unwrap();
         assert!(
             out.contains("<result>a1</result>\n<result>rb</result>\n<result>a2</result>"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn repeated_call_ids_with_matching_counts_pair_in_arrival_order() {
+        let two_repeated_plus_unique = json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                tool_call(Some("a"), "f1", "{}"),
+                tool_call(Some("a"), "f2", "{}"),
+                tool_call(Some("b"), "f3", "{}"),
+                tool_call(Some("b"), "f4", "{}"),
+                tool_call(Some("c"), "f5", "{}"),
+            ]
+        });
+        let reversed_groups = [
+            user("two repeated ids"),
+            two_repeated_plus_unique,
+            tool_result(Some("c"), "rc"),
+            tool_result(Some("b"), "b1"),
+            tool_result(Some("b"), "b2"),
+            tool_result(Some("a"), "a1"),
+            tool_result(Some("a"), "a2"),
+        ];
+        let out = encode_messages(
+            &reversed_groups,
+            ThinkingMode::Chat,
+            &EncodeParams::default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains(
+                "<result>a1</result>\n<result>a2</result>\n<result>b1</result>\n<result>b2</result>\n<result>rc</result>"
+            ),
+            "{out}"
+        );
+
+        let only_repeated = [
+            user("only repeated ids"),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    tool_call(Some("a"), "f1", "{}"),
+                    tool_call(Some("a"), "f2", "{}"),
+                    tool_call(Some("b"), "f3", "{}"),
+                    tool_call(Some("b"), "f4", "{}"),
+                ]
+            }),
+            tool_result(Some("b"), "b1"),
+            tool_result(Some("b"), "b2"),
+            tool_result(Some("a"), "a1"),
+            tool_result(Some("a"), "a2"),
+        ];
+        let out =
+            encode_messages(&only_repeated, ThinkingMode::Chat, &EncodeParams::default()).unwrap();
+        assert!(
+            out.contains(
+                "<result>a1</result>\n<result>a2</result>\n<result>b1</result>\n<result>b2</result>"
+            ),
+            "{out}"
+        );
+
+        let interleaved = [
+            user("interleaved repeated ids"),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    tool_call(Some("a"), "f1", "{}"),
+                    tool_call(Some("b"), "f2", "{}"),
+                    tool_call(Some("a"), "f3", "{}"),
+                    tool_call(Some("b"), "f4", "{}"),
+                ]
+            }),
+            tool_result(Some("b"), "b1"),
+            tool_result(Some("a"), "a1"),
+            tool_result(Some("b"), "b2"),
+            tool_result(Some("a"), "a2"),
+        ];
+        let out =
+            encode_messages(&interleaved, ThinkingMode::Chat, &EncodeParams::default()).unwrap();
+        assert!(
+            out.contains(
+                "<result>a1</result>\n<result>b1</result>\n<result>a2</result>\n<result>b2</result>"
+            ),
             "{out}"
         );
     }
