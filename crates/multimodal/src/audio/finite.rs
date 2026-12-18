@@ -21,8 +21,17 @@ fn all_finite_f32_scalar(samples: &[f32]) -> bool {
     samples.iter().all(|sample| sample.is_finite())
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(all(test, target_arch = "x86_64"))]
+thread_local! {
+    static AVX2_SCANNED_SAMPLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(target_arch = "x86_64", any(test, target_feature = "avx2")))]
 fn all_finite_f32_compiled_avx2(samples: &[f32]) -> bool {
+    #[cfg(test)]
+    if samples.len() >= 8 {
+        AVX2_SCANNED_SAMPLES.with(|count| count.set(count.get() + samples.len()));
+    }
     const EXP_MASK: u32 = 0x7f80_0000;
     const EARLY_EXIT_BLOCK: usize = 4_096;
 
@@ -64,6 +73,8 @@ fn all_finite_f32_avx2(samples: &[f32]) -> bool {
     if samples.len() < 8 {
         return all_finite_f32_scalar(samples);
     }
+    #[cfg(test)]
+    AVX2_SCANNED_SAMPLES.with(|count| count.set(count.get() + samples.len()));
 
     const EXP_MASK_BITS: i32 = 0x7f80_0000_u32 as i32;
     const EARLY_EXIT_BLOCK: usize = 4_096;
@@ -101,28 +112,39 @@ fn all_finite_f32_avx2(samples: &[f32]) -> bool {
 mod tests {
     use super::*;
 
-    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-    #[multiversion::multiversion(targets("x86_64+avx2"))]
-    fn dispatches_to_avx2() -> bool {
-        multiversion::target::match_target! {
-            "x86_64+avx2" => true,
-            _ => false,
-        }
+    #[cfg(target_arch = "x86_64")]
+    fn assert_avx2_kernel_tracks_cpu_support() {
+        let samples = [
+            0.0_f32,
+            -0.0,
+            1.0,
+            -1.0,
+            f32::MIN_POSITIVE,
+            f32::MAX,
+            f32::MIN,
+            0.5,
+        ]
+        .repeat(4);
+        assert_eq!(samples.len(), 32);
+        let before = AVX2_SCANNED_SAMPLES.with(std::cell::Cell::get);
+        assert!(all_finite_f32(&samples));
+        let delta = AVX2_SCANNED_SAMPLES.with(std::cell::Cell::get) - before;
+        let want = if std::arch::is_x86_feature_detected!("avx2") {
+            samples.len()
+        } else {
+            0
+        };
+        assert_eq!(
+            delta, want,
+            "production all_finite_f32 must run the AVX2 kernel iff AVX2 is supported"
+        );
     }
 
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    fn dispatches_to_avx2() -> bool {
-        true
-    }
-
-    /// Confirms the AVX2 clone is selected on x86-64 hosts with AVX2.
+    /// Confirms production `all_finite_f32` enters the AVX2 kernel on AVX2 hosts.
     #[test]
     fn all_finite_f32_selects_avx2_when_supported() {
         #[cfg(target_arch = "x86_64")]
-        assert_eq!(
-            dispatches_to_avx2(),
-            std::arch::is_x86_feature_detected!("avx2")
-        );
+        assert_avx2_kernel_tracks_cpu_support();
         assert!(all_finite_f32(&[
             0.0,
             -0.0,
@@ -135,15 +157,41 @@ mod tests {
         ]));
     }
 
+    /// Runs the static-AVX2 kernel in every x86-64 test build, not only `+avx2` ones.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn compiled_avx2_kernel_matches_is_finite() {
+        let bad_values = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::from_bits(0xff80_0001),
+        ];
+        for len in 0..=70_usize {
+            let mut buf = vec![1.0_f32; len];
+            assert!(all_finite_f32_compiled_avx2(&buf), "len={len}");
+            for idx in 0..len {
+                for bad in bad_values {
+                    buf[idx] = bad;
+                    assert!(!all_finite_f32_compiled_avx2(&buf), "len={len} idx={idx}");
+                }
+                buf[idx] = 1.0;
+            }
+        }
+        for len in [4_095_usize, 4_096, 4_097] {
+            let mut buf = vec![f32::MAX; len];
+            assert!(all_finite_f32_compiled_avx2(&buf), "block len={len}");
+            buf[len - 1] = f32::from_bits(0x7f80_0001);
+            assert!(!all_finite_f32_compiled_avx2(&buf), "block tail len={len}");
+        }
+    }
+
     /// Pins agreement with `f32::is_finite` across lengths 0..=70 and block edges,
     /// placing every non-finite kind at every lane and tail position.
     #[test]
     fn all_finite_f32_matches_is_finite_across_positions_and_tails() {
         #[cfg(target_arch = "x86_64")]
-        assert_eq!(
-            dispatches_to_avx2(),
-            std::arch::is_x86_feature_detected!("avx2")
-        );
+        assert_avx2_kernel_tracks_cpu_support();
 
         // Finite values exercising subnormals, negative zero, extremes, and every
         // single exponent bit cleared from 0x7f80_0000 (killing 7-bit mask mutants).
@@ -244,10 +292,7 @@ mod tests {
     #[ignore = "exhaustive 2^32 sweep (~1s in --release)"]
     fn all_finite_f32_matches_is_finite_for_all_2_to_32_patterns() {
         #[cfg(target_arch = "x86_64")]
-        assert_eq!(
-            dispatches_to_avx2(),
-            std::arch::is_x86_feature_detected!("avx2")
-        );
+        assert_avx2_kernel_tracks_cpu_support();
 
         const CHUNK: usize = 4_096;
         let mut buf = [0.0_f32; CHUNK];
