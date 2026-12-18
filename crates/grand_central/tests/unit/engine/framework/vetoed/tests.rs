@@ -18,6 +18,7 @@ use crate::{
             PairTable, Picker, Plan, Profile, Scorer, Scratch, TieBand, WeightedScorer, DRAW_FROM,
             PARTNERED, WRITTEN_ROWS,
         },
+        masks::take_cursor_steps,
         sticky_sessions::{SessionRule, SessionVerdict},
         view::{
             AffinityFacts, AffinityHolder, AffinityRows, Candidate, Constraints, Engines, Health,
@@ -1173,4 +1174,49 @@ fn doubted_over(position: u32, in_flight: u32) -> Candidate {
     let mut worker = over(position, in_flight);
     worker.health.stalled = true;
     worker
+}
+
+#[test]
+fn mask_doubts_single_liftable_veto_among_many_holds_avoids_linear_places_scan() {
+    let n = 4096;
+    let mut candidates: Vec<Candidate> = (0..n as u32).map(|i| free(i, 0)).collect();
+    for c in &mut candidates[511..4095] {
+        c.health.healthy = false;
+    }
+    let places: Vec<u32> = (0..n as u32).collect();
+    let held: Vec<u32> = (0..511).collect();
+    let stalled: Vec<u32> = (0..511).chain(std::iter::once(4095)).collect();
+    let cx = Constraints {
+        places: Some(&places),
+        stalled: &stalled,
+        held: &held,
+        ..Constraints::default()
+    };
+
+    let _ = take_cursor_steps();
+    assert!(super::mask_doubts(&candidates, &cx));
+    let steps = take_cursor_steps();
+    assert!(
+        steps <= 1_100,
+        "mask_doubts must seek places logarithmically for one liftable veto among many holds (took {steps} steps)"
+    );
+
+    let engine = engine_of("least_load", false);
+    let pool_facts = PoolFacts {
+        pool_size: candidates.len() as u32,
+        ..PoolFacts::default()
+    };
+    let mut scratch = Scratch::new();
+    let decision = engine.decide(
+        &RequestFacts::default(),
+        &pool_facts,
+        &candidates,
+        &cx,
+        &mut scratch,
+    );
+    let pick = decision.pick().expect("liftable veto at 4095 steers");
+    assert_eq!(
+        pick.targets.first().expect("a target").id,
+        candidates[4095].id
+    );
 }

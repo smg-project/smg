@@ -24,11 +24,30 @@ fn pool(n: usize) -> Vec<Candidate> {
 
 #[test]
 fn ascending_mask_matches_binary_search() {
-    let stalled = vec![0, 5, 63, 64, 200, 511];
+    let empty: [u32; 0] = [];
+    let mut empty_mask = AscendingMask::new(&empty);
+    assert!(!empty_mask.contains(0));
+
+    let single = [7u32];
+    let mut single_mask = AscendingMask::new(&single);
+    for p in [0, 6, 7, 7, 8] {
+        assert_eq!(single_mask.contains(p), p == 7, "single at {p}");
+    }
+
+    let stalled = vec![0, 5, 5, 63, 64, 200, 511];
     let mut by_slice = AscendingMask::new(&stalled);
     for p in [0, 0, 1, 5, 5, 62, 63, 64, 100, 200, 510, 511, 512] {
         let expected = stalled.binary_search(&p).is_ok();
         assert_eq!(by_slice.contains(p), expected, "slice at {p}");
+    }
+
+    let dense: Vec<u32> = (0..1024).filter(|&i| i % 5 != 2).collect();
+    for stride in [1usize, 2, 3, 4, 5, 7, 16, 64] {
+        let mut cursor = AscendingMask::new(&dense);
+        for p in (0u32..1030).step_by(stride) {
+            let expected = dense.binary_search(&p).is_ok();
+            assert_eq!(cursor.contains(p), expected, "stride {stride} at {p}");
+        }
     }
 }
 
@@ -172,47 +191,6 @@ fn sparse_selections_skip_linear_cursor_scan() {
 }
 
 #[test]
-fn mask_doubts_single_liftable_veto_among_many_holds_avoids_linear_places_scan() {
-    let n = 4096;
-    let mut candidates = pool(n);
-    for c in &mut candidates[511..4095] {
-        c.health.healthy = false;
-    }
-    let places: Vec<u32> = (0..n as u32).collect();
-    let held: Vec<u32> = (0..511).collect();
-    let stalled: Vec<u32> = (0..511).chain(std::iter::once(4095)).collect();
-    let facts = RequestFacts::default();
-    let cx = Constraints {
-        places: Some(&places),
-        stalled: &stalled,
-        held: &held,
-        ..Constraints::default()
-    };
-    let spec = PolicySpec::preset("least_load").expect("preset validates");
-    let applied = AppliedSpec::validate(&spec).expect("spec validates");
-    let pool_facts = PoolFacts {
-        pool_size: candidates.len() as u32,
-        ..PoolFacts::default()
-    };
-    let mut scratch = Scratch::new();
-
-    let _ = take_cursor_steps();
-    let decision = applied
-        .engine()
-        .decide(&facts, &pool_facts, &candidates, &cx, &mut scratch);
-    let steps = take_cursor_steps();
-    let pick = decision.pick().expect("liftable veto at 4095 steers");
-    assert_eq!(
-        pick.targets.first().expect("a target").id,
-        candidates[4095].id
-    );
-    assert!(
-        steps < 9_500,
-        "mask_doubts must not linearly scan 4096 places for one liftable veto (took {steps} steps)"
-    );
-}
-
-#[test]
 fn short_circuited_held_pass_avoids_linear_stalled_scan() {
     let n = 8192;
     let mut candidates = pool(n);
@@ -251,10 +229,11 @@ fn short_circuited_held_pass_avoids_linear_stalled_scan() {
 #[test]
 fn short_circuited_all_vetoed_own_check_avoids_linear_held_scan() {
     let n = 4096;
-    let mut candidates = pool(n);
-    for c in &mut candidates {
+    let mut control_candidates = pool(n);
+    for c in &mut control_candidates {
         c.health.healthy = false;
     }
+    let mut candidates = control_candidates.clone();
     candidates[4094].health.healthy = true;
     candidates[4094].health.stalled = true;
     let stalled: Vec<u32> = (0..4095).collect();
@@ -273,14 +252,71 @@ fn short_circuited_all_vetoed_own_check_avoids_linear_held_scan() {
     let mut scratch = Scratch::new();
 
     let _ = take_cursor_steps();
+    let control =
+        applied
+            .engine()
+            .decide(&facts, &pool_facts, &control_candidates, &cx, &mut scratch);
+    let control_steps = take_cursor_steps();
+    assert!(control.pick().is_none());
+
+    let _ = take_cursor_steps();
     let decision = applied
         .engine()
         .decide(&facts, &pool_facts, &candidates, &cx, &mut scratch);
     let steps = take_cursor_steps();
     assert!(decision.pick().is_none());
+    let own_steps = steps.saturating_sub(control_steps);
     assert!(
-        steps < 9_000,
-        "all-vetoed own() check must not scan 4095 held entries linearly (took {steps} steps)"
+        steps > control_steps && own_steps <= 32,
+        "all-vetoed own() check must seek held logarithmically (delta {own_steps} steps: {steps} vs control {control_steps})"
+    );
+}
+
+#[test]
+fn strided_held_pass_avoids_suffix_binary_search_per_row() {
+    let n = 4097;
+    let candidates = pool(n);
+    let stalled: Vec<u32> = (0..4096).collect();
+    let places: Vec<u32> = (0..n as u32).step_by(4).collect();
+    let facts = RequestFacts::default();
+    let cx = Constraints {
+        places: Some(&places),
+        stalled: &stalled,
+        ..Constraints::default()
+    };
+    let spec = PolicySpec::preset("least_load").expect("preset validates");
+    let applied = AppliedSpec::validate(&spec).expect("spec validates");
+    let pool_facts = PoolFacts {
+        pool_size: candidates.len() as u32,
+        ..PoolFacts::default()
+    };
+    let mut scratch = Scratch::new();
+
+    let _ = take_cursor_steps();
+    let decision = applied
+        .engine()
+        .decide(&facts, &pool_facts, &candidates, &cx, &mut scratch);
+    let steps = take_cursor_steps();
+    let pick = decision.pick().expect("row 4096 is unmasked");
+    assert_eq!(
+        pick.targets.first().expect("a target").id,
+        candidates[4096].id
+    );
+    assert!(
+        steps <= 5_000,
+        "stride-4 held pass must stay linear rather than binary-searching the full suffix per row (took {steps} steps)"
+    );
+
+    // Also verify stride-5 queries that miss the exact gallop probe stay O(n).
+    let mut mask = AscendingMask::new(&stalled);
+    let _ = take_cursor_steps();
+    for p in (0..4097u32).step_by(5) {
+        assert_eq!(mask.contains(p), p < 4096);
+    }
+    let stride5_steps = take_cursor_steps();
+    assert!(
+        stride5_steps <= 7_000,
+        "stride-5 cursor walk must stay linear (took {stride5_steps} steps)"
     );
 }
 
@@ -293,7 +329,17 @@ fn ascending_mask_long_jump_uses_logarithmic_steps() {
     let steps = take_cursor_steps();
     assert!(
         steps <= 32,
-        "long jump in AscendingMask should re-seek by binary search (took {steps} steps)"
+        "long jump in AscendingMask should re-seek logarithmically (took {steps} steps)"
     );
     assert!(!mask.contains(4095));
+
+    // Also test a long jump that does not land on the final gallop probe.
+    let mut mask = AscendingMask::new(&stalled);
+    let _ = take_cursor_steps();
+    assert!(mask.contains(3000));
+    let steps = take_cursor_steps();
+    assert!(
+        steps <= 32,
+        "interior long jump in AscendingMask should stay logarithmic (took {steps} steps)"
+    );
 }

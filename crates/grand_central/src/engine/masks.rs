@@ -1,5 +1,7 @@
 //! Ascending position cursors for standing-veto full passes.
 
+use std::cmp::Ordering;
+
 #[cfg(test)]
 thread_local! {
     static CURSOR_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -10,11 +12,8 @@ pub(crate) fn take_cursor_steps() -> usize {
     CURSOR_STEPS.with(|c| c.replace(0))
 }
 
-/// Additional linear probes inside [`AscendingMask::seek`] before binary search.
-const SEEK_LINEAR_LIMIT: usize = 2;
-
 /// Cursor over a sorted, ascending slice of row positions: amortized O(1) per
-/// step across a dense pass and O(log n) on a long jump.
+/// step across a dense pass and O(log gap) per jump via exponential bracketing.
 ///
 /// Callers must pass positions in non-decreasing order; querying a position
 /// behind an earlier one silently answers `false` in release builds and panics
@@ -72,23 +71,45 @@ impl<'a> AscendingMask<'a> {
     #[cold]
     #[inline(never)]
     fn seek(&mut self, position: u32) -> bool {
-        for _ in 0..SEEK_LINEAR_LIMIT {
-            let Some((&head, tail)) = self.sorted.split_first() else {
+        let len = self.sorted.len();
+        if len == 0 {
+            return false;
+        }
+        // Exponentially bracket the target so binary search runs over O(gap)
+        // entries instead of the entire remaining suffix on strided passes.
+        let mut lo = 0usize;
+        let mut step = 1usize;
+        let hi = loop {
+            let probe = lo.saturating_add(step - 1).min(len - 1);
+            #[cfg(test)]
+            CURSOR_STEPS.with(|c| c.set(c.get() + 1));
+            let Some(&value) = self.sorted.get(probe) else {
+                self.sorted = &[];
                 return false;
             };
-            #[cfg(test)]
-            CURSOR_STEPS.with(|c| c.set(c.get() + 1));
-            if head < position {
-                self.sorted = tail;
-            } else {
-                return head == position;
+            match value.cmp(&position) {
+                Ordering::Less => {
+                    lo = probe + 1;
+                    if lo == len {
+                        self.sorted = &[];
+                        return false;
+                    }
+                    step = step.saturating_mul(2);
+                }
+                Ordering::Equal => {
+                    self.sorted = self.sorted.get(probe..).unwrap_or_default();
+                    return true;
+                }
+                Ordering::Greater => break probe,
             }
-        }
-        let at = self.sorted.partition_point(|&p| {
-            #[cfg(test)]
-            CURSOR_STEPS.with(|c| c.set(c.get() + 1));
-            p < position
-        });
+        };
+        let window = self.sorted.get(lo..hi).unwrap_or_default();
+        let at = lo
+            + window.partition_point(|&p| {
+                #[cfg(test)]
+                CURSOR_STEPS.with(|c| c.set(c.get() + 1));
+                p < position
+            });
         self.sorted = self.sorted.get(at..).unwrap_or_default();
         self.sorted.first() == Some(&position)
     }
