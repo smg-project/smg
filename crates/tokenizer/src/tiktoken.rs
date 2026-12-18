@@ -5005,4 +5005,54 @@ mod tests {
         assert_eq!(owned.text, borrowed.text);
         assert!(owned.text.starts_with("k0=0;k1=1;") && owned.text.ends_with("k63=63;"));
     }
+
+    /// A tekken-loaded tokenizer with Kimi K2.5 architecture marks its template, keeps marking
+    /// across `set_chat_template`, and triggers `TemplateInputs::messages_rewritten` on marks.
+    #[test]
+    fn tekken_kimi_k25_marks_template_and_rewrites_marked_messages() {
+        let dir = tekken::testing::dir_with(&tekken::testing::minimal());
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"architectures": ["KimiK25ForConditionalGeneration"]}"#,
+        )
+        .unwrap();
+        let tpl = "{% for m in messages %}<s>{{ m.role }}:{{ m.content }}</s>{% endfor %}";
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            serde_json::json!({ "chat_template": tpl }).to_string(),
+        )
+        .unwrap();
+        let mut tok = TiktokenTokenizer::from_tekken_file(&dir.path().join("tekken.json")).unwrap();
+        assert!(matches!(tok.renderer, Renderer::KimiK25Tools));
+        assert!(tok.chat_template.marked());
+        assert!(tok.special_tokens_marked.is_some());
+
+        let dirty = vec![serde_json::json!({"role": "user", "content": "a\u{FDD0}b"})];
+        let marked = tok
+            .special_tokens_marked
+            .as_ref()
+            .filter(|_| tok.chat_template.marked());
+        assert!(marked.is_some());
+        let (_, inputs) = marks::TemplateInputs::new(
+            Cow::Owned(dirty.clone()),
+            &ChatTemplateParams::default(),
+            marked,
+            &tok.special_tokens,
+        );
+        assert!(inputs.messages_rewritten());
+
+        tok.set_chat_template(
+            "{% for m in messages %}<s>[{{ m.role }}]{{ m.content }}</s>{% endfor %}".to_string(),
+        )
+        .unwrap();
+        assert!(tok.chat_template.marked());
+        let borrowed = tok
+            .apply_chat_template_with_encoding(&dirty, ChatTemplateParams::default(), None)
+            .unwrap();
+        let owned = tok
+            .apply_chat_template_with_encoding_owned(dirty, ChatTemplateParams::default(), None)
+            .unwrap();
+        assert_eq!(owned.text, "<s>[user]ab</s>");
+        assert_eq!(owned.text, borrowed.text);
+    }
 }

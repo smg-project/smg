@@ -1529,6 +1529,99 @@ fn marked_tiktoken_mark_stripped_wide_message_stays_lazy() {
     );
 }
 
+/// A tekken-loaded Kimi K2.5 tokenizer marks its template yet keeps wide messages on the hashed
+/// road after mark stripping. Today: 99 calls at load and 99 after `set_chat_template`.
+#[test]
+fn marked_tekken_kimi_k25_wide_message_stays_hashed_after_mark_stripping() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let vocab: Vec<serde_json::Value> = (0u8..=255)
+        .enumerate()
+        .map(|(rank, b)| {
+            let bytes = [b];
+            serde_json::json!({
+                "rank": rank,
+                "token_bytes": STANDARD.encode(bytes),
+                "token_str": std::str::from_utf8(&bytes).ok(),
+            })
+        })
+        .collect();
+    let tekken = serde_json::json!({
+        "config": {
+            "pattern": r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+            "num_vocab_tokens": 256,
+            "default_vocab_size": 259,
+            "default_num_special_tokens": 3,
+            "version": "v13",
+        },
+        "vocab": vocab,
+        "special_tokens": [
+            {"rank": 0, "token_str": "<unk>", "is_control": true},
+            {"rank": 1, "token_str": "<s>", "is_control": true},
+            {"rank": 2, "token_str": "</s>", "is_control": true},
+        ],
+    });
+    let tpl = "{% for m in messages %}<s>{{ m.role }}:{{ m.content }}</s>{% endfor %}";
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("tekken.json"), tekken.to_string()).expect("write tekken");
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["KimiK25ForConditionalGeneration"]}"#,
+    )
+    .expect("write config");
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        serde_json::json!({ "chat_template": tpl }).to_string(),
+    )
+    .expect("write tokenizer_config");
+    let mut tok =
+        TiktokenTokenizer::from_tekken_file(&dir.path().join("tekken.json")).expect("load tekken");
+
+    let make_dirty = |n: usize| -> Vec<serde_json::Value> {
+        let mut map = serde_json::Map::with_capacity(n);
+        map.insert("role".to_string(), serde_json::json!("user"));
+        map.insert("content".to_string(), serde_json::json!("hi\u{FDD0}there"));
+        for i in 2..n {
+            map.insert(format!("u{i}"), serde_json::json!([i, "unread"]));
+        }
+        vec![serde_json::Value::Object(map)]
+    };
+
+    let _ = tok
+        .apply_chat_template_with_encoding_owned(
+            make_dirty(17),
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("warm kimi");
+    let msg_load = make_dirty(17);
+    let (out_load, calls_load) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_owned(msg_load, ChatTemplateParams::default(), None)
+            .expect("kimi at load")
+    });
+    assert_eq!(out_load.text, "<s>user:hithere</s>");
+
+    tok.set_chat_template(tpl.to_string())
+        .expect("set_chat_template");
+    let _ = tok
+        .apply_chat_template_with_encoding_owned(
+            make_dirty(17),
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("warm after set");
+    let msg_set = make_dirty(17);
+    let (out_set, calls_set) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_owned(msg_set, ChatTemplateParams::default(), None)
+            .expect("kimi after set")
+    });
+    assert_eq!(out_set.text, "<s>user:hithere</s>");
+    assert_eq!(
+        (calls_load, calls_set),
+        (99, 99),
+        "allocation calls of mark-stripped 17-field Kimi K2.5 owned renders"
+    );
+}
+
 /// A Unigram tokenizer of the common shape whose precompiled character map
 /// has no entry: a trie of the root's block alone, each of its units naming
 /// no byte.
