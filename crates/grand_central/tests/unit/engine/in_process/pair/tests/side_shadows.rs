@@ -365,8 +365,8 @@ fn a_decode_call_under_the_floor_skips_its_shadow() {
     assert_eq!((again_kinds(&host), seen.asks()), ([0, 1, 0, 1], [0, 3]));
 }
 
-/// A decode call that picks no decode under its profile's name has no decode to set a shadow
-/// beside: the shadow is not asked, counted skipped. A call refused ahead of the profile counts none.
+/// A decode call that picks no decode under its profile's name has no live decode to set a shadow
+/// beside: the shadow is not asked, counted as skipped. One refused before the profile counts none.
 #[test]
 fn a_decode_call_that_picks_no_decode_counts_its_shadow_as_skipped() {
     let (host, seen) = bed([Rule::Place(0); 2], [None, Some(Rule::Place(1))]);
