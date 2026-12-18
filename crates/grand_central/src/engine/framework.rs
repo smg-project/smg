@@ -123,7 +123,7 @@ pub(crate) use request_match::TenantBands;
 pub(crate) use request_match::{HeaderAsked, RequestMatch, Tenant};
 pub(crate) use request_sharing::{BesideAPair, CountedRings, HoldersNamed, OfOneModel, RingRead};
 #[cfg(feature = "in-process")]
-pub(crate) use series::{render_hosts, render_spec};
+pub(crate) use series::{render_hosts, render_session_table_full, render_spec};
 use vetoed::{AllVetoed, Count, Half};
 
 /// Drops candidates before scoring. A `soft` filter steps aside when it would
@@ -15018,6 +15018,7 @@ impl Engine {
                     set,
                     pool.places,
                     cx,
+                    None,
                     scratch,
                 ),
                 None => self.keep::<false>(profile, index, None, facts, pool, set, cx, scratch),
@@ -15034,6 +15035,7 @@ impl Engine {
                 set,
                 pool.places,
                 cx,
+                None,
                 scratch,
             ));
         }
@@ -15289,6 +15291,7 @@ impl Engine {
             set,
             pool.places,
             cx,
+            None,
             scratch,
         )
     }
@@ -15355,6 +15358,7 @@ impl Engine {
         set: Set<'_>,
         places: Option<&FxHashMap<WorkerId, u32>>,
         cx: &Constraints<'_>,
+        counted_full: Option<&mut bool>,
         scratch: &mut Scratch,
     ) -> Decision {
         let candidates = set.candidates;
@@ -15388,7 +15392,12 @@ impl Engine {
             "the shadow takes a reading behind a plain decision"
         );
         let pins = if WRITE_SESSIONS {
-            self.sessions.lookup(key, facts.now_micros, rule)
+            match counted_full {
+                Some(counted) => self
+                    .sessions
+                    .lookup_once(key, facts.now_micros, rule, counted),
+                None => self.sessions.lookup(key, facts.now_micros, rule),
+            }
         } else if handed {
             found.pins
         } else {
@@ -16118,6 +16127,7 @@ impl Engine {
         places: Option<&FxHashMap<WorkerId, u32>>,
         cx: &Constraints<'_>,
         keeps: bool,
+        counted_full: Option<&mut bool>,
         scratch: &mut Scratch,
     ) -> Decision {
         // The assignment that places, as the build writes it for a binding
@@ -16140,7 +16150,7 @@ impl Engine {
             Some(rule) if !facts.session_key.is_none() => {
                 if SHADOW {
                     self.decide_with_session::<false, false, false, false>(
-                        profile, index, rule, placing, facts, pool, set, places, cx, scratch,
+                        profile, index, rule, placing, facts, pool, set, places, cx, None, scratch,
                     )
                 } else if keeps {
                     // A debug build holds a shadow to a reading that its
@@ -16154,11 +16164,31 @@ impl Engine {
                     // of its read keeps none.
                     scratch.sessions_found.forget();
                     self.decide_with_session::<false, true, DECODE, true>(
-                        profile, index, rule, placing, facts, pool, set, places, cx, scratch,
+                        profile,
+                        index,
+                        rule,
+                        placing,
+                        facts,
+                        pool,
+                        set,
+                        places,
+                        cx,
+                        counted_full,
+                        scratch,
                     )
                 } else {
                     self.decide_with_session::<false, true, DECODE, false>(
-                        profile, index, rule, placing, facts, pool, set, places, cx, scratch,
+                        profile,
+                        index,
+                        rule,
+                        placing,
+                        facts,
+                        pool,
+                        set,
+                        places,
+                        cx,
+                        counted_full,
+                        scratch,
                     )
                 }
             }
@@ -16201,6 +16231,7 @@ impl Engine {
         pool: &PoolFacts<'_>,
         (prefills, prefill_places): (&[Candidate], Option<&FxHashMap<WorkerId, u32>>),
         cx: &Constraints<'_>,
+        counted_full: Option<&mut bool>,
         scratch: &mut Scratch,
     ) -> Decision {
         let shown = if firsts {
@@ -16220,6 +16251,7 @@ impl Engine {
             prefill_places,
             cx,
             keeps,
+            counted_full,
             scratch,
         );
         if firsts {

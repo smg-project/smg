@@ -313,7 +313,7 @@ async def test_servicer_hands_config_server_args_and_cursor_to_the_relay():
         return None
 
     servicer = SimpleNamespace(
-        _kv_events_config=config, server_args=server_args, _load_record=load_record
+        _kv_events_config=config, server_args=server_args, _load_source=lambda: load_record
     )
     context = SimpleNamespace()
     request = common_pb2.SubscribeKvEventsRequest(
@@ -376,7 +376,7 @@ async def test_servicer_serves_loads_only_without_kv_events(has_kv_config):
         _kv_events_config=config,
         server_args=_dp_args(2),
         async_llm=SimpleNamespace(load_snapshot_store=object()),
-        _load_record=load_record,
+        _load_source=lambda: load_record,
     )
     request = common_pb2.SubscribeKvEventsRequest(loads_only=True)
     batches = []
@@ -453,7 +453,7 @@ async def test_servicer_rejects_loads_only_on_encode_or_missing_snapshot_store(
         _kv_events_config=None,
         server_args=server_args,
         async_llm=async_llm,
-        _load_record=lambda dp_rank: None,
+        _load_source=lambda: lambda dp_rank: None,
     )
     with pytest.raises(asyncio.CancelledError):
         async for _ in method(
@@ -506,7 +506,7 @@ async def test_servicer_retries_loads_only_when_snapshot_temporarily_unavailable
         _kv_events_config=None,
         server_args=_dp_args(1),
         async_llm=SimpleNamespace(load_snapshot_store=object()),
-        _load_record=load_record,
+        _load_source=lambda: load_record,
     )
     batches = []
     async for batch in method(
@@ -651,3 +651,178 @@ async def test_a_two_rank_worker_is_relayed_from_both_endpoints():
     assert rpc.aborted is None
     by_rank = {batch.dp_rank: batch.events[0].stored.blocks[0].block_hash for batch in seen}
     assert by_rank == {0: 100, 1: 101}
+
+
+@pytest.mark.asyncio
+async def test_load_tick_reads_tokenspeed_fresh_snapshots_once_across_all_ranks():
+    """One LoadRecorder tick across N DP ranks must call fresh_snapshots() once
+    and index each fresh snapshot once (O(N)), not once per rank (O(N^2))."""
+    import ast
+    from collections.abc import AsyncIterator
+    from types import MethodType
+
+    from smg_grpc_servicer import load_record as load_record_mod
+    from smg_grpc_servicer.tokenspeed import loads as ts_loads
+    from smg_grpc_servicer.tokenspeed.config_view import EngineConfigView
+
+    source_path = _SERVICER_ROOT / "tokenspeed" / "servicer.py"
+    tree = ast.parse(source_path.read_text())
+    wanted = {
+        "SubscribeKvEvents",
+        "_max_total_num_tokens",
+        "_load_record",
+        "_load_snapshot",
+        "_load_source",
+    }
+    defs = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in wanted
+    ]
+    namespace = {
+        "AsyncIterator": AsyncIterator,
+        "common_pb2": common_pb2,
+        "grpc": grpc,
+        "EngineConfigView": EngineConfigView,
+        "dp_rank_count": ts_kv_events.dp_rank_count,
+        "stream_load_records": load_record_mod.stream_load_records,
+        "load_record": ts_loads.load_record,
+        "load_record_lookup": getattr(ts_loads, "load_record_lookup", None),
+        "running_window": ts_loads.running_window,
+        "LoadSource": load_record_mod.LoadSource,
+        "SnapshotLoadSource": getattr(load_record_mod, "SnapshotLoadSource", None),
+    }
+    exec(compile(ast.Module(body=defs, type_ignores=[]), str(source_path), "exec"), namespace)
+
+    num_ranks = 8
+    fresh_ranks = [r for r in range(num_ranks) if r != 3]
+    raw_snapshots = [
+        SimpleNamespace(
+            dp_rank=rank,
+            num_running_reqs=rank + 1,
+            num_waiting_reqs=rank,
+            num_active_pages=rank + 1,
+            num_used_pages=rank + 2,
+            max_total_pages=16,
+            num_resident_tokens=100 * (rank + 1),
+        )
+        for rank in fresh_ranks
+    ]
+    fresh_calls = 0
+    items_iterated = 0
+
+    def fresh_snapshots():
+        nonlocal fresh_calls, items_iterated
+        fresh_calls += 1
+        out = []
+        for snap in raw_snapshots:
+            items_iterated += 1
+            out.append(snap)
+        return out
+
+    server_args = SimpleNamespace(
+        max_num_seqs=256,
+        max_total_num_tokens=16384,
+        disaggregation_mode=None,
+        mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=num_ranks)),
+    )
+    servicer = SimpleNamespace(
+        _kv_events_config=None,
+        server_args=server_args,
+        _config=EngineConfigView(server_args),
+        _engine_config=EngineConfigView(server_args),
+        scheduler_info={"max_total_num_tokens": 16384},
+        async_llm=SimpleNamespace(
+            server_args=server_args,
+            load_snapshot_store=SimpleNamespace(fresh_snapshots=fresh_snapshots),
+        ),
+    )
+    for name in ("_max_total_num_tokens", "_load_record", "_load_snapshot", "_load_source"):
+        if name in namespace:
+            setattr(servicer, name, MethodType(namespace[name], servicer))
+
+    source = servicer._load_source() if hasattr(servicer, "_load_source") else servicer._load_record
+    now = 100.0
+    recorder = load_record_mod.LoadRecorder(
+        source,
+        load_tick=0.1,
+        heartbeat_interval=1.0,
+        heartbeat_backoff=5.0,
+        records_before_first_batch=True,
+        ranks=range(num_ranks),
+        clock=lambda: now,
+    )
+
+    first_tick = recorder.heartbeats()
+    tick1_reads, tick1_items = fresh_calls, items_iterated
+    now += 0.1
+    idle_tick = recorder.heartbeats()
+    tick2_reads, tick2_items = fresh_calls - tick1_reads, items_iterated - tick1_items
+
+    assert [b.dp_rank for b in first_tick] == fresh_ranks
+    assert idle_tick == []
+    assert tick1_reads == 1
+    assert tick2_reads == 1
+    assert tick1_items == len(fresh_ranks)
+    assert tick2_items == len(fresh_ranks)
+
+    # Record equivalence against single-rank _load_record() outside the sweep,
+    # plus fixed-value assertions independent of both paths.
+    for batch in first_tick:
+        if "dp_rank_count" in batch.load.DESCRIPTOR.fields_by_name:
+            assert batch.load.dp_rank_count == num_ranks
+        assert batch.load.max_total_num_tokens == 16384
+        assert batch.load.max_running_requests == 32
+        expected = servicer._load_record(batch.dp_rank)
+        got = common_pb2.EngineLoad()
+        got.CopyFrom(batch.load)
+        got.ClearField("sample")
+        got.ClearField("load_only")
+        assert got == expected
+    assert servicer._load_record(3) is None
+    assert servicer._load_record(None) == servicer._load_record(0)
+
+    # Single-rank _load_record(0) must stop at the first matching snapshot, not index every rank.
+    inspected_ranks: list[int] = []
+
+    class CountedSnapshot:
+        def __init__(self, inner):
+            self._inner = inner
+
+        @property
+        def dp_rank(self):
+            inspected_ranks.append(self._inner.dp_rank)
+            return self._inner.dp_rank
+
+        def __getattr__(self, attr):
+            return getattr(self._inner, attr)
+
+    counted_snaps = [CountedSnapshot(s) for s in raw_snapshots]
+    servicer.async_llm.load_snapshot_store.fresh_snapshots = lambda: counted_snaps
+    single = servicer._load_record(0)
+    assert single is not None and single.running_requests == 1
+    assert set(inspected_ranks) == {0}
+    servicer.async_llm.load_snapshot_store.fresh_snapshots = fresh_snapshots
+
+    # Verify SubscribeKvEvents(loads_only=True) wires the one-read-per-tick source.
+    fresh_calls = 0
+    delivered = 0
+
+    class Context:
+        def cancelled(self):
+            return delivered >= len(fresh_ranks)
+
+        async def send_initial_metadata(self, metadata):
+            pass
+
+        async def abort(self, code, message):
+            raise AssertionError(f"unexpected abort: {code} {message}")
+
+    streamed = []
+    async for batch in namespace["SubscribeKvEvents"](
+        servicer, common_pb2.SubscribeKvEventsRequest(loads_only=True), Context()
+    ):
+        delivered += 1
+        streamed.append(batch)
+    assert [b.dp_rank for b in streamed] == fresh_ranks
+    assert fresh_calls == 1

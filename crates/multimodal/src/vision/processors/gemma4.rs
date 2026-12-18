@@ -28,7 +28,7 @@ use ndarray::Array3;
 use crate::{
     buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm},
-    pixel_convert::WireWriter,
+    pixel_convert::{F16FormulaVerdict, StripWriter, WireWriter},
     types::{Modality, RgbFrameRef},
     vision::{
         preprocessor_config::PreProcessorConfig,
@@ -451,11 +451,11 @@ fn encode<F: RgbSource>(
 /// zeros after them) and its positions into `positions`; the soft-token
 /// count. The channels share one table ([`Pixels::one_table`]), so each
 /// patch row's interleaved bytes convert as one run.
-fn encode_wire<F: RgbSource>(
+fn encode_wire<F: RgbSource, W: StripWriter>(
     frame: &F,
     params: Params,
     pixels: &Pixels,
-    writer: &WireWriter,
+    writer: &W,
     band: &mut [u8],
     positions: &mut [i64],
 ) -> Result<usize, TransformError> {
@@ -576,6 +576,7 @@ pub struct Gemma4Processor {
     modality: Modality,
     params: Params,
     pixels: Pixels,
+    f16_formula: F16FormulaVerdict,
 }
 
 impl Default for Gemma4Processor {
@@ -614,10 +615,13 @@ impl Gemma4Processor {
             }
         };
         let params = Params::from_config(config, video)?;
+        let pixels = Pixels::from_config(config)?;
+        let f16_formula = F16FormulaVerdict::for_norm(&pixels.norm);
         Ok(Self {
             modality,
             params,
-            pixels: Pixels::from_config(config)?,
+            pixels,
+            f16_formula,
         })
     }
 
@@ -638,11 +642,12 @@ impl Gemma4Processor {
     /// a pooled wire buffer with one band per image, each image's patches and
     /// their zero padding written once in the wire's dtype, the positions
     /// beside them.
-    fn preprocess_into_wire(
+    #[inline(never)]
+    fn preprocess_into_wire<W: StripWriter>(
         &self,
         images: &[&DynamicImage],
         dtype: EncoderDtype,
-        writer: &WireWriter,
+        writer: &W,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         TransformError::if_empty(images)?;
         let params = self.params_for(Modality::Image)?;
@@ -746,6 +751,11 @@ impl VisionPreProcessor for Gemma4Processor {
     ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
         if !self.pixels.one_table() {
             return None;
+        }
+        if dtype == EncoderDtype::Float16 {
+            if let Some(formula) = self.f16_formula.formula() {
+                return Some(self.preprocess_into_wire(images, EncoderDtype::Float16, &formula));
+            }
         }
         let writer = WireWriter::new(&self.pixels.norm, dtype)?;
         Some(self.preprocess_into_wire(images, dtype, &writer))
