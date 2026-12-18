@@ -286,6 +286,41 @@ fn a_trees_draw_full_of_refused_holders_is_made_again() {
     assert!(again > 0 && as_made > 0, "both kinds: {again}, {as_made}");
 }
 
+/// A refused tree redraw grows `refused` once and clears only its refused rows,
+/// without zeroing untouched fleet words on every redraw.
+#[test]
+fn a_trees_second_draw_unsets_only_refused_rows_instead_of_zeroing_the_fleet() {
+    let (bed, asked) = refused_tree(4, 8);
+    let refused = [0, 1, 2, 3, 4, 5];
+    let seed = (0..64)
+        .find(|&s| {
+            let (plain, _, _) = drawn_in_tree(&bed, &asked, s, &refused);
+            rows_of(&plain).iter().all(|&row| row < 6)
+        })
+        .expect("a seed whose first draw is all refused");
+
+    BUFFERS.with(|b| {
+        let mut b = b.borrow_mut();
+        b.refused.clear();
+        b.refused.extend_from_slice(&[0, 1]);
+    });
+    let (_, named, _) = drawn_in_tree(&bed, &asked, seed, &refused);
+    assert_eq!(rows_of(&named), [6, 7]);
+    BUFFERS.with(|b| {
+        let b = b.borrow();
+        assert_eq!(
+            b.refused[0], 0,
+            "refused rows must be unset after draw_sent"
+        );
+        assert_eq!(
+            b.refused.get(1).copied(),
+            Some(1),
+            "untouched fleet words must not be cleared on redraw"
+        );
+    });
+    BUFFERS.with(|b| b.borrow_mut().refused.clear());
+}
+
 /// Even at the exact cap, the tree has named every matching worker, so no test is needed.
 #[test]
 fn a_trees_match_within_the_sample_asks_no_test() {

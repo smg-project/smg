@@ -86,3 +86,88 @@ fn not_tried_retain_and_folded_pass_match_row_wise_keep_for_large_exclusions() {
         .iter()
         .any(|&i| candidates[i as usize].id == picked_id));
 }
+
+#[test]
+fn id_set_spreads_ids_differing_only_in_upper_bits() {
+    let ids: Vec<WorkerId> = (1..=4_096u64).map(|n| WorkerId(n << 48)).collect();
+    let mask = (ids.len() * 2).next_power_of_two() - 1;
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    for &WorkerId(raw) in &ids {
+        seen.insert(IdSet::slot_of(raw, mask));
+    }
+    assert!(
+        seen.len() > ids.len() / 2,
+        "high-bit WorkerIds collapsed to {} initial slot(s) out of {}",
+        seen.len(),
+        mask + 1
+    );
+
+    let mut set = IdSet::new();
+    set.fill(&ids, &[]);
+    for &id in &ids {
+        assert!(set.contains(id), "missing inserted high-bit {id:?}");
+    }
+    for n in 4_097..=4_200u64 {
+        assert!(
+            !set.contains(WorkerId(n << 48)),
+            "false positive for high-bit {n}"
+        );
+    }
+}
+
+#[test]
+fn held_places_lead_fallback_builds_id_set_once() {
+    let candidates = pool(16);
+    let places: Vec<u32> = (0..10).collect();
+    let tried: Vec<WorkerId> = candidates[..5].iter().map(|c| c.id).collect();
+    let facts = RequestFacts {
+        tried: &tried,
+        ..RequestFacts::default()
+    };
+    let cx = Constraints {
+        places: Some(&places),
+        ..Constraints::default()
+    };
+    let spec = PolicySpec::preset("least_load").expect("preset validates");
+    let applied = AppliedSpec::validate(&spec).expect("spec validates");
+    let pool_facts = PoolFacts {
+        pool_size: candidates.len() as u32,
+        ..PoolFacts::default()
+    };
+    let mut scratch = Scratch::new();
+
+    let before = id_set_fill_count();
+    let decision = applied
+        .engine()
+        .decide(&facts, &pool_facts, &candidates, &cx, &mut scratch);
+    let fills = id_set_fill_count() - before;
+    assert_eq!(
+        fills, 1,
+        "held-places lead fallback rebuilt IdSet {fills} times in one decision"
+    );
+    let pick = decision.pick().expect("untried survivors remain");
+    let picked_id = pick.targets.first().expect("a target").id;
+    assert!(!tried.contains(&picked_id));
+    assert!(places
+        .iter()
+        .any(|&p| candidates[p as usize].id == picked_id));
+
+    // Mutate the same buffer in place across a second decision to ensure the
+    // dropped scope does not leave a stale pointer-matched index behind.
+    let mut tried_buf = tried;
+    tried_buf.copy_from_slice(&candidates[5..10].iter().map(|c| c.id).collect::<Vec<_>>());
+    let facts_second = RequestFacts {
+        tried: &tried_buf,
+        ..RequestFacts::default()
+    };
+    let before_second = id_set_fill_count();
+    let second =
+        applied
+            .engine()
+            .decide(&facts_second, &pool_facts, &candidates, &cx, &mut scratch);
+    let second_fills = id_set_fill_count() - before_second;
+    assert_eq!(second_fills, 1, "second decision must rebuild for new IDs");
+    let second_pick = second.pick().expect("first five places are now untried");
+    let second_id = second_pick.targets.first().expect("a target").id;
+    assert!(!tried_buf.contains(&second_id));
+}

@@ -7,7 +7,7 @@ use crate::{
     document::spec::Needs,
     engine::{
         framework::Filter,
-        id_set::{with_id_set, TRIED_LINEAR_LIMIT},
+        id_set::{with_id_set, IdSet, TRIED_LINEAR_LIMIT},
         view::{Candidate, Constraints, LoadReportCutoff, LoadRow, Phase, RequestFacts, WorkerId},
     },
     load::signals::{SignalColumn, SignalSums, SignalTerm},
@@ -860,6 +860,31 @@ impl RowTests {
     /// indexed exclusion set alongside the row-word bitmask.
     pub(crate) const fn without_tried(self) -> Self {
         Self(self.0 & !Self::NOT_TRIED)
+    }
+
+    /// Drops the linear tried check when an indexed [`IdSet`] is available;
+    /// leaves `self` unchanged when `tried` is `None`.
+    #[inline(always)]
+    pub(crate) const fn for_tried(self, tried: Option<&IdSet>) -> Self {
+        if tried.is_some() {
+            self.without_tried()
+        } else {
+            self
+        }
+    }
+
+    /// Like [`Self::keeps`], consulting `tried` in O(1) when present and
+    /// falling back to the full row tests when `None`. Callers pair this with
+    /// [`Self::for_tried`] outside their loop.
+    #[inline(always)]
+    pub(crate) fn keeps_with(
+        self,
+        facts: &RequestFacts<'_>,
+        c: &Candidate,
+        cx: &Constraints<'_>,
+        tried: Option<&IdSet>,
+    ) -> bool {
+        self.keeps(facts, c, cx) && tried.is_none_or(|ids| !ids.contains(c.id))
     }
 
     /// The test of a row's health bits the set leaves out, by its filter's

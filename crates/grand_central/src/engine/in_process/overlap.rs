@@ -1700,8 +1700,10 @@ impl Table {
         first.clear();
         first.extend_from_slice(holders);
         // None of the first draw passes: mark them in a reusable bitset for O(1) checks.
-        refused.clear();
-        refused.resize(workers.len().div_ceil(64), 0);
+        let words = workers.len().div_ceil(64);
+        if refused.len() < words {
+            refused.resize(words, 0);
+        }
         for holder in holders.iter() {
             set(refused, holder.row as usize);
         }
@@ -1712,6 +1714,9 @@ impl Table {
         self.draw_sent(
             sent, blocks, workers, places, gone, more, &mut draw, holders,
         );
+        for holder in first.iter() {
+            unset(refused, holder.row as usize);
+        }
         holders.sort_unstable_by_key(|holder| drawn(seed, holder.row));
         stand_kept(holders, first, self.cap, facts, kept);
     }

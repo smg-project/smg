@@ -1683,9 +1683,11 @@ fn retried(seed: u64) -> Request<'static> {
 fn excluded_quarter(seed: u64) -> Request<'static> {
     let mut request = plain(seed);
     if let Some(ListOrder(_, ids)) = RING.get() {
-        let count = (ids.len() / 4).max(1);
-        let start = seed as usize % (ids.len() - count + 1);
-        request.constraints.excluded = &ids[start..start + count];
+        if !ids.is_empty() {
+            let count = (ids.len() / 4).max(1);
+            let start = seed as usize % (ids.len() - count + 1);
+            request.constraints.excluded = &ids[start..start + count];
+        }
     }
     request
 }

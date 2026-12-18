@@ -2,19 +2,18 @@
 //! one membership.
 //!
 //! - **A decision reads one publication.** A world holds the gateways'
-//!   standing vetoes, a controller's list of every member's id, and the
+//!   standing vetoes, a controller's set of every member's id, and the
 //!   generation they were published under ([`StoreSnapshot::spec`]), all in
 //!   one load: never the vetoes of one publication and the engine of the
 //!   next. A published world never changes, so it is read through no lock.
 //! - **A world holds no row of a worker.** It names a worker by id alone: in
-//!   a veto, and in the members' list a controller's decision tests its pick
+//!   a veto, and in the members' set a controller's decision tests its pick
 //!   against. A decision reads a worker's facts and status on its object.
 //! - **A membership write is in force when it answers.** A join puts its id
-//!   in a controller's list and publishes at once; a leave takes out the id
+//!   in a controller's set and publishes at once; a leave takes out the id
 //!   and every gateway's veto on the worker, and publishes at once. A
-//!   refresh, a patch and a status change publish nothing. The list is
-//!   copied at each join and leave, eight bytes a member, and shared by
-//!   every world until the next.
+//!   refresh, a patch and a status change publish nothing. The set is copied
+//!   at each join and leave and shared by every world until the next.
 //! - **The store derives no pair class**: whoever holds a model's worker
 //!   objects does ([`PairClasses::derive`](crate::store::pairing::PairClasses::derive)).
 //! - **A veto is published in its gateway's run**, one run a gateway, whatever
@@ -759,6 +758,7 @@ impl Writer {
 
     /// Put `id` among the members' ids. `false` where the set holds it already.
     #[cfg(feature = "controller")]
+    #[inline(never)]
     fn put(&mut self, id: WorkerId) -> bool {
         if self.members.contains(&id) {
             return false;
@@ -771,6 +771,7 @@ impl Writer {
     /// on the worker and each veto past its end at `at`: no publication
     /// shows a veto on a worker that left. `false` where that moved
     /// nothing.
+    #[inline(never)]
     fn take(&mut self, id: WorkerId, at: Instant) -> bool {
         let mut moved = false;
         #[cfg(feature = "controller")]
