@@ -2017,7 +2017,8 @@ fn a_veto_that_lifts_between_the_two_reads_is_no_refusal() {
                 MODEL,
                 &alone,
                 None,
-                PlacementInputs::default()
+                PlacementInputs::default(),
+                false,
             )
             .err(),
             Some(Miss::AvailableNow),
@@ -2613,8 +2614,8 @@ fn an_explicit_target_indexes_the_available_workers() {
             positions: None,
         });
         assert_eq!(
-            select_pass(&registry, &policies, MODEL, drawn, whole, inputs).err(),
-            Some(Miss::Declined),
+            select_pass(&registry, &policies, MODEL, drawn, whole, inputs, false).err(),
+            Some(Miss::TargetDeclined),
             "{veto}: one pass declines a target past the available workers"
         );
         let one_pass = asked.swap(0, Ordering::Relaxed);

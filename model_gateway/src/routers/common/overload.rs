@@ -1,13 +1,10 @@
-//! Single-read veto miss evaluation for a candidate pool after normal selection
-//! finds no worker (`evaluate_veto_miss`).
-//!
-//! When every routable worker is vetoed by overload thresholds or the liveness
-//! tracker, selection steers to the least-loaded of them by default
-//! (`VetoOutcome::Steered`); under `--worker-overload-shed`, an
-//! all-overloaded pool is refused with a distinct 503 (`VetoOutcome::AllOverloaded`)
-//! while a liveness veto still steers. If a veto cleared between selection and
-//! miss evaluation, `VetoOutcome::AvailableNow` reports that an eligible worker
-//! is present. [`fallback_if_all_vetoed`] delegates here;
+//! Single-read veto miss evaluation (`evaluate_veto_miss`) after normal
+//! selection finds no worker. Steers to the least-loaded vetoed worker by
+//! default (`VetoOutcome::Steered`); under `--worker-overload-shed`, refuses an
+//! all-overloaded pool (`VetoOutcome::AllOverloaded`) while liveness vetoes
+//! still steer. If a veto cleared, returns an eligible worker
+//! (`VetoOutcome::AvailableNow`) or `VetoOutcome::TargetMissed` on a missed
+//! strict target. [`fallback_if_all_vetoed`] delegates here;
 //! [`shed_if_all_overloaded`] remains for direct callers.
 //!
 //! The verdict is taken from the candidate pool the caller selected over, never
@@ -137,8 +134,17 @@ pub fn vetoed_by_overload_alone(worker: &dyn Worker) -> bool {
 pub(crate) enum VetoOutcome {
     Steered(Arc<dyn Worker>),
     AllOverloaded,
-    AvailableNow,
+    AvailableNow(Arc<dyn Worker>),
+    TargetMissed,
     Unavailable,
+}
+
+/// How [`evaluate_veto_miss`] picks when a routable candidate is available.
+#[derive(Clone, Copy)]
+pub(crate) enum AvailablePick<'a> {
+    First,
+    Target(Option<usize>),
+    Prefer(&'a dyn Fn(&dyn Worker) -> bool),
 }
 
 /// Judge a selection miss and pick a steering fallback when every routable
@@ -148,9 +154,12 @@ pub(crate) fn evaluate_veto_miss(
     model_id: &str,
     stage: &'static str,
     shedding: bool,
+    pick: AvailablePick<'_>,
 ) -> VetoOutcome {
     let mut any_routable = false;
     let mut all_overloaded = true;
+    let mut available_seen = 0usize;
+    let mut fallback_available: Option<&Arc<dyn Worker>> = None;
     let mut best_overloaded = LeastLoaded::default();
     let mut best_stalled = LeastLoaded::default();
     let mut rng = rand::rng();
@@ -162,7 +171,24 @@ pub(crate) fn evaluate_veto_miss(
         }
         any_routable = true;
         if !state.overloaded && !state.stalled {
-            return VetoOutcome::AvailableNow;
+            match pick {
+                AvailablePick::First => return VetoOutcome::AvailableNow(Arc::clone(worker)),
+                AvailablePick::Target(Some(t)) if available_seen == t => {
+                    return VetoOutcome::AvailableNow(Arc::clone(worker));
+                }
+                AvailablePick::Target(Some(_)) => available_seen += 1,
+                AvailablePick::Target(None) => return VetoOutcome::TargetMissed,
+                AvailablePick::Prefer(pred) if pred(worker.as_ref()) => {
+                    return VetoOutcome::AvailableNow(Arc::clone(worker));
+                }
+                AvailablePick::Prefer(_) => {
+                    fallback_available.get_or_insert(worker);
+                }
+            }
+            continue;
+        }
+        if available_seen > 0 || fallback_available.is_some() {
+            continue;
         }
         if !state.overloaded {
             all_overloaded = false;
@@ -175,24 +201,27 @@ pub(crate) fn evaluate_veto_miss(
         }
     }
 
+    if let Some(worker) = fallback_available {
+        return VetoOutcome::AvailableNow(Arc::clone(worker));
+    }
+    if available_seen > 0 {
+        return VetoOutcome::TargetMissed;
+    }
     if !any_routable {
         return VetoOutcome::Unavailable;
     }
     if shedding && all_overloaded {
         return VetoOutcome::AllOverloaded;
     }
-    let (worker, branch) = match best_overloaded.worker() {
-        Some(worker) => (worker, BRANCH_ALL_OVERLOADED_FALLBACK),
-        None => match best_stalled.worker() {
-            Some(worker) => (worker, BRANCH_ALL_STALLED_FALLBACK),
-            None => return VetoOutcome::Unavailable,
-        },
-    };
-    if branch == BRANCH_ALL_OVERLOADED_FALLBACK {
+    let (worker, branch) = if let Some((worker, _)) = best_overloaded.0 {
         Metrics::record_worker_overload_fallback(stage);
-    } else {
+        (worker, BRANCH_ALL_OVERLOADED_FALLBACK)
+    } else if let Some((worker, _)) = best_stalled.0 {
         Metrics::record_worker_liveness_fallback(stage);
-    }
+        (worker, BRANCH_ALL_STALLED_FALLBACK)
+    } else {
+        return VetoOutcome::Unavailable;
+    };
     debug!(
         branch,
         stage,
@@ -204,31 +233,21 @@ pub(crate) fn evaluate_veto_miss(
 }
 
 #[derive(Default)]
-struct LeastLoaded<'a> {
-    best: Option<(&'a Arc<dyn Worker>, usize)>,
-    tied: u32,
-}
+struct LeastLoaded<'a>(Option<(&'a Arc<dyn Worker>, usize)>, u32);
 
 impl<'a> LeastLoaded<'a> {
     fn consider(&mut self, worker: &'a Arc<dyn Worker>, load: usize, rng: &mut impl RngExt) {
-        match self.best {
-            Some((_, best_load)) if load > best_load => {}
-            Some((_, best_load)) if load == best_load => {
+        match self.0 {
+            Some((_, best)) if load > best => {}
+            Some((_, best)) if load == best => {
                 // The k-th tied worker replaces the pick with probability 1/k.
-                self.tied += 1;
-                if rng.random_range(0..=self.tied) == 0 {
-                    self.best = Some((worker, load));
+                self.1 += 1;
+                if rng.random_range(0..=self.1) == 0 {
+                    self.0 = Some((worker, load));
                 }
             }
-            _ => {
-                self.best = Some((worker, load));
-                self.tied = 0;
-            }
+            _ => *self = Self(Some((worker, load)), 0),
         }
-    }
-
-    fn worker(self) -> Option<&'a Arc<dyn Worker>> {
-        self.best.map(|(worker, _)| worker)
     }
 }
 
@@ -252,9 +271,9 @@ pub fn fallback_if_all_vetoed(
     stage: &'static str,
     shedding: bool,
 ) -> Option<Arc<dyn Worker>> {
-    match evaluate_veto_miss(candidates, model_id, stage, shedding) {
+    match evaluate_veto_miss(candidates, model_id, stage, shedding, AvailablePick::First) {
         VetoOutcome::Steered(worker) => Some(worker),
-        VetoOutcome::AllOverloaded | VetoOutcome::AvailableNow | VetoOutcome::Unavailable => None,
+        _ => None,
     }
 }
 
@@ -358,7 +377,7 @@ pub(crate) fn least_loaded_uniform<'a, R: RngExt>(
     for worker in candidates {
         best.consider(worker, worker.load(), rng);
     }
-    best.worker()
+    best.0.map(|(worker, _)| worker)
 }
 
 #[cfg(test)]

@@ -475,6 +475,7 @@ fn classic_overload_shed_retries_on_pass_1_recovery_and_keeps_pass_2_shed() {
 
 #[test]
 fn classic_overload_shed_retry_preserves_strict_target_worker() {
+    // Target 1 does not exist on a 1-worker pool: alternating veto must decline, not pick worker 0.
     let registry = WorkerRegistry::new();
     registry.set_overload_shed(true);
     let worker = ScriptedOverload::with_sequence("grpc://target:1", &[true, false, true, false]);
@@ -507,6 +508,211 @@ fn classic_overload_shed_retry_preserves_strict_target_worker() {
         matches!(failure, PlacementFailure::Unavailable),
         "strict target miss must classify as Unavailable, got {failure:?}"
     );
+
+    // Target 0 resolves on the second recovery read when worker 0 comes free.
+    let registry = WorkerRegistry::new();
+    registry.set_overload_shed(true);
+    let worker = ScriptedOverload::with_sequence("grpc://target:0", &[true, false, true, false]);
+    registry.register(worker).unwrap();
+    let mut headers0 = HeaderMap::new();
+    headers0.insert("x-smg-target-worker", "0".parse().unwrap());
+    let inputs0 = PlacementInputs {
+        headers: Some(&headers0),
+        ..Default::default()
+    };
+    let placed = select_single(
+        &registry,
+        &policies,
+        MODEL,
+        RoutingPool::GrpcPipelineRegular,
+        None,
+        inputs0,
+        Stated::nothing,
+    )
+    .expect("strict target 0 must resolve on second recovery read");
+    assert_eq!(placed.url(), "grpc://target:0");
+}
+
+#[test]
+fn classic_overload_shed_takes_second_pass_recovery_on_alternating_veto() {
+    for (config, overloaded_reads) in [
+        (cache_aware_policy(), 1usize),
+        (
+            PolicyConfig::PowerOfTwo {
+                load_metric: Default::default(),
+            },
+            17,
+        ),
+        (PolicyConfig::RoundRobin, 2),
+        (PolicyConfig::ConsistentHashing, 1),
+    ] {
+        let mut seq = Vec::with_capacity(2 * (overloaded_reads + 1));
+        seq.extend(std::iter::repeat_n(true, overloaded_reads));
+        seq.push(false);
+        seq.extend(std::iter::repeat_n(true, overloaded_reads));
+        seq.push(false);
+        let registry = WorkerRegistry::new();
+        registry.set_overload_shed(true);
+        let (worker, reads) = ScriptedOverload::with_counter("grpc://osc-rec:1", MODEL, &seq);
+        registry.register(worker).unwrap();
+        let policies = PolicyRegistry::new(config);
+        let policy_name = policies.get_policy_or_default(MODEL).name();
+        let placed = select_single(
+            &registry,
+            &policies,
+            MODEL,
+            RoutingPool::GrpcPipelineRegular,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing,
+        )
+        .unwrap_or_else(|miss| {
+            panic!("{policy_name}: second recovery leaked miss {miss:?} instead of selecting")
+        });
+        assert_eq!(placed.url(), "grpc://osc-rec:1", "{policy_name}");
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            2 * (overloaded_reads + 1),
+            "{policy_name}"
+        );
+    }
+}
+
+#[test]
+fn classic_overload_shed_oscillation_prefers_untried_worker_on_retry() {
+    let registry = WorkerRegistry::new();
+    registry.set_overload_shed(true);
+    let tried = ScriptedOverload::with_sequence("grpc://tried:1", &[false]);
+    let untried =
+        ScriptedOverload::with_sequence("grpc://untried:2", &[false, true, false, true, false]);
+    registry.register(tried).unwrap();
+    registry.register(untried).unwrap();
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let tried_urls = ["grpc://tried:1".to_string()];
+    let inputs = PlacementInputs {
+        tried: &tried_urls,
+        ..Default::default()
+    };
+    let placed = select_single(
+        &registry,
+        &policies,
+        MODEL,
+        RoutingPool::GrpcPipelineRegular,
+        None,
+        inputs,
+        Stated::nothing,
+    )
+    .expect("untried worker recovery on pass 2 must succeed");
+    assert_eq!(
+        placed.url(),
+        "grpc://untried:2",
+        "pass-2 recovery must prefer untried worker over tried worker"
+    );
+}
+
+#[test]
+fn classic_overload_shed_strict_target_miss_does_not_shed_when_worker_re_overloads() {
+    let policies = PolicyRegistry::new(PolicyConfig::ConsistentHashing);
+    let cases: &[(&str, &str, &[bool], usize)] = &[
+        ("pass-1 out-of-range", "1", &[false, false, true], 1),
+        (
+            "pass-2 out-of-range after recovery",
+            "1",
+            &[true, false, false, false, true],
+            3,
+        ),
+        (
+            "pass-2 veto-read TargetMissed",
+            "1",
+            &[true, false, true, false, true],
+            4,
+        ),
+        ("pass-1 unparseable", "invalid", &[false, false, true], 1),
+        (
+            "pass-2 veto-read unparseable",
+            "invalid",
+            &[true, false, true, false, true],
+            4,
+        ),
+    ];
+    for &(label, target, seq, expected_reads) in cases {
+        let registry = WorkerRegistry::new();
+        registry.set_overload_shed(true);
+        let (worker, reads) = ScriptedOverload::with_counter("grpc://target-miss:1", MODEL, seq);
+        registry.register(worker).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-smg-target-worker", target.parse().unwrap());
+        let inputs = PlacementInputs {
+            headers: Some(&headers),
+            ..Default::default()
+        };
+        let miss = select_single(
+            &registry,
+            &policies,
+            MODEL,
+            RoutingPool::GrpcPipelineRegular,
+            None,
+            inputs,
+            Stated::nothing,
+        )
+        .expect_err("nonexistent strict target must miss");
+        let failure = single_failure(
+            &registry,
+            MODEL,
+            RoutingPool::GrpcPipelineRegular,
+            None,
+            miss,
+        );
+        assert!(
+            matches!(failure, PlacementFailure::Unavailable),
+            "{label}: strict target miss must classify as Unavailable without resampling overload, got {failure:?}"
+        );
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            expected_reads,
+            "{label}: must not resample trailing overload flag"
+        );
+    }
+}
+
+#[test]
+fn classic_overload_shed_in_range_strict_target_preserves_live_overload_shed() {
+    let registry = WorkerRegistry::new();
+    registry.set_overload_shed(true);
+    // Simulates BasicWorker::set_overloaded write-before-publish window on target 0:
+    // pre-filter stale false -> target_among live true -> veto stale false -> classify live true.
+    let (worker, reads) =
+        ScriptedOverload::with_counter("grpc://target-live:1", MODEL, &[false, true, false, true]);
+    registry.register(worker).unwrap();
+    let policies = PolicyRegistry::new(PolicyConfig::ConsistentHashing);
+    let mut headers = HeaderMap::new();
+    headers.insert("x-smg-target-worker", "0".parse().unwrap());
+    let inputs = PlacementInputs {
+        headers: Some(&headers),
+        ..Default::default()
+    };
+    let miss = select_single(
+        &registry,
+        &policies,
+        MODEL,
+        RoutingPool::GrpcPipelineRegular,
+        None,
+        inputs,
+        Stated::nothing,
+    )
+    .expect_err("in-range target rejected by live overload must miss");
+    let failure = single_failure(
+        &registry,
+        MODEL,
+        RoutingPool::GrpcPipelineRegular,
+        None,
+        miss,
+    );
+    assert!(
+        matches!(failure, PlacementFailure::AllOverloaded(_)),
+        "in-range strict target live overload miss must preserve AllOverloaded shed, got {failure:?}"
+    );
+    assert_eq!(reads.load(Ordering::Relaxed), 4);
 }
 
 #[test]
