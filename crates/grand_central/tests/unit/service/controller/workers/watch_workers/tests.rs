@@ -706,7 +706,7 @@ async fn a_place_of_the_run_before_is_told_to_start_again() {
 fn fresh(first: u64) -> Leader {
     let (store, log, feed) = journaled_from(&LeasePlace::Process, first);
     // The store must hear about the take before the term change and before the opening.
-    store.lead_taken();
+    store.lead_taken(1, true);
     store.lead_opened(clock());
     leading((store, log, feed))
 }

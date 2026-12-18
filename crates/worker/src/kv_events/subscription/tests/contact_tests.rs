@@ -12,7 +12,7 @@ fn open_unreachable_worker(script: Script) -> Arc<dyn Worker> {
             .engine_connector(engine)
             .build(),
     );
-    for _ in 0..8 {
+    for _ in 0..CircuitBreakerConfig::default().failure_threshold {
         worker.record_circuit_breaker_outcome(false);
     }
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);

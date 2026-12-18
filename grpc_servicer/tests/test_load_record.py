@@ -175,6 +175,10 @@ def test_core_only_clears_the_telemetry_and_keeps_the_core():
         (_record(waiting_requests=0), _record(waiting_requests=1), True),
         (_record(max_running_requests=8), _record(max_running_requests=9), True),
         (_record(), _record(waiting_uncached_tokens=0), True),
+        (_record(), _record(num_resident_tokens=0), True),
+        (_record(num_resident_tokens=0), _record(), True),
+        (_record(num_resident_tokens=0), _record(num_resident_tokens=100), True),
+        (_record(num_resident_tokens=100), _record(num_resident_tokens=100), False),
         (_record(token_usage=0.500), _record(token_usage=0.504), False),
         (_record(token_usage=0.500), _record(token_usage=0.506), True),
         (_record(token_usage=0.5), _record(token_usage=0.5, active_token_usage=0.497), False),
@@ -442,3 +446,103 @@ def test_the_poll_timeout_without_a_recorder_is_the_receive_timeout():
     recorder = load_record.LoadRecorder.optional(lambda rank: None, load_tick=0.1)
     assert load_record.poll_timeout_for(recorder, 1.0) == pytest.approx(0.1)
     assert load_record.poll_timeout_for(recorder, 0.05) == pytest.approx(0.05)
+
+
+def test_records_before_first_batch_emits_sequence_zero_load_only_heartbeats():
+    source, clock = Source(), Clock()
+    recorder = load_record.LoadRecorder(
+        source,
+        load_tick=0.1,
+        heartbeat_interval=1.0,
+        heartbeat_backoff=5.0,
+        records_before_first_batch=True,
+        ranks=(0, 1),
+        clock=clock,
+    )
+    first = recorder.heartbeats()
+    assert [(b.dp_rank, b.sequence_number, b.events) for b in first] == [
+        (0, 0, []),
+        (1, 0, []),
+    ]
+    assert [b.load.sample for b in first] == [1, 2]
+    assert all(b.load.load_only and b.load.cache_hit_rate == 0.5 for b in first)
+    clock.now += 0.5
+    assert recorder.heartbeats() == []
+    clock.now += 0.5
+    beats = recorder.heartbeats()
+    assert [(b.dp_rank, b.sequence_number) for b in beats] == [(0, 0), (1, 0)]
+    # Once rank 0 receives a real batch, rank 0 repeats that sequence while rank 1 stays at 0.
+    recorder.stamp(_batch(5, rank=0))
+    clock.now += 1.0
+    after = recorder.heartbeats()
+    assert [(b.dp_rank, b.sequence_number) for b in after] == [(0, 5), (1, 0)]
+
+
+@pytest.mark.asyncio
+async def test_stream_load_records_streams_load_only_batches_with_no_events():
+    source = Source()
+    metadata_sent = []
+    delivered = 0
+
+    class Context:
+        def cancelled(self):
+            return delivered >= 4
+
+        async def send_initial_metadata(self, metadata):
+            metadata_sent.append(metadata)
+
+    batches = []
+    async for batch in load_record.stream_load_records(
+        source,
+        Context(),
+        ranks=(0, 1),
+        load_tick=0.01,
+        heartbeat_interval=0.05,
+        heartbeat_backoff=0.2,
+    ):
+        delivered += 1
+        batches.append(batch)
+        if delivered == 2:
+            source.record.running_requests = 4
+
+    assert metadata_sent == [()]
+    assert [(b.dp_rank, b.sequence_number, list(b.events)) for b in batches[:2]] == [
+        (0, 0, []),
+        (1, 0, []),
+    ]
+    assert all(b.load.load_only and b.load.cache_hit_rate == 0.5 for b in batches)
+    assert [b.load.sample for b in batches] == [1, 2, 3, 4]
+    assert [b.load.running_requests for b in batches[2:]] == [4, 4]
+
+
+def test_resident_token_change_during_backoff_emits_immediately():
+    source, clock = Source(), Clock()
+    recorder = load_record.LoadRecorder(
+        source,
+        load_tick=0.1,
+        heartbeat_interval=1.0,
+        heartbeat_backoff=5.0,
+        records_before_first_batch=True,
+        ranks=(0,),
+        clock=clock,
+    )
+    assert len(recorder.heartbeats()) == 1
+    # Two unchanged heartbeats put the rank into 5 s backoff.
+    clock.now += 1.0
+    assert len(recorder.heartbeats()) == 1
+    clock.now += 1.0
+    assert len(recorder.heartbeats()) == 1
+    clock.now += 1.0
+    assert recorder.heartbeats() == []
+    # Absent -> 0 and 0 -> 256 both emit within one tick during backoff.
+    source.record.num_resident_tokens = 0
+    clock.now += 0.1
+    present = recorder.heartbeats()
+    assert len(present) == 1
+    assert present[0].load.HasField("num_resident_tokens")
+    assert present[0].load.num_resident_tokens == 0
+    source.record.num_resident_tokens = 256
+    clock.now += 0.1
+    grown = recorder.heartbeats()
+    assert len(grown) == 1
+    assert grown[0].load.num_resident_tokens == 256
