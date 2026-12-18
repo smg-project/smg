@@ -3138,4 +3138,400 @@ pub(crate) mod tests {
         assert_eq!(seeded_seq.finish().unwrap(), "");
         assert_eq!(seeded_seq.append_token(4).unwrap(), "hello");
     }
+
+    fn synthetic_full_bytes(strip: bool) -> (HfTokenizer, u32) {
+        let mut vocab = Vocab::default();
+        let base_pieces = [
+            "<unk>",
+            "<s>",
+            "</s>",
+            "\u{2581}",
+            "\u{2581}hello",
+            "\u{2581}world",
+            "a",
+        ];
+        for (id, piece) in base_pieces.iter().enumerate() {
+            vocab.insert((*piece).to_string(), id as u32);
+        }
+        let byte_base = base_pieces.len() as u32;
+        for b in 0u16..=255 {
+            vocab.insert(format!("<0x{b:02X}>"), byte_base + u32::from(b));
+        }
+        let model = BPE::builder()
+            .vocab_and_merges(vocab, Merges::new())
+            .byte_fallback(true)
+            .unk_token("<unk>".into())
+            .build()
+            .expect("model");
+        let mut tokenizer = HfTokenizer::new(model);
+        let mut chain: Vec<DecoderWrapper> = vec![
+            Replace::new("\u{2581}", " ").expect("replace").into(),
+            ByteFallback::new().into(),
+            Fuse::new().into(),
+        ];
+        if strip {
+            chain.push(Strip::new(' ', 1, 0).into());
+        }
+        tokenizer.with_decoder(Some(Sequence::new(chain)));
+        tokenizer
+            .add_special_tokens([
+                AddedToken::from("<s>", true),
+                AddedToken::from("</s>", true),
+            ])
+            .expect("specials");
+        (tokenizer, byte_base)
+    }
+
+    #[test]
+    fn inline_byte_runs_decode_one_to_four_byte_utf8_and_multi_char_runs_without_window() {
+        use crate::{
+            huggingface::{rendered_ids, HuggingFaceTokenizer},
+            sequence::Sequence as Seq,
+            token_text::tests::ForwardingTokenizer,
+            traits::Tokenizer as TokenizerTrait,
+        };
+
+        assert_eq!(size_of::<ByteFallbackStream>(), 48);
+        for strip in [false, true] {
+            let (hf_tok, base) = synthetic_full_bytes(strip);
+            let b_id = |b: u8| base + u32::from(b);
+            let hf = HuggingFaceTokenizer::from_tokenizer(hf_tok);
+            let table = Arc::clone(hf.byte_fallback_pieces().expect("piece table"));
+            let direct: Arc<dyn TokenizerTrait> = Arc::new(hf);
+            let window = ForwardingTokenizer::window_only(Arc::clone(&direct));
+
+            // 1-, 2-, 3-, and 4-byte scalars back to back (including U+10FFFF lead `0xF4`
+            // inside STREAM_RUN after `'A'` and from STREAM_FAST), plus skipped special while
+            // pending_len == 0 and closing plain token returning to STREAM_FAST.
+            let mut ids = vec![4u32]; // "\u{2581}hello"
+            for &b in "Aé中😀\u{10FFFF}".as_bytes() {
+                ids.push(b_id(b));
+            }
+            ids.push(1); // skipped "<s>" while pending_len == 0 stays in STREAM_RUN
+            ids.push(5); // "\u{2581}world" closes run -> STREAM_FAST
+
+            let before = rendered_ids();
+            let mut raw =
+                ByteFallbackStream::new(Arc::clone(&table), Arc::clone(&direct), true, false, None);
+            let mut raw_out = String::new();
+            for &id in &ids {
+                let _ = raw.step_into(id, &mut raw_out).unwrap();
+            }
+            assert_eq!(rendered_ids() - before, 0);
+            assert!(raw.window.is_none());
+            assert_eq!(raw.state, STREAM_FAST);
+
+            // Also verify lead `0xF4` (`U+10FFFF`) directly from STREAM_FAST stays off window.
+            let before_f4 = rendered_ids();
+            for &b in "\u{10FFFF}".as_bytes() {
+                let _ = raw.step_into(b_id(b), &mut raw_out).unwrap();
+            }
+            assert_eq!(rendered_ids() - before_f4, 0);
+            assert!(raw.window.is_none());
+            assert_eq!(raw.state, STREAM_RUN);
+            let _ = raw.step_into(5, &mut raw_out).unwrap();
+            assert_eq!(raw.state, STREAM_FAST);
+
+            let mut sd = Seq::new_with_options(Arc::clone(&direct), true);
+            let mut sw = Seq::new_with_options(Arc::clone(&window), true);
+            let mut d_out = String::new();
+            let mut w_out = String::new();
+            for &id in &ids {
+                let da = sd.append_token_into(id, &mut d_out).unwrap();
+                let wa = sw.append_token_into(id, &mut w_out).unwrap();
+                assert_eq!(da, wa, "strip={strip} id={id}");
+                assert_eq!(d_out, w_out, "strip={strip} id={id}");
+            }
+            assert_eq!(sd.finish().unwrap(), sw.finish().unwrap());
+
+            // Byte run starting from STREAM_EMPTY and after lone `\u{2581}` under Strip.
+            let mut run_after_space = vec![4u32, 3];
+            for &b in "é中😀".as_bytes() {
+                run_after_space.push(b_id(b));
+            }
+            run_after_space.push(5);
+            let before2 = rendered_ids();
+            let mut sd2 = Seq::new_with_options(Arc::clone(&direct), true);
+            let mut d2_out = String::new();
+            for &id in &run_after_space {
+                let _ = sd2.append_token_into(id, &mut d2_out).unwrap();
+            }
+            d2_out.push_str(&sd2.finish().unwrap());
+            assert_eq!(rendered_ids() - before2, 0);
+            let mut sw2 = Seq::new_with_options(Arc::clone(&window), true);
+            let mut w2_out = String::new();
+            for &id in &run_after_space {
+                let _ = sw2.append_token_into(id, &mut w2_out).unwrap();
+            }
+            w2_out.push_str(&sw2.finish().unwrap());
+            assert_eq!(d2_out, w2_out);
+
+            let mut empty_stream =
+                ByteFallbackStream::new(Arc::clone(&table), Arc::clone(&direct), true, false, None);
+            let mut e_out = String::new();
+            let before3 = rendered_ids();
+            for &b in "é中😀".as_bytes() {
+                let _ = empty_stream.step_into(b_id(b), &mut e_out).unwrap();
+            }
+            assert_eq!(empty_stream.state, STREAM_RUN);
+            assert!(empty_stream.window.is_none());
+            assert_eq!(e_out, "é中😀");
+            assert!(empty_stream.step_into(3, &mut e_out).unwrap());
+            assert_eq!(empty_stream.state, STREAM_FAST);
+            assert_eq!(e_out, "é中😀 ");
+            assert_eq!(rendered_ids() - before3, 0);
+        }
+    }
+
+    #[test]
+    fn inline_byte_runs_spill_invalid_overlong_surrogate_fffd_and_strip_space_to_window() {
+        use crate::{
+            huggingface::HuggingFaceTokenizer, sequence::Sequence as Seq,
+            token_text::tests::ForwardingTokenizer, traits::Tokenizer as TokenizerTrait,
+        };
+
+        for strip in [false, true] {
+            let (hf_tok, base) = synthetic_full_bytes(strip);
+            let b_id = |b: u8| base + u32::from(b);
+            let hf = HuggingFaceTokenizer::from_tokenizer(hf_tok);
+            let direct: Arc<dyn TokenizerTrait> = Arc::new(hf);
+            let window = ForwardingTokenizer::window_only(Arc::clone(&direct));
+
+            let cases: Vec<Vec<u32>> = vec![
+                // `<0x20>` space under Strip (including followed by invalid bytes)
+                vec![4, b_id(0x20), b_id(0xC0), b_id(0xAF), 6],
+                vec![b_id(0x20), b_id(0x41)],
+                vec![4, b_id(0x41), b_id(0x20), b_id(0xC0), b_id(0xAF), 6],
+                // Overlong 2-byte (`C0 AF`, `C1 BF`) from STREAM_FAST and inside STREAM_RUN
+                vec![4, b_id(0xC0), b_id(0xAF), 6],
+                vec![4, b_id(0x41), b_id(0xC0), b_id(0xAF)],
+                vec![b_id(0xC1), b_id(0xBF)],
+                // Overlong 3-byte (`E0 80 AF`) and 2-byte invalid prefix cut by finish (`E0 80`)
+                vec![4, b_id(0xE0), b_id(0x80), b_id(0xAF), 6],
+                vec![4, b_id(0xE0), b_id(0x80)],
+                // UTF-16 surrogate (`ED A0 80`) and 2-byte surrogate prefix cut by finish (`ED A0`)
+                vec![4, b_id(0xED), b_id(0xA0), b_id(0x80), 6],
+                vec![4, b_id(0xED), b_id(0xA0)],
+                // Overlong 4-byte (`F0 80 80 AF`) and 2-byte invalid prefix (`F0 80`)
+                vec![4, b_id(0xF0), b_id(0x80), b_id(0x80), b_id(0xAF), 6],
+                vec![4, b_id(0xF0), b_id(0x80)],
+                // Above U+10FFFF: `F4 90`, `F5 80` from STREAM_FAST and in STREAM_RUN after `'A'`,
+                // and `<0xF5>` + 3 continuations (both from STREAM_FAST and inside STREAM_RUN)
+                vec![4, b_id(0xF4), b_id(0x90)],
+                vec![4, b_id(0xF5), b_id(0x80)],
+                vec![4, b_id(0x41), b_id(0xF5), b_id(0x80)],
+                vec![4, b_id(0xF5), b_id(0x80), b_id(0x80), b_id(0x80), 6],
+                vec![
+                    4,
+                    b_id(0x41),
+                    b_id(0xF5),
+                    b_id(0x80),
+                    b_id(0x80),
+                    b_id(0x80),
+                ],
+                // Literal U+FFFD (`EF BF BD`) stays held until next token/finish, never early
+                vec![4, b_id(0xEF), b_id(0xBF), b_id(0xBD), 6],
+                vec![b_id(0xEF), b_id(0xBF), b_id(0xBD)],
+                // Stray continuation / non-continuation mid-sequence (`E4 41`, `E4 41 41`, `C3 41`)
+                vec![4, b_id(0x80), 6],
+                vec![4, b_id(0xE4), b_id(0x41), 6],
+                vec![4, b_id(0xE4), b_id(0x41), b_id(0x41), 6],
+                vec![4, b_id(0xC3), b_id(0x41), 6],
+                // Valid emitted char collapsed by later invalid byte -> exact U+FFFD count
+                vec![4, b_id(0xE4), b_id(0xB8), b_id(0xAD), b_id(0xFF), 6],
+                // Lone `\u{2581}` anchor materialized when byte run collapses
+                vec![4, 3, b_id(0xE4), b_id(0xB8), b_id(0xAD), b_id(0xFF), 6],
+                // Skipped special / absent id mid-incomplete-run vs non-byte interruption
+                vec![4, b_id(0xE4), 1, b_id(0xB8), b_id(0xAD)],
+                vec![4, b_id(0xE4), 1],
+                vec![4, b_id(0xE4), 999],
+                vec![4, b_id(0xE4), 5],
+            ];
+
+            for skip in [false, true] {
+                for ids in &cases {
+                    let mut sd = Seq::new_with_options(Arc::clone(&direct), skip);
+                    let mut sw = Seq::new_with_options(Arc::clone(&window), skip);
+                    for &id in ids {
+                        let d = sd.append_token(id).unwrap();
+                        let w = sw.append_token(id).unwrap();
+                        assert_eq!(d, w, "strip={strip} skip={skip} ids={ids:?} id={id}");
+                        assert_eq!(
+                            sd.prefix_mismatches(),
+                            sw.prefix_mismatches(),
+                            "mismatch count strip={strip} skip={skip} ids={ids:?} id={id}"
+                        );
+                    }
+                    assert_eq!(
+                        sd.finish().unwrap(),
+                        sw.finish().unwrap(),
+                        "finish strip={strip} skip={skip} ids={ids:?}"
+                    );
+                    assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
+                }
+
+                // Character cut across seed end: byte tail goes to window and completes whole.
+                let seed = vec![4u32, b_id(0xE4), b_id(0xB8)];
+                let mut sd = Seq::with_tokens_and_options(Arc::clone(&direct), seed.clone(), skip);
+                let mut sw = Seq::with_tokens_and_options(Arc::clone(&window), seed, skip);
+                for &id in &[b_id(0xAD), 5] {
+                    assert_eq!(sd.append_token(id).unwrap(), sw.append_token(id).unwrap());
+                }
+                assert_eq!(sd.finish().unwrap(), sw.finish().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn inline_byte_run_reset_and_finish_clear_pending_state_for_reuse() {
+        use crate::{
+            huggingface::{rendered_ids, HuggingFaceTokenizer},
+            sequence::Sequence as Seq,
+            token_text::tests::ForwardingTokenizer,
+            traits::Tokenizer as TokenizerTrait,
+        };
+
+        let (hf_tok, base) = synthetic_full_bytes(true);
+        let b_id = |b: u8| base + u32::from(b);
+        let hf = HuggingFaceTokenizer::from_tokenizer(hf_tok);
+        let table = Arc::clone(hf.byte_fallback_pieces().expect("piece table"));
+        let direct: Arc<dyn TokenizerTrait> = Arc::new(hf);
+        let window = ForwardingTokenizer::window_only(Arc::clone(&direct));
+
+        // Incomplete valid prefix dropped cleanly by finish without allocating BfWindow.
+        let mut raw =
+            ByteFallbackStream::new(Arc::clone(&table), Arc::clone(&direct), true, false, None);
+        let mut out = String::new();
+        let before = rendered_ids();
+        assert!(!raw.step_into(b_id(0xE4), &mut out).unwrap());
+        assert!(!raw.step_into(b_id(0xB8), &mut out).unwrap());
+        assert_eq!(raw.state, STREAM_RUN);
+        assert_eq!(raw.pending_len(), 2);
+        assert!(raw.finish().unwrap().is_empty());
+        assert_eq!(out, "");
+        assert_eq!(raw.state, STREAM_EMPTY);
+        assert_eq!(raw.pending_len(), 0);
+        assert_eq!(raw.emitted_char(), None);
+        assert!(raw.window.is_none());
+        assert_eq!(rendered_ids() - before, 0);
+
+        // Reuse after finish starts fresh: Strip removes leading space on `\u{2581}hello`.
+        assert!(raw.step_into(4, &mut out).unwrap());
+        assert_eq!(out, "hello");
+
+        // Mid-run reset() clears pending_len, emitted_char, and has_anchor.
+        out.clear();
+        assert!(raw.step_into(b_id(0x41), &mut out).unwrap());
+        assert!(!raw.step_into(b_id(0xE4), &mut out).unwrap());
+        assert!(!raw.step_into(b_id(0xB8), &mut out).unwrap());
+        assert_eq!(raw.state, STREAM_RUN);
+        assert_eq!(raw.emitted_char(), Some('A'));
+        assert_eq!(raw.pending_len(), 2);
+        raw.reset();
+        assert_eq!(raw.state, STREAM_EMPTY);
+        assert_eq!(raw.emitted_char(), None);
+        assert_eq!(raw.pending_len(), 0);
+        assert!((raw.meta() & META_ANCHOR) == 0);
+
+        // After reset(), stray `<0xAD>` must not complete stale `<0xE4><0xB8>` -> `"中"`.
+        let mut sd = Seq::new_with_options(Arc::clone(&direct), true);
+        let mut sw = Seq::new_with_options(Arc::clone(&window), true);
+        for &id in &[4u32, b_id(0xE4), b_id(0xB8)] {
+            assert_eq!(sd.append_token(id).unwrap(), sw.append_token(id).unwrap());
+        }
+        sd.clear();
+        sw.clear();
+        for &id in &[b_id(0xAD), 5] {
+            assert_eq!(sd.append_token(id).unwrap(), sw.append_token(id).unwrap());
+        }
+        assert_eq!(sd.finish().unwrap(), sw.finish().unwrap());
+    }
+
+    #[test]
+    fn byte_runs_match_window_on_odd_piece_fixture_empty_space_and_valid_runs() {
+        use crate::{
+            huggingface::HuggingFaceTokenizer, sequence::Sequence as Seq,
+            token_text::tests::ForwardingTokenizer, traits::Tokenizer as TokenizerTrait,
+        };
+
+        let build_odd = |with_empty: bool| -> Arc<dyn TokenizerTrait> {
+            let pieces = [
+                "<unk>",
+                "<s>",
+                "</s>",
+                "x",
+                " ",
+                "\u{2581}",
+                "  ",
+                "\u{2581}\u{2581}",
+                if with_empty { "" } else { "y" },
+                "<0x20>",
+                "<0xE6>",
+                "<0x97>",
+                "<0xA5>",
+                "<0xFF>",
+                "<0xff>",
+            ];
+            let mut vocab = Vocab::default();
+            for (id, p) in pieces.iter().enumerate() {
+                vocab.insert((*p).to_string(), id as u32);
+            }
+            let model = BPE::builder()
+                .vocab_and_merges(vocab, Merges::new())
+                .byte_fallback(true)
+                .unk_token("<unk>".into())
+                .build()
+                .expect("model");
+            let mut hf = HfTokenizer::new(model);
+            hf.with_decoder(Some(Sequence::new(vec![
+                Replace::new("\u{2581}", " ").expect("replace").into(),
+                ByteFallback::new().into(),
+                Fuse::new().into(),
+                Strip::new(' ', 1, 0).into(),
+            ])));
+            hf.add_special_tokens([
+                AddedToken::from("<s>", true),
+                AddedToken::from("</s>", true),
+            ])
+            .expect("specials");
+            let _ = hf.add_tokens([
+                AddedToken::from("x", false),
+                AddedToken::from("\u{2581}", false),
+            ]);
+            Arc::new(HuggingFaceTokenizer::from_tokenizer(hf))
+        };
+
+        for with_empty in [true, false] {
+            let direct = build_odd(with_empty);
+            let window = ForwardingTokenizer::window_only(Arc::clone(&direct));
+            let cases: Vec<Vec<u32>> = vec![
+                // Empty piece inside a valid 3-byte run: `<0xE6>`, `""`, `<0x97>`, `<0xA5>`
+                vec![3, 10, 8, 11, 12, 3],
+                // Valid byte run after stripped lone space + empty piece
+                vec![3, 5, 8, 10, 11, 12, 3],
+                // Reviewers' case with valid character + trailing lead instead of invalid bytes,
+                // and with invalid bytes so `has_empty_piece` stays pinned under odd-piece runs
+                vec![3, 5, 8, 10, 11, 12, 10],
+                vec![3, 5, 8, 13, 13, 13, 13, 10],
+                // Doubled strip char + `<0x20>` byte token + valid run + duplicate `<0xFF>`
+                vec![6, 7, 9, 10, 11, 12, 13, 14, 3],
+            ];
+            for skip in [false, true] {
+                for ids in &cases {
+                    let mut sd = Seq::new_with_options(Arc::clone(&direct), skip);
+                    let mut sw = Seq::new_with_options(Arc::clone(&window), skip);
+                    for &id in ids {
+                        assert_eq!(
+                            sd.append_token(id).unwrap(),
+                            sw.append_token(id).unwrap(),
+                            "with_empty={with_empty} skip={skip} ids={ids:?} id={id}"
+                        );
+                        assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
+                    }
+                    assert_eq!(sd.finish().unwrap(), sw.finish().unwrap());
+                    assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
+                }
+            }
+        }
+    }
 }
