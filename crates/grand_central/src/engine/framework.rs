@@ -122,7 +122,7 @@ pub(crate) use request_match::TenantBands;
 pub(crate) use request_match::{HeaderAsked, RequestMatch, Tenant};
 pub(crate) use request_sharing::{BesideAPair, CountedRings, HoldersNamed, OfOneModel, RingRead};
 #[cfg(feature = "in-process")]
-pub(crate) use series::{render_hosts, render_spec};
+pub(crate) use series::{render_hosts, render_session_table_full, render_spec};
 use vetoed::{AllVetoed, Count, Half};
 
 /// Drops candidates before scoring. A `soft` filter steps aside when it would
