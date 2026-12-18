@@ -990,13 +990,13 @@ fn a_v4_v3_or_other_models_request_keeps_its_messages_when_its_prompt_lists_tool
     }
 }
 
-/// The profile runs before `normalize` migrates the deprecated fields, and
-/// reads them as the migration will: `functions` as the tools, and
-/// `function_call` as the choice where `tool_choice` is absent. One
-/// normalization gives the shape DeepSeek's API gives the migrated request,
+/// `normalize` converts the deprecated fields before the profile runs:
+/// `functions` to the tools, and `function_call` to the choice where
+/// `tool_choice` is absent. The rule reads the converted fields, so one
+/// normalization gives the shape DeepSeek's API gives the converted request,
 /// and a second changes nothing.
 #[test]
-fn deepseek_v41_reads_the_deprecated_function_fields_as_their_migration_does() {
+fn deepseek_v41_reads_the_deprecated_function_fields_after_their_conversion() {
     let weather = json!({"name": "get_weather",
         "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}});
     let tools = json!([{"type": "function", "function": weather}]);

@@ -140,7 +140,7 @@ fn open_with_a_system_message_for_tools(req: &mut ChatCompletionRequest) {
         .first()
         .is_some_and(|message| !matches!(message, ChatMessage::System { .. }));
     if opens_with_another_role
-        && req.declared_functions().next().is_some()
+        && req.tools.as_deref().is_some_and(|tools| !tools.is_empty())
         && is_v41(&req.model)
         && lists_tools(req)
     {
@@ -167,16 +167,13 @@ fn open_with_a_system_message_for_tools(req: &mut ChatCompletionRequest) {
 /// function the request does not declare, so for every request the gateway
 /// renders, the first is declared exactly when any is. Searching every name
 /// against every tool would take time in the product of two lengths the
-/// client sets. The request is read as `normalize` leaves it, through the
-/// readers its migration of the deprecated fields uses
-/// (`declared_functions`, `tool_choice_after_migration`), since the
-/// profile's rewrites run before that migration.
+/// client sets. `normalize` converts the deprecated `functions` and
+/// `function_call` before the profile runs, so the tools and the choice are
+/// read from `tools` and `tool_choice` alone.
 fn lists_tools(req: &ChatCompletionRequest) -> bool {
-    let declares = |wanted: &str| {
-        req.declared_functions()
-            .any(|function| function.name == wanted)
-    };
-    match req.tool_choice_after_migration().as_deref() {
+    let declared = req.tools.as_deref().unwrap_or_default();
+    let declares = |wanted: &str| declared.iter().any(|tool| tool.function.name == wanted);
+    match &req.tool_choice {
         Some(ToolChoice::Value(ToolChoiceValue::None)) => false,
         Some(ToolChoice::Function { function, .. }) => declares(&function.name),
         Some(ToolChoice::AllowedTools { tools: allowed, .. }) => allowed
@@ -184,7 +181,7 @@ fn lists_tools(req: &ChatCompletionRequest) -> bool {
             .find_map(ToolReference::function_name)
             .is_some_and(declares),
         Some(ToolChoice::Value(ToolChoiceValue::Auto | ToolChoiceValue::Required)) | None => {
-            req.declared_functions().next().is_some()
+            !declared.is_empty()
         }
     }
 }
@@ -394,20 +391,20 @@ mod tests {
     use crate::{chat::ChatCompletionRequest, common::ToolChoice, validated::Normalizable};
 
     /// `lists_tools` answers what `prompt_tools` keeps, without copying a
-    /// tool: for each choice, typed or deprecated, and each declared list,
-    /// the prompt lists a tool exactly when `prompt_tools` keeps one of the
-    /// tools the migrated request declares, or narrows nothing and it
+    /// tool: for each choice, an absent one included, and each declared
+    /// list, the prompt lists a tool exactly when `prompt_tools` keeps one of
+    /// the tools the normalized request declares, or narrows nothing and it
     /// declares one. They part only where an allowed-tools choice names a
     /// function the request does not declare first, a request validation
-    /// refuses.
+    /// refuses. The requests write `tools` and `tool_choice`, the fields the
+    /// rule reads: `normalize` converts the deprecated `functions` and
+    /// `function_call` to them before the profile runs.
     #[test]
     fn lists_tools_agrees_with_prompt_tools_on_every_request_validation_accepts() {
         let tool = |name: &str| {
             json!({"type": "function", "function": {"name": name,
                 "parameters": {"type": "object", "properties": {}}}})
         };
-        let function =
-            |name: &str| json!({"name": name, "parameters": {"type": "object", "properties": {}}});
         let named = |name: &str| json!({"type": "function", "function": {"name": name}});
         let allowed = |names: &[&str]| {
             let tools: Vec<Value> = names
@@ -419,9 +416,7 @@ mod tests {
         let mut declarations = vec![json!({})];
         for names in [&[][..], &["a"], &["a", "b"]] {
             let tools: Vec<Value> = names.iter().map(|name| tool(name)).collect();
-            let functions: Vec<Value> = names.iter().map(|name| function(name)).collect();
             declarations.push(json!({"tools": tools}));
-            declarations.push(json!({"functions": functions}));
         }
         let mut choices = vec![json!({})];
         for choice in [
@@ -441,14 +436,6 @@ mod tests {
         ] {
             choices.push(json!({"tool_choice": choice}));
         }
-        for call in [
-            json!("none"),
-            json!("auto"),
-            json!({"name": "a"}),
-            json!({"name": "c"}),
-        ] {
-            choices.push(json!({"function_call": call}));
-        }
         for declaration in &declarations {
             for choice in &choices {
                 let mut body = json!({
@@ -462,10 +449,10 @@ mod tests {
                     body[key] = value.clone();
                 }
                 let sent: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
-                let mut migrated = sent.clone();
-                migrated.normalize();
-                let declared = migrated.tools.as_deref().unwrap_or_default();
-                let kept = migrated
+                let mut normalized = sent.clone();
+                normalized.normalize();
+                let declared = normalized.tools.as_deref().unwrap_or_default();
+                let kept = normalized
                     .tool_choice
                     .as_ref()
                     .and_then(|choice| prompt_tools(declared, choice));
@@ -474,11 +461,14 @@ mod tests {
                     continue;
                 }
                 assert!(
-                    matches!(migrated.tool_choice, Some(ToolChoice::AllowedTools { .. })),
+                    matches!(
+                        normalized.tool_choice,
+                        Some(ToolChoice::AllowedTools { .. })
+                    ),
                     "{body}: only an allowed-tools choice parts"
                 );
                 assert!(
-                    migrated.validate().is_err(),
+                    normalized.validate().is_err(),
                     "{body}: validation refuses it"
                 );
             }
