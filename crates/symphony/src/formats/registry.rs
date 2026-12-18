@@ -725,6 +725,10 @@ mod tests {
             ("XHToken/Spark-X2.6-1.7B", Table::Glm),
             ("stepfun-ai/Step-5-Preview-NVFP4", Table::Step5),
             ("stepfun-ai/Step-5-Preview-BF16", Table::Step5),
+            (
+                "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+                Table::MistralV13,
+            ),
         ] {
             assert_eq!(table_for(model), Some(table), "{model}");
             assert!(for_model(model).is_some(), "{model}");
@@ -784,6 +788,10 @@ mod tests {
             ("openbmb/MiniCPM5-1B", "openbmb/MiniCPM5-2B"),
             ("openbmb/MiniCPM5-1B-Base", "openbmb/MiniCPM5-2B-Base"),
             ("openbmb/MiniCPM5-1B-SFT", "openbmb/MiniCPM5-2B-SFT"),
+            (
+                "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+                "mistralai/Ministral-3-14B-Reasoning-2512",
+            ),
         ] {
             let format = for_model(group);
             assert!(format.is_some(), "{group}: not in the registry");

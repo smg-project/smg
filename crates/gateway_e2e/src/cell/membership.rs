@@ -1,11 +1,11 @@
-//! Checks of membership steps (`join`, `leave`, `restart`) and `joins: later`.
+//! Checks of membership steps (`join`, `leave`, `restart`, `replace`, `kill`) and `joins: later`.
 
 use std::collections::BTreeSet;
 
 use anyhow::{ensure, Context, Result};
 
 use super::{
-    each_text, not_supported_yet, placeholders, Cell, Condition, ReportRead, Step, Worker,
+    each_text, not_supported_yet, placeholders, Cell, Condition, Kill, ReportRead, Step,
     REQUEST_NUMBER,
 };
 
@@ -13,18 +13,17 @@ pub(super) struct Tracker<'a> {
     later: BTreeSet<&'a str>,
     started: BTreeSet<&'a str>,
     registered: BTreeSet<&'a str>,
+    alive: BTreeSet<&'a str>,
     gateways: &'a [String],
-    controller: bool,
-    grpc: bool,
+    leader: Option<&'a str>,
 }
 
 impl<'a> Tracker<'a> {
     pub(super) fn new(cell: &'a Cell, gateways: &'a [String]) -> Result<Self> {
-        let controller = cell.states_controller();
-        let grpc = cell.workers.iter().any(Worker::speaks_grpc);
         let mut later = BTreeSet::new();
         let mut started = BTreeSet::new();
         let mut registered = BTreeSet::new();
+        let mut alive = BTreeSet::new();
         for worker in &cell.workers {
             let name = worker.name.as_str();
             if worker.starts_later() {
@@ -32,16 +31,7 @@ impl<'a> Tracker<'a> {
             } else {
                 started.insert(name);
                 registered.insert(name);
-            }
-        }
-        if !later.is_empty() {
-            if controller {
-                return Err(not_supported_yet(
-                    "`workers[].joins: later` under `controller`",
-                ));
-            }
-            if grpc {
-                return Err(not_supported_yet("`workers[].joins: later` over gRPC"));
+                alive.insert(name);
             }
         }
         ensure!(
@@ -52,9 +42,9 @@ impl<'a> Tracker<'a> {
             later,
             started,
             registered,
+            alive,
             gateways,
-            controller,
-            grpc,
+            leader: cell.leader(),
         })
     }
 
@@ -63,7 +53,6 @@ impl<'a> Tracker<'a> {
         name: &'a str,
         known: &impl Fn(&str) -> Result<()>,
     ) -> Result<()> {
-        self.check_mode("`join`")?;
         known(name)?;
         ensure!(
             self.later.contains(name),
@@ -74,11 +63,11 @@ impl<'a> Tracker<'a> {
             "the worker `{name}` has already joined"
         );
         self.registered.insert(name);
+        self.alive.insert(name);
         Ok(())
     }
 
     pub(super) fn leave(&mut self, name: &str, known: &impl Fn(&str) -> Result<()>) -> Result<()> {
-        self.check_mode("`leave`")?;
         known(name)?;
         ensure!(
             self.started.contains(name),
@@ -91,15 +80,53 @@ impl<'a> Tracker<'a> {
         Ok(())
     }
 
-    pub(super) fn restart(&self, name: &str, known: &impl Fn(&str) -> Result<()>) -> Result<()> {
-        self.check_mode("`restart`")?;
-        if self.gateways.iter().any(|gateway| gateway == name) {
-            return Err(not_supported_yet("`restart` of a gateway"));
-        }
+    pub(super) fn restart(
+        &mut self,
+        name: &'a str,
+        known: &impl Fn(&str) -> Result<()>,
+    ) -> Result<()> {
+        self.refuse_non_worker("`restart`", name)?;
         known(name)?;
         ensure!(
             self.started.contains(name),
             "the worker `{name}` has not joined yet"
+        );
+        self.alive.insert(name);
+        Ok(())
+    }
+
+    pub(super) fn replace(
+        &mut self,
+        name: &'a str,
+        known: &impl Fn(&str) -> Result<()>,
+    ) -> Result<()> {
+        self.refuse_non_worker("`replace`", name)?;
+        known(name)?;
+        ensure!(
+            self.started.contains(name),
+            "the worker `{name}` has not joined yet"
+        );
+        ensure!(
+            self.registered.contains(name),
+            "the worker `{name}` has already left"
+        );
+        self.alive.insert(name);
+        Ok(())
+    }
+
+    pub(super) fn kill(&mut self, kill: &Kill, known: &impl Fn(&str) -> Result<()>) -> Result<()> {
+        let Kill::Process(name) = kill else {
+            return Err(not_supported_yet("`kill` at a lease point"));
+        };
+        self.refuse_non_worker("`kill`", name)?;
+        known(name)?;
+        ensure!(
+            self.started.contains(name.as_str()),
+            "the worker `{name}` has not joined yet"
+        );
+        ensure!(
+            self.alive.remove(name.as_str()),
+            "the worker `{name}` is already stopped"
         );
         Ok(())
     }
@@ -108,7 +135,7 @@ impl<'a> Tracker<'a> {
         match step {
             Step::Send(send) => {
                 if let Some(worker) = &send.to {
-                    self.require_started(worker)?;
+                    self.require_running(worker)?;
                 }
                 for value in send.headers.values() {
                     self.require_placeholders(value, true)?;
@@ -134,7 +161,7 @@ impl<'a> Tracker<'a> {
                 }
                 _ => {}
             },
-            Step::StateLoad(state) => self.require_started(&state.worker)?,
+            Step::StateLoad(state) => self.require_running(&state.worker)?,
             _ => {}
         }
         Ok(())
@@ -150,12 +177,14 @@ impl<'a> Tracker<'a> {
         Ok(())
     }
 
-    fn check_mode(&self, word: &str) -> Result<()> {
-        if self.controller {
-            return Err(not_supported_yet(&format!("{word} under `controller`")));
+    fn refuse_non_worker(&self, word: &str, name: &str) -> Result<()> {
+        if self.gateways.iter().any(|gateway| gateway == name) {
+            return Err(not_supported_yet(&format!("{word} of a gateway")));
         }
-        if self.grpc {
-            return Err(not_supported_yet(&format!("{word} over gRPC")));
+        if self.leader == Some(name) {
+            return Err(not_supported_yet(&format!(
+                "{word} of a controller replica"
+            )));
         }
         Ok(())
     }
@@ -164,6 +193,15 @@ impl<'a> Tracker<'a> {
         ensure!(
             self.started.contains(worker),
             "the worker `{worker}` has not joined yet"
+        );
+        Ok(())
+    }
+
+    fn require_running(&self, worker: &str) -> Result<()> {
+        self.require_started(worker)?;
+        ensure!(
+            self.alive.contains(worker),
+            "the worker `{worker}` is not running"
         );
         Ok(())
     }
