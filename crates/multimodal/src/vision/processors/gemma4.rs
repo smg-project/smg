@@ -696,6 +696,8 @@ enum SharePlan {
 
 impl SharePlan {
     fn for_batch<F: RgbSource>(frames: &[F], pixels: &Pixels) -> Self {
+        // Invalid batches stay on the per-frame one-off road so errors, their order, and
+        // `KEPT_KERNELS` admissions match per-frame encoding rather than preflighting ahead.
         if !pixels.do_resize
             || pixels.filter != FilterType::CatmullRom
             || frames.len() <= 1
@@ -1832,7 +1834,7 @@ mod tests {
         }
     }
 
-    /// `RgbFrameRef::has_valid_rgb` agrees with `RgbFrameRef::rgb` across sizes, lengths, and overflow.
+    /// `RgbFrameRef::has_valid_rgb` agrees with `rgb` across sizes, lengths, and overflow.
     #[test]
     fn rgb_frame_ref_validity_matches_rgb_across_sizes_and_overflow() {
         let buf = vec![0_u8; 64 * 64 * 3 + 3];
@@ -1860,7 +1862,7 @@ mod tests {
                 if n <= buf.len() {
                     lens.push(n);
                 }
-                if n + 1 <= buf.len() {
+                if n < buf.len() {
                     lens.push(n + 1);
                 }
             }

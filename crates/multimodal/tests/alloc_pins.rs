@@ -1216,6 +1216,89 @@ fn gemma4_shared_wide_kernel_drops_before_unrelated_later_images() {
     );
 }
 
+/// Retrying `[good, short]` leaves `KEPT_KERNELS` identical to retrying a one-frame one-off call:
+/// first call evicts nothing, second evicts only the oldest slot.
+#[test]
+fn gemma4_retried_malformed_clip_matches_one_off_cache_behavior() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let rgb = |w: u32, h: u32| -> Vec<u8> {
+        (0..(w as usize) * (h as usize) * 3)
+            .map(|i| (i % 251) as u8)
+            .collect()
+    };
+    let img =
+        |w: u32, h: u32| DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, rgb(w, h)).expect("rgb"));
+    let prime_four = |sizes: [(u32, u32); 4]| -> (Vec<DynamicImage>, [usize; 4]) {
+        let imgs: Vec<DynamicImage> = sizes.iter().map(|&(w, h)| img(w, h)).collect();
+        let mut hits = [0_usize; 4];
+        for (idx, (&(w, h), src)) in sizes.iter().zip(&imgs).enumerate() {
+            let first = counted(|| resize_bicubic_pil(src, 256, 160)).1.calls;
+            drop(resize_bicubic_pil(src, 256, 160));
+            let third = counted(|| resize_bicubic_pil(src, 256, 160)).1.calls;
+            assert!(third < first, "slot {idx} ({w}x{h}) must be cached");
+            hits[idx] = third;
+        }
+        (imgs, hits)
+    };
+    let hit_mask = |imgs: &[DynamicImage], hits: [usize; 4]| -> [bool; 4] {
+        std::array::from_fn(|i| {
+            counted(|| resize_bicubic_pil(&imgs[i], 256, 160)).1.calls == hits[i]
+        })
+    };
+    let processor =
+        Gemma4Processor::from_config_for(&PreProcessorConfig::default(), Modality::Video)
+            .expect("video processor");
+    let clip = VideoClipOptions::sampled_at(2.0);
+
+    // Arm 1: retry `[good(677x461), short]` twice.
+    let (kept_a, hits_a) = prime_four([(569, 353), (571, 359), (577, 367), (587, 373)]);
+    let good_a = rgb(677, 461);
+    let short_a = vec![11_u8; 677 * 461 * 3 - 3];
+    let bad_clip = [
+        RgbFrameRef {
+            width: 677,
+            height: 461,
+            data: &good_a,
+        },
+        RgbFrameRef {
+            width: 677,
+            height: 461,
+            data: &short_a,
+        },
+    ];
+    assert!(matches!(
+        processor.preprocess_video_rgb(&bad_clip, &clip),
+        Err(TransformError::ShapeError(_))
+    ));
+    assert_eq!(hit_mask(&kept_a, hits_a), [true, true, true, true]);
+    assert!(matches!(
+        processor.preprocess_video_rgb(&bad_clip, &clip),
+        Err(TransformError::ShapeError(_))
+    ));
+    let retry_mask = hit_mask(&kept_a, hits_a);
+
+    // Arm 2: retry one-frame one-off `[good(683x463)]` twice on four fresh kept slots.
+    let (kept_b, hits_b) = prime_four([(593, 379), (599, 383), (601, 389), (607, 397)]);
+    let good_b = rgb(683, 463);
+    let one_frame = [RgbFrameRef {
+        width: 683,
+        height: 463,
+        data: &good_b,
+    }];
+    assert!(processor.preprocess_video_rgb(&one_frame, &clip).is_ok());
+    assert_eq!(hit_mask(&kept_b, hits_b), [true, true, true, true]);
+    assert!(processor.preprocess_video_rgb(&one_frame, &clip).is_ok());
+    let one_off_mask = hit_mask(&kept_b, hits_b);
+
+    assert_eq!(retry_mask, one_off_mask);
+    assert_eq!(retry_mask, [false, true, true, true]);
+}
+
 /// The Inkling processor's rescaled path walks the resized image where the resize left it:
 /// it allocates what the resize and the plain preprocess of the resized image allocate,
 /// less the one copy the plain path takes of an RGB8 image, three bytes a pixel.
