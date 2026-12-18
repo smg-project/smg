@@ -220,6 +220,12 @@ const DEFAULT_REPLAY_IDLE: Duration = Duration::from_millis(250);
 /// (vLLM walks its whole buffer for each, from its oldest batch), and the
 /// bound only stops a publisher that outpaces the paging.
 const MAX_REPLAY_PAGES: usize = 64;
+
+/// How many other payloads than the replayed ones a rank's replayed batches
+/// credit as the engine's progress ([`LiveCopy::OtherPayload`]); past it,
+/// one more is not progress, so a publisher stuck under one sequence holds
+/// a bounded list under the relay's lock.
+const MAX_OTHER_PAYLOADS: usize = 16;
 /// One replay's time budget over all its pages, in replay timeouts: the
 /// publisher task reads no live batch meanwhile.
 const REPLAY_BUDGET_TIMEOUTS: u32 = 4;
@@ -1106,7 +1112,8 @@ enum LiveCopy {
     /// The live copy of a replayed batch, the first past the copies read
     /// before: the engine's progress, once.
     First,
-    /// A copy, or another payload, read before: not progress.
+    /// A copy, or another payload, read before, or another payload past
+    /// [`MAX_OTHER_PAYLOADS`]: not progress.
     Repeat,
     /// Another payload than the replayed one, which only the replay's last
     /// sequence reads as a duplicate: a live frame the replay cannot vouch
@@ -1130,7 +1137,8 @@ struct ReplayedAhead {
     /// progress once, for each copy that moves it on.
     copied_through: Option<u64>,
     /// The other payloads read live under those sequences: each is the
-    /// engine's progress once, and a repeat of one is not.
+    /// engine's progress once, and a repeat of one is not. At most
+    /// [`MAX_OTHER_PAYLOADS`].
     others: Vec<(u64, PayloadDigest)>,
 }
 
@@ -1153,7 +1161,7 @@ impl ReplayedAhead {
         };
         let digest = PayloadDigest::of(payload);
         if self.digests[at].1 != digest {
-            if self.others.contains(&(seq, digest)) {
+            if self.others.len() >= MAX_OTHER_PAYLOADS || self.others.contains(&(seq, digest)) {
                 return LiveCopy::Repeat;
             }
             self.others.push((seq, digest));

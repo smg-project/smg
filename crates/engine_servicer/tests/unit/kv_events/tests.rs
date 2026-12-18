@@ -1379,6 +1379,31 @@ fn cleared_payload() -> Vec<u8> {
     rmp_serde::to_vec_named(&batch).expect("encodes")
 }
 
+/// Other payloads than the replayed one are progress once each, up to
+/// `MAX_OTHER_PAYLOADS`; past it they are not, and the replayed payload's
+/// live copy keeps its credit.
+#[test]
+fn other_payloads_under_a_replayed_sequence_are_progress_up_to_a_bound() {
+    let replayed = b"the replayed batch".to_vec();
+    let mut ahead = ReplayedAhead {
+        digests: vec![(0, PayloadDigest::of(&replayed))],
+        ..ReplayedAhead::default()
+    };
+    let other = |n: usize| format!("another batch {n}").into_bytes();
+    for n in 0..MAX_OTHER_PAYLOADS {
+        assert_eq!(ahead.copy_read(0, &other(n)), LiveCopy::OtherPayload);
+    }
+    assert_eq!(ahead.copy_read(0, &other(0)), LiveCopy::Repeat);
+    assert_eq!(
+        ahead.copy_read(0, &other(MAX_OTHER_PAYLOADS)),
+        LiveCopy::Repeat
+    );
+    assert_eq!(ahead.others.len(), MAX_OTHER_PAYLOADS);
+    assert_eq!(ahead.copy_read(0, &replayed), LiveCopy::First);
+    assert_eq!(ahead.copy_read(0, &replayed), LiveCopy::Repeat);
+    assert_eq!(ahead.copy_read(1, &replayed), LiveCopy::NotReplayed);
+}
+
 #[test]
 fn restart_rules_read_the_same_on_every_wire() {
     let mut record = RankRecord {
