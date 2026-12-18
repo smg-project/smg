@@ -1232,7 +1232,7 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
         check(row, &v32, thinking, &messages, Some(expected));
     }
 
-    let v32_invalid_rows: [(&str, Vec<Value>); 6] = [
+    let v32_invalid_rows: [(&str, Vec<Value>); 8] = [
         (
             "incomplete run with unfillable gap under V3.2",
             vec![
@@ -1290,6 +1290,29 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
                 result("a", note(2)),
                 result("unknown", note(3)),
                 result("c", note(4)),
+            ],
+        ),
+        (
+            "reordered first run followed by excess second run under V3.2",
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                result("b", note(2)),
+                result("a", note(3)),
+                calls(&["c"]),
+                result("c", note(5)),
+                result("c", note(6)),
+            ],
+        ),
+        (
+            "reordered first run followed by invalid second run under V3.2",
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                result("b", note(2)),
+                result("a", note(3)),
+                calls(&["c", "d"]),
+                result("d", note(5)),
             ],
         ),
     ];

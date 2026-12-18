@@ -507,6 +507,26 @@ fn render_tool(
     }
 }
 
+fn render_tool_run(
+    prompt: &mut String,
+    indices: impl Iterator<Item = usize>,
+    messages: &[Value],
+    count: usize,
+    opens_thinking: bool,
+) {
+    for (offset, msg_idx) in indices.enumerate() {
+        render_tool(
+            prompt,
+            ToolResultPosition {
+                order: offset + 1,
+                count,
+            },
+            text(&messages[msg_idx], "content"),
+            opens_thinking,
+        );
+    }
+}
+
 /// An assistant message (`assistant_msg_template` is
 /// "{reasoning}{content}{tool_calls}<｜end▁of▁sentence｜>"): its reasoning and
 /// the thinking end token when the turn's thinking goes out (a turn with
@@ -637,38 +657,39 @@ pub(crate) fn render_messages(
                     .iter()
                     .take_while(|m| text(m, "role") == "tool")
                     .count();
+            let run_len = run_end - idx;
+            let first = tool_result_position(idx, full_messages).map_err(remap_err)?;
+            if run_len > first.count {
+                return Err(DsEncodingError::NoToolCalls);
+            }
+            let opens_thinking =
+                at_or_after_last_user(idx, last_user_idx) && thinking_mode.is_thinking();
             match ordered_tool_run(idx, run_end, full_messages) {
                 ToolRunOrder::Reordered(order) => {
-                    let first = tool_result_position(idx, full_messages).map_err(remap_err)?;
-                    let opens_thinking =
-                        at_or_after_last_user(idx, last_user_idx) && thinking_mode.is_thinking();
-                    for (offset, msg_idx) in order.into_iter().enumerate() {
-                        render_tool(
-                            prompt,
-                            ToolResultPosition {
-                                order: offset + 1,
-                                count: first.count,
-                            },
-                            text(&full_messages[msg_idx], "content"),
-                            opens_thinking,
-                        );
-                    }
+                    render_tool_run(
+                        prompt,
+                        order.into_iter(),
+                        full_messages,
+                        first.count,
+                        opens_thinking,
+                    );
                 }
                 ToolRunOrder::Invalid { offset } => {
-                    let run_len = run_end - idx;
-                    let id = text(&full_messages[idx + offset], "tool_call_id");
                     return Err(remap_err(DsEncodingError::InvalidToolMessages {
                         index: idx + offset,
                         context: format!(
-                            "tool_call_id \"{id}\" does not match the preceding assistant's first {run_len} tool_calls"
+                            "tool_call_id matches no unanswered call among the preceding assistant's first {run_len} tool_calls"
                         ),
                     }));
                 }
                 ToolRunOrder::Unchanged => {
-                    for i in idx..run_end {
-                        render_message(prompt, i, full_messages, last_user_idx, thinking_mode)
-                            .map_err(remap_err)?;
-                    }
+                    render_tool_run(
+                        prompt,
+                        idx..run_end,
+                        full_messages,
+                        first.count,
+                        opens_thinking,
+                    );
                 }
             }
             idx = run_end;
@@ -692,8 +713,8 @@ mod tests {
 
     use super::{
         super::deepseek_common::{
-            object_arguments_render_one_parameter_per_key_through, ASSISTANT_SP_TOKEN,
-            USER_SP_TOKEN,
+            kept_prompt_scratch_capacity, object_arguments_render_one_parameter_per_key_through,
+            ASSISTANT_SP_TOKEN, USER_SP_TOKEN,
         },
         *,
     };
@@ -1558,6 +1579,51 @@ mod tests {
                     assert_eq!(queried, *want, "{name}: order query mismatch");
                     let moved = order.iter().enumerate().any(|(i, &p)| i != p);
                     assert_eq!(query.is_some(), moved, "{name}: query Some/None mismatch");
+                    if moved {
+                        let mut aligned_msgs = vec![msgs[0].clone(), msgs[1].clone()];
+                        aligned_msgs.extend(order[2..].iter().map(|&idx| msgs[idx].clone()));
+                        let expected_chat = encode_messages(
+                            &aligned_msgs,
+                            ThinkingMode::Chat,
+                            &EncodeParams::default(),
+                        )
+                        .unwrap();
+                        assert_eq!(out, expected_chat, "{name}: full chat prompt mismatch");
+                        if results.len() < call_ids.len() {
+                            assert!(
+                                !out.contains("</function_results>"),
+                                "{name}: partial run must not close function_results: {out}"
+                            );
+                        }
+                        let mut with_next = msgs.clone();
+                        with_next.push(user("next"));
+                        let mut aligned_with_next = aligned_msgs;
+                        aligned_with_next.push(user("next"));
+                        let out_thinking = encode_messages(
+                            &with_next,
+                            ThinkingMode::Thinking,
+                            &EncodeParams::default(),
+                        )
+                        .unwrap();
+                        let expected_thinking = encode_messages(
+                            &aligned_with_next,
+                            ThinkingMode::Thinking,
+                            &EncodeParams::default(),
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            out_thinking, expected_thinking,
+                            "{name}: full thinking prompt mismatch"
+                        );
+                        if results.len() == call_ids.len() {
+                            assert!(
+                                out_thinking.contains(&format!(
+                                    "</function_results>\n\n{THINKING_END_TOKEN}"
+                                )),
+                                "{name}: reordered run before trailing user must close thinking: {out_thinking}"
+                            );
+                        }
+                    }
                 }
                 Expected::Invalid(want_idx) => {
                     let err = encoded.expect_err(&format!("{name}: expected InvalidToolMessages"));
@@ -1736,6 +1802,122 @@ mod tests {
         assert!(
             matches!(err, DsEncodingError::InvalidToolMessages { index: 3, .. }),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn excess_out_of_order_run_rejects_without_rendering_results() {
+        std::thread::spawn(|| {
+            assert_eq!(kept_prompt_scratch_capacity(), 0);
+            let big = "r".repeat(32 * 1024);
+            let msgs = [
+                user("excess"),
+                json!({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        tool_call(Some("c1"), "f1", "{}"),
+                        tool_call(Some("c2"), "f2", "{}"),
+                    ]
+                }),
+                tool_result(Some("c2"), &big),
+                tool_result(Some("c1"), &big),
+                tool_result(Some("extra"), &big),
+            ];
+            let err =
+                encode_messages(&msgs, ThinkingMode::Chat, &EncodeParams::default()).unwrap_err();
+            assert!(matches!(err, DsEncodingError::NoToolCalls), "{err}");
+            assert!(
+                kept_prompt_scratch_capacity() < 4096,
+                "excess run rendered tool results into scratch buffer: capacity={}",
+                kept_prompt_scratch_capacity()
+            );
+        })
+        .join()
+        .unwrap();
+
+        let n = 512;
+        let calls: Vec<Value> = (1..=n)
+            .map(|i| tool_call(Some(&format!("c{i}")), "f", "{}"))
+            .collect();
+        let mut msgs = vec![
+            user("large excess"),
+            json!({ "role": "assistant", "content": "", "tool_calls": calls }),
+            tool_result(Some("c2"), "r2"),
+            tool_result(Some("c1"), "r1"),
+        ];
+        for i in 3..=n {
+            msgs.push(tool_result(Some(&format!("c{i}")), "r"));
+        }
+        msgs.push(tool_result(Some("extra"), "extra"));
+        let err = encode_messages(&msgs, ThinkingMode::Chat, &EncodeParams::default()).unwrap_err();
+        assert!(matches!(err, DsEncodingError::NoToolCalls), "{err}");
+    }
+
+    #[test]
+    fn invalid_tool_run_error_wording_covers_exhausted_ids() {
+        let exhausted = [
+            user("stale echoed id"),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    tool_call(Some("a"), "f1", "{}"),
+                    tool_call(Some("b"), "f2", "{}"),
+                    tool_call(Some("c"), "f3", "{}"),
+                ]
+            }),
+            tool_result(Some("c"), "r1"),
+            tool_result(Some("c"), "r2"),
+            tool_result(Some("c"), "r3"),
+        ];
+        let err =
+            encode_messages(&exhausted, ThinkingMode::Chat, &EncodeParams::default()).unwrap_err();
+        assert!(
+            matches!(err, DsEncodingError::InvalidToolMessages { index: 3, .. }),
+            "{err}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains(
+                "matches no unanswered call among the preceding assistant's first 3 tool_calls"
+            ),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn invalid_tool_run_error_omits_oversized_id() {
+        let huge_id = "x".repeat(1024 * 1024);
+        let oversized = [
+            user("oversized id"),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    tool_call(Some("a"), "f1", "{}"),
+                    tool_call(Some(&huge_id), "f2", "{}"),
+                ]
+            }),
+            tool_result(Some(&huge_id), "rx"),
+        ];
+        let err =
+            encode_messages(&oversized, ThinkingMode::Chat, &EncodeParams::default()).unwrap_err();
+        assert!(
+            matches!(err, DsEncodingError::InvalidToolMessages { index: 2, .. }),
+            "{err}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.len() < 256,
+            "diagnostic echoed oversized tool_call_id: len={}",
+            msg.len()
+        );
+        assert!(
+            msg.contains(
+                "matches no unanswered call among the preceding assistant's first 1 tool_calls"
+            ),
+            "{msg}"
         );
     }
 }
