@@ -260,6 +260,8 @@ pub(crate) struct ByteLevelTableBuilder {
     /// (prepended ahead of `bytes` in [`Self::finish`], setting
     /// `ByteLevelTable::incomplete_end`).
     incomplete_bytes: Vec<u8>,
+    /// Space-padded valid UTF-8 prefixes aligned with `incomplete_bytes`
+    /// (moved into `ByteLevelTable::incomplete_text` in [`Self::finish`]).
     incomplete_text: String,
     /// Entry indices of packed non-incomplete byte pieces (`BYTES` /
     /// `SPECIAL_BYTES`) placed in `bytes` whose offsets shift by
@@ -305,11 +307,10 @@ impl ByteLevelTableBuilder {
     }
 
     /// Records a non-settled or invalid byte piece on the cold path. When
-    /// `is_incomplete` is true (derived in [`Self::push`] from the first
-    /// `std::str::from_utf8` scan: non-special, `error_len().is_none()`, and
-    /// `valid_up_to() < REREAD_PREFIX`), routes packed pieces into
-    /// `incomplete_bytes` so [`Self::finish`] prepends them below
-    /// `incomplete_end` without changing any flag value `0..=8`.
+    /// `incomplete_prefix` is `Some(len)` (non-special, `error_len().is_none()`,
+    /// and `len < REREAD_PREFIX`), routes packed pieces into `incomplete_bytes`
+    /// and writes `&bytes[..len]` with space padding into `incomplete_text` so
+    /// [`Self::finish`] places them below `incomplete_end`.
     #[cold]
     #[inline(never)]
     fn push_bytes(&mut self, bytes: &[u8], special: bool, incomplete_prefix: Option<usize>) {
@@ -937,12 +938,8 @@ const REREAD_PREFIX: usize = 32;
 #[derive(Default)]
 struct Withheld {
     bytes: Vec<u8>,
-    /// How many leading bytes render the same whatever follows
-    /// (`<=` [`cut_start`] of `bytes`): every character and every invalid
-    /// sequence in them is complete. A step reads only the bytes behind
-    /// `checked`; on the first withheld token a valid prefix shorter than
-    /// [`REREAD_PREFIX`] stays at `0` so the completing token settles in one
-    /// pass, and any later withheld token advances `checked` past it.
+    /// Validated prefix length (`<=` [`cut_start`] of `bytes`), or the deferred
+    /// Token 1 offset in `table.bytes` while `deferred_len != 0` (`bytes` empty).
     checked: usize,
     /// Whether the text of the `checked` bytes ends in U+FFFD, written in
     /// the bytes or standing for an invalid sequence.
@@ -1127,9 +1124,8 @@ impl Withheld {
 pub(crate) struct ByteLevelIncremental {
     table: Arc<ByteLevelTable>,
     pending: Withheld,
-    /// `0` while bytes are withheld; `active_limit(skip_special_tokens)` when
-    /// `pending` is empty. Lets a step test whole-text eligibility, skip
-    /// policy, and empty pending state in one range compare.
+    /// `0` while bytes are withheld or deferred (`deferred_len != 0`), else
+    /// `active_limit(skip_special_tokens)` (also tested by `finish_into`/`seed`).
     fast_limit: u8,
     skip_special_tokens: bool,
     unknown: UnknownId,
@@ -1232,6 +1228,20 @@ fn settled(text: &str) -> bool {
 /// character the model never finished, which a byte-level stream drops at
 /// its end and which a ByteFallback vocabulary's window counts to keep off
 /// its end.
+pub(crate) fn cut_start(bytes: &[u8]) -> usize {
+    let mut index = 0;
+    while index < bytes.len() {
+        match std::str::from_utf8(&bytes[index..]) {
+            Ok(_) => break,
+            Err(error) => match error.error_len() {
+                Some(invalid) => index += error.valid_up_to() + invalid,
+                None => return index + error.valid_up_to(),
+            },
+        }
+    }
+    bytes.len()
+}
+
 /// Whether `second` is a valid UTF-8 second byte after a multi-byte `lead` (`0xC2..=0xF4`).
 #[inline(always)]
 fn is_valid_utf8_second(lead: u8, second: u8) -> bool {
@@ -1297,20 +1307,6 @@ fn emit_deferred(
     out.push_str(encoded);
     out.push_str(suffix);
     true
-}
-
-pub(crate) fn cut_start(bytes: &[u8]) -> usize {
-    let mut index = 0;
-    while index < bytes.len() {
-        match std::str::from_utf8(&bytes[index..]) {
-            Ok(_) => break,
-            Err(error) => match error.error_len() {
-                Some(invalid) => index += error.valid_up_to() + invalid,
-                None => return index + error.valid_up_to(),
-            },
-        }
-    }
-    bytes.len()
 }
 
 impl ByteLevelIncremental {
