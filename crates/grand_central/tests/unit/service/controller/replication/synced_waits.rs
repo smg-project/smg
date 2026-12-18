@@ -6,10 +6,8 @@ use crate::service::controller::service::nomination;
 /// A wait no case of these runs out by itself.
 const FIVE_SECONDS: Duration = Duration::from_secs(5);
 
-/// The wait of a `StepDown` is met by the standby of a stream that stands
-/// and said it holds the head: by a hello at a place the log held, or by
-/// an acknowledgement. A place sent and not acknowledged meets nothing,
-/// and neither does a standby that said so and left.
+/// A `StepDown`'s wait is met by a standing stream's standby that said it holds the head, by a
+/// hello at a held place or an ack; not a place merely sent, nor a standby that said so and left.
 #[tokio::test(start_paused = true)]
 async fn a_wait_for_a_synced_standby_is_met_by_a_standing_streams_own_word() {
     let leader = Leader::leading();
@@ -21,14 +19,12 @@ async fn a_wait_for_a_synced_standby_is_met_by_a_standing_streams_own_word() {
     assert!(replication.synced_standby(term, "", wait).await.is_err());
     assert_eq!(begun.elapsed(), wait);
 
-    // A standby that joins at the start is sent the log, and has said
-    // nothing of it yet.
+    // Joined at the start: sent the log, has said nothing of it yet.
     let mut feed = joined(&replication, STANDBY, leader.term, START, 0, leader.at);
     let head = leader.log.head();
     assert_eq!(batch(feed.look(leader.at)).head_seq, head.seq);
     assert_eq!(feed.place, head);
     assert!(replication.synced_standby(term, "", wait).await.is_err());
-    // Its acknowledgement of the head meets the wait at once.
     feed.ack(head.seq);
     let begun = tokio::time::Instant::now();
     assert!(replication.synced_standby(term, "", wait).await.is_ok());
@@ -42,8 +38,8 @@ async fn a_wait_for_a_synced_standby_is_met_by_a_standing_streams_own_word() {
     assert!(replication.synced_standby(term, "", at_once).await.is_ok());
     drop(feed);
 
-    // A standby the log does not continue is restored. The snapshot sent
-    // is not its word: its acknowledgement of the snapshot's place is.
+    // A standby the log does not continue is restored: the snapshot is not its word, its
+    // acknowledgement of the snapshot's place is.
     let lost = past_the_head(&leader);
     let mut feed = joined(&replication, STANDBY, leader.term, lost, 0, leader.at);
     assert_eq!(resync(&mut feed, leader.at), Why::Place(lost));
@@ -93,10 +89,8 @@ async fn a_wait_for_a_synced_standby_is_over_at_once_where_no_standby_can_follow
     assert_eq!(begun.elapsed(), Duration::ZERO);
 }
 
-/// A stream that no poll has ended outlives its replica's lead. The log is
-/// restored at a lower place under a later leader, and leads again from
-/// there: the place that stream's standby acknowledged under the earlier
-/// term meets no wait of the later one.
+/// A stream no poll has ended outlives its replica's lead. The log is restored at a lower place and
+/// leads again from there: that standby's ack under the earlier term meets no later wait.
 #[tokio::test(start_paused = true)]
 async fn a_wait_for_a_synced_standby_reads_no_stream_of_an_earlier_term() {
     let leader = Leader::leading();
@@ -133,9 +127,8 @@ async fn a_wait_for_a_synced_standby_reads_no_stream_of_an_earlier_term() {
     drop(feed);
 }
 
-/// The wait ends with the lead: a replica whose fence no longer says it
-/// leads the term has nothing to hand over, and holds no call to the
-/// wait's bound.
+/// The wait ends with the lead: a replica whose fence no longer says it leads the term has
+/// nothing to hand over, and holds no call to the wait's bound.
 #[tokio::test(start_paused = true)]
 async fn a_wait_for_a_synced_standby_ends_unmet_where_the_lead_is_over() {
     let mut leader = Leader::leading();
@@ -169,10 +162,8 @@ fn past_the_fence(leader: &Leader) -> Instant {
     leader.at + ElectionSettings::default().renew_deadline + Duration::from_millis(1)
 }
 
-/// A `StepDown` that names a successor waits for that standby alone. A
-/// stream of another standby that holds the head meets nothing. The unmet
-/// wait says what its last look found: no stream of the standby named, or
-/// one whose standby has not said the head.
+/// A `StepDown` that names a successor waits for that standby alone. The unmet wait says what
+/// its last look found: no stream of the standby named, or one that has not said the head.
 #[tokio::test(start_paused = true)]
 async fn a_wait_for_a_named_standby_is_met_by_that_standbys_word_alone() {
     let leader = Leader::leading();
@@ -180,8 +171,8 @@ async fn a_wait_for_a_named_standby_is_met_by_that_standbys_word_alone() {
     let replication = leader.replication();
     let (term, wait, at_once) = (leader.term, Duration::from_millis(200), Duration::ZERO);
     let head = leader.log.head();
-    // Another standby holds the head: a wait for any standby is met, and
-    // the wait for the one named runs its whole length.
+    // Another standby holds the head: a wait for any standby is met, the wait for the one
+    // named runs its whole length.
     let other = joined(&replication, "controller-2", term, head, 0, leader.at);
     assert_eq!(replication.synced_standby(term, "", at_once).await, Ok(()));
     let begun = tokio::time::Instant::now();
@@ -189,13 +180,11 @@ async fn a_wait_for_a_named_standby_is_met_by_that_standbys_word_alone() {
     assert_eq!(unmet, Err(Unsynced::NotJoined));
     assert_eq!(begun.elapsed(), wait);
 
-    // The standby named joins at the start: its stream stands, and it has
-    // said nothing of the head.
+    // The standby named joins at the start: its stream stands, it has said nothing of the head.
     let mut feed = joined(&replication, STANDBY, term, START, 0, leader.at);
     assert_eq!(batch(feed.look(leader.at)).head_seq, head.seq);
     let unmet = replication.synced_standby(term, STANDBY, wait).await;
     assert_eq!(unmet, Err(Unsynced::Behind));
-    // Its own acknowledgement meets the wait at once.
     feed.ack(head.seq);
     let met = replication.synced_standby(term, STANDBY, at_once).await;
     assert_eq!(met, Ok(()));
@@ -206,11 +195,8 @@ async fn a_wait_for_a_named_standby_is_met_by_that_standbys_word_alone() {
     drop(other);
 }
 
-/// Behind a leave to a named successor a stream's end waits for the
-/// election's answer, and then names the successor with the take it left:
-/// the release is written by then, or its write failed. Every stream of
-/// the term says the same name, under the code and the words of any
-/// stream's end at a leave.
+/// Behind a named leave a stream's end waits for the election's answer (the release is written
+/// by then, or its write failed), then names the successor with the take it left, on every stream.
 #[test]
 fn a_stream_of_a_named_leave_ends_behind_the_elections_answer_and_names_the_successor() {
     let leader = Leader::leading();
@@ -247,10 +233,8 @@ fn a_stream_of_a_named_leave_ends_behind_the_elections_answer_and_names_the_succ
     }
 }
 
-/// A name stands for one term's leave. A stream ends as any other, with
-/// no detail, where no name was said, where the election dropped the word
-/// unanswered, and where the name is another term's. A second name under
-/// one term changes nothing and says no word: the first stands.
+/// A stream ends with no detail where no name was said, the election dropped the word unanswered,
+/// or the name is another term's. A second name under one term says no word: the first stands.
 #[test]
 fn a_stream_ends_with_no_name_where_the_election_left_no_lease_at_the_word() {
     let leader = Leader::leading();
@@ -278,8 +262,7 @@ fn a_stream_ends_with_no_name_where_the_election_left_no_lease_at_the_word() {
         .expect("the cell holds the answer's other end");
     unnamed(end_of(&mut feed, past).expect("the stream's end"));
 
-    // A second name under the term: the first stands, and the second
-    // says no word.
+    // A second name under the term: the first stands, the second says no word.
     let mut feed = leader.feed(START, RING);
     let first = leave_named(&feed.source, leader.term, STANDBY).expect("the name's word is said");
     let second = leave_named(&feed.source, leader.term, "controller-2");
