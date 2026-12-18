@@ -3103,15 +3103,14 @@ fn an_overload_shed_is_marked_and_throttled_under_its_own_allowance() {
         "model_id=\"shed-1\"",
         "reason=\"All workers for model 'shed-1' are overloaded\"",
         "workers=1",
-        "overloaded=1",
         "pool=regular 1",
         "suppressed=0",
     ] {
         assert!(line.contains(expected), "{expected} missing from {line:?}");
     }
     assert!(
-        !line.contains("available="),
-        "overload shed must not scan pool availability: {line:?}"
+        !line.contains("available=") && !line.contains("overloaded="),
+        "overload shed must log only pool-scoped O(1) counts: {line:?}"
     );
     refuse("shed-1");
     assert_eq!(count(), 1, "the model's second shed is counted");
@@ -3131,6 +3130,74 @@ fn an_overload_shed_is_marked_and_throttled_under_its_own_allowance() {
         overload::selection_shed(model),
     );
     assert_eq!(count(), before + 1, "an allowance of its own");
+}
+
+#[test]
+fn overload_shed_omits_mismatched_overloaded_field_for_wildcard_and_mixed_transports() {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let _subscriber = test_subscriber(EventLines(tracing::Level::WARN, Arc::clone(&lines)));
+    let registry = WorkerRegistry::new();
+    let http_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://mixed-http:8080")
+            .model(ModelCard::new("mixed-m"))
+            .worker_type(WorkerType::Regular)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let grpc_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://mixed-grpc:50051")
+            .model(ModelCard::new("mixed-m"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    for w in [&http_worker, &grpc_worker] {
+        registry.register(Arc::clone(w)).unwrap();
+        registry.set_worker_overloaded(w, true);
+    }
+    let site = RefusalSite {
+        function: "Router::route_typed_request",
+        mode: "Regular",
+        pools: &[("regular", RoutingPool::HttpRegular)],
+    };
+    let throttle = KeyedLogThrottle::new(10, Duration::from_secs(60), REFUSAL_LOG_MODELS);
+
+    report_refusal_under(
+        &throttle,
+        &registry,
+        site,
+        None,
+        "mixed-m",
+        overload::selection_shed("mixed-m"),
+    );
+    report_refusal_under(
+        &throttle,
+        &registry,
+        site,
+        None,
+        openai_protocol::UNKNOWN_MODEL_ID,
+        overload::selection_shed(openai_protocol::UNKNOWN_MODEL_ID),
+    );
+
+    let captured = lines.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    for line in captured.iter() {
+        assert!(
+            line.contains("workers=1") && line.contains("pool=regular 1"),
+            "expected HTTP-pool worker count in {line:?}"
+        );
+        assert!(
+            !line.contains("overloaded="),
+            "must not emit cross-transport or zero wildcard overloaded count: {line:?}"
+        );
+    }
 }
 
 /// A `no_available_workers` 503 for a name with no workers on any role

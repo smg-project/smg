@@ -2951,21 +2951,15 @@ fn report_refusal_with_counts(
         // The model is the caller's text: as a string field it is written
         // quoted, so a line break in it never starts a line of its own.
         if matches!(kind, Refusal::OverloadShed) {
-            // O(1) read: slice lengths and atomic overloaded count, no worker walk.
-            let (pool, overloaded) = match candidate_count {
+            // O(1) slice lengths only; no pool-scoped overload count exists without walking workers.
+            let pool = match candidate_count {
                 Some(candidates) => {
                     let role = site.pools.first().map_or("regular", |(role, _)| *role);
-                    (
-                        ShedPoolState {
-                            roles: vec![(role, candidates)],
-                        },
-                        candidates,
-                    )
+                    ShedPoolState {
+                        roles: vec![(role, candidates)],
+                    }
                 }
-                None => (
-                    ShedPoolState::of(registry, model_id, site.pools),
-                    registry.overloaded_worker_count(model_id),
-                ),
+                None => ShedPoolState::of(registry, model_id, site.pools),
             };
             warn!(
                 function = site.function,
@@ -2974,7 +2968,6 @@ fn report_refusal_with_counts(
                 model_id = model_id,
                 reason = reason,
                 workers = pool.workers(),
-                overloaded = overloaded,
                 pool = %pool,
                 suppressed = admitted.suppressed,
                 "{message}"

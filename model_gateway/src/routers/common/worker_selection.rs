@@ -629,11 +629,12 @@ mod tests {
 
         let registry = WorkerRegistry::new();
         registry.set_overload_shed(true);
-        for port in [18185, 18186] {
-            let w = worker(&format!("http://127.0.0.1:{port}"), false);
-            registry.register_or_replace(Arc::clone(&w));
-            registry.set_worker_overloaded(&w, true);
-        }
+        let overloaded = worker("http://127.0.0.1:18185", false);
+        let unhealthy = worker("http://127.0.0.1:18186", false);
+        unhealthy.set_status(openai_protocol::worker::WorkerStatus::NotReady);
+        registry.register_or_replace(Arc::clone(&overloaded));
+        registry.register_or_replace(Arc::clone(&unhealthy));
+        registry.set_worker_overloaded(&overloaded, true);
         let lines = every_line();
 
         let refused = WorkerSelector::new(&registry)
@@ -642,15 +643,20 @@ mod tests {
                 ..Default::default()
             })
             .await
-            .expect_err("all overloaded wildcard workers must shed");
+            .expect_err("all routable wildcard workers overloaded must shed");
 
         assert!(refused.extensions().get::<ReportedRefusal>().is_some());
         lines.assert(|captured| {
             let joined = captured.join("\n");
-            for expected in ["workers=2", "overloaded=2", "pool=regular 2"] {
+            for expected in ["workers=2", "pool=regular 2"] {
                 if !joined.contains(expected) {
                     return Err(format!("{expected} missing from {joined:?}"));
                 }
+            }
+            if joined.contains("overloaded=") {
+                return Err(format!(
+                    "filtered shed must not count unready candidates as overloaded: {joined:?}"
+                ));
             }
             Ok(())
         });
@@ -681,10 +687,13 @@ mod tests {
         assert!(refused.extensions().get::<ReportedRefusal>().is_some());
         lines.assert(|captured| {
             let joined = captured.join("\n");
-            for expected in ["workers=1", "overloaded=1", "pool=external 1"] {
+            for expected in ["workers=1", "pool=external 1"] {
                 if !joined.contains(expected) {
                     return Err(format!("{expected} missing from {joined:?}"));
                 }
+            }
+            if joined.contains("overloaded=") {
+                return Err(format!("unexpected overloaded field in {joined:?}"));
             }
             Ok(())
         });
