@@ -375,13 +375,10 @@ impl Rounds {
 
     /// Main subscription loop for a single worker.
     ///
-    /// With a `feed` (an events subscription: the sink and its id for the
-    /// worker) it says to the sink what the stream brings and, on exit, that
-    /// the worker left; without one it streams the worker's load records
-    /// alone. Exits when `shutdown_rx` fires or the backend returns
-    /// `Unimplemented`. A panic inside a round is an exit too: the sink
-    /// hears that the worker left, then the panic goes on to the task that
-    /// runs the loop. This is the one place that ends the task.
+    /// With a `feed`, streams KV events into the sink and notifies it on exit;
+    /// without one, streams load records alone. Falls back to `Role::Loads`
+    /// when events fail with `Unimplemented` or `FailedPrecondition` and a
+    /// load sink is set. Propagates panics after sink cleanup.
     pub(super) async fn subscription_loop<S>(
         worker: Arc<dyn Worker>,
         worker_url: String,
@@ -428,15 +425,38 @@ impl Rounds {
             // On to the task that runs the loop, which reports it.
             Err(panic) => std::panic::resume_unwind(panic),
         };
-        // The gauge is the events subscription's: a loads-only one a backend
-        // refuses leaves the worker on the poll, which is the designed
-        // fallback.
+        // The gauge is the events subscription's. A servicer without events
+        // or with a latched relay failure can still stream load records alone.
         if unsupported && events {
             Metrics::set_kv_events_unavailable(&worker_url, true);
             if let Some(state) = worker.runtime_state() {
                 state.set_kv_events_unavailable(true);
             }
+            if load_sink.is_some() {
+                let loads = WorkerSubscription::<S> {
+                    worker: &worker,
+                    worker_url: &worker_url,
+                    role: Role::Loads,
+                    model_id: &model_id,
+                    load_sink: load_sink.as_ref(),
+                    wake: wake.as_ref(),
+                };
+                Self::rounds_to_end(&loads, &mut shutdown_rx).await;
+            }
         }
+    }
+
+    fn warn_relay_failed(worker_url: &str, model_id: &str, reason: &str) {
+        warn!(
+            worker_url = %Endpoint::redacted_str(worker_url),
+            model_id,
+            reason,
+            "KV event relay failed permanently, disabling KV event \
+             subscription for this worker; cache-aware routing sees \
+             nothing of this worker's cache, and the model falls back \
+             to the approximate prefix tree only when no worker of it \
+             publishes events"
+        );
     }
 
     /// Round after round until the task is to end: `true` when the backend
@@ -450,6 +470,12 @@ impl Rounds {
     ) -> bool {
         let mut backoff = Backoff::new();
         loop {
+            if !matches!(
+                shutdown_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ) {
+                return false;
+            }
             match Self::subscription_round(sub, &mut backoff, shutdown_rx).await {
                 Round::Again => {}
                 Round::Backoff => {
@@ -577,6 +603,12 @@ impl Rounds {
                     }
                     return Round::Unsupported;
                 }
+                if e.code() == tonic::Code::FailedPrecondition
+                    && matches!(sub.role, Role::Index { .. })
+                {
+                    Self::warn_relay_failed(worker_url, sub.model_id, e.message());
+                    return Round::Unsupported;
+                }
                 if e.code() == tonic::Code::OutOfRange {
                     warn!(
                         worker_url = %Endpoint::redacted_str(worker_url),
@@ -645,6 +677,12 @@ impl Rounds {
                 Metrics::record_kv_event_stream_error(worker_url, error_class(e.code()));
                 if let Some(state) = sub.worker.runtime_state() {
                     state.record_kv_event_stream_error(e.code());
+                }
+                if e.code() == tonic::Code::FailedPrecondition
+                    && matches!(sub.role, Role::Index { .. })
+                {
+                    Self::warn_relay_failed(worker_url, sub.model_id, e.message());
+                    return Round::Unsupported;
                 }
                 if e.code() == tonic::Code::DataLoss {
                     warn!(
@@ -1032,6 +1070,7 @@ fn count_snapshot_chunk(
 #[cfg(test)]
 mod tests {
     mod contact_tests;
+    mod fallback_tests;
 
     use std::sync::Mutex;
 

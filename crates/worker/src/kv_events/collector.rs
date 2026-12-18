@@ -31,6 +31,25 @@ use crate::{
     UNKNOWN_MODEL_ID,
 };
 
+/// Outcome of [`KvEventHost::open`].
+pub enum KvEventOpen<S: KvEventSink> {
+    Feed(KvEventFeed<S>),
+    /// Current worker that cannot be indexed; run a loads-only stream.
+    LoadsOnly,
+    /// Start no stream for this registration.
+    Skip,
+}
+
+impl<S: KvEventSink> KvEventOpen<S> {
+    /// Returns the feed when [`Self::Feed`], or `None` otherwise.
+    pub fn into_feed(self) -> Option<KvEventFeed<S>> {
+        match self {
+            Self::Feed(feed) => Some(feed),
+            Self::LoadsOnly | Self::Skip => None,
+        }
+    }
+}
+
 /// What the collector asks of the side its events subscriptions feed. A
 /// loads-only subscription calls none of it.
 pub trait KvEventHost: Send + Sync + 'static {
@@ -46,16 +65,15 @@ pub trait KvEventHost: Send + Sync + 'static {
     /// call the collector.
     fn enroll(&self, worker: &Arc<dyn Worker>, model: &str) -> Self::Ticket;
 
-    /// The task opens the worker's place in the sink, ahead of its first
-    /// round. `None` ends the task: the host has said why and counted it.
-    /// The slot stays taken, so the worker is not offered again before its
-    /// removal or its next registration.
+    /// Open the worker's place in the sink ahead of its first round.
+    /// [`KvEventOpen::LoadsOnly`] runs a loads-only stream; [`KvEventOpen::Skip`]
+    /// ends the task. The slot stays taken until removal or re-registration.
     fn open(
         &self,
         ticket: Self::Ticket,
         worker: &Arc<dyn Worker>,
         model: &str,
-    ) -> Option<KvEventFeed<Self::Sink>>;
+    ) -> KvEventOpen<Self::Sink>;
 
     /// The model's last events subscription is gone: no slot of the model
     /// is left, active or held by a removal still under way. Told once each
@@ -391,13 +409,11 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 // first. The place is the collector's from here on: it goes
                 // with the loop, or with the job that says the worker left.
                 let feed = match ticket {
-                    Some(ticket) => {
-                        // `None`: the host has said why and counted it.
-                        let Some(feed) = opener.open(ticket, &worker, &loop_model_id) else {
-                            return;
-                        };
-                        Some(feed)
-                    }
+                    Some(ticket) => match opener.open(ticket, &worker, &loop_model_id) {
+                        KvEventOpen::Feed(feed) => Some(feed),
+                        KvEventOpen::LoadsOnly => None,
+                        KvEventOpen::Skip => return,
+                    },
                     None => None,
                 };
                 Rounds::subscription_loop(
@@ -837,8 +853,11 @@ mod tests {
     #[derive(Default)]
     struct RecordingHost {
         calls: parking_lot::Mutex<Vec<String>>,
-        /// Whether `open` refuses: the task then ends by itself, at once.
+        /// Whether `open` refuses with `Skip`: the task then ends by itself, at once.
         refuses_open: bool,
+        /// Whether `open` falls back to `LoadsOnly`.
+        loads_only_open: bool,
+        opened: tokio::sync::Notify,
     }
 
     impl RecordingHost {
@@ -857,16 +876,19 @@ mod tests {
                 .push(format!("enroll {model} {}", worker.url()));
         }
 
-        fn open(
-            &self,
-            (): (),
-            worker: &Arc<dyn Worker>,
-            model: &str,
-        ) -> Option<KvEventFeed<NullSink>> {
+        fn open(&self, (): (), worker: &Arc<dyn Worker>, model: &str) -> KvEventOpen<NullSink> {
             self.calls
                 .lock()
                 .push(format!("open {model} {}", worker.url()));
-            (!self.refuses_open).then(|| (Arc::new(NullSink), ()))
+            let outcome = if self.refuses_open {
+                KvEventOpen::Skip
+            } else if self.loads_only_open {
+                KvEventOpen::LoadsOnly
+            } else {
+                KvEventOpen::Feed((Arc::new(NullSink), ()))
+            };
+            self.opened.notify_waiters();
+            outcome
         }
 
         fn model_left(&self, model: &str) {
@@ -2208,5 +2230,103 @@ mod tests {
             );
             collector.stop().await;
         }
+    }
+
+    /// `KvEventOpen::LoadsOnly` falls back to a loads-only stream and delivers pushed
+    /// load records, whereas `KvEventOpen::Skip` opens no stream at all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn open_loads_only_streams_pushed_loads_and_skip_starts_no_stream() {
+        use std::time::Instant;
+
+        use tokio::sync::mpsc;
+
+        use crate::{
+            common_proto::EngineLoad,
+            test_support::{Script, ScriptedEngine},
+        };
+
+        struct HeardLoads(mpsc::UnboundedSender<u32>);
+
+        impl PushedLoadSink for HeardLoads {
+            fn push_load(
+                self: Arc<Self>,
+                _worker: &Arc<dyn Worker>,
+                _dp_rank: i32,
+                record: &EngineLoad,
+                _received_at: Instant,
+            ) {
+                let _ = self.0.send(record.running_requests);
+            }
+        }
+
+        let load_batch = KvEventBatch {
+            dp_rank: Some(0),
+            load: Some(EngineLoad {
+                running_requests: 9,
+                load_only: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let loads_engine = Arc::new(ScriptedEngine::new(Script::StreamOpen(vec![Ok(
+            load_batch,
+        )])));
+        let loads_worker = loads_engine.worker("grpc://127.0.0.1:26");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink = Arc::new(HeardLoads(tx));
+
+        let host = Arc::new(RecordingHost {
+            loads_only_open: true,
+            ..RecordingHost::default()
+        });
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        collector.set_load_sink(&sink);
+        collector
+            .on_worker_added(&loads_worker, SubscriptionKind::Events)
+            .await;
+
+        let running = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("LoadsOnly starts a loads-only stream")
+            .expect("channel stays open");
+        assert_eq!(running, 9);
+        let calls: Vec<bool> = loads_engine
+            .calls()
+            .into_iter()
+            .map(|(request, _)| request.loads_only)
+            .collect();
+        assert_eq!(calls, [true], "only a loads_only stream is requested");
+        collector.on_worker_removed(loads_worker.url()).await;
+        assert_eq!(
+            host.calls(),
+            [
+                "enroll unknown grpc://127.0.0.1:26",
+                "open unknown grpc://127.0.0.1:26",
+                "model_left unknown",
+            ]
+        );
+
+        let skip_engine = Arc::new(ScriptedEngine::new(Script::Open));
+        let skip_worker = skip_engine.worker("grpc://127.0.0.1:27");
+        let skip_host = Arc::new(RecordingHost {
+            refuses_open: true,
+            ..RecordingHost::default()
+        });
+        let skip_collector = KvEventCollector::new(Arc::clone(&skip_host));
+        skip_collector.set_load_sink(&sink);
+        let opened = skip_host.opened.notified();
+        tokio::pin!(opened);
+        opened.as_mut().enable();
+        skip_collector
+            .on_worker_added(&skip_worker, SubscriptionKind::Events)
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), opened)
+            .await
+            .expect("Skip host open called");
+        skip_collector.on_worker_removed(skip_worker.url()).await;
+        assert!(
+            skip_engine.calls().is_empty(),
+            "Skip must not start any gRPC stream"
+        );
     }
 }

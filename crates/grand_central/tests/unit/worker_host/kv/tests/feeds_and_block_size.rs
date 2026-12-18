@@ -147,7 +147,10 @@ fn a_worker_with_a_row_is_enrolled_under_the_rows_id_and_seeds_the_block_size() 
     let ticket = host.enroll(&worker, MODEL);
     assert_eq!(ticket, Ok(f.row));
     assert_eq!(f.tables.block_size(MODEL), Some(BLOCK_SIZE));
-    let (sink, row) = host.open(ticket, &worker, MODEL).expect("the row's feed");
+    let (sink, row) = host
+        .open(ticket, &worker, MODEL)
+        .into_feed()
+        .expect("the row's feed");
     assert_eq!(row, f.row);
     assert!(Arc::ptr_eq(&sink, &host.sink));
 }
@@ -177,6 +180,7 @@ fn a_row_the_adapter_never_fed_begins_from_nothing() {
         .expect("the worker's object");
     let (sink, row) = host
         .open(host.enroll(&worker, MODEL), &worker, MODEL)
+        .into_feed()
         .expect("the row's feed");
     assert_eq!(sink.cursor(row, 0), None);
     assert_eq!(f.tables.indexed_blocks(row, 0), 0);
@@ -185,6 +189,7 @@ fn a_row_the_adapter_never_fed_begins_from_nothing() {
     assert_eq!(sink.admit(row, 0, facts(9), &stores), BatchOutcome::Applied);
     let (sink, row) = host
         .open(host.enroll(&worker, MODEL), &worker, MODEL)
+        .into_feed()
         .expect("the row's feed");
     assert_eq!(sink.cursor(row, 0).map(|cursor| cursor.applied), Some(9));
     assert_eq!(f.tables.indexed_blocks(row, 0), 1);
@@ -224,7 +229,10 @@ fn a_ticket_for_a_row_above_rank_0_opens_no_feed() {
         .registry()
         .get_by_url(URL)
         .expect("the worker's object");
-    assert!(host.open(Ok(f.row), &worker, MODEL).is_none());
+    assert!(matches!(
+        host.open(Ok(f.row), &worker, MODEL),
+        KvEventOpen::Skip
+    ));
     assert_eq!(
         f.tables.cursor(f.row, RANK).map(|cursor| cursor.applied),
         Some(7)
@@ -245,7 +253,10 @@ fn a_row_above_rank_0_is_enrolled_for_no_feed() {
     assert_eq!(ticket, Err(SkipReason::UpperRank));
     // The model's size is seeded all the same.
     assert_eq!(f.tables.block_size(MODEL), Some(BLOCK_SIZE));
-    assert!(host.open(ticket, &worker, MODEL).is_none());
+    assert!(matches!(
+        host.open(ticket, &worker, MODEL),
+        KvEventOpen::Skip
+    ));
 }
 
 #[test]
@@ -289,7 +300,10 @@ fn a_worker_the_holder_did_not_lay_opens_nothing() {
         .is_some());
     let ticket = host.enroll(&worker, MODEL);
     assert_eq!(ticket, Err(SkipReason::NoRow));
-    assert!(host.open(ticket, &worker, MODEL).is_none());
+    assert!(matches!(
+        host.open(ticket, &worker, MODEL),
+        KvEventOpen::Skip
+    ));
 }
 
 /// A host over a holder handed no tables indexes nothing. The row's feed opens all the same, since
@@ -308,6 +322,7 @@ fn a_host_over_a_holder_handed_no_tables_indexes_nothing() {
         .expect("the worker's object");
     let (sink, row) = host
         .open(host.enroll(&worker, MODEL), &worker, MODEL)
+        .into_feed()
         .expect("the row's feed");
     assert_eq!(row, f.row);
     let one = batch([Data::Stored(stored(1))]);
@@ -380,7 +395,10 @@ fn a_model_that_left_names_its_block_size_anew() {
         .get_by_url(URL)
         .expect("the worker's object");
     let ticket = host.enroll(&worker, MODEL);
-    let (sink, _) = host.open(ticket, &worker, MODEL).expect("the row's feed");
+    let (sink, _) = host
+        .open(ticket, &worker, MODEL)
+        .into_feed()
+        .expect("the row's feed");
     let again = sink.admit(f.row, 0, facts(1), &wide(2, 16));
     assert_eq!(again, BatchOutcome::Applied);
     assert_eq!(f.tables.block_size(MODEL), Some(16));
@@ -432,7 +450,10 @@ fn a_batch_behind_its_streams_removal_is_passed_over() {
         .get_by_url(URL)
         .expect("the worker's object");
     let ticket = host.enroll(&worker, MODEL);
-    let (sink, row) = host.open(ticket, &worker, MODEL).expect("the row's feed");
+    let (sink, row) = host
+        .open(ticket, &worker, MODEL)
+        .into_feed()
+        .expect("the row's feed");
     assert!(begun(&sink, row));
     assert_eq!(
         sink.admit(row, 0, facts(1), &wide(3, 16)),
@@ -769,7 +790,10 @@ fn a_learning_behind_its_streams_removal_names_no_block_size() {
         .get_by_url(URL)
         .expect("the worker's object");
     let ticket = host.enroll(&worker, MODEL);
-    let (sink, _) = host.open(ticket, &worker, MODEL).expect("the row's feed");
+    let (sink, _) = host
+        .open(ticket, &worker, MODEL)
+        .into_feed()
+        .expect("the row's feed");
     sink.learn(f.row, &began, 32);
     assert_eq!(f.tables.block_size(MODEL), None);
     let anew = of_row(&sink).expect("the feed opened anew");

@@ -56,7 +56,7 @@ use smg_worker::{
     kv_events::{
         apply::{apply_batch_measured, BlockIndex, HeldBlocks, WorkerIndexState},
         port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason},
-        KvBatchDisposition, KvEventFeed, KvEventHost, KvGapOutcome,
+        KvBatchDisposition, KvEventHost, KvEventOpen, KvGapOutcome,
     },
     metrics::writers::Metrics,
     registry::Generation,
@@ -1267,7 +1267,7 @@ where
         ticket: Self::Ticket,
         worker: &Arc<dyn Worker>,
         model: &str,
-    ) -> Option<KvEventFeed<Self::Sink>> {
+    ) -> KvEventOpen<Self::Sink> {
         // The ticket is from the enrollment: a row laid again since is another object's and opens
         // nothing, nor does a row the holder stands above rank 0. Both are asked as the row begins.
         let ticket = ticket.and_then(|row| {
@@ -1278,20 +1278,20 @@ where
                 .map(|()| row)
         });
         match ticket {
-            Ok(row) => Some((Arc::clone(&self.sink), row)),
+            Ok(row) => KvEventOpen::Feed((Arc::clone(&self.sink), row)),
             Err(SkipReason::NoRow) => {
                 tracing::warn!(
                     worker_url = %worker.redacted_url(),
                     "no KV event feed: the holder keeps no row for the worker's object"
                 );
-                None
+                KvEventOpen::Skip
             }
             Err(SkipReason::UpperRank) => {
                 tracing::debug!(
                     worker_url = %worker.redacted_url(),
                     "no KV event feed for a rank above 0: its engine's rank 0 stream feeds it"
                 );
-                None
+                KvEventOpen::Skip
             }
         }
     }

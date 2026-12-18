@@ -205,7 +205,10 @@ impl Hosted {
                 let object = objects.registry().get_by_url(&url(worker));
                 let object = object.expect("the row's object");
                 let ticket = host.enroll(&object, MODEL);
-                let (sink, row) = host.open(ticket, &object, MODEL).expect("the row's feed");
+                let (sink, row) = host
+                    .open(ticket, &object, MODEL)
+                    .into_feed()
+                    .expect("the row's feed");
                 assert_eq!(sink.admit(row, 0, facts(1), &held), BatchOutcome::Applied);
                 assert_eq!(tables.indexed_blocks(row, 0), PREFIX);
                 (sink, row)

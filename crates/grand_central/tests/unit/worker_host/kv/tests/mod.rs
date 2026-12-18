@@ -314,7 +314,10 @@ fn opened(f: &Fixture) -> (KvHost<Members>, Arc<KvAdapter>) {
         .get_by_url(URL)
         .expect("the worker's object");
     let ticket = host.enroll(&worker, MODEL);
-    let (sink, row) = host.open(ticket, &worker, MODEL).expect("the row's feed");
+    let (sink, row) = host
+        .open(ticket, &worker, MODEL)
+        .into_feed()
+        .expect("the row's feed");
     assert_eq!(row, f.row);
     (host, sink)
 }

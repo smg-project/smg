@@ -60,6 +60,7 @@ impl Ranked {
             .expect("the rank 0 row's object");
         let (sink, row) = host
             .open(host.enroll(&worker, MODEL), &worker, MODEL)
+            .into_feed()
             .expect("the rank 0 row's feed");
         assert_eq!(row, lower);
         Self {
@@ -108,6 +109,7 @@ impl Ranked {
         let (_, opened) = self
             .host
             .open(self.host.enroll(&worker, MODEL), &worker, MODEL)
+            .into_feed()
             .expect("the row's feed");
         assert_eq!(opened, row);
         row
@@ -141,7 +143,7 @@ impl Ranked {
         let object = object.expect("the object at the address");
         let ticket = self.host.enroll(&object, MODEL);
         assert_eq!(ticket, Ok(self.lower));
-        assert!(self.host.open(ticket, &object, MODEL).is_some());
+        assert!(self.host.open(ticket, &object, MODEL).into_feed().is_some());
     }
 
     /// The record of the engine's feed: what a batch on its stream reads
@@ -589,7 +591,10 @@ fn a_ticket_from_before_the_row_was_laid_again_opens_nothing() {
     assert_eq!(f.admit(1, 2, store), BatchOutcome::Applied);
     assert_eq!(f.tables.indexed_blocks(row, 1), 1);
 
-    assert!(f.host.open(ticket, &worker, MODEL).is_none());
+    assert!(matches!(
+        f.host.open(ticket, &worker, MODEL),
+        KvEventOpen::Skip
+    ));
     assert_eq!(f.tables.indexed_blocks(row, 1), 1);
 }
 
@@ -677,7 +682,7 @@ fn a_feed_opened_under_a_leaving_stream_begins_its_row_behind_the_clear() {
     });
     assert!(waited, "the opening waited on the leaving stream's mark");
     assert!(woke, "the removal's end woke the opening");
-    let (sink, row) = fed.expect("the row's feed");
+    let (sink, row) = fed.into_feed().expect("the row's feed");
     assert_eq!(row, upper);
     assert_eq!(f.tables.indexed_blocks(upper, 0), 0);
     let own = batch([store(2)]);
@@ -706,7 +711,7 @@ fn a_removal_that_leaves_a_feed_open_takes_nothing() {
     let second = registry.get_by_url(OTHER).expect("the second's object");
     let ticket = f.host.enroll(&second, MODEL);
     assert_eq!(ticket, Ok(f.lower));
-    assert!(f.host.open(ticket, &second, MODEL).is_some());
+    assert!(f.host.open(ticket, &second, MODEL).into_feed().is_some());
     assert_eq!(f.admit(0, 1, store(1)), BatchOutcome::Applied);
 
     f.sink.removed(f.lower);

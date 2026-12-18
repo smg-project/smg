@@ -1377,6 +1377,13 @@ fn lock(shared: &parking_lot::Mutex<Shared>) -> MutexGuard<'_, Shared> {
 enum Live {
     Batch(Arc<LiveBatch>),
     Restart { generation: u64 },
+    Failed(String),
+}
+
+fn relay_down(endpoint: &str, error: &str) -> Status {
+    Status::failed_precondition(format!(
+        "SubscribeKvEvents: the relay for {endpoint} is down: {error}"
+    ))
 }
 
 /// A relayed batch on its way to the receivers the channel had when it was
@@ -1633,7 +1640,7 @@ impl KvEventRelay {
     /// [`Self::subscribe`]; needs a Tokio runtime.
     pub fn start(&self) {
         let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
-        if tasks.iter().any(|task| !task.is_finished()) {
+        if tasks.iter().any(|task| !task.is_finished()) || lock(&self.shared).failed.is_some() {
             return;
         }
         tasks.clear();
@@ -1668,9 +1675,7 @@ impl KvEventRelay {
         let (rx, serve) = {
             let mut shared = lock(&self.shared);
             if let Some(error) = &shared.failed {
-                return Err(Status::internal(format!(
-                    "SubscribeKvEvents: the relay for {label} is down: {error}"
-                )));
+                return Err(relay_down(label, error));
             }
             // Subscribed under the lock that relays: no batch lands between
             // the history read below and the live stream, and every batch
@@ -2392,6 +2397,10 @@ impl Subscriber {
                         self.endpoint
                     ))));
                 }
+                Ok(Live::Failed(error)) => {
+                    self.done = true;
+                    return Some(Err(relay_down(&self.endpoint, &error)));
+                }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     // Each rank's window after what this stream sent of it.
                     // A rank it sent nothing of yet (one that began publishing
@@ -2400,6 +2409,10 @@ impl Subscriber {
                     // which only a window from the publisher's start can be.
                     let refill = {
                         let mut shared = lock(&self.shared);
+                        if let Some(error) = &shared.failed {
+                            self.done = true;
+                            return Some(Err(relay_down(&self.endpoint, error)));
+                        }
                         shared.counts.subscribers_lagged += 1;
                         let mut batches = Vec::new();
                         let mut refilled = Ok(());
@@ -2483,7 +2496,10 @@ async fn run(
             socket
         }
         Err(status) => {
-            lock(&shared).failed = Some(status.message().to_string());
+            let error = status.message().to_string();
+            let mut shared = lock(&shared);
+            shared.failed = Some(error.clone());
+            let _ = live.send(Live::Failed(error));
             return;
         }
     };
@@ -3449,7 +3465,7 @@ async fn port_answers(endpoint: &Endpoint) -> bool {
 async fn connect(endpoint: &str, topic: &str) -> Result<SubSocket, Status> {
     let started = Instant::now();
     let failed = |step: &str, error: ZmqError| {
-        Status::internal(format!("SubscribeKvEvents: {step} {endpoint}: {error}"))
+        Status::failed_precondition(format!("SubscribeKvEvents: {step} {endpoint}: {error}"))
     };
     let parsed: Endpoint = endpoint
         .parse()
