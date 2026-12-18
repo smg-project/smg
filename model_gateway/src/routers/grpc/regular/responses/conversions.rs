@@ -118,8 +118,9 @@ pub(crate) fn responses_to_chat(
 /// the instructions and of the first `items` input items. The loop grows its
 /// request at the end alone (`build_next_request`), so a later turn folds the
 /// items behind those and copies no earlier item again; incremental parity
-/// requires each carry to start at a flush boundary (`!keeps_pending_results`,
-/// upheld by `record_call`).
+/// requires each carry to start at a flush boundary (`!keeps_pending_results`)
+/// and hold no `McpCall` before closing an open assistant turn (upheld by
+/// `record_call`).
 #[derive(Default)]
 pub(super) struct FoldedInput {
     messages: Vec<ChatMessage>,
@@ -325,7 +326,7 @@ fn push_item(
     client_call_open: &mut bool,
     item: &ResponseInputOutputItem,
 ) -> Result<(), ConversionError> {
-    if !keeps_pending_results(item) {
+    if !keeps_pending_results(item) && !pending_results.is_empty() {
         messages.append(pending_results);
         *client_call_open = false;
     }
@@ -445,12 +446,12 @@ fn push_item(
             if let Some(result) =
                 hosted_call_result(output.as_deref(), error.as_ref(), status.as_deref())
             {
-                let dst = if *client_call_open {
-                    pending_results
+                let result = tool_result(id, result);
+                if *client_call_open {
+                    pending_results.push(result);
                 } else {
-                    messages
-                };
-                dst.push(tool_result(id, result));
+                    messages.push(result);
+                }
             }
         }
         // The gateway's own record of a hosted tool session (the
@@ -516,6 +517,9 @@ fn push_item(
                 "Programmatic tool calling item reached chat conversion",
             ));
         }
+    }
+    if !matches!(messages.last(), Some(ChatMessage::Assistant { .. })) {
+        *client_call_open = false;
     }
     Ok(())
 }

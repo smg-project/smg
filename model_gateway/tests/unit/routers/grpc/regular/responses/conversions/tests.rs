@@ -398,10 +398,109 @@ fn a_streamed_mixed_client_and_mcp_turn_replays_as_one_assistant_generation() {
     }
 }
 
+/// A streamed mixed turn that emits assistant text after the client call stores
+/// `[C, msg, A, B]`: merging `msg` into `C`'s assistant turn keeps the client
+/// call open so `A` and `B` stay in that generation, whereas a non-assistant
+/// turn or a later assistant message after a deferred MCP result closes it.
+#[test]
+fn assistant_text_between_client_call_and_mcp_calls_keeps_turn_open() {
+    let text_after_client_call = serde_json::json!([
+        {"type": "message", "role": "user", "content": "Check weather and search."},
+        {"type": "mcp_list_tools", "id": "mcpl_1", "server_label": "wiki", "tools": []},
+        {"type": "function_call", "id": "fc_c", "call_id": "call_c", "name": "user_tool",
+         "arguments": "{\"city\":\"Paris\"}"},
+        {"type": "message", "id": "msg_1", "role": "assistant",
+         "content": [{"type": "output_text", "text": "Checking.", "annotations": []}]},
+        {"type": "mcp_call", "id": "mcp_a", "name": "search", "server_label": "wiki",
+         "arguments": "{\"q\":\"first\"}", "output": "res_a", "status": "completed"},
+        {"type": "mcp_call", "id": "mcp_b", "name": "search", "server_label": "wiki",
+         "arguments": "{\"q\":\"second\"}", "output": "res_b", "status": "completed"},
+        {"type": "function_call_output", "call_id": "call_c", "output": "sunny"}
+    ]);
+    let user_closes_open_client_call = serde_json::json!([
+        {"type": "message", "role": "user", "content": "Check weather."},
+        {"type": "function_call", "id": "fc_c", "call_id": "call_c", "name": "user_tool",
+         "arguments": "{\"city\":\"Paris\"}"},
+        {"type": "message", "role": "user", "content": "Search instead."},
+        {"type": "mcp_call", "id": "mcp_a", "name": "search", "server_label": "wiki",
+         "arguments": "{\"q\":\"first\"}", "output": "res_a", "status": "completed"},
+        {"type": "mcp_call", "id": "mcp_b", "name": "search", "server_label": "wiki",
+         "arguments": "{\"q\":\"second\"}", "output": "res_b", "status": "completed"}
+    ]);
+    let assistant_after_deferred_mcp = serde_json::json!([
+        {"type": "message", "role": "user", "content": "Check weather."},
+        {"type": "function_call", "id": "fc_c", "call_id": "call_c", "name": "user_tool",
+         "arguments": "{}"},
+        {"type": "mcp_call", "id": "mcp_a", "name": "search", "server_label": "wiki",
+         "arguments": "{}", "output": "r1", "status": "completed"},
+        {"type": "message", "id": "msg_2", "role": "assistant",
+         "content": [{"type": "output_text", "text": "Later.", "annotations": []}]},
+        {"type": "mcp_call", "id": "mcp_b", "name": "search", "server_label": "wiki",
+         "arguments": "{}", "output": "r2", "status": "completed"}
+    ]);
+    for model in ["deepseek-flash", "gpt-4o"] {
+        let req = items_request(model, text_after_client_call.clone());
+        for chat in [
+            responses_to_chat(&req).expect("[C, msg, A, B, out(C)] converts"),
+            responses_to_chat_in_tool_loop(&req, &[], &mut FoldedInput::default())
+                .expect("[C, msg, A, B, out(C)] converts in tool loop"),
+        ] {
+            assert_eq!(chat.messages.len(), 5, "{model}: {:?}", chat.messages);
+            assert!(matches!(
+                &chat.messages[1],
+                ChatMessage::Assistant {
+                    content: Some(MessageContent::Text(text)),
+                    ..
+                } if text == "Checking."
+            ));
+            assert_eq!(issued_call_ids(&chat, 1), ["call_c", "mcp_a", "mcp_b"]);
+            assert_eq!(answered_call_id(&chat, 2), "mcp_a");
+            assert_eq!(answered_call_id(&chat, 3), "mcp_b");
+            assert_eq!(answered_call_id(&chat, 4), "call_c");
+        }
+
+        let after_user =
+            responses_to_chat(&items_request(model, user_closes_open_client_call.clone()))
+                .expect("user message closes open client call");
+        assert_eq!(
+            after_user.messages.len(),
+            7,
+            "{model}: {:?}",
+            after_user.messages
+        );
+        assert_eq!(issued_call_ids(&after_user, 1), ["call_c"]);
+        assert_eq!(issued_call_ids(&after_user, 3), ["mcp_a"]);
+        assert_eq!(answered_call_id(&after_user, 4), "mcp_a");
+        assert_eq!(issued_call_ids(&after_user, 5), ["mcp_b"]);
+        assert_eq!(answered_call_id(&after_user, 6), "mcp_b");
+
+        let after_deferred =
+            responses_to_chat(&items_request(model, assistant_after_deferred_mcp.clone()))
+                .expect("assistant message after deferred MCP flushes and closes turn");
+        assert_eq!(
+            after_deferred.messages.len(),
+            5,
+            "{model}: {:?}",
+            after_deferred.messages
+        );
+        assert_eq!(issued_call_ids(&after_deferred, 1), ["call_c", "mcp_a"]);
+        assert_eq!(answered_call_id(&after_deferred, 2), "mcp_a");
+        assert!(matches!(
+            &after_deferred.messages[3],
+            ChatMessage::Assistant {
+                content: Some(MessageContent::Text(text)),
+                ..
+            } if text == "Later."
+        ));
+        assert_eq!(issued_call_ids(&after_deferred, 3), ["mcp_b"]);
+        assert_eq!(answered_call_id(&after_deferred, 4), "mcp_b");
+    }
+}
+
 /// Multi-iteration MCP loops and MCP-before-client handoffs store consecutive
 /// calls without generation boundaries: replaying them keeps each completed MCP
-/// call in its own assistant turn (matching `main`), so single-call templates
-/// keep rendering and bogus outputs for already-completed MCP calls stay rejected.
+/// call in its own assistant turn, so single-call templates keep rendering and
+/// bogus outputs for already-completed MCP calls stay rejected.
 #[test]
 fn multi_iteration_mcp_calls_and_preceding_handoffs_stay_separate_turns() {
     let pure_mcp_loop = serde_json::json!([
@@ -536,6 +635,8 @@ fn mcp_calls_after_an_open_client_call_join_only_that_generation() {
         {"type": "message", "role": "user", "content": "Run custom and search."},
         {"type": "custom_tool_call", "id": "ct_c", "call_id": "call_c", "name": "editor",
          "input": "patch"},
+        {"type": "mcp_call", "id": "mcp_a", "name": "search", "server_label": "wiki",
+         "arguments": "{\"q\":\"first\"}", "output": "res_a", "status": "completed"},
         {"type": "mcp_call", "id": "mcp_b", "name": "search", "server_label": "wiki",
          "arguments": "{\"q\":\"second\"}", "output": "res_b", "status": "completed"},
         {"type": "custom_tool_call_output", "call_id": "call_c", "output": "applied"}
@@ -552,10 +653,11 @@ fn mcp_calls_after_an_open_client_call_join_only_that_generation() {
 
         let custom = responses_to_chat(&items_request(model, custom_then_mcp.clone()))
             .expect("custom + MCP mixed turn converts");
-        assert_eq!(custom.messages.len(), 4, "{model}: {:?}", custom.messages);
-        assert_eq!(issued_call_ids(&custom, 1), ["call_c", "mcp_b"]);
-        assert_eq!(answered_call_id(&custom, 2), "mcp_b");
-        assert_eq!(answered_call_id(&custom, 3), "call_c");
+        assert_eq!(custom.messages.len(), 5, "{model}: {:?}", custom.messages);
+        assert_eq!(issued_call_ids(&custom, 1), ["call_c", "mcp_a", "mcp_b"]);
+        assert_eq!(answered_call_id(&custom, 2), "mcp_a");
+        assert_eq!(answered_call_id(&custom, 3), "mcp_b");
+        assert_eq!(answered_call_id(&custom, 4), "call_c");
     }
 }
 
