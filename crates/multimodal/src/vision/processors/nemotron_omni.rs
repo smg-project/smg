@@ -2974,35 +2974,57 @@ mod tests {
     /// reads as that frame resized on weights of its own.
     #[test]
     fn a_packed_clip_frame_reads_as_the_frame_resized_alone() {
-        let frames = distinct_frames();
         let processor = NemotronOmniProcessor::new();
-        let clip = processor
-            .video_patches(&frame_refs(&frames), usize::MAX)
-            .unwrap();
-        let (out_h, out_w) = processor.plan_video_size(45, 37);
-        let (rows, cols) = (out_h / PATCH_SIZE, out_w / PATCH_SIZE);
-        let mut alone = Vec::new();
-        for frame in &frames {
-            let weights = NemotronOmniProcessor::patch_weights(45, 37, rows, cols).unwrap();
-            NemotronOmniProcessor::grid_patches(
-                frame,
-                Some(&weights),
-                (45, 37),
-                cols,
-                |_, values| {
-                    alone.extend_from_slice(values);
-                },
-            )
-            .unwrap();
+        // Cover upscale (45x37), downscale with a 1-row final band (701x401 -> 672x384),
+        // and kept-grid identity (576x448) through `video_patches` against `grid_patches`.
+        for (width, height, expect_kept, expect_downscale) in [
+            (45_u32, 37_u32, false, false),
+            (701, 401, false, true),
+            (576, 448, true, false),
+        ] {
+            let frames = distinct_frames_of(width, height);
+            let refs = frame_refs_of(&frames, width, height);
+            let plan = processor
+                .validate_video_patches_clip(&refs, usize::MAX)
+                .unwrap();
+            assert_eq!(plan.kept, expect_kept, "{width}x{height} kept flag");
+            let (out_h, out_w) = processor.plan_video_size(width, height);
+            if expect_downscale {
+                assert!(out_w < width as usize && out_h < height as usize);
+                assert_eq!(
+                    height as usize % 8,
+                    1,
+                    "1-row last band exercises stale lanes"
+                );
+            }
+            let (rows, cols) = (out_h / PATCH_SIZE, out_w / PATCH_SIZE);
+            let clip = processor.video_patches(&refs, usize::MAX).unwrap();
+            let mut alone = Vec::new();
+            for frame in &frames {
+                let weights = (!expect_kept)
+                    .then(|| NemotronOmniProcessor::patch_weights(width, height, rows, cols))
+                    .transpose()
+                    .unwrap();
+                NemotronOmniProcessor::grid_patches(
+                    frame,
+                    weights.as_ref(),
+                    (width, height),
+                    cols,
+                    |_, values| {
+                        alone.extend_from_slice(values);
+                    },
+                )
+                .unwrap();
+            }
+            let clip: Vec<u32> = clip
+                .encoder_input
+                .as_f32()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            let alone: Vec<u32> = alone.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(clip, alone, "{width}x{height}");
         }
-        let clip: Vec<u32> = clip
-            .encoder_input
-            .as_f32()
-            .iter()
-            .map(|v| v.to_bits())
-            .collect();
-        let alone: Vec<u32> = alone.iter().map(|v| v.to_bits()).collect();
-        assert_eq!(clip, alone);
     }
 
     /// The frames of a packed clip already at their planned size (576x448,
@@ -4631,16 +4653,21 @@ mod tests {
             processor.validate_video_patches_clip(&short[..1], 16),
             Err(TransformError::ShapeError(msg)) if msg.contains("SMG_VIDEO_MAX_DECODED_BYTES")
         ));
+        assert!(matches!(
+            clip_len(usize::MAX / 2, 1, usize::MAX),
+            Err(TransformError::ShapeError(msg)) if msg.contains("SMG_VIDEO_MAX_DECODED_BYTES")
+        ));
         let ok = processor
             .validate_video_patches_clip(&short[..1], usize::MAX)
             .unwrap();
         assert_eq!((ok.width, ok.height, ok.kept), (64, 48, false));
     }
 
-    /// Reused resize scratch overwritten across distinct frames matches the
-    /// scalar patch reference bit for bit even after NaN poisoning.
+    /// Scratch reused across distinct frames and a shrinking size, holding the
+    /// stale values of the frames before, gives the scalar patch reference bit
+    /// for bit on both strip writers.
     #[test]
-    fn resized_video_strip_avx2_and_scalar_match_reference_on_poisoned_scratch() {
+    fn resized_video_strip_avx2_and_scalar_match_reference_on_reused_scratch() {
         let mut scratch = TorchAaScratch::default();
         for (w, h, cols, rows) in [(320usize, 180usize, 8usize, 4usize), (113, 71, 6, 4)] {
             let out_w = cols * PATCH_SIZE;
@@ -4701,7 +4728,7 @@ mod tests {
     fn packed_video_multi_frame_matches_single_frame_on_resized_and_kept_clips() {
         let processor = NemotronOmniProcessor::new();
         let clip = VideoClipOptions::sampled_at(1.0);
-        for (w, h) in [(320usize, 180usize), (113, 71), (576, 448)] {
+        for (w, h) in [(320usize, 180usize), (113, 71), (701, 401), (576, 448)] {
             let raw: Vec<Vec<u8>> = (1u8..=4).map(|s| video_pattern_rgb(w, h, s)).collect();
             let frames: Vec<RgbFrameRef<'_>> = raw
                 .iter()
