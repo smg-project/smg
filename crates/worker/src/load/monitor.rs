@@ -801,13 +801,10 @@ impl PushedFile {
             .iter()
             .zip(&self.samples)
             .all(|(row, sample)| {
+                let width = sample.verification.verified_width();
                 !row.is_placeholder
                     && !sample.verdict_excluded
-                    && if pinned {
-                        sample.verified_width > 0
-                    } else {
-                        sample.verified_width == count
-                    }
+                    && if pinned { width > 0 } else { width == count }
             })
     }
 
@@ -940,6 +937,51 @@ impl PushedFile {
     }
 }
 
+/// Width verification of one rank on the current load stream: `Unattested`
+/// until a positive-width push (or after reconnect), `Downgraded` after an
+/// unverified, partial, omitting, or stale-version poll, and `Verified(w)`
+/// once attested at width `w` (restorable from `Downgraded` by a verified poll).
+#[derive(Clone, Copy, Default)]
+enum RankVerification {
+    #[default]
+    Unattested,
+    Downgraded,
+    Verified(usize),
+}
+
+impl RankVerification {
+    fn from_push(advertised: Option<u32>) -> Self {
+        match advertised.filter(|&width| width > 0) {
+            Some(width) => Self::Verified(width as usize),
+            None => Self::Unattested,
+        }
+    }
+
+    fn on_poll(self, polled_verified_width: usize) -> Self {
+        match self {
+            Self::Unattested => Self::Unattested,
+            Self::Downgraded | Self::Verified(_) if polled_verified_width > 0 => {
+                Self::Verified(polled_verified_width)
+            }
+            Self::Downgraded | Self::Verified(_) => Self::Downgraded,
+        }
+    }
+
+    fn downgrade(self) -> Self {
+        match self {
+            Self::Unattested => Self::Unattested,
+            Self::Downgraded | Self::Verified(_) => Self::Downgraded,
+        }
+    }
+
+    fn verified_width(self) -> usize {
+        match self {
+            Self::Verified(width) => width,
+            Self::Unattested | Self::Downgraded => 0,
+        }
+    }
+}
+
 /// A push can omit either fixed token count. Its age then dates back to
 /// the push or poll that supplied it, measured from this rank's sample
 /// instant regardless of when another rank reported.
@@ -956,9 +998,7 @@ struct RankSample {
     /// Latest positive `dp_rank_count` advertised by this rank's push on an
     /// unpinned worker (`0` for pinned, legacy, or confirmed poll-laid rows).
     pushed_width: usize,
-    /// Positive `dp_rank_count` attested on this stream (`0` when unstated,
-    /// placeholder, reset, or downgraded by an unverified poll).
-    verified_width: usize,
+    verification: RankVerification,
 }
 
 impl RankSample {
@@ -980,7 +1020,7 @@ impl RankSample {
         at: Instant,
         version: Option<(u64, u64)>,
         pushed_width: usize,
-        verified_width: usize,
+        verification: RankVerification,
     ) -> Self {
         Self {
             version,
@@ -990,7 +1030,7 @@ impl RankSample {
             total: Some(at),
             verdict_excluded: false,
             pushed_width,
-            verified_width,
+            verification,
         }
     }
 
@@ -1471,7 +1511,7 @@ impl<G: Generation> WorkerMonitor<G> {
             if let Some(width) = advertised {
                 report.loads[at].is_placeholder = width == 0;
             }
-            stated.verified_width = advertised.map_or(0, |width| width as usize);
+            stated.verification = RankVerification::from_push(advertised);
             if file.pusher.dp_rank().is_none() {
                 file.coverage.observed |= rank_bit(dp_rank);
                 if let Some(width) = advertised.filter(|&width| width > 0) {
@@ -1541,7 +1581,9 @@ impl<G: Generation> WorkerMonitor<G> {
             .get_mut(worker.url())
             .filter(|file| file.pushed_by(worker))
         {
-            file.samples.iter_mut().for_each(|s| s.verified_width = 0);
+            file.samples
+                .iter_mut()
+                .for_each(|s| s.verification = RankVerification::Unattested);
             file.sync_rank_count();
         }
     }
@@ -1772,16 +1814,12 @@ impl<G: Generation> WorkerMonitor<G> {
                     } else {
                         sample.pushed_width
                     };
-                    let verified_width = if sample.verified_width > 0 {
-                        polled_verified_width
-                    } else {
-                        0
-                    };
-                    *sample = RankSample::polled(at, version, pushed_width, verified_width);
+                    let verification = sample.verification.on_poll(polled_verified_width);
+                    *sample = RankSample::polled(at, version, pushed_width, verification);
                     return true;
                 }
                 if !newer && !leaving {
-                    sample.verified_width = 0;
+                    sample.verification = sample.verification.downgrade();
                 }
                 // An omitted pre-poll row stays out of overload verdicts until
                 // refreshed, unless the poll listed no row on an
@@ -10120,6 +10158,148 @@ mod native_loads_tests {
         assert_eq!(shape(out), (2, 2, true));
         assert!(out.dp_rank_count_unverified);
         assert_eq!(out.verified_dp_rank_count(), None);
+
+        // An unverified complete poll replacing a verified rank must keep the merge unverified.
+        let mixed_unverified = reg_worker(&reg, "grpc://unverified-mixed-poll.invalid:50051", grpc);
+        for rank in [0, 1] {
+            mon.apply_pushed_load(&mixed_unverified, rank, &pushed_record(2), at);
+        }
+        mon.flush_pushed();
+        mon.apply_pushed_load(
+            &mixed_unverified,
+            0,
+            &pushed_record(2),
+            asked + Duration::from_millis(5),
+        );
+        let unverified_poll = WorkerLoadResponse {
+            dp_rank_count_unverified: true,
+            ..dp_poll(2, &[0, 1], 1000)
+        };
+        let mut eng = [(Arc::clone(&mixed_unverified), Some(unverified_poll))];
+        mon.reconcile_engine(&mut eng, asked);
+        let out = eng[0].1.as_ref().unwrap();
+        assert!(out.dp_rank_count_unverified);
+        assert_eq!(out.verified_dp_rank_count(), None);
+    }
+
+    #[tokio::test]
+    async fn verified_poll_restores_quiet_rank_after_partial_poll() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let t0 = Instant::now();
+        let grpc = |b: BasicWorkerBuilder| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+        };
+        let pushed_record = |width| crate::common_proto::EngineLoad {
+            running_requests: 1,
+            dp_rank_count: Some(width),
+            ..Default::default()
+        };
+
+        // Partial 1/2 poll listing only rank 1 downgrades rank 1; a later verified
+        // 2/2 poll alongside a rank-0 push restores verification without reconnect.
+        let listed = reg_worker(&reg, "grpc://partial-poll-listed.invalid:50051", grpc);
+        for rank in [0, 1] {
+            mon.apply_pushed_load(&listed, rank, &pushed_record(2), t0);
+        }
+        mon.flush_pushed();
+        let mut partial = [(Arc::clone(&listed), Some(dp_poll(2, &[1], 1000)))];
+        mon.reconcile_engine(&mut partial, t0 + Duration::from_secs(1));
+        mon.apply_pushed_load(
+            &listed,
+            0,
+            &pushed_record(2),
+            t0 + Duration::from_millis(1500),
+        );
+        mon.flush_pushed();
+        assert_eq!(
+            mon.load_state
+                .snapshot()
+                .get(listed.url())
+                .unwrap()
+                .verified_dp_rank_count(),
+            None
+        );
+
+        let asked2 = t0 + Duration::from_secs(2);
+        mon.apply_pushed_load(
+            &listed,
+            0,
+            &pushed_record(2),
+            asked2 + Duration::from_millis(5),
+        );
+        let mut verified = [(Arc::clone(&listed), Some(dp_poll(2, &[0, 1], 1000)))];
+        mon.reconcile_engine(&mut verified, asked2);
+        let merged = verified[0].1.as_ref().unwrap();
+        assert!(!merged.dp_rank_count_unverified);
+        assert_eq!(merged.verified_dp_rank_count(), Some(2));
+
+        mon.apply_pushed_load(&listed, 0, &pushed_record(2), t0 + Duration::from_secs(3));
+        mon.flush_pushed();
+        let later = mon.load_state.snapshot().get(listed.url()).unwrap().clone();
+        assert!(!later.dp_rank_count_unverified);
+        assert_eq!(later.verified_dp_rank_count(), Some(2));
+
+        // Partial 1/2 poll omitting rank 1 stays unverified on rank-0 pushes alone
+        // and recovers once a verified 2/2 poll refreshes rank 1.
+        let omitted = reg_worker(&reg, "grpc://partial-poll-omitted.invalid:50051", grpc);
+        for rank in [0, 1] {
+            mon.apply_pushed_load(&omitted, rank, &pushed_record(2), t0);
+        }
+        mon.flush_pushed();
+        let mut partial = [(Arc::clone(&omitted), Some(dp_poll(2, &[0], 1000)))];
+        mon.reconcile_engine(&mut partial, t0 + Duration::from_secs(1));
+        mon.apply_pushed_load(
+            &omitted,
+            0,
+            &pushed_record(2),
+            t0 + Duration::from_millis(1500),
+        );
+        mon.flush_pushed();
+        assert_eq!(
+            mon.load_state
+                .snapshot()
+                .get(omitted.url())
+                .unwrap()
+                .verified_dp_rank_count(),
+            None
+        );
+
+        mon.apply_pushed_load(
+            &omitted,
+            0,
+            &pushed_record(2),
+            asked2 + Duration::from_millis(5),
+        );
+        let mut verified = [(Arc::clone(&omitted), Some(dp_poll(2, &[0, 1], 1000)))];
+        mon.reconcile_engine(&mut verified, asked2);
+        let merged = verified[0].1.as_ref().unwrap();
+        assert!(!merged.dp_rank_count_unverified);
+        assert_eq!(merged.verified_dp_rank_count(), Some(2));
+
+        // A reconnect still clears a downgraded rank so a pre-reconnect poll cannot restore it.
+        let reconnected = reg_worker(&reg, "grpc://partial-then-reconnect.invalid:50051", |b| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+        });
+        for rank in [2, 3] {
+            mon.apply_pushed_load(&reconnected, rank, &pushed_record(2), t0);
+        }
+        mon.flush_pushed();
+        let mut partial = [(Arc::clone(&reconnected), Some(dp_poll(2, &[3], 1000)))];
+        mon.reconcile_engine(&mut partial, t0 + Duration::from_secs(1));
+        mon.reset_pushed_verification(&reconnected);
+        mon.apply_pushed_load(
+            &reconnected,
+            2,
+            &pushed_record(2),
+            t0 + Duration::from_secs(2),
+        );
+        let mut pre = [(Arc::clone(&reconnected), Some(dp_poll(2, &[2, 3], 1000)))];
+        mon.reconcile_engine(&mut pre, t0 + Duration::from_millis(1500));
+        let merged = pre[0].1.as_ref().unwrap();
+        assert!(merged.dp_rank_count_unverified);
+        assert_eq!(merged.verified_dp_rank_count(), None);
     }
 
     #[tokio::test]
