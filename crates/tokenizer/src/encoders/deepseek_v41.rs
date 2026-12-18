@@ -1928,6 +1928,7 @@ mod tests {
         let mut fast_dev_before_last_user = 0usize;
         let mut fast_mid_system = 0usize;
         let mut slow_count = 0usize;
+        let mut slow_tool_count = 0usize;
         for case in 0..500usize {
             let len = 1 + (next() as usize % 6);
             let mut msgs = Vec::with_capacity(len);
@@ -2020,11 +2021,17 @@ mod tests {
                 drop_thinking: case % 4 != 0,
                 ..EncodeParams::default()
             };
+            let has_tool = normalized.iter().any(|m| text(m, "role") == "tool");
             if merge_tool_messages_would_change(&normalized, IncomingBlocks::Kept) {
                 slow_count += 1;
+                if has_tool {
+                    slow_tool_count += 1;
+                }
                 continue;
             }
-            let has_user = normalized.iter().any(|m| text(m, "role") == "user");
+            let merge_rewrites_user = normalized.iter().any(|m| {
+                text(m, "role") == "user" && !m.get("content_blocks").is_some_and(Value::is_array)
+            });
             let last_user = find_last_turn_index(&normalized);
             let dev_before_last = last_user.is_some_and(|last| {
                 normalized[..last]
@@ -2039,12 +2046,10 @@ mod tests {
             let merged = merge_tool_messages(normalized, IncomingBlocks::Kept);
             let via_merge = render_after_merge(&merged, mode, p).map_err(|e| e.to_string());
             assert_eq!(direct, via_merge, "case {case} diverged");
-            if direct.is_ok() {
-                if has_user {
-                    match mode {
-                        ThinkingMode::Chat => fast_ok_user_chat += 1,
-                        ThinkingMode::Thinking => fast_ok_user_thinking += 1,
-                    }
+            if direct.is_ok() && merge_rewrites_user {
+                match mode {
+                    ThinkingMode::Chat => fast_ok_user_chat += 1,
+                    ThinkingMode::Thinking => fast_ok_user_thinking += 1,
                 }
                 if dev_before_last {
                     fast_dev_before_last_user += 1;
@@ -2055,24 +2060,28 @@ mod tests {
             }
         }
         assert!(
-            fast_ok_user_chat >= 120,
-            "expected >= 120 Ok fast Chat cases with a user turn, got {fast_ok_user_chat}"
+            fast_ok_user_chat >= 80,
+            "expected >= 80 Ok fast Chat cases with a rewritten user turn, got {fast_ok_user_chat}"
         );
         assert!(
-            fast_ok_user_thinking >= 120,
-            "expected >= 120 Ok fast Thinking cases with a user turn, got {fast_ok_user_thinking}"
+            fast_ok_user_thinking >= 90,
+            "expected >= 90 Ok fast Thinking cases with a rewritten user turn, got {fast_ok_user_thinking}"
         );
         assert!(
             fast_dev_before_last_user >= 5,
-            "expected >= 5 Ok fast cases with developer before last user, got {fast_dev_before_last_user}"
+            "expected >= 5 Ok fast cases with developer before last user and rewritten user, got {fast_dev_before_last_user}"
         );
         assert!(
-            fast_mid_system >= 15,
-            "expected >= 15 Ok fast cases with mid-conversation system, got {fast_mid_system}"
+            fast_mid_system >= 12,
+            "expected >= 12 Ok fast cases with mid-conversation system and rewritten user, got {fast_mid_system}"
         );
         assert!(
-            slow_count >= 50,
-            "expected >= 50 slow cases, got {slow_count}"
+            slow_tool_count >= 80,
+            "expected >= 80 slow tool cases, got {slow_tool_count}"
+        );
+        assert!(
+            slow_count >= 90,
+            "expected >= 90 slow cases, got {slow_count}"
         );
     }
 }
