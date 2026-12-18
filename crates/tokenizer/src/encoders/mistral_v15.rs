@@ -889,13 +889,13 @@ mod tests {
     fn default_builder() -> ModelSettingsBuilder {
         ModelSettingsBuilder {
             reasoning_effort: Some(ReasoningEffortBuilder {
-                kind: Some("enum".to_string()),
+                kind: "enum".to_string(),
                 accepts_none: true,
                 default: Some("high".to_string()),
                 values: vec!["low".to_string(), "high".to_string(), "max".to_string()],
             }),
             json_schema: Some(JsonSchemaBuilder {
-                kind: Some("json_schema".to_string()),
+                kind: "json_schema".to_string(),
                 accepts_none: false,
                 default: None,
             }),

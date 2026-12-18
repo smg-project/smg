@@ -139,10 +139,8 @@ const BUILDER_KINDS: [&str; 2] = ["enum", "json_schema"];
 impl ModelSettingsBuilder {
     fn validate(&self) -> Result<()> {
         let kinds = [
-            self.reasoning_effort
-                .as_ref()
-                .and_then(|re| re.kind.as_deref()),
-            self.json_schema.as_ref().and_then(|js| js.kind.as_deref()),
+            self.reasoning_effort.as_ref().map(|re| re.kind.as_str()),
+            self.json_schema.as_ref().map(|js| js.kind.as_str()),
         ];
         if let Some(kind) = kinds
             .into_iter()
@@ -195,9 +193,11 @@ impl ModelSettingsBuilder {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReasoningEffortBuilder {
-    /// The builder's kind (`"enum"`); read only so that it is not unknown.
-    #[serde(default, rename = "type")]
-    pub(crate) kind: Option<String>,
+    /// The builder's kind, `"enum"` when left out as the reference's default
+    /// is; `validate` refuses a name outside `BUILDER_KINDS`, the reference's
+    /// `ValidatorType`, and the read refuses `null`. Nothing else reads it.
+    #[serde(default = "enum_kind", rename = "type")]
+    pub(crate) kind: String,
     /// `true` when left out, as the reference's default is.
     #[serde(default = "accepts_none_by_default")]
     pub(crate) accepts_none: bool,
@@ -205,6 +205,14 @@ pub(crate) struct ReasoningEffortBuilder {
     pub(crate) default: Option<String>,
     #[serde(default)]
     pub(crate) values: Vec<String>,
+}
+
+fn enum_kind() -> String {
+    "enum".to_string()
+}
+
+fn json_schema_kind() -> String {
+    "json_schema".to_string()
 }
 
 fn accepts_none_by_default() -> bool {
@@ -215,9 +223,12 @@ fn accepts_none_by_default() -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct JsonSchemaBuilder {
-    /// The builder's kind (`"json_schema"`); read only so that it is not unknown.
-    #[serde(default, rename = "type")]
-    pub(crate) kind: Option<String>,
+    /// The builder's kind, `"json_schema"` when left out as the reference's
+    /// default is; `validate` refuses a name outside `BUILDER_KINDS`, the
+    /// reference's `ValidatorType`, and the read refuses `null`. Nothing else
+    /// reads it.
+    #[serde(default = "json_schema_kind", rename = "type")]
+    pub(crate) kind: String,
     #[serde(default)]
     pub(crate) accepts_none: bool,
     #[serde(default)]
@@ -1322,6 +1333,14 @@ mod tests {
         assert!(
             format!("{unknown_kind:#}").contains("unknown builder type"),
             "{unknown_kind:#}"
+        );
+
+        let null_kind = make_v15(json!({
+            "reasoning_effort": {"type": null, "default": "high", "values": ["high"]}
+        }));
+        assert!(
+            format!("{null_kind:#}").contains("invalid type: null"),
+            "{null_kind:#}"
         );
 
         let bad_default = make_v15(json!({
