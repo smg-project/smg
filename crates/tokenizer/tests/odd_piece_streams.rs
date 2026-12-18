@@ -314,35 +314,9 @@ impl VocabFixture {
         false
     }
 
-    /// Maximum contiguous `<0xHH>` byte-token run length in `ids` (ignoring
-    /// skipped specials).
-    fn bf_max_byte_run_len(&self, ids: &[u32], skip: bool) -> usize {
-        let mut best = 0usize;
-        let mut cur = 0usize;
-        for &id in ids {
-            match self.bf_bytes.get(id as usize).copied().flatten() {
-                Some((_, true)) if skip => {}
-                Some(_) => {
-                    cur += 1;
-                    best = best.max(cur);
-                }
-                None => {
-                    if skip
-                        && self.tok.decode(&[id], true).is_ok_and(|s| s.is_empty())
-                        && self.tok.decode(&[id], false).is_ok_and(|s| !s.is_empty())
-                    {
-                        continue;
-                    }
-                    cur = 0;
-                }
-            }
-        }
-        best
-    }
-
     /// Computes the exact expected streamed output and `prefix_mismatches()`
     /// for a `ByteFallback` sequence whose contiguous byte run collapses after
-    /// emitting a valid UTF-8 prefix (Class 2).
+    /// emitting a valid UTF-8 prefix (Class 2) or loses a Strip space (Class 3).
     fn expected_bf_collapsed_stream(&self, ids: &[u32], skip: bool) -> (String, u32) {
         let strip = self.kind == Kind::ByteFallbackStrip;
         let is_skipped = |id: u32| -> bool {
@@ -429,21 +403,30 @@ impl VocabFixture {
                         }
                     }
                     // Remaining tail of this byte run fails UTF-8 or is incomplete.
-                    let mut tail = &run[pos..];
-                    if at_end {
-                        let tail_ids = &run_ids[pos..];
+                    // Four or more registered pending bytes trigger `lost_pending_run`
+                    // (`huggingface.rs:3738`), flushing every byte immediately with no
+                    // EOF cut and without re-emitting a stripped leading `<0x20>`.
+                    let raw_tail = &run[pos..];
+                    let raw_tail_ids = &run_ids[pos..];
+                    let lost_run = raw_tail.len() >= 4
+                        && raw_tail_ids.iter().all(|&id| self.bf_id_registered(id));
+                    let mut tail = raw_tail;
+                    if at_end && !lost_run {
                         let cut = trailing_incomplete_utf8_start(tail);
-                        let cut_all_in_table =
-                            tail_ids[cut..].iter().all(|&id| self.bf_id_registered(id));
+                        let cut_all_in_table = raw_tail_ids[cut..]
+                            .iter()
+                            .all(|&id| self.bf_id_registered(id));
                         if cut_all_in_table {
                             tail = &tail[..cut];
                         }
                     }
                     if !tail.is_empty() {
-                        if emitted_in_run && !last_emitted_strip_space {
+                        if (emitted_in_run && !last_emitted_strip_space)
+                            || (lost_run && held_stripped_space)
+                        {
                             expected_mm += 1;
                         }
-                        if held_stripped_space {
+                        if held_stripped_space && !lost_run {
                             out.push('\u{FFFD}');
                         }
                         for _ in tail {
@@ -558,42 +541,16 @@ impl VocabFixture {
                 // invalid/incomplete byte collapses the contiguous run in whole decode.
                 if self.bf_has_collapsed_byte_run(ids, skip) {
                     let (expected, expected_mm) = self.expected_bf_collapsed_stream(ids, skip);
-                    if self.bf_max_byte_run_len(ids, skip) < 4 {
-                        assert_eq!(
-                            stream, expected,
-                            "[{} skip={skip}] collapsed byte-run output mismatch: ids={ids:?} whole={whole:?} mm={mm}",
-                            self.name
-                        );
-                        assert_eq!(
-                            mm, expected_mm,
-                            "[{} skip={skip}] collapsed byte-run mismatch count drift: ids={ids:?} stream={stream:?}",
-                            self.name
-                        );
-                    } else {
-                        // Long (>= 4-byte) runs trigger `lost_pending_run`; direct
-                        // fixtures already matched `window_twin` step-by-step above,
-                        // non-replacement text must match verbatim, and replacement
-                        // count stays in `[expect - 1, expect + 3]` (at most 1
-                        // stripped `<0x20>` or 3-byte lost-run EOF release).
-                        let stream_non_fffd: String =
-                            stream.chars().filter(|&c| c != '\u{FFFD}').collect();
-                        let expect_non_fffd: String =
-                            expected.chars().filter(|&c| c != '\u{FFFD}').collect();
-                        assert_eq!(
-                            stream_non_fffd, expect_non_fffd,
-                            "[{} skip={skip}] long collapsed run lost non-replacement text: ids={ids:?} stream={stream:?} expected={expected:?}",
-                            self.name
-                        );
-                        let stream_fffd = stream.chars().filter(|&c| c == '\u{FFFD}').count();
-                        let expect_fffd = expected.chars().filter(|&c| c == '\u{FFFD}').count();
-                        assert!(
-                            stream_fffd > 0
-                                && stream_fffd + 1 >= expect_fffd
-                                && stream_fffd <= expect_fffd + 3,
-                            "[{} skip={skip}] long collapsed run U+FFFD drift: ids={ids:?} stream_fffd={stream_fffd} expect_fffd={expect_fffd}",
-                            self.name
-                        );
-                    }
+                    assert_eq!(
+                        stream, expected,
+                        "[{} skip={skip}] collapsed byte-run output mismatch: ids={ids:?} whole={whole:?} mm={mm}",
+                        self.name
+                    );
+                    assert_eq!(
+                        mm, expected_mm,
+                        "[{} skip={skip}] collapsed byte-run mismatch count drift: ids={ids:?} stream={stream:?}",
+                        self.name
+                    );
                     return;
                 }
                 // Class 3 (pre-existing window-road bug): ByteFallback+Strip
@@ -1522,14 +1479,33 @@ fn exercise_call_sequences(f: &VocabFixture) -> usize {
                 out.push_str(&fin);
                 seq_checks += 1;
 
+                let common_prefix_len = |a: &str, b: &str| -> usize {
+                    a.chars()
+                        .zip(b.chars())
+                        .take_while(|(x, y)| x == y)
+                        .map(|(x, _)| x.len_utf8())
+                        .sum()
+                };
                 if let Some(expected_suffix) = comb_whole.strip_prefix(seed_whole.as_str()) {
                     if out != expected_suffix {
                         // main (baseline) Class 4: seed ending in U+FFFD or
                         // incomplete UTF-8 withholds the trailing replacement
-                        // and releases it when the tail settles.
+                        // (or whole seed on generic window) until tail settles.
                         let seed_held_fffd = seed_whole.ends_with('\u{FFFD}')
                             && out.ends_with(expected_suffix)
-                            && comb_whole.ends_with(out.as_str());
+                            && comb_whole.ends_with(out.as_str())
+                            && {
+                                let trim_shared = common_prefix_len(
+                                    seed_whole.trim_end_matches('\u{FFFD}'),
+                                    &comb_whole,
+                                );
+                                let fffd_prefix =
+                                    out.strip_suffix(expected_suffix).is_some_and(|p| {
+                                        !p.is_empty() && p.chars().all(|c| c == '\u{FFFD}')
+                                    });
+                                (fffd_prefix && out.len() <= comb_whole.len() - trim_shared)
+                                    || out == comb_whole
+                            };
                         // main (baseline) Class 3 (seeded): ByteFallback+Strip
                         // seeded with `<0x20>` strips one space from a space-led tail.
                         let bf_strip_0x20_seed = f.kind == Kind::ByteFallbackStrip
@@ -1559,19 +1535,23 @@ fn exercise_call_sequences(f: &VocabFixture) -> usize {
                     // seed ended inside an incomplete UTF-8 character (Class 4)
                     // or a completed ByteFallback byte seed was isolated from
                     // subsequent invalid bytes (Class 5).
+                    let covers_exact = |expected: &str| {
+                        let shared = common_prefix_len(&seed_whole, expected);
+                        expected.ends_with(out.as_str())
+                            && (out.len() == expected.len() - shared || out == expected)
+                    };
                     let incomplete_seed = seed_whole.ends_with('\u{FFFD}')
-                        && !out.is_empty()
                         && match f.kind {
-                            Kind::ByteLevel | Kind::Tiktoken => f
-                                .expected_byte_stream_whole(&combined, skip)
-                                .ends_with(out.as_str()),
-                            Kind::ByteFallbackReplace | Kind::ByteFallbackStrip => {
-                                comb_whole.ends_with(out.as_str())
-                                    || f.expected_bf_collapsed_stream(&combined, skip)
-                                        .0
-                                        .ends_with(out.as_str())
+                            Kind::ByteLevel | Kind::Tiktoken => {
+                                covers_exact(&f.expected_byte_stream_whole(&combined, skip))
                             }
-                            _ => comb_whole.ends_with(out.as_str()),
+                            Kind::ByteFallbackReplace | Kind::ByteFallbackStrip => {
+                                covers_exact(&comb_whole)
+                                    || covers_exact(
+                                        &f.expected_bf_collapsed_stream(&combined, skip).0,
+                                    )
+                            }
+                            _ => covers_exact(&comb_whole),
                         };
                     let bf_seed_isolated =
                         matches!(f.kind, Kind::ByteFallbackReplace | Kind::ByteFallbackStrip)
@@ -1847,11 +1827,23 @@ fn byte_fallback_odd_piece_adversarial_cases() {
             assert_eq!(s_dir.finish().unwrap(), s_win.finish().unwrap());
             assert_eq!(s_dir.prefix_mismatches(), s_win.prefix_mismatches());
 
-            // Exact collapsed-run check: `[1, 11, 36, 1]` keeps trailing `"x"`.
-            let (out, mm) = run_unseeded(&f.tok, &[1, 11, 36, 1], skip, false);
-            assert_eq!(out, "x \u{FFFD}x", "[{name} skip={skip}]");
-            assert_eq!(mm, u32::from(!strip), "[{name} skip={skip}]");
-            f.assert_unseeded(&[1, 11, 36, 1], skip);
+            // Exact collapsed-run check: `[1, 11, 36, 1]` keeps trailing `"x"`,
+            // `[15, 16, 17, 15]` streams `"日"` and cuts trailing `<0xE6>` (`0` U+FFFD),
+            // and `[12, 36, 36, 36, 36]` emits `"A"` plus all 4 lost-run replacements.
+            for (ids, expect_out, expect_mm) in [
+                (&[1u32, 11, 36, 1][..], "x \u{FFFD}x", u32::from(!strip)),
+                (&[15u32, 16, 17, 15][..], "\u{65E5}", 0),
+                (
+                    &[12u32, 36, 36, 36, 36][..],
+                    "A\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}",
+                    1,
+                ),
+            ] {
+                let (out, mm) = run_unseeded(&f.tok, ids, skip, false);
+                assert_eq!(out, expect_out, "[{name} skip={skip}] ids={ids:?}");
+                assert_eq!(mm, expect_mm, "[{name} skip={skip}] ids={ids:?}");
+                f.assert_unseeded(ids, skip);
+            }
 
             // Pin `[11, 7, 15]` on direct Strip (`<0x20>`, `"▁▁"`, registered `<0xE6>`):
             // leading `<0x20>` stays in the window so both spaces remain (`"  "`).
