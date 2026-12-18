@@ -24,13 +24,16 @@ const HUB_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Above this announced size the fetch fails, nothing downloaded or cached.
 const MAX_HUB_FILE_BYTES: usize = 64 << 20;
 
-/// Resolve a model source to a local directory containing `config.json`.
+/// Resolve a model source to a local directory containing `config.json` (or
+/// `tekken.json` for Mistral-native checkpoints that ship no `config.json`).
 ///
-/// A local directory with `config.json` is returned as-is. A file (a tokenizer file) resolves to
-/// its directory when `config.json` is beside it. Any other source that names a path fails as a
+/// A local directory with `config.json` or `tekken.json` is returned as-is.
+/// A file (a tokenizer file) resolves to its directory when either config file
+/// is beside it. Any other source that names a path fails as a
 /// [`LocalSourceWithoutConfig`]; the Hub is never asked for a path.
 /// Otherwise the source is a HuggingFace model ID: `config.json` and the processor configs the
-/// checkpoint ships are downloaded to the local HF cache. A processor config the Hub answers 404
+/// checkpoint ships are downloaded to the local HF cache. When the Hub answers 404 for
+/// `config.json`, `tekken.json` is fetched instead. A processor config the Hub answers 404
 /// for is one the checkpoint does not ship, and the directory is complete without it. Any other
 /// failure (no answer, a 5xx, a denied token) fails the resolution, so the caller never reads an
 /// incomplete directory as a checkpoint without the file.
@@ -38,15 +41,19 @@ pub async fn resolve_model_config_dir(source: &str) -> anyhow::Result<PathBuf> {
     resolve_within(source, HUB_FETCH_TIMEOUT).await
 }
 
+fn has_local_model_config(dir: &Path) -> bool {
+    dir.join("config.json").exists() || dir.join("tekken.json").exists()
+}
+
 /// [`resolve_model_config_dir`] with each Hub fetch under `bound`.
 async fn resolve_within(source: &str, bound: Duration) -> anyhow::Result<PathBuf> {
     let path = Path::new(source);
-    if path.join("config.json").exists() {
+    if has_local_model_config(path) {
         return Ok(path.to_path_buf());
     }
     let beside = path
         .parent()
-        .filter(|dir| path.is_file() && dir.join("config.json").exists());
+        .filter(|dir| path.is_file() && has_local_model_config(dir));
     if let Some(dir) = beside {
         return Ok(dir.to_path_buf());
     }
@@ -62,9 +69,27 @@ async fn resolve_within(source: &str, bound: Duration) -> anyhow::Result<PathBuf
 
     let config_path = match tokio::time::timeout(bound, hub.fetch("config.json")).await {
         Ok(Ok(path)) => path,
-        // The Hub's 404, or the 401/403 it answers without access (repository missing or gated),
-        // is a checkpoint this caller cannot read: the request's error, not a Hub failure.
-        Ok(Err(error)) if is_absent(&error) || is_refused(&error) => {
+        Ok(Err(error)) if is_absent(&error) => {
+            // Mistral-native checkpoints ship `tekken.json` without `config.json`.
+            // Fall back only when the Hub confirms `config.json` is absent (404).
+            match tokio::time::timeout(bound, hub.fetch("tekken.json")).await {
+                Ok(Ok(path)) => {
+                    return path.parent().map(Path::to_path_buf).ok_or_else(|| {
+                        anyhow::anyhow!("Invalid HF cache path for model '{source}'")
+                    });
+                }
+                Ok(Err(tekken_error)) if is_absent(&tekken_error) || is_refused(&tekken_error) => {
+                    return Err(unreadable(source, "config.json", error));
+                }
+                Ok(Err(tekken_error)) => {
+                    return Err(HubFetchError::failed(source, "tekken.json", &tekken_error).into());
+                }
+                Err(_) => return Err(HubFetchError::elapsed(source, "tekken.json", bound).into()),
+            }
+        }
+        // The Hub's 401/403 without access (repository missing or gated) is a
+        // checkpoint this caller cannot read: the request's error, not a Hub failure.
+        Ok(Err(error)) if is_refused(&error) => {
             return Err(unreadable(source, "config.json", error));
         }
         Ok(Err(error)) => return Err(HubFetchError::failed(source, "config.json", &error).into()),
@@ -801,5 +826,77 @@ mod tests {
             .expect_err("no config.json beside the file");
 
         assert!(super::LocalSourceWithoutConfig::is(&failed));
+    }
+
+    /// A local directory or tokenizer file whose checkpoint ships `tekken.json`
+    /// without `config.json` resolves to that directory.
+    #[tokio::test]
+    async fn a_local_tekken_source_without_config_json_resolves_to_its_directory() {
+        let model = tempfile::tempdir().expect("a model directory");
+        let tekken = model.path().join("tekken.json");
+        std::fs::write(&tekken, "{}").expect("a tekken file");
+
+        let from_dir = resolve_within(&model.path().to_string_lossy(), Duration::from_secs(1))
+            .await
+            .expect("directory with tekken.json resolves");
+        assert_eq!(from_dir, model.path());
+
+        let from_file = resolve_within(&tekken.to_string_lossy(), Duration::from_secs(1))
+            .await
+            .expect("tekken.json file path resolves to its directory");
+        assert_eq!(from_file, model.path());
+    }
+
+    /// A Hub repository whose `config.json` returns 404 and whose `tekken.json`
+    /// is served resolves to the snapshot directory containing `tekken.json`.
+    #[tokio::test]
+    async fn a_hub_repo_without_config_json_falls_back_to_tekken_json() {
+        let body =
+            br#"{"image":{"image_patch_size":14,"max_image_size":1540,"spatial_merge_size":2}}"#;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let head = request_head(&mut stream);
+                if head.contains("/config.json ") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    );
+                } else if head.contains("/tekken.json ") && head.contains("bytes=0-0\r\n") {
+                    let answer = format!(
+                        "HTTP/1.1 206 Partial Content\r\nx-repo-commit: {COMMIT}\r\netag: \"tekken-etag\"\r\n\
+                         content-range: bytes 0-0/{}\r\ncontent-length: 1\r\nconnection: close\r\n\r\n{{",
+                        body.len()
+                    );
+                    let _ = stream.write_all(answer.as_bytes());
+                } else if head.contains("/tekken.json ") {
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(answer.as_bytes());
+                    let _ = stream.write_all(body);
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+        let home = tempfile::tempdir().expect("a cache directory");
+        let _env = HubEnv::set(home.path(), &endpoint);
+
+        let dir = resolve_within("mistralai/tekken-only", Duration::from_secs(5))
+            .await
+            .expect("tekken.json fallback resolves");
+        assert!(
+            dir.join("tekken.json").is_file(),
+            "resolved snapshot must contain tekken.json: {}",
+            dir.display()
+        );
+        assert!(
+            !dir.join("config.json").exists(),
+            "config.json remains absent"
+        );
     }
 }

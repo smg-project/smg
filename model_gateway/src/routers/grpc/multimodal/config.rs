@@ -587,41 +587,7 @@ impl MultimodalConfigRegistry {
         // its hub cache: a failure to read or parse it is the deployment's own whatever the
         // request holds, and carries the mark the preparation's stage answers by. Failures to
         // resolve the directory, above, are unmarked.
-        let config_path = base_dir.join("config.json");
-        let config: serde_json::Value = std::fs::read_to_string(&config_path)
-            .with_context(|| {
-                DeploymentFault(format!(
-                    "Failed to read config.json at {}",
-                    config_path.display()
-                ))
-            })
-            .and_then(|s| {
-                serde_json::from_str(&s).with_context(|| {
-                    DeploymentFault(format!(
-                        "Failed to parse config.json at {}",
-                        config_path.display()
-                    ))
-                })
-            })?;
-
-        // preprocessor_config.json is optional: each vision processor supplies its own
-        // model-specific defaults, so a missing or unparsable file falls back to
-        // `PreProcessorConfig::default()`, as the bundle preload path in
-        // `try_load_multimodal_config` does.
-        let preprocessor_config = load_image_preprocessor_config(&base_dir).unwrap_or_else(|| {
-            debug!(
-                path = %base_dir.display(),
-                "No image preprocessor config found; using PreProcessorConfig defaults"
-            );
-            PreProcessorConfig::default()
-        });
-        let video_preprocessor_config = load_video_preprocessor_config(&base_dir);
-
-        let model_config = Arc::new(MultimodalModelConfig::new(
-            config,
-            preprocessor_config,
-            video_preprocessor_config,
-        ));
+        let model_config = Arc::new(load_multimodal_config_from_dir(&base_dir)?);
 
         let (model_config, outcome) = load.commit(model_config);
         match outcome {
@@ -638,6 +604,70 @@ impl MultimodalConfigRegistry {
         }
         Ok(model_config)
     }
+}
+
+/// Load multimodal model configuration from `base_dir`: `config.json` with
+/// optional preprocessor configs, or — when `config.json` is absent and
+/// `tekken.json` is present — a Mistral3/Pixtral configuration derived from
+/// `tekken.json`'s `image` block.
+fn load_multimodal_config_from_dir(base_dir: &Path) -> Result<MultimodalModelConfig> {
+    let config_path = base_dir.join("config.json");
+    let tekken_path = base_dir.join("tekken.json");
+    if !config_path.exists() && tekken_path.exists() {
+        let derived =
+            llm_multimodal::mistral3_config_from_tekken_file(&tekken_path).with_context(|| {
+                DeploymentFault(format!(
+                    "Failed to parse tekken.json at {}",
+                    tekken_path.display()
+                ))
+            })?;
+        let (config, preprocessor_config) = derived.ok_or_else(|| {
+            DeploymentFault(format!(
+                "tekken.json at {} has no image block",
+                tekken_path.display()
+            ))
+        })?;
+        return Ok(MultimodalModelConfig::new(
+            config,
+            preprocessor_config,
+            None,
+        ));
+    }
+
+    let config: serde_json::Value = std::fs::read_to_string(&config_path)
+        .with_context(|| {
+            DeploymentFault(format!(
+                "Failed to read config.json at {}",
+                config_path.display()
+            ))
+        })
+        .and_then(|s| {
+            serde_json::from_str(&s).with_context(|| {
+                DeploymentFault(format!(
+                    "Failed to parse config.json at {}",
+                    config_path.display()
+                ))
+            })
+        })?;
+
+    // preprocessor_config.json is optional — each vision processor supplies
+    // its own model-specific defaults, so missing/unparsable files fall
+    // back to `PreProcessorConfig::default()`. This matches the bundle
+    // preload path in `try_load_multimodal_config`.
+    let preprocessor_config = load_image_preprocessor_config(base_dir).unwrap_or_else(|| {
+        debug!(
+            path = %base_dir.display(),
+            "No image preprocessor config found; using PreProcessorConfig defaults"
+        );
+        PreProcessorConfig::default()
+    });
+    let video_preprocessor_config = load_video_preprocessor_config(base_dir);
+
+    Ok(MultimodalModelConfig::new(
+        config,
+        preprocessor_config,
+        video_preprocessor_config,
+    ))
 }
 
 impl Default for MultimodalConfigRegistry {

@@ -2812,3 +2812,39 @@ async fn last_worker_cleanup_invalidates_deferred_error_so_stale_dequeue_preserv
     assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::NoSource));
     assert!(warn_errors.lock().is_empty());
 }
+
+/// A worker bundle with `tekken.json` (containing an `image` block) and no
+/// `config.json` preloads a Mistral3/Pixtral multimodal config, while a
+/// text-only `tekken.json` bundle skips preload cleanly.
+#[test]
+fn try_load_multimodal_config_derives_mistral3_from_tekken_bundle() {
+    let vision_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        vision_dir.path().join("tekken.json"),
+        r#"{
+            "special_tokens": [{"rank": 10, "token_str": "[IMG]", "is_control": true}],
+            "image": {"image_patch_size": 14, "max_image_size": 1540, "spatial_merge_size": 2}
+        }"#,
+    )
+    .unwrap();
+    let loaded =
+        try_load_multimodal_config(vision_dir.path()).expect("tekken bundle should preload");
+    assert_eq!(loaded.config["model_type"], "mistral3");
+    assert_eq!(loaded.config["spatial_merge_size"], 2);
+    assert_eq!(loaded.config["image_token_index"], 10);
+    assert_eq!(
+        loaded.preprocessor_config.image_processor_type.as_deref(),
+        Some("MistralCommonImageProcessor")
+    );
+
+    let text_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        text_dir.path().join("tekken.json"),
+        r#"{"config": {"version": "v15"}, "vocab": []}"#,
+    )
+    .unwrap();
+    assert!(
+        try_load_multimodal_config(text_dir.path()).is_none(),
+        "text-only tekken bundle skips multimodal preload"
+    );
+}

@@ -17,6 +17,7 @@ use crate::{
         f16c_kernel_runs, f32_to_bf16_bits, f32_to_f16_bits, EncoderDtype, EncoderInput,
         ModelSpecificValue, PixelNorm, PreprocessedEncoderInputs,
     },
+    media::composite_over_white_rgb,
     pixel_convert::{F16Formula, F16FormulaVerdict, PatchFormula, StripWriter, WireWriter},
     vision::{
         preprocessor_config::PreProcessorConfig,
@@ -24,7 +25,10 @@ use crate::{
         processors::qwen_vl_base::pixel_norm,
         rgb_runs::RgbSplitter,
         scratch,
-        transforms::{plain_buffer, resize_bicubic_torch_aa_rgb, rgb_bytes, TransformError},
+        transforms::{
+            plain_buffer, resize_bicubic_torch_aa_rgb, resize_inter_area_f32_rgb_into_chw,
+            rgb_bytes, TransformError,
+        },
     },
 };
 
@@ -69,17 +73,36 @@ fn with_strip_scratch<R>(need: usize, f: impl FnOnce(&mut [u8], &mut [u8], &mut 
     })
 }
 
+/// `image_processor_type` marker selecting `mistral_common.tokens.tokenizers.image`
+/// preprocessing (`round_ties_even` sizing, OpenCV `INTER_AREA` on `float32`,
+/// three-step `f32` normalization) for `tekken.json`-native checkpoints.
+pub(crate) const MISTRAL_COMMON_IMAGE_PROCESSOR_TYPE: &str = "MistralCommonImageProcessor";
+
 /// Default normalization mean values (CLIP)
-const DEFAULT_IMAGE_MEAN: [f64; 3] = [0.48145466, 0.4578275, 0.40821073];
+pub(crate) const DEFAULT_IMAGE_MEAN: [f64; 3] = [0.48145466, 0.4578275, 0.40821073];
 
 /// Default normalization std values (CLIP)
-const DEFAULT_IMAGE_STD: [f64; 3] = [0.26862954, 0.26130258, 0.27577711];
+pub(crate) const DEFAULT_IMAGE_STD: [f64; 3] = [0.26862954, 0.26130258, 0.27577711];
 
 /// Default longest edge for resize
 const DEFAULT_LONGEST_EDGE: u32 = 1024;
 
 /// Default patch size
 const DEFAULT_PATCH_SIZE: u32 = 16;
+
+/// Which reference preprocessing pipeline a [`PixtralProcessor`] reproduces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PixtralBackend {
+    /// HuggingFace `PixtralImageProcessor` / `PixtralImageProcessorFast`:
+    /// `floor(dim / ratio)` sizing, torchvision antialiased `uint8` bicubic
+    /// resize, and fused byte normalization.
+    HuggingFace,
+    /// `mistral_common.tokens.tokenizers.image.ImageEncoder`:
+    /// `max(round_ties_even(dim / ratio), 1)` sizing, white-composited RGB,
+    /// OpenCV `INTER_AREA` resize on `float32`, and three-step `f32`
+    /// normalization `((px / 255.0) - mean) / std`.
+    MistralCommon,
+}
 
 /// Pixtral/Mistral3 Vision image processor.
 ///
@@ -88,6 +111,8 @@ const DEFAULT_PATCH_SIZE: u32 = 16;
 /// natural resolution (up to a maximum), preserving aspect ratio.
 #[derive(Debug, Clone)]
 pub struct PixtralProcessor {
+    /// Which reference preprocessing rules this instance follows.
+    backend: PixtralBackend,
     /// The box an image is fit into: the bounds of its height and its width
     max_size: (u32, u32),
     /// Patch size for calculating output dimensions
@@ -156,6 +181,11 @@ impl PixtralProcessor {
             .map(|s| [s[0], s[1], s[2]])
             .unwrap_or(DEFAULT_IMAGE_STD);
 
+        let backend = match config.image_processor_type.as_deref() {
+            Some(MISTRAL_COMMON_IMAGE_PROCESSOR_TYPE) => PixtralBackend::MistralCommon,
+            _ => PixtralBackend::HuggingFace,
+        };
+
         let norm = pixel_norm(config, DEFAULT_IMAGE_MEAN, DEFAULT_IMAGE_STD, 1);
         let table_f32 = norm.table_f32();
         let bf16_formula = PatchFormula::of_table(&table_f32, &norm);
@@ -163,6 +193,7 @@ impl PixtralProcessor {
         let f32_writer = WireWriter::new(&norm, EncoderDtype::Float32).map(Arc::new);
 
         Self {
+            backend,
             max_size,
             patch_size,
             image_mean,
@@ -217,10 +248,21 @@ impl PixtralProcessor {
         );
 
         let (new_height, new_width) = if ratio > 1.0 {
-            // Scale down using floor to ensure we don't exceed max_size
-            let new_height = (height as f64 / ratio).floor() as u32;
-            let new_width = (width as f64 / ratio).floor() as u32;
-            (new_height, new_width)
+            match self.backend {
+                PixtralBackend::HuggingFace => {
+                    // Scale down using floor to ensure we don't exceed max_size
+                    let new_height = (height as f64 / ratio).floor() as u32;
+                    let new_width = (width as f64 / ratio).floor() as u32;
+                    (new_height, new_width)
+                }
+                PixtralBackend::MistralCommon => {
+                    // `mistral_common.tokens.tokenizers.image.ImageEncoder._image_to_num_tokens`:
+                    // Python's `round()` (round ties to even), clamped to at least 1 pixel.
+                    let new_height = ((height as f64 / ratio).round_ties_even() as u32).max(1);
+                    let new_width = ((width as f64 / ratio).round_ties_even() as u32).max(1);
+                    (new_height, new_width)
+                }
+            }
         } else {
             (height, width)
         };
@@ -533,6 +575,104 @@ impl PixtralProcessor {
         })
     }
 
+    /// Preprocesses images using `mistral_common.tokens.tokenizers.image`:
+    /// white-composited RGB, OpenCV `INTER_AREA` on `float32`, and three-step
+    /// `f32` normalization, padded top-left with `+0.0` for mixed-size batches.
+    fn preprocess_mistral_common(
+        &self,
+        images: &[&DynamicImage],
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        TransformError::if_empty(images)?;
+        for image in images {
+            if image.width() == 0 || image.height() == 0 {
+                return Err(TransformError::ShapeError(format!(
+                    "INTER_AREA RGB image {}x{} must be non-empty",
+                    image.width(),
+                    image.height()
+                )));
+            }
+        }
+
+        let sizes: Vec<_> = images
+            .iter()
+            .map(|image| self.resized_size(image))
+            .collect();
+        let max_height = sizes.iter().map(|(h, _)| *h).max().unwrap_or(0);
+        let max_width = sizes.iter().map(|(_, w)| *w).max().unwrap_or(0);
+        let plane = max_height * max_width;
+        let batch_size = images.len();
+        let original_sizes = images
+            .iter()
+            .map(|image| (image.height(), image.width()))
+            .collect();
+        let mut feature_token_counts = Vec::with_capacity(batch_size);
+        let mean = [
+            self.image_mean[0] as f32,
+            self.image_mean[1] as f32,
+            self.image_mean[2] as f32,
+        ];
+        let std = [
+            self.image_std[0] as f32,
+            self.image_std[1] as f32,
+            self.image_std[2] as f32,
+        ];
+        let mut batch = scratch::take_f32(batch_size * 3 * plane);
+        for ((image, &(target_h, target_w)), dst_slot) in images
+            .iter()
+            .zip(&sizes)
+            .zip(batch.chunks_exact_mut(3 * plane))
+        {
+            feature_token_counts.push(self.calculate_num_tokens(image.width(), image.height())?);
+            if image.color().has_alpha() {
+                let rgb = composite_over_white_rgb(image);
+                let (src_w, src_h) = rgb.dimensions();
+                resize_inter_area_f32_rgb_into_chw(
+                    &rgb.as_raw()[..3 * src_w as usize * src_h as usize],
+                    src_w,
+                    src_h,
+                    target_w as u32,
+                    target_h as u32,
+                    mean,
+                    std,
+                    dst_slot,
+                    plane,
+                    max_width,
+                )?;
+            } else {
+                let (src_w, src_h, rgb) = rgb_bytes(image);
+                resize_inter_area_f32_rgb_into_chw(
+                    &rgb,
+                    src_w as u32,
+                    src_h as u32,
+                    target_w as u32,
+                    target_h as u32,
+                    mean,
+                    std,
+                    dst_slot,
+                    plane,
+                    max_width,
+                )?;
+            }
+        }
+
+        let shape = (batch_size, 3, max_height, max_width);
+        let encoder_input = EncoderInput::from(
+            Array4::from_shape_vec(shape, batch)
+                .map_err(|e| TransformError::ShapeError(e.to_string()))?,
+        );
+        let image_sizes = sizes
+            .iter()
+            .flat_map(|(h, w)| [*h as i64, *w as i64])
+            .collect();
+        Ok(
+            PreprocessedEncoderInputs::new(encoder_input, feature_token_counts, original_sizes)
+                .with_extra(
+                    "image_sizes",
+                    ModelSpecificValue::int_2d(image_sizes, batch_size, 2),
+                ),
+        )
+    }
+
     /// One image's RGB bytes at its size behind its resize. An image already
     /// at its target size passes through, as the reference's resize does.
     fn resized<'a>(&self, image: &'a DynamicImage) -> Result<Cow<'a, [u8]>, TransformError> {
@@ -675,7 +815,7 @@ impl VisionPreProcessor for PixtralProcessor {
     /// floats ([`EncoderInput::F32`]) and such a destination has no bytes to
     /// take for it.
     fn emits_pixel_bytes(&self) -> bool {
-        true
+        matches!(self.backend, PixtralBackend::HuggingFace)
     }
 
     fn default_mean(&self) -> [f64; 3] {
@@ -690,6 +830,9 @@ impl VisionPreProcessor for PixtralProcessor {
         &self,
         images: &[&DynamicImage],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        if self.backend == PixtralBackend::MistralCommon {
+            return self.preprocess_mistral_common(images);
+        }
         TransformError::if_empty(images)?;
 
         // Every image's size behind its resize, read ahead of the pixel work:
@@ -788,6 +931,9 @@ impl VisionPreProcessor for PixtralProcessor {
         images: &[&DynamicImage],
         dtype: EncoderDtype,
     ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        if self.backend == PixtralBackend::MistralCommon {
+            return None;
+        }
         self.preprocess_into_wire(images, dtype)
     }
 

@@ -1498,3 +1498,103 @@ async fn registry_with_tokenizer_registry_skips_caching_when_evicted_mid_flight(
         .is_none());
     assert!(app_context.multimodal_config_registry.entries.is_empty());
 }
+
+/// A local checkpoint directory that ships `tekken.json` with an `image` block
+/// and no `config.json` loads as a Mistral3/Pixtral configuration with
+/// `mistral_common` sizing, while a text-only `tekken.json` fails as a
+/// deployment fault and an existing `config.json` keeps precedence.
+#[tokio::test]
+async fn get_or_load_derives_mistral3_config_from_tekken_json_when_config_json_is_absent() {
+    use llm_multimodal::ModelMetadata;
+    use llm_tokenizer::mock::MockTokenizer;
+
+    let tekken_only = TempDir::new().unwrap();
+    fs::write(
+        tekken_only.path().join("tekken.json"),
+        r#"{
+            "config": {"version": "v15"},
+            "vocab": [],
+            "special_tokens": [
+                {"rank": 10, "token_str": "[IMG]", "is_control": true},
+                {"rank": 12, "token_str": "[IMG_BREAK]", "is_control": true},
+                {"rank": 13, "token_str": "[IMG_END]", "is_control": true}
+            ],
+            "image": {
+                "image_patch_size": 14,
+                "max_image_size": 1540,
+                "spatial_merge_size": 2
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let registry = MultimodalConfigRegistry::new();
+    let loaded = registry
+        .get_or_load("tok-tekken", tekken_only.path().to_str().unwrap())
+        .await
+        .expect("tekken.json with image block must load");
+    assert_eq!(loaded.config["model_type"], "mistral3");
+    assert_eq!(loaded.config["spatial_merge_size"], 2);
+    assert_eq!(loaded.config["image_token_index"], 10);
+    assert_eq!(
+        loaded.preprocessor_config.image_processor_type.as_deref(),
+        Some("MistralCommonImageProcessor")
+    );
+
+    let mock =
+        MockTokenizer::new().with_tokens(&[("[IMG]", 10), ("[IMG_BREAK]", 12), ("[IMG_END]", 13)]);
+    let tokenizer = super::super::RegistryTokenizer(&mock);
+    let model_registry = ModelRegistry::default();
+    let spec = model_registry
+        .lookup(&ModelMetadata {
+            model_id: "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+            tokenizer: &tokenizer,
+            config: &loaded.config,
+        })
+        .expect("Mistral3Spec must match tekken-derived config");
+    assert_eq!(spec.name(), "mistral3");
+    let processors = loaded.vision_processors(spec);
+    let image_proc = processors.image().expect("image processor must build");
+    // 1541x29 distinguishes mistral_common `round()` (55x2 = 110 tokens) from HF `floor()` (55x1 = 55).
+    assert_eq!(image_proc.calculate_num_tokens(1541, 29).unwrap(), 110);
+
+    // Text-only tekken.json (no `image` block) fails with a deployment fault.
+    let text_only = TempDir::new().unwrap();
+    fs::write(
+        text_only.path().join("tekken.json"),
+        r#"{"config": {"version": "v15"}, "vocab": []}"#,
+    )
+    .unwrap();
+    let err = registry
+        .get_or_load("tok-text-only", text_only.path().to_str().unwrap())
+        .await
+        .expect_err("text-only tekken.json has no image config");
+    assert!(
+        err.chain().any(|cause| cause.is::<DeploymentFault>()),
+        "missing image block must be marked as DeploymentFault: {err:#}"
+    );
+
+    // When both config.json and tekken.json exist, config.json takes precedence.
+    let both = TempDir::new().unwrap();
+    fs::write(
+        both.path().join("config.json"),
+        r#"{"model_type": "mistral3", "spatial_merge_size": 2, "vision_config": {"patch_size": 14, "image_size": 1540}}"#,
+    )
+    .unwrap();
+    fs::write(
+        both.path().join("tekken.json"),
+        r#"{"image": {"image_patch_size": 14, "max_image_size": 1540, "spatial_merge_size": 2}}"#,
+    )
+    .unwrap();
+    let loaded_both = registry
+        .get_or_load("tok-both", both.path().to_str().unwrap())
+        .await
+        .expect("config.json must load");
+    assert!(
+        loaded_both
+            .preprocessor_config
+            .image_processor_type
+            .is_none(),
+        "config.json path must not switch to MistralCommonImageProcessor"
+    );
+}

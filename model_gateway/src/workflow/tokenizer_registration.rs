@@ -1250,11 +1250,33 @@ fn load_tokenizer_from_bundle(
     .map_err(|e| format!("bundle extraction/load failed: {e}"))
 }
 
-/// Return `None` only if `config.json` is missing, unreadable or fails to parse as JSON.
-/// Image processors supply model-specific defaults, so `preprocessor_config.json` is optional.
+/// Preload multimodal config from an extracted tokenizer bundle: `config.json`
+/// with optional preprocessor configs, or — when `config.json` is absent — a
+/// Mistral3/Pixtral config derived from `tekken.json`'s `image` block.
+/// Returns `None` when neither yields a multimodal configuration.
 fn try_load_multimodal_config(tokenizer_dir: &std::path::Path) -> Option<MultimodalModelConfig> {
     let config_path = tokenizer_dir.join("config.json");
     if !config_path.exists() {
+        let tekken_path = tokenizer_dir.join("tekken.json");
+        if tekken_path.exists() {
+            return match llm_multimodal::mistral3_config_from_tekken_file(&tekken_path) {
+                Ok(Some((config, preprocessor_config))) => Some(MultimodalModelConfig::new(
+                    config,
+                    preprocessor_config,
+                    None,
+                )),
+                Ok(None) => {
+                    debug!(
+                        "Bundle tekken.json has no image block; skipping multimodal config preload"
+                    );
+                    None
+                }
+                Err(e) => {
+                    warn!("Failed to derive multimodal config from tekken.json in bundle: {e}");
+                    None
+                }
+            };
+        }
         debug!("Bundle has no config.json; skipping multimodal config preload");
         return None;
     }
