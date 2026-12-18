@@ -334,14 +334,17 @@ impl<'a> Nodes<'a> {
         match stmt {
             Stmt::Template(t) => self.stmts(&t.children, macros),
             Stmt::EmitExpr(e) => {
-                if matches!(
-                    &e.expr,
-                    Expr::BinOp(binop) if matches!(binop.op, BinOpKind::Concat)
-                ) {
+                let calls_before = self.calls.len();
+                self.expr(&e.expr);
+                if self.calls.len() == calls_before
+                    && matches!(
+                        &e.expr,
+                        Expr::BinOp(binop) if matches!(binop.op, BinOpKind::Concat)
+                    )
+                {
                     self.concat_emits
                         .push((e.span().start_offset as usize, &e.expr));
                 }
-                self.expr(&e.expr);
             }
             Stmt::EmitRaw(_) | Stmt::Continue(_) | Stmt::Break(_) => {}
             Stmt::ForLoop(fl) => {

@@ -21,10 +21,10 @@ const CONCAT_FILTER: &str = "__smg_cat";
 
 /// Registers only the internal emit-split filter when referenced by a lowered `"chat"` template.
 pub(super) fn register_filters(env: &mut Environment<'_>) {
-    let needs_filter = env
+    if env
         .get_template("chat")
-        .is_ok_and(|template| template.source().contains(CONCAT_FILTER));
-    if needs_filter {
+        .is_ok_and(|template| template.source().contains(CONCAT_FILTER))
+    {
         env.add_filter(CONCAT_FILTER, |value: Value| {
             if spelled_by_python(&value) {
                 Value::from(value.to_string())
@@ -164,11 +164,10 @@ fn raw_expr_bounds(expr: &Expr<'_>) -> (usize, usize) {
         Expr::GetAttr(get_attr) => Some(&get_attr.expr),
         Expr::GetItem(get_item) => Some(&get_item.expr),
         Expr::Slice(slice) => Some(&slice.expr),
-        Expr::Call(call) => Some(&call.expr),
         // `x is not t` is `UnaryOp(Not, Test)` spanned from `t`, so its operand starts before it;
         // prefix `-x` and `not x` start at the operator so `min` preserves the operator.
         Expr::UnaryOp(unary) => Some(&unary.expr),
-        Expr::Var(_) | Expr::Const(_) | Expr::List(_) | Expr::Map(_) => None,
+        Expr::Var(_) | Expr::Const(_) | Expr::Call(_) | Expr::List(_) | Expr::Map(_) => None,
     };
     if let Some(child) = left {
         start = start.min(raw_expr_bounds(child).0);
@@ -200,12 +199,18 @@ fn paren_imbalance(fragment: &str) -> (usize, usize) {
     (close, open)
 }
 
-fn push_operand<'a>(
+fn push_concat<'a>(
     pieces: &mut Vec<Piece<'a>>,
     ranges: &mut Vec<(usize, usize)>,
     source: &'a str,
     expr: &Expr<'_>,
 ) -> Option<()> {
+    if let Expr::BinOp(binop) = expr {
+        if matches!(binop.op, BinOpKind::Concat) {
+            push_concat(pieces, ranges, source, &binop.left)?;
+            return push_concat(pieces, ranges, source, &binop.right);
+        }
+    }
     let (start, end) = balanced_expr_bounds(source, expr)?;
     ranges.push((start, end));
     if let Expr::Const(constant) = expr {
@@ -219,21 +224,6 @@ fn push_operand<'a>(
     }
     pieces.push(Piece::Expr(source.get(start..end)?));
     Some(())
-}
-
-fn push_concat<'a>(
-    pieces: &mut Vec<Piece<'a>>,
-    ranges: &mut Vec<(usize, usize)>,
-    source: &'a str,
-    expr: &Expr<'_>,
-) -> Option<()> {
-    match expr {
-        Expr::BinOp(binop) if matches!(binop.op, BinOpKind::Concat) => {
-            push_concat(pieces, ranges, source, &binop.left)?;
-            push_concat(pieces, ranges, source, &binop.right)
-        }
-        _ => push_operand(pieces, ranges, source, expr),
-    }
 }
 
 /// Verifies every byte outside operand ranges holds only whitespace, parens, and one `~` per gap.
