@@ -22,7 +22,7 @@
 //! one. The check grows that set from the schemas that need nothing, each schema read once, so
 //! its cost is linear in the schema. Not read, on purpose: `if`/`then`/`else`, `not`,
 //! `dependentRequired`, `patternProperties`, `propertyNames`, `minProperties`, `contains`,
-//! `const`, `enum`, `$dynamicRef`, a list of types, and size bounds that conflict.
+//! `prefixItems`, `const`, `enum`, `$dynamicRef`, a list of types, and size bounds that conflict.
 
 use std::collections::HashMap;
 
