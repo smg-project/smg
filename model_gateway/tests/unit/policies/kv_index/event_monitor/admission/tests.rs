@@ -1586,23 +1586,33 @@ fn a_tail_entry_beside_a_full_block_under_a_wider_record_is_not_parent_less() {
 }
 
 /// On a shared engine row, one rank's restart clears only that rank's blocks while an
-/// unranked batch applies to every attached rank target.
+/// unranked batch routes strictly to rank 0.
 #[test]
-fn a_shared_stream_isolates_rank_restarts_and_broadcasts_unranked_batches() {
+fn a_shared_stream_isolates_rank_restarts_and_routes_unranked_to_rank_zero() {
     use super::RankTarget;
 
     let mut sim = Sim::new();
     sim.state.rank = Some(0);
     let rank1_url = "grpc://w1:9000@1";
     let rank1_id = sim.indexer.intern_worker(rank1_url).unwrap();
-    sim.state.extra_ranks.insert(
-        1,
-        RankTarget {
-            worker_id: rank1_id,
-            worker_url: rank1_url.to_string(),
-            index: WorkerIndexState::default(),
-        },
-    );
+    sim.state.targets = Some(HashMap::from([
+        (
+            0,
+            RankTarget {
+                worker_id: sim.worker,
+                worker_url: "grpc://w1:9000".to_string(),
+                index: WorkerIndexState::default(),
+            },
+        ),
+        (
+            1,
+            RankTarget {
+                worker_id: rank1_id,
+                worker_url: rank1_url.to_string(),
+                index: WorkerIndexState::default(),
+            },
+        ),
+    ]));
 
     assert_eq!(
         sim.feed(&batch(1, Some(0), vec![stored(None, &[1, 2])])),
@@ -1628,13 +1638,13 @@ fn a_shared_stream_isolates_rank_restarts_and_broadcasts_unranked_batches() {
     assert_eq!(sim.indexer.worker_block_count(sim.worker), 2);
     assert_eq!(sim.indexer.worker_block_count(rank1_id), 1);
 
-    // Unranked batch applies to both rank 0 and rank 1.
+    // Unranked batch routes strictly to rank 0 and leaves rank 1 untouched.
     assert_eq!(
         sim.feed(&batch(2, None, vec![stored(None, &[301])])),
         BatchOutcome::Applied
     );
     assert_eq!(sim.indexer.worker_block_count(sim.worker), 3);
-    assert_eq!(sim.indexer.worker_block_count(rank1_id), 2);
+    assert_eq!(sim.indexer.worker_block_count(rank1_id), 1);
 }
 
 /// On a single-target pinned row, an own-rank restart resets sibling cursors so a
@@ -1683,14 +1693,24 @@ fn a_shared_stream_records_sibling_stale_replay_and_resync_metrics_on_sibling_ur
         let rank1_url = "grpc://w1:9000@1";
         let rank1_label = format!("worker=\"{rank1_url}\"");
         let rank1_id = sim.indexer.intern_worker(rank1_url).unwrap();
-        sim.state.extra_ranks.insert(
-            1,
-            RankTarget {
-                worker_id: rank1_id,
-                worker_url: rank1_url.to_string(),
-                index: WorkerIndexState::default(),
-            },
-        );
+        sim.state.targets = Some(HashMap::from([
+            (
+                0,
+                RankTarget {
+                    worker_id: sim.worker,
+                    worker_url: "grpc://w1:9000".to_string(),
+                    index: WorkerIndexState::default(),
+                },
+            ),
+            (
+                1,
+                RankTarget {
+                    worker_id: rank1_id,
+                    worker_url: rank1_url.to_string(),
+                    index: WorkerIndexState::default(),
+                },
+            ),
+        ]));
 
         assert_eq!(
             sim.feed(&batch(1, Some(1), vec![stored(None, &[101])])),

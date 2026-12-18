@@ -108,6 +108,14 @@ impl RankState {
         self.degraded
     }
 
+    pub(crate) fn has_admitted(&self) -> bool {
+        !matches!(self.cursor, Cursor::Initial)
+    }
+
+    pub(crate) fn clear_pending_replay(&mut self) {
+        self.replay = None;
+    }
+
     #[cfg(test)]
     pub(crate) fn replay_pending(&self) -> Option<PendingReplay> {
         self.replay

@@ -111,7 +111,19 @@ impl KvEventHost for IndexHost {
         if created {
             KvEventMonitor::publish_index(model, &indexer);
         }
-        self.seed_block_size(worker, model);
+        // Provisional seed from `WorkerSpec`; the event stream replaces it with the
+        // backend's page size.
+        if let Some(bs) = worker.metadata().spec.kv_block_size {
+            if bs > 0 {
+                self.sink
+                    .set_block_size(model, u32::try_from(bs).unwrap_or(u32::MAX));
+            } else {
+                warn!(
+                    worker_url = %Endpoint::redacted_str(worker.url()),
+                    "Worker reports kv_block_size=0, ignoring"
+                );
+            }
+        }
         self.sink.prepare_engine(worker.base_url());
         indexer
     }
@@ -122,13 +134,8 @@ impl KvEventHost for IndexHost {
         worker: &Arc<dyn Worker>,
         model: &str,
     ) -> Option<KvEventFeed<OpenRow>> {
-        match self.sink.open_engine(
-            ticket,
-            model,
-            worker.base_url(),
-            worker.url(),
-            worker.dp_rank(),
-        ) {
+        let (engine, url, rank) = (worker.base_url(), worker.url(), worker.dp_rank());
+        match self.sink.open(ticket, model, engine, url, rank) {
             Ok(row) => Some(row.into_feed()),
             Err(e) => {
                 error!(
@@ -144,7 +151,10 @@ impl KvEventHost for IndexHost {
     }
 
     fn enroll_member(&self, engine: &str, worker: &Arc<dyn Worker>, model: &str) -> bool {
-        self.seed_block_size(worker, model);
+        if let Some(bs) = worker.metadata().spec.kv_block_size.filter(|&bs| bs > 0) {
+            self.sink
+                .set_block_size(model, u32::try_from(bs).unwrap_or(u32::MAX));
+        }
         self.sink
             .enroll_member(engine, worker.url(), worker.dp_rank())
     }
@@ -157,24 +167,6 @@ impl KvEventHost for IndexHost {
         self.indexers.remove(model);
         self.block_sizes.remove(model);
         KvEventMonitor::publish_dropped_index(model);
-    }
-}
-
-impl IndexHost {
-    fn seed_block_size(&self, worker: &Arc<dyn Worker>, model: &str) {
-        // Provisional seed from `WorkerSpec`; the event stream replaces it with the
-        // backend's page size.
-        if let Some(bs) = worker.metadata().spec.kv_block_size {
-            if bs > 0 {
-                self.sink
-                    .set_block_size(model, u32::try_from(bs).unwrap_or(u32::MAX));
-            } else {
-                warn!(
-                    worker_url = %Endpoint::redacted_str(worker.url()),
-                    "Worker reports kv_block_size=0, ignoring"
-                );
-            }
-        }
     }
 }
 

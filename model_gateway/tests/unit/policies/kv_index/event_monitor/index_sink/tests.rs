@@ -27,7 +27,13 @@ fn opened(rank: Option<usize>) -> (Arc<KvIndex>, Arc<IndexSink>, OpenRow, RowId)
     let index = Arc::new(KvIndex::chain());
     let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
     let row = sink
-        .open(Arc::clone(&index), "m", "grpc://w1:9000", rank)
+        .open(
+            Arc::clone(&index),
+            "m",
+            "grpc://w1:9000",
+            "grpc://w1:9000",
+            rank,
+        )
         .expect("the index interns the worker");
     let id = row.id;
     (index, sink, row, id)
@@ -70,7 +76,13 @@ fn a_removed_worker_leaves_no_cursor_and_starts_from_nothing_when_added_again() 
     assert_eq!(index.current_size(), 0);
 
     let again = sink
-        .open(Arc::clone(&index), "m", "grpc://w1:9000", None)
+        .open(
+            Arc::clone(&index),
+            "m",
+            "grpc://w1:9000",
+            "grpc://w1:9000",
+            None,
+        )
         .expect("the index interns the worker again");
     let next = again.id;
     assert_ne!(next, id);
@@ -272,7 +284,7 @@ fn an_engine_row_indexes_all_attached_ranks_and_purges_members_independently() {
         // Rank 1 enrolled while engine row is pending; ranks 2 & 3 enrolled after open.
         assert!(!sink.enroll_member(engine, &urls[1], Some(1)));
         let _row = sink
-            .open_engine(Arc::clone(&index), "m", engine, &urls[0], Some(0))
+            .open(Arc::clone(&index), "m", engine, &urls[0], Some(0))
             .expect("intern rank 0");
         let id = _row.id;
         assert!(!sink.enroll_member(engine, &urls[2], Some(2)));
@@ -375,33 +387,53 @@ fn an_engine_row_indexes_all_attached_ranks_and_purges_members_independently() {
     });
 }
 
-/// A rank joining after unranked batches already moved cursor 0 must request a resync.
+/// Unranked batches route to rank 0 on shared rows: rank 0 joining after an unranked
+/// batch requests a resync, while an upper rank joining after one does not.
 #[test]
-fn a_late_joining_rank_after_unranked_batches_requests_resync() {
-    let engine = "grpc://dp-unranked:9000";
-    let rank0 = format!("{engine}@0");
-    let rank1 = format!("{engine}@1");
-    let index = Arc::new(KvIndex::chain());
-    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
-
-    sink.prepare_engine(engine);
-    let _row = sink
-        .open_engine(Arc::clone(&index), "m", engine, &rank0, Some(0))
-        .expect("intern rank 0");
+fn a_late_joining_rank_zero_after_unranked_batches_requests_resync_and_upper_rank_does_not() {
+    // Carrier is rank 1; unranked batch moves cursor 0, so late-joining rank 0 resyncs.
+    let engine_a = "grpc://dp-unranked-a:9000";
+    let a0 = format!("{engine_a}@0");
+    let a1 = format!("{engine_a}@1");
+    let index_a = Arc::new(KvIndex::chain());
+    let sink_a = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    sink_a.prepare_engine(engine_a);
+    let _row_a = sink_a
+        .open(Arc::clone(&index_a), "m", engine_a, &a1, Some(1))
+        .expect("intern rank 1");
     assert_eq!(
-        admit(&sink, _row.id, &stored(1, 1_000, None)),
+        admit(&sink_a, _row_a.id, &stored(1, 1_000, None)),
         BatchOutcome::Applied
     );
     assert!(
-        sink.enroll_member(engine, &rank1, Some(1)),
-        "late rank joining after unranked batches must request resync"
+        sink_a.enroll_member(engine_a, &a0, Some(0)),
+        "rank 0 joining after unranked batches moved cursor 0 must request resync"
+    );
+
+    // Carrier is rank 0; unranked batch belongs to rank 0, so late-joining rank 1 does not resync.
+    let engine_b = "grpc://dp-unranked-b:9000";
+    let b0 = format!("{engine_b}@0");
+    let b1 = format!("{engine_b}@1");
+    let index_b = Arc::new(KvIndex::chain());
+    let sink_b = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    sink_b.prepare_engine(engine_b);
+    let _row_b = sink_b
+        .open(Arc::clone(&index_b), "m", engine_b, &b0, Some(0))
+        .expect("intern rank 0");
+    assert_eq!(
+        admit(&sink_b, _row_b.id, &stored(1, 2_000, None)),
+        BatchOutcome::Applied
+    );
+    assert!(
+        !sink_b.enroll_member(engine_b, &b1, Some(1)),
+        "upper rank joining after rank-0 unranked batch needs no resync"
     );
 }
 
-/// `open_engine` holds `row.state` before publishing `Open(id)` so a concurrent
+/// `open` holds `row.state` before publishing `Open(id)` so a concurrent
 /// `remove_member` waits until pending members are attached and cannot leave them behind.
 #[test]
-fn open_engine_holds_row_state_before_publishing_open_so_concurrent_remove_member_cannot_miss() {
+fn open_holds_row_state_before_publishing_open_so_concurrent_remove_member_cannot_miss() {
     let engine = "grpc://dp-race:9000";
     let rank0 = format!("{engine}@0");
     let rank1 = format!("{engine}@1");
@@ -416,7 +448,7 @@ fn open_engine_holds_row_state_before_publishing_open_so_concurrent_remove_membe
         let sink = Arc::clone(&sink);
         let index = Arc::clone(&index);
         let rank0 = rank0.clone();
-        std::thread::spawn(move || sink.open_engine(index, "m", engine, &rank0, Some(0)))
+        std::thread::spawn(move || sink.open(index, "m", engine, &rank0, Some(0)))
     };
 
     let row = loop {
@@ -435,7 +467,7 @@ fn open_engine_holds_row_state_before_publishing_open_so_concurrent_remove_membe
 
     let _open_row = open_handle
         .join()
-        .expect("open_engine thread completes")
+        .expect("open thread completes")
         .expect("intern rank 0");
     remove_handle
         .join()
@@ -443,8 +475,345 @@ fn open_engine_holds_row_state_before_publishing_open_so_concurrent_remove_membe
 
     assert!(
         locked_before_open,
-        "open_engine must hold row.state before publishing Open(id)"
+        "open must hold row.state before publishing Open(id)"
     );
     assert!(index.worker_id(&rank1).is_none());
-    assert!(row.state.lock().extra_ranks.is_empty());
+    let state = row.state.lock();
+    let targets = state.targets.as_ref().expect("promoted to shared row");
+    assert!(!targets.contains_key(&1));
+    assert!(targets.contains_key(&0));
+}
+
+fn series_value(
+    handle: &metrics_exporter_prometheus::PrometheusHandle,
+    name: &str,
+    labels: &[&str],
+) -> Option<f64> {
+    handle
+        .render()
+        .lines()
+        .find(|line| {
+            line.starts_with(&format!("{name}{{"))
+                && labels.iter().all(|label| line.contains(label))
+        })
+        .and_then(|line| line.rsplit(' ').next())
+        .and_then(|value| value.parse().ok())
+}
+
+/// On a shared row, an unranked seq-1 restart routes strictly to rank 0 and must not
+/// erase a sibling rank's fresh post-restart block or reset its cursor.
+#[test]
+fn an_unranked_restart_on_a_shared_row_routes_to_rank_zero_and_keeps_rank_ones_blocks() {
+    let engine = "grpc://dp-restart:9000";
+    let rank0 = format!("{engine}@0");
+    let rank1 = format!("{engine}@1");
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+
+    sink.prepare_engine(engine);
+    let _row = sink
+        .open(Arc::clone(&index), "m", engine, &rank0, Some(0))
+        .expect("intern rank 0");
+    let id = _row.id;
+    assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+
+    assert_eq!(
+        admit(&sink, id, &stored(5, 1_000, Some(0))),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        admit(&sink, id, &stored(5, 2_000, Some(1))),
+        BatchOutcome::Applied
+    );
+    // Rank 1 restarts at seq 1 and stores fresh block 3_000.
+    assert_eq!(
+        admit(&sink, id, &stored(1, 3_000, Some(1))),
+        BatchOutcome::Applied
+    );
+    let rank0_id = index.worker_id(&rank0).unwrap();
+    let rank1_id = index.worker_id(&rank1).unwrap();
+    let rank1_after_restart: Vec<_> = index
+        .debug_blocks()
+        .into_iter()
+        .filter(|(wid, _, _, _)| *wid == rank1_id)
+        .collect();
+    assert_eq!(rank1_after_restart.len(), 1);
+
+    // Unranked seq 1 triggers rank 0's restart and must leave rank 1 untouched.
+    assert_eq!(
+        admit(&sink, id, &stored(1, 4_000, None)),
+        BatchOutcome::Applied
+    );
+
+    assert_eq!(index.worker_block_count(rank0_id), 1);
+    assert_eq!(index.worker_block_count(rank1_id), 1);
+    assert_eq!(
+        applied(&sink, id, 1),
+        Some(1),
+        "rank 1's cursor must not be reset by an unranked restart"
+    );
+    let rank1_after_unranked: Vec<_> = index
+        .debug_blocks()
+        .into_iter()
+        .filter(|(wid, _, _, _)| *wid == rank1_id)
+        .collect();
+    assert_eq!(
+        rank1_after_unranked, rank1_after_restart,
+        "unranked seq-1 restart must not erase rank 1's fresh block"
+    );
+}
+
+/// Removing a rank after batches were admitted and immediately re-enrolling it with
+/// no intervening batch must still request a resync, without leaking a detached
+/// rank's pending replay gap onto the carrier on a later stream resync.
+#[test]
+fn a_rank_rejoining_immediately_after_removal_requests_resync() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let engine = "grpc://dp-rejoin:9000";
+        let rank0 = format!("{engine}@0");
+        let rank1 = format!("{engine}@1");
+        let rank2 = format!("{engine}@2");
+        let rank0_label = format!("worker=\"{rank0}\"");
+        Metrics::init_kv_event_series(&rank0);
+
+        let index = Arc::new(KvIndex::chain());
+        let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+
+        sink.prepare_engine(engine);
+        let _row = sink
+            .open(Arc::clone(&index), "m", engine, &rank0, Some(0))
+            .expect("intern rank 0");
+        let id = _row.id;
+        assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+        assert!(!sink.enroll_member(engine, &rank2, Some(2)));
+
+        // Sequence 0 (first batch on SGLang/vLLM) and sequence 1 both count as seen.
+        assert_eq!(
+            admit(&sink, id, &stored(0, 1_000, Some(1))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            admit(&sink, id, &stored(1, 2_000, Some(2))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            admit(&sink, id, &stored(5, 3_000, Some(2))),
+            BatchOutcome::Gap {
+                expected: 2,
+                received: 5
+            }
+        );
+
+        sink.remove_member(engine, &rank1);
+        sink.remove_member(engine, &rank2);
+        assert!(index.worker_id(&rank1).is_none());
+        assert!(index.worker_id(&rank2).is_none());
+
+        assert!(
+            sink.enroll_member(engine, &rank2, Some(2)),
+            "immediate rejoin without an intervening batch must request resync"
+        );
+        assert!(
+            sink.enroll_member(engine, &rank1, Some(1)),
+            "immediate rejoin after a seq-0 batch must request resync"
+        );
+
+        // Detach rank 2 again with a pending gap; a subsequent stream resync must not
+        // fold rank 2's dropped replay onto rank 0.
+        assert_eq!(
+            admit(&sink, id, &stored(6, 4_000, Some(2))),
+            BatchOutcome::Gap {
+                expected: 2,
+                received: 6
+            }
+        );
+        sink.remove_member(engine, &rank2);
+        sink.resync(id, None, ResyncReason::OutOfRange);
+        assert_eq!(
+            series_value(
+                &handle,
+                "smg_kv_event_missed_batches_total",
+                &[&rank0_label],
+            ),
+            Some(0.0),
+            "detached rank's pending replay must not charge carrier on resync"
+        );
+    });
+}
+
+/// On a shared row, an unranked gap and ranked-0 recovery affect only rank 0's
+/// degraded gauge and never leave a sibling's gauge stuck above zero.
+#[test]
+fn an_unranked_gap_and_ranked_zero_recovery_leave_no_stuck_sibling_degraded_gauge() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let engine = "grpc://dp-degraded:9000";
+        let rank0 = format!("{engine}@0");
+        let rank1 = format!("{engine}@1");
+        let rank0_label = format!("worker=\"{rank0}\"");
+        let rank1_label = format!("worker=\"{rank1}\"");
+        Metrics::init_kv_event_series(&rank0);
+        Metrics::init_kv_event_series(&rank1);
+
+        let index = Arc::new(KvIndex::chain());
+        let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+        sink.prepare_engine(engine);
+        let _row = sink
+            .open(Arc::clone(&index), "m", engine, &rank0, Some(0))
+            .expect("intern rank 0");
+        let id = _row.id;
+        assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+
+        assert_eq!(
+            admit(&sink, id, &stored(1, 1_000, None)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            admit(&sink, id, &stored(4, 2_000, None)),
+            BatchOutcome::Gap {
+                expected: 2,
+                received: 4
+            }
+        );
+        assert_eq!(
+            admit(&sink, id, &stored(4, 2_000, None)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            series_value(&handle, "smg_kv_event_degraded_ranks", &[&rank0_label]),
+            Some(1.0),
+            "unranked unrecovered gap degrades rank 0"
+        );
+        assert_eq!(
+            series_value(&handle, "smg_kv_event_degraded_ranks", &[&rank1_label]),
+            Some(0.0),
+            "unranked gap routes strictly to rank 0 and never degrades sibling rank 1"
+        );
+        assert_eq!(
+            admit(&sink, id, &stored(1, 3_000, Some(0))),
+            BatchOutcome::Applied
+        );
+
+        assert_eq!(
+            series_value(&handle, "smg_kv_event_degraded_ranks", &[&rank0_label]),
+            Some(0.0),
+            "rank 0 recovered"
+        );
+        assert_eq!(
+            series_value(&handle, "smg_kv_event_degraded_ranks", &[&rank1_label]),
+            Some(0.0),
+            "sibling gauge must not stay stuck above zero after ranked-0 recovery"
+        );
+    });
+}
+
+/// On a shared row, an unranked restart on rank 0 must not aggregate a sibling's
+/// pending replay gap onto the carrier; each rank charges its own misses and resync.
+#[test]
+fn an_unranked_restart_does_not_charge_sibling_pending_gap_to_carrier() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let engine = "grpc://dp-misses:9000";
+        let rank0 = format!("{engine}@0");
+        let rank1 = format!("{engine}@1");
+        let rank0_label = format!("worker=\"{rank0}\"");
+        let rank1_label = format!("worker=\"{rank1}\"");
+        Metrics::init_kv_event_series(&rank0);
+        Metrics::init_kv_event_series(&rank1);
+
+        let index = Arc::new(KvIndex::chain());
+        let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+        sink.prepare_engine(engine);
+        let _row = sink
+            .open(Arc::clone(&index), "m", engine, &rank0, Some(0))
+            .expect("intern rank 0");
+        let id = _row.id;
+        assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+
+        assert_eq!(
+            admit(&sink, id, &stored(5, 1_000, Some(0))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            admit(&sink, id, &stored(2, 2_000, Some(1))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            admit(&sink, id, &stored(6, 3_000, Some(1))),
+            BatchOutcome::Gap {
+                expected: 3,
+                received: 6
+            }
+        );
+        // Unranked seq 1 restarts only rank 0 (which has 0 pending batches).
+        assert_eq!(
+            admit(&sink, id, &stored(1, 4_000, None)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            series_value(
+                &handle,
+                "smg_kv_event_missed_batches_total",
+                &[&rank0_label],
+            ),
+            Some(0.0),
+            "rank 1's pending gap must not be charged to rank 0"
+        );
+        assert_eq!(
+            series_value(
+                &handle,
+                "smg_kv_event_resyncs_total",
+                &[&rank0_label, "reason=\"publisher_restart\""],
+            ),
+            Some(1.0)
+        );
+        assert_eq!(
+            sink.cursor(id, 1),
+            Some(KvCursor {
+                applied: 2,
+                replay_pending: true,
+                degraded: false,
+            })
+        );
+
+        // Rank 1's own restart (seq 1 < cursor 2) charges its 3 pending batches and resync to rank 1.
+        assert_eq!(
+            admit(&sink, id, &stored(1, 5_000, Some(1))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            series_value(
+                &handle,
+                "smg_kv_event_missed_batches_total",
+                &[&rank1_label],
+            ),
+            Some(3.0)
+        );
+        assert_eq!(
+            series_value(
+                &handle,
+                "smg_kv_event_resyncs_total",
+                &[&rank1_label, "reason=\"publisher_restart\""],
+            ),
+            Some(1.0)
+        );
+        assert_eq!(
+            series_value(
+                &handle,
+                "smg_kv_event_missed_batches_total",
+                &[&rank0_label],
+            ),
+            Some(0.0)
+        );
+    });
 }
