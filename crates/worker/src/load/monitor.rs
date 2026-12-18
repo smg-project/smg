@@ -798,7 +798,9 @@ impl PushedFile {
         }
         if self.series_held {
             for at in 0..self.report.loads.len() {
-                self.write_rank_series(at, self.pusher.model_id());
+                if !self.samples[at].verdict_excluded {
+                    self.write_rank_series(at, self.pusher.model_id());
+                }
             }
             self.series_held = false;
         }
@@ -1689,8 +1691,10 @@ impl<G: Generation> WorkerMonitor<G> {
         let clear_pushed_width = !stale_version && width.complete;
         let on_file = file.report.loads.len();
         let listed = load.loads.len();
+        let series_held = file.series_held;
         let mut pushed = 0;
         let mut excluded = false;
+        let mut newly_excluded_ranks = Vec::new();
         file.retain_rows(|row, sample| {
             let rank = &row.dp_rank;
             let (newer, leaving) = match host {
@@ -1722,8 +1726,14 @@ impl<G: Generation> WorkerMonitor<G> {
                 // refreshed, unless the poll listed no row on an
                 // `OverloadWriter` host (an empty poll is no reading there).
                 if !newer && !leaving && (version.is_none() || listed > 0) {
-                    excluded |= !sample.verdict_excluded;
-                    sample.verdict_excluded = true;
+                    if !sample.verdict_excluded {
+                        excluded = true;
+                        sample.verdict_excluded = true;
+                        if !series_held {
+                            newly_excluded_ranks.push(row.dp_rank);
+                        }
+                    }
+                    row.verdict_excluded = true;
                 }
                 if !newer && (leaving || !sample.unpublished) {
                     return !leaving;
@@ -1763,6 +1773,21 @@ impl<G: Generation> WorkerMonitor<G> {
             // IDs before KV profiling. Otherwise the next push republishes
             // ranks from the previous frontend alongside the new ones.
             file.retain_rows(|row, _| width.ranks & rank_bit(row.dp_rank) != 0);
+        }
+        if !newly_excluded_ranks.is_empty() {
+            let models = worker_model_ids(&file.pusher);
+            let role = registered_engine_role(*file.pusher.worker_type());
+            for rank in newly_excluded_ranks {
+                if file.report.loads.iter().any(|row| row.dp_rank == rank) {
+                    Metrics::remove_engine_rank_metrics(
+                        file.pusher.url(),
+                        &models,
+                        rank,
+                        role,
+                        |_, _| false,
+                    );
+                }
+            }
         }
         let retained = file.report.loads.len();
         let departed = retained < on_file;
@@ -1962,12 +1987,41 @@ impl<G: Generation> WorkerMonitor<G> {
         true
     }
 
-    /// A successor can displace a row ahead of its eviction. End the old
-    /// series here while the row still names all its ranks, except those
-    /// a live writer writes ([`Self::clear_series`]).
+    /// A successor can displace a row ahead of its eviction, and a same-worker
+    /// publication can drop or withdraw ranks. End departed series while the
+    /// displaced row still names them.
     fn clear_replaced(&self, reports: &FxHashMap<String, PushedFile>, replaced: Vec<Replaced>) {
         for (worker, row) in replaced {
-            self.clear_series(reports, &worker, Some(&row));
+            if self.load_state.is_current_incarnation(&worker) {
+                self.clear_departed_ranks(&worker, &row);
+            } else {
+                self.clear_series(reports, &worker, Some(&row));
+            }
+        }
+    }
+
+    #[cold]
+    fn clear_departed_ranks(&self, worker: &Arc<dyn Worker>, old: &WorkerLoadResponse) {
+        let current = self.load_state.current_engine_load(worker);
+        let mut departed: Vec<i32> = old
+            .current_ranks()
+            .map(|load| load.dp_rank)
+            .filter(|&rank| {
+                !current
+                    .as_ref()
+                    .is_some_and(|live| live.current_ranks().any(|load| load.dp_rank == rank))
+            })
+            .collect();
+        if departed.is_empty() {
+            return;
+        }
+        departed.sort_unstable();
+        departed.dedup();
+        let url = worker.url();
+        let models = worker_model_ids(worker);
+        let role = registered_engine_role(*worker.worker_type());
+        for rank in departed {
+            Metrics::remove_engine_rank_metrics(url, &models, rank, role, |_, _| false);
         }
     }
 
@@ -2724,19 +2778,12 @@ impl<G: Generation> WorkerMonitor<G> {
                     other,
                 )
             });
-        write_sentinel(worker, ended, |label, rank, carries| {
-            // An entry is tested with its own writer's registered role,
-            // the one that writer's load series carry.
-            let holds = |loads: &[SchedulerLoadSnapshot], registered: &'static str| {
-                loads
-                    .iter()
-                    .any(|load| load.dp_rank == rank && carries(load, registered))
-            };
+        write_sentinel(worker, ended, |label, _rank, carries| {
             row.as_ref().is_some_and(|(labels, registered, load)| {
                 label.is_none_or(|label| labels.iter().any(|own| **own == *label))
-                    && holds(&load.loads, registered)
+                    && carries(load, registered)
             }) || other.as_ref().is_some_and(|(own, registered, other)| {
-                label.is_none_or(|label| **own == *label) && holds(&other.report.loads, registered)
+                label.is_none_or(|label| **own == *label) && carries(&other.report, registered)
             })
         });
     }

@@ -641,6 +641,7 @@ impl<G: Generation> LoadState<G> {
                 continue;
             }
             let url = worker.url();
+            let mut departed = false;
             let sample = match outcome {
                 LoadOutcome::Start => {
                     if snapshot.update_for(&worker).is_some() {
@@ -659,6 +660,8 @@ impl<G: Generation> LoadState<G> {
                     if let Some(earlier) = earlier {
                         report.local_at_sample =
                             resolve_local_at_sample(earlier, &report.load, report.local_at_sample);
+                        departed = earlier.state != SampleState::Starting
+                            && has_departed_rank(&earlier.load, &report.load);
                     }
                     Some(report)
                 }
@@ -698,7 +701,7 @@ impl<G: Generation> LoadState<G> {
                 sample,
             };
             snapshot.entries.upsert(url, entry, |old| {
-                if withdrawn || !old.came_from(&worker) {
+                if withdrawn || departed || !old.came_from(&worker) {
                     replaced.extend(old.engine_row());
                 }
             });
@@ -725,6 +728,18 @@ impl<G: Generation> LoadState<G> {
         let (source, load) = self.tx.borrow().entries.get(worker.url())?.engine_row()?;
         (!Arc::ptr_eq(&source, worker) && self.is_current_incarnation(&source))
             .then_some((source, load))
+    }
+
+    pub(crate) fn current_engine_load(
+        &self,
+        worker: &Arc<dyn Worker>,
+    ) -> Option<Arc<WorkerLoadResponse>> {
+        let snapshot = self.tx.borrow();
+        let entry = snapshot.entries.get(worker.url())?;
+        entry
+            .came_from(worker)
+            .then(|| entry.engine_load().cloned())
+            .flatten()
     }
 
     /// Queue a worker's eviction and wake the flusher. The snapshot changes
@@ -852,6 +867,28 @@ impl<G: Generation> LoadState<G> {
             changed
         });
     }
+}
+
+fn has_departed_rank(old: &WorkerLoadResponse, new: &WorkerLoadResponse) -> bool {
+    let mut new_mask = 0u64;
+    let mut new_has_wide = false;
+    for row in new.current_ranks() {
+        if let Ok(bit) = u32::try_from(row.dp_rank) {
+            if bit < 64 {
+                new_mask |= 1u64 << bit;
+                continue;
+            }
+        }
+        new_has_wide = true;
+    }
+    old.current_ranks().any(|prev| {
+        if let Ok(bit) = u32::try_from(prev.dp_rank) {
+            if bit < 64 {
+                return (new_mask & (1u64 << bit)) == 0;
+            }
+        }
+        !new_has_wide || !new.current_ranks().any(|curr| curr.dp_rank == prev.dp_rank)
+    })
 }
 
 fn row_is_busy(row: &SchedulerLoadSnapshot) -> bool {
@@ -1610,6 +1647,44 @@ mod tests {
             let waiting = waiting_of(&state.snapshot(), url);
             assert_eq!(waiting, (i != 2).then_some(1), "{url}");
         }
+    }
+
+    #[test]
+    fn a_same_worker_publish_that_drops_a_rank_hands_back_the_old_row() {
+        let (registry, state) = setup();
+        let worker = ready_worker("http://w1:8080", "m");
+        registry.register(Arc::clone(&worker)).unwrap();
+        let wide = LoadOutcome::report(Arc::new(WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 5,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    num_running_reqs: 4,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }));
+        let shrunk = LoadOutcome::report(Arc::new(WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 5,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+
+        assert!(state.publish(vec![(Arc::clone(&worker), wide)]).is_empty());
+        let replaced = state.publish(vec![(Arc::clone(&worker), shrunk)]);
+        assert_eq!(replaced.len(), 1);
+        assert!(Arc::ptr_eq(&replaced[0].0, &worker));
+        assert_eq!(replaced[0].1.loads.len(), 2);
     }
 
     #[test]

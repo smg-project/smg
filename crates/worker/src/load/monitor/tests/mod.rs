@@ -4606,6 +4606,119 @@ async fn a_polled_annotated_rollup_sums_shared_ranks_and_updates_when_it_shrinks
     assert!(waiting.ends_with(" 2"), "{after_shrink}");
 }
 
+#[tokio::test]
+async fn a_shrinking_rollup_clears_departed_rank_gauges_with_sentinel() {
+    let row = |worker: &str, dp_rank: i32, running: i32, waiting: i32| SchedulerLoadSnapshot {
+        worker: Some(worker.to_string()),
+        dp_rank,
+        num_running_reqs: running,
+        num_waiting_reqs: waiting,
+        max_total_num_tokens: 2000,
+        ..Default::default()
+    };
+    let mut rank_one = row("http://a:1", 1, 4, 1);
+    rank_one.disagg_mode = Some("prefill".to_string());
+    rank_one.prefill_queue_reqs = Some(6);
+    let wide = WorkerLoadResponse {
+        dp_rank_count: 3,
+        loads: vec![
+            row("http://a:1", 0, 5, 2),
+            row("http://b:1", 0, 7, 3),
+            rank_one,
+        ],
+        ..Default::default()
+    };
+    let shrunk = WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![row("http://a:1", 0, 5, 2)],
+        ..Default::default()
+    };
+
+    let after_shrink = render_with_recorder(|| {
+        let (registry, monitor) = build_monitor();
+        let gw = ready_worker("http://w:1", "m");
+        registry.register(Arc::clone(&gw)).unwrap();
+        polled(&monitor, &gw, wide.clone());
+        polled(&monitor, &gw, shrunk.clone());
+    });
+    assert!(
+        running_series_of(&after_shrink, 0).ends_with(" 5"),
+        "{after_shrink}"
+    );
+    assert!(
+        running_series_of(&after_shrink, 1).ends_with(" -1"),
+        "{after_shrink}"
+    );
+    let rank1_cap = after_shrink
+        .lines()
+        .find(|l| {
+            l.starts_with("smg_engine_kv_capacity_tokens{")
+                && l.contains("http://w:1")
+                && l.contains("dp_rank=\"1\"")
+        })
+        .unwrap_or_else(|| panic!("missing rank 1 capacity:\n{after_shrink}"));
+    assert!(rank1_cap.ends_with(" -1"), "{after_shrink}");
+    let rank1_pd = after_shrink
+        .lines()
+        .find(|l| {
+            l.starts_with("smg_engine_pd_prefill_queue_reqs{")
+                && l.contains("http://w:1")
+                && l.contains("role=\"prefill\"")
+                && l.contains("dp_rank=\"1\"")
+        })
+        .unwrap_or_else(|| panic!("missing rank 1 prefill queue:\n{after_shrink}"));
+    assert!(rank1_pd.ends_with(" -1"), "{after_shrink}");
+
+    let after_empty = render_with_recorder(|| {
+        let (registry, monitor) = build_monitor();
+        let gw = ready_worker("http://w:1", "m");
+        registry.register(Arc::clone(&gw)).unwrap();
+        polled(&monitor, &gw, shrunk);
+        polled(&monitor, &gw, WorkerLoadResponse::default());
+    });
+    assert!(
+        running_series_of(&after_empty, 0).ends_with(" -1"),
+        "{after_empty}"
+    );
+}
+
+#[tokio::test]
+async fn a_partial_poll_that_excludes_a_pushed_rank_clears_its_engine_gauges() {
+    for flushed in [true, false] {
+        let rendered = render_with_recorder(|| {
+            let (registry, monitor) = build_monitor();
+            let worker = ready_worker("http://w:1", "m");
+            registry.register(Arc::clone(&worker)).unwrap();
+            let now = Instant::now();
+            let before = now - Duration::from_secs(1);
+            monitor.apply_pushed_load(&worker, 0, &pushed(1), before);
+            monitor.apply_pushed_load(&worker, 1, &pushed(8), before);
+            if flushed {
+                monitor.flush_pushed();
+            }
+            let mut partial = answer_of(0, 2);
+            partial.dp_rank_count = 2;
+            let engine = vec![(Arc::clone(&worker), Some(partial))];
+            let run = monitor.polls.lock().run;
+            let members = std::slice::from_ref(&worker);
+            assert!(monitor.publish_polled(
+                run,
+                worker.model_id(),
+                members,
+                vec![PollAnswer::new(now, None, engine)]
+            ));
+        });
+        assert!(
+            running_series_of(&rendered, 0).ends_with(" 2"),
+            "flushed={flushed}:\n{rendered}"
+        );
+        assert!(
+            running_series_of(&rendered, 1).ends_with(" -1"),
+            "flushed={flushed}:\n{rendered}"
+        );
+    }
+}
+
 /// A rollup's row names a rank once for each downstream worker that holds
 /// it. The sentinel walks a rank once, however often the ended row names
 /// it: a rank past the width is asked about as often as the width's own.
