@@ -42,7 +42,7 @@ from tokenspeed.runtime.multimodal.shm_transport import ShmTensorHandle
 from smg_grpc_servicer import mm_shm
 from smg_grpc_servicer.engine_status import grpc_code_for_http_status
 from smg_grpc_servicer.health_probe import await_probe
-from smg_grpc_servicer.load_record import stream_load_records
+from smg_grpc_servicer.load_record import LoadSource, SnapshotLoadSource, stream_load_records
 from smg_grpc_servicer.mm_rdma import RdmaPixelPuller
 from smg_grpc_servicer.redact import redact_secrets
 from smg_grpc_servicer.tokenizer_bundle import tokenizer_bundle, tokenizer_chunks
@@ -57,6 +57,7 @@ from smg_grpc_servicer.tokenspeed.loads import (
     convert_load_to_protobuf,
     convert_snapshot_to_protobuf,
     load_record,
+    load_record_lookup,
     running_window,
 )
 
@@ -922,13 +923,31 @@ class TokenSpeedSchedulerServicer(tokenspeed_scheduler_pb2_grpc.TokenSpeedSchedu
             or self._engine_config.server_args.max_total_num_tokens
         )
 
+    def _load_snapshot(self) -> LoadSource:
+        """Read fresh snapshots once and index by ``dp_rank`` for one heartbeat
+        tick. An encode worker has no scheduler load, and an older engine
+        without the replica would need a scheduler round trip per record: both
+        push none and stay polled."""
+        if self._config.server_args.disaggregation_mode == "encode":
+            return lambda _dp_rank: None
+        store = getattr(self.async_llm, "load_snapshot_store", None)
+        if store is None:
+            return lambda _dp_rank: None
+        snapshots = list(store.fresh_snapshots())
+        if not snapshots:
+            return lambda _dp_rank: None
+        return load_record_lookup(
+            snapshots,
+            max_total_num_tokens=self._max_total_num_tokens(),
+            max_running_requests=running_window(self.async_llm.server_args),
+            dp_rank_count=max(1, int(self._config.server_args.attention_dp_size or 1)),
+        )
+
     def _load_record(self, dp_rank: int | None) -> common_pb2.EngineLoad | None:
-        """The load record the KV-event stream carries for ``dp_rank``: the
-        scheduler's fresh snapshot from the engine's replica, converted as
-        ``GetLoads`` converts it, read for every batch and heartbeat. An
-        encode worker has no scheduler load, and an older engine without the
-        replica would need a scheduler round trip per record: both push none
-        and stay polled. A read that raises is the recorder's to report."""
+        """The load record the KV-event stream carries for ``dp_rank`` on
+        stamped batches and single-rank callers (heartbeat sweeps use
+        :meth:`_load_snapshot`). A read that raises is the recorder's to
+        report."""
         if self._config.server_args.disaggregation_mode == "encode":
             return None
         store = getattr(self.async_llm, "load_snapshot_store", None)
@@ -943,6 +962,9 @@ class TokenSpeedSchedulerServicer(tokenspeed_scheduler_pb2_grpc.TokenSpeedSchedu
         if record is not None and "dp_rank_count" in record.DESCRIPTOR.fields_by_name:
             record.dp_rank_count = max(1, int(self._config.server_args.attention_dp_size or 1))
         return record
+
+    def _load_source(self) -> LoadSource:
+        return SnapshotLoadSource(self._load_record, self._load_snapshot)
 
     async def SubscribeKvEvents(
         self,
@@ -968,7 +990,7 @@ class TokenSpeedSchedulerServicer(tokenspeed_scheduler_pb2_grpc.TokenSpeedSchedu
                 )
                 return
             async for batch in stream_load_records(
-                self._load_record,
+                self._load_source(),
                 context,
                 ranks=range(dp_rank_count(self.server_args)),
             ):
@@ -988,7 +1010,7 @@ class TokenSpeedSchedulerServicer(tokenspeed_scheduler_pb2_grpc.TokenSpeedSchedu
             self.server_args,
             request.start_sequence_number,
             context,
-            load_source=self._load_record,
+            load_source=self._load_source(),
             load_records_before_first_batch=request.load_records_before_first_batch,
         ):
             yield batch
