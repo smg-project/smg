@@ -476,7 +476,8 @@ pub trait Scorer: Lifecycle + Debug {
     /// refuses among them.
     ///
     /// The word holds where the scorer orders a request's rows
-    /// ([`Self::orders_at`]): a single request's, or a prefill's or a
+    /// ([`Self::orders_by_its_rows_at`], by default where [`Self::orders_at`]
+    /// holds): a single request's, or a prefill's or a
     /// decode's in a profile that may decide that side of a pair or an
     /// encode request. Such a pair's rule is asked of both lists ahead of
     /// its first decision, and each list is decided among the workers the
@@ -489,8 +490,9 @@ pub trait Scorer: Lifecycle + Debug {
     /// is drawn among the workers its rule takes, where the document draws
     /// each single place over a list of sixteen rows or more: the draw asks
     /// the rule of the rows it lands on, and of no other. The engine reads
-    /// the word of every profile's scorers once at its build, bound or
-    /// not, so a scorer must answer the same for its life.
+    /// the word of every profile's scorers once at its build through
+    /// [`Self::orders_by_its_rows_at`], bound or not, so a scorer must
+    /// answer the same for its life.
     fn orders_by_its_rows(&self) -> bool {
         false
     }
@@ -11071,7 +11073,7 @@ impl Engine {
     /// ([`Scorer::reads_request`], [`Picker::reads_request`]) is another
     /// than its twin's of the later build is not kept. So is whether one
     /// of its scorers orders a single request's rows by a figure over
-    /// them ([`Scorer::orders_by_its_rows`]), and whether one orders a
+    /// them ([`Scorer::orders_by_its_rows_at`]), and whether one orders a
     /// side of a pair so.
     #[cfg(feature = "in-process")]
     fn read_as(&self, at: usize, standing: &Self, stood: usize) -> bool {
@@ -13214,7 +13216,7 @@ impl Engine {
     ///
     /// A profile holds one too, with no rotation, where its picker keeps
     /// no order and one of its scorers orders a single request's rows by a
-    /// figure it takes over them ([`Scorer::orders_by_its_rows`]), as the
+    /// figure it takes over them ([`Scorer::orders_by_its_rows_at`]), as the
     /// build read it: either word holds a single request that states a
     /// route's rule to the workers the rule takes.
     ///
@@ -13329,7 +13331,7 @@ impl Engine {
     /// answers yes with no rotation by, for a model whose every request
     /// resolves to that profile. Its picker takes no turns, and one of its scorers
     /// orders a single request's rows by a figure it takes over them
-    /// ([`Scorer::orders_by_its_rows`]). Two reads of the build's tables
+    /// ([`Scorer::orders_by_its_rows_at`]). Two reads of the build's tables
     /// and no binding looked up, for a caller that holds the profile of a
     /// list's bare word already ([`Self::alone_for`]).
     #[cfg(feature = "in-process")]

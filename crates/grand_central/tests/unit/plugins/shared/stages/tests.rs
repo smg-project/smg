@@ -741,11 +741,15 @@ fn a_plugins_scorer_limits_bucket_fallback_row_hold_to_prefill() {
 }
 
 #[cfg(feature = "in-process")]
-#[test]
-fn a_plugins_scorer_holds_ruled_single_requests_for_row_dependent_fallback() {
-    use std::cell::RefCell;
+#[tokio::test(start_paused = true)]
+async fn a_plugins_scorer_holds_ruled_single_requests_for_row_dependent_fallback() {
+    use std::{cell::RefCell, collections::HashMap, time::Duration};
 
-    use smg_worker::{identity::basic::Worker, test_support::ready_worker};
+    use smg_worker::{
+        identity::basic::Worker,
+        load::state::{one_rank_load, TestFeed},
+        test_support::ready_worker,
+    };
 
     use crate::{
         document::AppliedSpec,
@@ -794,17 +798,61 @@ fn a_plugins_scorer_holds_ruled_single_requests_for_row_dependent_fallback() {
         .map(|i| ready_worker(&format!("http://worker-{i}:8000"), "single-a"))
         .collect();
     let listed: Vec<WorkerId> = workers.iter().map(|w| worker_id(w.as_ref())).collect();
+
+    // Worker 0 reports 90k resident tokens, worker 1 has no report and 1 in flight,
+    // and refused worker 2 reports 0 resident tokens. Counting worker 2 would set
+    // worker 1's uncounted fallback floor to 0 and select worker 1 over worker 0.
+    let reports: HashMap<_, _> = [(0, 90_000), (2, 0)]
+        .into_iter()
+        .map(|(at, resident)| {
+            let url = format!("http://worker-{at}:8000");
+            let mut report = one_rank_load(0, 0.1, 1_000.0);
+            report.loads[0].num_resident_tokens = Some(resident);
+            (url, report)
+        })
+        .collect();
+    let mut channel = None;
+    let feed = TestFeed::attached_to(|loads| channel = loads);
+    feed.publish(&reports);
+    engine.set_loads(channel.expect("the feed's channel"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and ends the task"
+    )]
+    let task = tokio::spawn(engine.run());
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    workers[1].increment_load();
+
+    let narrowed: Arc<[Arc<dyn Worker>]> = workers[..2].iter().cloned().collect();
+    let prefiltered = PublishedList::new(narrowed);
+    let alone = engine
+        .place(&PlaceRequest::of(
+            "single-a",
+            WorkerLists::Single(prefiltered.lent()),
+        ))
+        .expect("prefiltered placed")
+        .id();
+
     let members = PublishedList::new(Arc::clone(&workers));
+    let refused = listed[2];
     let asked = RefCell::new(Vec::new());
     let admits = |worker: &dyn Worker| {
-        asked.borrow_mut().push(worker_id(worker));
-        true
+        let id = worker_id(worker);
+        asked.borrow_mut().push(id);
+        id != refused
     };
     let request = PlaceRequest {
         admits: Some(&admits),
         ..PlaceRequest::of("single-a", WorkerLists::Single(members.lent()))
     };
-    let placed = engine.place(&request).expect("placed").id();
+    let placed = engine.place(&request).expect("ruled placed").id();
+    task.abort();
+
+    assert_eq!(alone, listed[0], "prefiltered pool selects worker 0");
+    assert_eq!(
+        placed, alone,
+        "ruled placement must match prefiltered pool and exclude refused worker 2"
+    );
     assert_eq!(
         *asked.borrow(),
         [&listed[..], &[placed]].concat(),
