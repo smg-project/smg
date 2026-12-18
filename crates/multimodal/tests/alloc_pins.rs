@@ -4033,9 +4033,12 @@ fn muse_spark_invalid_clips_refuse_without_large_allocations() {
     const IMPRACTICAL_23999_OUT_BYTES: usize = 48_003 * size_of::<f32>();
     const REFUSAL_SIMPLE_LIMIT: usize = 512;
     const REFUSAL_IMPRACTICAL_LIMIT: usize = 1_024;
+    const NAN_LIMIT: usize = NAN_KERNEL_BYTES - 1;
+    const OVER_CAP_LIMIT: usize = OVER_CAP_KERNEL_BYTES / 2;
     const _: () = assert!(REFUSAL_IMPRACTICAL_LIMIT < IMPRACTICAL_161_STRIP_BYTES);
     const _: () = assert!(REFUSAL_IMPRACTICAL_LIMIT < IMPRACTICAL_23999_OUT_BYTES);
-    const _: () = assert!(OVER_CAP_KERNEL_BYTES / 2 < OVER_CAP_KERNEL_BYTES);
+    const _: () = assert!(NAN_LIMIT < NAN_KERNEL_BYTES);
+    const _: () = assert!(OVER_CAP_LIMIT < OVER_CAP_KERNEL_BYTES);
 
     let cases: [(&str, Vec<DecodedAudio>, &str, usize); 6] = [
         (
@@ -4045,13 +4048,8 @@ fn muse_spark_invalid_clips_refuse_without_large_allocations() {
             REFUSAL_SIMPLE_LIMIT,
         ),
         ("empty", vec![empty], "no samples", REFUSAL_SIMPLE_LIMIT),
-        ("nan", vec![nan_clip], "non-finite", NAN_KERNEL_BYTES - 1),
-        (
-            "over_cap",
-            vec![over_cap],
-            "decoded",
-            OVER_CAP_KERNEL_BYTES / 2,
-        ),
+        ("nan", vec![nan_clip], "non-finite", NAN_LIMIT),
+        ("over_cap", vec![over_cap], "decoded", OVER_CAP_LIMIT),
         (
             "impractical_161hz",
             vec![impractical_161],
