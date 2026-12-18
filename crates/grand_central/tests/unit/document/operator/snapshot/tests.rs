@@ -64,3 +64,60 @@ fn an_address_is_told_without_its_userinfo() {
         assert_eq!(without_userinfo(address).as_deref(), told, "{address}");
     }
 }
+
+#[test]
+fn a_ranked_row_keeps_its_rank_and_redacts_its_engine() {
+    use crate::{engine::view::WorkerId, store::WorkerStatus};
+
+    let now = Instant::now();
+    let row_of = |key: &str, engine: &str, dp_rank: u16, dp_size: u16| WorkerRow {
+        id: WorkerId(1),
+        facts: WorkerFacts {
+            key: key.to_owned(),
+            engine: engine.to_owned(),
+            dp_rank,
+            dp_size,
+            ..WorkerFacts::default()
+        },
+        status: WorkerStatus::Ready,
+        overloaded: false,
+        revision: 1,
+        admitted_at: now,
+        maker: Registrant::Control,
+    };
+
+    // A plain ranked row stays borrowed with its host, port and rank intact.
+    let plain = row_of("grpc://engine-0:50051@2", "grpc://engine-0:50051", 2, 4);
+    let clean = redacted(Cow::Borrowed(&plain), now);
+    assert!(matches!(clean, Cow::Borrowed(_)));
+    assert_eq!(clean.facts.key, "grpc://engine-0:50051@2");
+    assert_eq!(clean.facts.engine, "grpc://engine-0:50051");
+
+    // Userinfo is stripped from both engine and key while keeping the rank.
+    let secret = row_of(
+        "grpc://user:secret@engine-0:50051@2",
+        "grpc://user:secret@engine-0:50051",
+        2,
+        4,
+    );
+    let clean = redacted(Cow::Borrowed(&secret), now);
+    assert_eq!(clean.facts.key, "grpc://engine-0:50051@2");
+    assert_eq!(clean.facts.engine, "grpc://engine-0:50051");
+
+    // An unparsable engine marks both fields unparsable without appending a rank.
+    let bad = row_of(
+        "http://user:se/cret@engine-0:8000@1",
+        "http://user:se/cret@engine-0:8000",
+        1,
+        2,
+    );
+    let clean = redacted(Cow::Borrowed(&bad), now);
+    assert_eq!(clean.facts.key, UNPARSABLE);
+    assert_eq!(clean.facts.engine, UNPARSABLE);
+
+    // An unranked row with a numeric host still strips userinfo.
+    let numeric = row_of("http://token@2130706433", "http://token@2130706433", 0, 1);
+    let clean = redacted(Cow::Borrowed(&numeric), now);
+    assert_eq!(clean.facts.key, "http://2130706433");
+    assert_eq!(clean.facts.engine, "http://2130706433");
+}
