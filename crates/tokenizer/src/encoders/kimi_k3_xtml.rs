@@ -2522,6 +2522,115 @@ mod tests {
         }
     }
 
+    /// Independent naive first-match oracle for `ToolCallIndex::match_message`.
+    fn naive_first_match<'a>(calls: &'a [Value], msg: &Value) -> Option<(usize, Option<&'a str>)> {
+        let to_key = |v: &Value| -> String {
+            match v {
+                Value::String(s) => s.clone(),
+                Value::Bool(true) => "True".to_string(),
+                Value::Bool(false) => "False".to_string(),
+                Value::Null => "None".to_string(),
+                other => other.to_string(),
+            }
+        };
+        let key = msg
+            .get("tool_call_id")
+            .or_else(|| msg.get("id"))
+            .filter(|v| !v.is_null())
+            .map(to_key)?;
+        for (pos0, call) in calls.iter().enumerate() {
+            let Some(cid) = call
+                .as_object()
+                .and_then(|o| o.get("id"))
+                .filter(|v| !v.is_null())
+            else {
+                continue;
+            };
+            if to_key(cid) == key {
+                let name = match call.get("function") {
+                    Some(f) if f.is_object() => f.get("name").and_then(Value::as_str),
+                    _ => call.get("name").and_then(Value::as_str),
+                };
+                return Some((pos0 + 1, name));
+            }
+        }
+        None
+    }
+
+    /// A large turn (map lookup) with a duplicate id resolves to the first call.
+    #[test]
+    fn large_turn_duplicate_id_first_match_wins() {
+        let mut calls: Vec<Value> = (0..16)
+            .map(|i| {
+                json!({"id": format!("c{i}"), "function": {"name": format!("f{i}"), "arguments": {}}})
+            })
+            .collect();
+        calls.push(json!({"id": "c0", "function": {"name": "dup_last", "arguments": {}}}));
+        let msgs = vec![
+            json!({"role": "assistant", "content": "", "tool_calls": calls}),
+            json!({"role": "tool", "tool_call_id": "c0", "content": "r0"}),
+        ];
+        let tool_calls = msgs[0]["tool_calls"].as_array().unwrap();
+        assert!(matches!(
+            ToolCallIndex::from_slice(&tool_calls[..15]),
+            ToolCallIndex::Scan(_)
+        ));
+        assert!(matches!(
+            ToolCallIndex::from_slice(&tool_calls[..16]),
+            ToolCallIndex::Map(_)
+        ));
+        assert!(matches!(
+            ToolCallIndex::from_slice(tool_calls),
+            ToolCallIndex::Map(_)
+        ));
+        let text = apply_kimi_k3_xtml(&msgs, &params(Some(false), None)).unwrap();
+        assert!(
+            text.contains("tool=\"f0\" index=\"1\"<|sep|>r0"),
+            "got: {text}"
+        );
+    }
+
+    /// Duplicate ids with distinct names reorder `b, a` results to `a, b` using
+    /// the first `a` name identically on both scan (15) and map (16) roads.
+    #[test]
+    fn duplicate_id_reorder_first_match_wins_on_both_roads() {
+        let render_with_count = |n_calls: usize, expect_map: bool| -> String {
+            let mut calls = vec![
+                json!({"id": "a", "function": {"name": "first_a", "arguments": {}}}),
+                json!({"id": "b", "function": {"name": "mid_b", "arguments": {}}}),
+                json!({"id": "a", "function": {"name": "second_a", "arguments": {}}}),
+            ];
+            for i in 3..n_calls {
+                calls.push(json!({
+                    "id": format!("pad_{i}"),
+                    "function": {"name": format!("fpad_{i}"), "arguments": {}}
+                }));
+            }
+            assert_eq!(calls.len(), n_calls);
+            let idx = ToolCallIndex::from_slice(&calls);
+            assert_eq!(matches!(idx, ToolCallIndex::Map(_)), expect_map);
+            let msgs = vec![
+                json!({"role": "assistant", "content": "", "tool_calls": calls}),
+                json!({"role": "tool", "tool_call_id": "b", "content": "rb"}),
+                json!({"role": "tool", "tool_call_id": "a", "content": "ra"}),
+            ];
+            assert!(needs_tool_result_normalization(&msgs));
+            let text = apply_kimi_k3_xtml(&msgs, &params(Some(false), None)).unwrap();
+            let pos_a = text
+                .find("tool=\"first_a\" index=\"1\"<|sep|>ra")
+                .unwrap_or_else(|| panic!("missing first_a in: {text}"));
+            let pos_b = text
+                .find("tool=\"mid_b\" index=\"2\"<|sep|>rb")
+                .unwrap_or_else(|| panic!("missing mid_b in: {text}"));
+            assert!(pos_a < pos_b, "expected a before b: {text}");
+            assert!(!text.contains("tool=\"second_a\""), "got: {text}");
+            text[pos_a..].to_string()
+        };
+        let scan_tail = render_with_count(15, false);
+        let map_tail = render_with_count(16, true);
+        assert_eq!(scan_tail, map_tail);
+    }
+
     /// Whenever `needs_tool_result_normalization` is false, rendering directly
     /// matches rendering after `normalize_xtml_tool_result_messages` on both scan and map turns.
     #[test]
@@ -2543,6 +2652,8 @@ mod tests {
         ];
         let names = ["f1", "f2", "f3"];
         let (mut small_skip, mut large_skip, mut normalized) = (0usize, 0usize, 0usize);
+        let (mut scan_convs, mut map_convs, mut scan_lookups, mut map_lookups) =
+            (0usize, 0usize, 0usize, 0usize);
         for case in 0..1_200 {
             let n_calls = if case % 3 == 0 {
                 TOOL_INDEX_MAP_MIN + (next() % 5)
@@ -2604,6 +2715,28 @@ mod tests {
                 }
                 msgs.push(Value::Object(m));
             }
+            // Check `ToolCallIndex::match_message` against independent naive oracle on both arms.
+            let tc_slice = msgs[0]["tool_calls"].as_array().unwrap();
+            let idx = ToolCallIndex::from_slice(tc_slice);
+            if n_calls >= TOOL_INDEX_MAP_MIN {
+                assert!(matches!(idx, ToolCallIndex::Map(_)));
+                map_convs += 1;
+            } else {
+                assert!(matches!(idx, ToolCallIndex::Scan(_)));
+                scan_convs += 1;
+            }
+            for tm in &msgs[1..] {
+                assert_eq!(
+                    idx.match_message(tm),
+                    naive_first_match(tc_slice, tm),
+                    "oracle mismatch on case {case}: {tm:?}"
+                );
+                if n_calls >= TOOL_INDEX_MAP_MIN {
+                    map_lookups += 1;
+                } else {
+                    scan_lookups += 1;
+                }
+            }
             let p = params(Some(false), None);
             if needs_tool_result_normalization(&msgs) {
                 normalized += 1;
@@ -2626,6 +2759,9 @@ mod tests {
             }
         }
         assert!(small_skip > 100 && large_skip > 100 && normalized > 100);
+        assert_eq!(scan_convs, 800);
+        assert_eq!(map_convs, 400);
+        assert!(scan_lookups > 1_500 && map_lookups > 800);
         // Hostile repeated-ID large turn uses the borrowed map and preserves parity.
         let mut big_calls: Vec<Value> = (0..1_999)
             .map(|_| json!({"id": "a", "function": {"name": "fa", "arguments": {}}}))
@@ -2637,7 +2773,18 @@ mod tests {
             big_msgs
                 .push(json!({"role": "tool", "tool_call_id": "b", "name": "fb", "content": "r"}));
         }
+        let big_tcs = big_msgs[0]["tool_calls"].as_array().unwrap();
+        assert!(matches!(
+            ToolCallIndex::from_slice(big_tcs),
+            ToolCallIndex::Map(_)
+        ));
         assert!(!needs_tool_result_normalization(&big_msgs));
+        let p = params(Some(false), None);
+        let big_direct = render_xtml(KimiXtml::K3, &big_msgs, &p, None).unwrap();
+        let big_norm = normalize_xtml_tool_result_messages(&big_msgs);
+        let big_via_norm = render_xtml(KimiXtml::K3, &big_norm, &p, None).unwrap();
+        assert_eq!(big_direct.segments, big_via_norm.segments);
+        assert_eq!(big_direct.pending, big_via_norm.pending);
         big_msgs[1]["name"] = json!("wrong");
         assert!(needs_tool_result_normalization(&big_msgs));
     }
