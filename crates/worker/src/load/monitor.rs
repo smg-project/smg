@@ -787,74 +787,57 @@ impl PushedFile {
         }
     }
 
-    /// Compare whole distributions. Per-rank minima would turn a transfer
-    /// from [16, 4] to [4, 16] into eight slots. A poll made up entirely of
-    /// pushes can establish a baseline but keeps its existing merge result.
-    fn order_running_limits(&mut self, load: &mut WorkerLoadResponse, from_poll: bool) {
+    /// Order only a complete set of real gRPC pushes agreeing on its width.
+    /// The file stays in receipt order for routing and for merging polls.
+    fn order_running_limits(&mut self, load: &mut WorkerLoadResponse) {
         let width = load.loads.len();
         if *self.pusher.connection_mode() != ConnectionMode::Grpc || !load.lists_every_rank() {
             return;
         }
         let pinned = self.pusher.dp_rank().is_some();
-        let contributions = |limit: PushedLimit, pushed_width, incoming| {
-            let matching = limit.width == width && (pinned || pushed_width == width);
-            let prior = limit.at_width(width);
-            let bound = prior.unwrap_or(incoming);
-            let ordered = if matching { limit.newest } else { bound };
-            (ordered, bound, matching, prior.is_some())
-        };
         let mut newest = 0_i64;
-        let mut ceiling = 0_i64;
         let mut incoming = 0_i64;
-        let mut confirmed = true;
-        let mut conflict = false;
+        let mut ceiling = Some(0_i64);
         let mut known = true;
-        for (row, sample) in load.loads.iter_mut().zip(&self.samples) {
+        for (row, sample) in load.loads.iter().zip(&self.samples) {
             let Some(limit) = sample.pushed_limit else {
-                known = false;
-                continue;
+                return;
             };
-            if row.is_placeholder || row.verdict_excluded || row.max_running_requests <= 0 {
+            if row.is_placeholder
+                || row.verdict_excluded
+                || (!pinned && sample.pushed_width != width)
+                || limit.width != width
+            {
+                return;
+            }
+            if limit.newest == 0 || row.max_running_requests == 0 {
                 known = false;
                 continue;
             }
-            let (ordered, bound, matching, published) =
-                contributions(limit, sample.pushed_width, row.max_running_requests);
-            if ordered == 0 {
-                known = false;
-                if !from_poll {
-                    row.max_running_requests = 0;
-                }
-            }
-            confirmed &= published;
-            conflict |= !matching;
-            newest += i64::from(ordered);
-            ceiling += i64::from(bound);
+            newest += i64::from(limit.newest);
             incoming += i64::from(row.max_running_requests);
+            ceiling = ceiling
+                .zip(limit.ceiling)
+                .map(|(sum, value)| sum + i64::from(value));
         }
-        // Establish a baseline across conflicting widths only at equal totals.
-        if !known
-            || (!confirmed && conflict && newest != incoming)
-            || ((!confirmed || conflict) && newest.min(ceiling) > incoming)
-        {
-            return;
-        }
+        // Never combine a partial ceiling with replayed values. If a
+        // limit is unknown, only cap the subtotal of the known peers.
+        let bound = if known { ceiling } else { None };
+        // Choose a whole distribution. Per-rank minima would turn a
+        // redistribution from [16, 4] to [4, 16] into eight slots.
         for (row, sample) in load.loads.iter_mut().zip(&mut self.samples) {
-            let Some(limit) = &mut sample.pushed_limit else {
-                continue;
-            };
-            let (ordered, bound, ..) =
-                contributions(*limit, sample.pushed_width, row.max_running_requests);
-            let value = if from_poll && newest != incoming {
-                row.max_running_requests
-            } else if newest <= ceiling || from_poll {
-                ordered
-            } else {
-                bound
-            };
-            limit.ceiling = Some((width, value));
-            if !from_poll {
-                row.max_running_requests = value;
+            if let Some(limit) = &mut sample.pushed_limit {
+                let value = &mut row.max_running_requests;
+                if *value == 0 || limit.newest == 0 {
+                    *value = 0;
+                } else if newest <= bound.unwrap_or(incoming) {
+                    *value = limit.newest;
+                } else if bound.is_some() {
+                    *value = limit.ceiling.unwrap_or(*value);
+                }
+                if known {
+                    limit.ceiling = Some(*value);
+                }
             }
         }
     }
@@ -885,7 +868,7 @@ impl PushedFile {
                 .max(self.pushed_dp_ranks(load.loads.len())),
         )
         .unwrap_or(i32::MAX);
-        self.order_running_limits(&mut load, false);
+        self.order_running_limits(&mut load);
         Some(LoadOutcome::report(Arc::new(load)))
     }
 
@@ -974,22 +957,14 @@ impl PushedFile {
     }
 }
 
-/// Per-rank evidence for a run of pushes at one width. A poll replacing
-/// the row starts a new sequence without an admission ceiling.
+/// The newest real push and its contribution to a complete running window.
+/// A poll ends the sequence even if it retains this rank's pushed row.
 #[derive(Clone, Copy)]
 struct PushedLimit {
     sampled_at: Instant,
     width: usize,
     newest: i32,
-    ceiling: Option<(usize, i32)>,
-}
-
-impl PushedLimit {
-    fn at_width(self, width: usize) -> Option<i32> {
-        self.ceiling
-            .filter(|&(published, _)| published == width)
-            .map(|(_, value)| value)
-    }
+    ceiling: Option<i32>,
 }
 
 /// A push can omit either fixed token count. Its age then dates back to
@@ -1022,8 +997,8 @@ impl RankSample {
         // sample can then update its own share of the ceiling.
         let ceiling = self
             .pushed_limit
-            .and_then(|old| old.ceiling)
-            .map(|(published, value)| (published, if published == width { newest } else { value }));
+            .filter(|old| old.width == width && old.ceiling.is_some())
+            .map(|_| newest);
         self.pushed_limit = Some(PushedLimit {
             sampled_at,
             width,
@@ -1817,6 +1792,9 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut pushed = 0;
         let mut excluded = false;
         file.retain_rows(|row, sample| {
+            // A poll ends the push-only sequence. Do not derive an
+            // admission ceiling from a partial or mixed-source report.
+            sample.pushed_limit = None;
             let rank = &row.dp_rank;
             let (newer, leaving) = match host {
                 Some(host) => {
@@ -1843,11 +1821,6 @@ impl<G: Generation> WorkerMonitor<G> {
                     *sample = RankSample::polled(at, version, pushed_width);
                     return true;
                 }
-                // A queued row omitted by the poll did not establish a
-                // limit. Keep the evidence for pushes that won the merge.
-                if sample.unpublished {
-                    sample.pushed_limit = None;
-                }
                 // An omitted pre-poll row stays out of overload verdicts until
                 // refreshed, unless the poll listed no row on an
                 // `OverloadWriter` host (an empty poll is no reading there).
@@ -1858,10 +1831,6 @@ impl<G: Generation> WorkerMonitor<G> {
                 if !newer && (leaving || !sample.unpublished) {
                     return !leaving;
                 }
-            }
-            // An empty poll provides no replacement for a real sample.
-            if row.is_placeholder && slot.is_some_and(|i| !load.loads[i].is_placeholder) {
-                sample.pushed_limit = None;
             }
             sample.unpublished = false;
             row.verdict_excluded = sample.verdict_excluded;
@@ -1927,17 +1896,6 @@ impl<G: Generation> WorkerMonitor<G> {
             for row in &mut load.loads {
                 row.sampled_at.get_or_insert(received);
             }
-        }
-        if pushed > 0
-            && pushed == retained
-            && pushed == load.loads.len()
-            && report
-                .loads
-                .iter()
-                .zip(&load.loads)
-                .all(|(a, b)| a.dp_rank == b.dp_rank)
-        {
-            file.order_running_limits(load, true);
         }
         MergedPoll {
             pushed,
