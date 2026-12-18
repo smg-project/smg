@@ -274,8 +274,7 @@ def joined(*parts: list[str] | str) -> str:
 
 
 # Each row: the files before, the files after, and the blocks reported as (path, line, length,
-# was). A block is compared with the longest old block of its kind that it continues. A removed
-# block is continued once at most: by a move first, else longest with longest in the whole change.
+# was). A block is compared with the one old block it continues, by the rule of `Continued`.
 CONTINUED = {
     "left alone": ({"src/a.rs": joined(DOC, FN)}, {"src/a.rs": joined(DOC, FN, "fn b() {}\n")}, []),
     "made longer inside": (
@@ -346,7 +345,7 @@ CONTINUED = {
     "moved and made longer": (
         {"src/a.rs": joined("fn keep() {}\n", DOC, FN)},
         {"src/a.rs": "fn keep() {}\n", "src/b.rs": joined(DOC, ADDED, FN)},
-        [("src/b.rs", 1, 16, 15)],
+        [("src/b.rs", 1, 16, 0)],
     ),
     "moved to two files": (
         {"src/a.rs": joined("fn keep() {}\n", SIX, "fn b() {}\n")},
@@ -424,7 +423,7 @@ CONTINUED = {
             "src/a.rs": joined(NEW_SIX, "fn a() {}\n", block("// n", 7), "fn b() {}\n"),
             "src/b.rs": joined(SEVEN, "fn c() {}\n"),
         },
-        [],
+        [("src/a.rs", 8, 7, 0)],
     ),
     "one block rewritten as two longer ones": (
         {"src/a.rs": joined(SIX, "fn b() {}\n")},
@@ -517,6 +516,39 @@ CONTINUED = {
         {"src/a.rs": joined(block("// n", 7), "fn a() {}\n", NEW_SIX, FN)},
         [],
     ),
+    "reworded after a shorter block the same hunk removes": (
+        {"src/a.rs": joined(block("// s", 2), "fn s() {}\n", SEVEN, FN)},
+        {"src/a.rs": joined(block("// n", 7), FN)},
+        [],
+    ),
+    "reworded after a shorter block the same hunk rewrites under its cap": (
+        {"src/a.rs": joined(block("// s", 2), "fn s() {}\n", SEVEN, FN)},
+        {"src/a.rs": joined(block("// t", 3), "fn t() {}\n", block("// n", 7), FN)},
+        [],
+    ),
+    "its fences unmade by a change of whitespace alone": (
+        {"src/a.rs": joined("/// ~~~\n", block("/// x", 19), "/// ~~~\n", FN)},
+        {"src/a.rs": joined("/// ~ ~ ~\n", block("/// x", 19), "/// ~ ~ ~\n", FN)},
+        [("src/a.rs", 1, 21, 0)],
+    ),
+    "moved over a raw string holding its first line reindented": (
+        {
+            "src/a.rs": joined("fn keep() {}\n", SIX, "fn b() {}\n"),
+            "src/b.rs": joined('const S: &str = r"\n', "    ", SIX[0], '";\n', FN),
+        },
+        {"src/a.rs": "fn keep() {}\nfn b() {}\n", "src/b.rs": joined(SIX, FN)},
+        [],
+    ),
+    "written before a kept block, its first line the kept one's respaced": (
+        {"src/a.rs": joined("// Setup\n", SIX[1:], FN)},
+        {"src/a.rs": joined("// Set up\n", NEW_SIX[1:], "fn new() {}\n// Setup\n", SIX[1:], FN)},
+        [("src/a.rs", 1, 6, 0)],
+    ),
+    "written in a new file where another file lost a block": (
+        {"src/a.rs": joined("fn keep() {}\n", SIX, FN)},
+        {"src/a.rs": joined("fn keep() {}\n", FN), "src/b.rs": joined(NEW_SIX, FN)},
+        [("src/b.rs", 1, 6, 0)],
+    ),
 }
 
 
@@ -571,8 +603,8 @@ def test_a_text_has_the_lines_git_numbers(text, lines) -> None:
 # Each row: the file before and after (None: absent), and its comment and code lines added and
 # removed; a change of whitespace alone counts for neither.
 FINAL_NEWLINE = {
-    "a final newline added": ("fn a() {}\nfn b() {}", "fn a() {}\nfn b() {}\n", []),
-    "a final newline removed": ("fn a() {}\nfn b() {}\n", "fn a() {}\nfn b() {}", []),
+    "a final newline added": ("fn a() {}\nfn b() {}", "fn a() {}\nfn b() {}\n", [(0, 0, 0, 0)]),
+    "a final newline removed": ("fn a() {}\nfn b() {}\n", "fn a() {}\nfn b() {}", [(0, 0, 0, 0)]),
     "removed, with no final newline": ("fn a() {}\n// b", None, [(0, 1, 0, 1)]),
     "added, with no final newline": (None, "fn a() {}\n// b", [(1, 0, 1, 0)]),
     "emptied": ("fn a() {}\n", "", [(0, 0, 0, 1)]),
