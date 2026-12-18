@@ -554,20 +554,191 @@ fn a_plugins_scorer_says_no_gate_of_its_own() {
 
 #[test]
 fn a_plugins_scorer_forwards_orders_by_its_rows_from_its_fallback() {
+    use crate::{document::spec::BucketParams, policies::bucket::Bucket};
+
     let bare = PluginScorer::new(Arc::new(Quiet::default()), None);
     assert!(!bare.orders_by_its_rows());
+    assert!(!bare.orders_by_its_rows_at(Phase::Single));
 
     let least_requests = PluginScorer::new(
         Arc::new(Quiet::default()),
         Some(Box::new(crate::stages::LeastRequests)),
     );
     assert!(!least_requests.orders_by_its_rows());
+    assert!(!least_requests.orders_by_its_rows_at(Phase::Single));
 
     let affinity = PluginScorer::new(
         Arc::new(Quiet::default()),
         Some(Box::new(crate::stages::SessionAffinity)),
     );
     assert!(affinity.orders_by_its_rows());
+    for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
+        assert!(affinity.orders_by_its_rows_at(phase), "{phase:?}");
+    }
+
+    let bucket = PluginScorer::new(
+        Arc::new(Quiet::default()),
+        Some(Box::new(Bucket::new(&BucketParams::default()))),
+    );
+    assert!(bucket.orders_by_its_rows());
+    assert!(bucket.orders_by_its_rows_at(Phase::Prefill));
+    for phase in [Phase::Single, Phase::Decode, Phase::Encode] {
+        assert!(bucket.orders_at(phase), "primary still orders {phase:?}");
+        assert!(!bucket.orders_by_its_rows_at(phase), "{phase:?}");
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_plugins_scorer_limits_bucket_fallback_row_hold_to_prefill() {
+    use std::cell::Cell;
+
+    use smg_worker::{identity::basic::Worker, test_support::ready_worker};
+
+    use crate::{
+        document::{spec::BucketParams, AppliedSpec},
+        engine::{
+            framework::HeldAhead,
+            in_process::{lists::PublishedList, InProcess, WorkerLists},
+            records::worker_id,
+            PlaceRequest,
+        },
+        policies::bucket::Bucket,
+    };
+
+    #[derive(Debug)]
+    struct PreferSecond;
+
+    impl DecisionScope for PreferSecond {
+        fn open(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &PoolFacts<'_>) {}
+        fn close(&self) {}
+    }
+
+    impl BoundPlugin for PreferSecond {
+        fn name(&self) -> &'static str {
+            "prefer-second"
+        }
+        fn failure(&self) -> Failure {
+            Failure::Open
+        }
+        fn needs(&self) -> Needs {
+            Needs::default()
+        }
+        fn observes(&self) -> EventSet {
+            EventSet::NONE
+        }
+        fn take_observer(&self) -> bool {
+            false
+        }
+        fn retain(&self, _: &RequestFacts<'_>, _: &mut Vec<u32>) -> Result<(), Fallback> {
+            Err(Fallback)
+        }
+        fn keep(&self, _: &RequestFacts<'_>, _: u32) -> Result<bool, Fallback> {
+            Err(Fallback)
+        }
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> Result<TieBand, Fallback> {
+            for (slot, &pos) in out.iter_mut().zip(kept) {
+                *slot = if pos == 1 { 1.0 } else { 0.0 };
+            }
+            Ok(TieBand::NORMALIZED)
+        }
+        fn pick(&self, _: &RequestFacts<'_>, _: &[u32], _: &[f32]) -> Result<u32, Fallback> {
+            Err(Fallback)
+        }
+        fn observe_issued(&self, _: &Lease, _: &Decision) {}
+        fn observe_dispatched(&self, _: &Lease, _: &Target, _: Side, _: u32) {}
+        fn observe_completed(&self, _: &Lease, _: &Outcome) {}
+        fn observe_released(&self, _: &Lease, _: ReleaseReason) {}
+        fn observe_membership(&self, _: &Membership<'_>) {}
+        fn observe_signal(&self, _: &Signal<'_>) {}
+    }
+
+    let mut catalog = StageRegistry::builtin();
+    catalog
+        .scorer("prefer-second", || {
+            Box::new(PluginScorer::new(
+                Arc::new(PreferSecond),
+                Some(Box::new(Bucket::new(&BucketParams::default()))),
+            ))
+        })
+        .expect("custom plugin scorer registers");
+
+    let json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "plain": {
+                "filter": ["healthy", "not-tried"],
+                "score": ["least-requests"],
+                "pick": "best"
+            },
+            "plugin": {
+                "filter": ["healthy", "not-tried"],
+                "score": ["prefer-second"],
+                "pick": "best"
+            }
+        },
+        "bindings": [
+            { "match": { "model": "single-*" }, "profile": "plugin" },
+            {
+                "match": { "model": "prefill-*" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "plugin", "decode": "plain" }
+            },
+            {
+                "match": { "model": "decode-*" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "plain", "decode": "plugin" }
+            }
+        ]
+    });
+    let doc: PolicySpec = serde_json::from_value(json).expect("spec parses");
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("spec validates");
+
+    assert_eq!(
+        spec.engine().turns_for("single-a", Phase::Single),
+        HeldAhead::No,
+        "Bucket fallback must not force single-request admission scan"
+    );
+    assert!(
+        spec.engine().pair_held_for("prefill-a"),
+        "Bucket fallback must still hold prefill side"
+    );
+    assert!(
+        !spec.engine().pair_held_for("decode-a"),
+        "Bucket fallback must not hold decode side"
+    );
+
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+    let workers: Arc<[Arc<dyn Worker>]> = (0..3)
+        .map(|i| ready_worker(&format!("http://worker-{i}:8000"), "single-a"))
+        .collect();
+    let members = PublishedList::new(Arc::clone(&workers));
+    let asked = Cell::new(0usize);
+    let admits = |_: &dyn Worker| {
+        asked.set(asked.get() + 1);
+        true
+    };
+    let request = PlaceRequest {
+        admits: Some(&admits),
+        ..PlaceRequest::of("single-a", WorkerLists::Single(members.lent()))
+    };
+    let placed = engine.place(&request).expect("placed").id();
+    assert_eq!(
+        placed,
+        worker_id(workers[1].as_ref()),
+        "primary plugin still scores single requests"
+    );
+    assert_eq!(
+        asked.get(),
+        1,
+        "single request checks admits only on picked target"
+    );
 }
 
 #[test]

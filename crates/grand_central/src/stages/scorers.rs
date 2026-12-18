@@ -13,7 +13,7 @@ use crate::{
         decision::{Decision, Overlap, Target},
         framework::{active_session_pins, DecisionScope, ScoreFront, ScoreSpread, Scorer, TieBand},
         sticky_sessions::SessionPins,
-        view::{Candidate, LoadReportCutoff, LoadRow, PoolFacts, RequestFacts, WorkerId},
+        view::{Candidate, LoadReportCutoff, LoadRow, Phase, PoolFacts, RequestFacts, WorkerId},
         warm_up::WarmUpRule,
     },
     load::signals::{SignalSums, SignalTerm},
@@ -172,6 +172,10 @@ impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {
 
     fn orders_by_its_rows(&self) -> bool {
         self.stage.orders_by_its_rows()
+    }
+
+    fn orders_by_its_rows_at(&self, phase: Phase) -> bool {
+        self.stage.orders_by_its_rows_at(phase)
     }
 
     fn owns(&self) -> bool {
@@ -372,7 +376,8 @@ fn score_session_affinity(
     TieBand::NORMALIZED
 }
 
-/// The owner of the request's session key scores `1.0`, every other `0.0`.
+/// Scores the session table's preferred pin `1.0`, or the failover pin `1.0`
+/// when no preferred survivor remains, and every other worker `0.0`.
 #[derive(Debug)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct SessionAffinity;
@@ -389,6 +394,8 @@ impl Scorer for SessionAffinity {
         false
     }
 
+    /// Yes: the failover pin scores where the preferred one is not among the rows handed,
+    /// so which of two rows leads can turn on a third.
     fn orders_by_its_rows(&self) -> bool {
         true
     }
