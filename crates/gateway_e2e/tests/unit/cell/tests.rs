@@ -1090,6 +1090,32 @@ fn in_turn_of_a_send_at_once_is_refused() {
     );
 }
 
+/// `in_turn: false` can never hold when fewer than three requests are sent,
+/// when the send goes to one worker, when `one_worker: true` is also set,
+/// or when the cell declares one worker.
+#[test]
+fn in_turn_false_where_turns_cannot_break_is_refused() {
+    let cell = |workers: &str, send: &str, rule: &str| {
+        format!(
+            "shows: A cell.\nworkers: {workers}\nscript:\n  - send: {{ {send} }}\nexpect:\n  \
+             - answers: {{ of: burst, status: 200, in_turn: false{rule} }}\n"
+        )
+    };
+    let two = "[{ name: a }, { name: b }]";
+    parse(&cell(two, "as: burst, count: 3", "")).unwrap();
+    let said =
+        "entry 1 of the expected answers: no order of the answers of `burst` breaks the turns";
+    for (workers, send, rule) in [
+        (two, "as: burst", ""),
+        (two, "as: burst, count: 2", ""),
+        (two, "as: burst, to: a, count: 3", ""),
+        (two, "as: burst, count: 3", ", one_worker: true"),
+        ("[{ name: a }]", "as: burst, count: 3", ""),
+    ] {
+        assert_eq!(refusal(&cell(workers, send, rule)), said);
+    }
+}
+
 #[test]
 fn a_held_send_is_followed_by_a_wait_for_a_metric() {
     let text = |next: &str| {

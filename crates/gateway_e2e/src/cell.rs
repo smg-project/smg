@@ -587,9 +587,8 @@ impl Cell {
         };
         // The sends whose answers are read, the ones that stay open, and the
         // step indices of sends and marks.
-        let mut read = BTreeSet::new();
+        let mut read: BTreeMap<&str, &SendStep> = BTreeMap::new();
         let mut open = BTreeSet::new();
-        let mut at_once = BTreeSet::new();
         let mut send_at: BTreeMap<&str, usize> = BTreeMap::new();
         let mut marks: BTreeMap<&str, usize> = BTreeMap::new();
         // The first held send: its requests may reach a worker at any step
@@ -617,7 +616,7 @@ impl Cell {
                         held_at = Some(index + 1);
                     }
                     ensure!(
-                        !read.contains(name) && !open.contains(name),
+                        !read.contains_key(name) && !open.contains(name),
                         "{}: two sends are named `{name}`",
                         at()
                     );
@@ -625,10 +624,7 @@ impl Cell {
                     if send.open {
                         open.insert(name);
                     } else {
-                        read.insert(name);
-                    }
-                    if send.at_once.together() {
-                        at_once.insert(name);
+                        read.insert(name, send);
                     }
                     // Nothing else waits for held requests: without such a
                     // step they could still be on their way.
@@ -731,7 +727,7 @@ impl Cell {
         ensure!(!self.expect.is_empty(), "`expect` expects nothing");
         // The read sends that no entry reads. An open request is read by
         // the script itself: it stands open, or the cell fails.
-        let mut unread = read.clone();
+        let mut unread: BTreeSet<&str> = read.keys().copied().collect();
         for (index, entry) in self.expect.iter().enumerate() {
             let at = || format!("entry {} of the expected answers", index + 1);
             if let Some(word) = entry.unsupported() {
@@ -745,16 +741,27 @@ impl Cell {
                         "{}: the send `{of}` stays open, and no answer of it is read",
                         at()
                     );
-                    ensure!(read.contains(of), "{}: no send is named `{of}`", at());
+                    let Some(send) = read.get(of).copied() else {
+                        bail!("{}: no send is named `{of}`", at());
+                    };
                     ensure!(
                         answers.in_turn != Some(None),
                         "{}: `in_turn` is null: write `true` or `false`, or leave the key out",
                         at()
                     );
                     ensure!(
-                        !(answers.in_turn.is_some() && at_once.contains(of)),
+                        !(answers.in_turn.is_some() && send.at_once.together()),
                         "{}: the send `{of}` goes at once, so its answers are in no order \
                          for `in_turn`",
+                        at()
+                    );
+                    ensure!(
+                        answers.in_turn != Some(Some(false))
+                            || (send.count >= 3
+                                && send.to.is_none()
+                                && !answers.one_worker
+                                && self.workers.len() >= 2),
+                        "{}: no order of the answers of `{of}` breaks the turns",
                         at()
                     );
                     // An entry of one status leaves the send's other answers
@@ -802,7 +809,7 @@ impl Cell {
                         };
                         let other = target.send();
                         ensure!(
-                            read.contains(other) || open.contains(other),
+                            read.contains_key(other) || open.contains(other),
                             "{}: `answers.{word}` names no send `{other}`",
                             at()
                         );
