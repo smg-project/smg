@@ -1171,6 +1171,107 @@ fn gemma4_refused_clip_returns_pooled_output_buffer_for_next_valid_clip() {
     });
 }
 
+/// Larger refused clips with fresh len-0 reservations must not evict a warm pooled output buffer.
+#[test]
+fn gemma4_larger_refused_clips_do_not_evict_warm_pooled_output_buffer() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let good: Vec<u8> = (0..48 * 48 * 3)
+        .map(|i| ((i * 19 + 7) % 251) as u8)
+        .collect();
+    let short = vec![11_u8; 48 * 48 * 3 - 3];
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let processor = Gemma4Processor::from_config_for(
+                    &PreProcessorConfig::default(),
+                    Modality::Video,
+                )
+                .expect("video processor");
+                let clip = VideoClipOptions::sampled_at(2.0);
+                let ok_frame = RgbFrameRef {
+                    width: 48,
+                    height: 48,
+                    data: &good,
+                };
+                let bad_frame = RgbFrameRef {
+                    width: 48,
+                    height: 48,
+                    data: &short,
+                };
+                // Warm the thread's two-slot F32_LOCAL pool with a populated 2-frame output buffer.
+                let warm = processor
+                    .preprocess_video_rgb(&[ok_frame, ok_frame], &clip)
+                    .expect("warm 2-frame clip");
+                drop(
+                    warm.encoder_input
+                        .into_bytes_as(EncoderDtype::Float32)
+                        .expect("return warm"),
+                );
+                let (ok_out, ok_count) = counted(|| {
+                    processor
+                        .preprocess_video_rgb(&[ok_frame, ok_frame], &clip)
+                        .expect("baseline 2-frame clip")
+                });
+                let ok_ptr = match &ok_out.encoder_input {
+                    EncoderInput::F32(arr) => arr.as_ptr() as usize,
+                    _ => panic!("expected F32"),
+                };
+                let ok_bytes = ok_out
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float32)
+                    .expect("return baseline");
+
+                // Refused 3-frame then 4-frame clips miss the 2-frame slot and allocate fresh len-0
+                // reservations; dropping them leaves the warm 2-frame buffer intact in F32_LOCAL.
+                let err3 = processor.preprocess_video_rgb(&[ok_frame, ok_frame, bad_frame], &clip);
+                assert!(
+                    matches!(err3, Err(TransformError::ShapeError(_))),
+                    "{err3:?}"
+                );
+                let err4 = processor
+                    .preprocess_video_rgb(&[ok_frame, ok_frame, ok_frame, bad_frame], &clip);
+                assert!(
+                    matches!(err4, Err(TransformError::ShapeError(_))),
+                    "{err4:?}"
+                );
+
+                let (after_out, after_count) = counted(|| {
+                    processor
+                        .preprocess_video_rgb(&[ok_frame, ok_frame], &clip)
+                        .expect("2-frame clip after larger refusals")
+                });
+                let after_ptr = match &after_out.encoder_input {
+                    EncoderInput::F32(arr) => arr.as_ptr() as usize,
+                    _ => panic!("expected F32"),
+                };
+                let after_bytes = after_out
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float32)
+                    .expect("return after");
+                assert_eq!(
+                    after_ptr, ok_ptr,
+                    "larger refused clips evicted warm 2-frame buffer from F32_LOCAL"
+                );
+                assert_eq!(
+                    after_count.large, ok_count.large,
+                    "larger refusals changed large allocs: ok={ok_count:?} after={after_count:?}"
+                );
+                assert_eq!(
+                    after_count.bytes, ok_count.bytes,
+                    "larger refusals changed alloc bytes: ok={ok_count:?} after={after_count:?}"
+                );
+                assert_eq!(after_bytes, ok_bytes, "bytes must match baseline");
+            })
+            .join()
+            .expect("eviction refusal thread");
+    });
+}
+
 /// Five Gemma 4 images of distinct sizes (including shared-width and shared-height pairs)
 /// never evict kept resize kernel sets from `KEPT_KERNELS`.
 #[test]

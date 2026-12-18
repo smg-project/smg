@@ -732,8 +732,10 @@ fn stack<F: RgbSource>(
     let layouts = match preflight_layouts(frames, params, pixels) {
         Ok(layouts) => layouts,
         Err(error) => {
-            // Return the pooled buffer on refusal so the next request finds it warm.
-            scratch::give_f32(values);
+            // Return only a populated pooled buffer so fresh len-0 storage cannot evict warm ones.
+            if !values.is_empty() {
+                scratch::give_f32(values);
+            }
             return Err(error);
         }
     };
