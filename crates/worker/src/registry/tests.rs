@@ -116,6 +116,10 @@ fn a_promotion_to_ready_puts_an_open_circuit_breaker_on_trial() {
             CircuitState::HalfOpen,
             "by_probe={by_probe}: the promotion puts the open breaker on trial"
         );
+        assert!(
+            worker.published_available(),
+            "by_probe={by_probe}: readmission must republish worker state as available"
+        );
         assert!(worker.is_available(), "by_probe={by_probe}");
     }
 }
@@ -171,6 +175,10 @@ fn a_replace_promotion_to_ready_puts_an_open_circuit_breaker_on_trial() {
             CircuitState::HalfOpen,
             "is_put={is_put}: replace promotion to Ready must put an open breaker on trial"
         );
+        assert!(
+            replacement.published_available(),
+            "is_put={is_put}: readmitting an open breaker must republish worker state as available"
+        );
         assert!(replacement.is_available(), "is_put={is_put}");
     }
 
@@ -189,12 +197,13 @@ fn a_replace_promotion_to_ready_puts_an_open_circuit_breaker_on_trial() {
     assert!(registry.replace_claiming_local(&worker_id, replacement.clone(), worker.revision()));
     assert_eq!(replacement.status(), WorkerStatus::Ready);
     assert_eq!(replacement.circuit_breaker_state(), CircuitState::Open);
+    assert!(!replacement.published_available());
     assert!(!replacement.is_available());
 }
 
 /// A `PUT` with health checks disabled over a `Failed` worker must not mark the
 /// shared runtime `Ready` before the predecessor is removed from its old model's
-/// routing index.
+/// routing index and the replacement is added to its new model's index.
 #[test]
 fn a_put_promoting_to_ready_keeps_the_failed_predecessor_unroutable_until_index_swap() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -206,20 +215,22 @@ fn a_put_promoting_to_ready_keeps_the_failed_predecessor_unroutable_until_index_
         runtime::WorkerRuntime,
     };
 
-    struct InspectOnAbort {
+    struct InspectOnReady {
         inner: Arc<dyn Worker>,
         registry: Arc<WorkerRegistry>,
-        observed_ready_in_old_model: Arc<AtomicBool>,
+        observed_ready: Arc<AtomicBool>,
+        old_model_indexed_on_ready: Arc<AtomicBool>,
+        new_model_indexed_on_ready: Arc<AtomicBool>,
     }
 
-    impl std::fmt::Debug for InspectOnAbort {
+    impl std::fmt::Debug for InspectOnReady {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             std::fmt::Debug::fmt(&self.inner, f)
         }
     }
 
     #[async_trait::async_trait]
-    impl Worker for InspectOnAbort {
+    impl Worker for InspectOnReady {
         fn as_any(&self) -> &dyn std::any::Any {
             self.inner.as_any()
         }
@@ -242,6 +253,19 @@ fn a_put_promoting_to_ready_keeps_the_failed_predecessor_unroutable_until_index_
             self.inner.revision()
         }
         fn set_status(&self, status: WorkerStatus) {
+            if status == WorkerStatus::Ready {
+                self.observed_ready.store(true, Ordering::SeqCst);
+                let old_indexed = !self.registry.get_by_model("old-model").is_empty();
+                let new_indexed = self
+                    .registry
+                    .get_by_model("new-model")
+                    .iter()
+                    .any(|w| w.url() == self.url());
+                self.old_model_indexed_on_ready
+                    .store(old_indexed, Ordering::SeqCst);
+                self.new_model_indexed_on_ready
+                    .store(new_indexed, Ordering::SeqCst);
+            }
             self.inner.set_status(status);
         }
         fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
@@ -310,53 +334,53 @@ fn a_put_promoting_to_ready_keeps_the_failed_predecessor_unroutable_until_index_
         fn any_model(&self, pred: &mut dyn FnMut(&ModelCard) -> bool) -> bool {
             self.inner.any_model(pred)
         }
-        fn abort_background_tasks(&self) {
-            let still_in_old_model = self
-                .registry
-                .get_by_model("old-model")
-                .iter()
-                .any(|w| w.url() == self.url() && w.status() == WorkerStatus::Ready);
-            if still_in_old_model {
-                self.observed_ready_in_old_model
-                    .store(true, Ordering::SeqCst);
-            }
-            self.inner.abort_background_tasks();
-        }
     }
 
     let registry = Arc::new(WorkerRegistry::new());
-    let observed_ready_in_old_model = Arc::new(AtomicBool::new(false));
-    let inner: Arc<dyn Worker> = Arc::new(
+    let old: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://worker-swap:8080")
             .worker_type(WorkerType::Regular)
             .model(ModelCard::new("old-model"))
             .health_config(no_health_check())
             .build(),
     );
-    let old: Arc<dyn Worker> = Arc::new(InspectOnAbort {
-        inner,
-        registry: Arc::clone(&registry),
-        observed_ready_in_old_model: Arc::clone(&observed_ready_in_old_model),
-    });
     let worker_id = registry.register(Arc::clone(&old)).unwrap();
     registry.transition_status(&worker_id, WorkerStatus::Failed);
     let revision = old.revision();
 
-    let replacement: Arc<dyn Worker> = Arc::new(
+    let observed_ready = Arc::new(AtomicBool::new(false));
+    let old_model_indexed_on_ready = Arc::new(AtomicBool::new(true));
+    let new_model_indexed_on_ready = Arc::new(AtomicBool::new(false));
+    let replacement_inner: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://worker-swap:8080")
             .worker_type(WorkerType::Regular)
             .model(ModelCard::new("new-model"))
             .health_config(no_health_check())
             .build(),
     );
+    let replacement: Arc<dyn Worker> = Arc::new(InspectOnReady {
+        inner: replacement_inner,
+        registry: Arc::clone(&registry),
+        observed_ready: Arc::clone(&observed_ready),
+        old_model_indexed_on_ready: Arc::clone(&old_model_indexed_on_ready),
+        new_model_indexed_on_ready: Arc::clone(&new_model_indexed_on_ready),
+    });
     assert!(registry.replace_claiming_local_unless_draining(
         &worker_id,
         Arc::clone(&replacement),
         revision,
     ));
     assert!(
-        !observed_ready_in_old_model.load(Ordering::SeqCst),
-        "failed predecessor must not become Ready while still indexed under old-model"
+        observed_ready.load(Ordering::SeqCst),
+        "replacement must have received set_status(Ready)"
+    );
+    assert!(
+        !old_model_indexed_on_ready.load(Ordering::SeqCst),
+        "old-model must be removed from the live index before Ready is written"
+    );
+    assert!(
+        new_model_indexed_on_ready.load(Ordering::SeqCst),
+        "new-model must be indexed before Ready is written"
     );
     assert!(registry.get_by_model("old-model").is_empty());
     assert_eq!(registry.get_by_model("new-model").len(), 1);

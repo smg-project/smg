@@ -1769,8 +1769,10 @@ impl<G: Generation> WorkerRegistry<G> {
             };
             // Non-Ready adjustments land before the registry swap; promotions
             // to Ready wait until routing indexes are updated below (still
-            // under the mutation lock and ahead of `WorkerEvent::Replaced`) so
-            // a failed predecessor never becomes routable under its old models.
+            // under the mutation lock and ahead of `WorkerEvent::Replaced`), so
+            // no live index lists a failed predecessor as Ready under its old
+            // models. A generation a reader loaded before the swap still holds
+            // the predecessor, which reads Ready with the shared runtime.
             match status_policy {
                 ReplacementStatus::Inherit => {}
                 ReplacementStatus::StartAnew { clear_drain } => {
