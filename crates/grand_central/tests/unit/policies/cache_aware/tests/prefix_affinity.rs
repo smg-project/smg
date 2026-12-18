@@ -14,6 +14,26 @@ fn the_deepest_holders_rank_first_and_a_miss_leaves_every_row_alike() {
     assert_eq!(scores(&affinity(None), &facts(16), &miss), vec![0.5, 0.5]);
 }
 
+#[test]
+fn a_standalone_stage_does_not_read_the_loads_it_does_not_declare() {
+    let pool = [candidate(0, 0, 8), candidate(1, 0, 0)];
+    let (rows, column) = (rows(&pool), column(&pool));
+    let mut out = [0.0; 2];
+    let stage = affinity(None);
+    assert!(!stage.needs().loads);
+    stage.score_with(
+        &RequestFacts {
+            affinity: &column,
+            ..facts(16)
+        },
+        &rows,
+        &kept(2),
+        &mut out,
+        |_| panic!("a standalone prefix-affinity stage declared no load reads"),
+    );
+    assert_eq!(out, [1.0, 0.5]);
+}
+
 /// The pass reads a kept row's entry once: the row's match rides its score
 /// slot to the scoring, which reads no entry again.
 #[test]
@@ -27,12 +47,20 @@ fn the_affinity_pass_reads_a_kept_rows_entry_once() {
     let reads = std::cell::Cell::new(0u32);
     let mut out = [0.0; 2];
     let feed = Feed::Column(&column);
-    affinity(None).rank(&facts, &rows, &kept(2), &mut out, feed, || {
-        |i: u32| {
-            reads.set(reads.get() + 1);
-            column[i as usize]
-        }
-    });
+    affinity(None).rank(
+        &facts,
+        &rows,
+        &kept(2),
+        &mut out,
+        feed,
+        |_| None,
+        || {
+            |i: u32| {
+                reads.set(reads.get() + 1);
+                column[i as usize]
+            }
+        },
+    );
     assert_eq!(out, [0.5, 1.0], "the deeper holder leads");
     assert_eq!(reads.get(), 2, "one read a kept row");
 }
@@ -57,6 +85,26 @@ fn a_holder_over_the_spill_gate_yields_to_the_rows_under_it() {
         ..SpillParams::default()
     }));
     assert_eq!(scores(&lifted, &facts(16), &pool), vec![1.0, 0.5, 0.5]);
+}
+
+#[test]
+fn a_local_spill_does_not_mask_a_holders_backend_queue() {
+    let stage = affinity(None).with_backend_queue(true);
+    // The third row exceeds the local limit, so the scoring pass runs in both cases.
+    let mut pool = [candidate(0, 0, 8), candidate(1, 0, 0), candidate(2, 40, 0)];
+    pool[0].0.load = Some(LoadRow {
+        queue_complete: true,
+        queued: 1,
+        waiting_uncached_tokens: DEFAULT_MEAN_PREFILL_TOKENS + 1,
+        ..LoadRow::default()
+    });
+    assert_eq!(scores(&stage, &facts(16), &pool), vec![1.0, 0.5, 0.0]);
+
+    pool[1].0.load = Some(LoadRow {
+        queue_complete: true,
+        ..LoadRow::default()
+    });
+    assert_eq!(scores(&stage, &facts(16), &pool), vec![0.0, 0.5, 0.0]);
 }
 
 #[test]

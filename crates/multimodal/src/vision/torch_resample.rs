@@ -1,23 +1,20 @@
-//! The torchvision `uint8` antialiased resample over interleaved RGB bytes on
-//! the targets without the Pillow-exact vector passes (x86-64 routes the torch
-//! taps through those passes in [`transforms`](super::transforms)): the
-//! separable kernel of `transforms` with its `TorchUint8` taps (16-bit, at the
-//! finest scale that keeps the largest tap below 2^15), accumulated in 32
-//! bits, on AArch64 NEON and in plain loops elsewhere. Every path computes the
-//! same integer arithmetic, so the bytes are identical.
+//! The torchvision `uint8` antialiased resample over interleaved RGB bytes on the targets without
+//! the Pillow-exact vector passes (x86-64 routes the torch taps through those passes in
+//! [`transforms`](super::transforms)): the separable kernel of `transforms` with its `TorchUint8`
+//! taps (16-bit, at the finest scale that keeps the largest tap below 2^15), accumulated in 32
+//! bits, on AArch64 NEON and in plain loops elsewhere. Every path computes the same integer
+//! arithmetic, so the bytes are identical.
 //!
-//! Each output sample is `clip8((half + Σ pixel · tap) >> precision)`. A tap
-//! is below 2^15 in magnitude, a product below 255 · 2^15, and the taps of
-//! one output sum to one at `precision` bits (at most 22, with the negative
-//! lobes of the bicubic kernel adding under a third again), so a sum stays
-//! well inside an `i32`: the design of Pillow's own `INT32` resampler, which
-//! the torch kernel inherits. The earlier loops accumulated in `i64` and
-//! produced the same values; the tests keep that computation as the oracle.
+//! Each output sample is `clip8((half + Σ pixel · tap) >> precision)`. A tap is below 2^15 in
+//! magnitude, a product below 255 · 2^15, and the taps of one output sum to one at `precision`
+//! bits (at most 22, with the negative lobes of the bicubic kernel adding under a third again), so
+//! a sum stays well inside an `i32`: the design of Pillow's own `INT32` resampler, which the torch
+//! kernel inherits. The tests keep a per-sample `i64` computation, which gives the same values, as
+//! the oracle.
 //!
-//! The AArch64 path is the module's only use of `core::arch` vector loads and
-//! stores, hence the local override of the workspace-wide
-//! `unsafe_code = "deny"`; every pointer it forms is bounded by an exact-size
-//! chunk of a slice or by a scratch row padded for the widest read.
+//! The AArch64 path is the module's only use of `core::arch` vector loads and stores, hence the
+//! local override of the workspace-wide `unsafe_code = "deny"`; every pointer it forms is bounded
+//! by an exact-size chunk of a slice or by a scratch row padded for the widest read.
 #![cfg_attr(target_arch = "aarch64", allow(unsafe_code))]
 
 use super::{
@@ -34,9 +31,8 @@ struct Axis {
     bounds: Vec<(usize, usize)>,
     stride: usize,
     taps: Vec<i16>,
-    /// The taps of the width axis in the vector width pass's layout (sixteen
-    /// lanes per group of four taps), read by that pass only; empty for the
-    /// height axis and for a width axis the scalar loops read.
+    /// The width axis's taps in the vector width pass's layout (sixteen lanes per group of four
+    /// taps), read by that pass only; empty on the height axis and where the scalar loops read it.
     #[cfg(target_arch = "aarch64")]
     taps_wide: Vec<i16>,
     precision: u32,
@@ -50,10 +46,9 @@ enum Pass {
     Height,
 }
 
-/// Which rows the passes run: the host's vector rows where detected, else the
-/// scalar loops. The tests run the scalar loops on purpose as well, so that an
-/// architecture whose runners all have the vector unit still checks its
-/// fallback.
+/// Which rows the passes run: the host's vector rows where detected, else the scalar loops. The
+/// tests also run the scalar loops on purpose, so an architecture whose runners all have the
+/// vector unit still checks its fallback.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Rows {
     Detected,
@@ -498,11 +493,9 @@ mod tests {
         vision::transforms::per_sample_reference_channels,
     };
 
-    /// Up- and downscales, extreme aspect ratios, identity axes, widths that
-    /// leave vector tails (rows not a multiple of 16 or 32 bytes, pixel
-    /// counts not a multiple of 4) and a full-size image: every byte equals
-    /// the `i64` per-sample computation on every target, through the rows
-    /// this host detects and through the scalar loops.
+    /// Every byte equals the `i64` per-sample computation on the detected rows and the scalar
+    /// loops, across up- and downscales, extreme aspect ratios, identity axes, a full-size image
+    /// and vector tails (rows not a multiple of 16 or 32 bytes, pixel counts not a multiple of 4).
     #[test]
     fn every_byte_equals_the_per_sample_reference() {
         let cases = [
@@ -547,8 +540,7 @@ mod tests {
         }
     }
 
-    /// A zero-sized target is an empty buffer, as the previous resampler
-    /// answered (the infallible entry point keeps that contract).
+    /// A zero-sized target is an empty buffer: the infallible entry point keeps its empty answer.
     #[test]
     fn a_zero_sized_target_is_empty() {
         let data = gradient_rgb(9, 4, 2);
@@ -567,11 +559,8 @@ mod tests {
         );
     }
 
-    /// The wide taps serve the vector width pass alone: a width axis the
-    /// scalar loops read carries none and allocates none, so a host without
-    /// the vector unit (or the scalar arm above) builds no table it never
-    /// reads. A height axis never has them; the vector width axis holds four
-    /// lanes per tap.
+    /// A width axis the scalar loops read carries no wide taps and allocates none; a height axis
+    /// never has them, and the vector width axis holds four lanes per tap.
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn a_width_axis_the_scalar_loops_read_carries_no_wide_taps() {
