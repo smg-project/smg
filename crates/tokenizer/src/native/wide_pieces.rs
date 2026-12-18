@@ -164,15 +164,14 @@ impl WidePieceTable {
         }
     }
 
-    /// Stores `ids` for `key` and answers whether the table holds the piece
-    /// now. It refuses no ids and more ids than an entry holds; a piece
-    /// already stored keeps its ids. A table at its fill bound, three
-    /// quarters of its slots, grows first, up to the slots `bound` entries
-    /// take ([`Self::slots_for`]), so a probe always ends on an empty slot
-    /// and the table never has more slots than its thread's share allows;
-    /// at those slots it refuses the piece, which is the map's then. So it
-    /// does a piece that would make a run of
-    /// [`PROBE_SLOTS`](super::PROBE_SLOTS) taken slots.
+    /// Stores `ids` for `key` and answers whether the table holds the piece now. A piece
+    /// already stored keeps its ids. At its fill bound (three quarters of its slots) the table
+    /// first grows, up to the slots `bound` entries take ([`Self::slots_for`]), so a probe
+    /// always ends on an empty slot and the table never has more slots than its thread's
+    /// share allows. Refuses (the piece is the map's then):
+    /// - no ids, or more ids than an entry holds;
+    /// - a piece that would make a run of [`PROBE_SLOTS`](super::PROBE_SLOTS) taken slots;
+    /// - a piece, at the fill bound with those slots already.
     pub(super) fn insert(&mut self, key: WideKey, ids: &[u32], bound: usize) -> bool {
         if ids.is_empty() || ids.len() > WIDE_IDS {
             return false;
@@ -386,10 +385,9 @@ mod tests {
     #[test]
     fn a_store_between_two_runs_counts_the_run_it_would_join() {
         use super::super::PROBE_SLOTS;
-        // In 4,096 slots, two pairs of runs of taken slots, one empty slot
-        // between the runs of a pair, every run well short of the count: a
-        // store between the first pair would join a run of the count, one
-        // between the second pair a run a slot short of it.
+        // In 4,096 slots, two pairs of runs of taken slots with one empty slot between
+        // the runs of a pair, every run well short of the count: a store between the first
+        // pair would join a run of the count, between the second a run a slot short of it.
         let half = PROBE_SLOTS / 2;
         let found = homed(
             4_096,
@@ -418,10 +416,10 @@ mod tests {
     #[test]
     fn a_run_across_the_end_of_the_table_counts_its_slots_on_both_sides() {
         use super::super::PROBE_SLOTS;
-        // A run a slot short of the count from `half` slots before the end of
-        // 4,096 slots, and a piece more of its first slot, whose probe runs
-        // past the end; then an empty last slot between a run up to it and a
-        // run from the first slot, which make the count with it.
+        // A run a slot short of the count from `half` slots before the end of 4,096
+        // slots, and a piece more of its first slot, whose probe runs past the end; then
+        // an empty last slot between a run up to it and a run from the first slot, which
+        // make the count with it.
         let half = PROBE_SLOTS / 2;
         let found = homed(
             4_096,
@@ -453,10 +451,10 @@ mod tests {
     #[test]
     fn an_insert_that_grows_the_table_first_refuses_a_piece_past_the_count() {
         use super::super::PROBE_SLOTS;
-        // At the fill bound of 4,096 slots: a run a slot short of the count
-        // from the first slot, of pieces that share it in 8,192 slots too,
-        // and past it runs of two with an empty slot between them (one run
-        // of five). The insert of a piece more of that slot grows the table.
+        // At the fill bound of 4,096 slots: a run a slot short of the count from the
+        // first slot, of pieces that share it in 8,192 slots too, and past it runs of two
+        // with an empty slot between them (one run of five). A piece more of that slot grows the
+        // table.
         let sharing = homed(8_192, &[(0, PROBE_SLOTS)]).remove(0);
         let (run, past) = sharing.split_at(PROBE_SLOTS - 1);
         let mut homes: Vec<(usize, usize)> = (0..1_024)

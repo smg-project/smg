@@ -1,18 +1,17 @@
 //! A keep-alive on SSE streams whose upstream has gone quiet.
 //!
-//! A streamed response is answered with its headers as soon as the request
-//! is dispatched; its first token may follow a long prefill tens of seconds
-//! later, and nothing was sent in between. An idle-timeout proxy in front of
-//! the gateway cuts a connection that carries no byte for its idle window
-//! (sixty seconds is a common setting), and the client sees a stream that
-//! ends before it began. [`SseKeepAlive::layer`] gives every SSE
-//! response a `KeepAlive`, carried by the edge's one body wrapper (the
-//! metrics layer's `EdgeBody`), so an interval
-//! of silence is broken by a frame the client ignores: an SSE comment on the
-//! OpenAI-shaped routes, the `ping` event the Messages API specifies on
-//! `/v1/messages`. The interval runs from the headers and from every frame
-//! sent, so a flowing stream carries no keep-alive; a keep-alive is only
-//! ever written between frames, never inside one.
+//! A streamed response is answered with its headers as soon as the request is dispatched; its
+//! first token may follow a long prefill tens of seconds later, with nothing sent in between.
+//! An idle-timeout proxy in front of the gateway cuts a connection that carries no byte for its
+//! idle window (sixty seconds is a common setting), and the client sees a stream that ends
+//! before it began.
+//!
+//! [`SseKeepAlive::layer`] gives every SSE response a `KeepAlive`, carried by the edge's one
+//! body wrapper (the metrics layer's `EdgeBody`), so an interval of silence is broken by a
+//! frame the client ignores: an SSE comment on the OpenAI-shaped routes, the `ping` event the
+//! Messages API specifies on `/v1/messages`. The interval runs from the headers and from every
+//! frame sent, so a flowing stream carries no keep-alive; a keep-alive is only ever written
+//! between frames, never inside one.
 
 use std::{
     future::Future,
@@ -43,11 +42,11 @@ use crate::{
     routers::http::stream_failure::{note_sent, on_frame_boundary, SentTail},
 };
 
-/// The keep-alive of an OpenAI-shaped stream: an SSE comment, which every
-/// event-stream parser skips.
+/// The keep-alive of an OpenAI-shaped stream: an SSE comment, which every event-stream parser
+/// skips.
 const COMMENT: &[u8] = b": ping\n\n";
-/// The keep-alive of a Messages stream: the API's `ping` event, which its
-/// clients accept at any point of a stream.
+/// The keep-alive of a Messages stream: the API's `ping` event, which its clients accept at
+/// any point of a stream.
 const MESSAGES_PING: &[u8] = b"event: ping\ndata: {\"type\":\"ping\"}\n\n";
 /// The route whose streams carry the Messages API's ping.
 const MESSAGES_ROUTE: &str = "/v1/messages";
@@ -71,14 +70,12 @@ impl SseKeepAlive {
         }
     }
 
-    /// Gives an SSE `response` whose length is not known up front (a
-    /// complete SSE answer has nothing to wait for, and a body sent under a
-    /// `Content-Length` header must not grow past it: the relay drops an
-    /// upstream's header from a streamed SSE body, so the header that remains
-    /// is a non-SSE upstream body the PD router relabels as SSE) its
-    /// keep-alive, handed to the edge's body wrapper; `messages` selects the
-    /// Messages API's ping over the comment. Anything else is returned as it
-    /// came.
+    /// Gives an SSE `response` whose length is not known up front its keep-alive, handed to the
+    /// edge's body wrapper; `messages` selects the Messages API's ping over the comment.
+    /// Anything else is returned as it came. A complete SSE answer has nothing to wait for, and
+    /// a body sent under a `Content-Length` header must not grow past it (the relay drops an
+    /// upstream's header from a streamed SSE body, so a header that remains is a non-SSE
+    /// upstream body the PD router relabels as SSE).
     pub(crate) fn apply(self, mut response: Response, messages: bool) -> Response {
         let Some(interval) = self.interval else {
             return response;
@@ -105,10 +102,9 @@ fn is_event_stream(response: &Response) -> bool {
         .is_some_and(names_event_stream)
 }
 
-/// Whether `content_type` names an event stream. A media type's name is
-/// case-insensitive (RFC 9110, section 8.3.1), so a worker's
-/// `Text/Event-Stream` names one too; what follows the name (a charset) is
-/// not read.
+/// Whether `content_type` names an event stream. A media type's name is case-insensitive
+/// (RFC 9110, section 8.3.1), so a worker's `Text/Event-Stream` names one too; what follows the
+/// name (a charset) is not read.
 pub(crate) fn names_event_stream(content_type: &str) -> bool {
     content_type
         .trim_start()
@@ -117,8 +113,8 @@ pub(crate) fn names_event_stream(content_type: &str) -> bool {
 }
 
 impl SseKeepAlive {
-    /// This keep-alive as a route layer: the service's own future maps the
-    /// response, nothing is cloned or boxed per request.
+    /// This keep-alive as a route layer: the service's own future maps the response, nothing is
+    /// cloned or boxed per request.
     pub fn layer(self) -> SseKeepAliveLayer {
         SseKeepAliveLayer { keep_alive: self }
     }
@@ -193,33 +189,28 @@ where
     }
 }
 
-/// The keep-alive of one SSE body: `frame` after `interval` of silence, on a
-/// frame boundary. The edge's body wrapper tells it of every frame sent and
-/// polls it while the body is quiet. The clock is read when the body turns
-/// quiet after frames went out (the moment the last of them left, to the
-/// microsecond: the wrapper asks for the next frame as soon as it has taken
-/// one), not once per frame, so a stream of a thousand deltas stamps once
-/// per burst. The timer is lazy as well: when it fires it is re-armed from
-/// the time of the last frame rather than reset on every frame, so a flowing
-/// stream costs one timer wake per interval, not one per token.
+/// The keep-alive of one SSE body: `frame` after `interval` of silence, on a frame boundary.
+/// The edge's body wrapper tells it of every frame sent and polls it while the body is quiet.
+/// The clock is read when the body turns quiet after frames went out (the moment the last of
+/// them left, to the microsecond: the wrapper asks for the next frame as soon as it has taken
+/// one), not once per frame, so a stream stamps once per burst. The timer is lazy as well: when
+/// it fires it is re-armed from the time of the last frame rather than reset on every frame, so
+/// a flowing stream costs one timer wake per interval, not one per token.
 pub(crate) struct KeepAlive {
     interval: Duration,
     frame: Bytes,
-    /// When the headers, the last burst of frames or the last keep-alive went
-    /// out.
+    /// When the headers, the last burst of frames or the last keep-alive went out.
     last_sent: Instant,
-    /// Frames went out since `last_sent` was stamped: the next quiet poll
-    /// stamps the moment they stopped.
+    /// Frames went out since `last_sent` was stamped: the next quiet poll stamps the moment they
+    /// stopped.
     sent_since: bool,
-    /// The last bytes sent, to tell a frame boundary from the inside of a
-    /// frame.
+    /// The last bytes sent, to tell a frame boundary from the inside of a frame.
     tail: SentTail,
-    /// Built on the first wait for silence, due one interval after the last
-    /// frame, which is when a timer built with the stream would have been
-    /// reset to anyway; a stream that is never quiet never builds it.
+    /// Built on the first wait for silence, due one interval after the last frame; a stream
+    /// that is never quiet never builds it.
     timer: Option<Pin<Box<Sleep>>>,
-    /// The waker the timer is asked under: a quiet poll of the same task
-    /// leaves the timer alone until that waker was woken.
+    /// The waker the timer is asked under: a quiet poll of the same task leaves the timer alone
+    /// until that waker was woken.
     armed: Option<Arc<TimerWaker>>,
     /// How often the timer was polled.
     #[cfg(test)]
@@ -247,21 +238,19 @@ impl KeepAlive {
         self.sent_since = true;
     }
 
-    /// The body is quiet: the keep-alive frame once `interval` has passed
-    /// since the last frame, on a frame boundary; pending, with the timer
-    /// armed, until then. The timer is due `interval` after the last frame:
-    /// fired early (a frame went out since it was armed) it is re-armed for
-    /// then; fired inside a frame it is re-armed for another interval and
-    /// nothing is written.
+    /// The body is quiet: the keep-alive frame once `interval` has passed since the last frame,
+    /// on a frame boundary; pending, with the timer armed, until then. The timer is due
+    /// `interval` after the last frame: fired early (a frame went out since it was armed) it is
+    /// re-armed for then; fired inside a frame it is re-armed for another interval and nothing
+    /// is written.
     pub(crate) fn poll_silence(&mut self, cx: &mut Context<'_>) -> Poll<Bytes> {
         if std::mem::take(&mut self.sent_since) {
             // The first quiet poll after a burst: its last frame just left.
             self.last_sent = Instant::now();
         }
-        // A timer takes its waker again at every poll, and a flowing stream
-        // is quiet behind every frame. The timer is asked under a waker of
-        // its own, and again only once that waker was woken: by the timer
-        // when it fires, or by a poll the runtime turned away.
+        // A timer takes its waker again at every poll, and a flowing stream is quiet behind
+        // every frame. The timer is asked under a waker of its own, and again only once that
+        // waker was woken: by the timer when it fires, or by a poll the runtime turned away.
         let armed = match &self.armed {
             Some(armed) if armed.task.will_wake(cx.waker()) => armed,
             _ => &*self.armed.insert(Arc::new(TimerWaker {
@@ -293,8 +282,7 @@ impl KeepAlive {
             } else if on_frame_boundary(self.tail.as_slice()) {
                 self.last_sent = now;
                 timer.as_mut().reset(now + self.interval);
-                // A fired timer owes its old waker nothing: the next quiet
-                // poll asks it.
+                // A fired timer owes its old waker nothing: the next quiet poll asks it.
                 self.armed = None;
                 return Poll::Ready(self.frame.clone());
             } else {
@@ -304,16 +292,16 @@ impl KeepAlive {
     }
 }
 
-/// The waker a keep-alive's timer is asked under: it notes that the timer
-/// woke it, then wakes the task that polls the body.
+/// The waker a keep-alive's timer is asked under: it notes that the timer woke it, then wakes
+/// the task that polls the body.
 struct TimerWaker {
     woke: AtomicBool,
     task: Waker,
 }
 
 impl TimerWaker {
-    /// Whether the timer is to be asked: at first, then once behind every
-    /// wake. The load keeps a locked write off the polls that do not ask.
+    /// Whether the timer is to be asked: at first, then once behind every wake. The load keeps a
+    /// locked write off the polls that do not ask.
     fn takes_wake(&self) -> bool {
         self.woke.load(Ordering::Acquire) && self.woke.swap(false, Ordering::AcqRel)
     }
