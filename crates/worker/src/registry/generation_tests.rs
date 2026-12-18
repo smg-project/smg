@@ -1185,3 +1185,108 @@ fn replacing_pending_claimant_in_batch_preserves_claim_order() {
         Some("A")
     );
 }
+
+/// Held aliases wait until `publish_global` swaps in the new fleet: a
+/// concurrent reader observing the registry while `G::of` builds the next
+/// generation sees neither a deferred self-hosted promotion nor a vacant
+/// held alias before `global_generation()` includes its worker.
+#[test]
+fn held_aliases_wait_until_after_fleet_swap_during_publish() {
+    use std::{thread, time::Duration};
+
+    thread_local! {
+        static PAUSE_BUILD: RefCell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> =
+            const { RefCell::new(None) };
+    }
+
+    #[derive(Debug)]
+    struct PausingMembers(Arc<[Arc<dyn Worker>]>);
+
+    impl Generation for PausingMembers {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            if let Some((reached, resume)) = PAUSE_BUILD.with_borrow_mut(Option::take) {
+                let _ = reached.send(());
+                let _ = resume.recv_timeout(Duration::from_secs(10));
+            }
+            Self(members)
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.0
+        }
+    }
+
+    let registry = WorkerRegistry::<PausingMembers>::new();
+    let ext_a: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("https://ext-a.example.com")
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new("A").with_alias("x"))
+            .build(),
+    );
+    let ext_a_id = registry.register(ext_a).expect("ext A");
+
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+
+    let registry_ref = &registry;
+    let during_swap = thread::scope(|scope| {
+        let observer = scope.spawn(move || {
+            reached_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("publish_global enters G::of before swapping fleet");
+            let fleet_urls: Vec<String> = registry_ref
+                .global_generation()
+                .members()
+                .iter()
+                .map(|w| w.url().to_owned())
+                .collect();
+            let observed = (
+                fleet_urls,
+                registry_ref.fleet_and_held_back_body_edit().1,
+                registry_ref.resolve_model_alias("x"),
+                registry_ref.resolve_self_hosted_model_alias("x"),
+                registry_ref.resolve_model_alias("y"),
+                registry_ref.resolve_self_hosted_model_alias("y"),
+            );
+            resume_tx.send(()).expect("resume publish_global");
+            observed
+        });
+
+        registry.batch_membership(2, || {
+            let local_b: Arc<dyn Worker> = Arc::new(
+                crate::test_support::BasicWorkerBuilder::new("http://local-b:8000")
+                    .model(ModelCard::new("B").with_alias("x").with_alias("y"))
+                    .build(),
+            );
+            registry.register(local_b).expect("local B");
+            registry.remove(&ext_a_id).expect("remove ext A");
+            // Arm only for the batch-end `publish_global` build, after the
+            // per-model index writes have finished their own `G::of` calls.
+            PAUSE_BUILD.set(Some((reached_tx, resume_rx)));
+        });
+
+        observer.join().expect("observer finished")
+    });
+
+    assert_eq!(during_swap.0, vec!["https://ext-a.example.com"]);
+    assert!(during_swap.1);
+    assert_eq!(during_swap.2.as_deref(), Some("B"));
+    assert_eq!(during_swap.3, None);
+    assert_eq!(during_swap.4, None);
+    assert_eq!(during_swap.5, None);
+
+    let after_fleet = registry.global_generation();
+    let after_urls: Vec<&str> = after_fleet.members().iter().map(|w| w.url()).collect();
+    assert_eq!(after_urls, vec!["http://local-b:8000"]);
+    assert!(!registry.fleet_and_held_back_body_edit().1);
+    assert_eq!(registry.resolve_model_alias("x").as_deref(), Some("B"));
+    assert_eq!(
+        registry.resolve_self_hosted_model_alias("x").as_deref(),
+        Some("B")
+    );
+    assert_eq!(registry.resolve_model_alias("y").as_deref(), Some("B"));
+    assert_eq!(
+        registry.resolve_self_hosted_model_alias("y").as_deref(),
+        Some("B")
+    );
+}

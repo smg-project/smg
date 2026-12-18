@@ -334,10 +334,11 @@ fn self_hosted_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
         .collect()
 }
 
-/// List cards first, then their routable aliases so clients can discover each name they can use.
+/// List cards first, then their self-hosted aliases so clients can discover each name they can use.
 /// Sort each group by id because registry order varies and cursors must work across replicas.
-/// List an alias only under the model it resolves to. This excludes registered ids, losing
-/// claims to a contested alias and the reserved wildcard.
+/// List an alias only under the model `resolve_self_hosted_model_alias` gives for it. This excludes
+/// registered ids, losing claims to a contested alias, the reserved wildcard, aliases only external
+/// workers claim, and a self-hosted promotion an open membership batch still holds back.
 fn listed_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
     let mut cards = self_hosted_cards(registry);
     cards.sort_by(|a, b| a.id.cmp(&b.id));

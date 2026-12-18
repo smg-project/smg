@@ -324,7 +324,8 @@ pub struct WorkerRegistry<G> {
     /// precedes `model_index`; never take them in the reverse order. All alias
     /// writes run under `global_routing_update`, so the aliases a batch holds
     /// back activate in the same critical section as the fleet publication that
-    /// shows their workers (`publish_global` flushes them first).
+    /// shows their workers (`publish_global` flushes them after swapping in the
+    /// new fleet).
     model_alias_index: ModelAliasIndex,
 
     #[cfg(any(test, feature = "test-util"))]
@@ -2925,7 +2926,6 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     fn publish_global(&self, mut update: MutexGuard<'_, FleetUpdate>) {
-        self.flush_held_aliases(&mut update);
         let members = if update.changed {
             self.workers
                 .iter()
@@ -2939,6 +2939,7 @@ impl<G: Generation> WorkerRegistry<G> {
         self.fleet_models.fetch_max(models, Ordering::Relaxed);
         let previous = self.global_routing_snapshot.swap(Arc::new(G::of(members)));
         self.fleet_models.store(models, Ordering::Relaxed);
+        self.flush_held_aliases(&mut update);
         self.unpublished_body_edit.store(false, Ordering::SeqCst);
         update.changed = false;
         #[cfg(any(test, feature = "test-util"))]
