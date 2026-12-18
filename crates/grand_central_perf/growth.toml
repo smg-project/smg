@@ -44,16 +44,6 @@ full_pass = [
 ]
 
 [[allow]]
-cell = "canary-half"
-issue = "#11831"
-note = "canary writes every worker record before drawing"
-
-[[allow]]
-cell = "shadow-twin"
-issue = "#11831"
-note = "shadow writes every worker record before drawing"
-
-[[allow]]
 cell = "pair"
 issue = "#11332"
 note = "round-robin pair scans both worker lists"
