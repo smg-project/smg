@@ -180,6 +180,13 @@ impl TokenizerLoadFailures {
         newly
     }
 
+    /// Whether an explicit removal is recorded, including while a load is in flight.
+    pub(crate) fn is_removed(&self, model: &str) -> bool {
+        self.by_model
+            .get(model)
+            .is_some_and(|state| state.failure == Some(TokenizerLoadFailure::Removed))
+    }
+
     /// Decide under one shard lock whether reconciliation should act now, arm
     /// `recheck_on_end` behind an in-flight load, or skip.
     pub(crate) fn begin_reconcile(

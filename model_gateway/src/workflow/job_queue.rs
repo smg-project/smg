@@ -1060,6 +1060,10 @@ impl JobHost for AppContext {
                 // noted for the model (a failure of the model's last load
                 // answers its requests 503 tokenizer_load_failed).
                 let result = async {
+                    if config.for_worker && context.tokenizer_load_failures.is_removed(&config.name)
+                    {
+                        return Err("Tokenizer was removed; skipping worker autoload".to_string());
+                    }
                     let engines = workflow_engines(context)?;
 
                     let workflow_data =
