@@ -94,7 +94,8 @@ const NO_BYTE_TOKEN: u32 = u32::MAX;
 /// Filter bits per merge of the pair table, at least (see `MergeTable::pair_filter`): at eight,
 /// about one pair in twenty that is no merge passes (5.3 % measured on random pairs; rounding the
 /// word count up to a power of two gives up to sixteen bits and a rate down to 2 %). A table built
-/// from token ranks is sized by its two-token splits and can take more.
+/// from token ranks is sized by its two-token splits, so its filter can outgrow the sizes noted on
+/// `MergeTable::pair_filter`.
 const PAIR_FILTER_BITS_PER_MERGE: usize = 8;
 /// The least words of the pair filter: 8 KiB for a small vocabulary.
 const PAIR_FILTER_MIN_WORDS: usize = 1024;
@@ -677,6 +678,7 @@ impl MergeTable {
         size_of_val(&*self.pair_filter)
     }
 
+    /// The id of `byte`'s token ([`NO_BYTE_TOKEN`] for a byte without one).
     #[inline(always)]
     pub(super) fn byte_id(&self, byte: u8) -> u32 {
         self.byte_ids[usize::from(byte)]
@@ -1127,7 +1129,7 @@ impl MergeTable {
                     && i + len <= piece.len()
                     && piece[i + 1..i + len].iter().all(|&b| is_continuation(b)));
             if !whole {
-                // A byte outside a whole character is its own symbol (see the doc above).
+                // A byte outside a whole character is its own symbol (see `Self::merge_preformed`).
                 push_symbol(
                     &mut segment,
                     &mut n,
