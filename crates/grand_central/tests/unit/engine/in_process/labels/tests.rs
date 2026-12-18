@@ -33,7 +33,7 @@ fn position_of(spec: &AppliedSpec, name: &str) -> usize {
 }
 
 fn label_of(spec: &AppliedSpec, name: &str) -> &'static str {
-    of(spec)[position_of(spec, name)]
+    of(spec, &mut ProfileCollapses::default())[position_of(spec, name)]
 }
 
 /// Engines share each interned name within a process. Missing positions and decisions before
@@ -68,7 +68,7 @@ fn a_labelled_models_profile_bears_its_policy() {
             let (first, second) = (own("m-a"), own("m-b"));
             let document = document(&[(&first, "m-a"), (&second, "m-b")]);
             let spec = AppliedSpec::validate(&document).expect("the document validates");
-            let labels = of(&spec);
+            let labels = of(&spec, &mut ProfileCollapses::default());
             let label = |name: &str| labels[position_of(&spec, name)];
             let (one, other) = (label(&first), label(&second));
             assert_eq!((one, other), (preset, preset));
@@ -179,5 +179,66 @@ fn reloading_distinct_profile_names_keeps_interned_names_bounded() {
     assert_eq!(
         interned, cap,
         "reloading 65 distinct profile names must stay bounded at cap={cap}"
+    );
+}
+
+/// Loading a spec with an override-enabled binding and multiple collapsing custom profiles
+/// emits one aggregated warning for the load instead of repeating warnings per override variant.
+#[test]
+fn override_variants_emit_one_aggregated_collapse_warning() {
+    use std::{
+        io,
+        sync::{Arc, Mutex},
+    };
+
+    use crate::{document::spec::Override, stages::registry::StageRegistry};
+
+    #[derive(Clone, Default)]
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Buffer {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let catalog = StageRegistry::builtin().naming_profiles();
+    let mut doc = PolicySpec::preset("round_robin").expect("preset");
+    let template = doc.profiles.remove("round_robin").expect("profile");
+    for i in 0..5 {
+        doc.profiles.insert(format!("custom_{i}"), template.clone());
+    }
+    doc.bindings[0].profile = Some("custom_0".into());
+    doc.bindings[0].profile_override = Override::Allowed;
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec");
+
+    let buffer = Buffer::default();
+    let writer = buffer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let ((), interned) = with_profile_cap(1, || {
+        tracing::subscriber::with_default(subscriber, || {
+            let engine = InProcess::new(spec);
+            assert_eq!(engine.loaded().label_at(0), "custom_0");
+            assert_eq!(engine.loaded().label_at(1), PROFILE_OTHER);
+        });
+    });
+    assert_eq!(interned, 1);
+
+    let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).expect("utf8 logs");
+    let warns = logs.lines().filter(|line| line.contains("WARN")).count();
+    assert_eq!(
+        warns, 1,
+        "expected one aggregated WARN for the spec load, got {warns}:\n{logs}"
+    );
+    assert!(
+        logs.contains("collapsed=4") && logs.contains("interned=1") && logs.contains("cap=1"),
+        "expected aggregated collapse summary in log, got: {logs}"
     );
 }

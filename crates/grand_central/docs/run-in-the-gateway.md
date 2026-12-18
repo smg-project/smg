@@ -379,6 +379,7 @@ Most of the gateway's metrics keep their names, and the shipped dashboard reads 
 The request, HTTP, worker health, cache-event and prefill-decode families are unchanged.
 `smg_worker_selection_total{policy}` stays.
 Under your own spec its `policy` label holds the profile's name, for a single request and for each side of a pair.
+Past the process-wide profile label limit it collapses to `other`; [the metrics page](metrics.md#the-selections-policy-label) has every case.
 
 Some families are new with Grand Central:
 

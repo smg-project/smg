@@ -11,7 +11,7 @@ thread_local! {
 }
 
 #[cfg(feature = "in-process")]
-pub(super) fn intern_test_profile(name: &str) -> Option<&'static str> {
+pub(super) fn intern_test_profile(name: &str) -> Option<(&'static str, Option<(usize, usize)>)> {
     LOCAL_PROFILE_TABLE.with_borrow_mut(|slot| {
         let (names, cap) = slot.as_mut()?;
         Some(intern_profile_among(names, name, *cap))
@@ -78,46 +78,46 @@ fn custom_profile_names_are_bounded_and_returning_names_reuse_their_entry() {
 
     let mut names = HashSet::new();
     for preset in PRESETS {
-        assert_eq!(intern_profile_among(&mut names, preset, 4), preset);
+        assert_eq!(intern_profile_among(&mut names, preset, 4).0, preset);
     }
     assert!(names.is_empty(), "presets consume no custom slots");
 
     let oversized = "x".repeat(MAX_PROFILE_LABEL_BYTES + 1);
     assert_eq!(
         intern_profile_among(&mut names, &oversized, 4),
-        PROFILE_OTHER
+        (PROFILE_OTHER, Some((0, 4)))
     );
     assert!(names.is_empty(), "oversized name consumes no slot");
 
-    let first = intern_profile_among(&mut names, "canary-0", 4);
+    let first = intern_profile_among(&mut names, "canary-0", 4).0;
     for i in 1..4 {
         let name = format!("canary-{i}");
-        assert_eq!(intern_profile_among(&mut names, &name, 4), name);
+        assert_eq!(intern_profile_among(&mut names, &name, 4).0, name);
     }
     assert_eq!(names.len(), 4);
     assert_eq!(
         intern_profile_among(&mut names, "canary-overflow", 4),
-        PROFILE_OTHER
+        (PROFILE_OTHER, Some((4, 4)))
     );
     assert_eq!(names.len(), 4, "overflow does not grow the table");
-    let returned = intern_profile_among(&mut names, "canary-0", 4);
+    let returned = intern_profile_among(&mut names, "canary-0", 4).0;
     assert!(ptr::eq(first, returned), "returning name reuses its entry");
     assert_eq!(MAX_INTERNED_PROFILES, 1024);
 
     // Pin the exact 256-byte boundary and verify the limit counts UTF-8 bytes, not chars.
     let mut fresh = HashSet::new();
     let longest = "x".repeat(MAX_PROFILE_LABEL_BYTES);
-    assert_eq!(intern_profile_among(&mut fresh, &longest, 4), longest);
+    assert_eq!(intern_profile_among(&mut fresh, &longest, 4).0, longest);
     assert_eq!(
-        intern_profile_among(&mut fresh, &"x".repeat(MAX_PROFILE_LABEL_BYTES + 1), 4),
+        intern_profile_among(&mut fresh, &"x".repeat(MAX_PROFILE_LABEL_BYTES + 1), 4).0,
         PROFILE_OTHER
     );
     let utf8_fit = "é".repeat(MAX_PROFILE_LABEL_BYTES / 2);
     assert_eq!(utf8_fit.len(), MAX_PROFILE_LABEL_BYTES);
-    assert_eq!(intern_profile_among(&mut fresh, &utf8_fit, 4), utf8_fit);
+    assert_eq!(intern_profile_among(&mut fresh, &utf8_fit, 4).0, utf8_fit);
     // 129 chars, 258 bytes: exceeds the byte limit even though char count < 256.
     assert_eq!(
-        intern_profile_among(&mut fresh, &"é".repeat(MAX_PROFILE_LABEL_BYTES / 2 + 1), 4),
+        intern_profile_among(&mut fresh, &"é".repeat(MAX_PROFILE_LABEL_BYTES / 2 + 1), 4).0,
         PROFILE_OTHER
     );
 }
@@ -129,20 +129,26 @@ fn custom_profile_names_are_bounded_and_returning_names_reuse_their_entry() {
 fn epd_side_profiles_bypass_custom_profile_cap() {
     let mut names = HashSet::new();
     for side in ["encode", "prefill", "decode"] {
-        assert_eq!(intern_profile_among(&mut names, side, 2), side);
+        assert_eq!(intern_profile_among(&mut names, side, 2).0, side);
     }
     assert!(names.is_empty(), "EPD side names consume no custom slots");
 
-    assert_eq!(intern_profile_among(&mut names, "custom-1", 2), "custom-1");
-    assert_eq!(intern_profile_among(&mut names, "custom-2", 2), "custom-2");
+    assert_eq!(
+        intern_profile_among(&mut names, "custom-1", 2).0,
+        "custom-1"
+    );
+    assert_eq!(
+        intern_profile_among(&mut names, "custom-2", 2).0,
+        "custom-2"
+    );
     for side in ["encode", "prefill", "decode"] {
-        assert_eq!(intern_profile_among(&mut names, side, 2), side);
+        assert_eq!(intern_profile_among(&mut names, side, 2).0, side);
     }
     assert_eq!(names.len(), 2);
 }
 
-/// Collapsing a custom profile name to `other` (for overflow or byte length) logs a
-/// warning carrying the table size, cap, byte length, and a bounded UTF-8 prefix.
+/// Collapsing custom profile names to `other` (for overflow or byte length) aggregates into
+/// one warning carrying the collapse count, table size, cap, byte length, and a bounded UTF-8 prefix.
 #[cfg(feature = "in-process")]
 #[test]
 fn profile_label_collapse_logs_warning_with_bounded_prefix() {
@@ -151,7 +157,7 @@ fn profile_label_collapse_logs_warning_with_bounded_prefix() {
         sync::{Arc, Mutex},
     };
 
-    use super::{MAX_PROFILE_LABEL_BYTES, PROFILE_OTHER};
+    use super::{intern_profile, ProfileCollapses, MAX_PROFILE_LABEL_BYTES, PROFILE_OTHER};
 
     #[derive(Clone, Default)]
     struct Buffer(Arc<Mutex<Vec<u8>>>);
@@ -172,34 +178,40 @@ fn profile_label_collapse_logs_warning_with_bounded_prefix() {
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
 
     let oversized = format!("{}é{}", "a".repeat(63), "z".repeat(MAX_PROFILE_LABEL_BYTES));
-    let mut names = HashSet::new();
-    tracing::subscriber::with_default(subscriber, || {
-        assert_eq!(
-            intern_profile_among(&mut names, &oversized, 1),
-            PROFILE_OTHER
-        );
-        assert_eq!(intern_profile_among(&mut names, "kept", 1), "kept");
-        assert_eq!(
-            intern_profile_among(&mut names, "overflow-profile", 1),
-            PROFILE_OTHER
-        );
+    let ((), interned) = with_profile_cap(1, || {
+        tracing::subscriber::with_default(subscriber, || {
+            let mut collapses = ProfileCollapses::default();
+            assert_eq!(intern_profile(&oversized, 0, &mut collapses), PROFILE_OTHER);
+            assert_eq!(intern_profile("kept", 1, &mut collapses), "kept");
+            assert_eq!(
+                intern_profile("overflow-profile", 2, &mut collapses),
+                PROFILE_OTHER
+            );
+            // Repeating the same profile index (as override variants do) does not recount it.
+            assert_eq!(
+                intern_profile("overflow-profile", 2, &mut collapses),
+                PROFILE_OTHER
+            );
+            collapses.warn();
+        });
     });
+    assert_eq!(interned, 1);
 
     let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).expect("utf8 logs");
-    assert!(logs.contains("WARN"), "expected WARN log, got: {logs}");
+    let warns = logs.lines().filter(|line| line.contains("WARN")).count();
+    assert_eq!(warns, 1, "expected one aggregated WARN, got: {logs}");
     assert!(
-        logs.contains(&format!("name_bytes={}", oversized.len())),
-        "expected oversized byte length in logs, got: {logs}"
+        logs.contains("collapsed=2")
+            && logs.contains(&format!("example_prefix={}", "a".repeat(63)))
+            && logs.contains(&format!("example_bytes={}", oversized.len()))
+            && logs.contains("interned=1")
+            && logs.contains("cap=1"),
+        "expected aggregated collapse summary in logs, got: {logs}"
     );
     assert!(
         !logs.contains(&oversized),
         "must log a bounded prefix rather than the full oversized name"
-    );
-    assert!(
-        logs.contains("overflow-profile") && logs.contains("interned=1") && logs.contains("cap=1"),
-        "expected overflow details in logs, got: {logs}"
     );
 }
