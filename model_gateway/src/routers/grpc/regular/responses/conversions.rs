@@ -117,7 +117,9 @@ pub(crate) fn responses_to_chat(
 /// What a tool loop has folded of its request so far: the chat messages of
 /// the instructions and of the first `items` input items. The loop grows its
 /// request at the end alone (`build_next_request`), so a later turn folds the
-/// items behind those and copies no earlier item again.
+/// items behind those and copies no earlier item again; incremental parity
+/// requires each carry to start at a flush boundary (`!keeps_pending_results`,
+/// upheld by `record_call`).
 #[derive(Default)]
 pub(super) struct FoldedInput {
     messages: Vec<ChatMessage>,
@@ -151,8 +153,8 @@ impl FoldedInput {
 /// built, so the request holds one list, wrapped once, and no iteration copies
 /// the schemas again; the list is present even when both are empty, as the
 /// loop has always sent it. The input is folded over what the turns before
-/// this one folded: the fold is a left fold over the input items, so the
-/// messages kept from the last turn are the fold of the items that turn saw,
+/// this one folded: each carry starts at a flush boundary (`FoldedInput`), so
+/// the messages kept from the last turn are the fold of the items that turn saw,
 /// and this turn folds the items behind them alone. The request holds a
 /// copy of the kept messages; an image's text is shared between the two, so
 /// it is copied once a request, not once a turn. A plain text input converts
@@ -282,16 +284,16 @@ fn chat_request_over(
     Ok(chat_request(req, model, messages, tools, tool_choice))
 }
 
-/// Defer `McpCall` tool results while adjacent tool calls from the same
-/// assistant generation are still being folded, then flush them ahead of any
-/// tool outputs or later turns so one generation stays one assistant message.
+/// Defer `McpCall` results while an unanswered client call is open in the
+/// current assistant turn; flush them before tool outputs or later turns.
 fn fold_items(
     messages: &mut Vec<ChatMessage>,
     items: &[ResponseInputOutputItem],
 ) -> Result<(), ConversionError> {
     let mut pending_results = Vec::new();
+    let mut client_call_open = false;
     for item in items {
-        push_item(messages, &mut pending_results, item)?;
+        push_item(messages, &mut pending_results, &mut client_call_open, item)?;
     }
     messages.append(&mut pending_results);
     Ok(())
@@ -320,10 +322,12 @@ fn keeps_pending_results(item: &ResponseInputOutputItem) -> bool {
 fn push_item(
     messages: &mut Vec<ChatMessage>,
     pending_results: &mut Vec<ChatMessage>,
+    client_call_open: &mut bool,
     item: &ResponseInputOutputItem,
 ) -> Result<(), ConversionError> {
     if !keeps_pending_results(item) {
         messages.append(pending_results);
+        *client_call_open = false;
     }
     match item {
         ResponseInputOutputItem::AdditionalTools { .. }
@@ -370,6 +374,8 @@ fn push_item(
             );
             if let Some(output_text) = output {
                 messages.push(tool_result(call_id, output_text.clone()));
+            } else {
+                *client_call_open = true;
             }
         }
         ResponseInputOutputItem::Reasoning {
@@ -439,7 +445,12 @@ fn push_item(
             if let Some(result) =
                 hosted_call_result(output.as_deref(), error.as_ref(), status.as_deref())
             {
-                pending_results.push(tool_result(id, result));
+                let dst = if *client_call_open {
+                    pending_results
+                } else {
+                    messages
+                };
+                dst.push(tool_result(id, result));
             }
         }
         // The gateway's own record of a hosted tool session (the
@@ -480,6 +491,7 @@ fn push_item(
                     serde_json::json!({ "input": input }).to_string(),
                 ),
             );
+            *client_call_open = true;
         }
         ResponseInputOutputItem::CustomToolCallOutput {
             call_id, output, ..

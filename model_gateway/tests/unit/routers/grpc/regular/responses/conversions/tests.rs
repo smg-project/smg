@@ -398,12 +398,39 @@ fn a_streamed_mixed_client_and_mcp_turn_replays_as_one_assistant_generation() {
     }
 }
 
-/// A non-streamed turn with multiple MCP calls and a client function call
-/// stores `[A, B, C]`: replaying it groups all calls of that generation into
-/// one assistant message before all tool results for DeepSeek and OpenAI.
+/// Multi-iteration MCP loops and MCP-before-client handoffs store consecutive
+/// calls without generation boundaries: replaying them keeps each completed MCP
+/// call in its own assistant turn (matching `main`), so single-call templates
+/// keep rendering and bogus outputs for already-completed MCP calls stay rejected.
 #[test]
-fn a_non_streamed_mixed_mcp_and_client_turn_replays_as_one_assistant_generation() {
-    let history = serde_json::json!([
+fn multi_iteration_mcp_calls_and_preceding_handoffs_stay_separate_turns() {
+    let pure_mcp_loop = serde_json::json!([
+        {"type": "message", "role": "user", "content": "Search then fetch."},
+        {"type": "mcp_list_tools", "id": "mcpl_1", "server_label": "wiki", "tools": []},
+        {"type": "mcp_call", "id": "mcp_a", "name": "search", "server_label": "wiki",
+         "arguments": "{\"q\":\"first\"}", "output": "res_a", "status": "completed"},
+        {"type": "mcp_call", "id": "mcp_b", "name": "fetch", "server_label": "wiki",
+         "arguments": "{\"id\":\"1\"}", "output": "res_b", "status": "completed"},
+        {"type": "message", "id": "msg_1", "role": "assistant",
+         "content": [{"type": "output_text", "text": "Done.", "annotations": []}]}
+    ]);
+    let iter1_mcp_iter2_client = |output_call_id: Option<&str>| {
+        let mut items = vec![
+            serde_json::json!({"type": "message", "role": "user", "content": "Search then ask."}),
+            serde_json::json!({"type": "mcp_list_tools", "id": "mcpl_1", "server_label": "wiki", "tools": []}),
+            serde_json::json!({"type": "mcp_call", "id": "mcp_a", "name": "search", "server_label": "wiki",
+             "arguments": "{\"q\":\"first\"}", "output": "res_a", "status": "completed"}),
+            serde_json::json!({"type": "function_call", "id": "fc_c", "call_id": "call_c", "name": "user_tool",
+             "arguments": "{\"city\":\"Paris\"}"}),
+        ];
+        if let Some(call_id) = output_call_id {
+            items.push(serde_json::json!(
+                {"type": "function_call_output", "call_id": call_id, "output": "sunny"}
+            ));
+        }
+        serde_json::Value::Array(items)
+    };
+    let non_streamed_abc = serde_json::json!([
         {"type": "message", "role": "user", "content": "Check weather and search."},
         {"type": "mcp_list_tools", "id": "mcpl_1", "server_label": "wiki", "tools": []},
         {"type": "mcp_call", "id": "mcp_a", "name": "search", "server_label": "wiki",
@@ -414,19 +441,121 @@ fn a_non_streamed_mixed_mcp_and_client_turn_replays_as_one_assistant_generation(
          "arguments": "{\"city\":\"Paris\"}"},
         {"type": "function_call_output", "call_id": "call_c", "output": "sunny"}
     ]);
+
     for model in ["deepseek-flash", "gpt-4o"] {
-        let req = items_request(model, history.clone());
+        let pure = responses_to_chat(&items_request(model, pure_mcp_loop.clone()))
+            .expect("multi-iteration pure MCP loop converts");
+        assert_eq!(pure.messages.len(), 6, "{model}: {:?}", pure.messages);
+        assert_eq!(issued_call_ids(&pure, 1), ["mcp_a"]);
+        assert_eq!(answered_call_id(&pure, 2), "mcp_a");
+        assert_eq!(issued_call_ids(&pure, 3), ["mcp_b"]);
+        assert_eq!(answered_call_id(&pure, 4), "mcp_b");
+        assert!(matches!(
+            &pure.messages[5],
+            ChatMessage::Assistant {
+                content: Some(MessageContent::Text(text)),
+                tool_calls: None,
+                ..
+            } if text == "Done."
+        ));
+
+        let handoff_open = responses_to_chat(&items_request(model, iter1_mcp_iter2_client(None)))
+            .expect("iter-1 MCP + iter-2 client handoff converts");
+        assert_eq!(
+            handoff_open.messages.len(),
+            4,
+            "{model}: {:?}",
+            handoff_open.messages
+        );
+        assert_eq!(issued_call_ids(&handoff_open, 1), ["mcp_a"]);
+        assert_eq!(answered_call_id(&handoff_open, 2), "mcp_a");
+        assert_eq!(issued_call_ids(&handoff_open, 3), ["call_c"]);
+
+        let handoff_answered = responses_to_chat(&items_request(
+            model,
+            iter1_mcp_iter2_client(Some("call_c")),
+        ))
+        .expect("answered iter-1 MCP + iter-2 client handoff converts");
+        assert_eq!(
+            handoff_answered.messages.len(),
+            5,
+            "{model}: {:?}",
+            handoff_answered.messages
+        );
+        assert_eq!(issued_call_ids(&handoff_answered, 1), ["mcp_a"]);
+        assert_eq!(answered_call_id(&handoff_answered, 2), "mcp_a");
+        assert_eq!(issued_call_ids(&handoff_answered, 3), ["call_c"]);
+        assert_eq!(answered_call_id(&handoff_answered, 4), "call_c");
+
+        let duplicate_mcp = responses_to_chat(&items_request(
+            model,
+            iter1_mcp_iter2_client(Some("mcp_a")),
+        ))
+        .expect_err(
+            "explicit output for already-completed MCP call before client call must be rejected",
+        )
+        .to_string();
+        assert_eq!(
+            duplicate_mcp, "No tool call found for function call output with call_id 'mcp_a'",
+            "{model}"
+        );
+
+        let req = items_request(model, non_streamed_abc.clone());
         for chat in [
             responses_to_chat(&req).expect("non-streamed mixed replay converts"),
             responses_to_chat_in_tool_loop(&req, &[], &mut FoldedInput::default())
                 .expect("non-streamed mixed replay converts in tool loop"),
         ] {
-            assert_eq!(chat.messages.len(), 5, "{model}: {:?}", chat.messages);
-            assert_eq!(issued_call_ids(&chat, 1), ["mcp_a", "mcp_b", "call_c"]);
+            assert_eq!(chat.messages.len(), 7, "{model}: {:?}", chat.messages);
+            assert_eq!(issued_call_ids(&chat, 1), ["mcp_a"]);
             assert_eq!(answered_call_id(&chat, 2), "mcp_a");
-            assert_eq!(answered_call_id(&chat, 3), "mcp_b");
-            assert_eq!(answered_call_id(&chat, 4), "call_c");
+            assert_eq!(issued_call_ids(&chat, 3), ["mcp_b"]);
+            assert_eq!(answered_call_id(&chat, 4), "mcp_b");
+            assert_eq!(issued_call_ids(&chat, 5), ["call_c"]);
+            assert_eq!(answered_call_id(&chat, 6), "call_c");
         }
+    }
+}
+
+/// An MCP call before an open client call stays in its own earlier turn, while
+/// an MCP call after an open client (or custom) call joins that client turn.
+#[test]
+fn mcp_calls_after_an_open_client_call_join_only_that_generation() {
+    let split_then_mixed = serde_json::json!([
+        {"type": "message", "role": "user", "content": "Search, then ask and search again."},
+        {"type": "mcp_list_tools", "id": "mcpl_1", "server_label": "wiki", "tools": []},
+        {"type": "mcp_call", "id": "mcp_a", "name": "search", "server_label": "wiki",
+         "arguments": "{\"q\":\"first\"}", "output": "res_a", "status": "completed"},
+        {"type": "function_call", "id": "fc_c", "call_id": "call_c", "name": "user_tool",
+         "arguments": "{\"city\":\"Paris\"}"},
+        {"type": "mcp_call", "id": "mcp_b", "name": "search", "server_label": "wiki",
+         "arguments": "{\"q\":\"second\"}", "output": "res_b", "status": "completed"},
+        {"type": "function_call_output", "call_id": "call_c", "output": "sunny"}
+    ]);
+    let custom_then_mcp = serde_json::json!([
+        {"type": "message", "role": "user", "content": "Run custom and search."},
+        {"type": "custom_tool_call", "id": "ct_c", "call_id": "call_c", "name": "editor",
+         "input": "patch"},
+        {"type": "mcp_call", "id": "mcp_b", "name": "search", "server_label": "wiki",
+         "arguments": "{\"q\":\"second\"}", "output": "res_b", "status": "completed"},
+        {"type": "custom_tool_call_output", "call_id": "call_c", "output": "applied"}
+    ]);
+    for model in ["deepseek-flash", "gpt-4o"] {
+        let chat = responses_to_chat(&items_request(model, split_then_mixed.clone()))
+            .expect("[A, C, B, out(C)] converts");
+        assert_eq!(chat.messages.len(), 6, "{model}: {:?}", chat.messages);
+        assert_eq!(issued_call_ids(&chat, 1), ["mcp_a"]);
+        assert_eq!(answered_call_id(&chat, 2), "mcp_a");
+        assert_eq!(issued_call_ids(&chat, 3), ["call_c", "mcp_b"]);
+        assert_eq!(answered_call_id(&chat, 4), "mcp_b");
+        assert_eq!(answered_call_id(&chat, 5), "call_c");
+
+        let custom = responses_to_chat(&items_request(model, custom_then_mcp.clone()))
+            .expect("custom + MCP mixed turn converts");
+        assert_eq!(custom.messages.len(), 4, "{model}: {:?}", custom.messages);
+        assert_eq!(issued_call_ids(&custom, 1), ["call_c", "mcp_b"]);
+        assert_eq!(answered_call_id(&custom, 2), "mcp_b");
+        assert_eq!(answered_call_id(&custom, 3), "call_c");
     }
 }
 
@@ -476,6 +605,7 @@ fn pending_mcp_results_flush_at_turn_boundaries_and_single_calls_stay_unchanged(
             model,
             serde_json::json!([
                 {"type": "message", "role": "user", "content": "Hi"},
+                {"type": "function_call", "call_id": "call_c", "name": "user_tool", "arguments": "{}"},
                 {"type": "mcp_call", "id": "mcp_a", "name": "search", "server_label": "wiki",
                  "arguments": "{}", "output": "r1", "status": "completed"},
                 {"type": "reasoning", "id": "rs_2", "summary": [],
@@ -484,9 +614,12 @@ fn pending_mcp_results_flush_at_turn_boundaries_and_single_calls_stay_unchanged(
                  "arguments": "{}", "output": "r2", "status": "completed"}
             ]),
         ))
-        .expect("multi-iteration mcp with reasoning converts");
+        .expect("reasoning flushes pending MCP result and closes client call");
         assert_eq!(with_reasoning_boundary.messages.len(), 5, "{model}");
-        assert_eq!(issued_call_ids(&with_reasoning_boundary, 1), ["mcp_a"]);
+        assert_eq!(
+            issued_call_ids(&with_reasoning_boundary, 1),
+            ["call_c", "mcp_a"]
+        );
         assert_eq!(answered_call_id(&with_reasoning_boundary, 2), "mcp_a");
         assert_eq!(issued_call_ids(&with_reasoning_boundary, 3), ["mcp_b"]);
         assert_eq!(answered_call_id(&with_reasoning_boundary, 4), "mcp_b");
@@ -496,6 +629,7 @@ fn pending_mcp_results_flush_at_turn_boundaries_and_single_calls_stay_unchanged(
         "deepseek-flash",
         serde_json::json!([
             {"type": "message", "role": "user", "content": "Hi"},
+            {"type": "function_call", "call_id": "call_c", "name": "user_tool", "arguments": "{}"},
             {"type": "mcp_call", "id": "mcp_a", "name": "search", "server_label": "wiki",
              "arguments": "{}", "output": "r1", "status": "completed"}
         ]),
