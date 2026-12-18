@@ -281,6 +281,12 @@ mod tests {
                         buf[lane] = v;
                         assert_eq!(all_finite_f32(&buf), want, "exp={exp} lane={lane}");
                         assert_eq!(all_finite_f32_scalar(&buf), want);
+                        #[cfg(target_arch = "x86_64")]
+                        assert_eq!(
+                            all_finite_f32_compiled_avx2(&buf),
+                            want,
+                            "compiled exp={exp} lane={lane}"
+                        );
                     }
                 }
             }
