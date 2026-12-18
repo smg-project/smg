@@ -1348,6 +1348,7 @@ impl ByteLevelIncremental {
             }
             self.table.overflow_bytes(entry)
         };
+        debug_assert_eq!(self.deferred_len, 0, "deferred span before withhold_into");
         let emitted = withhold_into(
             &mut self.pending,
             &mut self.reported,
@@ -1386,6 +1387,7 @@ impl ByteLevelIncremental {
         } else {
             self.table.overflow_bytes(entry)
         };
+        debug_assert_eq!(self.deferred_len, 0, "deferred span before withhold_into");
         let emitted = withhold_into(
             &mut self.pending,
             &mut self.reported,
@@ -1640,6 +1642,7 @@ impl ByteLevelIncremental {
             }
             self.table.overflow_bytes(entry)
         };
+        debug_assert_eq!(self.deferred_len, 0, "deferred span before settled");
         self.pending.bytes.extend_from_slice(bytes);
         if self.pending.settled(|| self.fast_limit == 0) {
             if !self.reported && std::str::from_utf8(&self.pending.bytes).is_err() {
