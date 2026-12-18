@@ -49,7 +49,7 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                 _ if !manages_tokenizers => {}
                 None => {
                     for (worker_id, worker) in context.worker_registry.get_all_with_ids() {
-                        load_tokenizer_of_import(&context, &worker_id, &worker).await;
+                        load_tokenizer_of_import(&context, &worker_id, &worker, true).await;
                     }
                     // A removal that had no reader left its model's tokenizer.
                     for entry in context.tokenizer_registry.list() {
@@ -57,14 +57,14 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                     }
                 }
                 Some(WorkerEvent::Registered { worker_id, worker }) => {
-                    load_tokenizer_of_import(&context, &worker_id, &worker).await;
+                    load_tokenizer_of_import(&context, &worker_id, &worker, false).await;
                 }
                 Some(WorkerEvent::Replaced {
                     worker_id,
                     old,
                     new,
                 }) => {
-                    load_tokenizer_of_import(&context, &worker_id, &new).await;
+                    load_tokenizer_of_import(&context, &worker_id, &new, true).await;
                     ReleaseTokenizerStep::release_if_unserved(&context, old.model_id());
                 }
                 // A peer's tombstone runs no removal workflow, and the origin
@@ -92,18 +92,18 @@ fn registered_by_no_workflow(context: &AppContext, worker_id: &WorkerId) -> bool
         || context.worker_registry.origin_of(worker_id) == Some(WorkerOrigin::Mesh)
 }
 
-/// Submits the tokenizer job a local registration's step would, for a worker
-/// no workflow registered here. Any other worker is left to that step, which
-/// runs right after its event.
+/// Submits the tokenizer job a local registration's step would, for a worker no workflow
+/// registered here, and on local replacements (`PATCH` / label refresh) when an explicit source
+/// supersedes a `WorkerInferred` entry.
 async fn load_tokenizer_of_import(
     context: &AppContext,
     worker_id: &WorkerId,
     worker: &Arc<dyn Worker>,
+    local_supersede: bool,
 ) {
     let model_id = worker.model_id();
-    if !worker.connection_mode().uses_grpc_pipeline()
-        || !registered_by_no_workflow(context, worker_id)
-    {
+    let imported = registered_by_no_workflow(context, worker_id);
+    if !worker.connection_mode().uses_grpc_pipeline() || (!imported && !local_supersede) {
         return;
     }
     let spec = &worker.metadata().spec;
@@ -119,6 +119,7 @@ async fn load_tokenizer_of_import(
         {
             return;
         }
+        None if !imported => return,
         Some(TokenizerProvenance::WorkerInferred) | None => {}
     }
     let Some(job_queue) = context.worker_job_queue.get() else {

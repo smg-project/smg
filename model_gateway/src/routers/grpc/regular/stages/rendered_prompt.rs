@@ -101,6 +101,7 @@ pub(crate) async fn prepare_rendered_prompt(
         components: mm_components,
         tokenizer_id,
         tokenizer_source,
+        model_config,
     }) = media
     {
         let model_id = ctx.input.model_id.as_str();
@@ -184,6 +185,7 @@ pub(crate) async fn prepare_rendered_prompt(
                 &mm_components,
                 &tokenizer_id,
                 &tokenizer_source,
+                model_config,
                 wire.dtype,
                 wire.cap,
                 wire.transparency,

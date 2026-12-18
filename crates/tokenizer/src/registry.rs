@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use dashmap::DashMap;
+use dashmap::{mapref::entry::Entry, DashMap};
 use rustc_hash::FxBuildHasher;
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -310,9 +310,7 @@ impl TokenizerRegistry {
         }
 
         info!("Loading tokenizer '{}' from source: {}", name, source);
-        let result = loader().await;
-
-        let tokenizer = result.map_err(LoadError::LoadFailed)?;
+        let tokenizer = loader().await.map_err(LoadError::LoadFailed)?;
 
         let entry = TokenizerEntry {
             id: id.to_string(),
@@ -322,12 +320,20 @@ impl TokenizerRegistry {
             provenance: policy.provenance,
         };
 
-        // Store the entry first, then swap the name mapping so lookups never observe a gap.
-        self.tokenizers.insert(id.to_string(), entry);
-        let replaced_id = self
-            .name_to_id
-            .insert(name.to_string(), id.to_string())
-            .filter(|old_id| old_id != id);
+        // Hold the name's shard write lock across storing the entry and updating `name_to_id`
+        // (name before `tokenizers`, matching `register`, `get`, and `remove_by_id`), so a
+        // racing `remove_by_id(id)` waits on the name lock instead of deleting `id` as an orphan.
+        let replaced_id = match self.name_to_id.entry(name.to_string()) {
+            Entry::Occupied(mut occupied) => {
+                self.tokenizers.insert(id.to_string(), entry);
+                Some(occupied.insert(id.to_string())).filter(|old| old != id)
+            }
+            Entry::Vacant(vacant) => {
+                self.tokenizers.insert(id.to_string(), entry);
+                vacant.insert(id.to_string());
+                None
+            }
+        };
         if let Some(old_id) = replaced_id {
             self.tokenizers.remove(&old_id);
             info!(
@@ -360,8 +366,6 @@ impl TokenizerRegistry {
         source: &str,
         tokenizer: Arc<dyn Tokenizer>,
     ) -> Option<String> {
-        use dashmap::mapref::entry::Entry;
-
         match self.name_to_id.entry(name.to_string()) {
             Entry::Occupied(_) => {
                 debug!(
@@ -450,8 +454,10 @@ impl TokenizerRegistry {
     /// together) goes by its ID alone, and the name stays that other entry's. That publication
     /// is held read-locked through the removal, so a removal of the other entry by name or a
     /// put-back of this one under its ID waits on it, and no name is left mapping to a removed
-    /// entry. An entry `load` has stored and not yet published is not taken, so a name never
-    /// outlives its entry.
+    /// entry. `load` holds the name's shard write-locked across storing the entry and updating its
+    /// publication (so a racing `remove_by_id` waits for the swap rather than taking a superseding
+    /// entry as an orphan), and an entry stored with no published name is not taken, so a name
+    /// never outlives its entry.
     pub fn remove_by_id(&self, id: &str) -> Option<TokenizerEntry> {
         let name = self.tokenizers.get(id)?.name.clone();
         if let Some(entry) = self.remove_if_id(&name, id) {
@@ -920,6 +926,159 @@ mod tests {
         registry.name_to_id.insert("model1".to_string(), published);
         assert_eq!(registry.remove_by_id(&id).unwrap().id, id);
         assert!(registry.is_empty());
+    }
+
+    /// On a supersede, `load_with_provenance` holds the name's shard write lock across storing the
+    /// new entry so `remove_by_id(new_id)` waits on the name lock instead of deleting it as an
+    /// orphan while the name still points at the old ID.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_supersede_holds_names_publication_before_storing_new_entry() {
+        let registry = Arc::new(TokenizerRegistry::new());
+        let old_id = TokenizerRegistry::generate_id();
+        registry
+            .load_with_provenance(
+                &old_id,
+                "model1",
+                "inferred",
+                TokenizerProvenance::WorkerInferred,
+                || async { Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>) },
+            )
+            .await
+            .unwrap();
+
+        // Hold `old_id`'s `tokenizers` shard read-locked and pick a `new_id` on the same shard so
+        // `tokenizers.insert(new_id, entry)` parks deterministically until `parked` drops.
+        let parked = registry.tokenizers.get(&old_id).unwrap();
+        let new_id = loop {
+            let candidate = TokenizerRegistry::generate_id();
+            if candidate != old_id
+                && matches!(
+                    registry.tokenizers.try_get_mut(&candidate),
+                    TryResult::Locked
+                )
+            {
+                break candidate;
+            }
+        };
+
+        let (loaded_tx, loaded_rx) = oneshot::channel();
+        let (publish_tx, publish_rx) = oneshot::channel();
+        let supersede = {
+            let registry = Arc::clone(&registry);
+            let new_id = new_id.clone();
+            tokio::spawn(async move {
+                registry
+                    .load_with_provenance(
+                        &new_id,
+                        "model1",
+                        "explicit",
+                        TokenizerProvenance::Explicit,
+                        || async move {
+                            loaded_tx.send(()).unwrap();
+                            publish_rx.await.unwrap();
+                            Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>)
+                        },
+                    )
+                    .await
+            })
+        };
+        loaded_rx.await.unwrap();
+        publish_tx.send(()).unwrap();
+
+        // While `tokenizers.insert` is parked, the name's shard must already be write-locked
+        // (twice running, a millisecond apart, matching the orphan-removal lock test below).
+        let mut locked = 0;
+        for _ in 0..500 {
+            if matches!(registry.name_to_id.try_get_mut("model1"), TryResult::Locked) {
+                locked += 1;
+                if locked == 2 {
+                    break;
+                }
+            } else {
+                locked = 0;
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+        drop(parked);
+        let outcome = supersede.await.unwrap().unwrap();
+        assert_eq!(
+            locked, 2,
+            "supersede must hold the name's shard lock while storing the new entry"
+        );
+        assert_eq!(outcome.id(), new_id);
+        assert_eq!(outcome.replaced_id(), Some(old_id.as_str()));
+        assert_eq!(registry.get_by_name("model1").unwrap().id, new_id);
+        assert!(!registry.contains_id(&old_id));
+    }
+
+    /// Racing `remove_by_id(new_id)` against a supersede never leaves a name pointing at a
+    /// deleted entry (`contains(name) && get_by_name(name).is_none()`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_remove_by_id_racing_supersede_leaves_no_dangling_name() {
+        for _ in 0..100 {
+            let registry = Arc::new(TokenizerRegistry::new());
+            let old_id = TokenizerRegistry::generate_id();
+            registry
+                .load_with_provenance(
+                    &old_id,
+                    "model1",
+                    "inferred",
+                    TokenizerProvenance::WorkerInferred,
+                    || async { Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>) },
+                )
+                .await
+                .unwrap();
+
+            let new_id = TokenizerRegistry::generate_id();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let remover = {
+                let registry = Arc::clone(&registry);
+                let new_id = new_id.clone();
+                let barrier = Arc::clone(&barrier);
+                tokio::task::spawn_blocking(move || {
+                    barrier.wait();
+                    for _ in 0..256 {
+                        if let Some(entry) = registry.remove_by_id(&new_id) {
+                            return Some(entry.id);
+                        }
+                    }
+                    None
+                })
+            };
+            let supersede = {
+                let registry = Arc::clone(&registry);
+                let new_id = new_id.clone();
+                let barrier = Arc::clone(&barrier);
+                tokio::spawn(async move {
+                    registry
+                        .load_with_provenance(
+                            &new_id,
+                            "model1",
+                            "explicit",
+                            TokenizerProvenance::Explicit,
+                            || async move {
+                                barrier.wait();
+                                Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>)
+                            },
+                        )
+                        .await
+                        .unwrap()
+                })
+            };
+
+            let _ = supersede.await.unwrap();
+            let removed = remover.await.unwrap();
+            if registry.contains("model1") {
+                assert!(
+                    registry.get_by_name("model1").is_some(),
+                    "name must never outlive its entry (removed={removed:?})"
+                );
+            }
+            if removed.is_some() {
+                assert!(!registry.contains("model1"));
+                assert!(registry.is_empty());
+            }
+        }
     }
 
     /// Yields until the per-name lock under `name` has `clones` strong references (the map's

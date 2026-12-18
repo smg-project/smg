@@ -541,7 +541,7 @@ async fn a_failed_fetch_names_its_first_failure_alone() {
             ))
             .expect("register worker");
     }
-    let error = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
+    let error = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None, None)
         .await
         .err()
         .expect("no worker serves a tokenizer");
@@ -1077,4 +1077,208 @@ fn a_tiktoken_bundle_beside_a_template_that_does_not_load_registers_without_remo
 
     assert!(released.is_ok(), "{:?}", released.err());
     assert!(load_tokenizer_from_bundle(&bundle, None, true).is_err());
+}
+
+use smg_grpc_client::mlx_proto::mlx_engine_server::{MlxEngine, MlxEngineServer};
+use tokio::sync::mpsc;
+
+struct StubMlxTokenizerServer {
+    bundle: StreamBundle,
+}
+
+#[async_trait::async_trait]
+impl MlxEngine for StubMlxTokenizerServer {
+    type GenerateStream = tokio_stream::wrappers::ReceiverStream<
+        Result<smg_grpc_client::mlx_proto::GenerateResponse, tonic::Status>,
+    >;
+    type GetTokenizerStream = tokio_stream::wrappers::ReceiverStream<
+        Result<smg_grpc_client::common_proto::GetTokenizerChunk, tonic::Status>,
+    >;
+
+    async fn generate(
+        &self,
+        _: tonic::Request<smg_grpc_client::mlx_proto::GenerateRequest>,
+    ) -> Result<tonic::Response<Self::GenerateStream>, tonic::Status> {
+        Err(tonic::Status::unimplemented("stub"))
+    }
+
+    async fn health_check(
+        &self,
+        _: tonic::Request<smg_grpc_client::mlx_proto::HealthCheckRequest>,
+    ) -> Result<tonic::Response<smg_grpc_client::mlx_proto::HealthCheckResponse>, tonic::Status>
+    {
+        Err(tonic::Status::unimplemented("stub"))
+    }
+
+    async fn abort(
+        &self,
+        _: tonic::Request<smg_grpc_client::mlx_proto::AbortRequest>,
+    ) -> Result<tonic::Response<smg_grpc_client::mlx_proto::AbortResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("stub"))
+    }
+
+    async fn get_model_info(
+        &self,
+        _: tonic::Request<smg_grpc_client::mlx_proto::GetModelInfoRequest>,
+    ) -> Result<tonic::Response<smg_grpc_client::mlx_proto::GetModelInfoResponse>, tonic::Status>
+    {
+        Err(tonic::Status::unimplemented("stub"))
+    }
+
+    async fn get_server_info(
+        &self,
+        _: tonic::Request<smg_grpc_client::mlx_proto::GetServerInfoRequest>,
+    ) -> Result<tonic::Response<smg_grpc_client::mlx_proto::GetServerInfoResponse>, tonic::Status>
+    {
+        Err(tonic::Status::unimplemented("stub"))
+    }
+
+    async fn get_tokenizer(
+        &self,
+        _: tonic::Request<smg_grpc_client::common_proto::GetTokenizerRequest>,
+    ) -> Result<tonic::Response<Self::GetTokenizerStream>, tonic::Status> {
+        let (tx, rx) = mpsc::channel(1);
+        let _ = tx
+            .send(Ok(smg_grpc_client::common_proto::GetTokenizerChunk {
+                data: self.bundle.compressed_data.clone(),
+                sha256: self.bundle.sha256.clone(),
+            }))
+            .await;
+        Ok(tonic::Response::new(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        ))
+    }
+}
+
+async fn spawn_mlx_tokenizer_server(template: &str) -> (String, tokio::task::JoinHandle<()>) {
+    let dir = test_support::tokenizer_dir();
+    let tokenizer_json = std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap();
+    let bundle = bundle_of([
+        ("tokenizer.json", tokenizer_json),
+        (
+            "tokenizer_config.json",
+            serde_json::json!({ "chat_template": template }).to_string(),
+        ),
+    ]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let server = MlxEngineServer::new(StubMlxTokenizerServer { bundle });
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test gRPC server aborted before test returns"
+    )]
+    let handle = tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(server)
+            .serve_with_incoming(incoming)
+            .await;
+    });
+    (format!("grpc://{addr}"), handle)
+}
+
+#[tokio::test]
+async fn an_unreadable_explicit_source_does_not_promote_an_inferred_workers_bundle() {
+    use smg_worker::identity::basic::RuntimeType;
+
+    let (url_a, handle_a) = spawn_mlx_tokenizer_server("from-worker-a").await;
+    let (url_b, handle_b) = spawn_mlx_tokenizer_server("from-worker-b").await;
+
+    let workers = WorkerRegistry::new();
+    let worker_a: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url_a)
+            .model(ModelCard::new("m"))
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Mlx)
+            .status(WorkerStatus::Ready)
+            .label("model_id", "m")
+            .build(),
+    );
+    workers.register(worker_a).unwrap();
+    let app_context = app_context(workers);
+
+    // Seed Worker A's inferred bundle under "m".
+    let inferred_req = TokenizerConfigRequest {
+        id: "tok-inferred".to_string(),
+        name: "m".to_string(),
+        source: "/not-on-gateway/inferred".to_string(),
+        chat_template_path: None,
+        cache_config: None,
+        fail_on_duplicate: false,
+        for_worker: true,
+        inferred_from_model_id: true,
+    };
+    let entry = registered(&app_context, inferred_req).await;
+    assert_eq!(entry.id, "tok-inferred");
+    assert_eq!(rendered(&entry), "from-worker-a");
+    assert_eq!(
+        app_context.tokenizer_registry.provenance_of("m"),
+        Some(TokenizerProvenance::WorkerInferred)
+    );
+
+    // An unreadable explicit path with no matching worker (both worker and operator) must fail
+    // and preserve Worker A's WorkerInferred entry instead of promoting Worker A's bundle.
+    for for_worker in [true, false] {
+        let bad_explicit = TokenizerConfigRequest {
+            id: format!("tok-bad-{for_worker}"),
+            name: "m".to_string(),
+            source: "/no/such/explicit/tokenizer".to_string(),
+            chat_template_path: None,
+            cache_config: None,
+            fail_on_duplicate: !for_worker,
+            for_worker,
+            inferred_from_model_id: false,
+        };
+        let mut ctx = WorkflowContext::new(
+            WorkflowInstanceId::new(),
+            create_tokenizer_workflow_data(bad_explicit, Arc::clone(&app_context)),
+        );
+        let result = LoadTokenizerStep.execute(&mut ctx).await;
+        assert!(
+            result.is_err(),
+            "unreadable explicit source (for_worker={for_worker}) must not promote inferred worker bundle"
+        );
+        assert_eq!(
+            app_context.tokenizer_registry.get_by_name("m").unwrap().id,
+            "tok-inferred"
+        );
+        assert_eq!(
+            app_context.tokenizer_registry.provenance_of("m"),
+            Some(TokenizerProvenance::WorkerInferred)
+        );
+    }
+
+    // A pending worker B whose explicit tokenizer_path label matches the unreadable gateway path
+    // supplies its own bundle instead of Ready Worker A's bundle and promotes to Explicit.
+    let worker_b: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url_b)
+            .model(ModelCard::new("m"))
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Mlx)
+            .status(WorkerStatus::Pending)
+            .label("tokenizer_path", "/pod-b/tokenizer")
+            .build(),
+    );
+    app_context.worker_registry.register(worker_b).unwrap();
+
+    let matching_explicit = TokenizerConfigRequest {
+        id: "tok-worker-b".to_string(),
+        name: "m".to_string(),
+        source: "/pod-b/tokenizer".to_string(),
+        chat_template_path: None,
+        cache_config: None,
+        fail_on_duplicate: false,
+        for_worker: true,
+        inferred_from_model_id: false,
+    };
+    let replaced = registered(&app_context, matching_explicit).await;
+    assert_eq!(replaced.id, "tok-worker-b");
+    assert_eq!(rendered(&replaced), "from-worker-b");
+    assert_eq!(
+        app_context.tokenizer_registry.provenance_of("m"),
+        Some(TokenizerProvenance::Explicit)
+    );
+
+    handle_a.abort();
+    handle_b.abort();
 }

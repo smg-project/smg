@@ -9,7 +9,9 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use llm_tokenizer::{registry::TokenizerEntry, traits::Tokenizer, TokenizerRegistry};
+use llm_tokenizer::{
+    registry::TokenizerEntry, traits::Tokenizer, TokenizerProvenance, TokenizerRegistry,
+};
 use openai_protocol::{
     tokenize::{
         AddTokenizerRequest, AddTokenizerResponse, CountResult, DetokenizeRequest,
@@ -223,7 +225,11 @@ pub async fn add_tokenizer(context: &Arc<AppContext>, request: AddTokenizerReque
         );
     }
 
-    if let Some(entry) = context.tokenizer_registry.get_by_name(&request.name) {
+    if let Some(entry) = context
+        .tokenizer_registry
+        .get_by_name(&request.name)
+        .filter(|e| e.provenance == TokenizerProvenance::Explicit)
+    {
         return refusal(
             StatusCode::CONFLICT,
             "TOKENIZER_ALREADY_EXISTS",
