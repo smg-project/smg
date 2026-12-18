@@ -675,9 +675,7 @@ mod tests {
         assert_eq!(CharSymbols::entry_key(" "), None);
         assert_eq!(CharSymbols::entry_key(&"\u{2581}".repeat(16)), None);
         assert!(CharSymbols::entry_key(&"\u{2581}".repeat(15)).is_some());
-        assert!(
-            CharSymbols::entry_key(&format!("a{}{}", WORD_MARKER, "a".repeat(13))).is_some()
-        );
+        assert!(CharSymbols::entry_key(&format!("a{}{}", WORD_MARKER, "a".repeat(13))).is_some());
         assert_eq!(
             CharSymbols::entry_key(&format!("a{}{}", WORD_MARKER, "a".repeat(14))),
             None

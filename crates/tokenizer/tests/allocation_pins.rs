@@ -840,25 +840,30 @@ fn a_merge_more_costs_a_load_no_block_for_its_tokens_bytes() {
     );
 }
 
-/// A token and its merge more cost the load of a file whose BPE section says
-/// `byte_fallback` no string, so fewer than one allocator call each: the
-/// section's vocabulary is listed in one buffer, its merges are resolved as
-/// they are read, and the model of the `tokenizers` crate, which holds every
-/// token's text in two maps and every merge as two strings on the way, is
-/// not built (four calls each when it was). The opt-in v1 pipeline keeps the
-/// reader that builds it, so this pin is built without that feature.
+/// Loading a byte-fallback BPE file inside a single-thread Rayon pool runs the
+/// vocabulary seed on the counted thread: adding 210 marker-prefixed entries
+/// allocates no per-entry `str::replace` `String`, pinning exact load calls.
 #[cfg(not(feature = "tokenizers-v1"))]
 #[test]
 fn a_token_more_costs_the_load_of_a_byte_fallback_file_no_string() {
     let folder = tempfile::tempdir().expect("a folder");
-    let pairs: Vec<(String, String)> = ('k'..='t')
-        .flat_map(|x| ('a'..='t').map(move |y| (x.to_string(), y.to_string())))
+    let marker_roots: Vec<(String, String)> = ('m'..='v')
+        .map(|x| ("\u{2581}".to_owned(), x.to_string()))
         .collect();
+    let marker_pairs: Vec<(String, String)> = ('m'..='v')
+        .flat_map(|x| ('a'..='t').map(move |y| (format!("\u{2581}{x}"), y.to_string())))
+        .collect();
+    let added = marker_roots.len() + marker_pairs.len();
     let more: Vec<(&str, &str)> = common::WORD_MARK_MERGES
         .iter()
         .copied()
-        .chain(pairs.iter().map(|(a, b)| (a.as_str(), b.as_str())))
+        .chain(marker_roots.iter().map(|(a, b)| (a.as_str(), b.as_str())))
+        .chain(marker_pairs.iter().map(|(a, b)| (a.as_str(), b.as_str())))
         .collect();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .expect("single-thread rayon pool");
     let load = |merges: &[(&str, &str)]| {
         let path = folder.path().join(format!("{}.json", merges.len()));
         let file = common::word_mark_bpe(merges)
@@ -866,15 +871,23 @@ fn a_token_more_costs_the_load_of_a_byte_fallback_file_no_string() {
             .expect("the file's text");
         std::fs::write(&path, file).expect("the file");
         let path = path.to_str().expect("a path of text");
-        allocations_during(|| HuggingFaceTokenizer::from_file(path).expect("the tokenizer"))
+        pool.install(|| {
+            allocations_during(|| HuggingFaceTokenizer::from_file(path).expect("the tokenizer"))
+        })
     };
+    // Warm one-time process statics so `(few, many)` stays exact under `--test-threads=64`.
+    let _ = load(&common::WORD_MARK_MERGES);
     let (_, few) = load(&common::WORD_MARK_MERGES);
     let (ours, many) = load(&more);
+    // Floor proves the thread-local counter observed the single-thread Rayon seed work.
     assert!(
-        many < few + pairs.len(),
-        "{} tokens and their merges added {} allocator calls to a load of {few}",
-        pairs.len(),
-        many.saturating_sub(few)
+        few >= 1_000,
+        "expected seed allocations on the counted Rayon thread, saw only {few}"
+    );
+    assert_eq!(
+        (few, many),
+        (1_548, 1_552),
+        "adding {added} marker-prefixed entries must not allocate a per-entry key String"
     );
     // The model the accessor builds at its first ask is the file's, as
     // `tokenizers` reads it alone.
