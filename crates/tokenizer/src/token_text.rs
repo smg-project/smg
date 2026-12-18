@@ -382,6 +382,10 @@ impl TokenTextTable {
     /// establishes every packed span at UTF-8 boundaries inside `self.text`.
     #[inline(always)]
     fn packed_later_text(&self, entry: Later) -> &str {
+        debug_assert!(
+            entry.flag().wrapping_sub(TEXT_ODD) < 4,
+            "packed_later_text expects a packed entry, not *_OVERFLOW or ABSENT"
+        );
         &self.text[entry.span()]
     }
 
