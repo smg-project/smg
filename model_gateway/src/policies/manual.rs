@@ -81,9 +81,8 @@ impl RoutingId {
     }
 }
 
-/// A lookup borrows the request's key: `RoutingId` hashes and compares as
-/// its string does, so the map is read by `&str` and copies the key only
-/// when it inserts one.
+/// `RoutingId` hashes and compares as its string, so the map is read by `&str` and a key is
+/// copied only when inserted.
 impl Borrow<str> for RoutingId {
     fn borrow(&self) -> &str {
         &self.0
@@ -92,10 +91,9 @@ impl Borrow<str> for RoutingId {
 
 const MAX_CANDIDATE_WORKERS: usize = 2;
 
-/// The most keys a routing map holds. A key new to a full map is not
-/// recorded: its request is placed by the assignment with no pin, until the
-/// idle eviction takes entries out. A map can stand past it by a key a
-/// shard ([`ManualPolicy::admits_new_entry`]).
+/// Most keys a routing map holds; a new key in a full map is placed with no pin until idle
+/// eviction frees room. Racing inserts may overshoot by one key per shard
+/// ([`ManualPolicy::admits_new_entry`]).
 const MAX_ROUTING_KEYS: usize = 4_194_304;
 
 #[derive(Debug, Clone)]
@@ -133,10 +131,8 @@ impl Node {
 #[derive(Debug)]
 pub struct ManualPolicy {
     routing_map: Arc<DashMap<RoutingId, Node>>,
-    /// The map's entry count, kept where the map changes (a key it did not
-    /// hold, the idle eviction) and published to the size gauge from there:
-    /// `DashMap::len` locks and walks every shard, so a selection reads
-    /// nothing about the size.
+    /// Entry count, kept where the map changes (new key, idle eviction) and published to the size
+    /// gauge from there: `DashMap::len` locks and walks every shard, so selection does not call it.
     entries: Arc<AtomicUsize>,
     assignment_mode: ManualAssignmentMode,
     _eviction_task: Option<PeriodicTask>,
@@ -149,10 +145,8 @@ impl Default for ManualPolicy {
 }
 
 impl Drop for ManualPolicy {
-    /// The map goes with the policy (the registry drops a model's policy
-    /// with its last worker), and its entries leave the size gauge with it:
-    /// the eviction task is stopped and joined first, so no pass sits
-    /// between its `retain` and its decrement when the count is read.
+    /// Remaining entries leave the size gauge. The eviction task is stopped and joined first, so no
+    /// pass sits between its `retain` and its decrement when the count is read.
     fn drop(&mut self) {
         self._eviction_task.take();
         let remaining = self.entries.swap(0, Ordering::Relaxed);
@@ -200,17 +194,13 @@ impl ManualPolicy {
         self.entries.load(Ordering::Relaxed) >= MAX_ROUTING_KEYS
     }
 
-    /// Whether a key the map does not hold is recorded: none is while the map
-    /// holds [`MAX_ROUTING_KEYS`]. The count and the size gauge move here,
-    /// ahead of the insert and not on the selection path. The gauge moves by
-    /// one rather than to the count read back: two inserts racing would
-    /// publish their counts in either order, and nothing rewrites the gauge
-    /// until the next change. Inserts of different shards that race for the
-    /// last room each take it: the map can stand past the most by a key a
-    /// shard.
+    /// Whether a key the map does not hold is recorded; none is once the map holds
+    /// [`MAX_ROUTING_KEYS`]. Moves the count and size gauge here, before the insert. The gauge
+    /// moves by one, not to the count read back: racing inserts could publish in either order
+    /// and nothing rewrites it until the next change. Inserts into different shards racing for
+    /// the last room each take it, so the map may exceed the maximum by one key per shard.
     fn admits_new_entry(&self) -> bool {
-        // A full map refuses by a read alone, and a key that enters writes
-        // the count once: no writer tries twice.
+        // A full map refuses by a read alone; an admitted key writes the count once.
         if self.is_full() {
             return false;
         }
@@ -239,10 +229,9 @@ impl ManualPolicy {
         self.assignment_mode
     }
 
-    /// Probe the pin for `key` without reassigning: the first of its
-    /// candidates that `eligible` admits, by its position in `workers`.
-    /// Refreshes `last_access` when an entry exists so probing counts as
-    /// use. The key is looked up borrowed, and nothing is allocated.
+    /// Probe the pin for `key` without reassigning: the first of its candidates that `eligible`
+    /// admits, by position in `workers`. Refreshes `last_access` when an entry exists, so probing
+    /// counts as use. Allocates nothing.
     pub(crate) fn peek_pin(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -261,11 +250,9 @@ impl ManualPolicy {
         }
     }
 
-    /// Pin `key` to `url` as the primary candidate, keeping the previous
-    /// primary as bounded failover. Used by delegated assignment and
-    /// cap-respill, where the pin must follow the latest dispatch. An
-    /// existing entry is updated through a borrowed lookup; only a new key
-    /// is copied into the map.
+    /// Pin `key` to `url` as the primary candidate, keeping the previous primary as bounded
+    /// failover. For delegated assignment and cap-respill, where the pin must follow the latest
+    /// dispatch. Copies `key` only to insert a new entry.
     pub(crate) fn pin_front(&self, key: &str, url: &str) {
         let front = |node: &mut Node| {
             node.candi_worker_urls.retain(|u| u != url);
@@ -277,9 +264,8 @@ impl ManualPolicy {
             front(&mut entry);
             return;
         }
-        // A full map records nothing: the key is not copied. It is looked
-        // up once more first: an entry made since the miss above takes the
-        // pin.
+        // A full map records no new key; look up once more first: an entry made since the miss
+        // above takes the pin.
         if self.is_full() {
             if let Some(mut entry) = self.routing_map.get_mut(key) {
                 front(&mut entry);
@@ -326,8 +312,6 @@ impl ManualPolicy {
         healthy_indices: &[usize],
     ) -> (usize, ExecutionBranch) {
         let eligible = |idx: usize| healthy_indices.contains(&idx);
-        // The hit path reads the entry through the borrowed key; only a key
-        // the map does not hold is copied in, below.
         let occupied = |node: &mut Node| {
             node.last_access = Instant::now();
             if let Some(idx) = find_healthy_worker(&node.candi_worker_urls, workers, eligible) {
@@ -341,10 +325,9 @@ impl ManualPolicy {
         if let Some(mut entry) = self.routing_map.get_mut(routing_id) {
             return occupied(&mut entry);
         }
-        // A full map records nothing: the key is placed with no copy of it.
-        // It is looked up once more first: a pin written since the miss
-        // above is followed. The test under the entry's lock, below, holds
-        // for a writer that found room here and none there.
+        // A full map records no new key; look up once more first: a pin written since the miss
+        // above is followed. The test under the entry's lock, below, holds for a writer that
+        // found room here and none there.
         if self.is_full() {
             if let Some(mut entry) = self.routing_map.get_mut(routing_id) {
                 return occupied(&mut entry);
@@ -427,9 +410,8 @@ impl LoadBalancingPolicy for ManualPolicy {
     }
 }
 
-/// The idle eviction: every entry not used within `max_idle` of `now` leaves
-/// the map, the kept count and the size gauge follow by the number removed,
-/// and a pass that removed anything is logged. Returns that number.
+/// Removes every entry not used within `max_idle` of `now`, lowers the kept count and size gauge
+/// by the number removed, logs if any, and returns that number.
 fn evict_idle(
     routing_map: &DashMap<RoutingId, Node>,
     entries: &AtomicUsize,
@@ -488,9 +470,8 @@ where
     V: Ord,
     F: Fn(K) -> V,
 {
-    // One pass and no list of the ties: the n-th candidate tied for the
-    // minimum replaces the pick with probability 1/n, which leaves every
-    // tied candidate as likely as a draw from a list of them did.
+    // One pass, no list of ties: the n-th candidate tied for the minimum replaces the pick with
+    // probability 1/n, so every tied candidate is equally likely.
     let mut rng = rand::rng();
     let mut pick: Option<(K, V)> = None;
     let mut ties: u32 = 0;
