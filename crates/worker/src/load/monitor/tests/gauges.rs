@@ -714,3 +714,208 @@ async fn model_and_optional_field_changes_diff_without_phantom_series() {
         "{after_replace}"
     );
 }
+
+/// Annotated rollups aggregate gauges per rank and diff dropped capacity or PD
+/// series cleanly through `EngineGauges` without emitting phantom sentinels.
+#[tokio::test]
+async fn annotated_rollup_aggregates_and_diffs_capacity_and_pd_series() {
+    use crate::metrics::handles;
+
+    let row = |worker: &str,
+               dp_rank: i32,
+               running: i32,
+               waiting: i32,
+               token_usage: f64,
+               gen_throughput: f64,
+               capacity: i32| SchedulerLoadSnapshot {
+        worker: Some(worker.to_string()),
+        dp_rank,
+        num_running_reqs: running,
+        num_waiting_reqs: waiting,
+        token_usage,
+        gen_throughput,
+        max_total_num_tokens: capacity,
+        ..Default::default()
+    };
+    let with_pd = |mut snap: SchedulerLoadSnapshot,
+                   mode: &str,
+                   latency: Option<f64>,
+                   speed: Option<f64>,
+                   prefill_q: Option<i32>,
+                   decode_q: Option<i32>| {
+        snap.disagg_mode = Some(mode.to_string());
+        snap.kv_transfer_latency_ms = latency;
+        snap.kv_transfer_speed_gb_s = speed;
+        snap.prefill_queue_reqs = prefill_q;
+        snap.decode_queue_reqs = decode_q;
+        snap
+    };
+    let full = WorkerLoadResponse {
+        dp_rank_count: 3,
+        loads: vec![
+            with_pd(
+                row("http://a:1", 0, 3, 1, 0.25, 40.0, 1000),
+                "prefill",
+                Some(2.0),
+                Some(10.0),
+                Some(4),
+                Some(1),
+            ),
+            with_pd(
+                row("http://b:1", 0, 9, 40, 0.75, 60.0, 3000),
+                "prefill",
+                Some(6.0),
+                Some(20.0),
+                Some(6),
+                Some(3),
+            ),
+            with_pd(
+                row("http://a:1", 1, 2, 8, 0.4, 25.0, 2000),
+                "decode",
+                None,
+                None,
+                None,
+                Some(5),
+            ),
+        ],
+        ..Default::default()
+    };
+    let partial = WorkerLoadResponse {
+        dp_rank_count: 3,
+        loads: vec![
+            row("http://a:1", 0, 3, 1, 0.25, 40.0, 1000),
+            row("http://b:1", 0, 9, 40, 0.75, 60.0, 0),
+            with_pd(
+                row("http://a:1", 1, 2, 8, 0.4, 25.0, 2000),
+                "decode",
+                None,
+                None,
+                None,
+                Some(5),
+            ),
+        ],
+        ..Default::default()
+    };
+
+    for keep in [false, true] {
+        let rendered = render_with_recorder(|| {
+            handles::force_on_this_thread(Some(keep));
+            let (registry, monitor) = build_monitor();
+            let gw = ready_worker("http://w:1", "m");
+            registry.register(Arc::clone(&gw)).unwrap();
+            polled(&monitor, &gw, full.clone());
+            polled(&monitor, &gw, partial.clone());
+            handles::force_on_this_thread(None);
+        });
+        assert!(
+            gauge_line(&rendered, "smg_engine_gen_throughput", "http://w:1", 0)
+                .is_some_and(|l| l.ends_with(" 100")),
+            "keep={keep}:\n{rendered}"
+        );
+        assert!(
+            gauge_line(&rendered, "smg_engine_token_usage", "http://w:1", 0)
+                .is_some_and(|l| l.ends_with(" 0.5")),
+            "keep={keep}:\n{rendered}"
+        );
+        assert!(
+            gauge_line(&rendered, "smg_engine_kv_capacity_tokens", "http://w:1", 0)
+                .is_some_and(|l| l.ends_with(" -1")),
+            "keep={keep} full -> partial capacity must clear:\n{rendered}"
+        );
+        for pd_metric in [
+            "smg_engine_pd_kv_transfer_latency_ms",
+            "smg_engine_pd_kv_transfer_speed_gb_s",
+            "smg_engine_pd_prefill_queue_reqs",
+            "smg_engine_pd_decode_queue_reqs",
+        ] {
+            assert!(
+                series_with(&rendered, pd_metric, "role=\"prefill\"").ends_with(" -1"),
+                "keep={keep} metric={pd_metric}:\n{rendered}"
+            );
+        }
+        assert!(
+            !rendered.lines().any(|l| l.starts_with("smg_engine_pd_")
+                && l.contains("dp_rank=\"0\"")
+                && (l.contains("role=\"decode\"") || l.contains("role=\"null\""))),
+            "keep={keep} must not create never-exported PD series:\n{rendered}"
+        );
+        assert!(
+            gauge_line(&rendered, "smg_engine_kv_capacity_tokens", "http://w:1", 1)
+                .is_some_and(|l| l.ends_with(" 2000")),
+            "keep={keep}:\n{rendered}"
+        );
+        assert!(
+            gauge_line(
+                &rendered,
+                "smg_engine_pd_decode_queue_reqs",
+                "http://w:1",
+                1
+            )
+            .is_some_and(|l| l.ends_with(" 5")),
+            "keep={keep}:\n{rendered}"
+        );
+    }
+
+    // Partial-only polls followed by an empty clear must never emit rank 0 capacity.
+    let partial_then_empty = render_with_recorder(|| {
+        let (registry, monitor) = build_monitor();
+        let gw = ready_worker("http://w:1", "m");
+        registry.register(Arc::clone(&gw)).unwrap();
+        polled(&monitor, &gw, partial.clone());
+        polled(&monitor, &gw, WorkerLoadResponse::default());
+    });
+    assert!(
+        gauge_line(
+            &partial_then_empty,
+            "smg_engine_kv_capacity_tokens",
+            "http://w:1",
+            0
+        )
+        .is_none(),
+        "partial-only rollup must not emit a phantom capacity sentinel:\n{partial_then_empty}"
+    );
+    assert!(
+        gauge_line(
+            &partial_then_empty,
+            "smg_engine_kv_capacity_tokens",
+            "http://w:1",
+            1
+        )
+        .is_some_and(|l| l.ends_with(" -1")),
+        "{partial_then_empty}"
+    );
+
+    // Multi-model annotated rollup shares aggregation and clears capacity on all models.
+    let multi_rendered = render_with_recorder(|| {
+        let (registry, monitor) = build_monitor();
+        let gw: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w:1")
+                .models(vec![ModelCard::new("a"), ModelCard::new("b")])
+                .build(),
+        );
+        gw.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&gw)).unwrap();
+        polled(&monitor, &gw, full);
+        polled(&monitor, &gw, partial);
+    });
+    for model in ["a", "b"] {
+        assert!(
+            series_with(
+                &multi_rendered,
+                "smg_engine_gen_throughput",
+                &format!("model=\"{model}\"")
+            )
+            .ends_with(" 100"),
+            "model={model}:\n{multi_rendered}"
+        );
+        assert!(
+            series_with(
+                &multi_rendered,
+                "smg_engine_kv_capacity_tokens",
+                &format!("model=\"{model}\"")
+            )
+            .ends_with(" -1"),
+            "model={model}:\n{multi_rendered}"
+        );
+    }
+}
