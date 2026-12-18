@@ -693,7 +693,10 @@ pub(crate) fn multimodal_config_from_tekken(path: &Path) -> Result<MultimodalMod
 
 /// Load multimodal model configuration from `base_dir`: `config.json` with optional preprocessor
 /// configs, or — when `allow_tekken_fallback` is true, `config.json` is absent, and `tekken.json`
-/// is present — a Mistral3/Pixtral configuration derived from `tekken.json`.
+/// is present — a Mistral3/Pixtral configuration derived from `tekken.json`. The derived
+/// configuration takes its image processing from `tekken.json`, as `mistral_common` does: a
+/// processor config without a `config.json` beside it is not a Hugging Face checkpoint and is not
+/// read.
 fn load_multimodal_config_from_dir(
     base_dir: &Path,
     allow_tekken_fallback: bool,

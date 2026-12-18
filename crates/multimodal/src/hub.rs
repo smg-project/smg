@@ -354,8 +354,11 @@ impl HubRepo {
                 .parent()
                 .map(Path::to_path_buf)
                 .ok_or_else(|| anyhow::anyhow!("Invalid HF cache path for model '{source}'")),
-            Ok(Err(tekken_error)) if is_absent(&tekken_error) || is_refused(&tekken_error) => {
+            Ok(Err(tekken_error)) if is_absent(&tekken_error) => {
                 Err(unreadable(source, "config.json", config_error))
+            }
+            Ok(Err(tekken_error)) if is_refused(&tekken_error) => {
+                Err(unreadable(source, "tekken.json", tekken_error))
             }
             Ok(Err(tekken_error)) => {
                 Err(HubFetchError::failed(source, "tekken.json", &tekken_error).into())
@@ -1134,6 +1137,48 @@ mod tests {
                 .join("hub/models--mistralai--tekken-only/refs/main")
                 .exists(),
             "pinned tekken.json fetch must not write refs/main"
+        );
+    }
+
+    /// A Hub repository whose `config.json` returns 404 and whose `tekken.json` is refused (403)
+    /// fails naming `tekken.json`, the file that was denied, not the missing `config.json`.
+    #[tokio::test]
+    async fn a_refused_tekken_json_fallback_names_tekken_json() {
+        let info_body =
+            format!(r#"{{"sha":"{COMMIT}","siblings":[{{"rfilename":"tekken.json"}}]}}"#);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let head = request_head(&mut stream);
+                if head.contains("/api/models/") {
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        info_body.len(),
+                        info_body
+                    );
+                    let _ = stream.write_all(answer.as_bytes());
+                } else if head.contains("/tekken.json ") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    );
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+        let home = tempfile::tempdir().expect("a cache directory");
+        let _env = HubEnv::set(home.path(), &endpoint);
+
+        let error = resolve_within("mistralai/tekken-refused", Duration::from_secs(5))
+            .await
+            .expect_err("a refused tekken.json must fail");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("Failed to download tekken.json"),
+            "the error must name the refused tekken.json: {message}"
         );
     }
 

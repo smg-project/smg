@@ -1176,11 +1176,13 @@ enum PreloadedMultimodal {
 ///   into worker fallback);
 /// - for Hub checkpoints shipping `config.json` (at the root or a nested
 ///   subdirectory), carry the pinned `(revision, subdir)` so lazy `get_or_load`
-///   resolves that exact revision rather than `refs/main`;
+///   resolves that exact revision rather than `refs/main`; a nested
+///   subdirectory at a revision that is not a commit cannot be pinned, so it
+///   fails here and registration tries the workers;
 /// - for `ConfigJson` (a local `config.json`, which takes precedence over any
-///   sibling `tekken.json`) or `None`, record `ConfigJsonOnly` so lazy
-///   `get_or_load` resolves `config.json` only and never derives from a
-///   `tekken.json`.
+///   sibling `tekken.json`, or a Hub root `config.json` at a revision that is
+///   not a commit) or `None`, record `ConfigJsonOnly` so lazy `get_or_load`
+///   resolves `config.json` only and never derives from a `tekken.json`.
 async fn load_from_source_with_multimodal(
     source: &str,
     chat_template: Option<&str>,
