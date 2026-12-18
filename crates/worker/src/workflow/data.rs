@@ -153,7 +153,7 @@ pub struct WorkerRegistrationWorkflowData<H: WorkflowHost> {
     /// by the connection detection.
     #[serde(default)]
     pub http2: Option<bool>,
-    /// The worker-directed client for `http2` (transient; see [`Self::http_client`]).
+    /// The worker-directed client for `http2` (transient; see [`Self::http_target_with_guard`]).
     #[serde(skip, default)]
     pub http_client_handle: Option<Arc<reqwest::Client>>,
     /// Transient HTTP dial base URL (e.g. `https://<sni>:<port>` for a Pod-IP-pinned TLS

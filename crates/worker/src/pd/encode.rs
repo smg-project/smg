@@ -218,9 +218,9 @@ mod tests {
         }
     }
 
-    /// Workers the pair rule takes state one text; other types, a capability naming another side
-    /// and one taken on no side state none. A changed word or a letter moved between words changes
-    /// the text.
+    /// Workers the pair rule takes state one text; other types, a capability naming another side,
+    /// and one taken on no side state none. A changed word, or a letter moved between words,
+    /// changes the text.
     #[test]
     fn an_encoder_and_a_prefill_state_one_contract_where_the_rule_takes_them() {
         let text = "10:revision-a;11:processor-a;7:float16;12:embeddings-a;";
