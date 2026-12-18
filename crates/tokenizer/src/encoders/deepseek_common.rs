@@ -179,8 +179,8 @@ pub(super) fn find_last_user_index(messages: &[Value]) -> Option<usize> {
 /// Returns `true` when `index >= last_user_idx` in the Python sense, treating
 /// the "no user message" case (-1) as: every non-negative index satisfies it.
 ///
-/// Used by [`drop_thinking_messages`] here and by every DeepSeek renderer's
-/// `render_message` (V3.2, V4 and V4.1).
+/// Used by [`drop_thinking_messages`] here and by the V3.2, V4, and V4.1
+/// renderers.
 pub(super) fn at_or_after_last_user(index: usize, last_user_idx: Option<usize>) -> bool {
     match last_user_idx {
         Some(idx) => index >= idx,

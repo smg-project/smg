@@ -198,10 +198,12 @@ fn equals_last_user(index: usize, last_user_idx: Option<usize>) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// render_message — direct port of the Python function with the same name:
+// render_message — direct port of the Python function for non-tool roles:
 // the message read into its parts (the family's `Turn`), one function per
-// role for the arms of its `match role`. The last user turn, which the Python
-// finds again for every message, comes from the caller: one scan a render.
+// role for the arms of its `match role` (`"tool"` runs are handled in
+// `render_messages` and `render_tool_run`). The last user turn, which the
+// Python finds again for every message, comes from the caller: one scan a
+// render.
 // ---------------------------------------------------------------------------
 
 fn render_message(
@@ -283,61 +285,28 @@ struct ToolResultPosition {
     count: usize,
 }
 
-/// Walks back over the consecutive tool messages before `index` to the
-/// assistant turn that made the calls (the same logic as the Python) and
-/// places the message among that turn's calls; a block with no assistant
-/// turn before it, or with more results than calls, is refused.
-fn tool_result_position(
-    index: usize,
-    messages: &[Value],
-) -> Result<ToolResultPosition, DsEncodingError> {
-    let mut prev_assistant_idx: isize = index as isize - 1;
-    while prev_assistant_idx >= 0
-        && messages[prev_assistant_idx as usize]
-            .get("role")
-            .and_then(|v| v.as_str())
-            == Some("tool")
-    {
-        prev_assistant_idx -= 1;
-    }
-
-    let assistant_role = if prev_assistant_idx >= 0 {
-        messages[prev_assistant_idx as usize]
-            .get("role")
-            .and_then(|v| v.as_str())
-    } else {
-        None
+/// Returns the preceding assistant turn's tool-call count for a tool run
+/// starting at `run_start`. Refuses a leading tool message or a zero-call
+/// assistant with [`DsEncodingError::NoToolCalls`], and a non-assistant
+/// predecessor with [`DsEncodingError::InvalidToolMessages`].
+fn tool_run_call_count(run_start: usize, messages: &[Value]) -> Result<usize, DsEncodingError> {
+    let Some(prev) = run_start.checked_sub(1).and_then(|i| messages.get(i)) else {
+        return Err(DsEncodingError::NoToolCalls);
     };
-
-    let valid_anchor =
-        index == 0 || (prev_assistant_idx >= 0 && assistant_role == Some("assistant"));
-    if !valid_anchor {
-        let anchor_idx = prev_assistant_idx.max(0) as usize;
+    if text(prev, "role") != "assistant" {
         return Err(DsEncodingError::InvalidToolMessages {
-            index,
-            context: messages[anchor_idx].to_string(),
+            index: run_start,
+            context: prev.to_string(),
         });
     }
-
-    let assistant_tool_calls = if prev_assistant_idx >= 0 {
-        messages[prev_assistant_idx as usize]
-            .get("tool_calls")
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0)
-    } else {
-        0
-    };
-
-    let tool_call_order = (index as isize - prev_assistant_idx) as usize;
-    if assistant_tool_calls == 0 || assistant_tool_calls < tool_call_order {
+    let count = prev
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if count == 0 {
         return Err(DsEncodingError::NoToolCalls);
     }
-
-    Ok(ToolResultPosition {
-        order: tool_call_order,
-        count: assistant_tool_calls,
-    })
+    Ok(count)
 }
 
 fn tool_call_id(tc: &Value) -> &str {
@@ -650,8 +619,8 @@ pub(crate) fn render_messages(
                     .take_while(|m| text(m, "role") == "tool")
                     .count();
             let run_len = run_end - idx;
-            let first = tool_result_position(idx, full_messages).map_err(remap_err)?;
-            if run_len > first.count {
+            let call_count = tool_run_call_count(idx, full_messages).map_err(remap_err)?;
+            if run_len > call_count {
                 return Err(DsEncodingError::NoToolCalls);
             }
             // The last result of a block opens the thinking from the last user
@@ -665,7 +634,7 @@ pub(crate) fn render_messages(
                         prompt,
                         order.into_iter(),
                         full_messages,
-                        first.count,
+                        call_count,
                         opens_thinking,
                     );
                 }
@@ -682,7 +651,7 @@ pub(crate) fn render_messages(
                         prompt,
                         idx..run_end,
                         full_messages,
-                        first.count,
+                        call_count,
                         opens_thinking,
                     );
                 }
@@ -1914,5 +1883,12 @@ mod tests {
             ),
             "{msg}"
         );
+    }
+
+    #[test]
+    fn leading_tool_message_returns_no_tool_calls() {
+        let msgs = [tool_result(Some("a"), "ra")];
+        let err = encode_messages(&msgs, ThinkingMode::Chat, &EncodeParams::default()).unwrap_err();
+        assert!(matches!(err, DsEncodingError::NoToolCalls), "{err}");
     }
 }
