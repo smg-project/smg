@@ -900,7 +900,7 @@ fn count_key_source(read: KeyRead) {
 /// road is built as it stands with no controller in the code.
 ///
 /// Laid by force into the engine's arm over a snapshot, its one caller
-/// ([`single_of_by_engine`]), as is its closure, from a block so that it
+/// ([`single_over_by_engine`]), as is its closure, from a block so that it
 /// bears the attribute: no call between the route's statement and the engine.
 #[inline(always)]
 #[expect(
@@ -1130,37 +1130,21 @@ fn placed_of<const COUNTED: bool>(
     count_key_read(placement.key_read()[0]);
     let named = || row_name(policies, None, placement.profile);
     engine_row(seen, named, Some(&placement.worker));
-    // The count of a placement made in its controller's stead goes with the
-    // answer, and is made where the request is sent.
-    let owed = placement.without_controller();
-    // A placement is moved whole only where the engine is owed the request's
-    // events and keeps its side: of every other the worker is taken in place.
-    if !placement.owes_events() {
-        return match answer {
-            Ok(Placement {
-                worker,
-                routing_key,
-                ..
-            }) => Ok(Placed::by_engine(worker, None, routing_key).counting(owed)),
-            // Answered above, with its report: this arm only completes the match.
-            Err(unplaced) => Err(SingleMiss::of(&unplaced)),
-        };
-    }
-    // What the route keeps of an owed placement is read where the answer
-    // stands, and the side's box is allocated ahead of the placement's move:
-    // moved first, the placement stood across the allocation, and a release
-    // build copied it once more. The side is then written into the box:
-    // boxed behind its making, it was copied once more on the stack.
-    let (worker, key) = (Arc::clone(&placement.worker), placement.routing_key);
-    let boxed = Box::new_uninit();
     match answer {
-        Ok(placement) => {
-            let side = Box::write(boxed, placement.kept().sides().0);
-            Ok(Placed::by_engine(worker, Some(side), key).counting(owed))
-        }
-        // Answered above too.
+        Ok(placement) => Placed::try_from(placement).map_err(unexpected_pair),
+        // Answered above, with its report: this arm only completes the match.
         Err(unplaced) => Err(SingleMiss::of(&unplaced)),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn unexpected_pair(placement: Placement<'_>) -> SingleMiss {
+    debug_assert!(
+        placement.decode.is_none(),
+        "single placement answered with a decode worker"
+    );
+    SingleMiss::unnamed(Unnamed::Refused)
 }
 
 /// Writes on a response's `headers` the session id the request of `placed`
@@ -1227,7 +1211,7 @@ fn single_by_engine<const COUNTED: bool>(
     stated: impl FnOnce() -> Stated,
 ) -> Result<Placed, SingleMiss> {
     let snapshot = registry.get_routing_snapshot(model_id);
-    single_of_by_engine::<COUNTED>(
+    single_over_by_engine::<COUNTED>(
         engine, policies, model_id, &snapshot, pool, wire, inputs, stated, Unasked,
     )
 }
@@ -1251,6 +1235,29 @@ fn single_by_engine<const COUNTED: bool>(
     reason = "the placement's own arguments, the engine it asks and what the request states for it"
 )]
 fn single_of_by_engine<'k, const COUNTED: bool>(
+    engine: &'static InProcess,
+    policies: &PolicyRegistry,
+    model_id: &str,
+    snapshot: &ModelWorkerSnapshot,
+    pool: RoutingPool,
+    wire: Option<WireConstraint>,
+    inputs: PlacementInputs<'_>,
+    stated: impl FnOnce() -> Stated,
+    answer: impl Into<Option<AskedSingle<'k>>>,
+) -> Result<Placed, SingleMiss> {
+    single_over_by_engine::<COUNTED>(
+        engine, policies, model_id, snapshot, pool, wire, inputs, stated, answer,
+    )
+}
+
+/// Inlined into both fronts: `single_by_engine`'s out-of-line call to `single_of_by_engine`
+/// cost 40 instructions a decision (Callgrind).
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the placement's own arguments, the engine it asks and what the request states for it"
+)]
+fn single_over_by_engine<'k, const COUNTED: bool>(
     engine: &'static InProcess,
     policies: &PolicyRegistry,
     model_id: &str,

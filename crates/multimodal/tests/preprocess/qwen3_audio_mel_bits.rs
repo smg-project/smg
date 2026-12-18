@@ -1,45 +1,28 @@
 //! Bit-level identity gate for the Qwen3 audio log-mel frontend.
 //!
-//! [`super::audio_mel_parity`] checks the frontend against
-//! `transformers.WhisperFeatureExtractor` on a **1e-3 tolerance**, because a
-//! pure-Rust `rustfft` and resampler cannot be bitwise equal to torch. Observed
-//! diffs there are 2e-5 to 5e-5, so that test carries 20-50x of slack: it is the
-//! right oracle for "have we drifted from the reference" and the wrong one for
-//! "is this byte-for-byte what the previous commit produced".
+//! [`super::audio_mel_parity`] checks the frontend against `transformers.WhisperFeatureExtractor`
+//! on a **1e-3 tolerance**, because `rustfft` and the resampler cannot be bitwise equal to torch
+//! (observed diffs: 2e-5 to 5e-5). It catches drift from the reference, not a bit-level change.
 //!
-//! This file is the second oracle. It pins an FNV-1a fingerprint of the raw
-//! `f32` bits of `encoder_input` for a fixed, adversarial corpus, so a change
-//! that is meant to be bit-identical is proven bit-identical rather than merely
-//! close. A refactor that alters the last mantissa bit fails here and passes
-//! there, which is the point.
+//! This file pins an FNV-1a fingerprint of the raw `f32` bits of `encoder_input` for a fixed,
+//! adversarial corpus; the fingerprints were taken from the unmodified frontend, so no later
+//! change was fitted to them. A last-bit change fails here and passes there.
 //!
-//! **The float digest is compared on `x86_64` only.** It is FNV-1a over raw `f32`
-//! bits, and `rustfft` makes no promise that the last mantissa bit is the same on
-//! every architecture, so the recorded value describes the machine that recorded it
-//! as well as this crate. The integer assertions -- `shape` and
-//! `feature_token_counts` -- run everywhere, because those drive prompt length and
-//! tensor slicing and an off-by-one in either is a wrong answer rather than a drift.
+//! **The float digest is compared on `x86_64` only:** `rustfft` makes no promise that the last
+//! mantissa bit is the same on every architecture. `shape` and `feature_token_counts` run
+//! everywhere: an off-by-one in either is a wrong answer, not a drift.
 //!
-//! The portable form of the bit-identity claim is not here: it is in
-//! `audio::processors::qwen3_audio::tests`
-//! (`the_batched_frontend_equals_the_frame_by_frame_computation_bit_for_bit`), where
-//! the batched frontend is compared against the frame-by-frame computation in the same
-//! process. That is what actually proves a change altered nothing, on whatever target
-//! runs it. This file adds a second, stricter signal on one architecture -- it is not
-//! the load-bearing gate.
-//!
-//! The fingerprints were generated from the unmodified frontend, so they cannot
-//! have been fitted to a later change. To regenerate after a deliberate
-//! numerical change:
+//! The portable gate is `audio::processors::qwen3_audio::tests`
+//! (`the_batched_frontend_equals_the_frame_by_frame_computation_bit_for_bit`); this file is a
+//! second, stricter signal on one architecture. To regenerate after a deliberate change:
 //!
 //! ```text
 //! SMG_WRITE_QWEN3_MEL_BITS=1 cargo test -p llm-multimodal --test preprocess_tests \
 //!     qwen3_audio_mel_bits -- --nocapture
 //! ```
 //!
-//! and replace `tests/fixtures/golden/qwen3_audio_mel_bits.json` with the
-//! printed document. Regenerating is a deliberate act: it asserts that the
-//! numbers were *supposed* to move.
+//! and replace `tests/fixtures/golden/qwen3_audio_mel_bits.json` with the printed document.
+//! Regenerating asserts that the numbers were *supposed* to move.
 
 #![allow(clippy::expect_used, clippy::panic)]
 #![expect(
@@ -81,11 +64,10 @@ struct Signal {
     samples: Vec<f32>,
 }
 
-/// The corpus, chosen to exercise the paths a numerical change is most likely
-/// to disturb: a smooth tone, broadband noise, an isolated impulse, amplitudes
-/// at both ends of the `f32` range, a signal that is silent until its tail, and
-/// alternating samples at Nyquist. Plus three length edges: shorter than one
-/// FFT window, exactly one hop, and a clip whose length is not a hop multiple.
+/// The corpus, chosen for the paths a numerical change is most likely to disturb: a tone, noise,
+/// an impulse, amplitudes at both ends of the `f32` range, a signal silent until its tail,
+/// alternating samples at Nyquist, and three length edges (below one FFT window, one hop,
+/// not a hop multiple).
 fn corpus() -> Vec<Signal> {
     const N: usize = 48_000;
     // xorshift32 with a fixed constant: reproducible on every platform.
@@ -176,8 +158,7 @@ fn corpus() -> Vec<Signal> {
             rate: 16_000,
             samples: (0..1_237).map(|i| (i as f32 * 0.02).sin() * 0.6).collect(),
         },
-        // Resample paths: these also gate `bandlimited_resample`, since a change
-        // there moves the mel bits downstream of it.
+        // Resample paths: also gate `bandlimited_resample`, whose change moves the mel bits.
         Signal {
             name: "resample_44100",
             rate: 44_100,
@@ -200,8 +181,7 @@ fn corpus() -> Vec<Signal> {
     ]
 }
 
-/// The processor's output for one signal, through the public batched entry
-/// point production uses.
+/// The processor's output for one signal, through the public batched entry point production uses.
 fn fingerprint(signal: &Signal) -> (Vec<usize>, Vec<usize>, String) {
     let clip = Arc::new(AudioClip::new(
         bytes::Bytes::new(),
@@ -287,25 +267,8 @@ fn qwen3_audio_log_mel_is_bit_identical_to_the_recorded_fingerprints() {
             "{}: feature_token_counts",
             case.name
         );
-        // Compared on x86_64 only, and the asymmetry is deliberate.
-        //
-        // This digest is FNV-1a over raw `f32` bits. `rustfft` does not promise the
-        // same last mantissa bit on every architecture, so a recorded digest is a
-        // property of the machine that recorded it as much as of this crate --
-        // checking it on aarch64 tests the host, not the code.
-        //
-        // What survives on every target is above: `shape` and `feature_token_counts`
-        // are integers, they drive prompt length and tensor slicing, an off-by-one in
-        // either is a wrong answer rather than a drift, and they are asserted
-        // unconditionally.
-        //
-        // The portable form of the bit-identity claim lives in
-        // `audio::processors::qwen3_audio::tests`, where the batched frontend is
-        // compared against the frame-by-frame computation in the *same process*. That
-        // proves "this change altered nothing" on whatever target runs it, which is
-        // the property this fixture was added to defend.
-        //
-        // `cfg!` rather than `#[cfg]` so the comparison still type-checks everywhere.
+        // x86_64 only, as the module docs say. `cfg!` rather than `#[cfg]` so the comparison
+        // still type-checks everywhere.
         if cfg!(target_arch = "x86_64") {
             assert_eq!(
                 digest, case.fnv1a_f32,

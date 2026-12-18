@@ -405,13 +405,7 @@ impl Sequence {
     #[inline(never)]
     fn finish_other(&mut self) -> Result<String> {
         if let DecoderSlot::Other(ColdByteFallback(Some(stream))) = &mut self.incremental {
-            let mut text = String::new();
-            if self.total_tokens > self.token_ids.len() {
-                stream.finish_into(&mut text)?;
-            } else {
-                stream.reset();
-            }
-            return Ok(text);
+            return stream.finish();
         }
         let (ids, prefix, index) = (
             &mut self.token_ids,
