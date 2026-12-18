@@ -529,15 +529,15 @@ impl LeastLoadPolicy {
         expected_wait: bool,
     ) -> Candidate {
         let url = worker.url();
-        let report = snapshot.and_then(|snapshot| snapshot.report(url));
-        let sampled_at = report.map(|(_, sampled_at)| sampled_at);
+        let report = snapshot.and_then(|snapshot| snapshot.report_for_worker(worker));
+        let sampled_at = report.map(|(_, sampled_at, _)| sampled_at);
         let (since_poll_tokens, since_poll_requests, release) = read_credit(url, sampled_at);
         Candidate {
             idx,
             // A report without a reading gives no facts and keeps its sample
             // instant: the dispatches made at or before it are the engine's
             // by then, whatever the report says of its pressure.
-            report: report.and_then(|(load, sampled_at)| {
+            report: report.and_then(|(load, sampled_at, _)| {
                 self.report_facts(worker, load, expected_wait, sampled_at)
             }),
             since_poll_tokens,
@@ -1875,6 +1875,29 @@ mod tests {
         ]));
         assert_eq!(policy.load_state_for_test(workers[0].url()), (true, 0, 0));
         assert_eq!(policy.select_worker(&workers, &info), Some(1));
+    }
+
+    #[test]
+    fn idle_legacy_peer_keeps_the_floor_between_reports() {
+        let policy = LeastLoadPolicy::new();
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+        let workers =
+            ["http://long:1", "http://idle:2"].map(|url| worker_of(url, WorkerType::Decode));
+        let mut idle = decode_poll(0, 0.0, true);
+        idle.loads[0].active_token_usage = None;
+        idle.loads[0].token_usage = 0.0;
+        feed.publish(&HashMap::from([
+            (workers[0].url().to_owned(), decode_poll(3, 0.65, true)),
+            (workers[1].url().to_owned(), idle),
+        ]));
+        let prompt = vec![1; 8192];
+        let info = SelectWorkerInfo {
+            tokens: Some(&prompt),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            assert_eq!(policy.select_worker(&workers, &info), Some(1));
+        }
     }
 
     /// Only comparable decode polls can raise the count estimate. A peer

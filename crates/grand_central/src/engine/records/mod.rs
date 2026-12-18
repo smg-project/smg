@@ -50,7 +50,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
-    load::state::LoadSnapshot,
+    load::state::{DecodeKv, LoadSnapshot},
     runtime::{published_word, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
@@ -519,7 +519,7 @@ impl<'a> Live<'a> {
     fn report_and_age(&self, worker: &dyn Worker, row: &mut Candidate) -> bool {
         let reported = self
             .loads
-            .is_some_and(|loads| report_into(worker, loads, self.clock, row));
+            .is_some_and(|loads| report_into(worker, loads, self.clock, row, None));
         self.stamp(row);
         reported
     }
@@ -712,14 +712,18 @@ fn report_into(
     loads: &LoadSnapshot,
     clock: &DecisionClock,
     row: &mut Candidate,
+    index: Option<&mut DecodeKv>,
 ) -> bool {
-    let Some((report, sampled_at)) = loads.report_or_kept(worker.url()) else {
+    let sample = match index {
+        Some(index) if row.role == Role::Decode => {
+            loads.index_decode_report(worker, row.position as usize, index)
+        }
+        _ => loads.report_or_kept(worker.url()),
+    };
+    let Some((report, sampled_at)) = sample else {
         return false;
     };
     let (load, sampled_at_micros) = stated_report(report, sampled_at, row.role, clock);
-    if row.role == Role::Decode {
-        row.decode_kv_tokens = report.decode_active_kv_tokens(&worker.metadata().spec);
-    }
     row.load = Some(load);
     row.load_sampled_at_micros = sampled_at_micros;
     true
@@ -834,6 +838,7 @@ struct Reported {
     /// snapshot holds one, its report with the sample's instant on the
     /// engine's clock. No report age and no value a worker object says.
     rows: Box<[Candidate]>,
+    decode_kv: DecodeKv,
     /// Whether every worker carries a report ([`PoolFacts::reported`]).
     all: bool,
     /// The list's signal cells from the snapshot's reports
@@ -879,6 +884,28 @@ struct Cut {
 /// decision through the calling thread's own protection, with no lock and
 /// no write another thread reads.
 type Held = Guard<Option<Arc<Reported>>>;
+
+pub(crate) struct DecodeReports(Held);
+
+impl DecodeReports {
+    pub(crate) fn rows(&self) -> &[Option<Arc<u32>>] {
+        self.0.as_deref().map_or(&[], |r| r.decode_kv.rows())
+    }
+}
+
+impl PoolRecords {
+    /// Borrow only the index of this decision's snapshot. During a concurrent
+    /// conversion, fall back to the count estimate without waiting or scanning.
+    pub(crate) fn decode_reports(
+        &self,
+        loads: Option<&Arc<LoadSnapshot>>,
+    ) -> Option<DecodeReports> {
+        let loads = loads?;
+        let held = self.reported.load();
+        held.as_deref().filter(|r| r.is_of(loads))?;
+        Some(DecodeReports(held))
+    }
+}
 
 /// One list of a gateway's worker objects as the engine reads it: what is
 /// built once a membership, and the list's reports as one load snapshot
@@ -2121,13 +2148,20 @@ impl PoolRecords {
             return None;
         }
         let mut all = true;
+        let mut decode_kv = DecodeKv::default();
         let rows = self
             .fixed
             .iter()
             .zip(workers)
             .map(|(fixed, worker)| {
                 let mut row = *fixed;
-                all &= report_into(worker.as_ref(), loads, live.clock, &mut row);
+                all &= report_into(
+                    worker.as_ref(),
+                    loads,
+                    live.clock,
+                    &mut row,
+                    Some(&mut decode_kv),
+                );
                 row
             })
             .collect();
@@ -2141,6 +2175,7 @@ impl PoolRecords {
             snapshot: Arc::downgrade(loads),
             since_micros: live.now_micros,
             rows,
+            decode_kv,
             all,
             cells,
             serial: serial(),

@@ -158,7 +158,6 @@ pub fn candidate() -> &'static [&'static str] {
             in_flight,
             load,
             load_sampled_at_micros,
-            decode_kv_tokens,
             session_hit,
             session_in_flight,
             pair_class,
@@ -229,6 +228,7 @@ pub fn request_facts() -> &'static [&'static str] {
             ring_positions,
             decode_ring_positions,
             held_blocks,
+            decode_kv,
         }
     )
 }

@@ -83,7 +83,6 @@ wit! {
     DecodeVerdict => "host-only",
     DecodePlacing => "host-only",
     ModelFingerprint => "host-only",
-    Option<u32> => "host-only",
     // Host-only: a guest reads the request's affinity column as five fields
     // of each candidate.
     &[AffinityFacts] => "host-only",
@@ -93,6 +92,7 @@ wit! {
     // Host-only: the signal cells stand beside the rows of the host that
     // decides, and no contract carries them yet.
     Option<&crate::load::SignalCells> => "host-only",
+    &[Option<std::sync::Arc<u32>>] => "host-only",
     // Host-only: the word a host keeps beside its own list of workers
     // counts that list's turns, and a guest is shown rows.
     Option<&AtomicU64> => "host-only",
@@ -203,7 +203,7 @@ pub(crate) fn all() -> Vec<Probe> {
                 position, id, role, dp_rank, dp_size, health, wire_modes, engine_kind, connector,
                 in_flight, load, load_sampled_at_micros, session_hit, session_in_flight,
                 pair_class, has_capacity, has_room, zone, labels, ec_compatible, vision,
-                host_local, active_sessions, key, engine, decode_kv_tokens,
+                host_local, active_sessions, key, engine,
             } = &candidate,
             AffinityFacts {
                 overlap_blocks, predicted_blocks, admitted_age_ms, indexed_growth, indexed_blocks,
@@ -213,7 +213,7 @@ pub(crate) fn all() -> Vec<Probe> {
                 load, overlap_blocks, predicted_blocks, session_hit, session_in_flight,
                 pair_class, has_capacity, has_room, admitted_age_ms, indexed_growth, zone,
                 labels, ec_compatible, vision, host_local, active_sessions, key, indexed_blocks,
-            ] host [position, load_sampled_at_micros, engine, decode_kv_tokens]),
+            ] host [position, load_sampled_at_micros, engine]),
         probe!("media", before [], MediaCounts { images, audio, video, bytes } host [], &media),
         probe!("request", before [], RequestFacts {
             model, namespace_seed, tenant, priority, streaming, max_output_tokens,
@@ -221,12 +221,12 @@ pub(crate) fn all() -> Vec<Probe> {
             budget_micros, headers, media, seed, block_size, prompt_chars, prompt_bytes, now_micros,
             session_counted, affinity, named,
             model_fingerprint, signal_cells, client_key, ring, ring_positions,
-            decode_ring_positions, session_key_from_rid, held_blocks,
+            decode_ring_positions, session_key_from_rid, held_blocks, decode_kv,
         } host [
             prompt_chars, prompt_bytes, now_micros,
             session_counted,
             affinity, named, model_fingerprint, signal_cells, client_key, ring, ring_positions,
-            decode_ring_positions, session_key_from_rid, held_blocks
+            decode_ring_positions, session_key_from_rid, held_blocks, decode_kv
         ],
         &request),
         probe!("zone-capacity", before [], ZoneCapacity { zone, healthy, total } host [], &zone),

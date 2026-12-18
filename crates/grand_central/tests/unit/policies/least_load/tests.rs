@@ -125,50 +125,62 @@ fn decode_prices_active_kv_after_credit_release() {
     let clock = DecisionClock::new();
     let workers = ["http://a:1", "http://b:2", "http://c:3"]
         .map(|url| worker_with_model_aliases(url, "model", &[], WorkerType::Decode));
-    let records = PoolRecords::new(&workers, &spec, &clock);
     let at = Instant::now() + Duration::from_millis(2);
-    let reports = [(3, 0.65, 128_000), (8, 0.03, 128_000), (10, 0.1, 0)];
-    let loads = LoadSnapshot::from_loads_for_test(
-        workers
-            .iter()
-            .zip(reports)
-            .map(|(w, (running, active, capacity))| {
-                let mut load = one_rank_load(0, 0.9, 0.0);
-                load.sampled_at = Some(at);
-                load.loads[0].num_running_reqs = running;
-                load.loads[0].active_token_usage = Some(active);
-                load.loads[0].max_total_num_tokens = capacity;
-                (w.url().to_owned(), load)
-            })
-            .collect(),
-    );
-    let live = Live::at(spec.engine(), &clock, at, Some(&loads), None);
-    let mut rows = Vec::new();
-    let (pool, _) = records.write(&workers, &live, &mut rows);
-    send_to(&ll, &pool[0], 1_000, 84_000);
-    assert_eq!(ll.held(pool[0].id), 1);
-    let mut scores = [0.0; 2];
-    let facts = RequestFacts::default();
-    ll.score(&facts, pool, &kept(2), &mut scores);
-    assert_eq!(ll.held(pool[0].id), 0);
-    assert_eq!(scores, [0.0, 1.0]);
-
-    // A kept ratio-only peer disables the floor even outside the front.
-    ll.score_front(&facts, pool, &kept(3), &kept(2), &mut scores);
-    assert_eq!(scores, [1.0, 0.0]);
-    pool[2].load = None;
-    let mut all = [0.0; 3];
-    ll.score(&facts, pool, &kept(3), &mut all);
-    assert_eq!(
-        all,
-        [0.0, 1.0, 1.0],
-        "a missing peer takes the best baseline"
-    );
-    for role in [Role::Single, Role::Prefill] {
-        pool[0].role = role;
-        pool[1].role = role;
+    for (third, expected) in [(None, [0.0, 1.0]), (Some(0), [1.0, 0.0])] {
+        let records = PoolRecords::new(&workers, &spec, &clock);
+        let reports = [
+            (3, 0.65, Some(128_000)),
+            (8, 0.03, Some(128_000)),
+            (10, 0.1, third),
+        ];
+        let loads = LoadSnapshot::from_loads_with_sources_for_test(
+            workers
+                .iter()
+                .zip(reports)
+                .filter_map(|(w, (running, active, capacity))| {
+                    let mut load = one_rank_load(0, 0.9, 0.0);
+                    load.sampled_at = Some(at);
+                    load.loads[0].num_running_reqs = running;
+                    load.loads[0].active_token_usage = Some(active);
+                    load.loads[0].max_total_num_tokens = capacity?;
+                    Some((w.url().to_owned(), load))
+                })
+                .collect(),
+            |url| workers.iter().find(|w| w.url() == url).cloned(),
+        );
+        let live = Live::at(spec.engine(), &clock, at, Some(&loads), None);
+        let mut rows = Vec::new();
+        let (pool, _) = records.write(&workers, &live, &mut rows);
+        let reports = records.decode_reports(Some(&loads)).unwrap();
+        let facts = RequestFacts {
+            decode_kv: reports.rows(),
+            ..Default::default()
+        };
+        send_to(&ll, &pool[0], 1_000, 84_000);
+        assert_eq!(ll.held(pool[0].id), 1);
+        let mut scores = [0.0; 2];
         ll.score(&facts, pool, &kept(2), &mut scores);
-        assert_eq!(scores, [1.0, 0.0], "{role:?} keeps the count estimate");
+        assert_eq!(ll.held(pool[0].id), 0);
+        assert_eq!(scores, expected);
+
+        // A ratio-only peer disables the floor even outside the front.
+        ll.score_front(&facts, pool, &kept(3), &kept(2), &mut scores);
+        assert_eq!(scores, expected);
+        if third.is_none() {
+            let mut all = [0.0; 3];
+            ll.score(&facts, pool, &kept(3), &mut all);
+            assert_eq!(
+                all,
+                [0.0, 1.0, 1.0],
+                "a missing peer takes the best baseline"
+            );
+        }
+        for role in [Role::Single, Role::Prefill] {
+            pool[0].role = role;
+            pool[1].role = role;
+            ll.score(&facts, pool, &kept(2), &mut scores);
+            assert_eq!(scores, [1.0, 0.0], "{role:?} keeps the count estimate");
+        }
     }
 }
 
@@ -1688,6 +1700,11 @@ fn pair_fast_path_matches_general_scoring_across_roles_and_reports() {
                 row
             };
             let pool = [make_row(0), make_row(1)];
+            let kv = [Some(Arc::new(0)), Some(Arc::new(80_000))];
+            let req_facts = RequestFacts {
+                decode_kv: if case % 2 == 0 { &kv } else { &[] },
+                ..req_facts
+            };
             for row in &pool {
                 for _ in 0..draw(4) {
                     let ts = 6_000 + draw(20_000);

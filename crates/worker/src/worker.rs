@@ -2378,6 +2378,13 @@ impl WorkerLoadResponse {
     /// Active KV comparable at a single decode worker's configured drain rate.
     /// Grouped and pinned ranks may share capacity. TokenSpeed measures allocator
     /// blocks whose token equivalents depend on packing and state reservations.
+    ///
+    /// Returns `None` for those workers, unverified or incomplete reports,
+    /// excluded ranks, negative running counts, missing capacity and ratios
+    /// outside [0, 1] or non-finite. Native HTTP polls lack verified coverage
+    /// and metrics scrapes lack capacity. A push needs verified rank coverage.
+    /// Legacy usage must agree with running work. Both zero means `Some(0)`.
+    /// Explicit active usage can measure zero or a transfer before decode.
     pub fn decode_active_kv_tokens(&self, spec: &WorkerSpec) -> Option<u32> {
         let [rank] = self.loads.as_slice() else {
             return None;
@@ -2390,14 +2397,16 @@ impl WorkerLoadResponse {
         {
             return None;
         }
-        // An omitted legacy ratio deserializes to zero. Only an explicit
-        // active zero distinguishes a measured zero from that missing value.
+        // Active usage includes transfers before decode starts. Legacy usage
+        // can include reclaimable cache when idle or default to zero when
+        // omitted, so require it to agree with the running count.
         let ratio = rank.active_token_usage.unwrap_or(rank.token_usage);
-        if !(0.0..=1.0).contains(&ratio) || (rank.active_token_usage.is_none() && ratio == 0.0) {
+        if !(0.0..=1.0).contains(&ratio)
+            || (rank.active_token_usage.is_none() && (ratio == 0.0) != (rank.num_running_reqs == 0))
+        {
             return None;
         }
-        let tokens = u32::try_from(self.total_active_kv_tokens()?).ok()?;
-        Some(if rank.num_running_reqs > 0 { tokens } else { 0 })
+        u32::try_from(self.total_active_kv_tokens()?).ok()
     }
 
     /// Whether this response carries real absolute per-rank token counts
@@ -3471,7 +3480,13 @@ mod active_kv_and_rank_coverage_tests {
             loads: vec![rank(0, 100_000, 75_000, 0.75, Some(0.25))],
             ..Default::default()
         };
+        assert_eq!(load.decode_active_kv_tokens(&spec), Some(25_000));
+        load.loads[0].active_token_usage = None;
+        assert_eq!(load.decode_active_kv_tokens(&spec), None);
+        load.loads[0].token_usage = 0.0;
         assert_eq!(load.decode_active_kv_tokens(&spec), Some(0));
+        load.loads[0].token_usage = 0.75;
+        load.loads[0].active_token_usage = Some(0.25);
         load.loads[0].num_running_reqs = 3;
         assert_eq!(load.decode_active_kv_tokens(&spec), Some(25_000));
         load.loads[0].active_token_usage = Some(0.0);

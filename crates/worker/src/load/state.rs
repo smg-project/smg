@@ -55,7 +55,9 @@ use crate::{
     identity::basic::Worker,
     registry::{Generation, WorkerRegistry},
     value_bounds::MAX_RANKS,
-    worker::{LoadReportSource, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus},
+    worker::{
+        LoadReportSource, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus, WorkerType,
+    },
 };
 
 /// Subscription handle to the published load snapshots. `borrow().clone()`
@@ -113,6 +115,8 @@ pub(super) struct Reading {
     local_at_sample: Option<usize>,
     state: SampleState,
     busy: bool,
+    // Pool views share this publication even when their worker orders differ.
+    decode_kv: Option<Arc<u32>>,
 }
 
 impl Reading {
@@ -128,6 +132,16 @@ impl Reading {
             local_at_sample: None,
             state,
             busy,
+            decode_kv: None,
+        }
+    }
+
+    fn measure_decode(&mut self, worker: &dyn Worker) {
+        if worker.worker_type() == &WorkerType::Decode {
+            self.decode_kv = self
+                .load
+                .decode_active_kv_tokens(&worker.metadata().spec)
+                .map(Arc::new);
         }
     }
 
@@ -255,6 +269,26 @@ pub struct LoadSample<'a> {
     pub starting: bool,
 }
 
+/// References to one snapshot's decode measurements in a pool's order.
+/// Built alongside the pool's report rows, never by a second walk. A report
+/// with no comparable measurement disables the floor for the entire pool,
+/// including decisions over a subset. A missing report has no running cost.
+#[derive(Debug, Default)]
+pub struct DecodeKv {
+    rows: Vec<Option<Arc<u32>>>,
+    incomplete: bool,
+}
+
+impl DecodeKv {
+    pub fn rows(&self) -> &[Option<Arc<u32>>] {
+        if self.incomplete {
+            &[]
+        } else {
+            &self.rows
+        }
+    }
+}
+
 /// An immutable point-in-time view of every published worker load.
 #[derive(Clone, Default)]
 pub struct LoadSnapshot {
@@ -314,6 +348,31 @@ impl LoadSnapshot {
         sample
             .scored()
             .then_some((sample.load.as_ref(), sample.sampled_at))
+    }
+
+    /// Like [`Self::report_or_kept`], indexing the published measurement by
+    /// position only where the same worker still occupies the address.
+    pub fn index_decode_report(
+        &self,
+        worker: &dyn Worker,
+        position: usize,
+        index: &mut DecodeKv,
+    ) -> Option<(&WorkerLoadResponse, Instant)> {
+        let entry = self.entries.get(worker.url())?;
+        let sample = entry.sample.as_ref().filter(|s| s.scored())?;
+        if !index.incomplete {
+            if let Some(tokens) = sample
+                .decode_kv
+                .as_ref()
+                .filter(|_| ptr::addr_eq(entry.source.as_ptr(), worker))
+            {
+                index.rows.resize(position + 1, None);
+                index.rows[position] = Some(Arc::clone(tokens));
+            } else {
+                index.incomplete = true;
+            }
+        }
+        Some((&sample.load, sample.sampled_at))
     }
 
     /// The live or retained report only if `worker` produced it. The registry
@@ -386,7 +445,10 @@ impl LoadSnapshot {
                     None => Self::no_source(),
                 };
                 let at = load.sampled_at.unwrap_or(published_at);
-                let sample = Reading::new(Arc::new(load), at, SampleState::Live);
+                let mut sample = Reading::new(Arc::new(load), at, SampleState::Live);
+                if let Some(worker) = source.upgrade() {
+                    sample.measure_decode(worker.as_ref());
+                }
                 let entry = LoadEntry {
                     source,
                     publication,
@@ -620,6 +682,7 @@ impl<G: Generation> LoadState<G> {
     fn read_baselines(outcomes: &mut [(Arc<dyn Worker>, LoadOutcome)]) {
         for (worker, outcome) in outcomes {
             if let LoadOutcome::Report(report) = outcome {
+                report.measure_decode(worker.as_ref());
                 worker.enable_load_timeline();
                 report.local_at_sample =
                     reconcile_local_at_sample(worker, &report.load, report.sampled_at);
