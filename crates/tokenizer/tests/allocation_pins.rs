@@ -1377,8 +1377,8 @@ fn deepseek_v41_zero_copy_fast_road_and_merge_shapes() {
     use llm_tokenizer::encoders::{deepseek_v32::ThinkingMode, deepseek_v41};
     use serde_json::json;
 
-    // 1. Fast road taken on 100 KB borrowed turn: same warm alloc count as a 10-byte turn,
-    //    caller's slice untouched, and single prompt output copy only.
+    // 1. Fast road taken on a 100 KB borrowed turn: no allocation beyond `marks::strip`'s
+    //    output growth (5 calls at 10 B, 15 at 100 KB), caller's slice untouched.
     std::thread::spawn(|| {
         let p41 = deepseek_v41::EncodeParams::default();
         let big = "a".repeat(100_000);
@@ -1450,18 +1450,167 @@ fn deepseek_v41_zero_copy_fast_road_and_merge_shapes() {
         .expect("tasked users");
     assert_eq!(out_tasked.matches("<｜User｜>").count(), 2);
 
-    // Non-string content (null, int, absent, empty array, single text part) renders cleanly.
-    for msg in [
-        json!({ "role": "user", "content": null }),
-        json!({ "role": "user", "content": 42 }),
-        json!({ "role": "user" }),
-        json!({ "role": "user", "content": [] }),
-        json!({ "role": "user", "content": [{ "type": "text", "text": "part-ok" }] }),
+    // Non-string content, single text-part aliases, and incoming `content_blocks` render
+    // identically to the equivalent plain-string conversation.
+    let expected_empty = deepseek_v41::encode_messages(
+        &[json!({ "role": "user", "content": "" })],
+        ThinkingMode::Chat,
+        &p41,
+    )
+    .expect("empty baseline");
+    let expected_part = deepseek_v41::encode_messages(
+        &[json!({ "role": "user", "content": "part-ok" })],
+        ThinkingMode::Chat,
+        &p41,
+    )
+    .expect("part baseline");
+    let expected_blocks = deepseek_v41::encode_messages(
+        &[json!({ "role": "user", "content": "b1\n\nb2" })],
+        ThinkingMode::Chat,
+        &p41,
+    )
+    .expect("blocks baseline");
+    for (msg, expected) in [
+        (json!({ "role": "user", "content": null }), &expected_empty),
+        (json!({ "role": "user", "content": 42 }), &expected_empty),
+        (json!({ "role": "user" }), &expected_empty),
+        (json!({ "role": "user", "content": [] }), &expected_empty),
+        (
+            json!({ "role": "user", "content": [{ "type": "text", "text": "part-ok" }] }),
+            &expected_part,
+        ),
+        (
+            json!({ "role": "user", "content": [{ "type": "input_text", "text": "part-ok" }] }),
+            &expected_part,
+        ),
+        (
+            json!({ "role": "user", "content": [{ "type": "output_text", "text": "part-ok" }] }),
+            &expected_part,
+        ),
+        (
+            json!({ "role": "user", "content": "part-ok", "content_blocks": [] }),
+            &expected_part,
+        ),
+        (
+            json!({ "role": "user", "content": "part-ok", "content_blocks": "not-array" }),
+            &expected_part,
+        ),
+        (
+            json!({
+                "role": "user",
+                "content": "ignored",
+                "content_blocks": [
+                    { "type": "text", "text": "b1" },
+                    { "type": "text", "text": "b2" },
+                ],
+            }),
+            &expected_blocks,
+        ),
     ] {
-        let out = deepseek_v41::encode_messages(&[msg], ThinkingMode::Chat, &p41)
-            .expect("non-string content");
-        assert!(out.contains("<｜User｜>"));
+        let out =
+            deepseek_v41::encode_messages(&[msg], ThinkingMode::Chat, &p41).expect("shape renders");
+        assert_eq!(&out, expected);
     }
+}
+
+/// Through `HuggingFaceTokenizer` (`DeepseekV41ForCausalLM`), 100 KB renders skip `to_vec()` and
+/// preserve `wo_eos` parity. Today: 6 calls borrowed (string) and 7 owned (single text part).
+#[test]
+fn deepseek_v41_tokenizer_entry_skips_message_clone() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures":["DeepseekV41ForCausalLM"]}"#,
+    )
+    .expect("write config.json");
+    let specials = [
+        "<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>",
+        "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>",
+        "<\u{ff5c}User\u{ff5c}>",
+        "<\u{ff5c}Assistant\u{ff5c}>",
+        "<\u{ff5c}System\u{ff5c}>",
+        "<think>",
+        "</think>",
+    ];
+    let hf_raw = common::byte_level_bpe(&common::FEW_MERGES, &specials);
+    let tok_path = dir.path().join("tokenizer.json");
+    hf_raw.save(&tok_path, false).expect("save tokenizer.json");
+    let tok = Arc::new(
+        HuggingFaceTokenizer::from_file(tok_path.to_str().expect("utf8 path"))
+            .expect("load deepseek v4.1 tokenizer"),
+    );
+
+    std::thread::spawn(move || {
+        let big = "a".repeat(100_000);
+        let str_msgs = vec![json!({ "role": "user", "content": big })];
+        let part_msgs = vec![json!({
+            "role": "user",
+            "content": [{ "type": "text", "text": "a".repeat(100_000) }],
+        })];
+        let str_snapshot = str_msgs.clone();
+        let params = || ChatTemplateParams {
+            add_generation_prompt: true,
+            ..ChatTemplateParams::default()
+        };
+
+        // Warm scratch once outside counted windows.
+        let _ = tok
+            .apply_chat_template_with_encoding(&str_msgs, params(), None)
+            .expect("warm v41");
+        let (out_bor, calls_bor) = allocations_during(|| {
+            tok.apply_chat_template_with_encoding(&str_msgs, params(), None)
+                .expect("borrowed str")
+        });
+        assert_eq!(str_msgs, str_snapshot, "borrowed slice must not mutate");
+        let flat = tok
+            .apply_chat_template(&str_msgs, params())
+            .expect("apply_chat_template");
+        assert_eq!(flat, out_bor.text);
+
+        let owned_part = part_msgs.clone();
+        let (out_own, calls_own) = allocations_during(|| {
+            tok.apply_chat_template_with_encoding_owned(owned_part, params(), None)
+                .expect("owned part")
+        });
+        assert_eq!(out_own.text, out_bor.text);
+
+        // `continue_final_message: true` inserts `wo_eos` without mutating borrowed input.
+        let cont_msgs = vec![
+            json!({ "role": "user", "content": "hi" }),
+            json!({ "role": "assistant", "content": "partial" }),
+        ];
+        let cont_snapshot = cont_msgs.clone();
+        let cont_params = || ChatTemplateParams {
+            add_generation_prompt: false,
+            continue_final_message: true,
+            ..ChatTemplateParams::default()
+        };
+        let cb = tok
+            .apply_chat_template_with_encoding(&cont_msgs, cont_params(), None)
+            .expect("cont borrowed");
+        let co = tok
+            .apply_chat_template_with_encoding_owned(cont_msgs.clone(), cont_params(), None)
+            .expect("cont owned");
+        assert_eq!(
+            cont_msgs, cont_snapshot,
+            "wo_eos must not mutate borrowed slice"
+        );
+        assert_eq!(co.text, cb.text);
+        assert!(co.continued_final_message && cb.continued_final_message);
+        assert!(!co
+            .text
+            .ends_with("<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>"));
+
+        assert_eq!(
+            (calls_bor, calls_own),
+            (6, 7),
+            "warm 100 KB V4.1 gateway entry borrowed str vs owned single-part allocs"
+        );
+    })
+    .join()
+    .expect("v41 gateway pin thread");
 }
 
 /// On a warm thread, a DeepSeek V3.2 continuation prefix appends in place into the held
