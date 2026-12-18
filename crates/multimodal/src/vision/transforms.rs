@@ -5913,23 +5913,25 @@ fn torch_aa_weights(
     };
     let max_taps = (support.ceil() as usize) * 2 + 1;
     let mut bounds = Vec::with_capacity(out_size);
-    let mut values = vec![0.0_f32; out_size * max_taps];
-    for (i, row) in values.chunks_exact_mut(max_taps).enumerate() {
+    let mut values = Vec::with_capacity(out_size * max_taps);
+    for i in 0..out_size {
         let center = torch_aa_center(scale, i);
         let start = (f64::from(center - support) + 0.5).max(0.0) as usize;
         let end = ((f64::from(center + support) + 0.5) as usize).min(in_size);
         let count = end.saturating_sub(start).min(max_taps);
-        let w = &mut row[..count];
-        for (wx, j) in w.iter_mut().zip(start..) {
+        let row_start = values.len();
+        values.extend((start..start + count).map(|j| {
             let x = (f64::from(j as f32 - center) + 0.5) * f64::from(invscale);
-            *wx = filter.weight(x as f32);
-        }
+            filter.weight(x as f32)
+        }));
+        let w = &mut values[row_start..];
         let total: f32 = w.iter().sum();
         if total != 0.0 {
             for wx in w {
                 *wx /= total;
             }
         }
+        values.resize(row_start + max_taps, 0.0);
         bounds.push((start, count));
     }
     let weights = TorchAaWeights {
@@ -12668,6 +12670,120 @@ mod tests {
                 let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
                 assert_eq!(bits(&got), bits(&want), "{shape:?}");
             }
+        }
+    }
+
+    fn torch_aa_weights_zeroed_reference(
+        in_size: usize,
+        out_size: usize,
+        filter: TorchAaFilter,
+    ) -> (Vec<(usize, usize)>, Vec<f32>, usize) {
+        let scale = in_size as f32 / out_size as f32;
+        let (support, invscale) = if scale >= 1.0 {
+            (filter.support() * scale, 1.0 / scale)
+        } else {
+            (filter.support(), 1.0)
+        };
+        let max_taps = (support.ceil() as usize) * 2 + 1;
+        let mut bounds = Vec::with_capacity(out_size);
+        let mut values = vec![0.0_f32; out_size * max_taps];
+        for (i, row) in values.chunks_exact_mut(max_taps).enumerate() {
+            let center = torch_aa_center(scale, i);
+            let start = (f64::from(center - support) + 0.5).max(0.0) as usize;
+            let end = ((f64::from(center + support) + 0.5) as usize).min(in_size);
+            let count = end.saturating_sub(start).min(max_taps);
+            let w = &mut row[..count];
+            for (wx, j) in w.iter_mut().zip(start..) {
+                let x = (f64::from(j as f32 - center) + 0.5) * f64::from(invscale);
+                *wx = filter.weight(x as f32);
+            }
+            let total: f32 = w.iter().sum();
+            if total != 0.0 {
+                for wx in w {
+                    *wx /= total;
+                }
+            }
+            bounds.push((start, count));
+        }
+        (bounds, values, max_taps)
+    }
+
+    /// Unzeroed `torch_aa_weights` matches the zeroed reference bit for bit on edges,
+    /// processor sizes, poisoned recycled heap pages, and seeded random pairs.
+    #[test]
+    fn torch_aa_weights_matches_zeroed_reference_and_overwrites_dirty_heap() {
+        let cases = [
+            (1, 1, TorchAaFilter::Bilinear),
+            (1, 1, TorchAaFilter::Bicubic),
+            (1, 8, TorchAaFilter::Bicubic),
+            (8, 1, TorchAaFilter::Bicubic),
+            (15, 29, TorchAaFilter::Bilinear),
+            (15, 29, TorchAaFilter::Bicubic),
+            (4096, 1, TorchAaFilter::Bicubic),
+            (4096, 1, TorchAaFilter::Bilinear),
+            (256, 512, TorchAaFilter::Bicubic),
+            (1024, 1024, TorchAaFilter::Bicubic),
+            (1920, 1024, TorchAaFilter::Bicubic),
+            (3840, 1536, TorchAaFilter::Bicubic),
+            (4096, 1536, TorchAaFilter::Bicubic),
+            (8192, 2560, TorchAaFilter::Bicubic),
+            (8192, 512, TorchAaFilter::Bicubic),
+            (3840, 728, TorchAaFilter::Bilinear),
+            (4096, 728, TorchAaFilter::Bilinear),
+            (8192, 504, TorchAaFilter::Bilinear),
+            (300, 100, TorchAaFilter::Bicubic),
+        ];
+        let mut saw_full = false;
+        let mut saw_one = false;
+        for (in_size, out_size, filter) in cases {
+            let (want_b, want_v, stride) =
+                torch_aa_weights_zeroed_reference(in_size, out_size, filter);
+            let name = match filter {
+                TorchAaFilter::Bilinear => "bilinear",
+                TorchAaFilter::Bicubic => "bicubic",
+            };
+            // Poison a matching allocation before building the unzeroed table.
+            let poison = vec![0xA5_u8; out_size * stride * size_of::<f32>()];
+            std::hint::black_box(&poison);
+            drop(poison);
+            let (got_b, got_w) = torch_aa_weights(in_size, out_size, filter);
+            assert_eq!(got_w.stride, stride);
+            assert_eq!(got_w.values.len(), out_size * stride);
+            assert_eq!(got_w.values.capacity(), out_size * stride);
+            assert_eq!(got_b, want_b, "{in_size}->{out_size} {name}");
+            let got_bits: Vec<u32> = got_w.values.iter().map(|v| v.to_bits()).collect();
+            let want_bits: Vec<u32> = want_v.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(got_bits, want_bits, "{in_size}->{out_size} {name}");
+            saw_full |= got_b.iter().any(|&(_, c)| c == stride);
+            saw_one |= got_b.iter().any(|&(_, c)| c == 1);
+        }
+        assert!(saw_full, "cases must exercise count == max_taps");
+        assert!(saw_one, "cases must exercise count == 1");
+
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        for _ in 0..2_000 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let in_size = ((state >> 32) as usize % 96) + 1;
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let out_size = ((state >> 32) as usize % 96) + 1;
+            let filter = if (state & 1) == 0 {
+                TorchAaFilter::Bilinear
+            } else {
+                TorchAaFilter::Bicubic
+            };
+            let (want_b, want_v, stride) =
+                torch_aa_weights_zeroed_reference(in_size, out_size, filter);
+            let (got_b, got_w) = torch_aa_weights(in_size, out_size, filter);
+            assert_eq!(got_b, want_b);
+            assert_eq!(got_w.stride, stride);
+            assert!(
+                got_w
+                    .values
+                    .iter()
+                    .zip(want_v.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "mismatch on {in_size}->{out_size}"
+            );
         }
     }
 
