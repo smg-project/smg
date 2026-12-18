@@ -630,6 +630,66 @@ async fn byte_fallback_generate_eof_reports_gateway_stop() {
     assert_eq!(wire["meta_info"]["matched_stop"], "�");
 }
 
+#[tokio::test]
+async fn generate_choices_each_carry_the_whole_prompt_beside_partial_prompt_logprobs() {
+    // Two choices of a four-token prompt whose logprobs start at its third
+    // token: each answer carries the whole prompt beside the two logprob
+    // positions.
+    let terminal = |index| {
+        let mut terminal = complete_with_prompt(index, "stop", 4);
+        if let Some(GenerationEvent::Complete(complete)) = &mut terminal.response {
+            complete.input_logprobs = Some(proto::InputLogProbs {
+                token_logprobs: vec![
+                    proto::InputTokenLogProb { value: None },
+                    proto::InputTokenLogProb { value: Some(-0.5) },
+                ],
+                token_ids: vec![12, 13],
+                top_logprobs: Vec::new(),
+            });
+        }
+        terminal
+    };
+    let (stream, server) = scripted_stream(vec![terminal(0), terminal(1)], "0").await;
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
+    let mut decoder = utils::create_stop_decoder(&tokenizer, None, None, false, false, false);
+    // The spec as request building leaves it: the request's own settings
+    // and the resolved prompt.
+    let request: openai_protocol::generate::GenerateRequest = serde_json::from_value(json!({
+        "input_ids": [10, 11, 12, 13],
+        "return_logprob": true,
+        "logprob_start_len": 2,
+        "return_prompt_token_ids": true,
+        "sampling_params": {"n": 2},
+    }))
+    .expect("generate request");
+    let mut spec = GenerateResponseSpec::from(&request);
+    spec.input_ids = Some(Arc::from([10, 11, 12, 13]));
+    let responses = ResponseProcessor::new()
+        .process_non_streaming_generate_response(
+            context::ExecutionResult::Single {
+                stream,
+                dispatch_start: Instant::now(),
+            },
+            dispatch(),
+            &mut decoder,
+            Some(&spec),
+            Instant::now(),
+            metrics_labels::ENDPOINT_GENERATE,
+        )
+        .await
+        .unwrap();
+    server.abort();
+    assert_eq!(responses.len(), 2, "one answer per choice");
+    for response in &responses {
+        let wire = serde_json::to_value(response).unwrap();
+        assert_eq!(wire["prompt_token_ids"], json!([10, 11, 12, 13]));
+        assert_eq!(
+            wire["meta_info"]["input_token_logprobs"],
+            json!([[null, 12.0], [-0.5, 13.0]])
+        );
+    }
+}
+
 pub(super) fn chat_spec(with_tools: bool) -> ChatResponseSpec {
     chat_spec_with(with_tools, None, if with_tools { "json" } else { "qwen3" })
 }
