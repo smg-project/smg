@@ -1772,13 +1772,17 @@ script:
   - send: { as: second, to: b, body: { prompt: \"${b}\" } }
   - kill: b
   - restart: b
+  - state_load: { worker: b, load: { num_waiting_reqs: 1 } }
+  - kill: b
   - replace: b
+  - send: { as: after_replace, to: b }
   - kill: a
   - leave: a
   - send: { as: third }
 expect:
   - answers: { of: first, status: 200 }
   - answers: { of: second, status: 200 }
+  - answers: { of: after_replace, status: 200 }
   - answers: { of: third, status: 200 }
   - received: { a: 1, b: 1 }
 ";

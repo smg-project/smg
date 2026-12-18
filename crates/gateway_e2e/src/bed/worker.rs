@@ -26,10 +26,12 @@ pub struct Worker {
     pub(super) place: WorkerPlace,
     /// Whether the worker is currently listed on the gateways.
     pub(super) listed: bool,
+    /// Whether the worker's process is running.
     pub(super) alive: bool,
     /// Generation requests counted before earlier stops of this worker.
     pub(super) prior_received: u64,
-    pub(super) reg_prior_received: u64,
+    /// Snapshot of `prior_received` taken at the worker's latest `replace`.
+    pub(super) prior_received_at_replace: u64,
 }
 
 impl Worker {
@@ -38,13 +40,19 @@ impl Worker {
         self.listed
     }
 
+    /// Generation requests counted before the worker's current registration.
     pub(crate) fn prior_before_registration(&self) -> u64 {
-        self.reg_prior_received
+        self.prior_received_at_replace
     }
 
     #[cfg(test)]
     pub(crate) fn set_prior_before_registration(&mut self, count: u64) {
-        self.reg_prior_received = count;
+        self.prior_received_at_replace = count;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_prior_received_for_test(&mut self, count: u64) {
+        self.prior_received = count;
     }
 }
 
@@ -71,7 +79,7 @@ impl Bed {
                 listed: true,
                 alive: true,
                 prior_received: 0,
-                reg_prior_received: 0,
+                prior_received_at_replace: 0,
             });
         }
         self.workers.extend(started.iter().cloned());

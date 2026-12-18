@@ -15,8 +15,8 @@ script:
       metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
   - send: { as: full }
   - replace: a
-  # No wait for a load report: removal evicted the old report and the new
-  # registration starts idle, so the next requests serve at once.
+  # Send at once without waiting for a load report: the replacement starts idle
+  # under a new registration rather than inheriting the predecessor's 2/2 load.
   - send: { as: immediate, count: 2 }
   # 64 against the realistic engine's default window of 256 gives 0.25; the
   # predecessor's window of 2 would give 32 and a missing window gives 0.

@@ -373,25 +373,15 @@ impl Series {
     }
 }
 
-/// Whether the gateway placed a request on `worker`, which counts `counted`
-/// requests at rest: its count passes the script's own requests it counted.
-fn placed(seen: &Seen, worker: &str, counted: u64) -> bool {
-    counted > seen.own.get(worker).copied().unwrap_or(0)
-}
-
 /// Whether the gateway placed a request on `worker`'s current registration:
 /// removal on `replace` retires the earlier registration's active-request series.
 fn placed_since_registration(seen: &Seen, worker: &Worker, counted: u64) -> bool {
-    let prior = worker.prior_before_registration();
+    let since = counted.saturating_sub(worker.prior_before_registration());
     let own_before = seen
         .own_before_replace
         .get(&worker.name)
         .copied()
         .unwrap_or(0);
-    if prior == 0 && own_before == 0 {
-        return placed(seen, &worker.name, counted);
-    }
-    let since = counted.saturating_sub(prior);
     let own_since = seen
         .own
         .get(&worker.name)

@@ -52,7 +52,7 @@ impl Bed {
         let old_ids = self.deregister_worker(name).await?;
         self.stop_worker_process(name).await?;
         let prior = self.worker(name)?.prior_received;
-        self.worker_mut(name)?.reg_prior_received = prior;
+        self.worker_mut(name)?.prior_received_at_replace = prior;
         self.spawn_worker_process(name).await?;
         self.register_worker(name, Some(&old_ids)).await
     }
@@ -287,6 +287,7 @@ fn healthy_row(list: &str, url: &str, old_id: Option<&str>) -> bool {
         rows(&list).any(|row| {
             same_url(row, url)
                 && row["is_healthy"] == true
+                && row["stalled"].is_null()
                 && old_id.is_none_or(|old| row["id"].as_str().is_some_and(|id| id != old))
         })
     })

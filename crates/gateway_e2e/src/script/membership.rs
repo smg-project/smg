@@ -17,6 +17,7 @@ pub(super) async fn leave(name: &str, bed: &mut Bed, open: &mut JoinSet<Result<(
     beside_open(open, bed.leave_worker(name)).await?
 }
 
+/// Ends a worker process abruptly without removing it from the gateways.
 pub(super) async fn kill(name: &str, bed: &mut Bed, open: &mut JoinSet<Result<()>>) -> Result<()> {
     beside_open(open, bed.kill_worker(name)).await?
 }
@@ -30,6 +31,7 @@ pub(super) async fn restart(
     beside_open(open, bed.restart_worker(name)).await?
 }
 
+/// Removes a worker, restarts its process on the same ports, and registers it again.
 pub(super) async fn replace(
     name: &str,
     bed: &mut Bed,

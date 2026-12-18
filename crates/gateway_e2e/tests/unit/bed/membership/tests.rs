@@ -573,6 +573,74 @@ async fn kill_preserves_received_count_and_restart_revives_stopped_worker() {
 }
 
 #[tokio::test]
+async fn restart_waits_for_stalled_veto_to_clear_before_declaring_recovery() {
+    let url = "grpc://127.0.0.1:41055";
+    let stalled = json!({
+        "workers": [{ "id": "wid-a", "url": url, "is_healthy": true, "stalled": "unreachable" }]
+    })
+    .to_string();
+    let cleared_null = json!({
+        "workers": [{ "id": "wid-a", "url": url, "is_healthy": true, "stalled": null }]
+    })
+    .to_string();
+    let cleared_absent = json!({
+        "workers": [{ "id": "wid-a", "url": url, "is_healthy": true }]
+    })
+    .to_string();
+    assert!(!healthy_row(&stalled, url, None));
+    assert!(healthy_row(&cleared_null, url, None));
+    assert!(healthy_row(&cleared_absent, url, None));
+
+    let root = tempfile::tempdir().unwrap();
+    let worker_port = 41055;
+    let listener = format!("grpc:{worker_port}");
+    let admin_addr =
+        serving(move |_| json!({ "workers": [{ "worker": listener, "requests": 0 }] }));
+    let admin_port = port_of(&admin_addr);
+    let worker_url = format!("grpc://{HOST}:{worker_port}");
+
+    let polls = Arc::new(AtomicUsize::new(0));
+    let gw_polls = Arc::clone(&polls);
+    let gw_url = worker_url.clone();
+    let (gateway_addr, _) = mock_server(move |first, _| {
+        if first.starts_with("GET /readiness ") {
+            return ok("{}");
+        }
+        if first.starts_with("GET /workers ") {
+            let n = gw_polls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                return ok(&json!({
+                    "workers": [{ "id": "wid-a", "url": gw_url, "is_healthy": true, "stalled": "unreachable" }]
+                })
+                .to_string());
+            }
+            return ok(&json!({
+                "workers": [{ "id": "wid-a", "url": gw_url, "is_healthy": true }]
+            })
+            .to_string());
+        }
+        "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+    });
+
+    let mock = stand_in(root.path(), "mock", "exec sleep 60");
+    let mut bed = bed_of(&[("a", &worker_url)]);
+    *gateway_of(&mut bed) = gateway_addr;
+    bed.dir = root.path().to_path_buf();
+    bed.paths.mock_worker = mock.clone();
+    with_admin(&mut bed, "a", &admin_addr, &format!("grpc:{worker_port}"));
+    bed.workers[0].place.spec = serde_yaml::from_str("{ name: a, wire: grpc }").unwrap();
+    bed.workers[0].place.ports = (worker_port, admin_port);
+    bed.workers[0].alive = false;
+
+    bed.restart_worker("a").await.unwrap();
+    assert!(
+        polls.load(Ordering::SeqCst) >= 2,
+        "restart returned on a healthy-but-stalled row"
+    );
+    bed.stop().await;
+}
+
+#[tokio::test]
 async fn replace_deregisters_restarts_and_requires_new_worker_id() {
     let root = tempfile::tempdir().unwrap();
     let count = Arc::new(AtomicUsize::new(3));

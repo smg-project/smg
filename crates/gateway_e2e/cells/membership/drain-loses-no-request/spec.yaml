@@ -1,9 +1,14 @@
 apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_model_len=65536]
 profiles:
   default:
     filter: [healthy]
-    score: [least-load]
-    pick: best
+    pick: round-robin
 bindings:
+  - match: { model: "*", header: { name: x-pin, values: [b] } }
+    labels: [max_model_len=65536]
+    profile: default
   - match: { model: "*" }
     profile: default

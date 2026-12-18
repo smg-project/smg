@@ -85,6 +85,11 @@ fn one_workers_zero_row_does_not_stand_for_another() {
 
 #[test]
 fn a_worker_is_booked_once_it_counts_a_request_of_the_gateway() {
+    let bed = bed_of(&[
+        ("a", "http://127.0.0.1:7001"),
+        ("b", "http://127.0.0.1:7002"),
+        ("c", "http://127.0.0.1:7003"),
+    ]);
     let seen = Seen {
         own: [("a", 0), ("b", 1)]
             .map(|(worker, count)| (worker.to_string(), count))
@@ -102,16 +107,24 @@ fn a_worker_is_booked_once_it_counts_a_request_of_the_gateway() {
         ("c", 1, true),
     ];
     for (worker, counted, expected) in cases {
+        let entry = bed.worker(worker).unwrap();
         assert_eq!(
-            placed(&seen, worker, counted),
+            placed_since_registration(&seen, entry, counted),
             expected,
             "{worker} {counted}"
         );
     }
 }
 
-#[test]
-fn a_replaced_worker_is_booked_only_after_serving_under_its_new_registration() {
+#[tokio::test]
+async fn a_replaced_worker_is_booked_only_after_serving_under_its_new_registration() {
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
+
+    use crate::bed::tests::{metrics_of, serving, with_admin, writing};
+
     let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
     bed.workers[0].set_prior_before_registration(3);
     let seen = Seen {
@@ -123,6 +136,41 @@ fn a_replaced_worker_is_booked_only_after_serving_under_its_new_registration() {
     assert!(!placed_since_registration(&seen, &bed.workers[0], 3));
     assert!(!placed_since_registration(&seen, &bed.workers[0], 4));
     assert!(placed_since_registration(&seen, &bed.workers[0], 5));
+
+    // Gateway traffic before the replace and none after, with no direct sends:
+    // removal retired that series, so `at_rest` owes no booking row until the gateway places again.
+    let reqs = Arc::new(AtomicU64::new(0));
+    let admin_reqs = Arc::clone(&reqs);
+    let admin = serving(
+        move |_| json!({ "workers": [{ "worker": "http:7001", "requests": admin_reqs.load(Ordering::SeqCst) }] }),
+    );
+    with_admin(&mut bed, "a", &admin, "http:7001");
+    let gw_metrics = writing(|_| {
+        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            .to_string()
+    });
+    *metrics_of(&mut bed) = format!("{gw_metrics}/metrics");
+    bed.workers[0].set_prior_before_registration(2);
+    let gateway_only = Seen::default();
+    assert!(!placed_since_registration(
+        &gateway_only,
+        &bed.workers[0],
+        2
+    ));
+    assert!(placed_since_registration(&gateway_only, &bed.workers[0], 3));
+
+    let client = http::client().unwrap();
+    // Pre-replace count is 2 (`prior_received` = 2), post-replace admin count is 0.
+    bed.workers[0].set_prior_received_for_test(2);
+    let before = at_rest(&gateway_only, &bed, &client).await.unwrap();
+    assert!(before.booked.is_empty(), "{:?}", before.booked);
+
+    reqs.store(1, Ordering::SeqCst);
+    let after = at_rest(&gateway_only, &bed, &client).await.unwrap();
+    assert_eq!(
+        after.booked,
+        [series(BOOKED, "worker", "http://127.0.0.1:7001")]
+    );
 }
 
 #[test]

@@ -14,8 +14,6 @@ script:
   - join: b
   - send: { as: vetoed, count: 4 }
   - replace: a
-  - until:
-      report_read: { worker: a, waiting: 0 }
   - send: { as: back, count: 4 }
 
 expect:

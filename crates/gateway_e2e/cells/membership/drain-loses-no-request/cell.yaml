@@ -3,15 +3,10 @@ shows: Removing a worker while it holds an in-flight request drains that request
 workers:
   - name: a
   - name: b
-    args: [--engine, realistic, --timing, linear, --decode-base-ms, "500", --decode-per-req-ms, "0"]
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "500", --decode-per-req-ms, "0"]
 
 script:
-  - state_load: { worker: a, load: { num_waiting_reqs: 8, num_waiting_uncached_tokens: 80000 } }
-  - until:
-      report_read: { worker: a, waiting: 8 }
-  - until:
-      report_read: { worker: b, running: 0, waiting: 0 }
-  - send: { as: inflight, open: true }
+  - send: { as: inflight, open: true, headers: { x-pin: b } }
   - until:
       report_read: { worker: b, running: 1 }
   - leave: b
