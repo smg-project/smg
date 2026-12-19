@@ -853,6 +853,8 @@ fn run_cells_with(
                 cell.name
             );
         }
+        // A bench that refuses a size ends its cell mid-run, and the cells before it are lost.
+        cell.runs_at(&sizes)?;
     }
     // Only a name absent from the base table makes a cell new. Treating a missing
     // base program as a new cell could let the comparison pass without running it.
@@ -866,6 +868,7 @@ fn run_cells_with(
                 cell.name
             );
         }
+        cell.runs_at(&sizes)?;
     }
     if settings.confirm_counted
         && settings
