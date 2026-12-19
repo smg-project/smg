@@ -1,0 +1,20 @@
+# As spec.yaml, without the `overload` block: where the veto refuses every
+# decode worker it falls back to them all, and no pair is shed.
+apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      decode:
+        - { limit: 8, metrics: [{ name: load.queued }] }
+profiles:
+  prefill_side:
+    filter: [not-overloaded]
+    pick: round-robin
+  decode_side:
+    filter: [not-overloaded]
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    plan: pd-pair
+    profile: { prefill: prefill_side, decode: decode_side }
+    admission: worker_load
