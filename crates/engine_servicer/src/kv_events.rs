@@ -223,6 +223,12 @@ const DEFAULT_REPLAY_IDLE: Duration = Duration::from_millis(250);
 /// (vLLM walks its whole buffer for each, from its oldest batch), and the
 /// bound only stops a publisher that outpaces the paging.
 const MAX_REPLAY_PAGES: usize = 64;
+
+/// How many other payloads than the replayed ones a rank's replayed batches
+/// credit as the engine's progress ([`LiveCopy::OtherPayload`]); past it,
+/// one more is not progress, so a publisher stuck under one sequence holds
+/// a bounded list under the relay's lock.
+const MAX_OTHER_PAYLOADS: usize = 16;
 /// One replay's time budget over all its pages, in replay timeouts: the
 /// publisher task reads no live batch meanwhile.
 const REPLAY_BUDGET_TIMEOUTS: u32 = 4;
@@ -1102,36 +1108,74 @@ struct RankRecord {
 /// publisher's timestamp, so a new incarnation's batch under an old
 /// sequence differs even when its events match; a payload that does not
 /// decode is told apart by its bytes as well.
+/// What a duplicate live batch is to the batches a replay relayed ahead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveCopy {
+    /// Its sequence was not replayed: a plain repeat, not progress.
+    NotReplayed,
+    /// The live copy of a replayed batch, the first past the copies read
+    /// before: the engine's progress, once.
+    First,
+    /// A copy, or another payload, read before, or another payload past
+    /// [`MAX_OTHER_PAYLOADS`]: not progress.
+    Repeat,
+    /// Another payload than the replayed one, which only the replay's last
+    /// sequence reads as a duplicate: a live frame the replay cannot vouch
+    /// for (a restarted publisher's, or a stale one of an earlier
+    /// publisher). The engine's progress as a live frame, once, but not a
+    /// copy, so it takes no copy's credit.
+    OtherPayload,
+}
+
+impl LiveCopy {
+    /// Whether the batch is the engine's progress.
+    fn is_progress(self) -> bool {
+        matches!(self, Self::First | Self::OtherPayload)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ReplayedAhead {
     digests: Vec<(u64, PayloadDigest)>,
     /// The last of those sequences whose live copy was read: the engine's
     /// progress once, for each copy that moves it on.
     copied_through: Option<u64>,
+    /// The other payloads read live under those sequences: each is the
+    /// engine's progress once, and a repeat of one is not. At most
+    /// [`MAX_OTHER_PAYLOADS`].
+    others: Vec<(u64, PayloadDigest)>,
 }
 
 impl ReplayedAhead {
-    /// Whether `seq` was replayed with `payload`: `None` when it was not
-    /// replayed at all.
-    fn matches(&self, seq: u64, payload: &[u8]) -> Option<bool> {
+    /// Whether `seq` was replayed with `payload`.
+    fn holds(&self, seq: u64, payload: &[u8]) -> bool {
         self.digests
             .binary_search_by_key(&seq, |(sequence, _)| *sequence)
-            .ok()
-            .map(|at| self.digests[at].1 == PayloadDigest::of(payload))
+            .is_ok_and(|at| self.digests[at].1 == PayloadDigest::of(payload))
     }
 
-    /// The live copy of the replayed `seq` was read: whether it is the first
-    /// copy past the ones read before (a repeat of a copy is not).
-    fn copy_read(&mut self, seq: u64) -> bool {
-        let replayed = self
+    /// A live batch under the replayed `seq` was read with `payload`: what
+    /// it is to the replay ([`LiveCopy`]).
+    fn copy_read(&mut self, seq: u64, payload: &[u8]) -> LiveCopy {
+        let Ok(at) = self
             .digests
             .binary_search_by_key(&seq, |(sequence, _)| *sequence)
-            .is_ok();
-        if !replayed || self.copied_through.is_some_and(|through| seq <= through) {
-            return false;
+        else {
+            return LiveCopy::NotReplayed;
+        };
+        let digest = PayloadDigest::of(payload);
+        if self.digests[at].1 != digest {
+            if self.others.len() >= MAX_OTHER_PAYLOADS || self.others.contains(&(seq, digest)) {
+                return LiveCopy::Repeat;
+            }
+            self.others.push((seq, digest));
+            return LiveCopy::OtherPayload;
+        }
+        if self.copied_through.is_some_and(|through| seq <= through) {
+            return LiveCopy::Repeat;
         }
         self.copied_through = Some(seq);
-        true
+        LiveCopy::First
     }
 }
 
@@ -1199,10 +1243,6 @@ pub(crate) enum RestartReason {
     /// The counter is back at 0 or 1 after a cursor above them (the mock
     /// engine's publisher restart, a vLLM process restart).
     CounterRestarted,
-    /// The sequence the cursor stands on, which a replay relayed, came live
-    /// with another payload than the replay's: a publisher that restarted
-    /// and counted up to it again.
-    ReplayedPayloadChanged,
 }
 
 impl RestartReason {
@@ -1211,7 +1251,6 @@ impl RestartReason {
             Self::SequenceRegression => "sequence_regression",
             Self::StartupClear => "startup_clear",
             Self::CounterRestarted => "counter_restarted",
-            Self::ReplayedPayloadChanged => "replayed_payload_changed",
         }
     }
 }
@@ -1273,35 +1312,26 @@ impl RankRecord {
     /// the payload that sequence was replayed with, is the live copy of it,
     /// a duplicate, even where the sequence alone reads as a restart (a
     /// regression, a startup clear, the counter back at 0 or 1). Any other
-    /// payload is a publisher that restarted since, the cursor's own sequence
-    /// included, which the sequence alone reads as a duplicate.
+    /// payload there is a publisher that restarted since. The cursor's own
+    /// sequence without the startup clear stays a duplicate whatever its
+    /// payload.
     fn admit_live(&self, seq: u64, startup_clear: bool, payload: &[u8]) -> Admission {
         let admission = self.admit(seq, startup_clear);
         let Some(ahead) = self.replayed_ahead.as_ref() else {
             return admission;
         };
         match admission {
-            Admission::Restart { .. } if ahead.matches(seq, payload) == Some(true) => {
-                Admission::Duplicate
-            }
-            // A duplicate is the cursor's own sequence.
-            Admission::Duplicate if ahead.matches(seq, payload) == Some(false) => {
-                Admission::Restart {
-                    reason: RestartReason::ReplayedPayloadChanged,
-                    last: seq,
-                }
-            }
+            Admission::Restart { .. } if ahead.holds(seq, payload) => Admission::Duplicate,
             _ => admission,
         }
     }
 
-    /// A live batch under `seq` was a duplicate: whether it is the live copy
-    /// of a batch a replay relayed, read for the first time, which is the
-    /// engine's progress as a live batch is.
-    fn live_copy_read(&mut self, seq: u64) -> bool {
+    /// A live batch under `seq` with `payload` was a duplicate: what it is
+    /// to the batches a replay relayed ([`LiveCopy`]).
+    fn live_copy_read(&mut self, seq: u64, payload: &[u8]) -> LiveCopy {
         self.replayed_ahead
             .as_mut()
-            .is_some_and(|ahead| ahead.copy_read(seq))
+            .map_or(LiveCopy::NotReplayed, |ahead| ahead.copy_read(seq, payload))
     }
 }
 
@@ -2628,9 +2658,19 @@ async fn run(
                 let copy = {
                     let mut shared = lock(&shared);
                     shared.counts.live_duplicates += 1;
-                    shared.ranks[index].live_copy_read(sequence)
+                    shared.ranks[index].live_copy_read(sequence, payload)
                 };
-                if copy {
+                if copy == LiveCopy::OtherPayload {
+                    info!(
+                        endpoint = %source.endpoint,
+                        rank = source.rank,
+                        sequence,
+                        "KV event live batch under the replay's last sequence differs from the \
+                         replayed payload: a stale frame or a restarted publisher; read as a \
+                         duplicate"
+                    );
+                }
+                if copy.is_progress() {
                     relay.note_progress();
                 }
             }
@@ -2903,9 +2943,8 @@ impl Relaying<'_> {
     /// and a subscriber from zero is served that prefix from the history
     /// without the tail; one that did not leaves holes before its start, and
     /// the subscriber's snapshot marks those as unknown, but not the tail.
-    /// The engine's next batch fills the
-    /// tail as a gap (live subscribers get it in order). A restart in that
-    /// time is read as usual.
+    /// The engine's next batch fills the tail as a gap (live subscribers get
+    /// it in order). A restart in that time is read as usual.
     async fn prime_from_replay(&mut self) -> bool {
         let Some(endpoint) = self.source.replay_endpoint.clone() else {
             return true;
