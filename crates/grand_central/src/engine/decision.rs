@@ -148,9 +148,10 @@ impl PairSide {
 #[derive(Clone, Copy, Default)]
 pub struct Targets {
     items: [Target; MAX_TARGETS],
-    len: u8,
     /// [`Self::lead`] and [`Self::clear`] retain placement. [`Self::pair_under`] transfers it.
-    placing: Placing,
+    /// A [`Placing`] below the pick's class. Ahead of `len`: decisions run slower the other way.
+    placing: u8,
+    len: u8,
     overlap: Overlap,
 }
 
@@ -169,7 +170,8 @@ impl fmt::Debug for Targets {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Targets")
             .field("items", &self.as_slice())
-            .field("placing", &self.placing)
+            .field("placing", &Placing::of(self.placing))
+            .field("class", &(self.placing >> Placing::BITS))
             .field("overlap", &self.overlap)
             .finish()
     }
@@ -185,7 +187,7 @@ impl Targets {
                 pair: None,
             }; MAX_TARGETS],
             len: 0,
-            placing: Placing::Stages,
+            placing: Placing::Stages as u8,
             overlap: Overlap::NONE,
         }
     }
@@ -194,7 +196,7 @@ impl Targets {
     /// For an untold prefill, `Sides::with_held_pair` adds targets to this list.
     pub(crate) const fn untold() -> Self {
         Self {
-            placing: Placing::RuleUntold,
+            placing: Placing::RuleUntold as u8,
             ..Self::new()
         }
     }
@@ -205,16 +207,22 @@ impl Targets {
         self.overlap = overlap;
     }
 
+    /// States the class of a pick whose overlap is stated: its code, above the placing's bits.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn classed(&mut self, bits: u8) {
+        self.placing |= bits;
+    }
+
     /// Records placement by the binding's sessions rule alone and whether the
     /// profile hears about it ([`PlacedBy`]).
     pub(crate) fn by_rule(&mut self, kept: RulePlaced) {
         self.placing = match kept {
             RulePlaced::Told => Placing::Rule,
             RulePlaced::Untold => Placing::RuleUntold,
-        };
+        } as u8;
     }
 
-    pub(crate) const fn placing(&self) -> Placing {
+    pub(crate) const fn placing(&self) -> u8 {
         self.placing
     }
 
@@ -224,21 +232,14 @@ impl Targets {
     /// `Admitted::dispatched_untold`. Returns false if already booked.
     #[cfg(feature = "in-process")]
     pub(crate) fn book(&mut self) -> bool {
-        let booked = match self.placing {
-            Placing::Stages => Placing::StagesBooked,
-            Placing::Rule => Placing::RuleBooked,
-            Placing::RuleUntold => Placing::RuleUntoldBooked,
-            Placing::StagesBooked | Placing::RuleBooked | Placing::RuleUntoldBooked => {
-                return false
-            }
-        };
-        self.placing = booked;
-        true
+        let free = !self.booked();
+        self.placing |= Placing::BOOKED;
+        free
     }
 
     #[cfg(feature = "in-process")]
     pub(crate) const fn booked(&self) -> bool {
-        self.placing as u8 & Placing::BOOKED != 0
+        self.placing & Placing::BOOKED != 0
     }
 
     /// A later decode makes no prefill decision. Restore the first decision's
@@ -286,15 +287,15 @@ impl Targets {
         &mut self,
         prefill: &Target,
         decode: SessionVerdict,
-        placed: Placing,
+        placed: u8,
         canary: bool,
     ) {
-        // Booking happens after issue, so its bit must never enter a pair.
+        // Booking happens after issue, and no decode list is classed: neither bit enters a pair.
         #[cfg(feature = "in-process")]
-        debug_assert!(!self.booked(), "a booked list is paired");
+        debug_assert!(self.placing < Placing::BOOKED, "a booked or classed list");
         let mut verdict = DecodeVerdict::of(decode);
         let bit = if canary { DecodePlacing::CANARY } else { 0 };
-        let placing = DecodePlacing(self.placing as u8 | bit);
+        let placing = DecodePlacing(self.placing | bit);
         for target in &mut self.items[..usize::from(self.len)] {
             *target = Target {
                 position: prefill.position,
@@ -744,6 +745,21 @@ impl Placing {
     const BOOKED: u8 = 4;
     #[cfg(any(test, feature = "in-process"))]
     const UNTOLD: u8 = Self::RuleUntold as u8;
+    pub(crate) const BITS: u32 = 3;
+
+    const fn of(byte: u8) -> Self {
+        match byte & ((1 << Self::BITS) - 1) {
+            0 => Self::Stages,
+            1 => Self::Rule,
+            #[cfg(feature = "in-process")]
+            4 => Self::StagesBooked,
+            #[cfg(feature = "in-process")]
+            5 => Self::RuleBooked,
+            #[cfg(feature = "in-process")]
+            6 => Self::RuleUntoldBooked,
+            _ => Self::RuleUntold,
+        }
+    }
 }
 
 /// The decode side's independent placement and notification rule.
@@ -833,6 +849,14 @@ impl Pick {
         self.targets.overlap
     }
 
+    /// The class of a single named-holder pick, stated with its overlap; `None` for any other pick.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn selection(&self) -> Option<super::SelectionClass> {
+        let stated = self.targets.overlap.of != 0;
+        super::selection::coded(self.targets.placing >> Placing::BITS).filter(|_| stated)
+    }
+
     /// Only the first target receives the share. Alternates get no credit.
     #[cfg(feature = "in-process")]
     #[must_use]
@@ -848,7 +872,7 @@ impl Pick {
     /// prefill placement. Stages hearing that issue see only decode placement
     /// before the prefill placement is restored.
     pub const fn placed_by(&self) -> PlacedBy {
-        match self.targets.placing {
+        match Placing::of(self.targets.placing) {
             Placing::Stages => PlacedBy::Stages,
             Placing::Rule | Placing::RuleUntold => PlacedBy::Rule,
             #[cfg(feature = "in-process")]
@@ -862,7 +886,7 @@ impl Pick {
     /// `lease_events::stages_hear`. See [`Self::decode_untold`] for the other side.
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) const fn untold(&self) -> bool {
-        self.targets.placing as u8 & Placing::UNTOLD != 0
+        self.targets.placing & Placing::UNTOLD != 0
     }
 
     /// Whether the decode placement shared by all pairs, read from the first, is untold;

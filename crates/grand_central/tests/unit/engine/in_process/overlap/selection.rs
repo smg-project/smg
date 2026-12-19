@@ -4,15 +4,12 @@
 use super::*;
 use crate::{
     document::spec::{BestParams, PickStage, ScoreSpec},
-    engine::{
-        decision::Overlap, selection::take_selection, CacheAwareBranch as B, SelectionClass,
-        SelectionOutcome as O,
-    },
+    engine::{decision::Overlap, CacheAwareBranch as B, SelectionClass, SelectionOutcome as O},
 };
 
-/// The class of `decision`, read as its answer reads it: by what its pick states.
+/// The class the pick of `decision` states; none for a decision that picked nobody.
 pub(super) fn class_of(decision: &Decision) -> Option<SelectionClass> {
-    take_selection(decision.pick().map_or(Overlap::NONE, |pick| pick.overlap()))
+    decision.pick().and_then(|pick| pick.selection())
 }
 
 fn with_threshold(mut profile: ProfileSpec, threshold: f32) -> ProfileSpec {
@@ -172,8 +169,8 @@ fn selection_class_uses_deciding_profile_threshold_on_shared_table() {
     );
 }
 
-/// A shed and a pick that states no overlap read no class, whatever an undrained pick left, and
-/// the next pick that states one reads its own.
+/// A shed and a pick that states no overlap state no class, whatever was decided ahead of them,
+/// and each pick that states one keeps its own, whatever is decided behind it.
 #[test]
 fn a_shed_and_a_pick_that_states_nothing_read_no_selection_class() {
     let (affinity, _index, _tree) = lending_whenever();
@@ -187,9 +184,9 @@ fn a_shed_and_a_pick_that_states_nothing_read_no_selection_class() {
     let toks = tokens(2_000, 4);
     let hashes = hashed(&toks);
 
-    // Seed and hit without draining, then shed with all workers unhealthy.
+    // Seed and hit, then shed with all workers unhealthy.
     let _ = decide_real(&bed, &rows, &pool, Some(&toks), &hashes, 1, &[]);
-    let _ = decide_real(&bed, &rows, &pool, Some(&toks), &hashes, 2, &[]);
+    let hit = decide_real(&bed, &rows, &pool, Some(&toks), &hashes, 2, &[]);
     let mut unhealthy = rows.clone();
     for row in &mut unhealthy {
         row.health.healthy = false;
@@ -198,7 +195,7 @@ fn a_shed_and_a_pick_that_states_nothing_read_no_selection_class() {
     assert!(shed.pick().is_none());
     assert_eq!(class_of(&shed), None, "a shed reads no class");
 
-    // The hit's class is still undrained: a round-robin pick states nothing and reads none.
+    // A round-robin pick states nothing, and so no class.
     let (rr_affinity, _rr_index, _rr_tree) = lending_whenever();
     let rr_bed = Bed::new(rr_affinity, preset("round_robin"), 3);
     let rr_rows = records(&rr_bed.ids);
@@ -206,12 +203,16 @@ fn a_shed_and_a_pick_that_states_nothing_read_no_selection_class() {
     assert_eq!(rr.pick().expect("a pick").overlap(), Overlap::NONE);
     assert_eq!(class_of(&rr), None, "a pick that states nothing reads none");
 
-    // The next pick that states an overlap reads its own class, not the undrained hit's.
+    // The next pick that states an overlap states its own class, and the hit still states its.
     let fresh = hashed(&tokens(2_500, 4));
     let missed = decide_real(&bed, &rows, &pool, None, &fresh, 5, &[]);
     assert_eq!(
         class_of(&missed),
         Some(SelectionClass::new(B::ExpectedWaitFallback, O::Miss))
+    );
+    assert_eq!(
+        class_of(&hit),
+        Some(SelectionClass::new(B::TreeMatch, O::DeepestHolder))
     );
 }
 
@@ -302,25 +303,27 @@ fn selection_class_classifies_affinity_profile_past_index_63() {
     let (maffinity, _mindex, _mtree) = lending_whenever();
     let mbed = Bed::new(maffinity, mspec, 3);
     let mrows = records(&mbed.ids);
-    let _ = decide_real(&bed, &rows, &pool, Some(&toks), &hashes, 3, &[]);
     let d_tree = decide_canary(&mbed, &mrows, &pool, Some(&toks), &hashes, 4);
+    let tree_pick = d_tree.pick().expect("canary pick");
     assert_eq!(
-        d_tree.pick().expect("canary pick").trace.made_under(),
+        tree_pick.trace.made_under(),
         Some(64),
         "canary must decide under profile index 64"
     );
+    assert!(tree_pick.overlap().of > 0, "the pick states its overlap");
     assert_eq!(
         class_of(&d_tree),
         None,
         "non-affinity profile at index 64 must not be treated as affinity"
     );
-    let _ = decide_real(&bed, &rows, &pool, Some(&toks), &hashes, 5, &[]);
     let d_miss = decide_canary(&mbed, &mrows, &pool, None, &miss_hashes, 6);
+    let miss_pick = d_miss.pick().expect("canary pick");
     assert_eq!(
-        d_miss.pick().expect("canary pick").trace.made_under(),
+        miss_pick.trace.made_under(),
         Some(64),
         "canary must decide under profile index 64 on inline-miss path"
     );
+    assert!(miss_pick.overlap().of > 0, "the pick states its overlap");
     assert_eq!(
         class_of(&d_miss),
         None,

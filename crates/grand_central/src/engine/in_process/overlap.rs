@@ -67,7 +67,7 @@ use crate::{
         framework::{undecided, NamedBy},
         lease_events,
         prompt_hashes::PromptHashes,
-        selection::{clear_selection, state_miss_inline, state_named_slow, TableMeta},
+        selection::{state_miss_inline, state_named_slow, TableMeta},
         view::{
             blocks_within, units_within, AffinityFacts, AffinityHolder, AffinityRows, Cap,
             HashKind, Phase, RequestFacts, Session, TreeMatch, WorkerId,
@@ -1256,7 +1256,7 @@ impl Table {
             placed: None,
             block: spec.block_size(),
             selection: TableMeta::EMPTY,
-            profile_thresholds: Arc::from([]),
+            profile_thresholds: Arc::default(),
             by_address: RowsByAddress::default(),
             by_id: RowsById::default(),
             warming: Box::default(),
@@ -3733,9 +3733,7 @@ pub(super) fn decide_by_columns<'a, S>(
 /// ([`told_target`]), as a gateway's sticky map hands a request it places to no policy. `feed` is
 /// handed, not the decision's facts, so a decision that reads none (a pin's answer) copies none.
 /// `facts` give the request's size; `block` is the spec's block size, for a host that counted with
-/// none. Callers ask it where the own profile reads it. It states the overlap with no selection
-/// class ([`clear_selection`]); a single named-holder pick is stated with its class by
-/// [`state_miss_inline`] and [`state_named_slow`].
+/// none. Callers ask it where the own profile reads it. It states no selection class.
 pub(super) fn state(decision: &mut Decision, feed: Feed<'_>, facts: &RequestFacts<'_>, block: u32) {
     let Some(row) = told_target(decision).map(|target| target.position) else {
         return;
@@ -3751,7 +3749,6 @@ pub(super) fn state(decision: &mut Decision, feed: Feed<'_>, facts: &RequestFact
     };
     if let Decision::Pick(pick) = decision {
         pick.targets.state(stated);
-        clear_selection();
     }
 }
 
@@ -3805,7 +3802,6 @@ fn state_head(decision: &mut Decision, named: AffinityRows<'_>) {
     };
     if let Decision::Pick(pick) = decision {
         pick.targets.state(Overlap::in_map(head.matched, head.of));
-        clear_selection();
     }
 }
 

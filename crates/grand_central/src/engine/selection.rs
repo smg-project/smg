@@ -96,34 +96,49 @@ impl SelectionClass {
 
 #[cfg(feature = "in-process")]
 mod rt {
-    use std::cell::Cell;
-
     use super::{CacheAwareBranch as B, SelectionClass, SelectionOutcome as O};
     use crate::{
         engine::{
             affinity_feed::Feed,
-            decision::{Decision, Overlap, Pick, PlacedBy},
+            decision::{Decision, Overlap, Pick, PlacedBy, Placing},
             lease_events,
             view::{units_within, AffinityFacts, AffinityRows, HashKind, RequestFacts},
         },
         tracking::lease::Side,
     };
 
-    const PRESENT: u16 = 0x8000;
-    const MISS_TREE: u16 = pack(B::ExpectedWaitFallback, O::Miss);
-    const MISS_EVENT: u16 = pack(B::EventMiss, O::Miss);
+    const MISS_TREE: u8 = code(0, O::Miss);
+    const MISS_EVENT: u8 = code(2, O::Miss);
     const FLAG_EVERY_HOLDER: u8 = 1 << 0;
     const FLAG_INDEX_ONLY: u8 = 1 << 1;
     const FLAG_PREDICTOR_ONLY: u8 = 1 << 2;
 
-    const fn pack(branch: B, outcome: O) -> u16 {
-        PRESENT | (branch as u16) | ((outcome as u16) << 8)
+    /// A class as its pick holds it, above the placing: one more than its outcome, plus the count
+    /// of outcomes for each road past the expected wait: a tree or predictor match, cache events.
+    const fn code(road: u8, outcome: O) -> u8 {
+        (1 + outcome as u8 + O::ALL.len() as u8 * road) << Placing::BITS
+    }
+
+    /// The class of a pick's `code` ([`code`], shifted down); `None` for no code.
+    pub(crate) fn coded(code: u8) -> Option<SelectionClass> {
+        let at = usize::from(code.checked_sub(1)?);
+        let outcome = O::ALL[at % O::ALL.len()];
+        let branch = match (at / O::ALL.len(), outcome) {
+            (0, _) => B::ExpectedWaitFallback,
+            (1, O::DeepestHolder | O::ShallowerHolder) => B::TreeMatch,
+            (1, _) => B::Spill,
+            (2, O::DeepestHolder | O::ShallowerHolder) => B::EventHit,
+            (2, O::Miss) => B::EventMiss,
+            (2, _) => B::EventSpill,
+            _ => return None,
+        };
+        Some(SelectionClass { branch, outcome })
     }
 
     #[derive(Clone, Copy, Debug)]
     pub(crate) struct TableMeta {
         pub(crate) affinity_mask: u64,
-        pub(crate) miss: [u16; 2],
+        pub(crate) miss: [u8; 2],
         pub(crate) all_affinity: bool,
     }
 
@@ -152,43 +167,9 @@ mod rt {
         }
 
         #[inline(always)]
-        pub(crate) const fn miss_for(self, kind: HashKind) -> u16 {
+        pub(crate) const fn miss_for(self, kind: HashKind) -> u8 {
             self.miss[matches!(kind, HashKind::Text) as usize]
         }
-    }
-
-    thread_local! {
-        static LAST_SELECTION: Cell<u16> = const { Cell::new(0) };
-    }
-
-    /// Writes no class, where a pick's overlap is stated and nothing classifies it.
-    #[inline(always)]
-    pub(crate) fn clear_selection() {
-        LAST_SELECTION.set(0);
-    }
-
-    /// Replaces the thread-local selection slot and returns its previous raw value.
-    #[inline(always)]
-    pub(crate) fn swap_selection(code: u16) -> u16 {
-        LAST_SELECTION.replace(code)
-    }
-
-    /// Takes the cache-aware branch and outcome of the answer whose pick states `stated`. The slot
-    /// is written only where a pick's overlap is stated, so an answer that states none reads none.
-    #[inline]
-    #[must_use]
-    pub(crate) fn take_selection(stated: Overlap) -> Option<SelectionClass> {
-        if stated.of == 0 {
-            return None;
-        }
-        let code = LAST_SELECTION.replace(0);
-        if code & PRESENT == 0 {
-            return None;
-        }
-        Some(SelectionClass::new(
-            *B::ALL.get((code & 0x7f) as usize)?,
-            *O::ALL.get(((code >> 8) & 0x7f) as usize)?,
-        ))
     }
 
     #[inline(always)]
@@ -253,7 +234,7 @@ mod rt {
         };
         pick.targets
             .state(Overlap::held(AffinityFacts::default(), facts.blocks(block)));
-        LAST_SELECTION.set(code);
+        pick.targets.classed(code);
         true
     }
 
@@ -277,7 +258,6 @@ mod rt {
             _ => Overlap::held(entry, facts.blocks(block)),
         });
         let Some(threshold) = profile_threshold(pick, thresholds) else {
-            LAST_SELECTION.set(0);
             return;
         };
         let tree = named.tree.is_some();
@@ -324,19 +304,11 @@ mod rt {
             (.., true) => O::NonHolder,
             _ => O::NotDeepest,
         };
-        let branch = match (event, held > 0, deepest == 0, clears) {
-            (true, true, ..) => B::EventHit,
-            (true, false, true, _) => B::EventMiss,
-            (true, false, false, _) => B::EventSpill,
-            (false, .., false) => B::ExpectedWaitFallback,
-            (false, true, _, true) => B::TreeMatch,
-            (false, false, _, true) => B::Spill,
-        };
-        LAST_SELECTION.set(pack(branch, outcome));
+        debug_assert!(held <= deepest, "the pick is no deeper than the deepest");
+        let road = if event { 2 } else { u8::from(clears) };
+        pick.targets.classed(code(road, outcome));
     }
 }
 
 #[cfg(feature = "in-process")]
-pub(crate) use rt::{
-    clear_selection, state_miss_inline, state_named_slow, swap_selection, take_selection, TableMeta,
-};
+pub(crate) use rt::{coded, state_miss_inline, state_named_slow, TableMeta};

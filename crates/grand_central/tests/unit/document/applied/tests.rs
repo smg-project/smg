@@ -868,6 +868,36 @@ fn a_profile_whose_scorer_changes_match_threshold_is_built_new() {
     );
 }
 
+/// A document none of whose profiles reads affinity keeps no match threshold: its list is empty.
+/// The perf table's `spec-validate` cell counts that the build allocates nothing for it. A later
+/// document that adds a profile that reads affinity keeps the profiles that stand unchanged: a
+/// profile with no threshold kept reads as one that reads none.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_document_none_of_whose_profiles_reads_affinity_keeps_no_threshold() {
+    let standing = AppliedSpec::validate(&doc(KEPT)).expect("a valid document");
+    assert!(standing.engine().selection_thresholds().is_empty());
+    let with_reader = KEPT
+        .replace(
+            r#""r":{"pick":"random"}"#,
+            r#""r":{"pick":"random"},"s":{"score":["prefix-affinity"],"pick":"best"}"#,
+        )
+        .replace(
+            r#"{"match":{"model":"*"},"profile":"r"}"#,
+            r#"{"match":{"model":"o"},"profile":"s"},{"match":{"model":"*"},"profile":"r"}"#,
+        );
+    let mut next = AppliedSpec::validate(&doc(&with_reader)).expect("a valid document");
+    let thresholds = next.engine().selection_thresholds();
+    assert_eq!(thresholds.len(), next.engine().profiles().len());
+    let stated = thresholds.iter().filter(|own| **own >= 0.0).count();
+    assert_eq!(
+        stated, 1,
+        "the one profile that reads affinity states its threshold"
+    );
+    next.keep_from(&standing);
+    assert_eq!(kept(&next, &standing), ([true; 3], true));
+}
+
 /// The engine caches `takes_turns` at build time. It must agree with the picker in use.
 #[cfg(feature = "in-process")]
 #[test]

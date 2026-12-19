@@ -1516,9 +1516,9 @@ fn numbers(index: &ChainIndex, count: usize) -> Vec<u32> {
     (0..count).map(number).collect()
 }
 
-/// Single cache-aware decisions record their tree/predictor and event branches
-/// and prefix outcomes for the answer that states the pick's overlap, while a pick
-/// of a non-affinity profile states nothing and reads no class.
+/// Single cache-aware decisions state their tree/predictor and event branches
+/// and prefix outcomes in their picks, while a pick of a non-affinity profile
+/// states no overlap and no class.
 #[test]
 fn selection_class_records_tree_and_event_branches_and_outcomes() {
     use selection::class_of;
@@ -1627,8 +1627,7 @@ fn selection_class_records_tree_and_event_branches_and_outcomes() {
         Some(SelectionClass::new(B::EventSpill, O::NonHolder))
     );
 
-    // A pick of a non-affinity profile reads no class, whatever an undrained pick left.
-    let _ = ask_ev(&prompt, 8, &[]);
+    // A pick of a non-affinity profile states no class.
     let (rr_affinity, _rr_index, _rr_tree) = lending_whenever();
     let rr_bed = Bed::new(rr_affinity, preset("round_robin"), 3);
     let rr_rows = records(&rr_bed.ids);

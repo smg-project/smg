@@ -8290,7 +8290,7 @@ pub struct Engine {
     /// (`Self::reads_sent_for`, `Self::reads_sent_alone_for`) and
     /// the test a full cap is held to ([`Self::keeps_for`]).
     named_by: Vec<NamedBy>,
-    /// Per profile, its prefix match threshold when it reads affinity, or `-1.0` otherwise.
+    /// Per profile, its match threshold if it reads affinity, else `-1.0`. Empty if none reads it.
     #[cfg(feature = "in-process")]
     selection_thresholds: Arc<[f32]>,
     /// Per profile, the rows a request it decides is named its holders
@@ -10376,21 +10376,25 @@ impl Engine {
             .map(|(profile, &folded)| profile.named_by(folded))
             .collect();
         #[cfg(feature = "in-process")]
-        let selection_thresholds: Arc<[f32]> = profiles
-            .iter()
-            .zip(&profile_needs)
-            .map(|(profile, needs)| {
-                if needs.affinity {
-                    profile
-                        .scorers
-                        .iter()
-                        .find_map(|stage| stage.scorer.match_threshold())
-                        .unwrap_or(DEFAULT_THRESHOLD)
-                } else {
-                    -1.0
-                }
-            })
-            .collect();
+        let selection_thresholds: Arc<[f32]> = if profile_needs.iter().any(|own| own.affinity) {
+            profiles
+                .iter()
+                .zip(&profile_needs)
+                .map(|(profile, needs)| {
+                    if needs.affinity {
+                        profile
+                            .scorers
+                            .iter()
+                            .find_map(|stage| stage.scorer.match_threshold())
+                            .unwrap_or(DEFAULT_THRESHOLD)
+                    } else {
+                        -1.0
+                    }
+                })
+                .collect()
+        } else {
+            Arc::default()
+        };
         let keepers = StagePlace::keepers(&profiles);
         // The engine's own: the session table follows a dispatch, and at a
         // release takes back the claim of a decision its commit refused or
@@ -11349,6 +11353,8 @@ impl Engine {
     #[cfg(feature = "in-process")]
     fn read_as(&self, at: usize, standing: &Self, stood: usize) -> bool {
         let asked = |of: &Self, at: usize| of.sent_of.get(at).is_some_and(Option::is_some);
+        let threshold =
+            |of: &Self, at: usize| of.selection_thresholds.get(at).copied().unwrap_or(-1.0);
         // Asked last: the two engines' lists are searched only where the
         // profile's other tables agree.
         let listed = || {
@@ -11362,8 +11368,7 @@ impl Engine {
             && self.reads_no_request[at] == standing.reads_no_request[stood]
             && self.orders[at] == standing.orders[stood]
             && self.named_by[at] == standing.named_by[stood]
-            && self.selection_thresholds[at].to_bits()
-                == standing.selection_thresholds[stood].to_bits()
+            && threshold(self, at).to_bits() == threshold(standing, stood).to_bits()
             && self.row_tests[at] == standing.row_tests[stood]
             && self.head_places[at] == standing.head_places[stood]
             && asked(self, at) == asked(standing, stood)
