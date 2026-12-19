@@ -113,7 +113,7 @@ pub(super) fn media_facts<T>(
     model_id: &str,
     read: impl FnOnce(&MediaFacts) -> T,
 ) -> T {
-    match registry.model_generation(model_id) {
+    match registry.canonical_model_generation(model_id) {
         Some(snapshot) => read(snapshot.media(read_media_facts)),
         None => read(&read_media_facts(&[])),
     }
@@ -1069,6 +1069,24 @@ mod tests {
             assert!(
                 message.starts_with("image input is not supported by model"),
                 "{message}"
+            );
+        }
+
+        #[test]
+        fn ensure_model_accepts_media_ignores_alias_to_language_model_only_worker() {
+            let backup: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("grpc://10.0.0.9:1")
+                    .model(ModelCard::new("backup-text-only").with_alias(MODEL))
+                    .worker_type(WorkerType::Regular)
+                    .runtime_type(RuntimeType::Vllm)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .label(SUPPORTS_VISION_LABEL, "false")
+                    .build(),
+            );
+            let registry = registry_with(vec![backup]);
+            assert!(
+                ensure_model_accepts_media(&registry, MODEL, &image_plan(), false, REGULAR).is_ok(),
+                "canonical capability lookup must ignore an alias pointing to a text-only worker"
             );
         }
     }

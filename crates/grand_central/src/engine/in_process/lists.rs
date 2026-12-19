@@ -26,7 +26,10 @@ use std::{
 
 #[cfg(feature = "follower")]
 use rustc_hash::{FxBuildHasher, FxHashMap};
-use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker};
+use smg_worker::{
+    identity::basic::{ConnectionMode, RuntimeType, Worker},
+    runtime::PoolRoutingSummary,
+};
 use tracing::warn;
 
 use super::{InProcess, PoolMembers};
@@ -42,13 +45,16 @@ use crate::engine::view::FixedFacts;
 ///   allocated and walked past until the list is published again.
 /// - The first read per spec pays for a fill that grows with the list. [`InProcess::set_lists`]
 ///   can move it off the request path. Later reads compare spec numbers up to the match.
-/// - With `follower`, the second field maps worker object addresses to first positions.
+/// - With `follower`, the third field maps worker object addresses to first positions.
 ///   Built on first lookup only for lists over 21 workers, it uses under 40 bytes per worker.
 #[derive(Default)]
 pub struct ListCell(
     /// Boxed: a value is aligned to cache lines of its own for the word a
     /// pick writes, which would otherwise pad every list's cell.
     OnceLock<Box<Made>>,
+    /// The routing summary the host built with the list ([`Self::with_summary`]). Only the
+    /// cell a list is published with carries one; the cells of later values hold none.
+    Option<Arc<PoolRoutingSummary>>,
     #[cfg(feature = "follower")] OnceLock<Box<Places>>,
 );
 
@@ -83,6 +89,27 @@ impl Drop for ListCell {
 }
 
 impl ListCell {
+    /// An empty cell carrying a pre-built routing summary for its list.
+    /// Reads no worker and takes no lock. The engine reads `summary` in place
+    /// of asking each worker of the list ([`PublishedList::with_summary`]), so
+    /// it must be the summary of that list's workers.
+    #[must_use]
+    pub fn with_summary(summary: Option<Arc<PoolRoutingSummary>>) -> Self {
+        Self(
+            OnceLock::new(),
+            summary,
+            #[cfg(feature = "follower")]
+            OnceLock::new(),
+        )
+    }
+
+    /// The pre-built routing summary attached to this cell, if any.
+    #[inline]
+    #[must_use]
+    pub fn summary(&self) -> Option<&Arc<PoolRoutingSummary>> {
+        self.1.as_ref()
+    }
+
     /// The value the cell took first, where that value was made under the
     /// document `number`: one read of the cell and one compare, in the
     /// caller's own code.
@@ -185,7 +212,7 @@ impl ListCell {
         workers: &Arc<[Arc<dyn Worker>]>,
         worker: &Arc<dyn Worker>,
     ) -> Option<usize> {
-        let places = self.1.get_or_init(|| Box::new(Places::of(workers)));
+        let places = self.2.get_or_init(|| Box::new(Places::of(workers)));
         debug_assert!(
             places.are_of(workers),
             "a cell is lent with the list it stands beside"
@@ -298,6 +325,13 @@ impl<'a> LentList<'a> {
             facts: None,
         }
     }
+
+    /// The pre-built routing summary carried by this list's cell, if any.
+    #[inline]
+    #[must_use]
+    pub fn summary(&self) -> Option<&'a Arc<PoolRoutingSummary>> {
+        self.cell.summary()
+    }
 }
 
 /// The number a host may state for a runtime over a transport: one for
@@ -363,10 +397,28 @@ impl PublishedList {
     /// default. Reads no worker and takes no lock.
     #[must_use]
     pub fn new(workers: Arc<[Arc<dyn Worker>]>) -> Self {
+        Self::with_summary(workers, None)
+    }
+
+    /// `workers` published with a pre-built routing summary and default facts.
+    /// Reads no worker and takes no lock. The engine reads `summary` in place
+    /// of asking each worker whether its published state is available, so it
+    /// must be the summary of these workers. With `None` it asks the workers.
+    #[must_use]
+    pub fn with_summary(
+        workers: Arc<[Arc<dyn Worker>]>,
+        summary: Option<Arc<PoolRoutingSummary>>,
+    ) -> Self {
+        debug_assert!(
+            summary
+                .as_ref()
+                .is_none_or(|summary| summary.len() == workers.len()),
+            "a list's summary must match its worker count"
+        );
         Self {
             workers,
             facts: None,
-            cell: ListCell::default(),
+            cell: ListCell::with_summary(summary),
         }
     }
 
@@ -391,15 +443,37 @@ impl PublishedList {
     /// each ask of it ([`LentList::facts`]).
     #[must_use]
     pub fn stating(workers: Arc<[Arc<dyn Worker>]>, facts: Box<[FixedFacts]>) -> Self {
+        Self::stating_with_summary(workers, facts, None)
+    }
+
+    /// [`Self::stating`] with a pre-built routing summary for `workers`. The
+    /// engine reads `summary` in place of asking each worker, so it must be
+    /// the summary of these workers ([`Self::with_summary`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `facts.len() != workers.len()`.
+    #[must_use]
+    pub fn stating_with_summary(
+        workers: Arc<[Arc<dyn Worker>]>,
+        facts: Box<[FixedFacts]>,
+        summary: Option<Arc<PoolRoutingSummary>>,
+    ) -> Self {
         assert_eq!(
             facts.len(),
             workers.len(),
             "a list is published with one fact a worker"
         );
+        debug_assert!(
+            summary
+                .as_ref()
+                .is_none_or(|summary| summary.len() == workers.len()),
+            "a list's summary must match its worker count"
+        );
         Self {
             workers,
             facts: Some(facts),
-            cell: ListCell::default(),
+            cell: ListCell::with_summary(summary),
         }
     }
 
@@ -420,6 +494,13 @@ impl PublishedList {
     #[must_use]
     pub fn workers(&self) -> &Arc<[Arc<dyn Worker>]> {
         &self.workers
+    }
+
+    /// The pre-built routing summary attached to this list, if any.
+    #[inline]
+    #[must_use]
+    pub fn summary(&self) -> Option<&Arc<PoolRoutingSummary>> {
+        self.cell.summary()
     }
 }
 

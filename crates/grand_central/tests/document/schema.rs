@@ -347,7 +347,7 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     }
     assert_eq!(
         defs["ViewSpec"]["properties"]["max_block_hashes"]["default"],
-        256
+        4_096
     );
     assert_eq!(
         defs["SessionsSpec"]["properties"]["ttl_s"]["default"],

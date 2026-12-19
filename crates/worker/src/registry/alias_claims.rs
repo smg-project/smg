@@ -7,6 +7,15 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::WorkerId;
 use crate::identity::basic::{RuntimeType, Worker};
 
+/// One active model alias passed to `Generation::of_fleet` when a fleet
+/// generation publishes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedModelAlias {
+    pub alias: String,
+    pub canonical_id: Arc<str>,
+    pub self_hosted: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct ResolvedAlias {
     pub(super) canonical_id: Arc<str>,

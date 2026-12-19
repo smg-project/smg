@@ -485,7 +485,7 @@ pub struct ViewSpec {
     pub headers: Vec<String>,
     /// How a request states its priority: a header, and the table of the
     /// header's values.
-    #[serde(skip_serializing_if = "is_default")]
+    #[serde(skip_serializing_if = "PrioritySpec::is_default")]
     pub priority: PrioritySpec,
     /// The token block size the host hashes prefixes by when no engine has
     /// published one; absent, the host's own default. The block size of
@@ -582,7 +582,7 @@ impl Default for ViewSpec {
             priority: PrioritySpec::default(),
             block_size: None,
             boundaries: Vec::new(),
-            max_block_hashes: 256,
+            max_block_hashes: 4_096,
             max_report_age_ms: None,
             labels: Vec::new(),
             zones: Vec::new(),
@@ -679,6 +679,23 @@ impl Default for PrioritySpec {
                 .collect(),
             default: 0,
         }
+    }
+}
+
+impl PrioritySpec {
+    /// Equal to `Self::default()`, read in place: building one allocates its header and values.
+    fn is_default(&self) -> bool {
+        let Self {
+            header,
+            values,
+            default,
+        } = self;
+        header == PRIORITY_HEADER
+            && *default == 0
+            && values.len() == PRIORITY_VALUES.len()
+            && values
+                .iter()
+                .all(|(value, priority)| PRIORITY_VALUES.contains(&(value.as_str(), *priority)))
     }
 }
 

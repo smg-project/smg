@@ -457,20 +457,23 @@ fn a_held_requests_fold_keeps_the_rows_its_stages_leave() {
                     };
                     let at = format!("set {set:#07b}, pool {number}, seed {seed}, places {form}");
                     assert!(
-                        leads(fold, &facts, pool, &held).is_none(),
+                        leads(fold, &facts, pool, &held, &mut Buffers::default()).is_none(),
                         "{at}: the lead sends a request held to places to the stages"
                     );
                     let whole = Set::side(pool, None, None);
+                    let plan = StagePlan::of(&profile);
+                    let planned = Planned::new(&profile, &plan);
                     let mut staged = Buffers::default();
-                    let emptied = filter(&profile, &facts, &held, &mut staged, whole);
+                    let emptied = filter(planned, &facts, &held, &mut staged, whole);
                     let below: Vec<u32> = stated
                         .iter()
                         .copied()
                         .filter(|place| (*place as usize) < pool.len())
                         .collect();
-                    let mut kept = Vec::new();
+                    let mut kept_buf = Buffers::default();
                     let tests = fold.asked(&facts, &held);
-                    let keeps = keep_held(tests, &facts, pool, &held, &mut kept);
+                    let keeps = keep_held(tests, &facts, pool, &held, &mut kept_buf);
+                    let kept = kept_buf.kept;
                     let folded = whole.folded(Some(fold));
                     let mut buf = Buffers::default();
                     assert_eq!(
@@ -503,7 +506,7 @@ fn a_held_requests_fold_keeps_the_rows_its_stages_leave() {
                     assert_eq!(plain.kept, below, "{at}: the places under the pool's end");
                     let mut both = Buffers::default();
                     assert_eq!(
-                        filter(&profile, &facts, &held, &mut both, folded),
+                        filter(planned, &facts, &held, &mut both, folded),
                         emptied,
                         "{at}: the same stage"
                     );
@@ -767,7 +770,7 @@ fn a_whole_pass_over_an_encode_items_set_is_asked_a_stage_at_a_time() {
     };
     let (shown, cx) = (PoolFacts::default(), Constraints::default());
     let staged = run_single(
-        profile,
+        Planned::new(profile, &engine.plans[usize::from(index)]),
         index,
         &facts,
         &shown,
@@ -1079,14 +1082,19 @@ fn a_sides_fold_keeps_the_rows_its_stages_leave() {
                             "{at}: a decode named beside its places"
                         );
                         let mut buf = Buffers::default();
-                        let emptied = filter(&profile, &facts, &held, &mut buf, side);
+                        let plan = StagePlan::of(&profile);
+                        let emptied =
+                            filter(Planned::new(&profile, &plan), &facts, &held, &mut buf, side);
                         let SideFold::Held(tests, classes) =
                             side_fold(&facts, side.folded(fold), &held)
                         else {
                             panic!("{at}: a side held to places is asked its fold over them");
                         };
-                        let mut kept = Vec::new();
-                        if keep_side_held(tests, &facts, pool, classes, &held, &mut kept) {
+                        let mut kept_buf = Buffers::default();
+                        let kept_ok =
+                            keep_side_held(tests, &facts, pool, classes, &held, &mut kept_buf);
+                        let kept = kept_buf.kept;
+                        if kept_ok {
                             assert_eq!(emptied, None, "{at}, places {form}: no stage empties it");
                             assert_eq!(kept, buf.kept, "{at}, places {form}: the stages' rows");
                             assert!(
@@ -1116,14 +1124,17 @@ fn a_sides_fold_keeps_the_rows_its_stages_leave() {
                         }
                     }
                     let mut buf = Buffers::default();
-                    let emptied = filter(&profile, &facts, &cx, &mut buf, side);
+                    let plan = StagePlan::of(&profile);
+                    let emptied =
+                        filter(Planned::new(&profile, &plan), &facts, &cx, &mut buf, side);
                     let SideFold::Whole(tests, classes) = side_fold(&facts, side.folded(fold), &cx)
                     else {
                         panic!("{at}: a side under no places is asked its fold over its list");
                     };
                     assert_eq!(classes, list, "{at}: the side's classes");
-                    let mut kept = Vec::new();
-                    let stands = keep_side_folded(tests, &facts, pool, classes, &cx, &mut kept);
+                    let mut kept_buf = Buffers::default();
+                    let stands = keep_side_folded(tests, &facts, pool, classes, &cx, &mut kept_buf);
+                    let kept = kept_buf.kept;
                     if stands {
                         assert_eq!(emptied, None, "{at}: no stage empties the side");
                         assert_eq!(kept, buf.kept, "{at}: the rows the stages leave");
@@ -1188,13 +1199,16 @@ fn a_sides_fold_keeps_the_rows_its_stages_leave() {
             let SideFold::Whole(tests, classes) = side_fold(&facts, side, &cx) else {
                 panic!("a side under no places is asked its fold over its list");
             };
-            let mut kept = Vec::new();
+            let mut kept_buf = Buffers::default();
             assert_eq!(
-                keep_side_folded(tests, &facts, &rows, classes, &cx, &mut kept),
+                keep_side_folded(tests, &facts, &rows, classes, &cx, &mut kept_buf),
                 ahead < FOLD_LEAD,
                 "list {list:?}: {ahead} rows of the class refused ahead of the first one kept"
             );
-            assert_eq!(kept.len(), if ahead < FOLD_LEAD { 8 - ahead } else { 0 });
+            assert_eq!(
+                kept_buf.kept.len(),
+                if ahead < FOLD_LEAD { 8 - ahead } else { 0 }
+            );
             // Held to the places behind the refused rows of the class, the
             // side's lead counts the rows at its places alone: its first
             // row of the class is kept, however many were refused ahead of
@@ -1216,14 +1230,18 @@ fn a_sides_fold_keeps_the_rows_its_stages_leave() {
                 let SideFold::Held(tests, classes) = side_fold(&facts, side, &held) else {
                     panic!("a held side is asked its fold over the rows at its places");
                 };
-                let mut kept = Vec::new();
+                let mut kept_buf = Buffers::default();
                 assert_eq!(
-                    keep_side_held(tests, &facts, &rows, classes, &held, &mut kept),
+                    keep_side_held(tests, &facts, &rows, classes, &held, &mut kept_buf),
                     stands,
                     "list {list:?}: {ahead} rows of the class refused, held to {} places",
                     stated.len()
                 );
-                assert_eq!(kept.len(), rows_kept, "list {list:?}, {ahead} refused");
+                assert_eq!(
+                    kept_buf.kept.len(),
+                    rows_kept,
+                    "list {list:?}, {ahead} refused"
+                );
             }
         }
     }
@@ -1259,13 +1277,17 @@ fn a_held_fold_keeps_every_row_in_the_room_of_its_places() {
         };
         let at = format!("held to {} places", stated.len());
         let exact = stated.len() == rows.len();
-        let mut kept = Vec::with_capacity(rows.len());
-        let room = kept.capacity();
+        let mut kept_buf = Buffers::default();
+        kept_buf.kept.reserve(rows.len());
+        let room = kept_buf.kept.capacity();
         let tests = every.asked(&facts, &held);
-        assert!(keep_held(tests, &facts, &rows, &held, &mut kept), "{at}");
-        assert_eq!(kept, all, "{at}: a single request's rows");
         assert!(
-            !exact || kept.capacity() == room,
+            keep_held(tests, &facts, &rows, &held, &mut kept_buf),
+            "{at}"
+        );
+        assert_eq!(kept_buf.kept, all, "{at}: a single request's rows");
+        assert!(
+            !exact || kept_buf.kept.capacity() == room,
             "{at}: no row grew the list"
         );
         let class: &[u32] = &[1];
@@ -1273,15 +1295,16 @@ fn a_held_fold_keeps_every_row_in_the_room_of_its_places() {
         let SideFold::Held(tests, classes) = side_fold(&facts, side, &held) else {
             panic!("{at}: a held side is asked its fold over the rows at its places");
         };
-        let mut kept = Vec::with_capacity(rows.len());
-        let room = kept.capacity();
+        let mut kept_buf = Buffers::default();
+        kept_buf.kept.reserve(rows.len());
+        let room = kept_buf.kept.capacity();
         assert!(
-            keep_side_held(tests, &facts, &rows, classes, &held, &mut kept),
+            keep_side_held(tests, &facts, &rows, classes, &held, &mut kept_buf),
             "{at}"
         );
-        assert_eq!(kept, all, "{at}: a side's rows");
+        assert_eq!(kept_buf.kept, all, "{at}: a side's rows");
         assert!(
-            !exact || kept.capacity() == room,
+            !exact || kept_buf.kept.capacity() == room,
             "{at}: no row grew the list"
         );
     }

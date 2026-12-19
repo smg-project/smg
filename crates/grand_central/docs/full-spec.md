@@ -1,6 +1,7 @@
 # The full policy spec in one file
 
-**This page states the target design of the policy spec, which is not built yet; [What changed against the spec on main](#what-changed-against-the-spec-on-main) lists each difference.**
+**Main reads this target spec but for the keys and names below; [What changed against the spec on main](#what-changed-against-the-spec-on-main) lists the changes, and main has made some already.**
+**Unread on main: `has-capacity.limits`, `has-capacity.refusal`, `rate_limits[].tenants`, `queues[].limit_percent`, and the load-limit names `candidate.in_flight`, `request.prompt_tokens` and `request.max_output_tokens`.**
 
 The page shows every key of the target spec at once, as one annotated file.
 Each key is shown with its default, and a comment says what the key is for.
@@ -46,7 +47,7 @@ view:
   headers: []                      # request headers a stage may read; at most 256, lower case
   block_size:                      # token block size for prefix hashes; unset = the gateway's own
   boundaries: []                   # token positions the hash index and the prefix ring key on
-  max_block_hashes: 256            # prefix block hashes a request carries; 1 to 8190
+  max_block_hashes: 4096           # prefix block hashes a request carries; 1 to 8190
   max_report_age_ms:               # an older load report counts as missing; unset = no limit
   labels: []                       # worker labels a stage may read; at most 64; key or key=value
   zones: []                        # zones a stage may tell apart; at most 256
@@ -200,7 +201,7 @@ admissions:                        # at most 16
         max:
       size:                        # the most requests held over all queues; default the sum of the queues' sizes
       refusal:                     # how a request is answered that a full queue refuses, or that waited its queue's timeout_ms
-        status: 503                # the answer's status
+        status: 429                # the answer's status
         headers: {}                # headers added to the answer; Retry-After is computed
       queues:                      # required; 1 to 8; the queue of the higher priority goes first
         - priority:                # one priority value, and no two queues share one; unset = the top queue, one at most

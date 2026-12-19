@@ -20,7 +20,7 @@ smg_policy_sheds_total{reason="flow-limit",name="admission"} 1
     assert_eq!(trace.without_controller["no-session"], 1);
     assert_eq!(trace.local_sheds["flow-limit/admission"], 1);
 
-    let findings = check_controller(&trace, false);
+    let findings = check_controller(&trace);
     assert_eq!(findings.len(), 2, "{findings:?}");
     assert!(
         findings[0].contains("placed 2 request(s) without its controller")
@@ -33,9 +33,6 @@ smg_policy_sheds_total{reason="flow-limit",name="admission"} 1
             && findings[1].contains("flow-limit/admission=1"),
         "{findings:?}"
     );
-
-    // Explicitly allowing local placement suppresses the default findings.
-    assert!(check_controller(&trace, true).is_empty());
 }
 
 #[test]
@@ -49,16 +46,16 @@ smg_worker_selection_total{policy="controller",connection_mode="grpc"} 10
     assert_eq!(trace.by_controller, 10);
     assert_eq!(trace.placed_locally(), 0);
     assert_eq!(trace.shed_locally(), 0);
-    assert!(check_controller(&trace, false).is_empty());
+    assert!(check_controller(&trace).is_empty());
 }
 
 #[test]
 fn explain_local_decision_fails_controller_check() {
     let mut trace = Trace::default();
-    assert!(check_controller(&trace, false).is_empty());
+    assert!(check_controller(&trace).is_empty());
 
     trace.explained_locally.insert("e2e-2-burst".to_string());
-    let findings = check_controller(&trace, false);
+    let findings = check_controller(&trace);
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(
         findings[0].contains("1 local decision(s)") && findings[0].contains("`e2e-2-burst`"),
@@ -67,7 +64,7 @@ fn explain_local_decision_fails_controller_check() {
 
     let mut ambiguous = Trace::default();
     ambiguous.explained_ambiguous.insert("shared".to_string());
-    let findings = check_controller(&ambiguous, false);
+    let findings = check_controller(&ambiguous);
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(
         findings[0].contains("shared lookup key(s)") && findings[0].contains("`shared`"),
@@ -730,5 +727,72 @@ expect:
         both.explained_locally,
         BTreeSet::from(["gateway:dup".to_string(), "g2:dup".to_string()]),
         "{both:?}"
+    );
+}
+
+/// The findings of decision origin for a one-gateway controller cell whose
+/// `expect` holds `entries` beside its answers, on the gateway's `page`.
+async fn origin_findings(entries: &str, page: &str) -> Vec<String> {
+    use crate::bed::tests::bed_of;
+
+    let bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let text = format!(
+        "shows: A cell.\ncontroller: {{ replicas: [c1] }}\nworkers: [{{ name: a }}]\n\
+         script: [{{ send: {{ as: one }} }}]\nexpect:\n  - answers: {{ of: one, status: 200 }}\n\
+         {entries}"
+    );
+    let loaded = Loaded {
+        name: "controller/stated".to_string(),
+        dir: Default::default(),
+        cell: cell::parse(&text).unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: BTreeMap::new(),
+    };
+    let page = metrics::parse(page);
+    let client = http::client().unwrap();
+    let pages = [("gateway", page.as_slice())];
+    check(&loaded, &Receipts::default(), &bed, &client, &pages)
+        .await
+        .1
+}
+
+#[tokio::test]
+async fn a_count_the_cell_states_is_its_own_and_every_other_row_is_a_finding() {
+    let page = "smg_policy_placed_without_controller_total{reason=\"no-session\"} 4\n\
+                smg_policy_placed_without_controller_total{reason=\"late\"} 1\n\
+                smg_policy_sheds_total{reason=\"flow-limit\",name=\"admission-limit\"} 3\n";
+    let no_session = "  - metric: { name: smg_policy_placed_without_controller_total, \
+                      labels: { reason: no-session }, is: 4 }\n";
+    let sheds = "  - metric: { name: smg_policy_sheds_total, \
+                 labels: { reason: flow-limit, name: admission-limit }, is: 3 }\n";
+
+    // One reason stated: the other reason and the refusals are still findings.
+    let findings = origin_findings(no_session, page).await;
+    assert_eq!(findings.len(), 2, "{findings:?}");
+    assert!(
+        findings[0].contains("placed 1 request(s) without its controller")
+            && findings[0].contains("late=1")
+            && !findings[0].contains("no-session"),
+        "{findings:?}"
+    );
+    assert!(
+        findings[1].contains("refused 3 request(s) without its controller"),
+        "{findings:?}"
+    );
+
+    // An entry of no label states every reason, and the refusals are stated beside it.
+    let every = "  - metric: { name: smg_policy_placed_without_controller_total, is: 5 }\n";
+    let findings = origin_findings(&format!("{every}{sheds}"), page).await;
+    assert!(findings.is_empty(), "{findings:?}");
+
+    // An entry of another label value, or of another gateway's page, states nothing here.
+    let other = "  - metric: { name: smg_policy_placed_without_controller_total, \
+                 labels: { reason: busy }, min: 1 }\n\
+                 \x20 - metric: { of: c1, name: smg_policy_sheds_total, is: 3 }\n";
+    let findings = origin_findings(other, page).await;
+    assert_eq!(findings.len(), 2, "{findings:?}");
+    assert!(
+        findings[0].contains("placed 5 request(s) without its controller"),
+        "{findings:?}"
     );
 }

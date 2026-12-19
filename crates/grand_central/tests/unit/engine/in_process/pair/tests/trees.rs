@@ -393,10 +393,10 @@ fn a_pairs_request_of_text_reads_the_record_on_both_sides() {
     }
 }
 
-/// The record stops at 256 hashes by default. Both trees match all 1,024 blocks, as in the gateway.
+/// The record stops at 4,096 hashes by default. Both trees match all 14,000 blocks, as in the gateway.
 #[test]
 fn a_long_conversation_returns_to_its_pair_inside_its_sides_trees() {
-    let long = tokens(1_000, 1_024);
+    let long = tokens(1_000, 14_000);
     let lent = Lent::of([Some(16); 2]);
     let first = lent.decide(&long, 1).0;
     for seed in 2..18 {

@@ -7,20 +7,18 @@
 //! decision turned back behind its issue keeps its entry: a false entry costs one miss on its
 //! worker, where no entry costs one miss on some worker, and it is true once followed. The keys
 //! hold no hash kind: a host that makes its own hashes keeps a text request's apart from a token
-//! request's. The record is the same under either [`IndexKind`](crate::document::spec::IndexKind):
-//! a key is a block of the request under `tree`, a boundary of the view it reaches under `hash`.
+//! request's. A key is a block of the request under `tree`, a boundary of the view it reaches
+//! under `hash` ([`IndexKind`](crate::document::spec::IndexKind)); the record is the same.
 //!
 //! Nothing is locked or ordered against another thread: a read takes `&self` and writes nothing;
-//! a write takes `&mut self`. A caller folds a request's keys once ([`PrefixPredictor::fold_into`])
-//! and hands them to the read and to the write behind it. Ticks and stamps are the caller's clock;
-//! the predictor reads none.
+//! a write takes `&mut self`. Ticks and stamps are the caller's clock; the predictor reads none.
 //!
 //! Memory: 32 bytes a block and 13 a bucket of its map, about 55 together (a map holds a key
 //! in halves, so no bucket is padded), and 4 more under stamps. A block sent to more than one
 //! worker keeps a list: 2 bytes a worker, room for eight places or twice its workers at most,
 //! whichever is more, and 24 of its own. The blocks stand in pieces of 4,096 that never move,
 //! but for the first, which starts at 64 and doubles to a whole piece; the keys stand in 256
-//! maps by their top byte, so a growth moves one map's entries.
+//! maps, so a growth moves one map's entries.
 //!
 //! # Invariants
 //! - A worker's blocks along a request are a leading part of it, so a read probes the last key,
@@ -44,8 +42,7 @@ use crate::engine::view::{fold_block, WorkerId};
 
 /// No block: the end of a list, and the block before a request's first.
 const NONE: u32 = u32::MAX;
-/// In a block's links: the block is on neither list, the ends or the
-/// blocks that wait.
+/// In a block's links: the block is on neither list, the ends or the blocks that wait.
 const UNLISTED: u32 = u32::MAX - 1;
 /// In a block's count of followers: the entry is free.
 const FREE: u32 = u32::MAX;
@@ -66,9 +63,8 @@ const fn map_of(key: u64) -> usize {
     (key >> 56) as usize
 }
 
-/// A block's key as a map holds it: in halves, so that the key and the
-/// block's place fill an entry of twelve bytes. A whole word is aligned
-/// to eight, and the entry is then padded to sixteen.
+/// A block's key as a map holds it: in halves, so that the key and the block's place fill an
+/// entry of twelve bytes; a whole word is aligned to eight and would pad it to sixteen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Halves([u32; 2]);
 
@@ -95,8 +91,8 @@ struct Block {
     before: u32,
     /// How many blocks have it before them; `FREE` in a free entry.
     after: u32,
-    /// The next older block of the list of ends, or the block linked after it among those
-    /// that wait (a place, not an age); `UNLISTED` off both lists.
+    /// The next older block of the list of ends, or the one linked after it among those that wait
+    /// (a place, not an age); `UNLISTED` off both lists.
     older: u32,
     /// The next newer block of the list of ends, or the block linked
     /// before it among those that wait; `UNLISTED` off both lists.
@@ -125,13 +121,11 @@ impl Block {
         touched: 0,
     };
 
-    /// Whether no worker is left of the block.
     const fn unheld(&self) -> bool {
         self.lone == NOBODY && self.group == NONE
     }
 
-    /// Whether the block waits to leave: none follows it and no worker is
-    /// left of it.
+    /// Whether the block waits to leave: none follows it and no worker is left of it.
     const fn waits(&self) -> bool {
         self.after == 0 && self.unheld()
     }
@@ -195,7 +189,6 @@ pub struct PrefixPredictor {
     bound: usize,
     /// The placements held: a block for each worker sent it.
     placements: usize,
-    /// The blocks held.
     blocks: usize,
     /// The placements a write did not make, for the bound or for places.
     dropped: u64,
@@ -230,31 +223,25 @@ impl<'a> DeepestPrefix<'a> {
         self.blocks
     }
 
-    /// Whether the deepest block's last use was at `tick`: it was made at
-    /// that tick, or a write at that tick ended at it. `false` where no
-    /// worker was sent the request's first block.
+    /// Whether the deepest block's last use was at `tick`: it was made at that tick, or a write at
+    /// that tick ended at it. `false` where no worker was sent the request's first block.
     ///
-    /// An owner may pass no write where a read finds the whole request
-    /// ([`Self::blocks`] is the count of its keys), its end fresh at the
-    /// owner's tick and the picked worker among [`Self::holders`]: while
-    /// the record stands as read, that write would add no placement and
-    /// move no tick, only make the end the newest of the list again. The
-    /// list of ends is then true to one tick. A tick is sixteen bits: a
-    /// block last used 65,536 ticks ago reads fresh through that one tick,
-    /// and the moves of the list in it are passed.
+    /// An owner may pass no write where a read finds the whole request ([`Self::blocks`] is the
+    /// count of its keys), its end fresh at the owner's tick and the picked worker among
+    /// [`Self::holders`]: while the record stands as read, that write would add no placement and
+    /// move no tick, only make the end the newest of the list again. The list of ends is then true
+    /// to one tick. A tick is sixteen bits: a block last used 65,536 ticks ago reads fresh through
+    /// that one tick, and the moves of the list in it are passed.
     pub fn fresh(&self, tick: u16) -> bool {
         self.at != NONE && self.predictor.block(self.at).touched == tick
     }
 
-    /// Whether the deepest block was stamped within `within` milliseconds
-    /// before `now`, on the clock its writes stamp by
-    /// ([`PrefixPredictor::record_stamped`]): the block was made, gained a
-    /// worker, or had a write start behind it or end at it that lately.
-    /// `false` where no worker was sent the request's first block, and for
-    /// a block no stamp was written for. The stamp is the block's, not a
-    /// worker's: every worker sent the block reads by it. A stamp wraps at
-    /// 2^31 milliseconds (about 24.8 days): a block last stamped that long
-    /// ago reads as stamped now, for the length of the time asked.
+    /// Whether the deepest block was stamped within `within` milliseconds before `now`, on the
+    /// clock its writes stamp by ([`PrefixPredictor::record_stamped`]): the block was made, gained
+    /// a worker, or had a write start behind it or end at it that lately. `false` where no worker
+    /// was sent the request's first block, and for a block no stamp was written for. The stamp is
+    /// the block's, not a worker's. A stamp wraps at 2^31 milliseconds (about 24.8 days): a block
+    /// last stamped that long ago reads as stamped now, for the length of the time asked.
     #[cfg_attr(
         not(any(test, feature = "in-process")),
         expect(dead_code, reason = "the engine over worker lists reads it")
@@ -286,9 +273,8 @@ impl<'a> DeepestPrefix<'a> {
 }
 
 impl PrefixPredictor {
-    /// A predictor that holds `bound` placements at most: a block sent to
-    /// a worker is one, so a document's size bound divided by its block's
-    /// size.
+    /// A predictor that holds `bound` placements at most: a block sent to a worker is one, so a
+    /// document's size bound divided by its block's size.
     pub fn new(bound: usize) -> Self {
         Self {
             chunks: Vec::new(),
@@ -316,7 +302,6 @@ impl PrefixPredictor {
         }
     }
 
-    /// The most placements held.
     pub fn bound(&self) -> usize {
         self.bound
     }
@@ -333,7 +318,6 @@ impl PrefixPredictor {
         self.placements
     }
 
-    /// Whether nothing is held.
     pub fn is_empty(&self) -> bool {
         self.placements == 0
     }
@@ -353,8 +337,8 @@ impl PrefixPredictor {
     /// A request's keys into `keys`, one a block: each is the fold of the
     /// hashes up to its block under `seed`, the request's cache namespace
     /// ([`RequestFacts::namespace_seed`](crate::engine::RequestFacts::namespace_seed)).
-    /// The same blocks under another seed are another prefix. `keys` is
-    /// cleared and filled, and allocates only while it grows.
+    /// The same blocks under another seed are another prefix. `keys` is cleared and filled, and
+    /// allocates only while it grows. One fold serves a read and the write behind it.
     pub fn fold_into(keys: &mut Vec<u64>, seed: u64, hashes: &[u64]) {
         keys.clear();
         let mut key = seed;
@@ -438,8 +422,7 @@ impl PrefixPredictor {
     /// last block where it holds the request whole), at each block it makes or that stood and
     /// gains the worker, and at the block it ends at. So a later request that shares with the
     /// worker a leading part of this one, reaching the block the write started behind, reads a
-    /// block stamped now ([`DeepestPrefix::stamped_within`]). The first such write makes the
-    /// stamps' column.
+    /// block stamped now ([`DeepestPrefix::stamped_within`]).
     ///
     /// `kept` says the caller kept the write past its instant, so another write may have stamped
     /// a block of it since. Such a write moves no later stamp back: a block keeps a stamp ahead
@@ -500,8 +483,6 @@ impl PrefixPredictor {
         };
         let need = blocks - held;
         if STAMPED {
-            // The block the write starts behind, and where the worker
-            // holds the request whole, the block it ends at.
             self.stamp(before, stamp, kept);
         }
         if need == 0 {
@@ -545,9 +526,8 @@ impl PrefixPredictor {
                         self.link_newest(before);
                     }
                 }
-                // Such a block may wait. The write gives it a worker, so
-                // it leaves the list of those that wait first. The
-                // write's end left that list above.
+                // Such a block may wait: the write gives it a worker, so it leaves the list of
+                // those that wait first. The write's end left that list above.
                 if block != end && self.block(block).waits() {
                     self.unlink_waiting(block);
                 }
@@ -598,15 +578,13 @@ impl PrefixPredictor {
         }
     }
 
-    /// The work that waits, `budget` steps of it at most, on the decider's
-    /// thread as it leaves a turn. A block that none follows and no worker
-    /// is left of leaves first. The oldest blocks leave while more
-    /// placements are held than the bound. The placements of the workers
-    /// that left are taken out, and a path no worker is left of leaves
-    /// from its deep end. A step visits one entry, takes one block out or
-    /// passes over one that others follow, so a call takes out `budget`
-    /// blocks at most. Returns the steps taken: fewer than `budget` where
-    /// nothing waits.
+    /// The work that waits, `budget` steps of it at most, on the decider's thread as it leaves a
+    /// turn: a block that none follows and no worker is left of leaves first, then the oldest
+    /// blocks while more placements are held than the bound (the order of `forget_one`); the
+    /// placements of the workers that left are taken out, and a path no worker is left of leaves
+    /// from its deep end. A step visits one entry, takes one block out or passes over one that
+    /// others follow, so a call takes out `budget` blocks at most. Returns the steps taken: fewer
+    /// than `budget` where nothing waits.
     pub fn sweep(&mut self, budget: usize) -> usize {
         let mut steps = 0;
         while steps < budget {
@@ -673,9 +651,8 @@ impl PrefixPredictor {
         self.passes(self.block(block), ask).then_some(block)
     }
 
-    /// How many of the request's first `within` blocks pass, and the last
-    /// of them. The blocks that pass are a leading part of the request, so
-    /// the last one first, then by halves.
+    /// How many of the request's first `within` blocks pass, and the last of them. The blocks that
+    /// pass are a leading part of the request, so the last one first, then by halves.
     fn depth(&self, keys: &[u64], within: usize, ask: Ask<'_>) -> (usize, u32) {
         let Some(last) = within.checked_sub(1) else {
             return (0, NONE);
@@ -758,10 +735,9 @@ impl PrefixPredictor {
         true
     }
 
-    /// The block of `key` and whether the call made it: a new block of one
-    /// worker behind `before`, made at `tick`, where the key had none.
-    /// `None` past the entries a link can name. A key that stands takes
-    /// no entry. In line in each body of a write.
+    /// The block of `key` and whether the call made it: a new block of one worker behind `before`,
+    /// made at `tick`, where the key had none. `None` past the entries a link can name, never for
+    /// a key that stands: it takes no entry. In line in each body of a write.
     #[inline(always)]
     fn take(&mut self, key: u64, before: u32, place: u16, tick: u16) -> Option<(u32, bool)> {
         let vacant = match self.maps[map_of(key)].entry(Halves::of(key)) {
@@ -853,7 +829,6 @@ impl PrefixPredictor {
         }
     }
 
-    /// Puts a block that waits first on its list.
     fn link_waiting(&mut self, at: u32) {
         let first = mem::replace(&mut self.waiting, at);
         let block = self.block_mut(at);
@@ -864,7 +839,6 @@ impl PrefixPredictor {
         }
     }
 
-    /// Takes a block off the list of those that wait.
     fn unlink_waiting(&mut self, at: u32) {
         let block = self.block_mut(at);
         let older = mem::replace(&mut block.older, UNLISTED);
@@ -1042,9 +1016,8 @@ impl PrefixPredictor {
         }
     }
 
-    /// A pass over every entry held now: it takes out the placements of
-    /// the workers that left before it began. A pass over no entry ends
-    /// at once.
+    /// A pass over every entry held now, taking out the placements of the workers that left before
+    /// it began. A pass over no entry ends at once.
     fn begin_pass(&mut self) {
         mem::swap(&mut self.clearing, &mut self.gone);
         self.cursor = 0;
@@ -1097,9 +1070,8 @@ impl PrefixPredictor {
                     self.groups[block.group as usize] = group;
                 }
             }
-            // No block waits while the pass visits, so one the visit
-            // leaves with no worker and no follower is an end of the
-            // list, and goes at once.
+            // No block waits while the pass visits, so one the visit leaves with no worker and no
+            // follower is an end of the list, and goes at once.
             if self.block(at).waits() {
                 self.drop_block(at, NONE);
             }

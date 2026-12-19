@@ -17,7 +17,7 @@ use smg_grand_central::{
     document::MANUAL_SESSION_HEADER,
     engine::{
         Demands, Identity, PlaceRequest, PromptEntry, RequestMaker, ShedReason, TokenKey, Unplaced,
-        WorkerLists,
+        WorkerLists, WorkerRule,
     },
     policies::consistent_hashing::LentRing,
     tracking::{Outcome, Placement, Side, TransportClass},
@@ -42,6 +42,8 @@ impl PromptEntry for Whole {
 
 pub(super) const KEYED: &str = "place_keyed";
 
+pub(super) const KEYED_RULED: &str = "place_keyed_ruled";
+
 pub(super) fn named(value: &str) -> String {
     let known = matches!(
         value,
@@ -51,6 +53,7 @@ pub(super) fn named(value: &str) -> String {
             | pair::NAMED
             | handed::ENTRY
             | KEYED
+            | KEYED_RULED
             | by_answer::ENTRY
     ) || ruled::names(value);
     assert!(known, "no entry {value}");
@@ -61,10 +64,12 @@ static ASKED: AtomicBool = AtomicBool::new(false);
 
 static KEYED_ASKED: AtomicBool = AtomicBool::new(false);
 
+static KEYED_RULED_ASKED: AtomicBool = AtomicBool::new(false);
+
 /// Within the placement entries, keyed cells require `place_keyed` and vice versa.
 /// The cell's sessions supply the keys, so a keyed cell needs a sessions rule.
 pub(super) fn asked(run: &Run, host: &Host) -> bool {
-    let states_key = run.entry == KEYED;
+    let states_key = matches!(run.entry.as_str(), KEYED | KEYED_RULED);
     let asks = matches!(
         &*run.entry,
         "place" | worded::ENTRY | handed::ENTRY | by_answer::ENTRY
@@ -98,7 +103,8 @@ pub(super) fn asked(run: &Run, host: &Host) -> bool {
         "place_keyed takes a cell under a sessions rule: its sessions name the keys"
     );
     ASKED.store(true, Ordering::Relaxed);
-    KEYED_ASKED.store(states_key, Ordering::Relaxed);
+    KEYED_ASKED.store(run.entry == KEYED, Ordering::Relaxed);
+    KEYED_RULED_ASKED.store(run.entry == KEYED_RULED, Ordering::Relaxed);
     true
 }
 
@@ -178,24 +184,33 @@ pub(super) fn one_held(
 /// As in the gateway, let the engine derive the key from the stock session header. The cell's
 /// own request is not forwarded.
 pub(super) fn keyed(host: &Host, key: &str) -> Option<u32> {
-    keyed_of::<false>(host, key)
+    keyed_of::<false, false>(host, key)
 }
 
 /// `--key-body 1` supplies the prompt token count as the gateway does under token limits.
 /// Charging an input kind needs a cached estimate, even when a session pin would otherwise
 /// skip the holder lookup. Specialize on `SIZED` to spare other keyed runs the size check.
 pub(super) fn keyed_sized(host: &Host, key: &str) -> Option<u32> {
-    keyed_of::<true>(host, key)
+    keyed_of::<true, false>(host, key)
+}
+
+/// Keyed placement carrying an all-accepting route `admits` rule (`place_keyed_ruled`).
+pub(super) fn keyed_ruled(host: &Host, key: &str) -> Option<u32> {
+    keyed_of::<false, true>(host, key)
 }
 
 #[inline(always)]
-fn keyed_of<const SIZED: bool>(host: &Host, key: &str) -> Option<u32> {
+fn keyed_of<const SIZED: bool, const RULED: bool>(host: &Host, key: &str) -> Option<u32> {
     let headers = [(MANUAL_SESSION_HEADER, key)];
+    let every: WorkerRule<'static> = &|_| true;
     let request = {
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
         request.prompt.tokens = Some(&PROMPT);
         request.prompt.entry = Some(&Whole);
         request.headers = &headers;
+        if RULED {
+            request.admits = Some(every);
+        }
         if SIZED {
             request.body_tokens = PROMPT.len() as u32;
         }
@@ -401,6 +416,9 @@ pub(super) fn said(placement: &mut Placement<'_>) {
 }
 
 pub(super) fn word() -> &'static str {
+    if KEYED_RULED_ASKED.load(Ordering::Relaxed) {
+        return " entry=place_keyed_ruled";
+    }
     if KEYED_ASKED.load(Ordering::Relaxed) {
         return " entry=place_keyed";
     }

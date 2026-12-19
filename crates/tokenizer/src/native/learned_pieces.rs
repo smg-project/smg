@@ -2,8 +2,8 @@
 //!
 //! A thread clears its own table of short pieces ([`ShortPieceTable`]) whole at its share, so it
 //! merges the same words again after every clear, and each thread merges what another has
-//! merged. This table is the encoder's, like the seed, and an encoder has one once enough
-//! threads call it (the parent module's `LEARNED_FROM_THREADS`).
+//! merged. This table is the encoder's, like the seed; an encoder has one once enough threads
+//! call it (the parent module's `LEARNED_FROM_THREADS`).
 //!
 //! A thread that has cleared its own table asks this one, before merging, for a piece that
 //! neither its table nor the seed holds. It keeps what it finds the way it keeps a seeded piece,
@@ -54,7 +54,6 @@ impl Deref for PartRead<'_> {
     }
 }
 
-/// The table; see the module documentation.
 pub(super) struct LearnedPieces {
     parts: Box<[Part]>,
     /// The entries one part is sized for.
@@ -76,7 +75,6 @@ impl LearnedPieces {
         }
     }
 
-    /// The entries the table was made for.
     #[cfg(test)]
     pub(super) fn entries(&self) -> usize {
         self.part_bound * PARTS
@@ -124,9 +122,8 @@ impl LearnedPieces {
         if part.full.get().is_some() {
             return;
         }
-        // Refused at the slots of the part's bound: the part is full. (Ids a table takes at no
-        // size, none or more than 15, are refused in a part that can still grow: nothing is set
-        // down.)
+        // Refused at the slots of the part's bound means full. Ids a table takes at no size (none,
+        // or more than 15) are refused in a part that can still grow: nothing is set down.
         if !open.insert(key, ids, self.part_bound)
             && open.len() >= open.fill_bound()
             && open.slots() >= ShortPieceTable::slots_for(self.part_bound)
@@ -154,7 +151,6 @@ mod tests {
         Some(ids)
     }
 
-    /// The `i`-th of a run of distinct pieces.
     fn word(i: usize) -> Vec<u8> {
         format!("w{i}").into_bytes()
     }

@@ -57,7 +57,7 @@ pub(super) fn served(object: &dyn Worker) -> Arc<[String]> {
 enum Write {
     Tell((ObjectStatus, ObjectStatus)),
     /// A row or policy rebuild of the same worker. The flag marks changed overload thresholds.
-    Rebuilt(bool),
+    Rebuilt(#[cfg(feature = "controller")] bool),
     Connect,
     Drain,
 }
@@ -65,7 +65,7 @@ enum Write {
 impl Write {
     fn next(self, from: ObjectStatus) -> Option<ObjectStatus> {
         let to = match self {
-            Self::Tell(_) | Self::Rebuilt(_) => return None,
+            Self::Tell(_) | Self::Rebuilt(..) => return None,
             Self::Connect if from == ObjectStatus::Draining => return None,
             Self::Connect => ObjectStatus::Ready,
             Self::Drain => ObjectStatus::Draining,
@@ -265,13 +265,17 @@ impl<G: Generation> Objects<G> {
         row: WorkerId,
         revision: u64,
         term: Option<u64>,
-        rethresholded: bool,
+        #[cfg(feature = "controller")] rethresholded: bool,
     ) {
         let word = LeadWord {
             term,
             ..LeadWord::FREE
         };
-        self.row_status(store, row, revision, word, Write::Rebuilt(rethresholded));
+        let write = Write::Rebuilt(
+            #[cfg(feature = "controller")]
+            rethresholded,
+        );
+        self.row_status(store, row, revision, word, write);
     }
 
     /// A replacement after a threshold change outside a row write can inherit an
@@ -286,7 +290,11 @@ impl<G: Generation> Objects<G> {
         leads: &dyn Fn() -> bool,
     ) {
         let word = LeadWord::of(leads);
-        self.row_status(store, row, revision, word, Write::Rebuilt(true));
+        let write = Write::Rebuilt(
+            #[cfg(feature = "controller")]
+            true,
+        );
+        self.row_status(store, row, revision, word, write);
     }
 
     fn row_status(
@@ -350,7 +358,7 @@ impl<G: Generation> Objects<G> {
             };
             if told.stands().is_none() {
                 let back = match write {
-                    Write::Tell(_) | Write::Rebuilt(_) => {
+                    Write::Tell(_) | Write::Rebuilt(..) => {
                         Self::table_status(store, standing).or(left)
                     }
                     Write::Connect | Write::Drain => None,
