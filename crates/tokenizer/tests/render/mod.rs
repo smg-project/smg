@@ -15,3 +15,4 @@ mod kimi_k3_renderer;
 mod kimi_tools_key_order;
 mod minimax_m31_thinking_switch;
 mod minimax_root_role_renderer;
+mod mistral_v15_renderer;

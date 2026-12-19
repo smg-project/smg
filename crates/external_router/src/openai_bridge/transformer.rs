@@ -9,22 +9,17 @@ use tracing::warn;
 
 use super::ResponseFormat;
 
-/// Transform a `ToolExecutionOutput` into a `ResponseOutputItem` using a
-/// pre-resolved `ResponseFormat`.
+/// Transform a `ToolExecutionOutput` into a `ResponseOutputItem` for `response_format`.
 ///
-/// `response_format` must be resolved via the session's exposed-name map
-/// (e.g. [`super::lookup_tool_format`]) — `output.tool_name` carries the
-/// *invoked/exposed* name after session-side rewriting, so a fresh
-/// registry lookup against `(output.server_key, output.tool_name)` would
-/// miss for disambiguated names like `mcp_<server>_<tool>`.
+/// `response_format` must be resolved via the session's exposed-name map (e.g.
+/// [`super::lookup_tool_format`]): `output.tool_name` is the invoked/exposed name after
+/// session-side rewriting, so a registry lookup on `(output.server_key, output.tool_name)` misses
+/// disambiguated names like `mcp_<server>_<tool>`.
 ///
-/// On `is_error`: only `mcp_call` surfaces the failure (`status: "failed"`,
-/// `error: Some(msg)`). The four hosted-builtin variants always emit
-/// `status: "completed"` — that matches OpenAI cloud's de-facto behavior
-/// (the cloud's native `web_search_call`/`code_interpreter_call`/etc.
-/// don't emit `Failed` for soft failures like empty results or rate
-/// limits, and many MCP servers set `isError: true` for those very cases).
-/// The error context lives in the item's content, not in `status`.
+/// On `is_error` only `mcp_call` surfaces the failure (`status: "failed"`, `error: Some(msg)`).
+/// The four hosted-builtin variants always emit `status: "completed"`, as OpenAI's native tools
+/// do for soft failures such as empty results or rate limits, which many MCP servers report as
+/// `isError: true`. The error context stays in the item's content, not in `status`.
 pub fn transform_tool_output(
     output: &smg_mcp::ToolExecutionOutput,
     response_format: ResponseFormat,
@@ -43,10 +38,8 @@ pub fn transform_tool_output(
 }
 
 fn failed_mcp_call(output: &smg_mcp::ToolExecutionOutput) -> ResponseOutputItem {
-    // The MCP `CallToolResult { is_error: true, .. }` path can leave
-    // `error_message` unset while carrying the real failure text inside
-    // `output.output` (typed text blocks). Fall back to that before the
-    // generic placeholder so client-visible mcp_call.error stays useful.
+    // An `is_error` MCP result can leave `error_message` unset with the failure text in
+    // `output.output`; fall back to that text before the generic placeholder.
     let err_msg = output
         .error_message
         .clone()
@@ -113,13 +106,10 @@ pub fn extract_embedded_openai_responses(result: &serde_json::Value) -> Vec<serd
     openai_responses
 }
 
-/// Fields SMG pulls out of an MCP `image_generation` tool result before
-/// assembling the `image_generation_call` output item.
+/// Fields pulled out of an MCP `image_generation` result for the `image_generation_call` item.
 ///
-/// Using a named struct instead of a tuple keeps the extractor future-proof:
-/// adding another optional metadata field does not touch the extractor's
-/// signature or its call sites. All fields are `Option<String>` so they
-/// serialize as absent (not `null`) when the MCP server did not surface them.
+/// All fields are `Option<String>` so they serialize as absent (not `null`) when the MCP server
+/// did not surface them.
 #[derive(Default)]
 struct ImageGenerationFields {
     image_b64: Option<String>,
@@ -136,8 +126,6 @@ pub struct ResponseTransformer;
 
 impl ResponseTransformer {
     /// Transform an MCP result based on the configured response format.
-    ///
-    /// Returns a `ResponseOutputItem` from the protocols crate.
     pub fn transform(
         result: &serde_json::Value,
         format: ResponseFormat,
@@ -163,7 +151,6 @@ impl ResponseTransformer {
         }
     }
 
-    /// Transform to mcp_call output (passthrough).
     fn to_mcp_call(
         result: &serde_json::Value,
         tool_call_id: &str,
@@ -242,7 +229,6 @@ impl ResponseTransformer {
         }
     }
 
-    /// Transform MCP web search results to OpenAI web_search_call format.
     fn to_web_search_call(
         result: &serde_json::Value,
         tool_call_id: &str,
@@ -266,7 +252,6 @@ impl ResponseTransformer {
         }
     }
 
-    /// Transform MCP code interpreter results to OpenAI code_interpreter_call format.
     fn to_code_interpreter_call(
         result: &serde_json::Value,
         tool_call_id: &str,
@@ -295,7 +280,6 @@ impl ResponseTransformer {
         }
     }
 
-    /// Transform MCP file search results to OpenAI file_search_call format.
     fn to_file_search_call(result: &serde_json::Value, tool_call_id: &str) -> ResponseOutputItem {
         let obj = result.as_object();
 
@@ -317,18 +301,10 @@ impl ResponseTransformer {
         }
     }
 
-    /// Transform MCP image generation results to OpenAI image_generation_call format.
-    ///
-    /// Extracts fields from the MCP `CallToolResult`:
-    /// - `result` / `image_base64` / `b64_json`: base64-encoded image bytes
-    /// - `revised_prompt`: optional rewritten prompt preserved for replay
-    /// - `action` / `background` / `output_format` / `quality` / `size`:
-    ///   OpenAI-side output metadata. Forwarded verbatim when the MCP server
-    ///   surfaces them so cloud passthrough does not drop them.
-    ///
-    /// Also probes embedded text blocks carrying `{"openai_response": {...}}`
-    /// payloads for the same fields, mirroring the pattern used by
-    /// `to_web_search_call`.
+    /// Extracts the image bytes (`result` / `image_base64` / `b64_json`), `revised_prompt` and the
+    /// metadata fields (`action`, `background`, `output_format`, `quality`, `size`), also from
+    /// embedded `{"openai_response": {...}}` text blocks. Metadata is forwarded verbatim when the
+    /// MCP server surfaces it, so cloud passthrough does not drop it.
     fn to_image_generation_call(
         result: &serde_json::Value,
         tool_call_id: &str,
@@ -341,10 +317,8 @@ impl ResponseTransformer {
             background: fields.background,
             output_format: fields.output_format,
             quality: fields.quality,
-            // `result` is non-optional in the spec; fall back to an empty
-            // string when the MCP server returns no image data so the shape
-            // still matches `ResponseOutputItem::ImageGenerationCall`. Router
-            // wiring is responsible for surfacing an error status when
+            // `result` is non-optional in the spec: an empty string when the MCP server returns no
+            // image data. Router wiring is responsible for surfacing an error status when
             // `image_b64` is missing.
             result: fields.image_b64.unwrap_or_default(),
             revised_prompt: fields.revised_prompt,
@@ -353,17 +327,12 @@ impl ResponseTransformer {
         }
     }
 
-    /// Extract the image-generation fields SMG surfaces from an MCP result
-    /// payload. Returns a struct (not a tuple) so adding/removing fields
-    /// does not ripple through call sites.
     fn extract_image_generation_fields(result: &serde_json::Value) -> ImageGenerationFields {
         let mut fields = ImageGenerationFields::default();
 
-        // Merge helper: fills any still-unset output slot from an object.
-        // Using mutable accumulation (instead of early-returning on first
-        // match) prevents losing fields that an MCP server distributes
-        // across multiple text blocks — e.g. `revised_prompt` in one and
-        // `image_base64` in another. First occurrence wins for each slot.
+        // Fills each still-unset slot from `obj`. Accumulating (instead of returning on the first
+        // match) keeps fields an MCP server spreads over several text blocks; the first occurrence
+        // wins per slot.
         let mut update_fields = |obj: &serde_json::Map<String, serde_json::Value>| {
             if fields.image_b64.is_none() {
                 fields.image_b64 = obj
@@ -379,10 +348,8 @@ impl ResponseTransformer {
                     .and_then(|v| v.as_str())
                     .map(String::from);
             }
-            // Metadata passthrough: the five OpenAI-documented
-            // `image_generation_call` output-item metadata fields. Each is
-            // optional and independently extracted so an MCP server that
-            // surfaces only some of them (e.g. just `size`) is preserved.
+            // The five OpenAI-documented `image_generation_call` metadata fields; each is optional
+            // and extracted on its own, so a server that surfaces only some (e.g. `size`) is kept.
             if fields.action.is_none() {
                 fields.action = obj.get("action").and_then(|v| v.as_str()).map(String::from);
             }
@@ -409,38 +376,26 @@ impl ResponseTransformer {
             }
         };
 
-        // 1) Direct object fields: { result | image_base64 | b64_json, revised_prompt }
+        // Direct object fields: { result | image_base64 | b64_json, revised_prompt }
         if let Some(obj) = result.as_object() {
             update_fields(obj);
         }
 
-        // 2) Array of MCP text blocks. An MCP server returning a JSON-shaped
-        //    tool result is serialized by `call_result_to_json` as an array
-        //    of text blocks (`[{"type":"text","text":"{...}"}, ...]`). Two
-        //    text-block shapes are accepted:
-        //
-        //    a) `{"openai_response": {"result": ..., "revised_prompt": ...}}`
-        //       (internal convention used by web_search_call and other
-        //       SMG-authored MCP servers).
-        //    b) Top-level fields: `{"result": ..., "revised_prompt": ...}`.
-        //       This is the natural shape produced by servers that return
-        //       a plain `dict` from their tool handler (e.g. FastMCP's
-        //       `@tool` decorator wrapping a `dict` return value — see
-        //       `e2e_test/infra/mock_mcp_server.py`). It also covers any
-        //       third-party MCP server that emits the OpenAI Images API
-        //       shape directly.
-        //
-        //    Both shapes are read so either style works interchangeably;
-        //    first occurrence wins for each slot (matches the accumulator
-        //    semantics in `update_fields`).
+        // Array of MCP text blocks: `call_result_to_json` serializes a JSON-shaped tool result as
+        // `[{"type":"text","text":"{...}"}, ...]`. Two payload shapes are accepted:
+        // - `{"openai_response": {"result": ..., "revised_prompt": ...}}`, the convention of
+        //   web_search_call and other SMG-authored MCP servers;
+        // - top-level `{"result": ..., "revised_prompt": ...}`, as returned by a plain `dict` tool
+        //   handler (e.g. FastMCP, see `e2e_test/infra/mock_mcp_server.py`) or by any server that
+        //   emits the OpenAI Images API shape.
+        // The first occurrence wins per slot, as in `update_fields`.
         if let Some(text_blocks) = result.as_array() {
             for item in text_blocks {
                 let Some(payload) = parse_text_block_payload(item) else {
                     continue;
                 };
-                // First-occurrence-wins accumulation means the
-                // `openai_response`-wrapped shape keeps priority over the
-                // top-level shape when a single block carries both.
+                // First occurrence wins, so the `openai_response` shape keeps priority over the
+                // top-level shape when one block carries both.
                 if let Some(inner) = payload
                     .get("openai_response")
                     .filter(|value| !value.is_null())
@@ -457,7 +412,6 @@ impl ResponseTransformer {
         fields
     }
 
-    /// Extract web sources from MCP result.
     fn extract_web_sources(result: &serde_json::Value) -> Vec<WebSearchSource> {
         let mut sources = Vec::new();
 
@@ -504,7 +458,6 @@ impl ResponseTransformer {
         sources
     }
 
-    /// Parse a single web source from JSON.
     fn parse_web_source(item: &serde_json::Value) -> Option<WebSearchSource> {
         let obj = item.as_object()?;
         let url = obj.get("url").and_then(|v| v.as_str())?;
@@ -515,7 +468,6 @@ impl ResponseTransformer {
         })
     }
 
-    /// Extract queries from MCP result.
     fn extract_queries(result: &serde_json::Value) -> Vec<String> {
         let mut queries = Vec::new();
 
@@ -571,12 +523,10 @@ impl ResponseTransformer {
             .map(ToString::to_string)
     }
 
-    /// Extract code interpreter outputs from MCP result.
     fn extract_code_outputs(result: &serde_json::Value) -> Vec<CodeInterpreterOutput> {
         let mut outputs = Vec::new();
 
         if let Some(obj) = result.as_object() {
-            // Check for logs/stdout
             if let Some(logs) = obj.get("logs").and_then(|v| v.as_str()) {
                 outputs.push(CodeInterpreterOutput::Logs {
                     logs: logs.to_string(),
@@ -588,14 +538,12 @@ impl ResponseTransformer {
                 });
             }
 
-            // Check for image outputs
             if let Some(image_url) = obj.get("image_url").and_then(|v| v.as_str()) {
                 outputs.push(CodeInterpreterOutput::Image {
                     url: image_url.to_string(),
                 });
             }
 
-            // Check for outputs array
             if let Some(out_array) = obj.get("outputs").and_then(|v| v.as_array()) {
                 outputs.extend(out_array.iter().filter_map(|item| {
                     let item_obj = item.as_object()?;
@@ -619,7 +567,6 @@ impl ResponseTransformer {
         outputs
     }
 
-    /// Extract file search results from MCP result.
     fn extract_file_results(result: &serde_json::Value) -> Vec<FileSearchResult> {
         result
             .as_object()
@@ -629,7 +576,6 @@ impl ResponseTransformer {
             .unwrap_or_default()
     }
 
-    /// Parse a file search result from JSON.
     fn parse_file_result(item: &serde_json::Value) -> Option<FileSearchResult> {
         let obj = item.as_object()?;
         let file_id = obj.get("file_id").and_then(|v| v.as_str())?.to_string();
@@ -647,16 +593,12 @@ impl ResponseTransformer {
     }
 }
 
-/// Strip the base64 `result` payload from an `ImageGenerationCall` output
-/// item so stored multi-turn context does not balloon with large image bytes.
+/// Strip the base64 `result` from an `ImageGenerationCall` item so stored multi-turn context
+/// does not balloon with image bytes.
 ///
-/// Per OpenAI spec the `result` field is required on the wire when the item
-/// is freshly emitted, but multi-turn replay/storage references the image by
-/// `id` only (see `ResponseInputOutputItem::ImageGenerationCall` where
-/// `result` is `Option<String>`). This helper clears the payload for storage
-/// while preserving `id`, `revised_prompt`, and `status`.
-///
-/// For any non-image item this is a no-op.
+/// `result` is required on the wire when the item is freshly emitted, but multi-turn replay
+/// references the image by `id` only (`ResponseInputOutputItem::ImageGenerationCall` has
+/// `result: Option<String>`). Keeps `id`, `revised_prompt` and `status`; other items are no-ops.
 pub fn compact_image_generation_output(item: &mut ResponseOutputItem) {
     if let ResponseOutputItem::ImageGenerationCall { result, .. } = item {
         // Drop the heap buffer; `clear()` would retain (multi-MB) capacity.
@@ -664,10 +606,9 @@ pub fn compact_image_generation_output(item: &mut ResponseOutputItem) {
     }
 }
 
-/// Compact every `image_generation_call` item inside `outputs` in-place. JSON
-/// counterpart to [`compact_image_generation_output`] used by the storage
-/// layer, which works with `serde_json::Value` arrays rather than typed
-/// `ResponseOutputItem`s. Non-image items are untouched.
+/// JSON counterpart of [`compact_image_generation_output`] for the storage layer, which holds
+/// `serde_json::Value` arrays: compacts every `image_generation_call` item in place and leaves
+/// other items untouched.
 pub fn compact_image_generation_outputs_json(outputs: &mut [serde_json::Value]) {
     for item in outputs {
         let Some(obj) = item.as_object_mut() else {
@@ -676,10 +617,9 @@ pub fn compact_image_generation_outputs_json(outputs: &mut [serde_json::Value]) 
         if obj.get("type").and_then(|v| v.as_str()) != Some("image_generation_call") {
             continue;
         }
-        // Remove rather than blank: the input/replay shape models `result` as
-        // `Option<String>` with `skip_serializing_if`, so the id-only multi-turn
-        // reference form requires field absence — an empty string would still
-        // surface on the wire and diverge from the documented replay payload.
+        // Remove, not blank: replay models `result` as `Option<String>` with
+        // `skip_serializing_if`, so the id-only reference form needs the field absent; an empty
+        // string would still appear on the wire and diverge from the documented replay payload.
         obj.remove("result");
     }
 }

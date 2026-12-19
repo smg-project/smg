@@ -915,7 +915,11 @@ impl<G: Generation> Objects<G> {
     #[cfg(feature = "controller")]
     pub(crate) fn row_lent(&self, list: LentList<'_>, id: WorkerId, place: Option<u32>) -> RowLent {
         let facts = list.facts.unwrap_or_default();
-        let lent = |fact: &FixedFacts| fact.id == Some(id);
+        let lent = |fact: &FixedFacts| {
+            #[cfg(test)]
+            ROW_LENT_READS.with(|reads| reads.set(reads.get() + 1));
+            fact.id == Some(id)
+        };
         let stated = place.map(|place| place as usize);
         let stated = stated.filter(|&place| facts.get(place).is_some_and(lent));
         let place = stated.or_else(|| facts.iter().position(lent));
@@ -1676,7 +1680,8 @@ impl Objects<Members> {
     /// and counted ([`Self::unstated`]), so a decision's target names a worker
     /// by its row's id and its place in the lent list.
     ///
-    /// Cut once, at the generation's first ask, whoever published it. A write
+    /// Cut once, at the first ask of a membership generation, and inherited by a
+    /// generation published again via [`Generation::again`] with fresh cells. A write
     /// that moves a fact the generation carries gives its row a new object,
     /// which publishes a generation that reads it; a raw store write that moves
     /// one publishes where a cut laid whole lays the row again. The first ask
@@ -1708,8 +1713,9 @@ impl Objects<Members> {
     /// its row states. A host that decides for gateways lends it to the decision of a request whose
     /// gateway states its place on that ring.
     ///
-    /// Laid once, at the generation's first ask of it, after its lists are cut ([`Self::lent`]): a
-    /// generation none of whose requests states a place lays none.
+    /// Laid once, at the cut's first ask of it, after its lists are cut ([`Self::lent`]), and
+    /// shared across policy-only republishes: a cut none of whose requests states a place lays
+    /// none.
     ///
     /// `model` is the name the asking request states. The holder keeps the ring it laid last under
     /// the name the registry finds the generation by, so an alias and its model keep one ring. It
@@ -1872,7 +1878,8 @@ impl Objects<Members> {
     /// entry's lock let go, and kept as the lists are.
     #[must_use]
     pub fn pair_classes<'a>(&self, generation: &'a Members, mode: Pairing) -> &'a PartnerClasses {
-        generation.pair_classes(mode, || self.derive_pairs(generation, mode))
+        let cut = generation.cut_or_init(|members| self.fixed_facts(members));
+        cut.pair_classes(mode, || self.derive_pairs(generation, mode))
     }
 
     /// The classes of `generation`'s two lists as lent, derived now.
@@ -1942,7 +1949,8 @@ impl Objects<Members> {
     /// no prefill lent, an encoder keeps its end's class.
     #[must_use]
     pub fn encode_columns<'a>(&self, generation: &'a Members) -> &'a EncodeColumns {
-        generation.encode_columns(|| self.derive_encode(generation))
+        let cut = generation.cut_or_init(|members| self.fixed_facts(members));
+        cut.encode_columns(|| self.derive_encode(generation))
     }
 
     /// The encode columns of `generation`'s two lists as lent, derived now.
@@ -1983,6 +1991,8 @@ impl Objects<Members> {
         &self,
         lists: [LentList<'_>; N],
     ) -> [Vec<Option<Arc<RowRemainder>>>; N] {
+        #[cfg(all(test, feature = "controller"))]
+        REMAINDERS_CALLS.with(|calls| calls.set(calls.get() + 1));
         let held = self.held.read();
         lists.map(|list| {
             let facts = list.facts.unwrap_or_default();
@@ -1993,6 +2003,22 @@ impl Objects<Members> {
             list.workers.iter().zip(facts).map(row).collect()
         })
     }
+}
+
+#[cfg(all(test, feature = "controller"))]
+thread_local! {
+    static ROW_LENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REMAINDERS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "controller"))]
+pub(crate) fn take_row_lent_reads() -> usize {
+    ROW_LENT_READS.with(|reads| reads.replace(0))
+}
+
+#[cfg(all(test, feature = "controller"))]
+pub(crate) fn take_remainders_calls() -> usize {
+    REMAINDERS_CALLS.with(|calls| calls.replace(0))
 }
 
 #[cfg(test)]

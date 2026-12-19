@@ -85,6 +85,11 @@ fn one_workers_zero_row_does_not_stand_for_another() {
 
 #[test]
 fn a_worker_is_booked_once_it_counts_a_request_of_the_gateway() {
+    let bed = bed_of(&[
+        ("a", "http://127.0.0.1:7001"),
+        ("b", "http://127.0.0.1:7002"),
+        ("c", "http://127.0.0.1:7003"),
+    ]);
     let seen = Seen {
         own: [("a", 0), ("b", 1)]
             .map(|(worker, count)| (worker.to_string(), count))
@@ -102,12 +107,70 @@ fn a_worker_is_booked_once_it_counts_a_request_of_the_gateway() {
         ("c", 1, true),
     ];
     for (worker, counted, expected) in cases {
+        let entry = bed.worker(worker).unwrap();
         assert_eq!(
-            placed(&seen, worker, counted),
+            placed_since_registration(&seen, entry, counted),
             expected,
             "{worker} {counted}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_replaced_worker_is_booked_only_after_serving_under_its_new_registration() {
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
+
+    use crate::bed::tests::{metrics_of, serving, with_admin, writing};
+
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    bed.workers[0].set_prior_before_registration(3);
+    let seen = Seen {
+        own: [("a".to_string(), 2)].into(),
+        own_before_replace: [("a".to_string(), 1)].into(),
+        ..Seen::default()
+    };
+    // 3 before replace + 1 direct send after replace = 4 total, 0 gateway requests since replace.
+    assert!(!placed_since_registration(&seen, &bed.workers[0], 3));
+    assert!(!placed_since_registration(&seen, &bed.workers[0], 4));
+    assert!(placed_since_registration(&seen, &bed.workers[0], 5));
+
+    // Gateway traffic before the replace and none after, with no direct sends:
+    // removal retired that series, so `at_rest` owes no booking row until the gateway places again.
+    let reqs = Arc::new(AtomicU64::new(0));
+    let admin_reqs = Arc::clone(&reqs);
+    let admin = serving(
+        move |_| json!({ "workers": [{ "worker": "http:7001", "requests": admin_reqs.load(Ordering::SeqCst) }] }),
+    );
+    with_admin(&mut bed, "a", &admin, "http:7001");
+    let gw_metrics = writing(|_| {
+        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            .to_string()
+    });
+    *metrics_of(&mut bed) = format!("{gw_metrics}/metrics");
+    bed.workers[0].set_prior_before_registration(2);
+    let gateway_only = Seen::default();
+    assert!(!placed_since_registration(
+        &gateway_only,
+        &bed.workers[0],
+        2
+    ));
+    assert!(placed_since_registration(&gateway_only, &bed.workers[0], 3));
+
+    let client = http::client().unwrap();
+    // Pre-replace count is 2 (`prior_received` = 2), post-replace admin count is 0.
+    bed.workers[0].set_prior_received_for_test(2);
+    let before = at_rest(&gateway_only, &bed, &client).await.unwrap();
+    assert!(before.booked.is_empty(), "{:?}", before.booked);
+
+    reqs.store(1, Ordering::SeqCst);
+    let after = at_rest(&gateway_only, &bed, &client).await.unwrap();
+    assert_eq!(
+        after.booked,
+        [series(BOOKED, "worker", "http://127.0.0.1:7001")]
+    );
 }
 
 #[test]
@@ -940,7 +1003,7 @@ fn gateway_token_rate_limit_metric_and_sliding_window_catch_excess() {
 async fn check_reads_controller_metrics_for_rate_limit_and_at_rest_rules() {
     use std::path::PathBuf;
 
-    use crate::bed::tests::{bed_of, metrics_of, serving, with_admin, with_controller, writing};
+    use crate::bed::tests::{bed_of, idle_admin, metrics_of, with_admin, with_controller, writing};
 
     let http_page = |body: &'static str| {
         writing(move |_| {
@@ -952,7 +1015,7 @@ async fn check_reads_controller_metrics_for_rate_limit_and_at_rest_rules() {
         })
     };
     let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
-    let admin = serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 3 }] }));
+    let admin = idle_admin("http:7001", 3);
     with_admin(&mut bed, "a", &admin, "http:7001");
     let gw_body = concat!(
         "smg_worker_requests_active{worker=\"http://127.0.0.1:7001\"} 0\n",
@@ -1092,7 +1155,7 @@ fn non_finite_rate_limit_samples_are_findings() {
 async fn at_rest_controller_scrape_error_names_the_controller() {
     use std::path::PathBuf;
 
-    use crate::bed::tests::{bed_of, metrics_of, serving, with_admin, with_controller, writing};
+    use crate::bed::tests::{bed_of, idle_admin, metrics_of, with_admin, with_controller, writing};
 
     let http_answer = |status: &'static str, body: &'static str| {
         writing(move |_| {
@@ -1104,7 +1167,7 @@ async fn at_rest_controller_scrape_error_names_the_controller() {
         })
     };
     let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
-    let admin = serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 1 }] }));
+    let admin = idle_admin("http:7001", 1);
     with_admin(&mut bed, "a", &admin, "http:7001");
     let gw_body = concat!(
         "smg_worker_requests_active{worker=\"http://127.0.0.1:7001\"} 0\n",

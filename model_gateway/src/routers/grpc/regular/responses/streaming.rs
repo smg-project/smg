@@ -64,7 +64,7 @@ use super::{
     conversions,
 };
 use crate::{
-    middleware::RequestStarted,
+    middleware::{ReportedRefusal, RequestStarted},
     observability::metrics::Metrics,
     routers::{
         common::{
@@ -645,9 +645,13 @@ pub(super) async fn execute_tool_loop_streaming(
         {
             Ok(()) => Ok(()),
             Err(e) => {
-                warn!("Streaming tool loop error: {}", e);
-                utils::send_error_sse(&tx, &e, "tool_loop_error").await;
-                Err(json!({ "code": "tool_loop_error", "message": e }))
+                if e.reported_refusal {
+                    debug!("Streaming tool loop error: {}", e.message);
+                } else {
+                    warn!("Streaming tool loop error: {}", e.message);
+                }
+                utils::send_error_sse(&tx, &e.message, "tool_loop_error").await;
+                Err(json!({ "code": "tool_loop_error", "message": e.message }))
             }
         }
     };
@@ -840,6 +844,20 @@ impl Turns {
     }
 }
 
+struct ToolLoopError {
+    message: String,
+    reported_refusal: bool,
+}
+
+impl From<String> for ToolLoopError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            reported_refusal: false,
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "the streamed loop needs the request state, the channel, the startup barrier and the entry stamp"
@@ -853,7 +871,7 @@ async fn execute_tool_loop_streaming_internal(
     tx: SseSender,
     mut startup: Option<StreamStartupSender>,
     entered: Option<RequestStarted>,
-) -> Result<(), String> {
+) -> Result<(), ToolLoopError> {
     let mut state = ToolLoopState::default();
     let max_tool_calls = original_request.max_tool_calls.map(|n| n as usize);
 
@@ -933,7 +951,7 @@ async fn execute_tool_loop_streaming_internal(
                     let _ = signal_stream_startup(&mut startup, Err(response));
                     return Ok(());
                 }
-                return Err(message);
+                return Err(message.into());
             }
         };
 
@@ -967,10 +985,13 @@ async fn execute_tool_loop_streaming_internal(
             if startup_pending {
                 return Ok(());
             }
-            return Err(format!(
-                "Pipeline execution failed with status {}",
-                response.status()
-            ));
+            return Err(ToolLoopError {
+                message: format!(
+                    "Pipeline execution failed with status {}",
+                    response.status()
+                ),
+                reported_refusal: response.extensions().get::<ReportedRefusal>().is_some(),
+            });
         }
 
         // Until this generation reports a finish, never reuse the previous turn's finish reason.
@@ -1081,7 +1102,8 @@ async fn execute_tool_loop_streaming_internal(
                 ctx.request_context.clone(),
                 &tx,
             )
-            .await;
+            .await
+            .map_err(ToolLoopError::from);
         }
     };
     let terminal_usage = state.usage.as_ref().map(|usage| json!(usage));

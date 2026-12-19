@@ -1153,6 +1153,7 @@ pub(super) fn check_profile(
     view: &ViewSpec,
     from: StageInputs<'_>,
     depth: &mut HashDepths,
+    sent_by_load_limit: bool,
     shared: impl FnOnce(SentSettings) -> Option<Arc<DispatchCredit>>,
 ) -> Result<BuiltProfile, SpecError> {
     // The empty label is the engine's word for no profile.
@@ -1259,14 +1260,19 @@ pub(super) fn check_profile(
         });
     }
     let picker = picker_of(&p.pick, name, &at, from, settings, &mut sent)?;
-    if let Some(ms) = p.sent_ttl_ms.filter(|_| sent.asked.is_none()) {
-        return Err(at.bad("sent_ttl_ms", ms, "a limit any stage of this profile reads"));
+    let sent_read = sent.asked.is_some() || sent_by_load_limit;
+    if let Some(ms) = p.sent_ttl_ms.filter(|_| !sent_read) {
+        return Err(at.bad(
+            "sent_ttl_ms",
+            ms,
+            "a limit a stage of this profile or a bound admission load limit reads",
+        ));
     }
-    if let Some(ms) = p.sent_report_delay_ms.filter(|_| sent.asked.is_none()) {
+    if let Some(ms) = p.sent_report_delay_ms.filter(|_| !sent_read) {
         return Err(at.bad(
             "sent_report_delay_ms",
             ms,
-            "a delay any stage of this profile reads",
+            "a delay a stage of this profile or a bound admission load limit reads",
         ));
     }
     // The scores combine by each weight's share of the weights' sum: a sum

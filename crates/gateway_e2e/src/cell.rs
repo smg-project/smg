@@ -24,6 +24,7 @@ mod axes;
 mod bound;
 mod expectations;
 mod membership;
+mod mutants;
 mod spec_change;
 mod spec_yaml;
 mod step;
@@ -49,6 +50,7 @@ pub use self::{
     expectations::{
         Answers, EndOrder, Entry, Expectation, HeaderRule, LooseHeader, StreamRead, WorkerCounts,
     },
+    mutants::Mutant,
     spec_change::SpecChange,
     step::{
         AtOnce, Cancel, Condition, Ending, Health, Kill, KillAtLease, LoadRate, LoadRead, LoadStep,
@@ -157,6 +159,9 @@ pub struct Cell {
     pub script: Vec<Step>,
     /// The expected answers.
     pub expect: Vec<Entry>,
+    /// Deliberate breaks under which the cell must fail.
+    #[serde(default, deserialize_with = "key_written")]
+    pub mutants: Written<Vec<Mutant>>,
 }
 
 /// The gateway of a cell that names none.
@@ -444,6 +449,14 @@ impl Cell {
         self.controller.is_some()
     }
 
+    /// The deliberate breaks the cell names.
+    pub fn mutants(&self) -> &[Mutant] {
+        self.mutants
+            .as_ref()
+            .and_then(Option::as_deref)
+            .unwrap_or(&[])
+    }
+
     /// The replica that leads at the start: the first the cell names.
     pub(crate) fn leader(&self) -> Option<&str> {
         let controller = self.controller.as_ref()?.as_ref()?;
@@ -508,6 +521,7 @@ impl Cell {
             self.gateways != Some(None),
             "`gateways` is null: name the gateways, or leave the key out"
         );
+        mutants::check(self.mutants.as_ref().map(Option::as_deref))?;
         ensure!(
             self.not_under != Some(None),
             "`not_under` is null: name neighbouring specs, or leave the key out"
@@ -738,6 +752,10 @@ impl Cell {
                         return Err(not_supported_yet("`spec` with more than one gateway"))
                             .with_context(at);
                     }
+                    if self.mutants.is_some() {
+                        return Err(not_supported_yet("`mutants` with a `spec` step"))
+                            .with_context(at);
+                    }
                     spec.check().with_context(at)?;
                 }
                 Step::Wait(_) => {}
@@ -760,6 +778,26 @@ impl Cell {
                     if let Some(held) = held_at {
                         bail!(
                             "{}: `restart` reads the worker's count and ends it, and the held \
+                             requests of step {held} may arrive at any time",
+                            at()
+                        );
+                    }
+                }
+                Step::Replace(worker) => {
+                    membership.replace(worker, &known).with_context(at)?;
+                    if let Some(held) = held_at {
+                        bail!(
+                            "{}: `replace` reads the worker's count and ends it, and the held \
+                             requests of step {held} may arrive at any time",
+                            at()
+                        );
+                    }
+                }
+                Step::Kill(kill) => {
+                    membership.kill(kill, &known).with_context(at)?;
+                    if let Some(held) = held_at {
+                        bail!(
+                            "{}: `kill` reads the worker's count and ends it, and the held \
                              requests of step {held} may arrive at any time",
                             at()
                         );

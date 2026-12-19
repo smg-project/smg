@@ -51,7 +51,8 @@ use crate::{
     pd::{pairing::PdPairing, prepared_input::PreparedInputCapability},
     registry::event::{WorkerConnected, WorkerSignal},
     runtime::{
-        routing_state_series, AVAILABLE_CODE, CIRCUIT_OPEN_CODE, ROUTING_STATE_SERIES, STALE_BIT,
+        routing_state_series, AVAILABLE_CODE, BREAKER_OPEN_BIT, ROUTING_STATE_SERIES, SERIES_MASK,
+        STALE_BIT,
     },
     worker::{
         EngineDial, ProviderType, WorkerInfo, WorkerLoadResponse, WorkerModels, WorkerStatus,
@@ -923,6 +924,20 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         self.metadata().provider_for_model(model_id)
     }
 
+    /// Recorded provider for `model_id`: `None` if no card names it, `Some(None)` if a card
+    /// has no provider, or `Some(Some(p))`. Default reads the first matching spec card only;
+    /// `BasicWorker` checks active then spec cards in O(1) (override if overriding `set_models`).
+    fn known_card_provider(&self, model_id: &str) -> Option<Option<ProviderType>> {
+        self.metadata()
+            .find_model(model_id)
+            .map(|c| c.provider.clone())
+    }
+
+    /// Single provider shared by every registered spec card, if non-empty and uniform.
+    fn single_spec_provider(&self) -> Option<&ProviderType> {
+        shared_card_provider(self.metadata().spec.models.all())
+    }
+
     /// Check if this worker supports a specific model.
     ///
     /// `BasicWorker` overrides this to consult its lazy-discovered
@@ -1201,6 +1216,44 @@ pub(crate) enum ZmqRankDiscovery {
     },
 }
 
+/// Precomputed spec and active card-provider indexes kept in step with `models_override`.
+pub(crate) struct CardProviders {
+    spec: HashMap<String, Option<ProviderType>>,
+    active: ArcSwap<HashMap<String, Option<ProviderType>>>,
+    single_spec: Option<ProviderType>,
+}
+
+impl CardProviders {
+    pub(crate) fn from_spec(cards: &[ModelCard]) -> Self {
+        Self {
+            spec: index_card_providers(cards),
+            active: ArcSwap::from_pointee(HashMap::new()),
+            single_spec: shared_card_provider(cards).cloned(),
+        }
+    }
+}
+
+fn index_card_providers(cards: &[ModelCard]) -> HashMap<String, Option<ProviderType>> {
+    let mut out: HashMap<String, Option<ProviderType>> = HashMap::with_capacity(cards.len());
+    for card in cards {
+        for name in std::iter::once(&card.id).chain(&card.aliases) {
+            let slot = out.entry(name.clone()).or_default();
+            if slot.is_none() {
+                slot.clone_from(&card.provider);
+            }
+        }
+    }
+    out
+}
+
+fn shared_card_provider(cards: &[ModelCard]) -> Option<&ProviderType> {
+    let first = cards.first()?.provider.as_ref()?;
+    cards
+        .iter()
+        .all(|c| c.provider.as_ref() == Some(first))
+        .then_some(first)
+}
+
 /// Basic worker implementation
 pub struct BasicWorker {
     pub(crate) grpc_dial: OnceLock<Result<EngineDial, &'static str>>,
@@ -1252,8 +1305,10 @@ pub struct BasicWorker {
     pub connect_signal_tx: Option<mpsc::UnboundedSender<WorkerSignal>>,
     /// Runtime-mutable models override (for lazy discovery).
     /// When not `Wildcard`, overrides metadata.models for routing decisions.
-    /// Uses `ArcSwap` for lock-free reads on the hot path (`supports_model`).
+    /// Lock-free reads (`supports_model`); update via `set_models` so `card_providers` stays in sync.
     pub models_override: Arc<ArcSwap<WorkerModels>>,
+    /// O(1) provider index for spec and active cards; updated alongside `models_override` by `set_models`.
+    pub(crate) card_providers: Arc<CardProviders>,
     /// The KV transfer engine id in force, seeded from the spec and replaced
     /// when a recovered engine reports a new one (see
     /// [`Worker::refresh_kv_engine_id`]). A metadata update shares this state
@@ -1302,6 +1357,7 @@ impl Clone for BasicWorker {
             zmq_connect_abort: Arc::clone(&self.zmq_connect_abort),
             connect_signal_tx: self.connect_signal_tx.clone(),
             models_override: Arc::clone(&self.models_override),
+            card_providers: Arc::clone(&self.card_providers),
             kv_engine_id: Arc::new(ArcSwapOption::new(self.kv_engine_id.load_full())),
             kv_engine_id_unconfirmed: Arc::new(AtomicBool::new(
                 self.kv_engine_id_unconfirmed.load(Ordering::Relaxed),
@@ -1472,10 +1528,10 @@ impl BasicWorker {
     /// Whether the breaker permits execution. A breaker that moves from open
     /// to half-open on this read (its timeout) moves the worker's routing
     /// state with it, and the breaker has no view of that state: the series
-    /// is published here, only when the one published was `circuit_open`.
+    /// is published here whenever the published code carries `BREAKER_OPEN_BIT`.
     fn breaker_allows(&self, rt: &WorkerRuntime) -> bool {
         let allows = self.circuit_breaker.load().can_execute();
-        if allows && rt.published_state() == CIRCUIT_OPEN_CODE {
+        if allows && rt.published_state() & BREAKER_OPEN_BIT != 0 {
             self.publish_state_under(rt, false);
         }
         allows
@@ -1505,15 +1561,17 @@ impl BasicWorker {
         if forget_previous {
             rt.swap_published_state(0);
         }
+        let circuit_open = self.circuit_breaker.load().peek_state() == CircuitState::Open;
         let index = routing_state_series(
             rt.status(),
             rt.is_overloaded(),
             rt.stall_reason(),
-            self.circuit_breaker.load().peek_state() == CircuitState::Open,
+            circuit_open,
         );
-        let code = index as u8 + 1;
-        let previous = rt.swap_published_state(code) & !STALE_BIT;
-        if previous == code {
+        let series = index as u8 + 1;
+        let code = series | (u8::from(circuit_open) * BREAKER_OPEN_BIT);
+        let previous = rt.swap_published_state(code) & SERIES_MASK;
+        if previous == series {
             return;
         }
         let (state, reason) = ROUTING_STATE_SERIES[index];
@@ -2102,11 +2160,13 @@ impl Worker for BasicWorker {
 
     fn reset_circuit_breaker(&self) {
         self.circuit_breaker.load().reset();
+        self.publish_state();
     }
 
     fn readmit_circuit_breaker(&self) -> bool {
         let breaker = self.circuit_breaker.load();
         if breaker.try_half_open() {
+            self.publish_state();
             return true;
         }
         breaker.clear_failure_streak();
@@ -2313,6 +2373,18 @@ impl Worker for BasicWorker {
         self.with_model_cards(|cards| cards.iter().any(pred))
     }
 
+    fn known_card_provider(&self, model_id: &str) -> Option<Option<ProviderType>> {
+        let active = self.card_providers.active.load();
+        match (active.get(model_id), self.card_providers.spec.get(model_id)) {
+            (Some(a), Some(s)) => Some(a.clone().or_else(|| s.clone())),
+            (a, s) => a.or(s).cloned(),
+        }
+    }
+
+    fn single_spec_provider(&self) -> Option<&ProviderType> {
+        self.card_providers.single_spec.as_ref()
+    }
+
     fn context_length(&self, model_id: &str) -> Option<u32> {
         let overridden = self.models_override.load();
         if overridden.is_wildcard() {
@@ -2328,6 +2400,9 @@ impl Worker for BasicWorker {
             models.len(),
             self.metadata.redacted_url
         );
+        self.card_providers
+            .active
+            .store(Arc::new(index_card_providers(&models)));
         self.models_override
             .store(Arc::new(WorkerModels::from(models)));
     }

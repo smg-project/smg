@@ -46,25 +46,24 @@ pub struct SelectWorkerRequest<'a> {
     pub model_id: &'a str,
 
     /// Caller's HTTP headers — used to extract the auth token for
-    /// upstream `/v1/models` refresh on cache miss.
+    /// upstream `/v1/models` refresh on cache miss when `router` is set.
     pub headers: Option<&'a HeaderMap>,
 
     /// The router selecting, so only workers it takes are candidates: a
     /// caller's credentials must not reach a worker of another provider.
     pub router: Option<ExternalRouterSpec>,
 
-    /// Filter by worker type (Regular, Prefill, Decode). `None` = any.
+    /// `None` = any worker type.
     pub worker_type: Option<WorkerType>,
 
-    /// Filter by connection mode (Http, Grpc). `None` = any.
+    /// `None` = any connection mode.
     pub connection_mode: Option<ConnectionMode>,
 
-    /// Filter by runtime type (External, Sglang, Vllm, Trtllm). `None` = any.
+    /// `None` = any runtime type.
     pub runtime_type: Option<RuntimeType>,
 
-    /// When `true`, restrict candidates to workers advertising realtime
-    /// capability (the `realtime` label). Used by the realtime routes so
-    /// they never proxy to a worker that can't serve realtime.
+    /// When `true`, only workers advertising realtime (the `realtime` label) are candidates,
+    /// so the realtime routes never proxy to one that can't serve realtime.
     pub require_realtime_capable: bool,
 }
 
@@ -95,21 +94,15 @@ pub trait WorkerSource: Send + Sync + Debug {
 
 /// A worker's URL as a log line or a message shows it.
 ///
-/// A URL without userinfo, query or fragment is returned as it is, byte for
-/// byte and without an allocation: the common case, so a plain address
-/// reads in the logs exactly as it was configured. Otherwise the userinfo is
-/// masked whole and the address is cut at its path:
-/// `https://user:secret@host:8000/v1/messages?k=v` reads
-/// `https://***@host:8000/v1/messages`. The username goes with the secret,
-/// since a token is often the username (`https://token@host`,
-/// `https://token:x-oauth-basic@host`); a query or a fragment is no part of
-/// the address and may carry a token. The gateway renders a worker's own URL
-/// the same way, and an external router reads it through
-/// [`ExternalWorker::redacted_url`]; this rule is for the strings that are
-/// not a worker's rendering: an MCP server URL, a request URL composed from a
-/// worker's address and a path. It works on the string alone: nothing is
-/// parsed, and an `@` before the first `/` of a schemeless string counts as
-/// userinfo as well.
+/// Without userinfo, query or fragment the URL is returned byte for byte, borrowed.
+/// Otherwise the userinfo is masked whole and the address is cut at its path:
+/// `https://user:secret@host:8000/v1/messages?k=v` reads `https://***@host:8000/v1/messages`.
+/// The username goes too, as a token is often the username (`https://token@host`); a query
+/// or fragment is no part of the address and may carry a token.
+/// The gateway renders a worker's own URL the same way ([`ExternalWorker::redacted_url`]);
+/// this function is for other strings: an MCP server URL, a request URL composed from a
+/// worker's address and a path. It works on the string alone, nothing is parsed; an `@`
+/// before the first `/` of a schemeless string counts as userinfo.
 pub(crate) fn redacted_url(url: &str) -> Cow<'_, str> {
     // The authority runs from the scheme separator (when the text before it
     // is a scheme) to the first `/`, `?` or `#`.

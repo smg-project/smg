@@ -44,9 +44,8 @@ use crate::{
     },
 };
 
-/// Item-id-prefix discriminator for non-format kinds. Format-driven items
-/// derive their prefix from `descriptor(format).id_prefix` instead — keeping
-/// the wire-shape mapping in one place.
+/// Item-id prefix for the kinds that have no `ResponseFormat`; format-driven items take theirs
+/// from `descriptor(format).id_prefix`.
 pub(crate) enum OutputItemKind {
     Message,
     McpListTools,
@@ -66,23 +65,20 @@ impl OutputItemKind {
         }
     }
 
-    /// A fresh id for an output item of this kind: the kind's prefix and a
-    /// unique suffix, the one shape an item id has on every path, streamed or
-    /// not. An item's id is its own; a function call's `call_id` is another
+    /// A fresh id for an output item of this kind: its prefix and a unique suffix, the one shape
+    /// an item id has on every path, streamed or not. A function call's `call_id` is another
     /// string, the one the client echoes in its `function_call_output`.
     pub(crate) fn new_id(&self) -> String {
         ResponseStreamEventEmitter::generate_item_id(self.id_prefix())
     }
 }
 
-/// Status of an output item
 #[derive(Debug, Clone, PartialEq)]
 enum ItemStatus {
     InProgress,
     Completed,
 }
 
-/// State tracking for a single output item
 #[derive(Debug, Clone)]
 struct OutputItemState {
     output_index: usize,
@@ -106,14 +102,10 @@ struct ToolCallStreamItem {
     added_emitted: bool,
 }
 
-/// The bounded `reason` label for the stream-failure counter.
-///
-/// The gateway emits three error codes on this path: `stream_error` when the
-/// backend stream could not be read, the request timeout's code when the
-/// timeout cut it, counted as the stream error it is, and `server_error`
-/// when the engine reported a failed generation (also the case when the
-/// finish reason alone says so and no error object was built). Anything else
-/// counts as `other` so a client-visible code can never widen the label set.
+/// The bounded `reason` label for the stream-failure counter. `stream_error` covers an unreadable
+/// backend stream and the request timeout's code; `server_error` a failed generation (also when
+/// only the finish reason says so); `storage_unavailable` passes through; any other code counts
+/// as `other`, so a client-visible code never widens the label set.
 fn failure_reason(error: Option<&serde_json::Value>) -> &'static str {
     match error.and_then(|e| e.get("code")).and_then(|c| c.as_str()) {
         Some("stream_error" | REQUEST_TIMEOUT_CODE) => "stream_error",
@@ -150,12 +142,11 @@ const TEXT_DELTA_ROOM: usize = 224;
 const TEXT_DELTA_BLOCK: usize = 4096;
 
 impl TextDelta<'_> {
-    /// The event's frame, written in one pass onto the end of `frame`: the
-    /// constant text as literals and serde for the three numbers and the two
-    /// strings, so a token costs the escape of its strings and not a walk of
-    /// six keys and a scan of the event's type. The bytes are those
-    /// [`SseEncoder::encode_event`] writes for the event, which
-    /// `tests::text_delta_frames_write_the_bytes_of_the_serialized_event` pins.
+    /// Writes the event's frame in one pass onto the end of `frame`: literals for the constant
+    /// text, serde for the three numbers and two strings, so a token costs the escape of its
+    /// strings and not a walk of six keys. The bytes equal those of
+    /// [`SseEncoder::encode_event`], pinned by
+    /// `tests::text_delta_frames_write_the_bytes_of_the_serialized_event`.
     fn write(&self, frame: &mut BytesMut) -> Result<(), serde_json::Error> {
         frame.reserve(TEXT_DELTA_ROOM + self.item_id.len() + self.delta.len());
         frame.extend_from_slice(self.head);
@@ -224,7 +215,6 @@ struct CreatedResponse<'a> {
     output: [(); 0],
 }
 
-/// The `response.in_progress` event.
 #[derive(Serialize)]
 struct ResponseInProgress<'a> {
     #[serde(rename = "type")]
@@ -333,31 +323,13 @@ struct OutputTextDone<'a> {
     text: &'a str,
 }
 
-/// OpenAI-compatible event emitter for /v1/responses streaming
+/// OpenAI-compatible event emitter for /v1/responses streaming.
 ///
-/// Manages state and sequence numbers to emit proper event types:
-/// - response.created
-/// - response.in_progress
-/// - response.output_item.added
-/// - response.output_item.done
-/// - response.completed
-/// - response.incomplete
-/// - response.content_part.added
-/// - response.content_part.done
-/// - response.output_text.delta
-/// - response.output_text.done
-/// - response.mcp_list_tools.in_progress
-/// - response.mcp_list_tools.completed
-/// - response.mcp_call.in_progress
-/// - response.mcp_call_arguments.delta
-/// - response.mcp_call_arguments.done
-/// - response.mcp_call.completed
-/// - response.mcp_call.failed
-/// - response.web_search_call.in_progress
-/// - response.web_search_call.searching
-/// - response.web_search_call.completed
-/// - response.function_call_arguments.delta
-/// - response.function_call_arguments.done
+/// Holds the item state and the sequence number every event carries. It emits the lifecycle
+/// events (`created`, `queued`, `in_progress`, then `completed`, `incomplete` or `failed`),
+/// output item and content part events, text and reasoning deltas, the `mcp_list_tools`,
+/// `mcp_call` and `web_search_call` events, and the function-call argument and custom-tool-call
+/// input events.
 pub(crate) struct ResponseStreamEventEmitter {
     sequence_number: u64,
     pub response_id: String,
@@ -366,7 +338,6 @@ pub(crate) struct ResponseStreamEventEmitter {
     accumulated_text: String,
     has_emitted_output_item_added: bool,
     has_emitted_content_part_added: bool,
-    // Output item tracking
     output_items: Vec<OutputItemState>,
     next_output_index: usize,
     current_message_output_index: Option<usize>,
@@ -375,9 +346,8 @@ pub(crate) struct ResponseStreamEventEmitter {
     // Local tool declarations after inline declarations and history are resolved.
     effective_tools: Option<Vec<ResponseTool>>,
     tool_call_items: Vec<ToolCallStreamItem>,
-    /// The highest chat index an entry of `tool_call_items` holds, `None`
-    /// while the list is empty: set where an entry is pushed, cleared where
-    /// the list is taken whole.
+    /// The highest chat index in `tool_call_items`, `None` while it is empty; set where an entry
+    /// is pushed, cleared where the list is taken whole.
     tool_call_index_high: Option<u32>,
     /// In-flight reasoning item: opened on the first reasoning delta, closed
     /// before the first message/tool item or on finish.
@@ -385,23 +355,19 @@ pub(crate) struct ResponseStreamEventEmitter {
     /// Chat `finish_reason` of the final chunk, e.g. `"length"` for a
     /// `max_output_tokens` truncation. Drives the terminal event's status.
     finish_reason: Option<String>,
-    /// Whether a closed call was cut: its function-shaped arguments read
-    /// `incomplete` under the finish reason, before a custom tool's call became
-    /// its `custom_tool_call` item, which carries no status. Recorded by the
-    /// one read of a call's status (`function_call_status`), whichever stream
-    /// closes the call; the terminal event and the stored object read it.
+    /// Whether a closed call was cut: its function-shaped arguments read `incomplete` under the
+    /// finish reason, before a custom call drops its status. Set only in `function_call_status`.
     cut_call: bool,
-    /// The response runs in the background: `response.created` reports it
-    /// `queued`, `response.queued` follows, and the objects echo the flag.
+    /// Background response: `response.created` reports it `queued`, `response.queued` follows,
+    /// and the objects echo the flag.
     background: bool,
     /// Frames every event of the stream but the text deltas (see
     /// `delta_frames`) through one reusable buffer.
     encoder: SseEncoder,
     /// The block the text delta frames, one a token, are cut from.
     delta_frames: BytesMut,
-    /// The client is gone: nothing more is sent, and nothing counts as
-    /// delivered; the items still open close into the final object without
-    /// their events, so the record of a stored response keeps them.
+    /// The client is gone: nothing more is sent or counted as delivered, but the open items
+    /// still close into the final object, without their events, so a stored response keeps them.
     abandoned: bool,
 }
 
@@ -523,12 +489,11 @@ impl ResponseStreamEventEmitter {
             .or_else(|| self.original_request.as_ref()?.tools.as_deref())
     }
 
-    /// The finish reason of the iteration a stream that drives the emitter
-    /// through its own events (never through chat chunks) has read: the
-    /// terminal event, the stored object and the items the stream closes read
-    /// their status from it, as they read the final chunk's. Cleared when each
-    /// iteration starts and set when its terminal frame comes, so the finish
-    /// of an earlier turn never reads for a later one.
+    /// The finish reason of the iteration, for a stream that drives the emitter through its own
+    /// events and not through chat chunks: the terminal event, the stored object and the items
+    /// the stream closes read their status from it, as from the final chunk's. Cleared when each
+    /// iteration starts and set when its terminal frame comes, so the finish of an earlier turn
+    /// never reads for a later one.
     pub(crate) fn set_finish_reason(&mut self, finish_reason: Option<&str>) {
         self.finish_reason = finish_reason.map(str::to_string);
     }
@@ -723,7 +688,6 @@ impl ResponseStreamEventEmitter {
             error.is_none() || self.finish_reason.as_deref() == Some("failed"),
             "a terminal with an error must be read under the failed finish reason"
         );
-        // Build output array from tracked items
         let output: Vec<serde_json::Value> = self
             .output_items
             .iter_mut()
@@ -739,11 +703,9 @@ impl ResponseStreamEventEmitter {
         // A turn without items reads `output: []` here as it does in the
         // stored object: no message is invented that nothing announced.
 
-        // The event's status is read where the stored object and the
-        // non-streaming conversion read theirs: a `length` finish is incomplete
-        // with `max_output_tokens`, a cut call is incomplete without details, a
-        // failed generation is failed; the stream ends with the event of that
-        // status.
+        // The status is read where the stored object and the non-streaming conversion read
+        // theirs: a `length` finish is incomplete with `max_output_tokens`, a cut call is
+        // incomplete without details, a failed generation is failed; the event follows it.
         let (status, incomplete_details) =
             super::utils::response_status(self.finish_reason.as_deref(), self.cut_call);
         let sequence_number = self.next_sequence();
@@ -801,12 +763,11 @@ impl ResponseStreamEventEmitter {
         serde_json::to_value(self.terminal(usage, None).0).unwrap()
     }
 
-    /// Close the item event sequences still open (the reasoning item, the
-    /// message, the tool calls), retaining unfinished wire statuses, so the
-    /// final object reads every streamed item under the id its events carry.
-    /// A stream that ended on a finish chunk has closed them already; one cut
-    /// short before its finish (an upstream error, a body that ended) closes
-    /// them here, before its final object is read and stored.
+    /// Closes the item event sequences still open (the reasoning item, the message, the tool
+    /// calls), retaining unfinished wire statuses, so the final object reads every streamed item
+    /// under the id its events carry. A stream that ended on a finish chunk has closed them
+    /// already; one cut short before its finish closes them here, before its final object is
+    /// read and stored.
     pub(crate) async fn close_items(&mut self, tx: &SseSender) -> Result<(), String> {
         self.close_reasoning_item(tx).await?;
         self.close_message_item(tx).await?;
@@ -838,7 +799,6 @@ impl ResponseStreamEventEmitter {
         Ok(())
     }
 
-    /// Convert tool entries to JSON values using the shared bridge builder.
     fn tool_entries_to_json(
         tools: &[mcp::ToolEntry],
     ) -> Result<Vec<serde_json::Value>, serde_json::Error> {
@@ -847,10 +807,6 @@ impl ResponseStreamEventEmitter {
             .map(serde_json::to_value)
             .collect()
     }
-
-    // ========================================================================
-    // MCP Event Emission Methods
-    // ========================================================================
 
     /// The list item's events carry the item's id after the output index,
     /// as the call events do: a client joins them to the item's
@@ -927,12 +883,6 @@ impl ResponseStreamEventEmitter {
         })
     }
 
-    // ========================================================================
-    // Generic Tool Call Event Emission (based on ResponseFormat)
-    // ========================================================================
-
-    /// Emit a tool call event with the specified event type.
-    /// This is the internal helper used by all tool call event methods.
     fn emit_tool_event(
         &mut self,
         event_type: &'static str,
@@ -986,10 +936,6 @@ impl ResponseStreamEventEmitter {
         }
     }
 
-    // ========================================================================
-    // Function Call Event Emission Methods
-    // ========================================================================
-
     pub fn emit_function_call_arguments_done(
         &mut self,
         output_index: usize,
@@ -1004,10 +950,6 @@ impl ResponseStreamEventEmitter {
             "arguments": arguments
         })
     }
-
-    // ========================================================================
-    // Output Item Wrapper Events
-    // ========================================================================
 
     /// Restore declared namespace identities for streamed function and custom calls.
     fn normalize_function_item<'a>(
@@ -1059,14 +1001,11 @@ impl ResponseStreamEventEmitter {
         .await
     }
 
-    /// The `response.output_item.done` event of the item `output_index`
-    /// closes with, sent as [`OutputItemFrame`]. When `retain`, the emitter
-    /// retains the item for the terminal event and stored object, and the
-    /// frame borrows it: a close costs the item once, not the event map's copy
-    /// and a retained clone besides, except for a namespaced function call,
-    /// whose restored copy is retained. A partial item rejected by the
-    /// completed parse closes with `retain` false. An untracked index always
-    /// retains nothing.
+    /// The `response.output_item.done` event of the item `output_index` closes with, sent as
+    /// [`OutputItemFrame`]. When `retain`, the emitter retains the item for the terminal event
+    /// and stored object and the frame borrows it, so a close costs the item once, except for a
+    /// namespaced function call, whose restored copy is retained. A partial item rejected by
+    /// the completed parse closes with `retain` false. An untracked index retains nothing.
     pub async fn send_output_item_done(
         &mut self,
         output_index: usize,
@@ -1103,13 +1042,11 @@ impl ResponseStreamEventEmitter {
         .await
     }
 
-    /// Keeps the item `output_index` closes with, for a close whose
-    /// `response.output_item.done` event is sent later by
-    /// [`Self::send_kept_output_item_done`]: a hosted tool call keeps its
-    /// item before the completion sends that can fail on a closed channel, so
-    /// a client who leaves during the call still has the executed call in the
-    /// record. A namespaced function call is kept as its restored copy; an
-    /// index the emitter does not track keeps nothing.
+    /// Keeps the item `output_index` closes with, for a close whose `response.output_item.done`
+    /// event is sent later by [`Self::send_kept_output_item_done`]: a hosted tool call keeps its
+    /// item before the completion sends that can fail on a closed channel, so a client who
+    /// leaves during the call still has the executed call in the record. A namespaced function
+    /// call is kept as its restored copy; an untracked index keeps nothing.
     pub fn keep_output_item(&mut self, output_index: usize, item: serde_json::Value) {
         let item = match self.normalize_function_item(&item) {
             Cow::Owned(normalized) => normalized,
@@ -1148,7 +1085,6 @@ impl ResponseStreamEventEmitter {
         .await
     }
 
-    /// Generate unique ID for item type
     fn generate_item_id(prefix: &str) -> String {
         format!("{}_{}", prefix, Uuid::now_v7().simple())
     }
@@ -1170,15 +1106,12 @@ impl ResponseStreamEventEmitter {
         (index, id)
     }
 
-    /// Convenience: allocate for a non-format kind.
     pub fn allocate_output_index(&mut self, kind: OutputItemKind) -> (usize, String) {
         self.allocate_output_index_with_prefix(kind.id_prefix())
     }
 
-    /// Convenience: allocate for a `ResponseFormat`-driven item, falling back
-    /// to `function_call` (`"fc"`) when no format applies. Mirrors the prior
-    /// `output_item_type_for_format` mapping but reads the prefix straight
-    /// off the format descriptor.
+    /// Allocates for a `ResponseFormat`-driven item, falling back to `function_call` (`"fc"`)
+    /// when no format applies; the prefix is read off the format descriptor.
     pub fn allocate_output_index_for_format(
         &mut self,
         response_format: Option<ResponseFormat>,
@@ -1212,20 +1145,17 @@ impl ResponseStreamEventEmitter {
         slots.get_mut(Self::output_slot_at(slots, output_index)?)
     }
 
-    /// Mark output item as completed and store its data
+    /// Marks the item completed; the terminal event's output holds completed items only.
     pub fn complete_output_item(&mut self, output_index: usize) {
         if let Some(item) = Self::output_slot_mut(&mut self.output_items, output_index) {
             item.status = ItemStatus::Completed;
         }
     }
 
-    /// Finalize and return the complete ResponsesResponse
-    ///
-    /// This constructs the final ResponsesResponse from all accumulated output items
-    /// for persistence. Should be called after streaming is complete.
-    /// Reads non-destructively so the terminal event can still drain state afterwards.
+    /// Builds the final `ResponsesResponse` from the accumulated output items, for persistence;
+    /// call it after streaming is complete. Reads non-destructively so the terminal event can
+    /// still drain state afterwards.
     pub fn finalize(&self, usage: Option<ResponseUsage>) -> ResponsesResponse {
-        // Build output array from tracked items, read in place (the terminal event drains later)
         let output: Vec<ResponseOutputItem> = self
             .output_items
             .iter()
@@ -1250,7 +1180,6 @@ impl ResponseStreamEventEmitter {
             })
             .collect();
 
-        // The response-level usage the terminal event carries.
         let responses_usage = usage.map(ResponsesUsage::Modern);
 
         // Match the streamed terminal event: a `length` finish reports
@@ -1258,7 +1187,6 @@ impl ResponseStreamEventEmitter {
         let (status, incomplete_details) =
             super::utils::response_status(self.finish_reason.as_deref(), self.cut_call);
 
-        // Build response using builder
         let mut builder = ResponsesResponse::builder(&self.response_id, &self.model)
             .created_at(self.created_at as i64)
             .status(status)
@@ -1344,10 +1272,9 @@ impl ResponseStreamEventEmitter {
         let Some(reasoning) = self.reasoning_item.take() else {
             return Ok(());
         };
-        // The done events go out in order; the item is kept by
-        // `send_output_item_done` before its frame goes out, so a send that
-        // failed because the client left has not lost it (as for the message
-        // item), and the first failure is reported once the item is kept.
+        // `send_output_item_done` keeps the item before its frame goes out, so a send that failed
+        // because the client left has not lost it (as for the message item); the first failure
+        // is reported once the item is kept.
         let text_done = self.emit_reasoning_text_done(
             reasoning.output_index,
             &reasoning.item_id,
@@ -1388,12 +1315,11 @@ impl ResponseStreamEventEmitter {
     }
 
     /// The status of the message or reasoning item a stream closes, under the turn's finish
-    /// reason: `in_progress` when the generation failed or the stream was
-    /// cancelled before its end (closing the event sequence does not imply it
-    /// succeeded; the partial message belongs in the terminal output all the
-    /// same), else `completed`. A stream that drives the emitter through its
-    /// own events and closes its message item itself reads it here, so its
-    /// item carries the status the typed read of the stored object requires.
+    /// reason: `in_progress` when the generation failed or the stream was cancelled before its
+    /// end (closing the event sequence does not imply it succeeded; the partial message belongs
+    /// in the terminal output all the same), else `completed`. A stream that drives the emitter
+    /// through its own events and closes its message item itself reads it here, so the item
+    /// carries the status the stored object's typed read requires.
     pub(crate) fn message_status(&self) -> &'static str {
         if matches!(
             self.finish_reason.as_deref(),
@@ -1405,12 +1331,11 @@ impl ResponseStreamEventEmitter {
         }
     }
 
-    /// The status of a function call the stream closes, read under the
-    /// finish reason the emitter holds, as `message_status` reads the message
-    /// item's: a call whose arguments the finish cut reads `incomplete`, and
-    /// the response reads it as cut on its terminal event and stored object.
-    /// The chat-chunk path and a stream that closes its own call items read
-    /// every call's status here, so the cut is recorded wherever it is read.
+    /// The status of a function call the stream closes, read under the emitter's finish reason
+    /// as `message_status` reads the message item's: a call whose arguments the finish cut reads
+    /// `incomplete`, recorded as cut for the terminal event and stored object. The chat-chunk
+    /// path and a stream that closes its own call items read every call's status here, so the
+    /// cut is recorded wherever it is read.
     pub(crate) fn function_call_status(&mut self, arguments: &str) -> &'static str {
         let status = super::utils::function_call_status(self.finish_reason.as_deref(), arguments);
         self.cut_call |= status == "incomplete";
@@ -1445,12 +1370,11 @@ impl ResponseStreamEventEmitter {
         ) else {
             return Ok(());
         };
-        // The part's done events borrow the accumulated text, so they go out
-        // before the item takes it; a send that fails because the client left
-        // does not stop the close: the item is still kept (by
-        // `send_output_item_done`, before its frame goes out) and completed,
-        // so the record of the departure reads it, and the first failure is
-        // reported last. The sequence numbers stay in send order.
+        // The part's done events borrow the accumulated text, so they go out before the item
+        // takes it. A send that fails because the client left does not stop the close:
+        // `send_output_item_done` keeps the item before its frame goes out, the item is
+        // completed, and the first failure is reported last. The sequence numbers stay in send
+        // order.
         let mut sent = Ok(());
         if std::mem::take(&mut self.has_emitted_content_part_added) {
             sent = match self.send_text_done(output_index, &item_id, 0, tx).await {
@@ -1481,18 +1405,16 @@ impl ResponseStreamEventEmitter {
         sent
     }
 
-    /// Close every streamed tool-call item: arguments (or custom input) done,
-    /// then output_item.done, as the non-streaming path pairs them. Called on
-    /// all finishes and terminal errors — grammar-constrained models can
-    /// keep emitting valid tool calls until `max_output_tokens` truncates the
-    /// turn, and those (possibly partial) calls still belong in the final
-    /// output, so they must be closed and collected here.
+    /// Closes every streamed tool-call item: arguments (or custom input) done, then
+    /// output_item.done, as the non-streaming path pairs them. Called on all finishes and
+    /// terminal errors: grammar-constrained models can keep emitting tool calls until
+    /// `max_output_tokens` truncates the turn, and those (possibly partial) calls still belong
+    /// in the final output.
     async fn close_tool_call_items(&mut self, tx: &SseSender) -> Result<(), String> {
-        // Every call is kept and completed whether or not its events reach
-        // the client (as for the message item): a send that fails because
-        // the client left does not stop the loop, `send_output_item_done`
-        // keeps each call before its frame goes out, and the first failure
-        // is reported once every call is kept.
+        // Every call is kept and completed whether or not its events reach the client (as for
+        // the message item): a send that fails because the client left does not stop the loop,
+        // `send_output_item_done` keeps each call before its frame goes out, and the first
+        // failure is reported once every call is kept.
         let mut sent = Ok(());
         self.tool_call_index_high = None;
         for item in std::mem::take(&mut self.tool_call_items) {
@@ -1558,7 +1480,6 @@ impl ResponseStreamEventEmitter {
             self.process_tool_call_delta(call, tx).await?;
             at += 1;
         }
-        // Check for finish_reason to emit completion events
         if let Some(reason) = chunk.finish_reason() {
             self.finish_reason = Some(reason.to_owned());
             self.close_reasoning_item(tx).await?;
@@ -1622,12 +1543,10 @@ impl ResponseStreamEventEmitter {
     /// A content delta. The first one closes the reasoning item and opens the
     /// message item and its content part; every one streams its text.
     async fn process_content_delta(&mut self, content: &str, tx: &SseSender) -> Result<(), String> {
-        // Allocate output_index and item_id for this message item (once per message)
         if self.current_item_id.is_none() {
             self.close_reasoning_item(tx).await?;
             let (output_index, item_id) = self.allocate_output_index(OutputItemKind::Message);
 
-            // Build message item structure
             let item = json!({
                 "id": item_id,
                 "type": "message",
@@ -1635,24 +1554,20 @@ impl ResponseStreamEventEmitter {
                 "content": []
             });
 
-            // Emit output_item.added
             self.send_output_item_added(output_index, &item, tx).await?;
             self.has_emitted_output_item_added = true;
 
-            // Store for subsequent events
             self.current_item_id = Some(item_id);
             self.current_message_output_index = Some(output_index);
         }
 
-        // output_index and item_id are always set in the block above
-        // when current_item_id was None and we allocated new ones
+        // Both are set above whenever `current_item_id` was `None`.
         let Some(output_index) = self.current_message_output_index else {
             return Ok(());
         };
-        let content_index = 0; // Single content part for now
+        let content_index = 0; // A single content part.
 
-        // Emit content_part.added before first delta: once per item, so the
-        // id's copy for the borrow split stays on this branch.
+        // Once per item, so the id's copy for the borrow split stays on this branch.
         if !self.has_emitted_content_part_added {
             let Some(item_id) = self.current_item_id.clone() else {
                 return Ok(());
@@ -1661,11 +1576,10 @@ impl ResponseStreamEventEmitter {
                 .await?;
         }
 
-        // Emit text delta: the id borrowed from the emitter, the counter
-        // advanced on its field (the method would take the whole emitter while
-        // the id is borrowed, and the guard must not cost a number when it
-        // fires) and the frame cut from `delta_frames` alone, so no copy of
-        // the id is made per token.
+        // The id is borrowed from the emitter and the counter advanced on its field (the method
+        // would take the whole emitter while the id is borrowed, and the guard must not cost a
+        // number when it fires); the frame is cut from `delta_frames` alone, so the id is not
+        // copied per token.
         let Some(item_id) = self.current_item_id.as_deref() else {
             return Ok(());
         };
@@ -1683,12 +1597,10 @@ impl ResponseStreamEventEmitter {
         Self::send_text_delta_frame(&mut self.delta_frames, self.abandoned, &event, tx).await
     }
 
-    /// Where the entry of chat index `index` stands among the open tool
-    /// calls. An index stands once in the list, so every way to look for it
-    /// answers the same entry: the entry at that index where it holds it,
-    /// none for an index above the highest one an entry holds, and a search
-    /// from the back otherwise (the deltas of a call mostly come together,
-    /// and then its entry is the last).
+    /// Finds the entry of chat index `index` among the open tool calls. An index occurs once in
+    /// the list, so every way of looking returns the same entry: the one at that position where
+    /// it holds it, none for an index above the highest an entry holds, otherwise a search from
+    /// the back (the deltas of a call mostly come together, so its entry is the last).
     fn tool_call_item_at(&self, index: u32) -> Option<usize> {
         let items = &self.tool_call_items;
         let own = usize::try_from(index)
@@ -1703,10 +1615,9 @@ impl ResponseStreamEventEmitter {
         items.iter().rposition(|item| item.chat_index == index)
     }
 
-    /// A chat tool-call delta as Responses function_call events; without this
-    /// the streamed call is dropped entirely. The call's item is found or
-    /// opened (closing the reasoning item first), announced once it has a name
-    /// or arguments, and its arguments streamed unless the tool is custom.
+    /// A chat tool-call delta as Responses function_call events: the call's item is found or
+    /// opened (closing the reasoning item first), announced once it has a name or arguments,
+    /// and its arguments streamed unless the tool is custom.
     async fn process_tool_call_delta(
         &mut self,
         tc: ToolCallParts<'_>,
@@ -1834,13 +1745,11 @@ impl ResponseStreamEventEmitter {
         Self::send_frame(&mut self.encoder, self.abandoned, event_type, event, tx).await
     }
 
-    /// The frame writer of this emitter, over the encoder alone: `event`
-    /// serialized once into the frame under `event_type`. [`Self::send_typed`]
-    /// delegates here; a caller holding a borrow of another field while the
-    /// frame goes out (an arguments delta borrows its call's item id)
-    /// calls it directly. Nothing is delivered once the client left
-    /// (`abandoned`, see `abandon`): the frame is not built, and the caller's
-    /// item state and sequence number stand as they would for a sent frame.
+    /// The frame writer over the encoder alone: `event` serialized once under `event_type`.
+    /// [`Self::send_typed`] delegates here; a caller holding a borrow of another field while the
+    /// frame goes out (an arguments delta borrows its call's item id) calls it directly. Once
+    /// the client left (`abandoned`, see `abandon`) the frame is not built, and the caller's item
+    /// state and sequence number stand as they would for a sent frame.
     async fn send_frame<T: Serialize>(
         encoder: &mut SseEncoder,
         abandoned: bool,
@@ -1907,19 +1816,11 @@ impl ResponseStreamEventEmitter {
         self.send_typed(kind, &event, tx).await
     }
 
-    /// Emit the full mcp_list_tools output-item sequence.
-    ///
-    /// Allocates an output index, builds the tool-list JSON, then emits the four
-    /// standard events (output_item.added, mcp_list_tools.in_progress,
-    /// mcp_list_tools.completed, output_item.done) and marks the item complete.
-    ///
-    /// `server_label` is taken as an explicit parameter so callers can iterate
-    /// over multiple MCP servers without mutating the emitter's own label.
-    /// The list-tools item's events: `output_item.added`, `in_progress`, then
-    /// `completed` with the tools or, when the server's listing failed
-    /// (`error`), `failed`, and `output_item.done` with the item as the
-    /// completed response carries it (the error on it); every event carries
-    /// the item's id.
+    /// Emits the list-tools item's events: `output_item.added`, `in_progress`, then `completed`
+    /// with the tools or, when the server's listing failed (`error`), `failed`, and
+    /// `output_item.done` with the item as the completed response carries it (the error on it);
+    /// every event carries the item's id. `server_label` is explicit so a caller can iterate
+    /// over several MCP servers.
     pub async fn emit_mcp_list_tools_sequence(
         &mut self,
         server_label: &str,
@@ -1929,7 +1830,6 @@ impl ResponseStreamEventEmitter {
     ) -> Result<(), String> {
         let (output_index, item_id) = self.allocate_output_index(OutputItemKind::McpListTools);
 
-        // Build per-tool JSON items
         let tool_items = Self::tool_entries_to_json(tools).unwrap_or_else(|e| {
             warn!("Failed to serialize McpToolInfo to JSON: {e}");
             Vec::new()
@@ -1944,15 +1844,12 @@ impl ResponseStreamEventEmitter {
             "tools": []
         });
 
-        // Emit output_item.added
         self.send_output_item_added(output_index, &item_in_progress, tx)
             .await?;
 
-        // Emit mcp_list_tools.in_progress
         let event = self.emit_mcp_list_tools_in_progress(output_index, &item_id);
         self.send_event(&event, tx).await?;
 
-        // Emit mcp_list_tools.completed, or .failed when the listing failed
         let event = if error.is_some() {
             self.emit_mcp_list_tools_failed(output_index, &item_id)
         } else {
@@ -1960,7 +1857,6 @@ impl ResponseStreamEventEmitter {
         };
         self.send_event(&event, tx).await?;
 
-        // The done item: the tools, and the listing's failure as its error
         let mut item_done = json!({
             "id": item_id,
             "type": "mcp_list_tools",
@@ -1971,7 +1867,7 @@ impl ResponseStreamEventEmitter {
             item_done["error"] = json!(error);
         }
 
-        // Emit output_item.done (the emitter keeps the item)
+        // The emitter keeps the item.
         self.send_output_item_done(output_index, item_done, RETAIN_OUTPUT_ITEM, tx)
             .await?;
 
@@ -2027,9 +1923,7 @@ pub(crate) fn with_issued_session(
     response
 }
 
-/// Build a Server-Sent Events (SSE) response
-///
-/// Creates a Response with proper SSE headers and streaming body.
+/// Builds an SSE response with the event-stream headers over `rx`.
 pub(crate) fn build_sse_response(rx: SseReceiver) -> Response {
     build_sse_response_from_stream(ReceiverStream::new(rx))
 }
@@ -2074,11 +1968,9 @@ pub(crate) fn body_guards(
     )
 }
 
-/// Attach `server_label` to an MCP tool-call JSON item.
-///
-/// Only sets the field when `response_format` indicates a passthrough (mcp_call)
-/// type and a server label is provided, since built-in tool types
-/// (web_search_call, etc.) do not carry a server label.
+/// Attaches `server_label` to an MCP tool-call JSON item, only when `response_format` is a
+/// passthrough (mcp_call) type and a label is given: built-in tool types (web_search_call,
+/// etc.) carry no server label.
 pub(crate) fn attach_mcp_server_label(
     item: &mut serde_json::Value,
     server_label: Option<&str>,
