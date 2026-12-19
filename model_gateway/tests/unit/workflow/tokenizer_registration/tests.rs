@@ -505,6 +505,117 @@ async fn a_failed_fetch_names_its_first_failure_alone() {
     assert!(!error.contains("grpc://127.0.0.1:9 (runtime"), "{error}");
 }
 
+/// A worker whose `GetTokenizer` call never answers: the call ends at its 120 s timeout.
+const STALLED: (u64, bool) = (120, false);
+
+/// `first_success` over workers that each answer after their seconds, well (`true`) or not.
+/// Gives the result (the worker that answered well), the seconds it took, and the second
+/// each worker was asked.
+async fn hedged(answers: &[(u64, bool)]) -> (Result<usize, String>, u64, Vec<u64>) {
+    let began = tokio::time::Instant::now();
+    let asked = std::sync::Mutex::new(Vec::new());
+    let workers: Vec<usize> = (0..answers.len()).collect();
+    let result = first_success("m", &workers, |&worker| {
+        asked.lock().unwrap().push(began.elapsed().as_secs());
+        let (after, well) = answers[worker];
+        async move {
+            tokio::time::sleep(Duration::from_secs(after)).await;
+            well.then_some(worker)
+                .ok_or_else(|| format!("worker {worker}"))
+        }
+    })
+    .await;
+    (
+        result,
+        began.elapsed().as_secs(),
+        asked.into_inner().unwrap(),
+    )
+}
+
+/// In sequence the second worker is asked at 120 s and answers at 130 s.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_worker_has_the_next_asked_beside_it_after_fifteen_seconds() {
+    let (result, took, asked) = hedged(&[STALLED, (10, true)]).await;
+    assert_eq!((result, took, asked), (Ok(1), 25, vec![0, 15]));
+}
+
+/// In sequence the fourth worker is asked at 360 s, past the step's 300 s.
+#[tokio::test(start_paused = true)]
+async fn three_stalled_workers_leave_the_fourth_its_turn() {
+    let (result, took, asked) = hedged(&[STALLED, STALLED, STALLED, (10, true)]).await;
+    assert_eq!((result, took, asked), (Ok(3), 130, vec![0, 15, 30, 120]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_that_fails_at_once_has_the_next_asked_at_once() {
+    let (result, took, asked) = hedged(&[STALLED, (0, false), (10, true)]).await;
+    assert_eq!((result, took, asked), (Ok(2), 25, vec![0, 15, 15]));
+}
+
+/// In sequence the fourth worker is asked at 195 s and answers at 280 s: with three
+/// workers still running, the fourth is asked no later than that.
+#[tokio::test(start_paused = true)]
+async fn workers_that_fail_slowly_have_the_next_asked_no_later_than_in_sequence() {
+    let answers = [(94, false), (58, false), (43, false), (85, true)];
+    let (result, took, asked) = hedged(&answers).await;
+    assert_eq!((result, took, asked), (Ok(3), 158, vec![0, 15, 30, 73]));
+}
+
+/// A worker asked beside a slow one never ends it: the first answers at 100 s.
+#[tokio::test(start_paused = true)]
+async fn a_slow_worker_runs_on_beside_the_workers_asked_after_it() {
+    let (result, took, asked) = hedged(&[(100, true), STALLED, STALLED, STALLED]).await;
+    assert_eq!((result, took, asked), (Ok(0), 100, vec![0, 15, 30]));
+}
+
+/// Three workers at most run at once: the fourth is asked when the first has ended. The
+/// failure kept is the first one.
+#[tokio::test(start_paused = true)]
+async fn no_more_than_three_workers_run_at_once() {
+    let (result, took, asked) = hedged(&[STALLED; 8]).await;
+    assert_eq!(asked, vec![0, 15, 30, 120, 135, 150, 240, 255]);
+    assert_eq!((result, took), (Err("worker 0".to_string()), 375));
+}
+
+/// The bundle that registers the tokenizer registers its multimodal configuration too,
+/// under the tokenizer's ID.
+#[tokio::test]
+async fn a_workers_bundle_registers_its_multimodal_configuration_under_the_tokenizer_id() {
+    let dir = test_support::tokenizer_dir();
+    let bundle = bundle_of([
+        (
+            "tokenizer.json",
+            std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap(),
+        ),
+        (
+            "config.json",
+            r#"{"model_type": "of-the-bundle"}"#.to_string(),
+        ),
+    ]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (addr, server) = spawn_tokenizer_engine(calls, Some(Arc::new(bundle)), None).await;
+    let workers = WorkerRegistry::new();
+    let worker = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new("m"))
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    workers.register(Arc::new(worker)).unwrap();
+    let app_context = app_context(workers);
+
+    fetch_tokenizer_from_worker(&app_context, "t", "m", None)
+        .await
+        .expect("the worker serves its tokenizer");
+    server.abort();
+
+    let registered = app_context.multimodal_config_registry.get("t").unwrap();
+    assert_eq!(registered.config["model_type"], "of-the-bundle");
+    assert!(app_context.multimodal_config_registry.get("m").is_none());
+}
+
 /// A request for the tokenizer of `source` under `name`, nothing set
 /// beside it.
 fn request(name: &str, source: &std::path::Path) -> TokenizerConfigRequest {
@@ -610,9 +721,7 @@ async fn a_load_from_a_workers_bundle_parses_off_the_runtime_thread() {
     load_tokenizer_from_bundle(&bundle, None, false).unwrap();
     assert!(lines.swap(0, Ordering::SeqCst) > 0);
 
-    install_bundle(&app_context, "t", "m", bundle, None)
-        .await
-        .unwrap();
+    parse_bundle(&app_context, bundle, None).await.unwrap();
     assert_eq!(lines.load(Ordering::SeqCst), 0);
 }
 

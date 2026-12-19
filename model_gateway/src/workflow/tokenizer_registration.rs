@@ -1,10 +1,19 @@
 //! Startup, worker registration and API requests should use this workflow so validation,
 //! deduplication and caching agree.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    future::Future,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
+use futures::stream::{FuturesUnordered, StreamExt};
 use llm_tokenizer::{
     cache::{CacheConfig, CachedTokenizer},
     chat_template::ChatTemplateLoadError,
@@ -558,6 +567,61 @@ fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn W
     ready
 }
 
+/// How long the latest worker asked may take before the next is asked beside it.
+const HEDGE_DELAY: Duration = Duration::from_secs(15);
+
+/// Workers fetching or parsing a bundle at once for one tokenizer.
+const MAX_CONCURRENT_FETCHES: usize = 3;
+
+/// Returns the first success of `attempt` over `workers`, or the first failure once all failed.
+/// The next attempt starts when the latest fails, or `HEDGE_DELAY` after it started, so none
+/// starts later than in sequence. A running attempt is dropped only when another succeeds.
+async fn first_success<'a, W, T, A>(
+    model_id: &str,
+    workers: &'a [W],
+    attempt: impl Fn(&'a W) -> A,
+) -> Result<T, String>
+where
+    A: Future<Output = Result<T, String>>,
+{
+    let mut running = FuturesUnordered::new();
+    let mut started = 0;
+    // A failed job retains its error. Keep just the first failure to bound its size.
+    let mut first_failure = None;
+    // Set once the next attempt may start as soon as one more fits.
+    let mut due = true;
+    let hedge = tokio::time::sleep(HEDGE_DELAY);
+    tokio::pin!(hedge);
+    loop {
+        if due && running.len() < MAX_CONCURRENT_FETCHES {
+            if let Some(worker) = workers.get(started) {
+                let (ordinal, attempt) = (started, attempt(worker));
+                running.push(async move { (ordinal, attempt.await) });
+                started += 1;
+                due = false;
+                hedge
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + HEDGE_DELAY);
+            }
+        }
+        tokio::select! {
+            Some((ordinal, result)) = running.next() => match result {
+                Ok(value) => return Ok(value),
+                Err(failure) => {
+                    due |= ordinal + 1 == started;
+                    if first_failure.is_none() {
+                        first_failure = Some(failure);
+                    } else {
+                        debug!("Tokenizer fetch for model '{model_id}' failed on a further worker: {failure}");
+                    }
+                }
+            },
+            () = &mut hedge, if !due && started < workers.len() => due = true,
+            else => return Err(first_failure.unwrap_or_default()),
+        }
+    }
+}
+
 async fn fetch_tokenizer_from_worker(
     app_context: &AppContext,
     tokenizer_id: &str,
@@ -572,60 +636,45 @@ async fn fetch_tokenizer_from_worker(
         ));
     }
 
-    // A failed job retains its error. Keep just the first failure to bound its size.
-    // For bundle installation errors, warn only on the first per fetch for the same reason.
-    let mut first_failure: Option<String> = None;
-    let mut load_warned = false;
-    let mut keep_first = |failure: String| {
-        if first_failure.is_none() {
-            first_failure = Some(failure);
-        } else {
-            debug!("Tokenizer fetch for model '{model_id}' failed on a further worker: {failure}");
-        }
-    };
-    let worker_count = workers.len();
-
-    for worker in workers {
+    // For bundle parsing errors, warn only on the first per fetch to bound the log.
+    let load_warned = &AtomicBool::new(false);
+    let fetched = first_success(model_id, &workers, |worker| async move {
         let runtime = worker.metadata().spec.runtime_type;
         info!(
             "Fetching tokenizer from worker: {} (runtime: {})",
             worker.redacted_url(),
             runtime
         );
-
-        let bundle = match fetch_bundle(worker.as_ref()).await {
-            Ok(bundle) => bundle,
-            Err(failure) => {
-                keep_first(failure);
-                continue;
-            }
-        };
-
-        match install_bundle(
-            app_context,
-            tokenizer_id,
-            model_id,
-            bundle,
-            chat_template_path,
-        )
-        .await
-        {
-            Ok(tokenizer) => return Ok(tokenizer),
-            Err(e) => {
+        let bundle = fetch_bundle(worker.as_ref()).await?;
+        parse_bundle(app_context, bundle, chat_template_path)
+            .await
+            .map_err(|e| {
                 let failure = format!("worker {} (runtime: {runtime}) {e}", worker.redacted_url());
-                if !load_warned {
-                    load_warned = true;
+                if !load_warned.swap(true, Ordering::Relaxed) {
                     warn!("Tokenizer fetch for model '{model_id}': {failure}");
                 }
-                keep_first(failure);
-            }
-        };
+                failure
+            })
+    })
+    .await;
+    let (tokenizer, mm_config) = fetched.map_err(|first_failure| {
+        format!(
+            "Failed to fetch tokenizer for model '{model_id}' from {} ready or pending gRPC worker(s), first failure: {first_failure}",
+            workers.len()
+        )
+    })?;
+    // Several bundles can parse at once. Register only the winner's configuration.
+    if let Some(cfg) = mm_config {
+        app_context
+            .multimodal_config_registry
+            .insert(tokenizer_id.to_string(), Arc::new(cfg));
+        info!(
+            tokenizer_id = %tokenizer_id,
+            tokenizer_name = %model_id,
+            "Preloaded multimodal config from GetTokenizer bundle"
+        );
     }
-
-    let first_failure = first_failure.unwrap_or_default();
-    Err(format!(
-        "Failed to fetch tokenizer for model '{model_id}' from {worker_count} ready or pending gRPC worker(s), first failure: {first_failure}"
-    ))
+    Ok(tokenizer)
 }
 
 async fn fetch_bundle(worker: &dyn Worker) -> Result<StreamBundle, String> {
@@ -678,32 +727,18 @@ async fn fetch_bundle(worker: &dyn Worker) -> Result<StreamBundle, String> {
     Ok(bundle)
 }
 
-/// Unpack and parse on the blocking pool, as for local sources. Register any multimodal
-/// configuration under the tokenizer ID.
-async fn install_bundle(
+/// Unpack and parse on the blocking pool, as for local sources.
+async fn parse_bundle(
     app_context: &AppContext,
-    tokenizer_id: &str,
-    model_id: &str,
     bundle: StreamBundle,
     chat_template_path: Option<&str>,
-) -> Result<Arc<dyn Tokenizer>, String> {
+) -> Result<(Arc<dyn Tokenizer>, Option<MultimodalModelConfig>), String> {
     let chat_template_path = chat_template_path.map(str::to_owned);
     let trust_remote_code = app_context.router_config.trust_remote_code;
-    let (tokenizer, mm_config) = on_the_pool(move || {
+    on_the_pool(move || {
         load_tokenizer_from_bundle(&bundle, chat_template_path.as_deref(), trust_remote_code)
     })
-    .await?;
-    if let Some(cfg) = mm_config {
-        app_context
-            .multimodal_config_registry
-            .insert(tokenizer_id.to_string(), Arc::new(cfg));
-        info!(
-            tokenizer_id = %tokenizer_id,
-            tokenizer_name = %model_id,
-            "Preloaded multimodal config from GetTokenizer bundle"
-        );
-    }
-    Ok(tokenizer)
+    .await
 }
 
 /// Propagate a panic to the caller so the engine ends the attempt without retrying.
