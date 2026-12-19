@@ -3630,9 +3630,9 @@ impl Tickets {
     /// A later spec is in force. A ticket keeps its place if that spec's admission of its name
     /// still queues its stated band for its model; the new load limits then decide its turn.
     /// If the spec gives the band another queue, a waiting ticket is refiled there by its
-    /// arrival ([`Order::refiled`]). The new load limits count no worker until a request asks
-    /// for the model's list, so one such ticket per pass gets its turn with nothing booked, and
-    /// its request asks for the list ([`Room::unlisted`]). Any other waiting ticket gets its
+    /// arrival ([`Order::refiled`]). Live worker lists for matching admissions, models and pools
+    /// were already inherited and staffed before this call; only a room with no live list wakes
+    /// one ticket unbooked to ask for one ([`Room::unlisted`]). Any other waiting ticket gets its
     /// turn at once, with nothing booked: the new spec decides its request without holding it.
     /// A turn booked under the old spec keeps naming the old room, so its booking is never
     /// released on, or handed over from, the new load limits ([`Stands::Turned`]). Orders are
@@ -3828,9 +3828,10 @@ impl<R: Room> Drop for LeftCleanup<'_, R> {
 }
 
 /// The spec in force lends the load limits its engine keeps for an admission and a model,
-/// where the admission enforces and the model's bindings name it. They are made at the
-/// first ask, so a ticket of an older spec keeps its place; until a list of the model is
-/// asked they count no worker.
+/// where the admission enforces and the model's bindings name it. They are made at apply
+/// where a live list of the standing spec carries over (`Admitted::succeed_lists`), else at
+/// the first ask, so a ticket of an older spec keeps its place; a room that no list carried
+/// over to counts no worker until a list of the model is asked.
 impl Rooms for InForce {
     type Room<'a> = Arc<LoadLimits>;
 

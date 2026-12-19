@@ -237,6 +237,7 @@ pub struct InProcess {
     /// The count and the single pass before it survive changes of document.
     hosts: AtomicU32,
     first: FirstPass,
+    bookings: Arc<booked::ActiveBookings>,
     /// Pairs reserve one ID each. Threads reserve 64 at a time for singles. The gateway bit
     /// [`LeaseId::OWN`] lasts until the counter advances by 2^63 (at least 2^57 runs of 64).
     leases: OwnWord,
@@ -788,6 +789,7 @@ impl InProcess {
         // Sharing sets both session times from the spec.
         let sessions = Arc::new(SessionTable::new(0).with_shards(shards_for_this_host()));
         spec.share_sessions(Arc::clone(&sessions));
+        let bookings = Arc::new(booked::ActiveBookings::default());
         let document = InForce::of(spec).behind(None);
         Self::warn_of_start(&document.spec);
         let tickets = Arc::new(tickets::Tickets::under(&document));
@@ -819,6 +821,7 @@ impl InProcess {
         let wake_id = Arc::as_ptr(&tickets).addr();
         if let Some(admitted) = document.load().spec.engine().admitted() {
             admitted.share_first(&first);
+            admitted.share_bookings(Arc::clone(&bookings));
             if admitted.reads_in_flight() {
                 admitted.share_in_flight_wake(wake_id, Arc::clone(&in_flight_wake.0));
             }
@@ -844,6 +847,7 @@ impl InProcess {
             asks: AtomicBool::new(false),
             hosts: AtomicU32::new(0),
             first,
+            bookings,
             leases: OwnWord(AtomicU64::new(LeaseId::OWN)),
             sessions,
             affinity: Affinity::default(),
@@ -1017,7 +1021,7 @@ impl InProcess {
     /// [`Placed::ahead`](crate::tracking::Placed::ahead).
     pub(crate) fn pair_primary_guard<R>(
         &self,
-        key: Option<booked::Key>,
+        key: Option<booked::BookingKey>,
         target: Option<(WorkerId, u16)>,
         is_ahead: bool,
         make_guard: impl FnOnce() -> R,
@@ -1151,7 +1155,24 @@ impl InProcess {
                 }
             }
             let stood = document.stood_at(held.lease.generation);
-            self.told_of(stood, document.spec.engine(), held, said);
+            let sends = document.spec.engine();
+            self.told_of(stood.with_bookings(&self.bookings), sends, held, said);
+            self.word_caught(|| {
+                match said {
+                    Said::Dispatched(d, _) => {
+                        if let Some(key) = lease_events::booked(held.decision, held.lease) {
+                            let holds = sends.admitted().is_some_and(|a| a.holds());
+                            let pool = if holds { 0 } else { booked::pool_of(d.side) };
+                            self.bookings.unbook(key, pool);
+                        }
+                    }
+                    Said::Completed(o) if o.side == Side::Prefill && !sends.ends_sends() => {
+                        self.bookings.left(held);
+                    }
+                    _ => {}
+                }
+                self.wake_owed(document);
+            });
             // The old engine took its charge with it. Don't consult the listing for that charge.
             self.lease_said(held, said, None);
             return;

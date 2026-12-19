@@ -294,7 +294,7 @@ fn a_worker_registered_again_at_its_address_begins_with_no_value() {
     let (admitted, load_limits) = (&room.admitted, &room.load_limits);
     admitted.staffed(
         load_limits,
-        0,
+        (0, Phase::Single),
         (&again, &room.ids, None),
         None,
         &room.clock,

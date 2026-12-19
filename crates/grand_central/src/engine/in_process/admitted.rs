@@ -222,9 +222,9 @@ impl PoolMembers {
             return (None, false);
         };
         let records = self.records(spec, &own.clock);
-        let cut = records.carrying(labels);
-        let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
-        let reopened = admitted.staffed(&load_limits, pool, list, loads, &own.clock, now);
+        let cut = (labels != 0).then_some((labels, records.carrying(labels)));
+        let list = (&self.workers, records.ids(), cut);
+        let reopened = admitted.staffed(&load_limits, (pool, phase), list, loads, &own.clock, now);
         (Some((load_limits, every)), reopened)
     }
 

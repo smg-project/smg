@@ -21,6 +21,7 @@ use crate::{
             put_out::Carried,
             BandTerms,
         },
+        view::Phase,
     },
     stages::cost_terms::CostTerm,
     tracking::{
@@ -109,7 +110,12 @@ fn the_look_credits_a_sent_request_what_its_send_counts() {
             tokens: 4096,
             uncached: 0,
         };
-        let moved = admitted.sent_booked(Key::Seed(1), FIRST, (room.ids[0], 0), (sent, Some(held)));
+        let moved = admitted.sent_booked(
+            (admitted.generation, Key::Seed(1)),
+            FIRST,
+            (room.ids[0], 0),
+            (sent, Some(held)),
+        );
         assert!(moved, "the part stood on the worker it went to");
         load_limits.sent_listed(&listed, Side::Single, Some((sent.tokens, held)));
         let other = Part {
@@ -227,8 +233,14 @@ fn the_second_look_reads_the_decodes_credit_after_its_send() {
     let workers = (&room.workers, &*room.ids, None);
     let loads = room.loads(&[(0, 0)], start);
     let limits = &room.load_limits;
-    room.admitted
-        .staffed(limits, 1, workers, Some(&loads), &room.clock, start);
+    room.admitted.staffed(
+        limits,
+        (1, Phase::Prefill),
+        workers,
+        Some(&loads),
+        &room.clock,
+        start,
+    );
     let target = Target {
         pair: Some(Pair {
             decode_id: room.ids[0],
@@ -285,7 +297,14 @@ fn a_decode_over_what_a_count_holds_frees_what_it_counts() {
         let loads = room.loads(&[(0, 0)], start);
         let (admitted, load_limits) = (&room.admitted, &room.load_limits);
         let workers = (&room.workers, &*room.ids, None);
-        admitted.staffed(load_limits, 1, workers, Some(&loads), &room.clock, start);
+        admitted.staffed(
+            load_limits,
+            (1, Phase::Prefill),
+            workers,
+            Some(&loads),
+            &room.clock,
+            start,
+        );
         let target = Target {
             pair: Some(Pair {
                 decode_id: room.ids[0],
@@ -370,8 +389,14 @@ impl Paired {
             let workers: &'static _ = Box::leak(Box::new(workers));
             let list = (workers, &room.ids[pool..=pool], None);
             let limits = &room.load_limits;
-            room.admitted
-                .staffed(limits, pool, list, Some(&loads), &room.clock, start);
+            room.admitted.staffed(
+                limits,
+                (pool, Phase::Prefill),
+                list,
+                Some(&loads),
+                &room.clock,
+                start,
+            );
         }
         let target = Target {
             id: room.ids[0],

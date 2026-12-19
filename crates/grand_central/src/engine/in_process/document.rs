@@ -21,6 +21,7 @@ use std::{
 };
 
 use parking_lot::Mutex;
+use smg_worker::identity::basic::Worker;
 use tracing::{info, warn};
 
 use super::{first_ask::FirstAsk, labels, loaded::Loaded, next_applied, InProcess};
@@ -1086,6 +1087,8 @@ impl<'d> Loaded<'_, 'd> {
     }
 }
 
+type Workers = Arc<[Arc<dyn Worker>]>;
+
 impl InProcess {
     /// Says what an engine says of `spec` where it takes a document: a warning for an estimate of
     /// uncached tokens its view reads at 256 block hashes or fewer, one for a hash ring no request
@@ -1170,6 +1173,7 @@ impl InProcess {
         spec.keep_from(&standing.spec);
         let next = Arc::new(InForce::of(spec).behind(Some(&*standing)));
         if let Some(admitted) = next.spec.engine().admitted() {
+            admitted.share_bookings(Arc::clone(&self.bookings));
             if admitted.reads_in_flight() {
                 admitted.share_in_flight_wake(
                     self.in_flight_wake_id(),
@@ -1252,7 +1256,7 @@ impl InProcess {
         if reads_in_flight {
             self.reads_in_flight.store(true, Ordering::Release);
         }
-        self.document.store(next);
+        self.document.store(Arc::clone(&next));
         // A case's step runs here, behind the store.
         #[cfg(test)]
         tests::run_behind_the_store();
@@ -1272,10 +1276,22 @@ impl InProcess {
         self.words.store(words, Ordering::Release);
         self.members.owe_read();
         self.loads.handed_again();
+        // Inherit standing lists and attach live bookings under `push`, behind the store.
+        if let (Some(own), Some(stood)) = (engine.admitted(), standing.spec.engine().admitted()) {
+            let newest = self.loads.newest().as_ref().map(Arc::clone);
+            own.succeed_lists(
+                stood,
+                (standing.spec.engine(), standing.spec.lists()),
+                (engine, next.spec.lists()),
+                newest,
+                &self.clock,
+                turned,
+            );
+        }
         // A ticket stays with the admission of its name: the document
         // that stands now says whether it still waits. The push ends the
         // hold of the file that the store began.
-        push.applied(&*self.document.load_full(), Instant::now());
+        push.applied(&*next, Instant::now());
         self.spec_applied();
         Ok(())
     }
@@ -1325,6 +1341,16 @@ impl InProcess {
             object: self,
             document,
             reserved: None,
+        }
+    }
+
+    /// Rebinds live admission list handles after a host republishes identical membership.
+    pub fn rebind_lists(&self, pairs: &[(&Workers, &Workers)]) {
+        if !pairs.is_empty() {
+            let _telling = self.telling.lock();
+            if let Some(admitted) = self.document.load().spec.engine().admitted() {
+                admitted.rebind_lists(pairs);
+            }
         }
     }
 }

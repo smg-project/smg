@@ -1757,14 +1757,16 @@ fn issue_decode_apart(
     lease: &Lease,
 ) -> Option<Lease> {
     let document = own.document;
-    if lease.generation != document.spec.generation() {
+    let same = lease.generation == document.spec.generation();
+    let issued = if same {
+        let engine = Apart(document.spec.engine());
+        issue_decode_caught(own, engine, facts, decision, lease)
+    } else {
         let stood = document.stood_at(lease.generation);
-        return issue_decode_caught(own, stood, facts, decision, lease);
-    }
-    let engine = Apart(document.spec.engine());
-    let issued = issue_decode_caught(own, engine, facts, decision, lease);
+        issue_decode_caught(own, stood, facts, decision, lease)
+    };
     if issued.is_some() {
-        if document.settles {
+        if same && document.settles {
             let kept = !lease_events::stages_hear(decision, Side::Decode);
             hold::decode_taken_charged(own, first, lease, kept);
         } else if lease_events::stages_hear(decision, Side::Decode) {

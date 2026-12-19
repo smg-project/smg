@@ -21,7 +21,7 @@ use crate::{
             put_out::{Carried, Listed},
         },
         records::{worker_id, DecisionClock},
-        view::WorkerId,
+        view::{Phase, WorkerId},
     },
     stages::cost_terms::CostTerm,
     tracking::{
@@ -268,10 +268,17 @@ impl Bed {
             .collect();
         self.lists[pool] = Arc::from(self.workers[pool].to_vec());
         let now = self.now();
-        let list = (&self.lists[pool], &*self.ids[pool], Some(&*cut));
+        let list = (&self.lists[pool], &*self.ids[pool], Some((1, &*cut)));
         self.admitted.staffed(
             &self.load_limits,
-            pool,
+            (
+                pool,
+                if pool == 0 {
+                    Phase::Single
+                } else {
+                    Phase::Prefill
+                },
+            ),
             list,
             Some(&self.loads),
             &self.clock,
@@ -423,9 +430,12 @@ impl Bed {
             uncached: 0,
         };
         let stated = if pool == 0 { held } else { 0 };
-        let moved = self
-            .admitted
-            .sent_booked(key, bit, (id, 0), (tokens, Some(stated)));
+        let moved = self.admitted.sent_booked(
+            (self.admitted.generation, key),
+            bit,
+            (id, 0),
+            (tokens, Some(stated)),
+        );
         let kept = &mut self.kept[pool][worker];
         let member = Some(Stands::Picked {
             worker,

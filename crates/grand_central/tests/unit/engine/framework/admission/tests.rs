@@ -33,7 +33,7 @@ use crate::{
     engine::{
         decision::Target,
         records::{worker_id, DecisionClock, WorkerVerdict},
-        view::{Candidate, RequestFacts, Role, WorkerId},
+        view::{Candidate, Phase, RequestFacts, Role, WorkerId},
     },
     stages::cost_terms::{Coefficients, CostTerm, LoadField},
     tracking::{
@@ -204,9 +204,16 @@ impl Room {
     /// The room's list is asked first, under bindings that hold their
     /// workers to labels: the workers at the places of `cut` carry them.
     fn staffed_among(&self, cut: Option<&[u32]>, loads: &LoadSnapshot, now: Instant) {
-        let list = (&self.workers, &*self.ids, cut);
+        let list = (&self.workers, &*self.ids, cut.map(|places| (1, places)));
         let (admitted, clock) = (&self.admitted, &self.clock);
-        admitted.staffed(&self.load_limits, 0, list, Some(loads), clock, now);
+        admitted.staffed(
+            &self.load_limits,
+            (0, Phase::Single),
+            list,
+            Some(loads),
+            clock,
+            now,
+        );
     }
 
     /// The first load limit as a reader is told it: its use, its ceiling
@@ -1064,7 +1071,7 @@ fn a_worker_registered_again_at_its_address_is_counted_by_its_new_object() {
     let (admitted, load_limits) = (&room.admitted, &room.load_limits);
     admitted.staffed(
         load_limits,
-        0,
+        (0, Phase::Single),
         (&again, &room.ids, None),
         Some(&loads),
         &room.clock,
@@ -1093,7 +1100,7 @@ fn a_list_asked_behind_its_successor_holds_its_object_only_while_it_stands() {
     let (admitted, load_limits) = (&room.admitted, &room.load_limits);
     admitted.staffed(
         load_limits,
-        0,
+        (0, Phase::Single),
         (&left, &room.ids, None),
         Some(&loads),
         &room.clock,
@@ -1157,8 +1164,15 @@ fn an_entry_takes_the_object_at_its_members_place_in_a_list_under_a_cut() {
     room.staffed_among(cut, &loads, start);
     assert_eq!(room.first(), (3.0, 20.0, 2));
     let (admitted, load_limits, clock) = (&room.admitted, &room.load_limits, &room.clock);
-    let behind = (&left, &*room.ids, cut);
-    admitted.staffed(load_limits, 0, behind, Some(&loads), clock, start);
+    let behind = (&left, &*room.ids, cut.map(|places| (1, places)));
+    admitted.staffed(
+        load_limits,
+        (0, Phase::Single),
+        behind,
+        Some(&loads),
+        clock,
+        start,
+    );
     assert_eq!(room.first().2, 0, "the list asked last, while it stands");
     drop(left);
     admitted.swept(clock, start);
@@ -1183,9 +1197,16 @@ fn a_list_that_holds_an_object_outside_its_cut_keeps_no_entry_on_it() {
         .load_limits(0, "model-b")
         .expect("the admission");
     let both = Arc::clone(&room.workers);
-    let beside = (&both, &*room.ids, Some(&[1][..]));
+    let beside = (&both, &*room.ids, Some((1, &[1][..])));
     let (admitted, clock) = (&room.admitted, &room.clock);
-    admitted.staffed(&other, 0, beside, Some(&loads), clock, start);
+    admitted.staffed(
+        &other,
+        (0, Phase::Single),
+        beside,
+        Some(&loads),
+        clock,
+        start,
+    );
     // The first worker registers again. Its model's next list holds the
     // new object and is asked first. The list of the object that left is
     // asked behind it, and falls.
@@ -1197,7 +1218,14 @@ fn a_list_that_holds_an_object_outside_its_cut_keeps_no_entry_on_it() {
     assert_eq!(room.first(), (2.0, 10.0, 1));
     let (admitted, load_limits, clock) = (&room.admitted, &room.load_limits, &room.clock);
     let behind = (&left, &*room.ids, None);
-    admitted.staffed(load_limits, 0, behind, Some(&loads), clock, start);
+    admitted.staffed(
+        load_limits,
+        (0, Phase::Single),
+        behind,
+        Some(&loads),
+        clock,
+        start,
+    );
     assert_eq!(room.first().2, 0, "the list asked last, while it stands");
     drop(left);
     admitted.swept(clock, start);
@@ -1640,11 +1668,11 @@ fn a_pool_between_two_lists_keeps_its_count_and_says_so_once_a_pass() {
     );
 }
 
-/// Load limits no request asked count no worker: a ticket that waits across
-/// a pushed document stands on such load limits. A whole pass says of them
-/// what it says of a pool between two lists, once: one ticket's turn has a
-/// list asked. The word ends where a list is asked. A pool never asked
-/// beside one that was says none: no request of its model asks it.
+/// Load limits no request asked (and no live list carried over to across a
+/// pushed document) count no worker. A whole pass says of them what it says of
+/// a pool between two lists, once: one ticket's turn has a list asked. The word
+/// ends where a list is asked. A pool never asked beside one that was says
+/// none: no request of its model asks it.
 #[test]
 fn load_limits_no_request_asked_say_once_a_pass_that_no_list_stands() {
     let room = room(vec![queued_and_sent(4.0)], 2);
@@ -1887,7 +1915,7 @@ fn an_encoder_limit_never_holds_a_ticket() {
         let (admitted, clock, pool) = (&room.admitted, &room.clock, LoadLimits::ENCODERS);
         admitted.staffed(
             &room.load_limits,
-            pool,
+            (pool, Phase::Prefill),
             (list, &ids, None),
             Some(loads),
             clock,
@@ -2073,7 +2101,14 @@ fn a_booked_send_reaches_every_admission_that_counts_its_worker() {
     let ids: Vec<_> = workers.iter().map(|worker| worker_id(&**worker)).collect();
     let (clock, now) = (DecisionClock::new(), Instant::now());
     let staff = |room: &Arc<LoadLimits>| {
-        admitted.staffed(room, 0, (&workers, &*ids, None), None, &clock, now);
+        admitted.staffed(
+            room,
+            (0, Phase::Single),
+            (&workers, &*ids, None),
+            None,
+            &clock,
+            now,
+        );
     };
     staff(&rooms[0]);
     let loads = || super::booked::tests::on_workers(&admitted).0;
@@ -2093,14 +2128,14 @@ fn a_booked_send_reaches_every_admission_that_counts_its_worker() {
         [[1.0], [0.0]],
         "the pick stands on its own admission's member"
     );
-    assert!(admitted.sent_booked(key, FIRST, (ids[0], 0), (part, None)));
+    assert!(admitted.sent_booked((admitted.generation, key), FIRST, (ids[0], 0), (part, None)));
     assert_eq!(
         loads(),
         [[1.0], [1.0]],
         "the other admission's member takes the send"
     );
     assert!(admitted.record(key, &rooms[0], part, FIRST, &picked));
-    assert!(admitted.sent_booked(key, FIRST, (ids[0], 0), (part, None)));
+    assert!(admitted.sent_booked((admitted.generation, key), FIRST, (ids[0], 0), (part, None)));
     assert_eq!(loads(), [[2.0], [2.0]], "both memberships predate the pick");
     admitted.sent(ids[0], 0, part);
     assert_eq!(loads(), [[3.0], [3.0]], "an unbooked send reaches both");
@@ -2202,7 +2237,7 @@ async fn a_single_worker_load_publish_reads_only_the_changed_worker() {
     let ids: Vec<_> = list.iter().map(|w| worker_id(&**w)).collect();
     admitted.staffed(
         &load_limits,
-        0,
+        (0, Phase::Single),
         (&list, &*ids, None),
         Some(&initial),
         &clock,
@@ -2367,7 +2402,7 @@ async fn a_worker_restored_by_a_sweep_reads_its_report_at_the_next_unrelated_pub
     let current_ids = [worker_id(&*a2), worker_id(&*other)];
     admitted.staffed(
         &load_limits,
-        0,
+        (0, Phase::Single),
         (&current_list, &current_ids, None),
         Some(&s0),
         &clock,
@@ -2387,7 +2422,7 @@ async fn a_worker_restored_by_a_sweep_reads_its_report_at_the_next_unrelated_pub
     let old_ids = [worker_id(&*a1)];
     admitted.staffed(
         &load_limits,
-        0,
+        (0, Phase::Single),
         (&old_list, &old_ids, None),
         None,
         &clock,
@@ -2468,7 +2503,7 @@ async fn joining_an_empty_or_new_list_does_not_rebuild_existing_workers_url_inde
     let ids_a: Vec<_> = list_a.iter().map(|w| worker_id(&**w)).collect();
     admitted.staffed(
         &lim_a,
-        0,
+        (0, Phase::Single),
         (&list_a, &*ids_a, None),
         Some(&initial),
         &clock,
@@ -2479,7 +2514,14 @@ async fn joining_an_empty_or_new_list_does_not_rebuild_existing_workers_url_inde
         count.store(0, Relaxed);
     }
     let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
-    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, now);
+    admitted.staffed(
+        &lim_b,
+        (0, Phase::Single),
+        (&empty, &[], None),
+        None,
+        &clock,
+        now,
+    );
     let empty_reads: usize = reads.iter().map(|c| c.load(Relaxed)).sum();
     assert_eq!(
         empty_reads, 0,
@@ -2488,7 +2530,14 @@ async fn joining_an_empty_or_new_list_does_not_rebuild_existing_workers_url_inde
 
     let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&extra)]);
     let ids_b = [worker_id(&*extra)];
-    admitted.staffed(&lim_b, 0, (&list_b, &ids_b, None), None, &clock, now);
+    admitted.staffed(
+        &lim_b,
+        (0, Phase::Single),
+        (&list_b, &ids_b, None),
+        None,
+        &clock,
+        now,
+    );
     let new_list_reads: usize = reads.iter().map(|c| c.load(Relaxed)).sum();
     assert_eq!(
         new_list_reads, 0,
@@ -2553,8 +2602,22 @@ async fn a_health_flip_mid_restate_leaves_no_membership_stale_across_a_sweep() {
     let lim1 = admitted.load_limits(1, "model-b").expect("adm-1");
     let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
     let ids = [worker_id(&*worker)];
-    admitted.staffed(&lim0, 0, (&list, &ids, None), Some(&s0), &clock, t0);
-    admitted.staffed(&lim1, 0, (&list, &ids, None), Some(&s0), &clock, t0);
+    admitted.staffed(
+        &lim0,
+        (0, Phase::Single),
+        (&list, &ids, None),
+        Some(&s0),
+        &clock,
+        t0,
+    );
+    admitted.staffed(
+        &lim1,
+        (0, Phase::Single),
+        (&list, &ids, None),
+        Some(&s0),
+        &clock,
+        t0,
+    );
     admitted.reported(&s0, &clock, t0);
 
     // Flip worker health between the first and second membership during restate.
@@ -2647,7 +2710,14 @@ async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
     let lim_b = admitted.load_limits(1, "model-b").expect("admission b");
     let list_a: Arc<[Arc<dyn Worker>]> = workers.clone().into();
     let ids_a: Vec<_> = list_a.iter().map(|w| worker_id(&**w)).collect();
-    admitted.staffed(&lim_a, 0, (&list_a, &*ids_a, None), Some(&s0), &clock, t0);
+    admitted.staffed(
+        &lim_a,
+        (0, Phase::Single),
+        (&list_a, &*ids_a, None),
+        Some(&s0),
+        &clock,
+        t0,
+    );
     admitted.reported(&s0, &clock, t0);
 
     for count in &reads {
@@ -2655,7 +2725,14 @@ async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
     }
     drop(list_a);
     let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
-    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t0);
+    admitted.staffed(
+        &lim_b,
+        (0, Phase::Single),
+        (&empty, &[], None),
+        None,
+        &clock,
+        t0,
+    );
     let empty_reads: usize = reads.iter().map(|c| c.load(Relaxed)).sum();
     assert_eq!(
         empty_reads, 0,
@@ -2671,7 +2748,7 @@ async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
     let list_rejoin: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&workers[0])]);
     admitted.staffed(
         &lim_a,
-        0,
+        (0, Phase::Single),
         (&list_rejoin, &ids_a[..1], None),
         Some(&s1),
         &clock,
@@ -2758,7 +2835,14 @@ async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
     monitor.flush_pushed_for_test();
     admitted.reported(&monitor.load_snapshot(), &clock, t5);
     drop(list_rejoin);
-    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t5);
+    admitted.staffed(
+        &lim_b,
+        (0, Phase::Single),
+        (&empty, &[], None),
+        None,
+        &clock,
+        t5,
+    );
 
     let t6 = t5 + Duration::from_secs(1);
     monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(1), t6);
@@ -2767,7 +2851,7 @@ async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
     let list_rejoin2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&workers[0])]);
     admitted.staffed(
         &lim_a,
-        0,
+        (0, Phase::Single),
         (&list_rejoin2, &ids_a[..1], None),
         Some(&s6),
         &clock,
@@ -2851,13 +2935,27 @@ async fn retired_pool_deadlines_do_not_trigger_refresh_before_sweep() {
     let lim_b = admitted.load_limits(1, "model-b").expect("admission b");
     let list_a: Arc<[Arc<dyn Worker>]> = workers.clone().into();
     let ids_a: Vec<_> = list_a.iter().map(|w| worker_id(&**w)).collect();
-    admitted.staffed(&lim_a, 0, (&list_a, &*ids_a, None), Some(&s0), &clock, t0);
+    admitted.staffed(
+        &lim_a,
+        (0, Phase::Single),
+        (&list_a, &*ids_a, None),
+        Some(&s0),
+        &clock,
+        t0,
+    );
     admitted.reported(&s0, &clock, t0);
 
     // Retire the pool via an empty join without sweeping.
     drop(list_a);
     let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
-    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t0);
+    admitted.staffed(
+        &lim_b,
+        (0, Phase::Single),
+        (&empty, &[], None),
+        None,
+        &clock,
+        t0,
+    );
     assert_eq!(
         admitted.valid_through.load(Relaxed),
         u64::MAX,
@@ -2874,7 +2972,7 @@ async fn retired_pool_deadlines_do_not_trigger_refresh_before_sweep() {
     let list_rejoin: Arc<[Arc<dyn Worker>]> = workers.clone().into();
     admitted.staffed(
         &lim_a,
-        0,
+        (0, Phase::Single),
         (&list_rejoin, &*ids_a, None),
         Some(&s1),
         &clock,
@@ -2906,7 +3004,14 @@ async fn retired_pool_deadlines_do_not_trigger_refresh_before_sweep() {
     admitted.swept(&clock, t2);
 
     drop(list_rejoin);
-    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t2);
+    admitted.staffed(
+        &lim_b,
+        (0, Phase::Single),
+        (&empty, &[], None),
+        None,
+        &clock,
+        t2,
+    );
     let t3 = t2 + Duration::from_secs(1);
     for worker in &workers {
         monitor.apply_pushed_load(worker, 0, &QueuedSample(1), t3);
@@ -2916,7 +3021,7 @@ async fn retired_pool_deadlines_do_not_trigger_refresh_before_sweep() {
     let list_rejoin2: Arc<[Arc<dyn Worker>]> = workers.clone().into();
     admitted.staffed(
         &lim_a,
-        0,
+        (0, Phase::Single),
         (&list_rejoin2, &*ids_a, None),
         Some(&s3),
         &clock,
@@ -3015,7 +3120,7 @@ async fn a_live_expiry_before_a_retired_batch_does_not_drain_retired_expiries() 
     let ids_b: Vec<_> = list_b.iter().map(|w| worker_id(&**w)).collect();
     admitted.staffed(
         &lim_a,
-        0,
+        (0, Phase::Single),
         (&list_a, &*ids_a, None),
         Some(&snapshot),
         &clock,
@@ -3023,7 +3128,7 @@ async fn a_live_expiry_before_a_retired_batch_does_not_drain_retired_expiries() 
     );
     admitted.staffed(
         &lim_b,
-        0,
+        (0, Phase::Single),
         (&list_b, &*ids_b, None),
         Some(&snapshot),
         &clock,
@@ -3033,7 +3138,14 @@ async fn a_live_expiry_before_a_retired_batch_does_not_drain_retired_expiries() 
 
     drop(list_a);
     let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
-    admitted.staffed(&lim_c, 0, (&empty, &[], None), None, &clock, t2);
+    admitted.staffed(
+        &lim_c,
+        (0, Phase::Single),
+        (&empty, &[], None),
+        None,
+        &clock,
+        t2,
+    );
     assert_eq!(admitted.kept.lock().expiries.len(), RETIRED + 2);
     assert!(admitted.valid_through.load(Relaxed) < clock.micros(t1 + MAX_AGE));
 
@@ -3213,8 +3325,22 @@ async fn mixed_age_signal_expiry_does_not_grow_expiries_during_refresh() {
     monitor.apply_pushed_load(&other, 0, &QueuedSample(1), t0);
     monitor.flush_pushed_for_test();
     let s0 = monitor.load_snapshot();
-    admitted.staffed(&lim_a, 0, (&list_a, &*ids_a, None), Some(&s0), &clock, t0);
-    admitted.staffed(&lim_b, 0, (&list_b, &*ids_b, None), Some(&s0), &clock, t0);
+    admitted.staffed(
+        &lim_a,
+        (0, Phase::Single),
+        (&list_a, &*ids_a, None),
+        Some(&s0),
+        &clock,
+        t0,
+    );
+    admitted.staffed(
+        &lim_b,
+        (0, Phase::Single),
+        (&list_b, &*ids_b, None),
+        Some(&s0),
+        &clock,
+        t0,
+    );
     admitted.reported(&s0, &clock, t0);
     assert_eq!(counts(&admitted), [16, 16, 1]);
     assert_eq!(admitted.kept.lock().expiries.len(), FLEET + 1);
@@ -3351,7 +3477,14 @@ async fn follower_publication_drains_forgotten_expiries_without_walking_workers(
     let lim = admitted.load_limits(0, MODEL).expect("admission");
     let list: Arc<[Arc<dyn Worker>]> = workers.clone().into();
     let ids: Vec<_> = list.iter().map(|w| worker_id(&**w)).collect();
-    admitted.staffed(&lim, 0, (&list, &*ids, None), Some(&s0), &clock, t0);
+    admitted.staffed(
+        &lim,
+        (0, Phase::Single),
+        (&list, &*ids, None),
+        Some(&s0),
+        &clock,
+        t0,
+    );
     admitted.reported(&s0, &clock, t0);
 
     admitted.hear_no_report();
@@ -3388,4 +3521,198 @@ async fn follower_publication_drains_forgotten_expiries_without_walking_workers(
             .load(Relaxed),
         restates
     );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn succeed_lists_indexes_by_url_and_expiries_for_incremental_publications() {
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec},
+        stages::registry::StageRegistry,
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let w0 = ready_worker("http://succ-0:8000", MODEL);
+    let w1 = ready_worker("http://succ-1:8000", MODEL);
+    assert!(registry.register(Arc::clone(&w0)).is_some());
+    assert!(registry.register(Arc::clone(&w1)).is_some());
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let make_spec = |generation: u64| {
+        let mut doc = PolicySpec::preset("round_robin").expect("preset");
+        doc.generation = generation;
+        doc.view.max_report_age_ms = Some(5_000);
+        let admission = serde_json::json!({
+            "load_limits": {
+                "single": [{ "limit": 5, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }]
+            },
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "priority": -1, "size": 8, "timeout_ms": 60_000 }],
+            },
+        });
+        doc.admissions.insert(
+            "gate".to_owned(),
+            serde_json::from_value(admission).unwrap(),
+        );
+        doc.bindings[0].admission = Some("gate".to_owned());
+        let catalog = StageRegistry::builtin().holding_requests();
+        AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec")
+    };
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&w0, 0, &QueuedSample(1), t0);
+    monitor.apply_pushed_load(&w1, 0, &QueuedSample(1), t0);
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let spec1 = make_spec(1);
+    let spec2 = make_spec(2);
+    let stood = spec1.engine().admitted().expect("stood admitted");
+    let next = spec2.engine().admitted().expect("next admitted");
+    let lim1 = stood.load_limits(0, MODEL).expect("lim1");
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&w1)]);
+    let ids = [worker_id(&*w0), worker_id(&*w1)];
+
+    // Reporting task is behind at s0 (queued 1); a request supplies a newer s1 with w0 overloaded (6).
+    stood.reported(&s0, &clock, t0);
+    let t1 = t0 + Duration::from_millis(100);
+    monitor.apply_pushed_load(&w0, 0, &QueuedSample(6), t1);
+    monitor.flush_pushed_for_test();
+    let s1 = monitor.load_snapshot();
+    stood.staffed(
+        &lim1,
+        (0, Phase::Single),
+        (&list, &ids, None),
+        Some(&s1),
+        &clock,
+        t1,
+    );
+
+    next.succeed_lists(
+        stood,
+        (spec1.engine(), spec1.lists()),
+        (spec2.engine(), spec2.lists()),
+        Some(Arc::clone(&s0)),
+        &clock,
+        t1,
+    );
+    let lim2 = next.load_limits(0, MODEL).expect("lim2");
+    {
+        let kept = next.kept.lock();
+        assert_eq!(
+            kept.by_url.len(),
+            2,
+            "succeed_lists must index every inherited worker in by_url"
+        );
+        assert_eq!(
+            kept.expiries.len(),
+            2,
+            "succeed_lists must schedule expiries for carried observed and snapshot reports"
+        );
+    }
+    assert_eq!(
+        next.verdicts(&lim2, Some(-100))
+            .overloaded(Role::Single, (ids[0], 0)),
+        Some(true),
+        "carried observed report keeps w0 overloaded at apply"
+    );
+    assert_eq!(
+        next.verdicts(&lim2, Some(-100))
+            .overloaded(Role::Single, (ids[1], 0)),
+        Some(false)
+    );
+
+    // First post-reload publication primes `last_cursor` (stream 0 -> monitor stream).
+    let t2 = t1 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&w1, 0, &QueuedSample(2), t2);
+    monitor.flush_pushed_for_test();
+    let s2 = monitor.load_snapshot();
+    next.reported(&s2, &clock, t2);
+
+    // Incremental update to w0 alone must route through `by_url` and clear its overload.
+    let t3 = t2 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&w0, 0, &QueuedSample(0), t3);
+    monitor.flush_pushed_for_test();
+    let s3 = monitor.load_snapshot();
+    assert!(
+        s3.changed_since(s2.cursor()).is_some(),
+        "monitor publication must use incremental cursor path"
+    );
+    next.reported(&s3, &clock, t3);
+    assert_eq!(
+        next.verdicts(&lim2, Some(-100))
+            .overloaded(Role::Single, (ids[0], 0)),
+        Some(false),
+        "incremental publication must update inherited w0 via by_url"
+    );
+
+    // After max_report_age_ms, an incremental update to w1 alone must expire w0 via `expiries`.
+    let t4 = t3 + Duration::from_millis(5_100);
+    monitor.apply_pushed_load(&w1, 0, &QueuedSample(1), t4);
+    monitor.flush_pushed_for_test();
+    let s4 = monitor.load_snapshot();
+    assert!(s4.changed_since(s3.cursor()).is_some());
+    next.reported(&s4, &clock, t4);
+    assert_eq!(
+        next.verdicts(&lim2, Some(-100))
+            .overloaded(Role::Single, (ids[0], 0)),
+        Some(true),
+        "expired w0 report must be evicted via expiries on an unrelated incremental publish"
+    );
+    assert_eq!(
+        next.verdicts(&lim2, Some(-100))
+            .overloaded(Role::Single, (ids[1], 0)),
+        Some(false)
+    );
+
+    // A second reload where two inherited lists carry a re-registered worker at the same URL
+    // exercises `rebind_held` while keeping `by_url` and `expiries` consistent.
+    let spec3 = make_spec(3);
+    let spec4 = make_spec(4);
+    let s3_adm = spec3.engine().admitted().expect("s3 admitted");
+    let s4_adm = spec4.engine().admitted().expect("s4 admitted");
+    let lim3_a = s3_adm.load_limits(0, MODEL).expect("lim3_a");
+    let lim3_b = s3_adm.load_limits(0, "model-b").expect("lim3_b");
+    let w0_reborn = ready_worker("http://succ-0:8000", "model-b");
+    let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0_reborn)]);
+    let id0 = [worker_id(&*w0)];
+    s3_adm.staffed(
+        &lim3_a,
+        (0, Phase::Single),
+        (&list_a, &id0, None),
+        Some(&s4),
+        &clock,
+        t4,
+    );
+    s3_adm.staffed(
+        &lim3_b,
+        (0, Phase::Single),
+        (&list_b, &id0, None),
+        Some(&s4),
+        &clock,
+        t4,
+    );
+    s4_adm.succeed_lists(
+        s3_adm,
+        (spec3.engine(), spec3.lists()),
+        (spec4.engine(), spec4.lists()),
+        Some(Arc::clone(&s4)),
+        &clock,
+        t4,
+    );
+    let kept4 = s4_adm.kept.lock();
+    assert!(
+        kept4.workers[&(id0[0], 0)].holds(&w0_reborn),
+        "rebind_held in succeed_lists must bind the newer registration"
+    );
+    assert_eq!(kept4.by_url.len(), 1);
 }

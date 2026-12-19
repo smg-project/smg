@@ -125,7 +125,7 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
     // A request that booked its part on an admission's load limits: its booking
     // ends behind the word, at the drop of the value made below.
     let booked = found.record.picked.booked();
-    let lease = found.record.lease.id;
+    let lease = (found.record.lease.generation, found.record.lease.id);
     // A release behind a dispatch ends a send: the counts hear it first.
     // A release alone reads a state, each side's own, and the end is told
     // out of line.
@@ -171,7 +171,7 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
 /// value made for the limits alone names no pool. A single's lease ends its one pool at every
 /// word; a pair's has [`PairEnds`]. The engine in force is asked: a lease of an earlier document
 /// keeps no booking there, as that document's load limits went with it.
-struct Unbooks<'a>(&'a StoreSnapshot, LeaseId, u8, Option<Settles<'a>>);
+struct Unbooks<'a>(&'a StoreSnapshot, (u64, LeaseId), u8, Option<Settles<'a>>);
 
 impl Drop for Unbooks<'_> {
     /// Cold and out of line: a lease whose request booked nothing, and
@@ -179,16 +179,12 @@ impl Drop for Unbooks<'_> {
     #[cold]
     #[inline(never)]
     fn drop(&mut self) {
-        let (world, lease, pools, settles) = (self.0, self.1, self.2, self.3);
+        let (world, (generation, lease), pools, settles) = (self.0, self.1, self.2, self.3);
         let key = Key::Lease(lease.0);
         // A value made for the limits alone names no pool: its lease
         // keeps no booking to end.
         if pools != 0 || settles.is_none() {
-            if let Some(admitted) = world.spec().engine().admitted() {
-                admitted.unbook(key, pools);
-                // A part that came off a worker may give it room again.
-                world.front().wake_owed_orders();
-            }
+            world.front().unbook((generation, key), pools);
         }
         if let Some(settles) = settles {
             settles.end(world, key);
@@ -311,11 +307,8 @@ impl Drop for PairEnds<'_> {
         let engine = world.spec().engine();
         let decode = found.decode.as_ref();
         if found.record.picked.booked() {
-            if let Some(admitted) = engine.admitted() {
-                admitted.unbook(key, ended_by(said, decode));
-                // A part that came off a worker may give it room again.
-                world.front().wake_owed_orders();
-            }
+            let g = found.record.lease.generation;
+            world.front().unbook((g, key), ended_by(said, decode));
         }
         if let Some(settles) = Settles::of_pair(engine, said, decode) {
             settles.end_pair(world, key);
