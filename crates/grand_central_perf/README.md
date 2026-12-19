@@ -256,7 +256,7 @@ A count follows a decision's code and its data, and not where its strings lie.
 For 2 to 31 bytes, glibc's x86-64 `memcmp` costs 18 instructions.
 It costs 4 to 9 more where a 32-byte read of an operand could cross a page.
 So the `in_process` bench defines `memcmp` and `bcmp` for its whole program ([`short_compare.rs`](../grand_central/benches/common/short_compare.rs)).
-For those lengths they cost 14 to 18 instructions, by the length alone.
+For those lengths they cost 14 to 18 instructions, by the length and the bytes alone.
 A compare of 32 bytes or more goes on to the library's.
 Two builds of one engine then differ as one build counted twice does: by 0.002 % in the middle of 255 gated ids.
 Before, two builds read `round-robin` 0.8 % apart ([`gates.toml`](gates.toml) has the figures).

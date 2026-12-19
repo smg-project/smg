@@ -14,6 +14,7 @@ import tomllib
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 PERF = Path(__file__).resolve().parents[1]
 # `--planted N` makes N strings of 1 to N bytes where the run starts and where each caller
@@ -32,11 +33,24 @@ def gated_cells():
     counted = next(gate for gate in gates if "valgrind_instructions" in gate["pattern"])
     size = min(table["sizes"])
     named = set(filter(None, os.environ.get("CELLS", "").split(",")))
+    found = set()
     for cell in table["cell"]:
         id_ = f"{cell['name']}/{size}/valgrind_instructions_per_decision"
         chosen = cell["name"] in named if named else re.search(counted["pattern"], id_)
         if chosen and cell["program"] == "in_process" and cell.get("set") != "nightly":
+            found.add(cell["name"])
             yield cell, size, cell.get("counts", table["counts"])
+    if named - found:
+        raise AssertionError(f"CELLS: no in_process pull-request cell {sorted(named - found)}")
+
+
+def moved_line(name, groups):
+    """The failure line for a cell whose medians under plants differ past MOVED, or None."""
+    middles = [statistics.median(group) for group in groups]
+    if max(middles) - min(middles) > MOVED:
+        shown = [round(middle, 1) for middle in middles]
+        return f"{name}: {shown}"
+    return None
 
 
 def instructions(line):
@@ -44,11 +58,32 @@ def instructions(line):
     with tempfile.NamedTemporaryFile(suffix=".log") as log:
         counter = "valgrind --tool=cachegrind --cache-sim=no --cachegrind-out-file=/dev/null"
         command = [*counter.split(), f"--log-file={log.name}", os.environ["IN_PROCESS"], *line]
-        run = subprocess.run(command, capture_output=True, text=True)
+        environment = {**os.environ, "DEBUGINFOD_URLS": ""}
+        run = subprocess.run(
+            command, capture_output=True, text=True, env=environment, stdin=subprocess.DEVNULL
+        )
         said = re.search(r"I\s+refs:\s+([\d,]+)", Path(log.name).read_text())
     if run.returncode != 0 or said is None:
         raise AssertionError(f"{' '.join(line)}: {run.stderr[-400:]}")
     return int(said.group(1).replace(",", ""))
+
+
+class GatedCells(unittest.TestCase):
+    def test_cells_rejects_unmatched_nightly_and_other_program_names(self):
+        for bad in ("round_robin", "spec-apply", "served"):
+            with self.subTest(name=bad), mock.patch.dict(os.environ, {"CELLS": bad}):
+                with self.assertRaisesRegex(AssertionError, re.escape(bad)):
+                    list(gated_cells())
+        with mock.patch.dict(os.environ, {"CELLS": "round-robin"}):
+            picked = [cell["name"] for cell, _, _ in gated_cells()]
+        self.assertEqual(picked, ["round-robin"])
+
+    def test_moved_line_compares_unrounded_medians_and_rounds_the_message(self):
+        self.assertEqual(
+            moved_line("round-robin", [[499.0], [501.04]]),
+            "round-robin: [499.0, 501.0]",
+        )
+        self.assertIsNone(moved_line("round-robin", [[499.0], [501.0]]))
 
 
 @unittest.skipUnless("IN_PROCESS" in os.environ, "requires the in_process benchmark")
@@ -66,6 +101,7 @@ class Layout(unittest.TestCase):
     @unittest.skipUnless(shutil.which("valgrind"), "requires valgrind")
     def test_strings_planted_outside_a_decisions_path_move_no_gated_count(self):
         cells = list(gated_cells())
+        self.assertTrue(cells, "no gated in_process pull-request cell selected")
         lines = {}
         for cell, size, counts in cells:
             line = cell["args"].replace("{workers}", str(size))
@@ -89,9 +125,9 @@ class Layout(unittest.TestCase):
             if any(max(group) - min(group) > STEADY for group in groups):
                 continue
             steady.append(name)
-            middles = [round(statistics.median(group), 1) for group in groups]
-            if max(middles) - min(middles) > MOVED:
-                moved.append(f"{name}: {middles}")
+            line = moved_line(name, groups)
+            if line is not None:
+                moved.append(line)
         unread = sorted({cell["name"] for cell, _, _ in cells} - set(steady))
         print(f"\n{len(steady)} of {len(cells)} cells are steady and read; the others: {unread}")
         self.assertFalse(moved, f"counts under plants {PLANTS} of:\n" + "\n".join(moved))

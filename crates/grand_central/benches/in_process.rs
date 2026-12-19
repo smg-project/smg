@@ -61,7 +61,11 @@ use place::priority;
 #[path = "in_process/entry/ruled.rs"]
 mod ruled;
 // The program's `memcmp` and `bcmp`: a short compare's count follows no placement.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    not(target_feature = "crt-static")
+))]
 #[path = "common/short_compare.rs"]
 mod short_compare;
 #[path = "in_process/profile/signals.rs"]
@@ -2134,10 +2138,7 @@ fn run() -> Run {
             "--other-profile" => run.other_profile = Some(value.clone()),
             "--runtimes" => RUNTIMES.store(number() as u32, Ordering::Relaxed),
             "--overloaded" => run.overloaded = number() != 0,
-            "--planted" => {
-                PLANTED.store(number(), Ordering::Relaxed);
-                plant();
-            }
+            "--planted" => PLANTED.store(number(), Ordering::Relaxed),
             "--priority-header" => run.priority_header = Some(priority::Header::named(&value)),
             "--prepared" => conversations::prepare(number()),
             "--priority-tenants" => {
@@ -2313,7 +2314,11 @@ impl LendsLists for Stated<'_> {
 static PLANTED: AtomicU64 = AtomicU64::new(0);
 
 fn plant() {
-    let strings = (1..=PLANTED.load(Ordering::Relaxed) as usize).map(|len| "x".repeat(len));
+    let count = PLANTED.load(Ordering::Relaxed) as usize;
+    if count == 0 {
+        return;
+    }
+    let strings = (1..=count).map(|len| "x".repeat(len));
     std::mem::forget(strings.collect::<Vec<_>>());
 }
 
@@ -2491,6 +2496,7 @@ fn main() {
         run.cell.caller.is_some() || !conversations::prepares(),
         "--prepared on a conversation's cell alone"
     );
+    plant();
     if pair::runs(&run) || encode::runs(&run) {
         return;
     }

@@ -445,7 +445,15 @@ fn a_cell_states_the_sizes_outside_which_its_bench_refuses_a_pool() {
 /// `tests/test_layout.py` reads a built bench, and this the source every build takes.
 #[test]
 fn the_in_process_bench_defines_its_own_compare_of_short_strings() {
-    let loaded = "#[path = \"common/short_compare.rs\"]\nmod short_compare;";
+    let loaded = concat!(
+        "#[cfg(all(\n",
+        "    target_os = \"linux\",\n",
+        "    target_env = \"gnu\",\n",
+        "    not(target_feature = \"crt-static\")\n",
+        "))]\n",
+        "#[path = \"common/short_compare.rs\"]\n",
+        "mod short_compare;",
+    );
     assert!(BENCH.contains(loaded));
     let routine = include_str!("../../../../grand_central/benches/common/short_compare.rs");
     for name in ["memcmp", "bcmp"] {

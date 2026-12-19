@@ -1,4 +1,8 @@
-#![cfg(all(target_os = "linux", target_env = "gnu"))]
+#![cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    not(target_feature = "crt-static")
+))]
 
 #[path = "../benches/common/short_compare.rs"]
 mod short_compare;
