@@ -7,11 +7,12 @@ use std::{
     future::Future,
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::{Component, Path},
+    pin::pin,
     sync::{Mutex, MutexGuard},
     time::Duration,
 };
 
-use futures::{Stream, StreamExt};
+use futures::{stream, Stream, StreamExt};
 use sha2::{Digest, Sha256};
 use tempfile::{SpooledTempFile, TempDir};
 use tokio::{runtime::Handle, task::JoinHandle};
@@ -25,6 +26,9 @@ pub const MAX_UNCOMPRESSED_SIZE: u64 = 500 * 1024 * 1024;
 pub const MAX_STREAM_BUNDLE_SIZE: usize = 200 * 1024 * 1024;
 /// Bundles larger than this spill from memory to an anonymous temporary file.
 pub const SPOOL_MEMORY_THRESHOLD: usize = 64 * 1024;
+/// A `GetTokenizer` call that sends nothing for this long is given up: no response, or no
+/// further chunk. A servicer first zips its tokenizer directory: 8 to 20 s at the caps above.
+pub const MAX_STREAM_SILENCE: Duration = Duration::from_secs(30);
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -274,10 +278,18 @@ where
     .await
 }
 
+async fn unless_silent<T>(wait: impl Future<Output = T>) -> Result<T, String> {
+    let silent = MAX_STREAM_SILENCE.as_secs();
+    tokio::time::timeout(MAX_STREAM_SILENCE, wait)
+        .await
+        .map_err(|_| format!("get_tokenizer sent nothing for {silent}s"))
+}
+
 /// Wraps both the RPC handshake and stream collection inside a single timeout.
 ///
 /// This ensures the entire operation (connection + streaming) is bounded, eliminating
-/// the gap where the RPC handshake could hang without any timeout.
+/// the gap where the RPC handshake could hang without any timeout. Inside it, a call that
+/// falls silent ends at [`MAX_STREAM_SILENCE`]: one that keeps sending has the whole timeout.
 pub async fn collect_bundle_from_rpc<S, C, E, F>(
     rpc_future: impl Future<Output = Result<tonic::Response<S>, tonic::Status>>,
     extract: F,
@@ -289,8 +301,13 @@ where
     F: Fn(C) -> (Vec<u8>, String),
 {
     tokio::time::timeout(timeout_duration, async {
-        let mut stream = rpc_future.await?.into_inner();
-        collect_stream_bundle(&mut stream, extract)
+        let stream = unless_silent(rpc_future).await??.into_inner();
+        let chunks = stream::unfold(stream, |mut stream| async move {
+            let next = unless_silent(stream.next()).await.transpose()?;
+            let chunk = next.and_then(|chunk| chunk.map_err(|e| e.to_string()));
+            Some((chunk, stream))
+        });
+        collect_stream_bundle(&mut pin!(chunks), extract)
             .await
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })
     })
@@ -891,22 +908,80 @@ mod tests {
         });
     }
 
+    /// A wait that outlasts every bound.
+    const NEVER: u64 = u64::MAX;
+
+    /// A call whose response arrives after `response` seconds. Its stream then sends a chunk
+    /// for each of `chunks`, after its seconds and with its fingerprint, and ends.
+    async fn rpc_sending(
+        response: u64,
+        chunks: Vec<(u64, &'static str)>,
+    ) -> Result<tonic::Response<impl Stream<Item = ChunkResult> + Unpin>, tonic::Status> {
+        tokio::time::sleep(Duration::from_secs(response)).await;
+        let sent = stream::iter(chunks).then(|(seconds, sha256)| async move {
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            Ok((b"part".to_vec(), sha256.to_string()))
+        });
+        Ok(tonic::Response::new(Box::pin(sent)))
+    }
+
+    /// The seconds `rpc` took under a timeout of 120 s, and its bundle's bytes or its failure.
+    async fn collected<S: Stream<Item = ChunkResult> + Unpin>(
+        rpc: impl Future<Output = Result<tonic::Response<S>, tonic::Status>>,
+    ) -> (u64, Result<Vec<u8>, String>) {
+        let began = tokio::time::Instant::now();
+        let bundle = collect_bundle_from_rpc(rpc, identity, Duration::from_secs(120)).await;
+        let bundle = bundle.map(|bundle| bundle.read_bytes().unwrap());
+        (began.elapsed().as_secs(), bundle.map_err(|e| e.to_string()))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn collect_bundle_from_rpc_gives_up_a_call_that_never_answers() {
+        assert_eq!(
+            collected(rpc_sending(NEVER, vec![])).await,
+            (30, Err("get_tokenizer sent nothing for 30s".to_string()))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn collect_bundle_from_rpc_gives_up_a_stream_that_stops_in_its_middle() {
+        let rpc = rpc_sending(0, vec![(10, ""), (10, ""), (NEVER, "")]);
+        assert_eq!(
+            collected(rpc).await,
+            (
+                50,
+                Err("Stream error: get_tokenizer sent nothing for 30s".to_string())
+            )
+        );
+    }
+
+    /// The bound starts again at the response and at each chunk: a call that sends one of
+    /// them every 29 s keeps its whole timeout.
+    #[tokio::test(start_paused = true)]
+    async fn collect_bundle_from_rpc_keeps_a_stream_that_sends_slowly() {
+        let rpc = rpc_sending(29, vec![(29, ""), (29, ""), (29, "sha")]);
+        assert_eq!(collected(rpc).await, (116, Ok(b"partpartpart".to_vec())));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn collect_bundle_from_rpc_enforces_absolute_timeout() {
-        let parked = Arc::new(Notify::new());
-        let s = ParkAfterChunks {
-            chunks: VecDeque::from(vec![Ok((b"partial".to_vec(), String::new()))]),
-            parked: Arc::clone(&parked),
-            notified: false,
-        };
-        let rpc = async { Ok(tonic::Response::new(s)) };
+        let rpc = rpc_sending(0, vec![(29, ""); 8]);
+        assert_eq!(
+            collected(rpc).await,
+            (120, Err("get_tokenizer timed out after 120s".to_string()))
+        );
+    }
 
+    /// A call the worker refuses keeps its status: the gateway reads `Unimplemented` there.
+    #[tokio::test]
+    async fn collect_bundle_from_rpc_keeps_the_status_of_a_refused_call() {
+        let refused = tonic::Status::unimplemented("no tokenizer bundle");
+        let rpc = async { Err::<tonic::Response<stream::Empty<ChunkResult>>, _>(refused) };
         let err = collect_bundle_from_rpc(rpc, identity, Duration::from_secs(120))
             .await
             .unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("get_tokenizer timed out after 120s"));
+        let code = err.downcast_ref::<tonic::Status>().map(tonic::Status::code);
+        assert_eq!(code, Some(tonic::Code::Unimplemented));
     }
 
     // ── SHA-256 validation tests ─────────────────────────────────────────
