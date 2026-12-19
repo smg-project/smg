@@ -218,6 +218,9 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 
 - A decision made with a `SpecHandle` taken before the call still runs under the handle's spec.
 
+- Publish each worker list again with a fresh `ListCell` after `InProcess::apply`, as the gateway and controller do with `WorkerRegistry::publish_again`.
+  Without republishing, each apply appends a value to the cell's chain that stays allocated and walked past until the list is published again.
+
 **What stands across the call.**
 
 - The session table stands.

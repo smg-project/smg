@@ -556,6 +556,86 @@ fn a_retry_routes_by_the_plans_prompt_ids_whatever_the_plans_shape() {
     }
 }
 
+/// Every prompt's input token count across each plan shape, including batches
+/// and zero for prompts sent as text.
+#[test]
+fn a_plans_total_input_token_count_sums_every_prompt_whatever_its_shape() {
+    use smg_grpc_client::vllm_proto as vllm;
+    let tokenized = |ids: &[u32]| {
+        ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+            request_id: "r".to_string(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    original_text: String::new(),
+                    input_ids: ids.to_vec(),
+                },
+            )),
+            ..Default::default()
+        }))
+    };
+    let as_text = ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+        request_id: "r".to_string(),
+        input: Some(vllm::generate_request::Input::Text("as text".to_string())),
+        ..Default::default()
+    }));
+    let embed = |ids: &[u32]| {
+        ProtoEmbedRequest::Vllm(Box::new(vllm::EmbedRequest {
+            tokenized: Some(vllm::TokenizedInput {
+                original_text: String::new(),
+                input_ids: ids.to_vec(),
+            }),
+            ..Default::default()
+        }))
+    };
+    let batch = |requests: Vec<ProtoGenerateRequest>| ExecutionPlan::Batch {
+        kind: ExecutionPlanKind::Single,
+        shared_request_id: "b".to_string(),
+        requests,
+    };
+    let embed_batch = |requests: Vec<ProtoEmbedRequest>| ExecutionPlan::EmbedBatch {
+        shared_request_id: "eb".to_string(),
+        requests,
+    };
+    let cases: [(&str, ExecutionPlan, usize); 9] = [
+        (
+            "a single request",
+            ExecutionPlan::generate(ExecutionPlanKind::Single, tokenized(&[1, 2, 3])),
+            3,
+        ),
+        (
+            "a single request that went as text",
+            ExecutionPlan::generate(ExecutionPlanKind::Single, as_text),
+            0,
+        ),
+        (
+            "prefill-decode",
+            ExecutionPlan::generate(ExecutionPlanKind::PrefillDecode, tokenized(&[6, 7])),
+            2,
+        ),
+        (
+            "encode-prefill-decode",
+            ExecutionPlan::generate(ExecutionPlanKind::EncodePrefillDecode, tokenized(&[7])),
+            1,
+        ),
+        ("an embed request", ExecutionPlan::embed(embed(&[4, 5])), 2),
+        (
+            "a batch: sum of every prompt",
+            batch(vec![tokenized(&[8, 9]), tokenized(&[10, 11, 12])]),
+            5,
+        ),
+        ("an empty batch", batch(Vec::new()), 0),
+        (
+            "an embed batch: sum of every input",
+            embed_batch(vec![embed(&[1, 2]), embed(&[3, 4, 5])]),
+            5,
+        ),
+        ("an empty embed batch", embed_batch(Vec::new()), 0),
+    ];
+    for (shape, plan, expected) in cases {
+        assert_eq!(plan.total_input_token_count(), expected, "{shape}");
+    }
+}
+
 #[test]
 fn load_guards_report_completion_for_each_side_they_hold() {
     use smg_worker::identity::basic::{RequestCompletionSink, WorkerType};

@@ -47,7 +47,7 @@ impl LoadBalancingPolicy for PassthroughPolicy {
 
         workers
             .iter()
-            .position(|worker| info.admits(worker.routing_state()))
+            .position(|worker| super::is_pre_admitted() || info.admits(worker.routing_state()))
     }
 
     fn hears_request_complete(&self) -> bool {

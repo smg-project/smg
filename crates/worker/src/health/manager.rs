@@ -20,9 +20,9 @@
 //! further down, is the state machine.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     future::Future,
-    ops::ControlFlow,
+    ops::{Bound, ControlFlow},
     pin::Pin,
     sync::Arc,
     task::Poll,
@@ -34,6 +34,7 @@ use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use futures::stream::{self, FuturesUnordered, StreamExt};
 use reqwest::StatusCode;
+use rustc_hash::FxHashMap;
 use tokio::{
     sync::{broadcast, mpsc, Notify},
     task::JoinHandle,
@@ -64,7 +65,7 @@ use crate::{
     metrics_labels,
     registry::{
         event::{WorkerConnected, WorkerEvent, WorkerSignal},
-        Generation, WorkerId, WorkerOrigin, WorkerRegistry,
+        Generation, ProbeSnapshot, WorkerId, WorkerOrigin, WorkerRegistry,
     },
     runtime::WorkerRuntime,
     settings::UnhealthyRemovalScope,
@@ -336,7 +337,7 @@ impl WorkerManager {
         // running (e.g. the gateway's mesh replay loop, which runs
         // synchronously right after start()) would otherwise race the
         // task's own reconcile call.
-        let mut next_check: HashMap<WorkerId, tokio::time::Instant> = HashMap::new();
+        let mut next_check = DeadlineSchedule::new();
         reconcile_from_registry(&registry, &mut next_check, &config);
 
         // Drain the connect-readiness signal (workers wake us the instant
@@ -394,7 +395,7 @@ impl WorkerManager {
         // caller's thread, then the connect signals and the loop. The
         // bootstrap alone differs: the host's word follows the standing one.
         let events_rx = registry.subscribe_events();
-        let mut next_check: HashMap<WorkerId, tokio::time::Instant> = HashMap::new();
+        let mut next_check = DeadlineSchedule::new();
         reconcile_with_first_due(&registry, &mut next_check, &config, first_due);
         let signals = HeldSignals::take(&registry);
 
@@ -452,6 +453,7 @@ struct ProbeCompletion {
     probe_result: WorkerResult<()>,
 }
 
+#[derive(Debug)]
 struct RemovalCandidate {
     worker_id: WorkerId,
     url: String,
@@ -480,7 +482,7 @@ enum ProbeSlot {
     /// the worker: the schedule never holds it (a reconcile stays
     /// side-effect-free, and a slot would queue the removal at its due
     /// time). Without the flag, and for a worker the removal skips (a mesh
-    /// import is owner-managed: [`should_remove_failed`]), a Failed worker
+    /// import is owner-managed: [`removable_on_failure`]), a Failed worker
     /// keeps its slot: the probe is the only way an engine that comes back
     /// on the same address rejoins.
     Removal,
@@ -489,7 +491,7 @@ enum ProbeSlot {
 impl ProbeSlot {
     /// The slot of a worker at `status`; `removable` is the registry's word
     /// on whether a removal would take this worker
-    /// ([`should_remove_failed`]). A Failed worker under removal is `Removal`
+    /// ([`removable_on_failure`]). A Failed worker under removal is `Removal`
     /// whatever its health settings, so the connect signal can ask this to
     /// recognise a last poll's contact (the order only shows there: a worker
     /// with its checks disabled never holds a deadline).
@@ -531,6 +533,202 @@ impl ProbeSlot {
             should_remove_failed(registry, worker_id, config.remove_unhealthy),
         )
     }
+
+    /// The slot decided solely from a locked [`ProbeSnapshot`], without
+    /// re-reading registry ownership or labels outside the mutation lock.
+    fn of_snapshot(
+        worker: &dyn Worker,
+        status: WorkerStatus,
+        origin: Option<WorkerOrigin>,
+        config: &WorkerManagerConfig,
+    ) -> Self {
+        let metadata = worker.metadata();
+        let health = &metadata.health_config;
+        Self::of(
+            status,
+            health.disable_health_check,
+            health.check_interval_secs,
+            config,
+            removable_on_failure(origin, config.remove_unhealthy, || {
+                metadata.spec.labels.contains_key(DISCOVERY_PROVIDER_LABEL)
+            }),
+        )
+    }
+}
+
+/// Schedule entry ordered by `(deadline, worker_id)`; `After` is a range bound only.
+#[derive(Clone, Eq, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
+enum DeadlineKey {
+    Entry(tokio::time::Instant, WorkerId),
+    /// Range-bound sentinel that sorts strictly after every `Entry(at, _)`.
+    After(tokio::time::Instant),
+}
+
+impl DeadlineKey {
+    fn sort_key(&self) -> (tokio::time::Instant, bool, &str) {
+        match self {
+            Self::Entry(at, id) => (*at, false, id.as_str()),
+            Self::After(at) => (*at, true, ""),
+        }
+    }
+}
+
+impl Ord for DeadlineKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.sort_key().cmp(&other.sort_key())
+    }
+}
+
+impl PartialOrd for DeadlineKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Indexed health-probe deadline schedule (`deadlines` and `ordered` hold
+/// the same `(worker_id, deadline)` entries; `After` is never stored).
+#[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+struct DeadlineSchedule {
+    deadlines: FxHashMap<WorkerId, tokio::time::Instant>,
+    ordered: BTreeSet<DeadlineKey>,
+}
+
+impl DeadlineSchedule {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn insert(&mut self, worker_id: WorkerId, deadline: tokio::time::Instant) {
+        if let Some(old) = self.deadlines.insert(worker_id.clone(), deadline) {
+            if old == deadline {
+                return;
+            }
+            let removed = self
+                .ordered
+                .remove(&DeadlineKey::Entry(old, worker_id.clone()));
+            debug_assert!(removed, "ordered index out of sync with deadlines");
+        }
+        self.ordered.insert(DeadlineKey::Entry(deadline, worker_id));
+    }
+
+    fn bring_forward(&mut self, worker_id: WorkerId, deadline: tokio::time::Instant) {
+        if self
+            .deadlines
+            .get(&worker_id)
+            .is_some_and(|&old| old <= deadline)
+        {
+            return;
+        }
+        self.insert(worker_id, deadline);
+    }
+
+    fn remove(&mut self, worker_id: &WorkerId) {
+        if let Some(old) = self.deadlines.remove(worker_id) {
+            let removed = self
+                .ordered
+                .remove(&DeadlineKey::Entry(old, worker_id.clone()));
+            debug_assert!(removed, "ordered index out of sync with deadlines");
+        }
+    }
+
+    fn contains_key(&self, worker_id: &WorkerId) -> bool {
+        self.deadlines.contains_key(worker_id)
+    }
+
+    fn clear(&mut self) {
+        self.deadlines.clear();
+        self.ordered.clear();
+    }
+
+    fn clamp_after(
+        &mut self,
+        now: tokio::time::Instant,
+        mut first_due: impl FnMut(&WorkerId) -> Option<Duration>,
+    ) {
+        let updates: Vec<(WorkerId, tokio::time::Instant)> = self
+            .ordered
+            .range((Bound::Excluded(DeadlineKey::After(now)), Bound::Unbounded))
+            .filter_map(|key| match key {
+                DeadlineKey::Entry(deadline, worker_id) => {
+                    let clamped = (*deadline).min(deadline_after(now, first_due(worker_id)?));
+                    (clamped < *deadline).then(|| (worker_id.clone(), clamped))
+                }
+                DeadlineKey::After(_) => None,
+            })
+            .collect();
+        for (worker_id, deadline) in updates {
+            self.insert(worker_id, deadline);
+        }
+    }
+
+    fn next_sleep_until(
+        &self,
+        now: tokio::time::Instant,
+        in_flight: &HashSet<WorkerId>,
+        slot_free: bool,
+        default_interval: Duration,
+    ) -> tokio::time::Instant {
+        let earliest = if slot_free {
+            self.ordered.iter().find_map(|key| {
+                #[cfg(test)]
+                note_schedule_visit();
+                match key {
+                    DeadlineKey::Entry(deadline, id)
+                        if *deadline > now || !in_flight.contains(id) =>
+                    {
+                        Some(*deadline)
+                    }
+                    _ => None,
+                }
+            })
+        } else {
+            self.ordered
+                .range((Bound::Excluded(DeadlineKey::After(now)), Bound::Unbounded))
+                .find_map(|key| {
+                    #[cfg(test)]
+                    note_schedule_visit();
+                    match key {
+                        DeadlineKey::Entry(deadline, _) => Some(*deadline),
+                        DeadlineKey::After(_) => None,
+                    }
+                })
+        };
+        earliest.unwrap_or_else(|| deadline_after(now, default_interval))
+    }
+
+    fn take_due(
+        &self,
+        now: tokio::time::Instant,
+        in_flight: &HashSet<WorkerId>,
+        capacity: usize,
+    ) -> Vec<WorkerId> {
+        self.ordered
+            .range(..DeadlineKey::After(now))
+            .filter_map(|key| {
+                #[cfg(test)]
+                note_schedule_visit();
+                match key {
+                    DeadlineKey::Entry(_, worker_id) if !in_flight.contains(worker_id) => {
+                        Some(worker_id.clone())
+                    }
+                    _ => None,
+                }
+            })
+            .take(capacity)
+            .collect()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCHEDULE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_schedule_visit() {
+    SCHEDULE_VISITS.with(|c| c.set(c.get() + 1));
 }
 
 /// Writes `worker_id`'s slot. A probed worker is due at once (`immediate`: a
@@ -542,7 +740,7 @@ impl ProbeSlot {
 /// its success threshold brings the next read to a probe timeout away, or
 /// leaves an earlier deadline standing; that write is the health loop's own.)
 fn schedule_at(
-    next_check: &mut HashMap<WorkerId, tokio::time::Instant>,
+    next_check: &mut DeadlineSchedule,
     worker_id: WorkerId,
     slot: ProbeSlot,
     now: tokio::time::Instant,
@@ -736,7 +934,7 @@ async fn run_health_loop<G: Generation>(
     sink: Arc<dyn HealthSink>,
     mut events_rx: broadcast::Receiver<WorkerEvent>,
     mut signals: HeldSignals<G>,
-    mut next_check: HashMap<WorkerId, tokio::time::Instant>,
+    mut next_check: DeadlineSchedule,
     config: WorkerManagerConfig,
     job_queue: Option<Arc<dyn WorkerJobs>>,
     shutdown: Arc<Notify>,
@@ -755,6 +953,9 @@ async fn run_health_loop<G: Generation>(
     };
     let mut probes: ProbeFutures = FuturesUnordered::new();
     let mut in_flight: HashSet<WorkerId> = HashSet::new();
+    // Deduplicates pending health removals by `(worker_id, expected_revision)`
+    // across `queue_due_probes`, `Replaced`, and probe completions.
+    let mut pending_removals: HashMap<WorkerId, u64> = HashMap::new();
 
     // The sink is told every worker's liveness once at the start. A host
     // that starts a loop for each term of its lead writes what its objects
@@ -773,13 +974,12 @@ async fn run_health_loop<G: Generation>(
         );
         for removal in removals {
             if let Some(jq) = removal_queue.as_deref() {
-                submit_removal_job(
+                submit_removal_once(
                     &registry,
-                    &removal.worker_id,
-                    &removal.url,
-                    removal.expected_revision,
+                    &removal,
                     jq,
                     config.remove_unhealthy,
+                    &mut pending_removals,
                 )
                 .await;
             }
@@ -792,21 +992,18 @@ async fn run_health_loop<G: Generation>(
         // until such a deadline returns at once, and the loop turned without
         // a wait for as long as the probe ran.
         let slot_free = in_flight.len() < MAX_CONCURRENT_HEALTH_PROBES;
-        let sleep_until = next_check
-            .iter()
-            .filter(|(worker_id, deadline)| {
-                **deadline > now || (slot_free && !in_flight.contains(*worker_id))
-            })
-            .map(|(_, deadline)| *deadline)
-            .min()
-            .unwrap_or_else(|| {
-                deadline_after(now, Duration::from_secs(config.default_check_interval_secs))
-            });
+        let sleep_until = next_check.next_sleep_until(
+            now,
+            &in_flight,
+            slot_free,
+            Duration::from_secs(config.default_check_interval_secs),
+        );
 
         tokio::select! {
             Some(completion) = probes.next(), if !probes.is_empty() => {
                 let worker_id = completion.worker_id.clone();
                 let worker = Arc::clone(&completion.worker);
+                let expected_revision = completion.expected_revision;
                 let probe_ok = completion.probe_result.is_ok();
                 in_flight.remove(&worker_id);
                 match apply_probe_completion(
@@ -833,6 +1030,11 @@ async fn run_health_loop<G: Generation>(
                         ) == ProbeSlot::Removal
                         {
                             next_check.remove(&worker_id);
+                            if removal_queue.is_some() {
+                                pending_removals.insert(worker_id, expected_revision);
+                            }
+                        } else if new != WorkerStatus::Failed {
+                            pending_removals.remove(&worker_id);
                         }
                     }
                     // A demoted worker's probe passed short of its success
@@ -880,10 +1082,7 @@ async fn run_health_loop<G: Generation>(
                                 worker.metadata().health_config.timeout_secs.max(1),
                             );
                             let due = deadline_after(tokio::time::Instant::now(), gap);
-                            next_check
-                                .entry(worker_id)
-                                .and_modify(|deadline| *deadline = (*deadline).min(due))
-                                .or_insert(due);
+                            next_check.bring_forward(worker_id, due);
                         }
                     }
                     ProbeAnswer::Stood(_) | ProbeAnswer::Stale => {}
@@ -917,8 +1116,27 @@ async fn run_health_loop<G: Generation>(
             }
             event = events_rx.recv() => {
                 tell_liveness_at_event(&event, &registry, sink.as_ref());
-                if apply_registry_event(event, &registry, &mut next_check, &config).is_break() {
-                    break;
+                match apply_registry_event(
+                    event,
+                    &registry,
+                    &mut next_check,
+                    &mut pending_removals,
+                    &config,
+                ) {
+                    ControlFlow::Break(()) => break,
+                    ControlFlow::Continue(Some(removal)) => {
+                        if let Some(jq) = removal_queue.as_deref() {
+                            submit_removal_once(
+                                &registry,
+                                &removal,
+                                jq,
+                                config.remove_unhealthy,
+                                &mut pending_removals,
+                            )
+                            .await;
+                        }
+                    }
+                    ControlFlow::Continue(None) => {}
                 }
             }
             () = shutdown.notified() => {
@@ -933,30 +1151,33 @@ async fn run_health_loop<G: Generation>(
 }
 
 /// Keeps the schedule in step with the registry: a registered or replaced
-/// worker is probed at once, so is one whose status moves into a probed state
-/// while the schedule holds no deadline for it, a removed one leaves the
-/// schedule, and a lagged subscription rebuilds it from a fresh snapshot.
+/// worker is probed at once, a replaced worker that is Failed within the
+/// removal scope leaves the schedule and is returned for removal at its
+/// current revision, a worker whose status moves into a probed state while the
+/// schedule holds no deadline for it is probed at once, a removed one leaves
+/// the schedule, and a lagged subscription rebuilds it from a fresh snapshot.
 /// `Break` when the registry is gone and the loop has nothing left to serve.
 fn apply_registry_event<G: Generation>(
     event: Result<WorkerEvent, broadcast::error::RecvError>,
     registry: &Arc<WorkerRegistry<G>>,
-    next_check: &mut HashMap<WorkerId, tokio::time::Instant>,
+    next_check: &mut DeadlineSchedule,
+    pending_removals: &mut HashMap<WorkerId, u64>,
     config: &WorkerManagerConfig,
-) -> ControlFlow<()> {
+) -> ControlFlow<(), Option<RemovalCandidate>> {
     match event {
-        Ok(WorkerEvent::Registered { worker_id, worker })
-        | Ok(WorkerEvent::Replaced {
-            worker_id,
-            new: worker,
-            ..
-        }) => {
-            let slot = ProbeSlot::of_worker(
-                registry,
-                &worker_id,
-                worker.as_ref(),
-                worker.status(),
-                config,
-            );
+        Ok(WorkerEvent::Registered { worker_id, .. }) => {
+            pending_removals.remove(&worker_id);
+            let Some(ProbeSnapshot {
+                worker,
+                status,
+                origin,
+                ..
+            }) = registry.snapshot_for_probe(&worker_id)
+            else {
+                next_check.remove(&worker_id);
+                return ControlFlow::Continue(None);
+            };
+            let slot = ProbeSlot::of_snapshot(worker.as_ref(), status, origin, config);
             schedule_at(
                 next_check,
                 worker_id,
@@ -965,38 +1186,90 @@ fn apply_registry_event<G: Generation>(
                 true,
             );
         }
+        Ok(WorkerEvent::Replaced { worker_id, .. }) => {
+            let Some(ProbeSnapshot {
+                worker,
+                status,
+                revision,
+                origin,
+            }) = registry.snapshot_for_probe(&worker_id)
+            else {
+                next_check.remove(&worker_id);
+                pending_removals.remove(&worker_id);
+                return ControlFlow::Continue(None);
+            };
+            let slot = ProbeSlot::of_snapshot(worker.as_ref(), status, origin, config);
+            schedule_at(
+                next_check,
+                worker_id.clone(),
+                slot,
+                tokio::time::Instant::now(),
+                true,
+            );
+            if slot == ProbeSlot::Removal {
+                return ControlFlow::Continue(Some(RemovalCandidate {
+                    worker_id,
+                    url: worker.base_url().to_string(),
+                    expected_revision: revision,
+                }));
+            }
+            pending_removals.remove(&worker_id);
+        }
         Ok(WorkerEvent::Removed { worker_id, .. }) => {
             next_check.remove(&worker_id);
+            pending_removals.remove(&worker_id);
         }
         // The loop's own transitions and a contact's promotion find their
         // deadline in place. Another writer's finds none when the worker last
         // read a state without a slot (`Draining`, or `Failed` with its
         // removal due): a transition out of it puts back in service a worker
         // the schedule no longer holds.
-        Ok(WorkerEvent::StatusChanged { worker_id, .. })
-            if !next_check.contains_key(&worker_id) =>
-        {
-            if let Some(worker) = registry.get(&worker_id) {
-                let slot = ProbeSlot::of_worker(
-                    registry,
-                    &worker_id,
-                    worker.as_ref(),
-                    worker.status(),
-                    config,
-                );
-                schedule_at(
-                    next_check,
-                    worker_id,
-                    slot,
-                    tokio::time::Instant::now(),
-                    true,
-                );
+        Ok(WorkerEvent::StatusChanged {
+            worker_id,
+            new_status,
+            ..
+        }) => {
+            if new_status != WorkerStatus::Failed {
+                pending_removals.remove(&worker_id);
+            }
+            if !next_check.contains_key(&worker_id) {
+                if let Some(ProbeSnapshot {
+                    worker,
+                    status,
+                    origin,
+                    ..
+                }) = registry.snapshot_for_probe(&worker_id)
+                {
+                    let slot = ProbeSlot::of_snapshot(worker.as_ref(), status, origin, config);
+                    schedule_at(
+                        next_check,
+                        worker_id,
+                        slot,
+                        tokio::time::Instant::now(),
+                        true,
+                    );
+                } else {
+                    pending_removals.remove(&worker_id);
+                }
             }
         }
-        Ok(WorkerEvent::StatusChanged { .. }) => {}
         Err(broadcast::error::RecvError::Lagged(n)) => {
             warn!("WorkerManager lagged {n} events; rebuilding schedule from registry");
             next_check.clear();
+            pending_removals.retain(|worker_id, expected_revision| {
+                registry.snapshot_for_probe(worker_id).is_some_and(
+                    |ProbeSnapshot {
+                         worker,
+                         status,
+                         revision,
+                         origin,
+                     }| {
+                        revision == *expected_revision
+                            && ProbeSlot::of_snapshot(worker.as_ref(), status, origin, config)
+                                == ProbeSlot::Removal
+                    },
+                )
+            });
             reconcile_from_registry(registry, next_check, config);
         }
         Err(broadcast::error::RecvError::Closed) => {
@@ -1004,7 +1277,7 @@ fn apply_registry_event<G: Generation>(
             return ControlFlow::Break(());
         }
     }
-    ControlFlow::Continue(())
+    ControlFlow::Continue(None)
 }
 
 /// Side-effect-free startup reconcile: rebuild the schedule from the
@@ -1021,7 +1294,7 @@ fn apply_registry_event<G: Generation>(
 /// events the lag lost would have been.
 fn reconcile_from_registry<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
-    next_check: &mut HashMap<WorkerId, tokio::time::Instant>,
+    next_check: &mut DeadlineSchedule,
     config: &WorkerManagerConfig,
 ) {
     let now = tokio::time::Instant::now();
@@ -1049,26 +1322,18 @@ fn reconcile_from_registry<G: Generation>(
 /// one that holds no time.
 fn reconcile_with_first_due<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
-    next_check: &mut HashMap<WorkerId, tokio::time::Instant>,
+    next_check: &mut DeadlineSchedule,
     config: &WorkerManagerConfig,
     first_due: impl Fn(&WorkerId) -> Option<Duration>,
 ) {
     reconcile_from_registry(registry, next_check, config);
-    let now = tokio::time::Instant::now();
-    let armed_out = next_check
-        .iter_mut()
-        .filter(|(_, deadline)| **deadline > now);
-    for (worker_id, deadline) in armed_out {
-        if let Some(wait) = first_due(worker_id) {
-            *deadline = (*deadline).min(deadline_after(now, wait));
-        }
-    }
+    next_check.clamp_after(tokio::time::Instant::now(), first_due);
 }
 
 fn queue_due_probes<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
     config: &WorkerManagerConfig,
-    next_check: &mut HashMap<WorkerId, tokio::time::Instant>,
+    next_check: &mut DeadlineSchedule,
     in_flight: &mut HashSet<WorkerId>,
     probes: &mut ProbeFutures,
     now: tokio::time::Instant,
@@ -1078,38 +1343,23 @@ fn queue_due_probes<G: Generation>(
         return Vec::new();
     }
 
-    // The free slots go to the workers that have been due longest. Taken in
-    // map order, the same workers filled the slots of every round whose
-    // probes outlasted their interval, and the rest were never probed.
-    let mut due: Vec<(tokio::time::Instant, &WorkerId)> = next_check
-        .iter()
-        .filter(|(worker_id, deadline)| now >= **deadline && !in_flight.contains(*worker_id))
-        .map(|(worker_id, deadline)| (*deadline, worker_id))
-        .collect();
-    if due.len() > capacity {
-        due.select_nth_unstable_by_key(capacity, |(deadline, _)| *deadline);
-        due.truncate(capacity);
-    }
-    let due_ids: Vec<WorkerId> = due
-        .into_iter()
-        .map(|(_, worker_id)| worker_id.clone())
-        .collect();
+    // The free slots go to the workers that have been due longest.
+    let due_ids = next_check.take_due(now, in_flight, capacity);
 
     let mut removals = Vec::new();
     for worker_id in due_ids {
-        let Some(worker) = registry.get(&worker_id) else {
+        let Some(ProbeSnapshot {
+            worker,
+            status: launched_status,
+            revision: expected_revision,
+            origin,
+        }) = registry.snapshot_for_probe(&worker_id)
+        else {
             next_check.remove(&worker_id);
             continue;
         };
 
-        let launched_status = worker.status();
-        let slot = ProbeSlot::of_worker(
-            registry,
-            &worker_id,
-            worker.as_ref(),
-            launched_status,
-            config,
-        );
+        let slot = ProbeSlot::of_snapshot(worker.as_ref(), launched_status, origin, config);
         let interval = match slot {
             ProbeSlot::Probe(interval) => interval,
             ProbeSlot::Unprobed => {
@@ -1121,13 +1371,12 @@ fn queue_due_probes<G: Generation>(
                 removals.push(RemovalCandidate {
                     worker_id: worker_id.clone(),
                     url: worker.base_url().to_string(),
-                    expected_revision: worker.revision(),
+                    expected_revision,
                 });
                 continue;
             }
         };
 
-        let expected_revision = worker.revision();
         next_check.insert(worker_id.clone(), deadline_after(now, interval));
         in_flight.insert(worker_id.clone());
         probes.push(Box::pin(async move {
@@ -1364,7 +1613,7 @@ async fn apply_connect_signal_and_refresh<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
     sink: &dyn HealthSink,
     connected: WorkerConnected,
-    next_check: &mut HashMap<WorkerId, tokio::time::Instant>,
+    next_check: &mut DeadlineSchedule,
     config: &WorkerManagerConfig,
     job_queue: Option<&dyn WorkerJobs>,
 ) {
@@ -1422,7 +1671,7 @@ fn apply_connect_signal<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
     sink: &dyn HealthSink,
     connected: WorkerConnected,
-    next_check: &mut HashMap<WorkerId, tokio::time::Instant>,
+    next_check: &mut DeadlineSchedule,
     config: &WorkerManagerConfig,
 ) -> Option<(WorkerId, Arc<dyn Worker>)> {
     let WorkerConnected { url, revision } = connected;
@@ -1736,7 +1985,7 @@ impl<G: Generation> HealthSink for WorkerRegistry<G> {
 /// a transition is needed, `None` if the worker stays in its current state.
 ///
 /// State machine rules:
-///   - Pending → Ready on `success_threshold` consecutive successes
+///   - Pending → Ready on the first passing probe
 ///   - Pending → Failed on `max_pending_probes` (10 × failure_threshold) total
 ///   - NotReady → Ready on `success_threshold` consecutive successes
 ///   - NotReady → Failed on `liveness_failure_threshold` (3 × failure_threshold)
@@ -1765,30 +2014,22 @@ fn compute_next_status(
             state.consecutive_failures_reset();
         }
         let successes = state.map_or(0, WorkerRuntime::consecutive_successes_increment);
+        let needed = if current_status == WorkerStatus::Pending {
+            1
+        } else {
+            success_threshold
+        };
 
         if matches!(
             current_status,
             WorkerStatus::Pending | WorkerStatus::NotReady | WorkerStatus::Failed
-        ) && successes >= success_threshold
+        ) && successes >= needed
         {
             if let Some(state) = state {
                 state.consecutive_successes_reset();
                 state.total_pending_probes_reset();
             }
             return Some(WorkerStatus::Ready);
-        }
-
-        // Even on a successful probe, enforce the Pending cap. A worker
-        // that flaps F,S,F,S,... never reaches success_threshold and would
-        // otherwise grow `total_pending_probes` without bound.
-        if current_status == WorkerStatus::Pending
-            && state.map_or(0, WorkerRuntime::total_pending_probes) >= max_pending_probes
-        {
-            if let Some(state) = state {
-                state.consecutive_successes_reset();
-                state.consecutive_failures_reset();
-            }
-            return Some(WorkerStatus::Failed);
         }
 
         None
@@ -1835,7 +2076,9 @@ fn compute_next_status(
     }
 }
 
-/// Whether removing `worker_id`, once Failed, is within `scope`.
+/// Whether a Failed worker of `origin` is within the removal `scope`;
+/// `is_discovered` (read only under `DiscoveryOwned`) says whether a
+/// discovery provider registered it.
 ///
 /// Failed mesh-imported workers stay registered (demoted, unroutable) under
 /// every scope: they are owner-managed, and a local removal only
@@ -1845,24 +2088,59 @@ fn compute_next_status(
 /// provider registered it (it carries the provider label): the provider
 /// registers it again once its engine returns, while nothing would re-add a
 /// static or API-added one.
-fn should_remove_failed<G: Generation>(
-    registry: &Arc<WorkerRegistry<G>>,
-    worker_id: &WorkerId,
+fn removable_on_failure(
+    origin: Option<WorkerOrigin>,
     scope: UnhealthyRemovalScope,
+    is_discovered: impl FnOnce() -> bool,
 ) -> bool {
-    if registry.origin_of(worker_id) == Some(WorkerOrigin::Mesh) {
+    if origin == Some(WorkerOrigin::Mesh) {
         return false;
     }
     match scope {
         UnhealthyRemovalScope::Disabled => false,
         UnhealthyRemovalScope::AllLocal => true,
-        UnhealthyRemovalScope::DiscoveryOwned => registry.get(worker_id).is_some_and(|worker| {
+        UnhealthyRemovalScope::DiscoveryOwned => is_discovered(),
+    }
+}
+
+/// [`removable_on_failure`] for `worker_id` as the registry holds it now.
+fn should_remove_failed<G: Generation>(
+    registry: &Arc<WorkerRegistry<G>>,
+    worker_id: &WorkerId,
+    scope: UnhealthyRemovalScope,
+) -> bool {
+    removable_on_failure(registry.origin_of(worker_id), scope, || {
+        registry.get(worker_id).is_some_and(|worker| {
             worker
                 .metadata()
                 .spec
                 .labels
                 .contains_key(DISCOVERY_PROVIDER_LABEL)
-        }),
+        })
+    })
+}
+
+async fn submit_removal_once<G: Generation>(
+    registry: &Arc<WorkerRegistry<G>>,
+    removal: &RemovalCandidate,
+    job_queue: &dyn WorkerJobs,
+    scope: UnhealthyRemovalScope,
+    pending_removals: &mut HashMap<WorkerId, u64>,
+) {
+    if pending_removals.get(&removal.worker_id) == Some(&removal.expected_revision) {
+        return;
+    }
+    if submit_removal_job(
+        registry,
+        &removal.worker_id,
+        &removal.url,
+        removal.expected_revision,
+        job_queue,
+        scope,
+    )
+    .await
+    {
+        pending_removals.insert(removal.worker_id.clone(), removal.expected_revision);
     }
 }
 
@@ -1873,7 +2151,7 @@ async fn submit_removal_job<G: Generation>(
     expected_revision: u64,
     job_queue: &dyn WorkerJobs,
     scope: UnhealthyRemovalScope,
-) {
+) -> bool {
     if !should_remove_failed(registry, worker_id, scope) {
         debug!(
             worker_id = %worker_id.as_str(),
@@ -1881,7 +2159,7 @@ async fn submit_removal_job<G: Generation>(
             "skipping removal of a failed worker outside the removal scope \
              (mesh-imported, or not discovered under the discovery default)"
         );
-        return;
+        return false;
     }
     let url = worker_url.to_string();
     warn!(
@@ -1890,7 +2168,7 @@ async fn submit_removal_job<G: Generation>(
         expected_revision,
         "Removing failed worker from registry"
     );
-    if let Err(e) = job_queue
+    match job_queue
         .remove_worker(
             url.clone(),
             worker_id,
@@ -1899,7 +2177,11 @@ async fn submit_removal_job<G: Generation>(
         )
         .await
     {
-        say_removal_refused(&url, &e);
+        Ok(()) => true,
+        Err(e) => {
+            say_removal_refused(&url, &e);
+            false
+        }
     }
 }
 
@@ -1922,38 +2204,42 @@ impl WorkerManager {
     }
 
     /// Fan an admin operation out to workers in parallel, collecting
-    /// successful worker URLs and per-worker failure messages.
+    /// successful worker keys and per-worker failure messages.
     ///
-    /// The connection-mode dispatch (HTTP endpoint vs gRPC RPC) lives in
-    /// the [`Worker`] admin methods, so the fan-out is uniform.
-    async fn admin_fan_out<F, Fut>(
+    /// `name` runs before `op` takes ownership of each worker so the `Arc`
+    /// drops as soon as its own future completes. The connection-mode dispatch
+    /// (HTTP endpoint vs gRPC RPC) lives in the [`Worker`] admin methods, so
+    /// the fan-out is uniform.
+    async fn admin_fan_out<K, N, F, Fut>(
         workers: Vec<Arc<dyn Worker>>,
+        name: N,
         op: F,
-    ) -> (Vec<String>, Vec<(String, String)>)
+    ) -> (Vec<K>, Vec<(K, String)>)
     where
+        N: Fn(&dyn Worker) -> K,
         F: Fn(Arc<dyn Worker>) -> Fut,
         Fut: Future<Output = WorkerResult<()>>,
     {
         let futures: Vec<_> = workers
             .into_iter()
             .map(|worker| {
-                let url = worker.url().to_string();
+                let key = name(worker.as_ref());
                 let fut = op(worker);
-                async move { (url, fut.await) }
+                async move { (key, fut.await) }
             })
             .collect();
 
-        let results: Vec<(String, WorkerResult<()>)> = stream::iter(futures)
+        let results: Vec<(K, WorkerResult<()>)> = stream::iter(futures)
             .buffer_unordered(MAX_CONCURRENT)
             .collect()
             .await;
 
         let mut successful = Vec::new();
         let mut failed = Vec::new();
-        for (url, result) in results {
+        for (key, result) in results {
             match result {
-                Ok(()) => successful.push(url),
-                Err(e) => failed.push((url, e.to_string())),
+                Ok(()) => successful.push(key),
+                Err(e) => failed.push((key, e.to_string())),
             }
         }
         (successful, failed)
@@ -1972,9 +2258,21 @@ impl WorkerManager {
         }
     }
 
+    /// Flush caches on all capable workers. The outcome names each worker by
+    /// its `redacted_url()`, a display string and not a registry key; a caller
+    /// that looks workers up or clears per-worker state by URL takes the raw
+    /// URLs from [`Self::flush_cache_all_with_keys`].
     pub async fn flush_cache_all<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
     ) -> FlushCacheResult {
+        Self::flush_cache_all_with_keys(worker_registry).await.0
+    }
+
+    /// Flush caches on all capable workers, returning the redacted outcome
+    /// alongside the raw URLs of workers that succeeded for cache-key cleanup.
+    pub async fn flush_cache_all_with_keys<G: Generation>(
+        worker_registry: &WorkerRegistry<G>,
+    ) -> (FlushCacheResult, Vec<String>) {
         let all_workers = worker_registry.get_all();
         let total_workers = all_workers.len();
         let http_workers = all_workers
@@ -2010,7 +2308,7 @@ impl WorkerManager {
                 "No workers available for cache flush".to_string()
             };
             info!("{}", message);
-            return FlushCacheResult {
+            let result = FlushCacheResult {
                 successful: vec![],
                 failed: vec![],
                 total_workers,
@@ -2019,6 +2317,7 @@ impl WorkerManager {
                 zmq_workers: zmq_skipped,
                 message,
             };
+            return (result, Vec::new());
         }
 
         info!(
@@ -2029,8 +2328,18 @@ impl WorkerManager {
             zmq_skipped
         );
 
-        let (successful, failed) =
-            Self::admin_fan_out(workers, |w| async move { w.flush_cache().await }).await;
+        let (ok_pairs, failed_pairs) = Self::admin_fan_out(
+            workers,
+            |w| (w.redacted_url().to_string(), w.url().to_string()),
+            |w| async move { w.flush_cache().await },
+        )
+        .await;
+        let (successful, successful_keys): (Vec<String>, Vec<String>) =
+            ok_pairs.into_iter().unzip();
+        let failed: Vec<(String, String)> = failed_pairs
+            .into_iter()
+            .map(|((redacted, _raw), err)| (redacted, err))
+            .collect();
 
         let mut message = if failed.is_empty() {
             format!(
@@ -2052,7 +2361,7 @@ impl WorkerManager {
 
         info!("{}", message);
 
-        FlushCacheResult {
+        let result = FlushCacheResult {
             successful,
             failed,
             total_workers,
@@ -2060,7 +2369,8 @@ impl WorkerManager {
             grpc_workers,
             zmq_workers: zmq_skipped,
             message,
-        }
+        };
+        (result, successful_keys)
     }
 
     /// Start a profiling run on all workers, or on the single worker
@@ -2123,7 +2433,7 @@ impl WorkerManager {
 
         info!("{} profiling on {} workers", verb.doing, total_workers);
 
-        let (successful, failed) = Self::admin_fan_out(workers, op).await;
+        let (successful, failed) = Self::admin_fan_out(workers, |w| w.url().to_string(), op).await;
 
         let message = if failed.is_empty() {
             format!(

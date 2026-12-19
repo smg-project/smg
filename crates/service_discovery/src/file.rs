@@ -3,8 +3,7 @@
 //! The manifest is reread in full whenever it changes, and on every tick in case a change went
 //! unreported. A read that succeeds replaces the last good snapshot; one that fails is reported
 //! and leaves it in place, so a half-written or broken file never removes a worker. Every read
-//! then reconciles the last good snapshot through the shared reconciler, which retries whatever
-//! an earlier pass left undone.
+//! then reconciles the last good snapshot through the shared reconciler.
 //!
 //! ```json
 //! {
@@ -52,7 +51,6 @@ use super::{
 };
 use crate::fs_watch::{settle, DirectoryWatch};
 
-/// The manifest version this crate reads.
 const MANIFEST_VERSION: u64 = 1;
 
 /// File discovery as the running host needs it.
@@ -60,9 +58,7 @@ const MANIFEST_VERSION: u64 = 1;
 pub struct FileProviderConfig {
     /// The manifest. An absent file is a retryable error, not an empty fleet.
     pub path: PathBuf,
-    /// Interval between full rereads.
     pub check_interval: Duration,
-    /// The worker types the routing mode accepts.
     roles: Roles,
 }
 
@@ -111,8 +107,7 @@ pub struct Manifest {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ManifestWorker {
-    /// Defaults to the endpoint. An explicit one lets a producer signal a new instance at a
-    /// reused address.
+    /// Defaults to the endpoint.
     #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<String>,
     url: String,
@@ -362,13 +357,10 @@ async fn read_manifest(config: &FileProviderConfig) -> Result<DesiredState, Mani
 /// directory is one `stat`; one a deploy tool recreates is watched again within about this long.
 const REWATCH: Duration = Duration::from_secs(1);
 
-/// Read the manifest now, whenever it changes, and on every tick, reconciling
-/// the last good snapshot each time.
-///
-/// A change is read as soon as it settles. The tick stays for two reasons: a change
-/// notification can be lost or never come (a manifest behind a symlink into another directory,
-/// a network filesystem); and every reconcile retries what an earlier one left undone, such as
-/// an engine not yet listening when its record first appeared.
+/// A change is read once it settles. The tick stays because a change notification can be lost
+/// or never come (a manifest behind a symlink into another directory, a network filesystem),
+/// and because every reconcile retries what an earlier one left undone, such as an engine not
+/// yet listening when its record first appeared.
 pub(super) fn start_file_discovery(
     config: FileProviderConfig,
     host: Arc<dyn DiscoveryHost>,
@@ -388,12 +380,10 @@ pub(super) fn start_file_discovery(
     handle
 }
 
-/// The provider's loop and its state.
-///
 /// `watch` is `None` while the manifest's directory cannot be watched (it does not exist yet,
 /// or was removed): the loop then rereads on the tick alone and retries the watch every
 /// [`REWATCH`]. `warned` records that the failure was logged, so retries stay quiet and the
-/// watch starting is logged in turn. `last_good` is the snapshot every pass reconciles.
+/// watch starting is logged in turn.
 struct FileDiscovery {
     config: FileProviderConfig,
     host: Arc<dyn DiscoveryHost>,
@@ -452,7 +442,6 @@ impl FileDiscovery {
         }
     }
 
-    /// One pass: wait for its cause, then reread and reconcile.
     async fn pass(&mut self, timers: &mut Timers) {
         if !self.next_pass(timers).await {
             return;
@@ -484,7 +473,6 @@ impl FileDiscovery {
         }
     }
 
-    /// Start the watch again once the directory it was on is gone.
     fn rewatch_if_lost(&mut self, timers: &mut Timers) {
         if self.watch.as_ref().is_some_and(DirectoryWatch::is_lost) {
             warn!(
@@ -528,7 +516,6 @@ impl FileDiscovery {
         };
     }
 
-    /// Read the manifest into the last good snapshot; a failed read is reported and leaves it.
     async fn reread(&mut self) {
         self.last_good.update(read_manifest(&self.config).await);
     }
