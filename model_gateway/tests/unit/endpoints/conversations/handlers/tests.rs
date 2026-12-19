@@ -6,10 +6,8 @@ use smg_data_connector::{MemoryConfig, MemoryConversationItemStorage, MemoryConv
 use super::*;
 use crate::middleware::test_support::json_of;
 
-/// A client-supplied item id longer than the stores' id columns is refused
-/// at the handler, before any store is asked, so every backend answers the
-/// same 400 under the public API's code; an id at the bound is kept and
-/// linked under that id.
+/// An item id over the bound is refused at the handler with the same 400 on every
+/// backend; an id at the bound is kept and linked under that id.
 #[tokio::test]
 async fn an_item_id_over_the_bound_is_refused_before_the_store_and_one_at_the_bound_is_kept() {
     let conversation_storage: Arc<dyn ConversationStorage> =
@@ -27,7 +25,7 @@ async fn an_item_id_over_the_bound_is_refused_before_the_store_and_one_at_the_bo
     let conv_id = conversation.id.0.clone();
     let items = |id: &str| json!({"items": [{"type": "message", "role": "user", "content": "x", "id": id}]});
 
-    // 65 and 64 characters: one over the stores' 64-character id columns, one at the bound.
+    // 65 characters (over the bound) and 64 (at it).
     let over = format!("msg_{}", "a".repeat(61));
     assert_eq!(over.len(), 65);
     let response = create_conversation_items(
@@ -52,8 +50,7 @@ async fn an_item_id_over_the_bound_is_refused_before_the_store_and_one_at_the_bo
         "the message names the bound: {json}"
     );
 
-    // The bound holds for the whole batch before any store is asked: an over-long
-    // id on the second item leaves the first item unstored and unlinked.
+    // An over-long id on the second item leaves the first unstored and unlinked.
     let batch = json!({"items": [
         {"type": "message", "role": "user", "content": "first", "id": "msg_first"},
         {"type": "message", "role": "user", "content": "second", "id": over}
@@ -77,8 +74,7 @@ async fn an_item_id_over_the_bound_is_refused_before_the_store_and_one_at_the_bo
         listed.is_empty(),
         "nothing is stored for a refused batch: {listed:?}"
     );
-    // The store itself, not the conversation's links: the old per-item check
-    // created the first item before refusing the second, linking none.
+    // Reads the store itself, not the conversation's links.
     assert!(
         item_storage
             .get_item(&ConversationItemId::from("msg_first"))
@@ -117,12 +113,8 @@ async fn an_item_id_over_the_bound_is_refused_before_the_store_and_one_at_the_bo
         .unwrap());
 }
 
-/// A conversation created with `items` lists them, in the order given, as
-/// a conversation created empty and given the same items does; the
-/// accepted-but-unimplemented types answer the add-items route's
-/// `warnings`; a batch the add-items route refuses before any store (over
-/// the bound, an unsupported type, a malformed field) creates no
-/// conversation, and one the store refuses leaves none behind.
+/// Create with `items` lists them in order as create-then-add does, with the same `warnings`;
+/// a batch add-items refuses before any store, or a store refuses, leaves no conversation.
 #[tokio::test]
 async fn a_conversation_created_with_items_lists_them_as_the_add_items_route_stores_them() {
     let conversations: Arc<dyn ConversationStorage> = Arc::new(MemoryConversationStorage::new());
@@ -259,8 +251,7 @@ async fn a_conversation_created_with_items_lists_them_as_the_add_items_route_sto
         );
     }
 
-    // An id the caller already holds is adopted without a parse, as the
-    // add-items route adopts it: no role is asked of it.
+    // An id the caller already holds is adopted without a parse, so no role is asked.
     let held = listed["data"][0]["id"].as_str().unwrap().to_string();
     let adopted = create_conversation(
         &conversations,
@@ -272,8 +263,8 @@ async fn a_conversation_created_with_items_lists_them_as_the_add_items_route_sto
     assert_eq!(adopted.status(), StatusCode::OK);
 }
 
-/// A page says `has_more` only while an item follows it: the page that
-/// holds a list's last items ends the walk, full or not.
+/// `has_more` is set only while an item follows the page; the page holding the last
+/// items ends the walk, full or not.
 #[tokio::test]
 async fn a_full_page_with_nothing_behind_it_ends_the_list() {
     let conversations: Arc<dyn ConversationStorage> = Arc::new(MemoryConversationStorage::new());
@@ -320,8 +311,7 @@ async fn a_full_page_with_nothing_behind_it_ends_the_list() {
     }
 }
 
-/// A limit of 0 over a list that holds no item says nothing follows; over
-/// a list that holds one it says that items follow.
+/// A limit of 0 says nothing follows over an empty list and that items follow otherwise.
 #[tokio::test]
 async fn a_limit_of_zero_says_items_follow_only_where_one_does() {
     let conversations: Arc<dyn ConversationStorage> = Arc::new(MemoryConversationStorage::new());
@@ -346,10 +336,9 @@ async fn a_limit_of_zero_says_items_follow_only_where_one_does() {
 
 type Stored<T> = Result<T, smg_data_connector::ConversationItemStorageError>;
 
-/// The in-memory store with deletes racing a listing: before each list
-/// read `at` names (counted from 1) it deletes the row that read names as
-/// its cursor. It counts its list reads and keeps the largest count one
-/// asked.
+/// The in-memory store with deletes racing a listing: before each list read in `at`
+/// (counted from 1) it deletes that read's cursor row. It counts its list reads and
+/// keeps the largest count asked.
 struct DropsTheCursor {
     inner: MemoryConversationItemStorage,
     at: std::sync::OnceLock<Vec<usize>>,
@@ -412,9 +401,8 @@ impl ConversationItemStorage for DropsTheCursor {
     }
 }
 
-/// A conversation of tenant b that lists, newest first, the rows of
-/// `layout`: `Some(text)` a row of tenant b, `None` a row of tenant a.
-/// With it: the stores and the ids of the rows, newest first.
+/// A tenant-b conversation listing the rows of `layout`, newest first: `Some(text)` is
+/// tenant b's row, `None` tenant a's. Returns the stores and the row ids.
 async fn a_conversation_laid_as(
     layout: &[Option<&str>],
 ) -> (
@@ -437,8 +425,7 @@ async fn a_conversation_laid_as(
             json_of(create_conversation(&conversations, &items, tenant, json!({})).await).await;
         convs.push(created["id"].as_str().unwrap().to_string());
     }
-    // Every row is created in a conversation of its own tenant, a batch
-    // at a time.
+    // Each row is created in a conversation of its own tenant.
     let mut ids = vec![String::new(); layout.len()];
     for (tenant, scratch, own) in [(A, &convs[0], false), (B, &convs[1], true)] {
         let places: Vec<usize> = (0..layout.len())
@@ -473,8 +460,7 @@ async fn a_conversation_laid_as(
             }
         }
     }
-    // Linked into the third conversation a millisecond apart, the first
-    // row of the layout the newest.
+    // Linked a millisecond apart, the first row of the layout newest.
     let base = chrono::Utc::now();
     let links: Vec<(ConversationItemId, chrono::DateTime<chrono::Utc>)> = (0..layout.len())
         .map(|i| {
@@ -492,12 +478,8 @@ async fn a_conversation_laid_as(
     (conversations, store, conv, ids)
 }
 
-/// A walk past refused rows ends at its short read, or at the read the
-/// store said its list ended behind, and makes no read behind it, so a
-/// delete that would stand before such a read meets none; the store reads
-/// are counted. A walk whose cursor row is deleted between
-/// its two reads lists from the head of the store again and repeats a
-/// row: no read is added to tell it.
+/// A walk past refused rows reads nothing behind a short read or one that ended the list;
+/// a cursor row deleted between reads repeats a row, and no read is added to detect it.
 #[tokio::test]
 async fn a_walk_past_refused_rows_ends_at_its_short_read() {
     let refused = |rows| std::iter::repeat_n(None, rows);
@@ -574,9 +556,8 @@ async fn a_walk_past_refused_rows_ends_at_its_short_read() {
     }
 }
 
-/// A limit above the top of a page is read as the top: the store is asked
-/// one row more than `MAX_LIST_LIMIT`, to tell whether the list ended, and
-/// no more, up to `usize::MAX`.
+/// A limit above `MAX_LIST_LIMIT` is read as the top: the store is asked one row more,
+/// to tell whether the list ended, up to `usize::MAX`.
 #[tokio::test]
 async fn a_limit_above_the_top_of_a_page_is_read_as_the_top() {
     for limit in [MAX_LIST_LIMIT + 1, isize::MAX.unsigned_abs(), usize::MAX] {
@@ -599,9 +580,8 @@ async fn a_limit_above_the_top_of_a_page_is_read_as_the_top() {
     }
 }
 
-/// A list longer than the top of a page answers a full page and
-/// `has_more` for a larger limit; the next page from its `last_id` holds
-/// the rest.
+/// A list longer than a top page answers a full page with `has_more`; the next page
+/// from `last_id` holds the rest.
 #[tokio::test]
 async fn a_list_longer_than_a_page_pages_on_under_a_larger_limit() {
     let layout = vec![Some("v"); MAX_LIST_LIMIT + 1];
@@ -628,8 +608,7 @@ async fn a_list_longer_than_a_page_pages_on_under_a_larger_limit() {
     }
 }
 
-/// The in-memory store as a store that cannot tell where its list ends:
-/// its page read lists the rows asked and never says the list ended.
+/// An in-memory store whose page read never says the list ended.
 struct NeverSaysEnded(MemoryConversationItemStorage);
 
 #[async_trait::async_trait]
@@ -684,9 +663,8 @@ impl ConversationItemStorage for NeverSaysEnded {
     }
 }
 
-/// The route takes the store's word for the end of a list: over a store
-/// whose page read never says the list ended, a full page says that items
-/// follow, the last one too, and a page short of its limit says none does.
+/// Over a store that never says its list ended, a full page (the last too) says items
+/// follow and a short page says none do.
 #[tokio::test]
 async fn a_full_page_says_items_follow_where_the_store_does_not_say_its_list_ended() {
     let conversations: Arc<dyn ConversationStorage> = Arc::new(MemoryConversationStorage::new());
@@ -717,10 +695,8 @@ async fn a_full_page_says_items_follow_where_the_store_does_not_say_its_list_end
     }
 }
 
-/// A batch refused after its first item (an unknown reference, an
-/// unsupported type) stores nothing on either route: the whole batch is
-/// prepared before the first write, so a corrected retry under the same id
-/// is a fresh write with the retry's content.
+/// A batch refused after its first item stores nothing on either route, so a corrected
+/// retry under the same id is a fresh write with the retry's content.
 #[tokio::test]
 async fn a_refused_batch_stores_nothing_on_either_route() {
     let conversations: Arc<dyn ConversationStorage> = Arc::new(MemoryConversationStorage::new());
@@ -778,11 +754,8 @@ async fn a_refused_batch_stores_nothing_on_either_route() {
     assert_eq!(listed["data"][0]["content"][0]["text"], "B", "{listed}");
 }
 
-/// A conversation's `metadata` is bounded as the public API bounds it, on
-/// create and on update: 16 pairs, 64-character keys, 512-character
-/// values, strings only; every refusal carries the public code under
-/// `metadata` and stores nothing; metadata at the bounds is kept; a body
-/// that is not an object is refused before any field is read.
+/// `metadata` is bounded on create and update (16 pairs, 64-char keys, 512-char string values);
+/// a refusal carries the public code and stores nothing, and metadata at the bounds is kept.
 #[tokio::test]
 async fn metadata_is_bounded_as_the_public_api_bounds_it_on_create_and_update() {
     let conversations: Arc<dyn ConversationStorage> = Arc::new(MemoryConversationStorage::new());
@@ -885,9 +858,7 @@ async fn metadata_is_bounded_as_the_public_api_bounds_it_on_create_and_update() 
         "{updated}"
     );
 
-    // A pair stored before these rules held (a number) does not block an
-    // unrelated patch: the key and value rules are read on the patch's own
-    // pairs, the pair count on the merged object.
+    // A pair stored before these rules (a number) does not block an unrelated patch.
     let stored = conversations
         .create_conversation(NewConversation {
             id: None,
@@ -923,12 +894,8 @@ async fn metadata_is_bounded_as_the_public_api_bounds_it_on_create_and_update() 
     );
 }
 
-/// A message item's `role`, `status` and content parts are refused outside
-/// the public API's sets, in its words and under the field named, before
-/// any store is asked, on the add-items route and on create alike; an item
-/// inside the sets (a developer message, an incomplete status, the typed
-/// parts) is stored and listed as sent, and an item of another type keeps
-/// its status.
+/// A message `role`, `status` or content part outside the public API's sets is refused
+/// on its field before any store, on both routes; other items are stored as sent.
 #[tokio::test]
 async fn a_message_items_role_status_and_parts_are_refused_outside_the_public_sets() {
     let conversations: Arc<dyn ConversationStorage> = Arc::new(MemoryConversationStorage::new());
@@ -993,8 +960,7 @@ async fn a_message_items_role_status_and_parts_are_refused_outside_the_public_se
             "invalid_type",
             "items[].content[0]",
         ),
-        // An error inside a nested value names the part, never a field of it
-        // that is fine or that it does not have.
+        // An error inside a nested value names the part, never one of its fields.
         (
             message(json!({"content": [
                 {"type": "input_image", "image_url": "https://example.com/a.png", "detail": "ultra"}
@@ -1016,8 +982,7 @@ async fn a_message_items_role_status_and_parts_are_refused_outside_the_public_se
             "invalid_value",
             "items[].content[0]",
         ),
-        // A nested variant that carries the part's own type name is still the
-        // part's error, not its type's.
+        // A nested variant named like the part's type is still the part's error.
         (
             message(json!({"content": [
                 {"type": "output_text", "text": "x", "annotations": [{"type": "output_text"}]}
@@ -1060,8 +1025,7 @@ async fn a_message_items_role_status_and_parts_are_refused_outside_the_public_se
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(json_of(response).await["error"]["code"], "invalid_type");
 
-    // A batch refused at its second item under these rules stores nothing
-    // of its first: the whole batch is prepared before any write.
+    // A batch refused at its second item stores nothing of its first.
     let items_before = items.stored_record_count();
     let mixed = json!({"items": [
         {"id": "msg_first", "type": "message", "role": "user", "content": "ok"},
@@ -1115,7 +1079,7 @@ async fn a_message_items_role_status_and_parts_are_refused_outside_the_public_se
 const A: Option<&str> = Some("header:tenant-a");
 const B: Option<&str> = Some("header:tenant-b");
 
-/// A conversation created by tenant a with one item; the stores and the ids.
+/// A conversation created by tenant a with one item; returns the stores and the ids.
 async fn conversation_of_a() -> (
     Arc<dyn ConversationStorage>,
     Arc<dyn ConversationItemStorage>,
@@ -1141,9 +1105,8 @@ async fn conversation_of_a() -> (
     (conversations, items, conv_id, item_id)
 }
 
-/// A conversation created under a tenant is read, listed, written into and
-/// deleted by that tenant only; another tenant, and a caller without one,
-/// get the answer of an unknown id on every route and change nothing.
+/// A tenant's conversation is read, listed, written into and deleted by that tenant only;
+/// others, and a caller without one, get an unknown id's answer and change nothing.
 #[tokio::test]
 async fn another_tenants_conversation_answers_not_found_on_every_route() {
     let (conversations, items, conv_id, item_id) = conversation_of_a().await;
@@ -1187,8 +1150,7 @@ async fn another_tenants_conversation_answers_not_found_on_every_route() {
         }
     }
 
-    // Nothing changed for its owner: the one item is still there, the
-    // conversation too, and the owner's own calls work.
+    // Nothing changed for the owner.
     let listed = json_of(
         list_conversation_items(&conversations, &items, A, &conv_id, None, None, None).await,
     )
@@ -1218,9 +1180,8 @@ async fn another_tenants_conversation_answers_not_found_on_every_route() {
     );
 }
 
-/// An item of another tenant is as unknown as a missing one to an
-/// `item_reference`, and an item arriving under that id is refused rather
-/// than served or overwritten; the owner references its own item freely.
+/// Another tenant's item is unknown to an `item_reference`, and an item under its id is
+/// refused, not served or overwritten; the owner references its own item.
 #[tokio::test]
 async fn another_tenants_item_cannot_be_referenced_or_adopted() {
     let (conversations, items, _conv_a, item_a) = conversation_of_a().await;
@@ -1255,8 +1216,7 @@ async fn another_tenants_item_cannot_be_referenced_or_adopted() {
     assert_eq!(answer.status(), StatusCode::OK);
 }
 
-/// Without tenant identity nothing changes: a conversation created by a
-/// caller without a tenant is served to every caller, as before.
+/// A conversation created without a tenant is served to every caller.
 #[tokio::test]
 async fn a_conversation_without_a_tenant_is_served_to_every_caller() {
     let conversations: Arc<dyn ConversationStorage> = Arc::new(MemoryConversationStorage::new());
@@ -1287,8 +1247,7 @@ async fn a_conversation_without_a_tenant_is_served_to_every_caller() {
     );
 }
 
-/// The CRUD helpers answer with the gateway's envelope, an object an SDK
-/// decodes (`type` from the public vocabulary, a string `code`, `param`),
+/// The CRUD helpers answer with the gateway's envelope (`type`, string `code`, `param`),
 /// not a bare string under `error`.
 #[tokio::test]
 async fn error_helpers_build_the_object_envelope() {
@@ -1337,11 +1296,8 @@ async fn error_helpers_build_the_object_envelope() {
     }
 }
 
-/// A reference to an item the same batch adds, and a new id given twice in
-/// one batch, store the item once and list it once on both routes: the
-/// batch's own ids are known before any write, so no store is asked for an
-/// item that is not written yet; an accepted-but-unimplemented type warns
-/// once.
+/// A reference to an item the same batch adds, or a new id given twice, stores and lists
+/// the item once on both routes, with one warning for an unimplemented type.
 #[tokio::test]
 async fn a_reference_to_an_item_of_the_same_batch_and_a_repeated_id_store_the_item_once() {
     let conversations: Arc<dyn ConversationStorage> = Arc::new(MemoryConversationStorage::new());
@@ -1387,8 +1343,7 @@ async fn a_reference_to_an_item_of_the_same_batch_and_a_repeated_id_store_the_it
     .await;
     assert_eq!(ids_of(&listed), vec!["msg_a"], "{listed}");
 
-    // The add-items route: the same new id twice, then an accepted-but-unimplemented
-    // type referenced by its own batch (one warning, not two).
+    // Add-items: a new id twice, then an unimplemented type referenced by its own batch.
     for (batch, id, warnings) in [
         (json!([message("msg_b"), message("msg_b")]), "msg_b", 0),
         (
@@ -1436,11 +1391,8 @@ async fn a_reference_to_an_item_of_the_same_batch_and_a_repeated_id_store_the_it
     assert_eq!(ids_of(&listed), vec!["msg_b", "ws_c"], "{listed}");
 }
 
-/// A reference resolved before the writes can name an item a bounded
-/// store drops to make room for the batch's own new items. Every reference
-/// is read again after the writes: one that is gone fails the batch before
-/// anything is linked, on both routes, with the answer of a missing
-/// reference.
+/// A reference a bounded store drops to make room for the batch's new items fails the
+/// batch before any link, on both routes, with a missing reference's answer.
 #[tokio::test]
 async fn a_reference_the_batch_s_own_writes_evict_fails_the_batch_before_the_link() {
     for route in ["create", "add-items"] {
@@ -1468,8 +1420,8 @@ async fn a_reference_the_batch_s_own_writes_evict_fails_the_batch_before_the_lin
         let conversation = empty["id"].as_str().unwrap().to_string();
         let conversations_before = conversations.stored_record_count();
 
-        // The new item takes the store over its bound: one of the two
-        // stored items goes, and the batch references both.
+        // The new item takes the store over its bound: one stored item goes, and the batch
+        // references both.
         let batch = json!({"items": [
             {"id": "msg_new", "type": "message", "role": "user", "content": "new"},
             {"type": "item_reference", "id": "msg_one"},
@@ -1539,10 +1491,8 @@ async fn a_reference_the_batch_s_own_writes_evict_fails_the_batch_before_the_lin
     }
 }
 
-/// An item adopted under its own id is not a reference: when the batch's
-/// writes evict the stored item, the request's own content is written
-/// under that id (the answer the write-as-you-go order gave), on both
-/// routes; a bare id that is gone answers as a missing item.
+/// When the batch's writes evict an adopted item, the request's own content is written
+/// under that id on both routes; a gone bare id answers as a missing item.
 #[tokio::test]
 async fn an_adopted_id_the_batch_s_own_writes_evict_takes_the_request_s_content() {
     let two_items = MemoryConfig {
@@ -1643,10 +1593,8 @@ async fn an_adopted_id_the_batch_s_own_writes_evict_takes_the_request_s_content(
         "{body}"
     );
 }
-/// An adopted id the batch's writes evict is written once with the
-/// request's own content, and every entry of the answer that names it (the
-/// adoption, a reference to it, a repeat of it) lists the item as the
-/// listing does, on both routes.
+/// An evicted adopted id is written once with the request's content, and every answer
+/// entry naming it lists the item as the listing does, on both routes.
 #[tokio::test]
 async fn a_recreated_adopted_id_lists_the_same_in_every_entry_of_the_answer() {
     let two_items = MemoryConfig {
@@ -1734,12 +1682,8 @@ async fn a_recreated_adopted_id_lists_the_same_in_every_entry_of_the_answer() {
     }
 }
 
-/// The post-write re-check applies the prepare step's visibility rule: when
-/// the batch's own writes evicted an adopted or referenced item and another
-/// caller's write took the id before the re-check, the item now under the id
-/// is refused as the prepare step refuses it (an adoption's 400, a
-/// reference's 404) and nothing of the batch is linked; the other caller's
-/// item is untouched.
+/// An id another caller took after the batch's writes evicted its item is refused at the
+/// re-check (adoption 400, reference 404), with nothing linked and their item untouched.
 #[tokio::test]
 async fn an_id_another_caller_took_before_the_re_check_is_refused_before_the_link() {
     for (case, entry, status) in [
@@ -1834,9 +1778,8 @@ async fn an_id_another_caller_took_before_the_re_check_is_refused_before_the_lin
     }
 }
 
-/// A conversation serves a row only to an owner the row's own rule
-/// allows: a link to another tenant's row is not listed, and its read
-/// answers what the read of an id the conversation does not hold answers.
+/// A link to another tenant's row is not listed, and reading it answers as an id the
+/// conversation does not hold.
 #[tokio::test]
 async fn a_linked_row_of_another_tenant_is_neither_listed_nor_read() {
     use crate::middleware::test_support::text_of;
@@ -1875,9 +1818,8 @@ async fn a_linked_row_of_another_tenant_is_neither_listed_nor_read() {
     );
 }
 
-/// A page is filled from the rows the caller may read: the list reads
-/// past a row the item's rule refuses, and its paging fields name rows
-/// in `data`.
+/// A page is filled from rows the caller may read, and its paging fields name rows in
+/// `data`.
 #[tokio::test]
 async fn a_page_reads_past_a_row_the_caller_may_not_read() {
     let (conversations, items, _, item_of_a) = conversation_of_a().await;
