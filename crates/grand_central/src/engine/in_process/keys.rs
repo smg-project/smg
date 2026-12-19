@@ -67,6 +67,25 @@ pub(super) fn decide(
     engine.decide_keyed_among(facts, &rows, cx, records.regular(), first_alone)
 }
 
+/// Try only the indexed sticky-pin path over `records` without walking a ring.
+#[inline]
+pub(super) fn decide_pin(
+    engine: &Engine,
+    records: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Option<Decision> {
+    facts.now_micros = live.now_micros();
+    let rows = ListRows {
+        records,
+        workers,
+        live,
+    };
+    engine.decide_pin_among(facts, &rows, cx)
+}
+
 #[cfg(test)]
 #[path = "../../../tests/unit/engine/in_process/keys/tests.rs"]
 mod tests;

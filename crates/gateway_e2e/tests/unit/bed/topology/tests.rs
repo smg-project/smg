@@ -143,3 +143,26 @@ fn a_program_whose_name_is_no_log_name_of_its_own_gets_no_place() {
         }
     }
 }
+
+#[test]
+fn a_pair_topology_gives_each_prefill_a_bootstrap_port_and_each_decode_none() {
+    let cell = stating(
+        "workers: [{ name: p1, role: prefill }, { name: d1, role: decode }, { name: p2, role: prefill, joins: later }]",
+    );
+    // 1 gateway (2) + 2 prefills (2*3) + 1 decode (2) = 10 ports.
+    assert_eq!(Topology::ports(&cell), 10);
+    let numbers: Vec<u16> = (7000..7010).collect();
+    let topology = Topology::of(&cell, &numbers).unwrap();
+    assert_eq!(topology.workers.len(), 2);
+    assert_eq!(topology.workers[0].ports, (7002, 7003));
+    assert_eq!(topology.workers[0].bootstrap_port, Some(7004));
+    assert_eq!(topology.workers[1].ports, (7005, 7006));
+    assert_eq!(topology.workers[1].bootstrap_port, None);
+    assert_eq!(topology.later.len(), 1);
+    assert_eq!(topology.later[0].ports, (7007, 7008));
+    assert_eq!(topology.later[0].bootstrap_port, Some(7009));
+    assert_eq!(
+        Topology::of(&cell, &numbers[..9]).unwrap_err().to_string(),
+        "too few free ports"
+    );
+}

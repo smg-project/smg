@@ -19,7 +19,7 @@
 use image::DynamicImage;
 use serde_json::Value;
 
-use super::moonvit::{self, MoonVitParams};
+use super::moonvit::{self, MoonVitF32Road, MoonVitParams};
 use crate::{
     encoder_inputs::EncoderDtype,
     vision::{
@@ -63,6 +63,7 @@ fn default_transparent_bg() -> TransparentBg {
 pub struct KimiK3Processor {
     params: MoonVitParams,
     transparent_bg: Option<TransparentBg>,
+    f32_road: MoonVitF32Road,
 }
 
 impl Default for KimiK3Processor {
@@ -83,6 +84,7 @@ impl KimiK3Processor {
                 std: KIMI_K3_STD,
             },
             transparent_bg: Some(default_transparent_bg()),
+            f32_road: MoonVitF32Road::default(),
         }
     }
 
@@ -91,6 +93,7 @@ impl KimiK3Processor {
         Self {
             params: base.params.resolved(config),
             transparent_bg: base.resolved_transparent_bg(config),
+            f32_road: MoonVitF32Road::default(),
         }
     }
 
@@ -151,7 +154,13 @@ impl VisionPreProcessor for KimiK3Processor {
         images: &[&DynamicImage],
         dtype: EncoderDtype,
     ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
-        moonvit::preprocess_wire(self.params, images, self.transparent_bg, dtype)
+        moonvit::preprocess_wire(
+            self.params,
+            images,
+            self.transparent_bg,
+            dtype,
+            &self.f32_road,
+        )
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {

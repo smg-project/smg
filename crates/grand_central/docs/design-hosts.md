@@ -731,7 +731,7 @@ In it the engine's answer is of another kind than the gateway's own selection's:
   Under a document that names none, a request pays one test and reads no header for a target.
 
 Where no worker of the list can be sent to, there is none to count.
-Classic answers such a request by its default for workers that are all vetoed, as it answers any request, and lifts no veto for its routing value (`overload_fallback` in `placement.rs`; `routes_by_session_key` in `consistent_hashing.rs`).
+Classic answers such a request by its default for workers that are all vetoed, as it answers any request, and lifts no veto for its routing value (`veto_fallback` in `placement.rs`; `routes_by_session_key` in `consistent_hashing.rs`).
 The engine places it as a request that names no worker and carries no routing value, by the binding's rule for workers that are all vetoed.
 
 **[built]** A pair can name its worker too, a side at a time.
@@ -1115,7 +1115,7 @@ The design adds no second mechanism where one exists.
 |---|---|---|
 | a model's worker lists | the registry's published lists (`Generation`) | one field beside each list: the engine's value |
 | a worker's health, breaker, overload, in-flight count | the worker object, read in place | one bit at a pair's decode asked again: that the caller counts the request on that decode already (section 8.2) |
-| load reports | the load monitor's `LoadSnapshot` | the last report of a worker whose load call fails, kept beside the snapshot's entries, and the one read that gives it (decision 12) |
+| load reports | the load monitor's `LoadSnapshot` | the last report of a worker whose load call fails, kept in the worker's entry for scoring, and the one read that gives it (decision 12) |
 | which worker holds a prompt, by cache events | the kv-index crate's index, through two traits | the gateway's two readers of its index for those traits (section 9.2) |
 | which prefill pairs with which decode | the gateway's pair index (`PdPairIndex`) | the pair classes read from it, one file (section 9.2) |
 | which worker was sent a prompt | the host's own trees, of the kv-index crate's two tree types, under an index of the kind `tree`, and its placement map under the kind `hash` | one more question on the trait the host already answers for cache events, and one for the map |

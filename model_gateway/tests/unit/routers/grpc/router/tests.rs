@@ -1567,6 +1567,8 @@ async fn retry_override_survives_a_model_alias() {
     );
 }
 
+type OnGenerateHook = Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
 /// A gRPC engine on loopback that answers every generate call with
 /// `output_ids`: one chunk carrying them, then the complete frame. With
 /// `seen` it keeps the request it decoded; with `fail` it answers every call
@@ -1576,6 +1578,7 @@ struct ScriptedEngine {
     output_ids: Vec<u32>,
     seen: Option<Arc<std::sync::Mutex<Option<ts::GenerateRequest>>>>,
     fail: Option<tonic::Code>,
+    on_generate: Option<OnGenerateHook>,
 }
 
 type ScriptedStream<T> = std::pin::Pin<Box<dyn futures::Stream<Item = Result<T, Status>> + Send>>;
@@ -1591,6 +1594,11 @@ impl TokenSpeedScheduler for ScriptedEngine {
         request: TonicRequest<ts::GenerateRequest>,
     ) -> Result<TonicResponse<Self::GenerateStream>, Status> {
         use ts::generate_response::Response as GenResp;
+        if let Some(hook) = &self.on_generate {
+            if let Some(run) = hook.lock().expect("on_generate hook").take() {
+                run();
+            }
+        }
         if let Some(code) = self.fail {
             return Err(Status::new(code, "scripted engine"));
         }
@@ -1710,6 +1718,7 @@ async fn spawn_engine(output_ids: Vec<u32>) -> u16 {
         output_ids,
         seen: None,
         fail: None,
+        on_generate: None,
     }));
     serve_on_loopback(router).await.0.port()
 }
@@ -1728,6 +1737,7 @@ async fn spawn_recording_engine(
             output_ids: vec![11],
             seen: Some(seen),
             fail,
+            on_generate: None,
         })
         .max_decoding_message_size(64 << 20),
     );
@@ -2617,6 +2627,7 @@ async fn the_pair_is_asked_with_the_stops(
             output_ids: vec![MARKED_OUTPUT_ID],
             seen: Some(seen.clone()),
             fail: None,
+            on_generate: None,
         };
         let service = Server::builder().add_service(TokenSpeedSchedulerServer::new(engine));
         let port = serve_on_loopback(service).await.0.port();
@@ -3142,4 +3153,123 @@ async fn inference_pool_scope_enforced_on_count_tokens_and_max_tokens_zero() {
             "inference_pool_unsupported_mode"
         );
     }
+}
+
+#[tokio::test]
+async fn route_chat_and_responses_resolve_aliases_and_reject_unknown_or_removed_alias() {
+    const CANONICAL: &str = "canonical-model";
+    const ALIAS: &str = "served-alias";
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    register_tokenizer_for(&ctx, CANONICAL, CHAT_TEMPLATE, ("Hello", 100)).await;
+    let port = spawn_engine(vec![100]).await;
+    let url = format!("grpc://127.0.0.1:{port}");
+    register_worker(
+        &ctx,
+        &url,
+        WorkerType::Regular,
+        ModelCard::new(CANONICAL).with_alias(ALIAS),
+    );
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("router");
+    let headers = HeaderMap::new();
+
+    let (chat_status, _, chat_body) = chat(&router, ALIAS, &headers).await;
+    assert_eq!(chat_status, StatusCode::OK, "{chat_body}");
+    assert_eq!(chat_body["model"], CANONICAL, "{chat_body}");
+
+    let (resp_status, _, resp_text) = responses(&router, ALIAS, &headers, false).await;
+    assert_eq!(resp_status, StatusCode::OK, "{resp_text}");
+    let resp_body: serde_json::Value = serde_json::from_str(&resp_text).expect("json body");
+    assert_eq!(resp_body["model"], CANONICAL, "{resp_body}");
+
+    let (unknown_status, _, unknown_text) =
+        responses(&router, UNKNOWN_MODEL_ID, &headers, false).await;
+    assert_eq!(unknown_status, StatusCode::NOT_FOUND, "{unknown_text}");
+
+    let worker_id = ctx
+        .worker_registry
+        .get_id_by_url(&url)
+        .expect("worker registered");
+    assert!(ctx.worker_registry.remove(&worker_id).is_some());
+
+    let (gone_resp_status, _, gone_resp_text) = responses(&router, ALIAS, &headers, false).await;
+    assert_eq!(gone_resp_status, StatusCode::NOT_FOUND, "{gone_resp_text}");
+    let (gone_chat_status, _, gone_chat_body) = chat(&router, ALIAS, &headers).await;
+    assert_eq!(gone_chat_status, StatusCode::NOT_FOUND, "{gone_chat_body}");
+}
+
+#[tokio::test]
+async fn retry_reselection_refuses_repointed_alias_after_attempt_one_fails() {
+    const PROD: &str = "retry-prod";
+    const BACKUP: &str = "retry-backup";
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    register_tokenizer_for(&ctx, PROD, CHAT_TEMPLATE, ("Hello", 100)).await;
+    register_tokenizer_for(&ctx, BACKUP, CHAT_TEMPLATE, ("Backup", 101)).await;
+
+    let backup_seen = Arc::new(std::sync::Mutex::new(None));
+    let backup_port = spawn_recording_engine(Arc::clone(&backup_seen), None).await;
+    let backup_url = format!("grpc://127.0.0.1:{backup_port}");
+    let backup_worker = Arc::new(
+        BasicWorkerBuilder::new(&backup_url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(BACKUP).with_alias(PROD))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+
+    let prod_url_slot: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let prod_url_for_hook = Arc::clone(&prod_url_slot);
+    let registry_for_hook = Arc::clone(&ctx.worker_registry);
+    let backup_for_hook = Arc::clone(&backup_worker);
+    let prod_engine = ScriptedEngine {
+        output_ids: vec![100],
+        seen: None,
+        fail: Some(tonic::Code::Unavailable),
+        on_generate: Some(Arc::new(std::sync::Mutex::new(Some(Box::new(move || {
+            let prod_url = prod_url_for_hook
+                .lock()
+                .expect("prod url")
+                .clone()
+                .expect("prod url set");
+            let _ = registry_for_hook.remove_by_url(&prod_url);
+            registry_for_hook
+                .register(backup_for_hook)
+                .expect("register backup");
+        }))))),
+    };
+    let prod_service = Server::builder().add_service(TokenSpeedSchedulerServer::new(prod_engine));
+    let prod_port = serve_on_loopback(prod_service).await.0.port();
+    let prod_url = format!("grpc://127.0.0.1:{prod_port}");
+    *prod_url_slot.lock().expect("prod url") = Some(prod_url.clone());
+    register_worker(&ctx, &prod_url, WorkerType::Regular, ModelCard::new(PROD));
+    ctx.worker_registry.set_model_retry_config(
+        PROD,
+        RetryConfig {
+            max_retries: 2,
+            initial_backoff_ms: 1,
+            max_backoff_ms: 1,
+            ..RetryConfig::default()
+        },
+        true,
+    );
+
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("router");
+    let (status, _, body) = chat(&router, PROD, &HeaderMap::new()).await;
+    assert!(
+        backup_seen.lock().expect("backup seen").is_none(),
+        "retry re-selection must not route prod's token IDs to a repointed alias (status={status}, body={body})"
+    );
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(
+        ctx.worker_registry.get_id_by_url(&prod_url).is_none()
+            && ctx.worker_registry.contains_canonical_model(BACKUP),
+        "attempt 1 must reach prod, whose generate hook swaps the registry"
+    );
 }
