@@ -132,14 +132,8 @@ fn by_the_pass(decision: &Decision) -> Option<u32> {
     decision.pick()?.trace.survivors.get()
 }
 
-/// Every preset, with its filters and with none, over a pool of `rows`
-/// rows, for a request with no key: no target stands outside the
-/// places, and the presets that place a request by its pool alone place
-/// every one. A preset with its filters folds them into one test of a row,
-/// asked in one pass (`keep_folded`) behind its lead (`leads`): the lead
-/// sends a request held to places to the staged pass, whose opening asks
-/// that test of the rows at them (`keep_held`), and whose stages decide
-/// where it keeps none.
+/// Every preset, with its filters and with none, over `rows` rows and a keyless request: no
+/// target stands outside the places, and a preset that places by its pool alone places every one.
 fn no_preset_hands_a_target_outside_the_places(rows: u32) {
     let places = [2, 5];
     let by_pool = [
@@ -182,9 +176,9 @@ fn no_preset_hands_a_target_outside_the_places_over_the_draws_floor() {
     no_preset_hands_a_target_outside_the_places(4 * DRAW_FROM as u32);
 }
 
-/// The filter half: a profile of no filter over a pool under the draw's
-/// floor is the whole pass's, and its set opens with the places. Each of
-/// them takes requests, and a place past the pool's end names no row.
+/// The filter half: a profile of no filter over a pool under the draw's floor is the whole pass's,
+/// its set opens with the places, each taking requests, and a place past the pool's end names no
+/// row.
 #[test]
 fn the_filter_half_opens_with_the_places_under_a_profile_of_no_filter() {
     let profile = Profile {
@@ -260,10 +254,9 @@ fn a_pool_over_its_thresholds_is_steered_among_the_places() {
     }
 }
 
-/// The draw steps aside: a profile that draws first, with no filter, over
-/// a pool above the draw's floor. Held to nothing the decision is the
-/// draw's, which counts no survivor. Held to places it is the whole
-/// pass's, and no target stands outside them.
+/// The draw steps aside: a draw-first profile with no filter over a pool above the draw's floor.
+/// Held to nothing the draw decides, no survivor counted; held to places the whole pass does,
+/// handing none outside.
 #[test]
 fn the_draw_steps_aside_for_a_request_held_to_places() {
     let places = [3, 40];
@@ -298,10 +291,8 @@ fn the_draw_steps_aside_for_a_request_held_to_places() {
     }
 }
 
-/// The draw over rows written when asked is handed no request held to
-/// places: its host asks no draw of one, writes its list whole and asks
-/// the whole decision, whose draw steps aside as above. A host that hands
-/// the written draw such a request stops a debug build.
+/// The draw over rows written when asked is handed no request held to places: its host asks the
+/// whole decision instead, whose draw steps aside. A host that hands it one stops a debug build.
 #[cfg(feature = "in-process")]
 #[cfg(debug_assertions)]
 #[test]
@@ -372,11 +363,9 @@ fn ranked(engines: u32, ranks: u32) -> (Vec<Candidate>, Vec<u32>, Vec<u32>) {
     (rows, listed, ends)
 }
 
-/// The draw over a pool's engines steps aside: `power_of_two`, whose
-/// picker's unit is the engine and whose scorer answers row by row, with
-/// no filter, over a pool that lists its engines. Held to nothing the
-/// decision is the draw's over engines. Held to places it is the staged
-/// pass's, and no target stands outside them.
+/// The draw over a pool's engines steps aside: `power_of_two` (engine-unit picker, row-wise
+/// scorer), no filter, a pool that lists its engines. Held to nothing the draw decides; held to
+/// places the staged pass does, handing none outside.
 #[test]
 fn the_draw_over_engines_steps_aside_for_a_request_held_to_places() {
     let engine = stock("power_of_two", true);
@@ -403,11 +392,9 @@ fn the_draw_over_engines_steps_aside_for_a_request_held_to_places() {
     }
 }
 
-/// A scorer's own walk steps aside: the ring alone under `best`, with no
-/// filter, over a pool that lists its engines, for a keyed request. Held
-/// to nothing the walk decides. Held to every place but its key's owner,
-/// the pass decides, and the request is handed the members the walk names
-/// behind the owner, in the walk's order.
+/// A scorer's own walk steps aside: the ring alone under `best`, no filter, a pool listing engines,
+/// a keyed request. Held to every place but its key's owner, it gets the walk's members behind the
+/// owner.
 #[test]
 fn a_scorers_own_walk_steps_aside_for_a_request_held_to_places() {
     let profile = bare(
@@ -449,9 +436,8 @@ fn a_scorers_own_walk_steps_aside_for_a_request_held_to_places() {
     }
 }
 
-/// A shadow is held to the places of its live decision. Both profiles list
-/// no filter, and the shadow's draws first: held to nothing its decision is
-/// the draw's. Held to places, neither is handed a row outside them.
+/// A shadow is held to the places of its live decision: neither lists a filter, the shadow draws
+/// first. Held to nothing its decision is the draw's; held to places neither gets an outside row.
 #[test]
 fn a_shadow_is_held_to_the_places_of_its_live_decision() {
     let profiles = vec![
@@ -510,10 +496,9 @@ impl PoolRows for Listed<'_> {
     }
 }
 
-/// Under the stock ring, with its filters and with none, a keyed request
-/// held to every place but its key's owner is handed the members the ring
-/// names behind the owner, in the ring's order: as many targets as a
-/// request held to nothing, and never the owner.
+/// Under the stock ring, with its filters and with none, a keyed request held to every place but
+/// its key's owner is handed the ring's members behind the owner, in ring order: as many targets as
+/// one held to nothing, never the owner.
 #[test]
 fn a_keyed_request_held_to_places_is_handed_the_rings_next_members() {
     for bare in [false, true] {
@@ -541,10 +526,9 @@ fn a_keyed_request_held_to_places_is_handed_the_rings_next_members() {
     }
 }
 
-/// A profile that reads who holds the prompt, over a pool above the draw's
-/// floor, for a request whose record names a holder outside its places.
-/// Held to nothing, the holder leads. Held to places, the draw that joins
-/// the named rows steps aside and the holder is not handed.
+/// A profile that reads who holds the prompt, over a pool above the draw's floor, for a record
+/// naming a holder outside the places: held to nothing the holder leads; held to places the draw
+/// steps aside and no holder is handed.
 #[test]
 fn a_holder_named_outside_the_places_is_not_handed() {
     let engine = stock("cache_aware", false);
@@ -590,15 +574,9 @@ fn a_holder_named_outside_the_places_is_not_handed() {
     }
 }
 
-/// A pin outside the places stands, and the worker picked is claimed
-/// beside it. The keyed decision answers nothing for a request held to
-/// places, to one or to none too, and reads no row. Where the places
-/// leave out the pin's worker,
-/// the rule's recovery places the request among them and claims the worker
-/// picked as the key's other pin: behind the standing pin under
-/// `original`, ahead of it under `latest`. Where the places keep the pin
-/// that leads, the whole decision follows it. A request of the key held to
-/// nothing follows that pin by one row's read.
+/// A pin outside the places stands and the worker picked is claimed beside it; the keyed decision
+/// answers nothing for a request held to places and reads no row. The rule's recovery places it
+/// among them, behind the standing pin under `original` and ahead under `latest`.
 #[test]
 fn a_pin_outside_the_places_stands_and_the_worker_picked_is_claimed_beside_it() {
     for recovery in [Recovery::Original, Recovery::Latest] {
@@ -711,9 +689,8 @@ fn stand_place(rows: &[Candidate], id: WorkerId) -> u32 {
     row.expect("a row of the pool").position
 }
 
-/// A request held to the one place it already tried is handed that place
-/// again, not refused, as over a list of that worker alone: the filter of
-/// tried workers is soft, and steps aside where it would leave nobody.
+/// A request held to the one place it already tried is handed that place again, not refused: the
+/// filter of tried workers is soft and steps aside where it would leave nobody.
 #[test]
 fn a_request_held_to_the_one_place_it_tried_is_handed_it_again() {
     let rows = pool(8);
