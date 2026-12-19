@@ -24,6 +24,7 @@ mod axes;
 mod bound;
 mod expectations;
 mod membership;
+mod mutants;
 mod spec_change;
 mod spec_yaml;
 mod step;
@@ -49,6 +50,7 @@ pub use self::{
     expectations::{
         Answers, EndOrder, Entry, Expectation, HeaderRule, LooseHeader, StreamRead, WorkerCounts,
     },
+    mutants::Mutant,
     spec_change::SpecChange,
     step::{
         AtOnce, Cancel, Condition, Ending, Health, Kill, KillAtLease, LoadRate, LoadRead, LoadStep,
@@ -157,6 +159,9 @@ pub struct Cell {
     pub script: Vec<Step>,
     /// The expected answers.
     pub expect: Vec<Entry>,
+    /// Deliberate breaks under which the cell must fail.
+    #[serde(default, deserialize_with = "key_written")]
+    pub mutants: Written<Vec<Mutant>>,
 }
 
 /// The gateway of a cell that names none.
@@ -444,6 +449,14 @@ impl Cell {
         self.controller.is_some()
     }
 
+    /// The deliberate breaks the cell names.
+    pub fn mutants(&self) -> &[Mutant] {
+        self.mutants
+            .as_ref()
+            .and_then(Option::as_deref)
+            .unwrap_or(&[])
+    }
+
     /// The replica that leads at the start: the first the cell names.
     pub(crate) fn leader(&self) -> Option<&str> {
         let controller = self.controller.as_ref()?.as_ref()?;
@@ -508,6 +521,7 @@ impl Cell {
             self.gateways != Some(None),
             "`gateways` is null: name the gateways, or leave the key out"
         );
+        mutants::check(self.mutants.as_ref().map(Option::as_deref))?;
         ensure!(
             self.not_under != Some(None),
             "`not_under` is null: name neighbouring specs, or leave the key out"
@@ -599,11 +613,16 @@ impl Cell {
                 );
             }
         }
+        // The gateway's own words of an encode worker, a role no cell runs yet.
+        if let Some(word) = first_named(&self.gateway.args, ["--epd-disaggregation", "--encode"]) {
+            return Err(not_supported_yet(&format!("`gateway.args` `{word}`")));
+        }
         ensure!(!self.workers.is_empty(), "`workers` names no worker");
         let mut workers = BTreeSet::new();
         for worker in &self.workers {
             worker.check(&mut workers, self.harness_flags())?;
         }
+        worker::check_roles(&self.workers, controller.is_some())?;
         self.programs()?;
         let gateways = self.gateway_names();
         let leader = self.leader();
@@ -652,6 +671,11 @@ impl Cell {
                         ensure!(named, "{}: no gateway is named `{via}`", at());
                     }
                     send.check(&known, &filled).with_context(at)?;
+                    // A pair worker asks a rendezvous of every request: the harness writes none.
+                    if send.to.is_some() && self.workers.iter().any(Worker::is_pair_side) {
+                        return Err(not_supported_yet("a send `to` a prefill or decode worker"))
+                            .with_context(at);
+                    }
                     let name = send.name.as_str();
                     let counts = send.to.is_some() || (send.open && !send.held);
                     if let Some(held) = held_at.filter(|_| counts) {
@@ -736,6 +760,10 @@ impl Cell {
                 Step::Spec(spec) => {
                     if gateways.len() > 1 {
                         return Err(not_supported_yet("`spec` with more than one gateway"))
+                            .with_context(at);
+                    }
+                    if self.mutants.is_some() {
+                        return Err(not_supported_yet("`mutants` with a `spec` step"))
                             .with_context(at);
                     }
                     spec.check().with_context(at)?;
@@ -824,12 +852,20 @@ impl Cell {
                          for `in_turn`",
                         at()
                     );
+                    let answer_workers = if self.workers.iter().any(Worker::is_pair_side) {
+                        self.workers
+                            .iter()
+                            .filter(|worker| worker.role() == Role::Decode)
+                            .count()
+                    } else {
+                        self.workers.len()
+                    };
                     ensure!(
                         answers.in_turn != Some(Some(false))
                             || (send.count >= 3
                                 && send.to.is_none()
                                 && !answers.one_worker
-                                && self.workers.len() >= 2),
+                                && answer_workers >= 2),
                         "{}: no order of the answers of `{of}` breaks the turns",
                         at()
                     );

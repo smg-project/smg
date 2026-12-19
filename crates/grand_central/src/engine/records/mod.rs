@@ -70,14 +70,14 @@ use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
     view::{
-        Candidate, Engines, FixedFacts, Health, LoadRow, OverloadRegime, PoolFacts, Role,
-        WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
+        Candidate, DecodeKv, Engines, FixedFacts, Health, LoadRow, OverloadRegime, Phase,
+        PoolFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
 use crate::{
     document::spec::AppliedSpec,
     load::{load_report::sampled_row, signal_values, ReportSignals, SignalCells, SignalColumn},
-    policies::round_robin::RoundRobin,
+    policies::{least_load::reserve_decode_waits, round_robin::RoundRobin},
 };
 
 /// A worker's id in the engine's own state (a load stage's credit of
@@ -260,6 +260,20 @@ thread_local! {
 }
 
 impl<'a> Live<'a> {
+    /// Lend the worker column for the decode side of a PD placement.
+    pub(crate) fn decode_kv(&self, engine: &Engine, rows: usize) -> Option<DecodeKv<'a>> {
+        if !engine.needs_for_phase(Phase::Decode).loads {
+            return None;
+        }
+        reserve_decode_waits(rows);
+        let loads = self.loads?;
+        let pages = loads.decode_pages();
+        (!pages.is_empty()).then(|| DecodeKv {
+            pages,
+            covered: loads.all_decodes_measured(),
+        })
+    }
+
     /// These reads with each row's overload bit taken from `verdicts` for
     /// the workers of `role` they judge.
     #[must_use]
@@ -490,8 +504,8 @@ impl<'a> Live<'a> {
     /// record read from its worker's state is [`Self::write_counted`]'s.
     /// Out of line, so a caller's frame holds only what its own rows need.
     #[inline(never)]
-    fn write<const REST: bool>(&self, worker: &dyn Worker, row: &mut Candidate) -> bool {
-        self.object_as::<REST>(None, worker, row);
+    fn write<const REST: bool>(&self, worker: &Arc<dyn Worker>, row: &mut Candidate) -> bool {
+        self.object_as::<REST>(None, worker.as_ref(), row);
         self.report_and_age(worker, row)
     }
 
@@ -502,10 +516,10 @@ impl<'a> Live<'a> {
     fn write_counted(
         &self,
         state: &WorkerRuntime,
-        worker: &dyn Worker,
+        worker: &Arc<dyn Worker>,
         row: &mut Candidate,
     ) -> bool {
-        self.object_as::<false>(Some(state), worker, row);
+        self.object_as::<false>(Some(state), worker.as_ref(), row);
         self.report_and_age(worker, row)
     }
 
@@ -516,7 +530,7 @@ impl<'a> Live<'a> {
     /// snapshot only until one decision converts its list's reports, and
     /// the question cost two or three instructions a record.
     #[inline(always)]
-    fn report_and_age(&self, worker: &dyn Worker, row: &mut Candidate) -> bool {
+    fn report_and_age(&self, worker: &Arc<dyn Worker>, row: &mut Candidate) -> bool {
         let reported = self
             .loads
             .is_some_and(|loads| report_into(worker, loads, self.clock, row));
@@ -704,16 +718,25 @@ pub(crate) fn object_stated(worker: &dyn Worker) -> (Health, u32) {
 
 /// Writes `worker`'s report into `row` and returns whether it found one.
 /// One lookup takes the current report or the last one kept after a failed
-/// fetch ([`LoadSnapshot::report_or_kept`]). The decision sets its age
-/// ([`Live::age`]).
+/// fetch ([`LoadSnapshot::report_or_kept_for_worker`]). A decode worker's row
+/// takes it from [`LoadSnapshot::decode_report`], with the row's decode
+/// position. The decision sets its age ([`Live::age`]).
 #[inline]
 fn report_into(
-    worker: &dyn Worker,
+    worker: &Arc<dyn Worker>,
     loads: &LoadSnapshot,
     clock: &DecisionClock,
     row: &mut Candidate,
 ) -> bool {
-    let Some((report, sampled_at)) = loads.report_or_kept(worker.url()) else {
+    let (report, sampled_at) = if row.role == Role::Decode {
+        let Some((report, at, slot)) = loads.decode_report(worker.as_ref()) else {
+            return false;
+        };
+        row.decode_slot = slot;
+        (report, at)
+    } else if let Some(report) = loads.report_or_kept_for_worker(worker) {
+        report
+    } else {
         return false;
     };
     let (load, sampled_at_micros) = stated_report(report, sampled_at, row.role, clock);
@@ -1318,6 +1341,11 @@ impl PoolRecords {
         self.places.of_id(id)
     }
 
+    /// Prebuilt id-to-row index for this list, or `None` where two rows carry one id.
+    pub(crate) fn places_by_id(&self) -> Option<&FxHashMap<WorkerId, u32>> {
+        self.places.by_id()
+    }
+
     /// The row of a held worker in this list: `position` while that slot carries `id`,
     /// else the first row carrying `id`, in O(1) via the list's id map. Returns `None`
     /// only when no row of the list carries `id`.
@@ -1633,6 +1661,12 @@ impl PoolRecords {
         self.conversions.load(Ordering::Relaxed)
     }
 
+    /// Hold the conversion claim while another decision writes the pool.
+    #[cfg(all(test, feature = "in-process"))]
+    pub(crate) fn hold_conversion(&self) -> impl Drop + '_ {
+        self.converting.lock()
+    }
+
     /// The pool's facts beside its records: `reported` is whether every
     /// record written carries a report. They lend the list's own word where
     /// `live` holds it ([`Live::turning`]), written here, where the facts
@@ -1649,6 +1683,7 @@ impl PoolRecords {
             reported,
             engines: Engines::new(self.number, &self.engine_rows, &self.engine_ends),
             word: live.word,
+            places: self.places.by_id(),
         }
     }
 
@@ -1841,8 +1876,8 @@ impl PoolRecords {
                                 .and_then(|states| states.get(fixed.position as usize))
                                 .map(|state| state.as_ref());
                             all &= match state {
-                                Some(state) => live.write_counted(state, worker.as_ref(), &mut row),
-                                None => live.write::<REST>(worker.as_ref(), &mut row),
+                                Some(state) => live.write_counted(state, worker, &mut row),
+                                None => live.write::<REST>(worker, &mut row),
                             };
                             row
                         }));
@@ -2124,7 +2159,7 @@ impl PoolRecords {
             .zip(workers)
             .map(|(fixed, worker)| {
                 let mut row = *fixed;
-                all &= report_into(worker.as_ref(), loads, live.clock, &mut row);
+                all &= report_into(worker, loads, live.clock, &mut row);
                 row
             })
             .collect();
@@ -2215,7 +2250,7 @@ impl PoolRecords {
     ) {
         cells.blank(self.fixed.len(), self.signals.len());
         for (fixed, worker) in self.fixed.iter().zip(workers) {
-            let Some((report, sampled_at)) = loads.report_or_kept(worker.url()) else {
+            let Some((report, sampled_at)) = loads.report_or_kept_for_worker(worker) else {
                 continue;
             };
             let ranks = || stated_ranks(&worker.metadata().spec);
@@ -2538,8 +2573,8 @@ impl<'a> Singly<'a> {
                 }
                 self.looked_up.set(self.looked_up.get() + 1);
                 match state {
-                    Some(state) => self.live.write_counted(state, worker.as_ref(), row),
-                    None => self.live.write::<REST>(worker.as_ref(), row),
+                    Some(state) => self.live.write_counted(state, worker, row),
+                    None => self.live.write::<REST>(worker, row),
                 };
             }
         }

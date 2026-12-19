@@ -28,10 +28,6 @@ use crate::{
 const NOT_EXECUTED_AT_TOOL_CALL_LIMIT: &str =
     "Not executed - the tool call limit of this request was reached";
 
-// ============================================================================
-// Standard I/O types for processor ↔ MCP layer communication
-// ============================================================================
-
 /// What processors extract from an LLM response (streaming or non-streaming).
 pub(crate) struct IterationResult {
     pub content_blocks: Vec<ContentBlock>,
@@ -40,15 +36,9 @@ pub(crate) struct IterationResult {
 }
 
 impl IterationResult {
-    /// Construct from a non-streaming `Message`, taking its content: the
-    /// loop that reads the result owns the blocks from here and moves them
-    /// on (into the next round's prior blocks, or back into the message
-    /// for the final response), so the message is left with none. A round
-    /// copied them twice before (into the result, then again into the
-    /// prior blocks); what is still copied is the conversion into the next
-    /// request's input blocks and the tool calls `extract_tool_calls` reads
-    /// out of the blocks (their id, name and input), which the executor
-    /// copies once more into its inputs.
+    /// Takes the message's content, leaving it empty: the caller owns the blocks from here.
+    /// Still copied: the conversion into the next request's input blocks, and the id, name and
+    /// input of the calls `extract_tool_calls` reads, which the executor copies once more.
     pub(crate) fn take_from(message: &mut Message) -> Self {
         let content_blocks = std::mem::take(&mut message.content);
         let tool_use_blocks = extract_tool_calls(&content_blocks);
@@ -74,10 +64,6 @@ pub(crate) enum ToolLoopAction {
     Error(String),
 }
 
-// ============================================================================
-// Tracked MCP tool call
-// ============================================================================
-
 /// Tracked MCP tool call for response reconstruction and SSE emission.
 pub(crate) struct McpToolCall {
     pub original_id: String,
@@ -88,10 +74,6 @@ pub(crate) struct McpToolCall {
     pub result_content: String,
     pub is_error: bool,
 }
-
-// ============================================================================
-// Standard process_iteration interface
-// ============================================================================
 
 /// Evaluate one iteration of the MCP tool loop.
 ///
@@ -148,10 +130,6 @@ pub(crate) async fn process_iteration(
     })
 }
 
-// ============================================================================
-// MCP connection and tool injection
-// ============================================================================
-
 pub(crate) fn extract_tool_calls(content: &[ContentBlock]) -> Vec<ToolUseBlock> {
     content
         .iter()
@@ -171,8 +149,7 @@ pub(crate) fn extract_tool_calls(content: &[ContentBlock]) -> Vec<ToolUseBlock> 
 
 /// Strip `mcp_servers` from request and inject MCP tools as regular tools.
 ///
-/// Tool filtering is already applied by `McpServerBinding.allowed_tools` during
-/// session creation — this function just converts and injects.
+/// Does not filter: `McpServerBinding.allowed_tools` is applied at session creation.
 /// Respects `defer_loading` settings from `McpToolset` entries.
 pub(crate) fn inject_mcp_tools_into_request(
     request: &mut CreateMessageRequest,
@@ -219,20 +196,14 @@ pub(crate) fn inject_mcp_tools_into_request(
     }
 }
 
-/// A replayed MCP exchange, the `mcp_tool_use` and `mcp_tool_result` blocks
-/// a client sends back from an earlier answer, as this loop sent it upstream
-/// the first time: the plain `tool_use` in the assistant turn and its
-/// `tool_result` in the user turn right after, under the ids the answer
-/// carries. The upstream runs no MCP of its own and reads the plain pair
-/// alone, and it refuses a result inside an assistant turn, as the gateway's
-/// own pairing rule does. A replayed assistant message is split at its
-/// results: the calls before them stay the assistant's, the results open a
-/// user turn, and a block of another kind after them opens the next assistant
-/// turn (the public API combines consecutive turns of one role). A call right
-/// after a result joins the turn's calls: a non-streamed answer writes
-/// parallel calls as sequential pairs, and the first pass sent them as one
-/// turn. A request without an MCP block is left as it came, without an
-/// allocation.
+/// Rewrites a replayed MCP exchange (`mcp_tool_use` / `mcp_tool_result` blocks a client sends
+/// back) into the plain `tool_use` / `tool_result` pair this loop sent upstream, under the
+/// answer's ids: the upstream runs no MCP and refuses a result inside an assistant turn.
+/// An assistant message is split at its results: the results open a user turn, and a block of
+/// another kind after them opens the next assistant turn (the public API combines consecutive
+/// turns of one role). A call right after a result joins the turn's calls: a non-streamed
+/// answer writes parallel calls as sequential pairs. A request without an MCP block is left
+/// as it came, without an allocation.
 fn plain_tool_pairs(messages: &mut Vec<InputMessage>) {
     if !messages.iter().any(carries_mcp_block) {
         return;
@@ -328,10 +299,6 @@ fn split_assistant_turn(blocks: Vec<InputContentBlock>, out: &mut Vec<InputMessa
     }
 }
 
-// ============================================================================
-// Tool execution
-// ============================================================================
-
 /// Execute MCP tool calls and return `(mcp_calls, assistant_blocks, tool_result_blocks)`.
 /// A call past the request's [`DEFAULT_MAX_ITERATIONS`] runs (`calls_run`
 /// counts them) is answered as not executed, an error result.
@@ -349,8 +316,7 @@ async fn execute_mcp_tool_calls(
     ),
     String,
 > {
-    // Built before any tool runs: an answer the next round cannot carry
-    // stops the loop with no tool's side effect.
+    // Built first: an answer the next round cannot carry stops the loop before any tool runs.
     let assistant_content_blocks = build_assistant_content_blocks(content)?;
 
     let mut mcp_calls = Vec::new();
@@ -419,18 +385,10 @@ async fn execute_mcp_tool_calls(
     Ok((mcp_calls, assistant_content_blocks, tool_result_blocks))
 }
 
-// ============================================================================
-// Response reconstruction
-// ============================================================================
-
 /// Replace tool_use blocks with mcp_tool_use/mcp_tool_result pairs in the response.
 ///
-/// Builds the final response by combining:
-/// 1. Prior iteration content blocks (e.g., server_tool_use, tool_search_tool_result, text)
-///    with their ToolUse blocks replaced by mcp_tool_use/mcp_tool_result pairs
-/// 2. MCP tool_use/tool_result pairs for the current iteration's tool calls
-/// 3. The final message's content blocks (e.g., the end_turn text) with matched
-///    ToolUse blocks skipped
+/// Order: prior iteration blocks (ToolUse replaced by its MCP pair), then MCP pairs for calls
+/// not covered by them, then the final message's blocks with covered ToolUse skipped.
 pub(crate) fn rebuild_response_with_mcp_blocks(
     mut message: Message,
     mcp_calls: &[McpToolCall],
@@ -443,7 +401,6 @@ pub(crate) fn rebuild_response_with_mcp_blocks(
 
     let mut new_content: Vec<ContentBlock> = Vec::new();
 
-    // First: emit prior iteration content, replacing ToolUse with MCP pairs
     for block in prior_content_blocks {
         match block {
             ContentBlock::ToolUse { id, .. } if call_lookup.contains_key(id.as_str()) => {
@@ -454,7 +411,6 @@ pub(crate) fn rebuild_response_with_mcp_blocks(
         }
     }
 
-    // Then: emit MCP pairs for any calls NOT already covered by prior blocks
     for call in mcp_calls {
         if !prior_content_blocks
             .iter()
@@ -464,8 +420,6 @@ pub(crate) fn rebuild_response_with_mcp_blocks(
         }
     }
 
-    // Finally: append the final message's content (e.g., end_turn text),
-    // skipping ToolUse blocks already covered by MCP pairs
     for block in std::mem::take(&mut message.content) {
         match &block {
             ContentBlock::ToolUse { id, .. } if call_lookup.contains_key(id.as_str()) => {
@@ -540,8 +494,7 @@ pub(crate) struct DeferConfig {
 
 /// Extract per-server defer loading configuration from `McpToolset` entries.
 ///
-/// Follows the same `default_config` / per-tool `configs` pattern as
-/// `collect_allowed_tools_per_server()`.
+/// Same `default_config` / per-tool `configs` pattern as `collect_allowed_tools_per_server()`.
 pub(crate) fn collect_defer_loading_per_server(
     tools: Option<&Vec<Tool>>,
 ) -> HashMap<String, DeferConfig> {
@@ -584,10 +537,6 @@ pub(crate) fn collect_defer_loading_per_server(
 
     result
 }
-
-// ============================================================================
-// Private helpers
-// ============================================================================
 
 /// Convert an MCP `ToolEntry` to an Anthropic `CustomTool`.
 fn convert_tool_entry_to_anthropic_tool(entry: &ToolEntry, defer_loading: bool) -> CustomTool {
@@ -635,12 +584,11 @@ fn convert_tool_entry_to_anthropic_tool(entry: &ToolEntry, defer_loading: bool) 
     }
 }
 
-/// The answer's blocks as the assistant turn of the next round's request: each
-/// block in its input form. A block of a kind this build does not read goes
-/// back in the input form the request reads it into, so a field the crate does
-/// not model is dropped; one the request cannot carry is the error, naming its
-/// type, so the loop stops before it runs a tool rather than send the upstream
-/// an incomplete history.
+/// The answer's blocks as the assistant turn of the next round's request, each in input form.
+/// A block of a kind this build does not read goes back in the input form the request reads it
+/// into, so a field the crate does not model is dropped; one the request cannot carry is the
+/// error, naming its type, so the loop stops before it runs a tool rather than send the
+/// upstream an incomplete history.
 fn build_assistant_content_blocks(
     content: &[ContentBlock],
 ) -> Result<Vec<InputContentBlock>, String> {

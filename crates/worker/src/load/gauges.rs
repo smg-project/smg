@@ -8,7 +8,7 @@ use crate::{
     identity::basic::Worker,
     metrics::{
         intern_model_label, series,
-        writers::{engine_pd_mask, intern_string, registered_engine_role, Metrics},
+        writers::{engine_pd_mask, intern_string, rank_pd_mask, registered_engine_role, Metrics},
     },
     registry::{worker_model_ids, Generation, WorkerRegistry},
     worker::WorkerLoadResponse,
@@ -77,12 +77,17 @@ impl EngineGauges {
         load: &WorkerLoadResponse,
     ) {
         let role = registered_engine_role(*worker.worker_type());
+        let aggregated = (!load.ranks_are_dp_ranks()).then(|| load.rank_load_metrics());
+        let record = |model: &str| match &aggregated {
+            Some(ranks) => Metrics::record_engine_rank_metrics(worker.as_ref(), model, role, ranks),
+            None => Metrics::record_engine_load(worker.as_ref(), model, role, load),
+        };
         let primary = worker.model_id();
         let single_label;
         let next_models: &[Arc<str>] = if worker.any_model(&mut |card| card.id != primary) {
             self.models_scratch.clear();
             for model in worker_model_ids(worker) {
-                Metrics::record_engine_load(worker.as_ref(), &model, role, load);
+                record(&model);
                 let label = intern_model_label(&model);
                 if !contains_label(&self.models_scratch, &label) {
                     self.models_scratch.push(label);
@@ -90,7 +95,7 @@ impl EngineGauges {
             }
             &self.models_scratch
         } else {
-            Metrics::record_engine_load(worker.as_ref(), primary, role, load);
+            record(primary);
             single_label = intern_model_label(primary);
             std::slice::from_ref(&single_label)
         };
@@ -124,20 +129,34 @@ impl EngineGauges {
 
         entry.generation += 1;
         let next_gen = entry.generation;
-        for row in load.current_ranks() {
-            let (seen, cap) = entry.ranks.entry(row.dp_rank).or_insert((0, 0));
+        let mut mark = |dp_rank: i32, has_capacity: bool| {
+            let (seen, cap) = entry.ranks.entry(dp_rank).or_insert((0, 0));
             *seen = next_gen;
-            if row.max_total_num_tokens > 0 {
+            if has_capacity {
                 *cap = next_gen;
             }
-            if let Some(pd_role) = row.disagg_mode.as_deref() {
-                let mask = engine_pd_mask(row);
-                if mask != 0 {
-                    entry
-                        .pd
-                        .entry((row.dp_rank, intern_string(pd_role)))
-                        .or_insert((0, 0))
-                        .1 |= mask;
+        };
+        let mut mark_pd = |dp_rank: i32, pd_role: &str, mask: u8| {
+            if mask != 0 {
+                entry
+                    .pd
+                    .entry((dp_rank, intern_string(pd_role)))
+                    .or_insert((0, 0))
+                    .1 |= mask;
+            }
+        };
+        if let Some(ranks) = &aggregated {
+            for (&dp_rank, agg) in ranks {
+                mark(dp_rank, agg.kv_capacity_tokens.is_some());
+                for pd in &agg.pd {
+                    mark_pd(dp_rank, pd.role, rank_pd_mask(pd));
+                }
+            }
+        } else {
+            for row in load.current_ranks() {
+                mark(row.dp_rank, row.max_total_num_tokens > 0);
+                if let Some(pd_role) = row.disagg_mode.as_deref() {
+                    mark_pd(row.dp_rank, pd_role, engine_pd_mask(row));
                 }
             }
         }

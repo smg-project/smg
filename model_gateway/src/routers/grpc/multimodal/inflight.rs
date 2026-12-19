@@ -42,11 +42,8 @@ pub(crate) struct MultimodalInflight {
 
 impl MultimodalInflight {
     pub(crate) fn new(budget_bytes: usize) -> Self {
-        // Rounded down, so a budget that is not a whole number of units is
-        // enforced at the nearest value below it rather than above. A budget
-        // under one unit therefore admits nothing, which is the honest
-        // reading of asking for less than the smallest amount that can be
-        // handed out.
+        // Rounded down, so a budget that is not a whole number of units is enforced at the
+        // nearest value below it rather than above. A budget under one unit admits nothing.
         let units = (budget_bytes / UNIT_BYTES).min(Semaphore::MAX_PERMITS);
         Self {
             budget_bytes: units * UNIT_BYTES,
@@ -76,10 +73,9 @@ impl MultimodalInflight {
         let Ok(permit_units) = u32::try_from(units) else {
             return Err(InflightRefusal::TooLarge);
         };
-        // A request keeps its media while it queues, so the queue weighs as
-        // much as the budget does. Turning arrivals away past one budget's
-        // worth of queue keeps what the gateway holds bounded, instead of
-        // letting it grow with however many callers happen to be waiting.
+        // A request keeps its media while it queues, so the queue weighs as much as the budget
+        // does. Turning arrivals away past one budget's worth of queue keeps what the gateway
+        // holds bounded however many callers wait.
         let queued = Waiting::enter(&self.waiting, units);
         if queued.total() > self.units {
             return Err(InflightRefusal::Busy);

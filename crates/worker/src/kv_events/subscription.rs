@@ -7,15 +7,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+use arc_swap::ArcSwap;
 use futures::FutureExt as _;
 use tokio::{
     sync::{oneshot, Semaphore},
     task::coop::cooperative,
 };
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use super::{
     port::{BatchFacts, BatchOutcome, KvEventSink, ResyncReason, SnapshotChunk},
+    roster::EngineRoster,
     stats::{kv_stream_error_slot, KvBatchDisposition, KvGapOutcome, KV_STREAM_ERRORS},
 };
 use crate::{
@@ -65,6 +67,11 @@ pub trait PushedLoadSink: Send + Sync {
         record: &EngineLoad,
         received_at: Instant,
     );
+
+    /// Clear prior width attestations when `worker`'s load stream connects
+    /// ([`WorkerMonitor::reset_pushed_verification`]). A sink that forwards
+    /// records to a monitor forwards this too; one that drops them does nothing.
+    fn stream_connected(&self, worker: &Arc<dyn Worker>);
 }
 
 impl<G: Generation> PushedLoadSink for WorkerMonitor<G> {
@@ -76,6 +83,10 @@ impl<G: Generation> PushedLoadSink for WorkerMonitor<G> {
         received_at: Instant,
     ) {
         self.apply_pushed_load(worker, dp_rank, record, received_at);
+    }
+
+    fn stream_connected(&self, worker: &Arc<dyn Worker>) {
+        self.reset_pushed_verification(worker);
     }
 }
 
@@ -172,6 +183,8 @@ enum Round {
     Shutdown,
     /// The backend serves no KV events: end the task and say so.
     Unsupported,
+    /// The backend's KV relay failed: fall back to loads until reconnect.
+    RelayFailed,
 }
 
 /// How a subscribe call under its deadline came out.
@@ -199,12 +212,12 @@ enum Drained {
 /// The reconnect backoff: the delay the next wait sleeps, doubled after each
 /// wait up to the cap, and back at the initial delay once a stream delivered
 /// a batch or the worker asked for a fresh start.
-struct Backoff {
+pub(super) struct Backoff {
     delay_ms: u64,
 }
 
 impl Backoff {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             delay_ms: INITIAL_RECONNECT_DELAY_MS,
         }
@@ -264,11 +277,13 @@ impl<S: KvEventSink> Role<'_, S> {
     }
 }
 
-/// What one worker's subscription task holds for its whole life, borrowed by
-/// every round: the worker, what its stream feeds and its contact source.
+/// What one engine's subscription task holds for its whole life, borrowed by
+/// every round: the carrier worker, its member roster, what its stream feeds
+/// and its contact source.
 struct WorkerSubscription<'a, S: KvEventSink> {
     worker: &'a Arc<dyn Worker>,
     worker_url: &'a str,
+    roster: Arc<ArcSwap<EngineRoster>>,
     role: Role<'a, S>,
     model_id: &'a str,
     load_sink: Option<&'a Weak<dyn PushedLoadSink>>,
@@ -378,18 +393,25 @@ impl Rounds {
     /// With a `feed` (an events subscription: the sink and its id for the
     /// worker) it says to the sink what the stream brings and, on exit, that
     /// the worker left; without one it streams the worker's load records
-    /// alone. Exits when `shutdown_rx` fires or the backend returns
-    /// `Unimplemented`. A panic inside a round is an exit too: the sink
-    /// hears that the worker left, then the panic goes on to the task that
-    /// runs the loop. This is the one place that ends the task.
+    /// alone. Returns `true` when a failed-relay fallback disconnected and the
+    /// caller should reopen events. A panic inside a round is an exit too: the
+    /// sink hears that the worker left, then the panic goes on to the task that
+    /// runs the loop.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "subscription loop takes carrier, roster, feed, shutdown, load sink, and backoff"
+    )]
     pub(super) async fn subscription_loop<S>(
         worker: Arc<dyn Worker>,
         worker_url: String,
+        roster: Arc<ArcSwap<EngineRoster>>,
         feed: Option<KvEventFeed<S>>,
         model_id: String,
-        mut shutdown_rx: oneshot::Receiver<()>,
+        shutdown_rx: &mut oneshot::Receiver<()>,
         load_sink: Option<Weak<dyn PushedLoadSink>>,
-    ) where
+        backoff: &mut Backoff,
+    ) -> bool
+    where
         S: KvEventSink<Batch = KvEventBatch> + 'static,
     {
         let role = match &feed {
@@ -406,6 +428,7 @@ impl Rounds {
         let subscription = WorkerSubscription {
             worker: &worker,
             worker_url: &worker_url,
+            roster: Arc::clone(&roster),
             role,
             model_id: &model_id,
             load_sink: load_sink.as_ref(),
@@ -415,51 +438,154 @@ impl Rounds {
         // A panic inside a round is held until the sink has heard that the
         // worker left: its blocks do not stay in the sink behind a task that
         // feeds it no more.
-        let ended =
-            std::panic::AssertUnwindSafe(Self::rounds_to_end(&subscription, &mut shutdown_rx))
-                .catch_unwind()
-                .await;
+        let ended = std::panic::AssertUnwindSafe(Self::rounds_to_end(
+            &subscription,
+            shutdown_rx,
+            backoff,
+            true,
+        ))
+        .catch_unwind()
+        .await;
         let events = feed.is_some();
         if let Some((sink, id)) = feed {
             Self::remove_from_sink(sink, id, &worker_url).await;
         }
-        let unsupported = match ended {
-            Ok(unsupported) => unsupported,
+        let end = match ended {
+            Ok(end) => end,
             // On to the task that runs the loop, which reports it.
             Err(panic) => std::panic::resume_unwind(panic),
         };
-        // The gauge is the events subscription's: a loads-only one a backend
-        // refuses leaves the worker on the poll, which is the designed
-        // fallback.
-        if unsupported && events {
-            Metrics::set_kv_events_unavailable(&worker_url, true);
-            if let Some(state) = worker.runtime_state() {
-                state.set_kv_events_unavailable(true);
+        if !events {
+            return false;
+        }
+        let retry_loads = match end {
+            Round::Unsupported => true,
+            Round::RelayFailed => false,
+            _ => return false,
+        };
+        Self::set_unavailable(&worker, &worker_url, true);
+        if load_sink.is_some() {
+            let loads = WorkerSubscription::<S> {
+                worker: &worker,
+                worker_url: &worker_url,
+                roster,
+                role: Role::Loads,
+                model_id: &model_id,
+                load_sink: load_sink.as_ref(),
+                wake: wake.as_ref(),
+            };
+            if retry_loads {
+                backoff.reset();
             }
+            return matches!(
+                Self::rounds_to_end(&loads, shutdown_rx, backoff, retry_loads).await,
+                Round::Backoff
+            );
+        }
+        if !retry_loads && !sleep_or_shutdown(backoff.delay(), None, shutdown_rx).await {
+            drain_contact(wake.as_ref());
+            backoff.grow();
+            return true;
+        }
+        false
+    }
+
+    /// Sync the unavailable gauge and runtime flag for a worker's events stream.
+    fn set_unavailable(worker: &Arc<dyn Worker>, worker_url: &str, unavailable: bool) {
+        Metrics::set_kv_events_unavailable(worker_url, unavailable);
+        if let Some(state) = worker.runtime_state() {
+            state.set_kv_events_unavailable(unavailable);
         }
     }
 
-    /// Round after round until the task is to end: `true` when the backend
-    /// serves no KV events, `false` when the worker left. Each round
-    /// (`subscription_round`) gets the engine connection, subscribes under
-    /// the deadline and drains one stream, then says what comes next; this
-    /// is the one place that sleeps the reconnect backoff.
+    /// Map terminal subscribe or mid-stream statuses (`UNIMPLEMENTED`, and
+    /// `FAILED_PRECONDITION` on events) to their exit [`Round`]; `None` retries.
+    fn classify_terminal_error<S: KvEventSink>(
+        sub: &WorkerSubscription<'_, S>,
+        e: &tonic::Status,
+    ) -> Option<Round> {
+        match e.code() {
+            tonic::Code::Unimplemented => {
+                match sub.role {
+                    // One operator-facing warning carrying model and servicer reason.
+                    Role::Index { .. } => warn!(
+                        worker_url = %Endpoint::redacted_str(sub.worker_url),
+                        model_id = sub.model_id,
+                        reason = e.message(),
+                        "Backend does not implement SubscribeKvEvents, \
+                         disabling KV event subscription for this worker; \
+                         cache-aware routing sees nothing of this worker's \
+                         cache, and the model falls back to the approximate \
+                         prefix tree only when no worker of it publishes \
+                         events"
+                    ),
+                    Role::Loads => info!(
+                        worker_url = %Endpoint::redacted_str(sub.worker_url),
+                        "Backend does not implement SubscribeKvEvents, \
+                         disabling the load stream for this worker; its load \
+                         stays polled"
+                    ),
+                }
+                Some(Round::Unsupported)
+            }
+            tonic::Code::FailedPrecondition if matches!(sub.role, Role::Index { .. }) => {
+                let already_unavailable = sub
+                    .worker
+                    .runtime_state()
+                    .and_then(|state| state.kv_event_totals())
+                    .is_some_and(|totals| totals.unavailable);
+                if already_unavailable {
+                    debug!(
+                        worker_url = %Endpoint::redacted_str(sub.worker_url),
+                        model_id = sub.model_id,
+                        reason = e.message(),
+                        "KV event relay still failed after reopen"
+                    );
+                } else {
+                    warn!(
+                        worker_url = %Endpoint::redacted_str(sub.worker_url),
+                        model_id = sub.model_id,
+                        reason = e.message(),
+                        "KV event relay failed, falling back to loads-only stream until \
+                         reconnect; cache-aware routing sees nothing of this worker's \
+                         cache until KV events recover, and the model falls back to the \
+                         approximate prefix tree only when no worker of it publishes events"
+                    );
+                }
+                Some(Round::RelayFailed)
+            }
+            _ => None,
+        }
+    }
+
+    /// Run rounds until shutdown, terminal refusal (`Unsupported` or `RelayFailed`),
+    /// or—when `retry_backoff` is `false`—a single backoff wait, returning `Backoff`
+    /// so a failed-relay loads fallback hands back to reopen events.
     async fn rounds_to_end<S: KvEventSink<Batch = KvEventBatch>>(
         sub: &WorkerSubscription<'_, S>,
         shutdown_rx: &mut oneshot::Receiver<()>,
-    ) -> bool {
-        let mut backoff = Backoff::new();
+        backoff: &mut Backoff,
+        retry_backoff: bool,
+    ) -> Round {
         loop {
-            match Self::subscription_round(sub, &mut backoff, shutdown_rx).await {
+            if !matches!(
+                shutdown_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ) {
+                return Round::Shutdown;
+            }
+            match Self::subscription_round(sub, backoff, shutdown_rx).await {
                 Round::Again => {}
                 Round::Backoff => {
                     if sleep_or_shutdown(backoff.delay(), sub.wake, shutdown_rx).await {
-                        return false;
+                        return Round::Shutdown;
                     }
                     backoff.grow();
+                    if !retry_backoff {
+                        return Round::Backoff;
+                    }
                 }
-                Round::Shutdown => return false,
-                Round::Unsupported => return true,
+                end => return end,
             }
         }
     }
@@ -506,20 +632,23 @@ impl Rounds {
         };
 
         let start_seq = sub.role.resume_sequence();
-        // Enable the load transition timeline before opening a load-carrying
-        // stream so even the first pushed record (backdated by the one-way
-        // latency margin) reconciles against retained history.
+        // Enable the load transition timeline on every member before opening a
+        // load-carrying stream so even the first pushed record reconciles
+        // against retained history.
         if sub.load_sink.and_then(Weak::upgrade).is_some() {
-            sub.worker.enable_load_timeline();
+            for member in sub.roster.load().all() {
+                member.enable_load_timeline();
+            }
         }
         // The streams are the connection's own calls: one whose wire carries
         // none refuses them as unimplemented, and is read as an engine that
         // serves none.
+        let dp_rank = sub.roster.load().single_dp_rank();
         let subscribed = subscribe_with_deadline(
             backend_client.as_ref(),
             start_seq,
             sub.role.kind(),
-            sub.worker.dp_rank(),
+            dp_rank,
             sub.wake,
             shutdown_rx,
             SUBSCRIBE_DEADLINE,
@@ -538,44 +667,21 @@ impl Rounds {
                 // message would retry at the initial delay and clear an
                 // unreachable veto); both wait for a delivered batch or record.
                 if let Role::Index { sink, id } = sub.role {
+                    Self::set_unavailable(sub.worker, worker_url, false);
                     sink.reconnected(id);
+                }
+                if let Some(sink) = sub.load_sink.and_then(Weak::upgrade) {
+                    for member in sub.roster.load().all() {
+                        sink.stream_connected(member);
+                    }
                 }
                 stream
             }
             Subscribed::Contacted => return Round::Again,
             Subscribed::Shutdown => return Round::Shutdown,
             Subscribed::Refused(e) => {
-                // If the backend doesn't implement SubscribeKvEvents (some engines don't),
-                // stop retrying — this RPC will never succeed.
-                if e.code() == tonic::Code::Unimplemented {
-                    match sub.role {
-                        // The one line an operator gets for a worker whose
-                        // cache the cache-aware policy cannot see: it names
-                        // the model and carries the servicer's own reason
-                        // (the publisher is off, or the engine cannot serve
-                        // this model's cache groups). The model itself stays
-                        // on its event index while any other worker of it
-                        // publishes; only when none does is it routed on the
-                        // approximate prefix tree.
-                        Role::Index { .. } => warn!(
-                            worker_url = %Endpoint::redacted_str(worker_url),
-                            model_id = sub.model_id,
-                            reason = e.message(),
-                            "Backend does not implement SubscribeKvEvents, \
-                             disabling KV event subscription for this worker; \
-                             cache-aware routing sees nothing of this worker's \
-                             cache, and the model falls back to the approximate \
-                             prefix tree only when no worker of it publishes \
-                             events"
-                        ),
-                        Role::Loads => info!(
-                            worker_url = %Endpoint::redacted_str(worker_url),
-                            "Backend does not implement SubscribeKvEvents, \
-                             disabling the load stream for this worker; its load \
-                             stays polled"
-                        ),
-                    }
-                    return Round::Unsupported;
+                if let Some(round) = Self::classify_terminal_error(sub, &e) {
+                    return round;
                 }
                 if e.code() == tonic::Code::OutOfRange {
                     warn!(
@@ -593,7 +699,9 @@ impl Rounds {
                     return Round::Again;
                 }
                 if liveness::is_connection_code(e.code()) {
-                    liveness::on_contact_failed(sub.worker, "kv subscribe");
+                    for member in sub.roster.load().all() {
+                        liveness::on_contact_failed(member, "kv subscribe");
+                    }
                 }
                 warn!(
                     worker_url = %Endpoint::redacted_str(worker_url),
@@ -646,6 +754,9 @@ impl Rounds {
                 if let Some(state) = sub.worker.runtime_state() {
                     state.record_kv_event_stream_error(e.code());
                 }
+                if let Some(round) = Self::classify_terminal_error(sub, &e) {
+                    return round;
+                }
                 if e.code() == tonic::Code::DataLoss {
                     warn!(
                         worker_url = %Endpoint::redacted_str(worker_url),
@@ -663,7 +774,9 @@ impl Rounds {
                     return Round::Again;
                 }
                 if liveness::is_connection_code(e.code()) {
-                    liveness::on_contact_failed(sub.worker, "kv stream");
+                    for member in sub.roster.load().all() {
+                        liveness::on_contact_failed(member, "kv stream");
+                    }
                 }
                 warn!(
                     worker_url = %Endpoint::redacted_str(worker_url),
@@ -710,26 +823,28 @@ impl Rounds {
         }
     }
 
-    /// The load record on a batch is a poll of this worker, received now:
-    /// forwarded to the monitor only if its rank belongs to this worker.
+    /// Route a pushed load record to the engine's subscribed worker(s) matching
+    /// `batch.dp_rank` in O(1), deferring sink upgrade and timestamping until a
+    /// recipient matches.
     fn forward_record<S: KvEventSink>(
         sub: &WorkerSubscription<'_, S>,
         batch: &KvEventBatch,
         load: &EngineLoad,
     ) {
         let dp_rank = batch.dp_rank.unwrap_or(0);
-        if dp_rank < 0
-            || sub
-                .worker
-                .dp_rank()
-                .is_some_and(|rank| usize::try_from(dp_rank) != Ok(rank))
-        {
-            return;
-        }
-        liveness::on_contact(sub.worker);
-        if let Some(sink) = sub.load_sink.and_then(Weak::upgrade) {
-            sink.push_load(sub.worker, dp_rank, load, Instant::now());
-        }
+        let roster = sub.roster.load();
+        let mut resolved: Option<Option<(Arc<dyn PushedLoadSink>, Instant)>> = None;
+        roster.for_rank(dp_rank, |worker| {
+            liveness::on_contact(worker);
+            let sink_and_at = resolved.get_or_insert_with(|| {
+                sub.load_sink
+                    .and_then(Weak::upgrade)
+                    .map(|sink| (sink, Instant::now()))
+            });
+            if let Some((sink, received_at)) = sink_and_at {
+                Arc::clone(sink).push_load(worker, dp_rank, load, *received_at);
+            }
+        });
     }
 
     /// Drain `stream` to its end: on an events subscription each batch goes
@@ -751,9 +866,12 @@ impl Rounds {
             |batch: &KvEventBatch, load: &EngineLoad| Self::forward_record(sub, batch, load);
         let result = match sub.role {
             Role::Index { sink, id } => {
-                let on_batch = || {
+                let on_batch = |rank: u16| {
                     applied = true;
-                    liveness::on_contact(sub.worker);
+                    let roster = sub.roster.load();
+                    if !roster.for_rank(i32::from(rank), liveness::on_contact) {
+                        liveness::on_contact(sub.worker);
+                    }
                 };
                 tokio::select! {
                     result = Self::process_stream(
@@ -831,7 +949,7 @@ impl Rounds {
         sink: &S,
         id: S::Id,
         snapshot: &mut Option<SnapshotProgress>,
-        mut on_batch: impl FnMut(),
+        mut on_batch: impl FnMut(u16),
         mut on_load: impl FnMut(&KvEventBatch, &EngineLoad),
     ) -> StreamResult {
         use futures::StreamExt;
@@ -894,7 +1012,7 @@ impl Rounds {
             }
             match admit_batch(sink, id, rank, &batch) {
                 BatchOutcome::Applied => {
-                    on_batch();
+                    on_batch(rank);
                     if let Some(state) = runtime {
                         let disposition = if batch.snapshot.is_some() {
                             KvBatchDisposition::Snapshot
@@ -1032,6 +1150,7 @@ fn count_snapshot_chunk(
 #[cfg(test)]
 mod tests {
     mod contact_tests;
+    mod fallback_tests;
 
     use std::sync::Mutex;
 
@@ -1072,19 +1191,28 @@ mod tests {
     fn spawned_loop(
         worker: &Arc<dyn Worker>,
     ) -> (tokio::task::JoinHandle<()>, oneshot::Sender<()>) {
-        let (leave, leaving) = oneshot::channel();
+        let (leave, mut leaving) = oneshot::channel();
+        let worker = Arc::clone(worker);
         #[expect(
             clippy::disallowed_methods,
             reason = "the case ends the loop and awaits its task"
         )]
-        let task = tokio::spawn(Rounds::subscription_loop(
-            Arc::clone(worker),
-            worker.url().to_string(),
-            Some((Arc::new(Said::default()), 7)),
-            "m".to_string(),
-            leaving,
-            None,
-        ));
+        let task = tokio::spawn(async move {
+            let mut backoff = Backoff::new();
+            let url = worker.url().to_string();
+            let roster = EngineRoster::single_cell(&worker);
+            Rounds::subscription_loop(
+                worker,
+                url,
+                roster,
+                Some((Arc::new(Said::default()), 7)),
+                "m".to_string(),
+                &mut leaving,
+                None,
+                &mut backoff,
+            )
+            .await;
+        });
         (task, leave)
     }
 
@@ -1325,6 +1453,7 @@ mod tests {
             let sub = WorkerSubscription {
                 worker: &worker,
                 worker_url: worker.url(),
+                roster: EngineRoster::single_cell(&worker),
                 role: Role::Index { sink: &sink, id: 7 },
                 model_id: "m",
                 load_sink: None,
@@ -1442,6 +1571,7 @@ mod tests {
         let sub = WorkerSubscription {
             worker: &worker,
             worker_url: worker.url(),
+            roster: EngineRoster::single_cell(&worker),
             role: Role::<Said>::Loads,
             model_id: "m",
             load_sink: Some(&sink),
@@ -1535,6 +1665,7 @@ mod tests {
             let sub = WorkerSubscription {
                 worker: &worker,
                 worker_url: worker.url(),
+                roster: EngineRoster::single_cell(&worker),
                 role: Role::Index { sink: &sink, id: 7 },
                 model_id: "m",
                 load_sink: None,
@@ -1718,6 +1849,7 @@ mod tests {
         WorkerSubscription {
             worker,
             worker_url: worker.url(),
+            roster: EngineRoster::single_cell(worker),
             role: Role::Index { sink, id: 7 },
             model_id: "m",
             load_sink: None,
@@ -1774,19 +1906,29 @@ mod tests {
             admit_panics: true,
             ..Said::default()
         });
-        let (_leave, leaving) = oneshot::channel();
+        let (_leave, mut leaving) = oneshot::channel();
+        let task_worker = Arc::clone(&worker);
+        let task_sink = Arc::clone(&sink);
         #[expect(
             clippy::disallowed_methods,
             reason = "the case awaits the task to its end"
         )]
-        let task = tokio::spawn(Rounds::subscription_loop(
-            Arc::clone(&worker),
-            worker.url().to_string(),
-            Some((Arc::clone(&sink), 7)),
-            "m".to_string(),
-            leaving,
-            None,
-        ));
+        let task = tokio::spawn(async move {
+            let mut backoff = Backoff::new();
+            let url = task_worker.url().to_string();
+            let roster = EngineRoster::single_cell(&task_worker);
+            Rounds::subscription_loop(
+                task_worker,
+                url,
+                roster,
+                Some((task_sink, 7)),
+                "m".to_string(),
+                &mut leaving,
+                None,
+                &mut backoff,
+            )
+            .await;
+        });
 
         let ended = task.await.expect_err("the panic goes on to the task");
         assert!(ended.is_panic());
@@ -2274,7 +2416,7 @@ mod tests {
                 reason = "the case awaits the task to its end"
             )]
             let drain = tokio::spawn(async move {
-                Rounds::process_stream(stream, None, URL, &sink, 7, &mut None, || {}, |_, _| {})
+                Rounds::process_stream(stream, None, URL, &sink, 7, &mut None, |_| {}, |_, _| {})
                     .await
             });
             assert!(
@@ -2298,7 +2440,7 @@ mod tests {
         let stream = event_stream(&client).await;
         let sink = Said::default();
         let ended =
-            Rounds::process_stream(stream, None, URL, &sink, 7, &mut None, || {}, |_, _| {}).await;
+            Rounds::process_stream(stream, None, URL, &sink, 7, &mut None, |_| {}, |_, _| {}).await;
         assert!(matches!(ended, StreamResult::Ended), "the stream ends");
         assert_eq!(sink.calls(), ["admit 7 rank 0 seq 1"]);
     }
@@ -2475,7 +2617,7 @@ mod tests {
                             &sink,
                             7,
                             &mut snapshot,
-                            || taken.set(taken.get() + 1),
+                            |_| taken.set(taken.get() + 1),
                             |_, _| {},
                         );
                         most_in_a_poll(drain, &taken).await
@@ -2503,5 +2645,520 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn reconnect_clears_pushed_width_attestations_across_partial_remap() {
+        use std::collections::VecDeque;
+
+        use crate::{
+            connection::engine::{AdminAnswer, HealthAnswer},
+            worker::{ProfileOptions, WorkerLoadResponse},
+        };
+
+        #[derive(Debug)]
+        struct SequenceStreams(Mutex<VecDeque<Script>>);
+
+        #[async_trait::async_trait]
+        impl EngineConnection for SequenceStreams {
+            fn carries_admin_calls(&self) -> bool {
+                false
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            async fn health_answer(&self) -> Result<HealthAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn start_profile(&self, _: &ProfileOptions) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn stop_profile(&self) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn model_labels(
+                &self,
+            ) -> Result<std::collections::HashMap<String, String>, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn server_labels(
+                &self,
+            ) -> Result<std::collections::HashMap<String, String>, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn subscribe_kv_events(
+                &self,
+                start_seq: u64,
+            ) -> Result<tonic::Streaming<KvEventBatch>, Status> {
+                let script = self.0.lock().unwrap().pop_front().expect("next script");
+                ScriptedEngine::new(script)
+                    .subscribe_kv_events(start_seq)
+                    .await
+            }
+            async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
+                let script = self.0.lock().unwrap().pop_front().expect("next script");
+                ScriptedEngine::new(script).subscribe_load_records().await
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl EngineConnector for SequenceStreams {
+            async fn connect_grpc(
+                &self,
+                _: &str,
+                _: RuntimeType,
+            ) -> Result<Arc<dyn EngineConnection>, String> {
+                let rest = self.0.lock().unwrap().drain(..).collect();
+                Ok(Arc::new(Self(Mutex::new(rest))))
+            }
+            async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+                Err("unused".into())
+            }
+            async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let batch = |rank: i32, width: u32| {
+            Ok(KvEventBatch {
+                sequence_number: 1,
+                dp_rank: Some(rank),
+                load: Some(EngineLoad {
+                    running_requests: 1,
+                    dp_rank_count: Some(width),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+
+        let make_worker = |url: &str, scripts: Vec<Script>| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Vllm)
+                    .health_config(no_health_check())
+                    .engine_connector(Arc::new(SequenceStreams(Mutex::new(scripts.into()))))
+                    .build(),
+            )
+        };
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Aware),
+            1,
+            false,
+            false,
+        ));
+        let sink = Arc::downgrade(&monitor);
+        let sink: Weak<dyn PushedLoadSink> = sink;
+
+        // Partial remap across reconnect: old [2,3] frontend pushes only rank 2,
+        // then reconnect hits replacement [0,1] frontend which pushes only rank 0.
+        let remapped = make_worker(
+            "grpc://vllm-partial-remap.invalid:50051",
+            vec![
+                Script::Stream(vec![batch(2, 2)]),
+                Script::Stream(vec![batch(0, 2)]),
+            ],
+        );
+        registry.register(Arc::clone(&remapped));
+        let sub = WorkerSubscription {
+            worker: &remapped,
+            worker_url: remapped.url(),
+            roster: EngineRoster::single_cell(&remapped),
+            role: Role::<Said>::Loads,
+            model_id: "m",
+            load_sink: Some(&sink),
+            wake: None,
+        };
+        let mut backoff = Backoff::new();
+        let (_leave, mut shutdown_rx) = oneshot::channel::<()>();
+        assert!(matches!(
+            Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await,
+            Round::Backoff
+        ));
+        monitor.flush_pushed_for_test();
+        assert!(matches!(
+            Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await,
+            Round::Backoff
+        ));
+        monitor.flush_pushed_for_test();
+        let report = monitor
+            .load_snapshot()
+            .get(remapped.url())
+            .expect("published partial remap")
+            .clone();
+        assert_eq!(report.loads.len(), 2);
+        assert!(
+            report.dp_rank_count_unverified,
+            "partial remap across reconnect must stay unverified"
+        );
+        assert_eq!(report.verified_dp_rank_count(), None);
+
+        // Reconnect to the same [2,3] frontend stays unverified after one rank
+        // and re-verifies once both ranks push on the new stream.
+        let same = make_worker(
+            "grpc://vllm-same-reconnect.invalid:50051",
+            vec![
+                Script::Stream(vec![batch(2, 2), batch(3, 2)]),
+                Script::Stream(vec![batch(2, 2)]),
+                Script::Stream(vec![batch(2, 2), batch(3, 2)]),
+            ],
+        );
+        registry.register(Arc::clone(&same));
+        let sub = WorkerSubscription {
+            worker: &same,
+            worker_url: same.url(),
+            roster: EngineRoster::single_cell(&same),
+            role: Role::<Said>::Loads,
+            model_id: "m",
+            load_sink: Some(&sink),
+            wake: None,
+        };
+        let _ = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+        monitor.flush_pushed_for_test();
+        assert_eq!(
+            monitor
+                .load_snapshot()
+                .get(same.url())
+                .unwrap()
+                .verified_dp_rank_count(),
+            Some(2)
+        );
+        let _ = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+        monitor.flush_pushed_for_test();
+        assert_eq!(
+            monitor
+                .load_snapshot()
+                .get(same.url())
+                .unwrap()
+                .verified_dp_rank_count(),
+            None
+        );
+        let _ = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+        monitor.flush_pushed_for_test();
+        assert_eq!(
+            monitor
+                .load_snapshot()
+                .get(same.url())
+                .unwrap()
+                .verified_dp_rank_count(),
+            Some(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_connect_and_error_fan_out_across_all_roster_members() {
+        #[derive(Default)]
+        struct ConnectedSink(Mutex<Vec<String>>);
+
+        impl PushedLoadSink for ConnectedSink {
+            fn push_load(self: Arc<Self>, _: &Arc<dyn Worker>, _: i32, _: &EngineLoad, _: Instant) {
+            }
+
+            fn stream_connected(&self, worker: &Arc<dyn Worker>) {
+                self.0
+                    .lock()
+                    .expect("connected lock")
+                    .push(worker.url().to_owned());
+            }
+        }
+
+        let make_ranks = |base: &str, script: Script| -> Vec<Arc<dyn Worker>> {
+            let engine: Arc<dyn EngineConnector> = Arc::new(ScriptedEngine::new(script));
+            (0..4)
+                .map(|rank| {
+                    Arc::new(
+                        BasicWorkerBuilder::new(base)
+                            .worker_type(WorkerType::Regular)
+                            .connection_mode(ConnectionMode::Grpc)
+                            .health_config(no_health_check())
+                            .dp_config(rank, 4)
+                            .engine_connector(Arc::clone(&engine))
+                            .build(),
+                    ) as Arc<dyn Worker>
+                })
+                .collect()
+        };
+
+        let workers = make_ranks("grpc://dp-connect:9000", Script::Stream(Vec::new()));
+        let roster = Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&workers)));
+        let sink = Arc::new(ConnectedSink::default());
+        let weak_sink: Weak<dyn PushedLoadSink> = Arc::downgrade(&sink) as Weak<dyn PushedLoadSink>;
+        let sub = WorkerSubscription {
+            worker: &workers[0],
+            worker_url: workers[0].url(),
+            roster,
+            role: Role::<Said>::Loads,
+            model_id: "m",
+            load_sink: Some(&weak_sink),
+            wake: None,
+        };
+        let (_leave, mut shutdown_rx) = oneshot::channel();
+        assert!(matches!(
+            Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await,
+            Round::Backoff
+        ));
+        let expected: Vec<String> = workers.iter().map(|w| w.url().to_owned()).collect();
+        assert_eq!(*sink.0.lock().expect("connected lock"), expected);
+
+        let refused = make_ranks(
+            "grpc://dp-refused:9000",
+            Script::Refuse(Status::unavailable("down")),
+        );
+        for worker in &refused {
+            assert!(!worker
+                .runtime_state()
+                .expect("runtime state")
+                .transport_failure_pending());
+        }
+        let roster = Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&refused)));
+        let sub = WorkerSubscription {
+            worker: &refused[0],
+            worker_url: refused[0].url(),
+            roster,
+            role: Role::<Said>::Loads,
+            model_id: "m",
+            load_sink: None,
+            wake: None,
+        };
+        let (_leave, mut shutdown_rx) = oneshot::channel();
+        assert!(matches!(
+            Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await,
+            Round::Backoff
+        ));
+        for (rank, worker) in refused.iter().enumerate() {
+            assert!(
+                worker
+                    .runtime_state()
+                    .expect("runtime state")
+                    .transport_failure_pending(),
+                "rank {rank} must record transport failure on connection error"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn forward_record_fans_out_pushed_loads_and_liveness_across_all_ranks() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            false,
+        ));
+        let workers: Vec<Arc<dyn Worker>> = (0..4)
+            .map(|rank| {
+                let w: Arc<dyn Worker> = Arc::new(
+                    BasicWorkerBuilder::new("grpc://dp-fanout:9000")
+                        .connection_mode(ConnectionMode::Grpc)
+                        .health_config(no_health_check())
+                        .dp_config(rank, 4)
+                        .build(),
+                );
+                w.set_stall(Some(StallReason::Unreachable));
+                registry.register(Arc::clone(&w)).expect("register rank");
+                w
+            })
+            .collect();
+        let roster = Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&workers)));
+        let sink: Weak<dyn PushedLoadSink> = Arc::downgrade(&monitor) as Weak<dyn PushedLoadSink>;
+        let sub = WorkerSubscription {
+            worker: &workers[0],
+            worker_url: workers[0].url(),
+            roster,
+            role: Role::<Said>::Loads,
+            model_id: "m",
+            load_sink: Some(&sink),
+            wake: None,
+        };
+
+        for rank in 0..4_i32 {
+            let load = EngineLoad {
+                running_requests: (rank as u32) + 10,
+                load_only: true,
+                ..Default::default()
+            };
+            let batch = KvEventBatch {
+                sequence_number: 1,
+                dp_rank: Some(rank),
+                load: Some(load.clone()),
+                ..Default::default()
+            };
+            Rounds::forward_record(&sub, &batch, &load);
+        }
+
+        monitor.flush_pushed_for_test();
+        let snap = monitor.load_snapshot();
+        for (rank, w) in workers.iter().enumerate() {
+            assert!(
+                w.stall_reason().is_none(),
+                "rank {rank} stall cleared on contact"
+            );
+            let report = snap.get(w.url()).expect("pushed report for rank");
+            assert_eq!(report.version, "pushed");
+            assert!(report
+                .loads
+                .iter()
+                .any(|l| l.dp_rank == rank as i32 && l.num_running_reqs == (rank as i32) + 10));
+        }
+
+        #[derive(Default)]
+        struct TimestampSink(Mutex<Vec<(String, Instant)>>);
+
+        impl PushedLoadSink for TimestampSink {
+            fn push_load(
+                self: Arc<Self>,
+                worker: &Arc<dyn Worker>,
+                _: i32,
+                _: &EngineLoad,
+                received_at: Instant,
+            ) {
+                self.0
+                    .lock()
+                    .expect("timestamp lock")
+                    .push((worker.url().to_owned(), received_at));
+            }
+
+            fn stream_connected(&self, _: &Arc<dyn Worker>) {}
+        }
+
+        let unpinned: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://dp-fanout:9000")
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .build(),
+        );
+        let shared = Arc::new(TimestampSink::default());
+        let shared_weak: Weak<dyn PushedLoadSink> =
+            Arc::downgrade(&shared) as Weak<dyn PushedLoadSink>;
+        let mixed_sub = WorkerSubscription {
+            worker: &workers[0],
+            worker_url: workers[0].url(),
+            roster: Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&[
+                Arc::clone(&workers[1]),
+                Arc::clone(&unpinned),
+            ]))),
+            role: Role::<Said>::Loads,
+            model_id: "m",
+            load_sink: Some(&shared_weak),
+            wake: None,
+        };
+        let load = EngineLoad {
+            running_requests: 3,
+            load_only: true,
+            ..Default::default()
+        };
+        let batch = KvEventBatch {
+            sequence_number: 2,
+            dp_rank: Some(1),
+            load: Some(load.clone()),
+            ..Default::default()
+        };
+        Rounds::forward_record(&mixed_sub, &batch, &load);
+        let negative = KvEventBatch {
+            sequence_number: 3,
+            dp_rank: Some(-1),
+            load: Some(load.clone()),
+            ..Default::default()
+        };
+        Rounds::forward_record(&mixed_sub, &negative, &load);
+        let pushed = shared.0.lock().expect("timestamp lock");
+        assert_eq!(pushed.len(), 2);
+        assert_eq!(pushed[0].0, workers[1].url());
+        assert_eq!(pushed[1].0, unpinned.url());
+        assert_eq!(pushed[0].1, pushed[1].1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn applied_event_liveness_routes_to_event_rank_and_falls_back_to_carrier() {
+        let workers: Vec<Arc<dyn Worker>> = (0..4)
+            .map(|rank| {
+                let w: Arc<dyn Worker> = Arc::new(
+                    BasicWorkerBuilder::new("grpc://dp-events:9000")
+                        .connection_mode(ConnectionMode::Grpc)
+                        .health_config(no_health_check())
+                        .dp_config(rank, 4)
+                        .build(),
+                );
+                w.set_stall(Some(StallReason::Unreachable));
+                w
+            })
+            .collect();
+
+        let sink = Said::default();
+        let sub = WorkerSubscription {
+            worker: &workers[0],
+            worker_url: workers[0].url(),
+            roster: Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&workers))),
+            role: Role::Index { sink: &sink, id: 7 },
+            model_id: "m",
+            load_sink: None,
+            wake: None,
+        };
+
+        let drain_one = |batch: KvEventBatch| async {
+            let (_transport, client) = connected(Script::Stream(vec![Ok(batch)]));
+            let (_keep, mut shutdown_rx) = oneshot::channel();
+            let Subscribed::Stream(stream) = subscribe_with_deadline(
+                client.as_ref(),
+                0,
+                SubscriptionKind::Events,
+                None,
+                None,
+                &mut shutdown_rx,
+                Duration::from_secs(5),
+            )
+            .await
+            else {
+                panic!("the server answers with a stream");
+            };
+            let mut snapshot = None;
+            let drained = tokio::time::timeout(
+                Duration::from_secs(5),
+                Rounds::drain_stream(&sub, stream, &mut snapshot, &mut shutdown_rx),
+            )
+            .await
+            .expect("the finite stream ends");
+            assert!(matches!(
+                drained,
+                Drained::Ended {
+                    result: StreamResult::Ended,
+                    applied: true,
+                }
+            ));
+        };
+
+        let mut rank1_event = stored_batch(&[(42, 16)]);
+        rank1_event.dp_rank = Some(1);
+        drain_one(rank1_event).await;
+        assert!(workers[1].stall_reason().is_none(), "rank 1 recovers");
+        assert_eq!(
+            workers[0].stall_reason(),
+            Some(StallReason::Unreachable),
+            "carrier rank 0 remains stalled"
+        );
+        assert_eq!(workers[2].stall_reason(), Some(StallReason::Unreachable));
+        assert_eq!(workers[3].stall_reason(), Some(StallReason::Unreachable));
+
+        let mut unknown_rank_event = stored_batch(&[(99, 16)]);
+        unknown_rank_event.dp_rank = Some(9);
+        drain_one(unknown_rank_event).await;
+        assert!(
+            workers[0].stall_reason().is_none(),
+            "unmatched rank falls back to carrier"
+        );
+        assert_eq!(workers[2].stall_reason(), Some(StallReason::Unreachable));
+        assert_eq!(workers[3].stall_reason(), Some(StallReason::Unreachable));
     }
 }

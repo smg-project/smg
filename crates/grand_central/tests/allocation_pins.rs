@@ -8,6 +8,11 @@
 
 mod common;
 
+/// Bytes a full table holds. `docs/guarantees.md` states the bound on remembered leases and
+/// `docs/rate-limit.md` the one on tenant counters; the tests alone state the other two.
+#[path = "allocation_pins/byte_bounds.rs"]
+mod byte_bounds;
+
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
@@ -18,7 +23,7 @@ use common::counting_alloc::{calls, Counting};
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec, PRESETS},
     engine::{
-        AffinityFacts, AffinityHolder, AffinityRows, Candidate, Constraints, Engine, Identity,
+        AffinityFacts, AffinityHolder, AffinityRows, Candidate, Constraints, Engine, LiftedVeto,
         LoadRow, PairPools, PoolFacts, RequestFacts, Scratch, SignalSource, Target, WorkerId,
     },
     stages::Lifecycle,
@@ -248,6 +253,135 @@ fn a_decision_under_a_has_room_rule_allocates_nothing_after_the_first() {
         assert!(decision.pick().is_some());
         assert_eq!(allocations, 0, "{picker}");
     }
+}
+
+/// Dropping from 2,049 to 2,048 survivors switches five scorers into four-column batching
+/// (8,192 floats); neither foldable nor non-foldable profiles may reallocate on that transition.
+#[test]
+fn scorer_stage_does_not_reallocate_when_survivors_drop_into_batched_range() {
+    let filters = [
+        ("foldable", "[healthy]"),
+        (
+            "non-foldable",
+            "[healthy, {has-room: {used: {load.running: 1, load.queued: 1}, capacity_per_worker: 2000, headroom: 0.05}}]",
+        ),
+    ];
+    for (label, filter) in filters {
+        let profile = serde_yaml::from_str(&format!(
+            "filter: {filter}\nscore: [least-requests, fewest-sessions, least-load, kv-pressure, session-affinity]\npick: best",
+        ))
+        .expect("a five-scorer profile");
+        let engine = PolicySpec::new([("p".to_string(), profile)].into())
+            .validate()
+            .expect("the profile validates");
+        let n = 2049;
+        let mut view = fleet(n);
+        for row in &mut view {
+            row.health.healthy = true;
+        }
+        let cx = Constraints::default();
+        let mut scratch = Scratch::new();
+        let pool = pool(n);
+        assert!(engine
+            .decide(&facts(1), &pool, &view, &cx, &mut scratch)
+            .pick()
+            .is_some());
+        view[0].health.healthy = false;
+        let (decision, allocations) =
+            allocations_during(|| engine.decide(&facts(2), &pool, &view, &cx, &mut scratch));
+        assert!(decision.pick().is_some(), "{label} picks");
+        assert_eq!(
+            allocations, 0,
+            "{label}: 2049 -> 2048 survivor drop reallocated stage"
+        );
+    }
+}
+
+/// An intact first decision under a non-foldable soft filter skips copying rows into
+/// `before_soft`, yet must still reserve it so losing a worker later allocates nothing.
+#[test]
+fn soft_filter_backup_does_not_allocate_when_intact_pool_loses_a_row() {
+    let profile = serde_yaml::from_str(
+        "filter: [healthy, {has-room: {used: {load.running: 1, load.queued: 1}, capacity_per_worker: 2000, headroom: 0.05}}]\npick: best",
+    )
+    .expect("a non-foldable soft-filter profile");
+    let engine = PolicySpec::new([("p".to_string(), profile)].into())
+        .validate()
+        .expect("the profile validates");
+    let n = 512;
+    let mut view = fleet(n);
+    for row in &mut view {
+        row.health.healthy = true;
+    }
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let pool = pool(n);
+    assert!(engine
+        .decide(&facts(1), &pool, &view, &cx, &mut scratch)
+        .pick()
+        .is_some());
+    view[0].health.healthy = false;
+    let (decision, allocations) =
+        allocations_during(|| engine.decide(&facts(2), &pool, &view, &cx, &mut scratch));
+    assert!(decision.pick().is_some());
+    assert_eq!(
+        allocations, 0,
+        "intact -> non-intact soft filter allocated before_soft"
+    );
+}
+
+/// Under PD overload fallback (`vetoed::paired` -> `keep_lifted`), `scratch.decode` skips `filter`
+/// when compatible decodes are open; dropping from 2,049 to 2,048 healthy decodes under five
+/// scorers must not reallocate `stage`.
+#[test]
+fn pair_overload_fallback_does_not_reallocate_decode_stage_when_survivors_drop() {
+    let mut spec = PolicySpec::pair_presets("least_load", "least_load").expect("the pair spec");
+    spec.profiles.insert(
+        "decode".to_string(),
+        serde_yaml::from_str(
+            "filter: [healthy, not-overloaded]\nscore: [least-requests, fewest-sessions, least-load, kv-pressure, session-affinity]\npick: best",
+        )
+        .expect("a five-scorer decode profile"),
+    );
+    let engine = spec.validate().expect("the pair engine");
+    let mut prefills = fleet(4);
+    for p in &mut prefills {
+        p.health.healthy = true;
+        p.health.overloaded = true;
+        p.pair_class = 1;
+        p.has_capacity = true;
+    }
+    let mut decodes = fleet(2049);
+    for d in &mut decodes {
+        d.health.healthy = true;
+        d.health.overloaded = false;
+        d.pair_class = 1;
+        d.has_room = true;
+    }
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let total = prefills.len() as u32 + decodes.len() as u32;
+    let first = {
+        let mut pools = PairPools::default();
+        pools.prefills = &prefills;
+        pools.decodes = &decodes;
+        engine.decide_pair(&facts(1), &pool(total), pools, &cx, &cx, &mut scratch)
+    };
+    let first_pick = first.pick().expect("PD overload fallback picks");
+    assert_eq!(first_pick.trace.lifted, LiftedVeto::Overload);
+    decodes[0].health.healthy = false;
+    let (decision, allocations) = allocations_during(|| {
+        let mut pools = PairPools::default();
+        pools.prefills = &prefills;
+        pools.decodes = &decodes;
+        engine.decide_pair(&facts(2), &pool(total), pools, &cx, &cx, &mut scratch)
+    });
+    let second_pick = decision.pick().expect("PD overload fallback picks again");
+    assert_eq!(second_pick.trace.lifted, LiftedVeto::Overload);
+    assert_eq!(
+        allocations, 0,
+        "PD overload fallback 2049 -> 2048 decode drop reallocated stage"
+    );
 }
 
 /// Ranking reuses the soft filter's backup for leading rows and the stage buffer for their sums.
@@ -691,148 +825,6 @@ fn a_lease_filed_dispatched_and_completed_at_the_store_allocates_nothing() {
     }
 }
 
-/// The 2 MiB bound in `docs/guarantees.md` covers a full file's remembered leases, key table
-/// and expiry order. The sweep's net bytes exclude existing lease record storage.
-#[test]
-fn a_file_that_remembers_4096_leases_holds_under_two_mebibytes_for_them() {
-    const LEASES: u64 = 4_096;
-    const SPAN: Duration = Duration::from_secs(5);
-    let (store, ids) = store_of(8);
-    let (began, gateway) = (Instant::now(), GatewayId(7));
-    let term = MemoryStore::term(&store);
-    for (request, &worker) in (0..LEASES).zip(ids.iter().cycle()) {
-        let filed = store.issue(LeaseRecord {
-            lease: {
-                let mut held_lease = Lease::default();
-                held_lease.id = LeaseId(1 << 63 | request);
-                held_lease
-            },
-            gateway,
-            request,
-            target: worker,
-            picked: PickRecord::default(),
-            decode: None,
-            untold: false,
-            term,
-            issued_at: began,
-            dispatch_deadline: began + SPAN,
-            state: LeaseState::ISSUED,
-        });
-        assert_eq!(filed, Ok(()), "the store files the lease");
-    }
-    let before = bytes_held();
-    let ended = store.expire(began + SPAN).len();
-    let held = bytes_held() - before;
-    assert_eq!(u64::try_from(ended), Ok(LEASES), "each waited out its span");
-    assert_eq!(store.live(gateway), 0, "an ended lease left the file");
-    let a_lease = u64::try_from(held).expect("a count of bytes") / LEASES;
-    assert!(
-        (256..416).contains(&a_lease) && held < 2 * 1024 * 1024,
-        "a full file holds {held} bytes for the leases it remembers, {a_lease} a lease"
-    );
-}
-
-/// Net bytes a store's file holds for 4,096 live leases before expiry.
-#[test]
-#[expect(clippy::print_stdout, reason = "the byte count is the test's report")]
-fn a_file_holding_4096_live_leases_stays_within_its_byte_bound() {
-    const LEASES: u64 = 4_096;
-    const SPAN: Duration = Duration::from_secs(5);
-    let (store, ids) = store_of(8);
-    let (began, gateway) = (Instant::now(), GatewayId(7));
-    let term = MemoryStore::term(&store);
-    let before = bytes_held();
-    for (request, &worker) in (0..LEASES).zip(ids.iter().cycle()) {
-        let filed = store.issue(LeaseRecord {
-            lease: {
-                let mut held_lease = Lease::default();
-                held_lease.id = LeaseId(1 << 63 | request);
-                held_lease
-            },
-            gateway,
-            request,
-            target: worker,
-            picked: PickRecord::default(),
-            decode: None,
-            untold: false,
-            term,
-            issued_at: began,
-            dispatch_deadline: began + SPAN,
-            state: LeaseState::ISSUED,
-        });
-        assert_eq!(filed, Ok(()), "the store files the lease");
-    }
-    let held = bytes_held() - before;
-    assert_eq!(
-        u64::try_from(store.live(gateway)),
-        Ok(LEASES),
-        "each lease stays live"
-    );
-    let a_lease = u64::try_from(held).expect("a count of bytes") / LEASES;
-    println!("RESULT metric=gc_live_lease_bytes value={a_lease} unit=bytes spread=0 total={held}");
-    assert!(
-        (500..=520).contains(&a_lease),
-        "a file holds {held} bytes for {LEASES} live leases, {a_lease} a lease"
-    );
-}
-
-/// Net bytes a session table holds for each pinned key across all shards.
-#[test]
-#[expect(clippy::print_stdout, reason = "the byte count is the test's report")]
-fn a_pinned_session_key_stays_within_its_byte_bound() {
-    // Midpoint of a 256-bucket FxHashMap's 113..=224 window: steady across core counts.
-    const KEYS_A_SHARD: usize = 168;
-    let engine = engine_of("manual");
-    let view = fleet(8);
-    let pool = pool(8);
-    let cx = Constraints::default();
-    let mut scratch = Scratch::new();
-    engine
-        .decide(&facts(0), &pool, &view, &cx, &mut scratch)
-        .pick()
-        .expect("a keyless request routes");
-    assert!(engine.sessions().is_empty(), "a keyless request pins none");
-    let keys = engine.sessions().shards() * KEYS_A_SHARD;
-    let mut lease = Lease::default();
-    let mut alternate = Target::default();
-    let before = bytes_held();
-    for index in 1..=keys as u64 {
-        let mut request = facts(index);
-        request.session_key = Identity::hashed(index);
-        let decision = engine.decide(&request, &pool, &view, &cx, &mut scratch);
-        let pick = decision.pick().expect("a keyed request routes");
-        let targets = pick.targets.as_slice();
-        let primary = *targets.first().expect("a pick names a target");
-        let (target_index, dispatched) = if index == keys as u64 {
-            alternate = *targets.get(1).expect("a pick names an alternate target");
-            (1, alternate)
-        } else {
-            (0, primary)
-        };
-        lease.booked = primary.id;
-        lease.target_index = target_index;
-        lease.session = request.session();
-        lease.session_verdict = pick.session_verdict;
-        lease.issued_micros = request.now_micros;
-        engine.on_dispatched(&lease, &dispatched, Side::Single, 0);
-    }
-    let held = bytes_held() - before;
-    assert_eq!(engine.sessions().len(), keys, "each key stands pinned");
-    assert_eq!(
-        engine.sessions().pins(lease.session).map(|pins| pins[0]),
-        Some(alternate.id),
-        "the dispatch replaced the claim with its target"
-    );
-    let a_key = held / keys;
-    println!(
-        "RESULT metric=gc_pinned_session_key_bytes value={a_key} unit=bytes spread=0 total={held}"
-    );
-    assert!(
-        (104..=118).contains(&a_key),
-        "the session table holds {held} bytes for {keys} pinned keys, {a_key} a key"
-    );
-}
-
 #[test]
 fn a_registrations_allocations_do_not_follow_the_fleet() {
     // Without vetoes, the membership pass visits each member once and reuses lists
@@ -955,6 +947,23 @@ fn index_keys_that_pass_add_no_allocation_to_a_validation() {
     assert_eq!(allocations(2_000), allocations(1_000));
 }
 
+/// A digest builds no default to compare the view's priority table with, view written or not.
+#[test]
+fn a_digest_allocates_nothing() {
+    let preset = |name: &str| PolicySpec::preset(name).expect("a preset of this build");
+    let mut left_out = preset("power_of_two");
+    left_out.view.max_block_hashes = 256;
+    let mut stated = preset("power_of_two");
+    stated.view.priority.default = 1;
+    let documents = PRESETS.iter().map(|name| (*name, preset(name)));
+    let documents = documents.chain([("a view left out", left_out), ("a table stated", stated)]);
+    for (name, document) in documents {
+        let (digest, allocations) = allocations_during(|| document.digest());
+        assert!(digest.is_ok(), "{name}");
+        assert_eq!(allocations, 0, "{name}");
+    }
+}
+
 /// Returning `None` keeps the tree empty, so the measured walk is also a miss.
 #[test]
 fn a_fused_walk_of_one_page_allocates_one_list_for_its_path() {
@@ -996,9 +1005,9 @@ mod in_process {
         worker::{WorkerSpec, WorkerStatus, WorkerType},
     };
 
-    use super::{allocations_during, bytes_held, frees};
+    use super::{allocations_during, frees};
 
-    const MODEL: &str = "m";
+    pub(super) const MODEL: &str = "m";
 
     #[derive(Debug, Default)]
     struct Told {
@@ -1278,7 +1287,7 @@ mod in_process {
         (engine, host)
     }
 
-    fn ready_list(n: usize) -> Arc<[Arc<dyn Worker>]> {
+    pub(super) fn ready_list(n: usize) -> Arc<[Arc<dyn Worker>]> {
         (0..n)
             .map(|at| ready_worker(&format!("http://w{at}:8000"), MODEL))
             .collect()
@@ -1737,69 +1746,6 @@ mod in_process {
         let document = PolicySpec::pair_presets("round_robin", "round_robin");
         let engine = engine_under(document.expect("the pair presets"), "decode", None);
         assert_eq!(pairs(engine, true), 0, "a pair that holds no lease");
-    }
-
-    /// Net bytes a full tenant rate limit holds per tenant, plain and with a token kind.
-    #[test]
-    #[expect(clippy::print_stdout, reason = "the byte count is the test's report")]
-    fn a_full_tenant_rate_limit_stays_within_its_byte_bound() {
-        const TENANTS: u64 = 65_536;
-        const WARM: usize = 512;
-        let list = ready_list(2);
-        let cases = [
-            (
-                "gc_tenant_counter_plain_bytes",
-                r#"{"by":"tenant","requests_per_minute":1000}"#,
-                60..=72,
-            ),
-            (
-                "gc_tenant_counter_by_kind_bytes",
-                r#"{"by":"tenant","requests_per_minute":1000,"output_tokens_per_minute":600000}"#,
-                124..=138,
-            ),
-        ];
-        let mut outside = Vec::new();
-        for (metric, limit, bound) in cases {
-            let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
-            let admission =
-                serde_json::from_str(&format!(r#"{{"share":1.0,"rate_limits":[{limit}]}}"#))
-                    .expect("a tenant rate limit admission");
-            document.admissions.insert("batch".to_owned(), admission);
-            document.bindings[0].admission = Some("batch".to_owned());
-            let stages = StageRegistry::builtin().stating_tenants();
-            let spec = AppliedSpec::validate_in(&document, &stages, &[])
-                .expect("the tenant rate limit validates");
-            let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
-            let cell = ListCell::default();
-            let lent = LentList::of(&list, &cell);
-            let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
-            let hash_of = |tenant: u64| tenant.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            request.tenant_hash = hash_of(1);
-            for _ in 0..WARM {
-                drop(engine.place(&request).expect("warm-up places"));
-            }
-            let added = TENANTS - 1;
-            let before = bytes_held();
-            for tenant in 2..=TENANTS {
-                request.tenant_hash = hash_of(tenant);
-                drop(engine.place(&request).expect("tenant places"));
-            }
-            let held = bytes_held() - before;
-            let mut series = String::new();
-            engine.render_series(&mut series);
-            let expected = format!(
-                r#"smg_policy_admission_rate_limit_counters{{admission="batch",rate_limit="0"}} {TENANTS}"#
-            );
-            assert!(series.contains(&expected), "{metric}: expected {expected}");
-            let a_tenant = u64::try_from(held).expect("a count of bytes") / added;
-            println!("RESULT metric={metric} value={a_tenant} unit=bytes spread=0 total={held}");
-            if !bound.contains(&a_tenant) {
-                outside.push(format!(
-                    "{metric}: {held} bytes for {added} added tenants, {a_tenant} a tenant"
-                ));
-            }
-        }
-        assert!(outside.is_empty(), "{}", outside.join("; "));
     }
 }
 
