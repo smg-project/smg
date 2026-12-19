@@ -1583,9 +1583,16 @@ fn the_step_holds_its_callers_word_to_the_load_limits_own() {
 }
 
 /// When the new spec keeps the admission, tickets retain their order. Live worker lists
-/// carry over at apply, so the first waiting ticket books on the new limits immediately.
+/// and unsent bookings carry over at apply, so waiting tickets stay held while `fitted`
+/// remains booked and wake in order once room opens on the new limits.
 #[tokio::test]
-async fn a_ticket_that_waits_across_a_pushed_spec_books_on_the_inherited_list() {
+async fn a_ticket_that_waits_across_a_pushed_spec_waits_behind_an_inherited_booking() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&holding(stock("round_robin"), 1, load_limits.clone(), 8));
@@ -1603,27 +1610,38 @@ async fn a_ticket_that_waits_across_a_pushed_spec_books_on_the_inherited_list() 
 
     let next = validated(&holding(stock("round_robin"), 2, load_limits, 8));
     engine.apply(next).expect("a number above the standing");
+    engine.sweep(Instant::now());
     assert_eq!(
-        engine.turn(first).await,
-        Turn::Now,
-        "inherited list staffs and books the first ticket at apply"
+        held(engine),
+        (vec![1.0], 1),
+        "inherited list keeps the live pre-reload booking"
     );
-    let placed = place(Some(first)).expect("room opened on the new limits");
+    let mut first_turn = pin!(engine.turn(first));
+    let mut second_turn = pin!(engine.turn(second));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        first_turn.as_mut().poll(&mut cx).is_pending(),
+        "first must stay held while fitted is still booked"
+    );
+
+    drop(fitted);
+    assert_eq!(
+        first_turn.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "releasing the inherited booking wakes first in order"
+    );
+    let placed = place(Some(first)).expect("its turn came");
     assert_eq!(counted(engine, AdmissionResult::Held), 2);
     engine.sweep(Instant::now());
-    assert_eq!(
-        held(engine).1,
-        1,
-        "only the pre-reload placement is booked; the turn booked nothing"
+    assert_eq!(held(engine).1, 1, "first booked on the new limits");
+    assert!(
+        second_turn.as_mut().poll(&mut cx).is_pending(),
+        "second stays held while first is booked"
     );
-    drop((fitted, placed));
+    drop(placed);
     assert_eq!(held(engine).1, 0);
     engine.sweep(Instant::now());
-    assert_eq!(
-        engine.turn(second).await,
-        Turn::Now,
-        "by the later load limits"
-    );
+    assert_eq!(second_turn.await, Turn::Now, "by the later load limits");
 }
 
 /// Dropping a split decode while still chosen sends no decode event. Its booking ends with

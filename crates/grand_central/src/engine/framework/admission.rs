@@ -3397,11 +3397,17 @@ impl Admitted {
             return;
         }
         let mut kept = self.kept.lock();
-        let given = standing_latest
-            .as_ref()
-            .and(newest.as_ref())
-            .map(Arc::clone);
-        kept.latest = standing_latest.or(newest);
+        let given = match (&mut kept.latest, standing_latest, newest) {
+            (Some(_), s, n) => n.or(s),
+            (slot, Some(s), n) => {
+                *slot = Some(s);
+                n
+            }
+            (slot, None, n) => {
+                *slot = n;
+                None
+            }
+        };
         let wake = self.in_flight_wake.get();
         let mut ids = Vec::new();
         let Kept {
@@ -3417,6 +3423,7 @@ impl Admitted {
                 .find(|k| Arc::ptr_eq(&k.load_limits, &limits))
             {
                 for (pool, lists) in pools.into_iter().enumerate() {
+                    let any = !lists.is_empty();
                     for (list, keys, phase, labels) in lists {
                         for &(place, key) in &keys {
                             if let Some(w) = list.get(place as usize) {
@@ -3427,8 +3434,9 @@ impl Admitted {
                                 if !h.holds(w) {
                                     rebind_held(h, w, key, wake, by_url, expiries);
                                 }
-                                if h.publication == 0
-                                    && observed.get(&key).is_some_and(|o| o.holds(w))
+                                if observed
+                                    .get(&key)
+                                    .is_some_and(|o| o.holds(w) && o.publication > h.publication)
                                 {
                                     if let Some(mut o) = observed.remove(&key) {
                                         (o.of, o.valid_through) =
@@ -3440,7 +3448,16 @@ impl Admitted {
                             }
                             ids.push(key.0);
                         }
-                        k.lists[pool].push((Arc::downgrade(&list), keys, phase, labels));
+                        let listed = Arc::downgrade(&list);
+                        if !k.lists[pool]
+                            .iter()
+                            .any(|(w, _, p, l)| w.ptr_eq(&listed) && *p == phase && *l == labels)
+                        {
+                            k.lists[pool].push((listed, keys, phase, labels));
+                        }
+                    }
+                    if any && limits.hold().keeps() {
+                        self.active().attach(&limits, pool, workers, &self.owes);
                     }
                 }
             }

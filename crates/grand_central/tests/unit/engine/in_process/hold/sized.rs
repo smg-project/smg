@@ -1118,6 +1118,12 @@ fn a_send_of_text_alone_counts_what_its_holder_leaves() {
 
 #[tokio::test]
 async fn a_ticket_of_a_load_limit_of_whole_tokens_books_its_whole_prompt_under_the_term() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Waker},
+    };
+
     // Two workers, each overloaded at a whole prompt's tokens.
     let whole_tokens =
         json!({ "single": [{ "limit": PROMPT, "metrics": [{ "name": "sent.tokens" }] }] });
@@ -1136,35 +1142,46 @@ async fn a_ticket_of_a_load_limit_of_whole_tokens_books_its_whole_prompt_under_t
     };
     let [first, second, third] = [(); 3].map(|()| waits(place(None)));
 
-    // The later spec keeps the admission, and its load limit reads the tokens
-    // left to prefill. The live list carries over at apply, so the first
-    // ticket books on it; dropping the running placements then opens room for
-    // the two others, one per worker.
-    let next = validated(&holding(stock("round_robin"), 2, load_limits(), 8));
+    // The later spec keeps the admission and limit, switching to tokens left
+    // to prefill. The live list and both unsent bookings carry over at apply,
+    // so waiting tickets stay held until `fitted` drops; then the first two
+    // take their turns, one per worker.
+    let next = validated(&holding(stock("round_robin"), 2, limit_of(PROMPT), 8));
     engine.apply(next).expect("a number above the standing");
     engine.sweep(Instant::now());
-    assert_eq!(engine.turn(first).await, Turn::Now);
-    let booked = place(Some(first)).expect("its turn came");
-    drop((fitted, booked));
+    let whole = f64::from(PROMPT);
+    assert_eq!(
+        held(engine),
+        (vec![2.0 * whole], 2),
+        "rebound whole-token bookings fill both workers under the sized limit"
+    );
+    let mut first_turn = pin!(engine.turn(first));
+    let mut third_turn = pin!(engine.turn(third));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        first_turn.as_mut().poll(&mut cx).is_pending(),
+        "first must stay held while fitted bookings are live"
+    );
+
+    drop(fitted);
     engine.sweep(Instant::now());
+    assert_eq!(first_turn.await, Turn::Now, "by the later load limit");
     assert_eq!(
         engine.turn(second).await,
         Turn::Now,
         "by the later load limit"
     );
-    assert_eq!(
-        engine.turn(third).await,
-        Turn::Now,
-        "by the later load limit"
+    assert!(
+        third_turn.as_mut().poll(&mut cx).is_pending(),
+        "only two workers opened"
     );
-    let whole = f64::from(PROMPT);
     assert_eq!(
         (held(engine), stood(engine).1),
         ((vec![0.0], 0), 2),
         "two turns are out, and no worker holds a part yet"
     );
 
-    let mut sent = place(Some(second)).expect("its turn came");
+    let mut sent = place(Some(first)).expect("its turn came");
     assert_eq!(
         (held(engine), stood(engine).1),
         ((vec![whole], 1), 1),
@@ -1172,10 +1189,15 @@ async fn a_ticket_of_a_load_limit_of_whole_tokens_books_its_whole_prompt_under_t
     );
     sent.sent(Side::Single);
     assert_eq!(held(engine), (vec![whole], 0), "the send counts that part");
-    let given_up = place(Some(third)).expect("its turn came");
+    let given_up = place(Some(second)).expect("its turn came");
     assert_eq!(held(engine), (vec![2.0 * whole], 1));
     drop(given_up);
     assert_eq!(held(engine), (vec![whole], 0), "the send alone is left");
+    assert_eq!(
+        third_turn.await,
+        Turn::Now,
+        "releasing the second worker opens room for third"
+    );
 }
 
 /// A spec whose load limit reads the tokens left to prefill is warned of once

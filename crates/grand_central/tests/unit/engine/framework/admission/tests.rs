@@ -3522,3 +3522,197 @@ async fn follower_publication_drains_forgotten_expiries_without_walking_workers(
         restates
     );
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn succeed_lists_indexes_by_url_and_expiries_for_incremental_publications() {
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec},
+        stages::registry::StageRegistry,
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let w0 = ready_worker("http://succ-0:8000", MODEL);
+    let w1 = ready_worker("http://succ-1:8000", MODEL);
+    assert!(registry.register(Arc::clone(&w0)).is_some());
+    assert!(registry.register(Arc::clone(&w1)).is_some());
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let make_spec = |generation: u64| {
+        let mut doc = PolicySpec::preset("round_robin").expect("preset");
+        doc.generation = generation;
+        doc.view.max_report_age_ms = Some(5_000);
+        let admission = serde_json::json!({
+            "load_limits": {
+                "single": [{ "limit": 5, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }]
+            },
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "priority": -1, "size": 8, "timeout_ms": 60_000 }],
+            },
+        });
+        doc.admissions.insert(
+            "gate".to_owned(),
+            serde_json::from_value(admission).unwrap(),
+        );
+        doc.bindings[0].admission = Some("gate".to_owned());
+        let catalog = StageRegistry::builtin().holding_requests();
+        AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec")
+    };
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&w0, 0, &QueuedSample(1), t0);
+    monitor.apply_pushed_load(&w1, 0, &QueuedSample(1), t0);
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let spec1 = make_spec(1);
+    let spec2 = make_spec(2);
+    let stood = spec1.engine().admitted().expect("stood admitted");
+    let next = spec2.engine().admitted().expect("next admitted");
+    let lim1 = stood.load_limits(0, MODEL).expect("lim1");
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&w1)]);
+    let ids = [worker_id(&*w0), worker_id(&*w1)];
+
+    // Reporting task is behind at s0 (queued 1); a request supplies a newer s1 with w0 overloaded (6).
+    stood.reported(&s0, &clock, t0);
+    let t1 = t0 + Duration::from_millis(100);
+    monitor.apply_pushed_load(&w0, 0, &QueuedSample(6), t1);
+    monitor.flush_pushed_for_test();
+    let s1 = monitor.load_snapshot();
+    stood.staffed(
+        &lim1,
+        (0, Phase::Single),
+        (&list, &ids, None),
+        Some(&s1),
+        &clock,
+        t1,
+    );
+
+    next.succeed_lists(
+        stood,
+        (spec1.engine(), spec1.lists()),
+        (spec2.engine(), spec2.lists()),
+        Some(Arc::clone(&s0)),
+        &clock,
+        t1,
+    );
+    let lim2 = next.load_limits(0, MODEL).expect("lim2");
+    {
+        let kept = next.kept.lock();
+        assert_eq!(
+            kept.by_url.len(),
+            2,
+            "succeed_lists must index every inherited worker in by_url"
+        );
+        assert_eq!(
+            kept.expiries.len(),
+            2,
+            "succeed_lists must schedule expiries for carried observed and snapshot reports"
+        );
+    }
+    assert_eq!(
+        next.verdicts(&lim2, Some(-100))
+            .overloaded(Role::Single, (ids[0], 0)),
+        Some(true),
+        "carried observed report keeps w0 overloaded at apply"
+    );
+    assert_eq!(
+        next.verdicts(&lim2, Some(-100))
+            .overloaded(Role::Single, (ids[1], 0)),
+        Some(false)
+    );
+
+    // First post-reload publication primes `last_cursor` (stream 0 -> monitor stream).
+    let t2 = t1 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&w1, 0, &QueuedSample(2), t2);
+    monitor.flush_pushed_for_test();
+    let s2 = monitor.load_snapshot();
+    next.reported(&s2, &clock, t2);
+
+    // Incremental update to w0 alone must route through `by_url` and clear its overload.
+    let t3 = t2 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&w0, 0, &QueuedSample(0), t3);
+    monitor.flush_pushed_for_test();
+    let s3 = monitor.load_snapshot();
+    assert!(
+        s3.changed_since(s2.cursor()).is_some(),
+        "monitor publication must use incremental cursor path"
+    );
+    next.reported(&s3, &clock, t3);
+    assert_eq!(
+        next.verdicts(&lim2, Some(-100))
+            .overloaded(Role::Single, (ids[0], 0)),
+        Some(false),
+        "incremental publication must update inherited w0 via by_url"
+    );
+
+    // After max_report_age_ms, an incremental update to w1 alone must expire w0 via `expiries`.
+    let t4 = t3 + Duration::from_millis(5_100);
+    monitor.apply_pushed_load(&w1, 0, &QueuedSample(1), t4);
+    monitor.flush_pushed_for_test();
+    let s4 = monitor.load_snapshot();
+    assert!(s4.changed_since(s3.cursor()).is_some());
+    next.reported(&s4, &clock, t4);
+    assert_eq!(
+        next.verdicts(&lim2, Some(-100))
+            .overloaded(Role::Single, (ids[0], 0)),
+        Some(true),
+        "expired w0 report must be evicted via expiries on an unrelated incremental publish"
+    );
+    assert_eq!(
+        next.verdicts(&lim2, Some(-100))
+            .overloaded(Role::Single, (ids[1], 0)),
+        Some(false)
+    );
+
+    // A second reload where two inherited lists carry a re-registered worker at the same URL
+    // exercises `rebind_held` while keeping `by_url` and `expiries` consistent.
+    let spec3 = make_spec(3);
+    let spec4 = make_spec(4);
+    let s3_adm = spec3.engine().admitted().expect("s3 admitted");
+    let s4_adm = spec4.engine().admitted().expect("s4 admitted");
+    let lim3_a = s3_adm.load_limits(0, MODEL).expect("lim3_a");
+    let lim3_b = s3_adm.load_limits(0, "model-b").expect("lim3_b");
+    let w0_reborn = ready_worker("http://succ-0:8000", "model-b");
+    let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0_reborn)]);
+    let id0 = [worker_id(&*w0)];
+    s3_adm.staffed(
+        &lim3_a,
+        (0, Phase::Single),
+        (&list_a, &id0, None),
+        Some(&s4),
+        &clock,
+        t4,
+    );
+    s3_adm.staffed(
+        &lim3_b,
+        (0, Phase::Single),
+        (&list_b, &id0, None),
+        Some(&s4),
+        &clock,
+        t4,
+    );
+    s4_adm.succeed_lists(
+        s3_adm,
+        (spec3.engine(), spec3.lists()),
+        (spec4.engine(), spec4.lists()),
+        Some(Arc::clone(&s4)),
+        &clock,
+        t4,
+    );
+    let kept4 = s4_adm.kept.lock();
+    assert!(
+        kept4.workers[&(id0[0], 0)].holds(&w0_reborn),
+        "rebind_held in succeed_lists must bind the newer registration"
+    );
+    assert_eq!(kept4.by_url.len(), 1);
+}

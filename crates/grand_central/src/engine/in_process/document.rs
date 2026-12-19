@@ -1233,17 +1233,6 @@ impl InProcess {
         if self.asks.load(Ordering::Acquire) {
             Self::hear_no_report(engine);
         }
-        if let (Some(own), Some(stood)) = (engine.admitted(), standing.spec.engine().admitted()) {
-            let newest = self.loads.newest().as_ref().map(Arc::clone);
-            own.succeed_lists(
-                stood,
-                (standing.spec.engine(), standing.spec.lists()),
-                (engine, next.spec.lists()),
-                newest,
-                &self.clock,
-                turned,
-            );
-        }
         // The file of tickets is held from the store to the push, else a ticket of the new queues
         // would stand beside the old; its rooms first hear that tickets wait ([`Pushing::tells`]).
         // Lock order: `telling`, then the file, then the load limits' `kept` or the `feed`.
@@ -1265,7 +1254,7 @@ impl InProcess {
         if reads_in_flight {
             self.reads_in_flight.store(true, Ordering::Release);
         }
-        self.document.store(next);
+        self.document.store(Arc::clone(&next));
         // A case's step runs here, behind the store.
         #[cfg(test)]
         tests::run_behind_the_store();
@@ -1285,10 +1274,22 @@ impl InProcess {
         self.words.store(words, Ordering::Release);
         self.members.owe_read();
         self.loads.handed_again();
+        // Inherit standing lists and attach live bookings under `push`, behind the store.
+        if let (Some(own), Some(stood)) = (engine.admitted(), standing.spec.engine().admitted()) {
+            let newest = self.loads.newest().as_ref().map(Arc::clone);
+            own.succeed_lists(
+                stood,
+                (standing.spec.engine(), standing.spec.lists()),
+                (engine, next.spec.lists()),
+                newest,
+                &self.clock,
+                turned,
+            );
+        }
         // A ticket stays with the admission of its name: the document
         // that stands now says whether it still waits. The push ends the
         // hold of the file that the store began.
-        push.applied(&*self.document.load_full(), Instant::now());
+        push.applied(&*next, Instant::now());
         self.spec_applied();
         Ok(())
     }
