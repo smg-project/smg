@@ -2,15 +2,16 @@ use openai_protocol::messages::CreateMessageRequest;
 use serde_json::{json, Value};
 use validator::Validate;
 
+#[expect(clippy::expect_used, reason = "test helper")]
 fn message_request(extra: Value) -> Result<CreateMessageRequest, serde_json::Error> {
     let mut body = json!({
         "model": "claude-sonnet-4-20250514",
         "max_tokens": 16,
         "messages": [{"role": "user", "content": "hi"}]
     });
-    if let (Value::Object(map), Value::Object(extra)) = (&mut body, extra) {
-        map.extend(extra);
-    }
+    body.as_object_mut()
+        .expect("object")
+        .extend(extra.as_object().expect("object").clone());
     serde_json::from_value(body)
 }
 

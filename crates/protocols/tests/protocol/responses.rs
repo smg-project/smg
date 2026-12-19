@@ -5467,8 +5467,7 @@ fn strict_namespace_member_schema_needs_additional_properties_false_for_openai_m
 /// `additionalProperties: false` rule as top-level `tools` for OpenAI's own
 /// models, and pass through for self-hosted models.
 #[test]
-fn inline_and_discovered_strict_function_and_namespace_member_schemas_need_additional_properties_false_for_openai_models(
-) {
+fn inline_and_discovered_strict_schemas_need_additional_properties_false_for_openai_models() {
     let loose = json!({"type": "object", "properties": {"x": {"type": "string"}}});
     let pinned = json!({
         "type": "object", "properties": {"x": {"type": "string"}}, "additionalProperties": false
@@ -5502,6 +5501,15 @@ fn inline_and_discovered_strict_function_and_namespace_member_schemas_need_addit
             }),
             "h",
         ),
+        (
+            json!({
+                "type": "tool_search_output",
+                "call_id": "ts_1",
+                "execution": "client",
+                "tools": [namespace(json!([strict("i", &loose)]))]
+            }),
+            "i",
+        ),
     ] {
         let request = plain_request(json!({
             "model": OPENAI_MODEL,
@@ -5527,38 +5535,60 @@ fn inline_and_discovered_strict_function_and_namespace_member_schemas_need_addit
         );
     }
 
-    let pinned_inline = plain_request(json!({
+    let pinned_tools = plain_request(json!({
         "model": OPENAI_MODEL,
-        "input": [{
-            "type": "additional_tools",
-            "role": "developer",
-            "tools": [
-                strict("f", &pinned),
-                namespace(json!([strict("g", &pinned)]))
-            ]
-        }]
+        "input": [
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [
+                    strict("f", &pinned),
+                    namespace(json!([strict("g", &pinned)]))
+                ]
+            },
+            {
+                "type": "tool_search_output",
+                "call_id": "ts_1",
+                "execution": "client",
+                "tools": [
+                    strict("h", &pinned),
+                    namespace(json!([strict("i", &pinned)]))
+                ]
+            }
+        ]
     }))
     .unwrap();
     assert!(
-        pinned_inline.validate().is_ok(),
-        "pinned inline strict schemas pass"
+        pinned_tools.validate().is_ok(),
+        "pinned inline and discovered strict schemas pass"
     );
 
     let self_hosted = plain_request(json!({
         "model": SELF_HOSTED_MODEL,
-        "input": [{
-            "type": "additional_tools",
-            "role": "developer",
-            "tools": [
-                strict("f", &loose),
-                namespace(json!([strict("g", &loose)]))
-            ]
-        }]
+        "input": [
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [
+                    strict("f", &loose),
+                    namespace(json!([strict("g", &loose)]))
+                ]
+            },
+            {
+                "type": "tool_search_output",
+                "call_id": "ts_1",
+                "execution": "client",
+                "tools": [
+                    strict("h", &loose),
+                    namespace(json!([strict("i", &loose)]))
+                ]
+            }
+        ]
     }))
     .unwrap();
     assert!(
         self_hosted.validate().is_ok(),
-        "the engine's grammar compiler decides a self-hosted model's inline strict schema"
+        "the engine's grammar compiler decides a self-hosted model's inline and discovered strict schemas"
     );
 }
 
