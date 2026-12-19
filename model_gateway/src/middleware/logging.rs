@@ -293,9 +293,9 @@ fn is_probe_path(path: &str) -> bool {
 /// The span carries the request's path, never its query string. A client may put a
 /// credential there (`?api_key=...`): the request is refused, but a logged URI would keep
 /// the key in every access-log record. Routing rarely needs the query (`/v1/realtime`'s
-/// `?model=` is the exception, read by its handler itself, as the list routes page on it),
-/// so the access log gives it up: a trade-off, not permission to route on query
-/// parameters or to widen the field back to the URI.
+/// `?model=` is the exception, read by its handler itself; the list routes read their
+/// paging parameters the same way), so the access log gives it up: a trade-off, not
+/// permission to route on query parameters or to widen the field back to the URI.
 #[derive(Clone, Debug)]
 pub struct RequestSpan;
 
@@ -305,7 +305,7 @@ impl<B> MakeSpan<B> for RequestSpan {
         // server-side spans become children of the caller's distributed trace.
         let parent_cx = extract_trace_context_http(request.headers());
 
-        // The request ID is not available yet: `RequestIdLayer` runs after the span is made.
+        // `RequestLogger::on_request` records `request_id` from the outer `RequestIdLayer`.
         let span = info_span!(
             target: "smg::otel-trace",
             "http_request",

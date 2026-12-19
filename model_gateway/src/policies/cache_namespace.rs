@@ -1,32 +1,28 @@
 //! Cache namespaces: the routing-side mirror of an engine's prefix-cache partition.
 //!
-//! Engines partition their prefix caches by client-supplied request fields (a cache
-//! salt, an extra classification key, the LoRA adapter). A router that keys affinity
-//! on the prompt alone asserts prefix hits the engine cannot serve whenever two
-//! requests share a prompt but differ in one of those fields.
+//! Engines partition their prefix caches by client-supplied request fields (a cache salt,
+//! an extra classification key, the LoRA adapter). A router that keys affinity on the
+//! prompt alone asserts hits the engine cannot serve when two requests share a prompt
+//! but differ in one of those fields.
 //!
 //! - A [`CacheNamespace`] is a fixed-width hash of the partition fields placed at the
-//!   head of every routing key: requests in different namespaces diverge at the first
-//!   position and never match; requests in one namespace keep their full affinity.
+//!   head of every routing key: different namespaces diverge at the first position and
+//!   never match; one namespace keeps its full affinity.
 //! - Only the hash travels: no client value reaches the trees, the hash index or mesh
-//!   gossip. A request without any partition field gets no namespace, and its routing
-//!   key is the plain one.
+//!   gossip. A request without a partition field has no namespace and the plain key.
 //! - The marker is excluded from the match ratio, so it cannot by itself push two
 //!   unrelated prompts of one namespace over the cache threshold.
 //! - The event-driven index is keyed differently: engines fold the LoRA name and the
 //!   cache salt into their block hashes, and the KV event monitor recomputes stored
 //!   blocks under the same XXH3 seed (`kv_index::salt`). A namespace therefore also
-//!   carries that seed, so a salted or LoRA request matches only its own blocks; a
-//!   plain request keeps the plain hash. The extra key is not part of the engines' seed.
+//!   carries that seed; a plain request keeps the plain hash. Engines do not fold the extra key in.
 //! - Unpartitioned keys never start with marker material: vocabulary ids never carry
 //!   the marker bit and prompt text does not begin with a control character.
 //!   [`CacheNamespace::unpartitioned_tokens`] and [`CacheNamespace::unpartitioned_text`]
-//!   strip any that a client does send, so the two key spaces are disjoint and an
-//!   unpartitioned request cannot forge its way into a namespace's subtree.
-//!
-//! Occupancy: every live namespace holds its own copy of a shared prefix, so the
-//! approximate trees' `max_tree_size` bounds the sum across namespaces. Size it for
-//! tenants x working set; a per-request salt makes every request a unique path.
+//!   strip any that a client does send, so no request can forge a namespace's subtree.
+//! - Occupancy: each live namespace holds its own copy of a shared prefix, so the
+//!   approximate trees' `max_tree_size` bounds the sum. Size it for tenants x working
+//!   set; a per-request salt makes every request a unique path.
 
 use std::borrow::Cow;
 
