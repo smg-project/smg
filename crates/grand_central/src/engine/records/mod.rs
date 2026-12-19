@@ -718,8 +718,9 @@ pub(crate) fn object_stated(worker: &dyn Worker) -> (Health, u32) {
 
 /// Writes `worker`'s report into `row` and returns whether it found one.
 /// One lookup takes the current report or the last one kept after a failed
-/// fetch ([`LoadSnapshot::report_or_kept_for_worker`]). The decision sets its
-/// age ([`Live::age`]).
+/// fetch ([`LoadSnapshot::report_or_kept_for_worker`]). A decode worker's row
+/// takes it from [`LoadSnapshot::decode_report`], with the row's decode
+/// position. The decision sets its age ([`Live::age`]).
 #[inline]
 fn report_into(
     worker: &Arc<dyn Worker>,
