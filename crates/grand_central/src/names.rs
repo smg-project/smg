@@ -1,4 +1,5 @@
 //! Names kept for the life of the process.
+//! The names known at compile time live here too.
 
 #[cfg(feature = "in-process")]
 use std::{collections::HashMap, num::NonZeroU16, sync::PoisonError};
@@ -7,8 +8,23 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-#[cfg(feature = "in-process")]
-use crate::{document::spec::PRESETS, engine::decision::CONTROLLER};
+/// The ten preset names of today, as whole profiles.
+pub const PRESETS: [&str; 10] = [
+    "random",
+    "round_robin",
+    "passthrough",
+    "power_of_two",
+    "least_load",
+    "consistent_hashing",
+    "prefix_hash",
+    "manual",
+    "cache_aware",
+    "bucket",
+];
+
+/// The profile label of a placement the controller decided, and the stage a client reads for
+/// a controller's shed under a stage `service::client::wire::emptied_by` does not keep.
+pub(crate) const CONTROLLER: &str = "controller";
 
 /// `name` as a string that lives as long as the process. A trace, a shed
 /// and a metric's label carry `&'static str` names, and a name read from a
