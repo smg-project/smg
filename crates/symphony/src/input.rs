@@ -1,20 +1,17 @@
 //! What a parser is fed: the prompt, decoded deltas, and the end of the stream.
 
-/// Where some bytes of a delta's decoded text came from, as byte offsets into that text.
+/// Where some bytes of a delta's decoded text came from, as byte offsets into that text
+/// (`end` is exclusive). The spans of a delta partition its text ([`TokenSpan::partitions`]);
+/// boundaries fall on character boundaries, because the decoder only releases whole characters.
 ///
-/// The spans of a delta partition its text: in order, contiguous, covering every byte
-/// ([`TokenSpan::partitions`]). `end` is exclusive. Boundaries fall on character boundaries,
-/// because the decoder only releases whole characters.
-///
-/// Each engine token is listed exactly once in `token_ids`, in the delta the engine produced it
-/// in, and has exactly one span with `continued == false` there: count that one. It is zero-width
-/// in two cases: a special token the decoder hid (`skip_special_tokens`; marker-matching parsers
-/// still see it), or a token whose bytes the decoder holds (incomplete UTF-8 or possible stop
-/// string). Bytes released in a later delta get a span with `continued == true` and the same
-/// `token_id`, never counted; a character completed by a later token belongs to that later token.
+/// Each engine token is listed once in `token_ids`, in the delta it was produced in, and has
+/// exactly one span with `continued == false` there: count that one. It is zero-width in two
+/// cases: a special token the decoder hid (`skip_special_tokens`; marker-matching parsers still
+/// see it), or a token whose bytes the decoder holds (incomplete UTF-8 or possible stop string).
+/// Bytes released in a later delta get a span with `continued == true` and the same `token_id`,
+/// never counted; a character completed by a later token belongs to that later token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TokenSpan {
-    /// The engine's token id.
     pub token_id: u32,
     pub start: usize,
     pub end: usize,
@@ -46,9 +43,7 @@ pub enum EngineFinish {
     /// hands that end over as `Other`, since a stop sequence never completes a call (the stop row
     /// in [`crate::format`]); one that cannot tell gives `Stop`.
     Stop,
-    /// The token limit cut the output.
     Length,
-    /// The request was aborted.
     Abort,
     /// A finish reason this crate does not interpret; carried through verbatim.
     Other(String),
@@ -65,12 +60,8 @@ pub enum Input<'a> {
         /// The same prompt decoded with special tokens kept.
         text: &'a str,
     },
-    /// One engine chunk, decoded. The gateway owns detokenization, so ids, text and their
-    /// alignment are all available.
     Delta {
-        /// The tokens the engine produced in this chunk, each listed once.
         token_ids: &'a [u32],
-        /// The text the decoder released for this chunk.
         text: &'a str,
         /// One span with `continued == false` per entry of `token_ids`, in order, plus `continued`
         /// spans for bytes released late from earlier tokens; see [`TokenSpan::partitions`].

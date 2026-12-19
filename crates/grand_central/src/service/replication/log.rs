@@ -52,8 +52,7 @@ pub enum Event {
     /// The first position of a term (no row): a follower learns the term before the leader's
     /// next write. A standby journals one for an older leader's load row ([`AdoptionGuard::mark`]).
     Term,
-    /// A generation applied, by its number; told to no watch. The log holds the number, never the
-    /// spec the generation runs from.
+    /// A generation applied, by its number only (never its spec); told to no watch.
     Generation { generation: u64 },
     /// One limit in the generation's list of active limits. Only the sender keeps its rows.
     RateLimits {
@@ -72,8 +71,7 @@ pub struct Entry {
     pub event: Event,
 }
 
-/// A reader's place is no longer the log's, or never was: it starts again
-/// from a snapshot.
+/// A reader's place is no longer the log's, or never was: it starts again from a snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct LogPositionLost;
@@ -82,22 +80,19 @@ pub struct LogPositionLost;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum NotLeading {
-    /// The log has seen no term that high: the store is told the term next
-    /// and leads it from there. A moment.
+    /// The log has seen no term that high: the store is told it next and leads it from there.
+    /// A moment.
     NotYet,
     /// The store follows the given term, at or above the one asked: no write of its own stands
     /// under the asked term from here (its take started no lead, or it followed another history).
     Follows(u64),
-    /// The store leads the later term given: the take that was asked about
-    /// is over.
+    /// The store leads the later term given: the take asked about is over.
     Past(u64),
 }
 
-/// What one reader of the watched kinds keeps between its reads
-/// ([`Log::read_if_moved`]): the state of those kinds its last read reached
-/// the end of, or none. The reader keeps it and hands it back, nothing
-/// else. It is no place of the log: a restart moves the log past it and
-/// writes no entry.
+/// What one reader of the watched kinds keeps between its reads ([`Log::read_if_moved`]): the
+/// state its last read reached the end of, or none. The reader hands it back and does nothing
+/// else with it. It is no place of the log: a restart moves the log past it and writes no entry.
 #[derive(Debug, Default)]
 pub struct ReadStamp(Option<u64>);
 
@@ -111,9 +106,8 @@ struct Kept {
     /// restart's. The ring let go every number from it up to the floor's ([`Log::passed`]).
     #[cfg(feature = "controller")]
     since: u64,
-    /// Last copy or policy since limits first applied or a snapshot's cut, even if removed
-    /// before sampling. A policy after the removal counts too: only the latest one carries a
-    /// document.
+    /// Last copy or policy since limits first applied or a snapshot's cut, even if removed before
+    /// sampling; a policy after the removal counts too (only the latest carries a document).
     #[cfg(feature = "controller")]
     spending: Option<u64>,
     /// Last copy or policy with limits since a snapshot's cut.
@@ -135,11 +129,9 @@ impl Kept {
         }
     }
 
-    /// Whether the ring has `at` under its term: a retained event, or the
-    /// place before the oldest, which a compare answers and no search.
-    /// `until` is how many retained events stand at or before the position
-    /// of `at` ([`Kept::until`]), and where the ring retains the place it
-    /// is the last of them.
+    /// Whether the ring has `at` under its term: a retained event, or the place before the oldest
+    /// (a compare, no search). `until` is how many retained events stand at or before `at`
+    /// ([`Kept::until`]); where the ring retains the place, it is the last of them.
     fn has_at(&self, at: Position, until: usize) -> bool {
         at == self.floor
             || until
@@ -148,15 +140,13 @@ impl Kept {
                 .is_some_and(|entry| entry.at == at)
     }
 
-    /// The retained events from the one at index `from` on, oldest first.
     fn events_from(&self, from: usize) -> vec_deque::Iter<'_, Entry> {
         self.events.range(from..)
     }
 
-    /// How many retained events stand at or before position `seq`: the
-    /// index of the first one after it, searched from the head
-    /// ([`first_after`]). A reader stands near the head, and its search
-    /// takes steps by its distance from there, not by the ring's size.
+    /// How many retained events stand at or before position `seq`: the index of the first one
+    /// after it, searched from the head ([`first_after`]). A reader stands near the head, so the
+    /// search takes steps by its distance from there, not by the ring's size.
     fn until(&self, seq: u64) -> usize {
         first_after(self.events.len(), |index| {
             self.events
@@ -180,7 +170,6 @@ impl Kept {
         }
     }
 
-    /// Appends, letting the oldest go at `capacity`.
     fn push(&mut self, capacity: usize, entry: Entry) {
         if self.events.len() >= capacity {
             // The event the ring lets go is the place before its oldest.
@@ -250,12 +239,11 @@ struct Ring {
     head: Position,
     /// The leader's position reserved for a standby's next write.
     adopting: Option<Position>,
-    /// Count of adoptions, wrapping: a guard gives up the pending place only while its own was the
-    /// last; a guard lives one apply, never 2^32 more. Beside `leads`, a `u32` adds no size.
+    /// Wrapping count of adoptions: a guard gives up the pending place only while its own was the
+    /// last (a guard lives one apply, never 2^32 more). A `u32` beside `leads` adds no size.
     adoptions: u32,
     /// The store leads from takeover until it follows another history.
     leads: bool,
-    /// Whether no standby can follow the log ([`Log::kept_alone`]).
     alone: bool,
     /// The highest number taken under no term; later ones are past it ([`Ring::fresh`]) even after
     /// a restart lowered the head, so such a number names one write while the log lives.
@@ -266,7 +254,6 @@ struct Ring {
 }
 
 impl Ring {
-    /// Whether a reader continues from `at` ([`Ring::after`]).
     fn continues(&self, at: Position) -> bool {
         self.after(at).is_some()
     }
@@ -291,10 +278,9 @@ impl Ring {
         self.unnamed
     }
 
-    /// Starts the places after `first`, under no term: the head, the
-    /// ring's floor and the first place. The store's own line
-    /// takes the number too and keeps a higher one it stood at: no write
-    /// under no term is numbered at a place the log said was its first.
+    /// Starts the places after `first`, under no term: the head, the ring's floor and the first
+    /// place. The store's own line takes the number too and keeps a higher one it stood at, so no
+    /// write under no term is numbered at a place the log said was its first.
     fn start_after(&mut self, first: u64) {
         let at = Position {
             seq: first,
@@ -310,8 +296,8 @@ impl Ring {
 #[cfg(feature = "controller")]
 type LimitReader = Box<dyn Fn(u64) -> bool + Send + Sync>;
 
-/// The log of one store: its last replicated writes ([`Event`]) in one ring and one order of
-/// positions. A reader keeps its place for as long as the ring holds what follows it.
+/// The log of one store ([`Event`]s). A reader keeps its place for as long as the ring holds what
+/// follows it.
 ///
 /// A slot is at most 120 bytes. A membership event's rows stand apart (a replacement has two), 376
 /// bytes a row and its strings: about 0.57 KB an event at a short URL, one model and no label,
@@ -325,7 +311,6 @@ type LimitReader = Box<dyn Fn(u64) -> bool + Send + Sync>;
 ///   and its number is past every earlier one under no term, even after a restart lowered the head.
 /// - The store writes through [`Journal`] under its own locks, one push under the log's lock; a
 ///   read copies at most [`Log::BATCH`] entries under that lock and holds it across nothing else.
-/// - The listener is told a write once its store has let its locks go ([`Log::on_watched`]).
 /// - Fields are `repr(C)`, the lock first, so a read addresses the ring off the log's own pointer;
 ///   on a 64-bit target the order costs no padding. The build asserts both.
 #[repr(C)]
@@ -352,8 +337,7 @@ pub struct Log {
     has_limits: OnceLock<LimitReader>,
 }
 
-// The layout the log's doc states: the lock is the first field, and on a
-// 64-bit target the declared order leaves no padding between the fields.
+// The layout the log's doc states (lock first; no padding on a 64-bit target).
 const _: () = {
     assert!(mem::offset_of!(Log, ring) == 0);
     #[cfg(target_pointer_width = "64")]
@@ -379,12 +363,11 @@ impl fmt::Debug for Log {
 }
 
 impl Log {
-    /// The most entries one read copies out, whatever its reader asks: the
-    /// longest a reader holds the log's lock.
+    /// The most entries one read copies out, whatever its reader asks: the longest a reader holds
+    /// the log's lock.
     pub const BATCH: usize = 256;
 
-    /// A log that retains the last `watched` writes (at least one). It
-    /// carries no load row.
+    /// A log that retains the last `watched` writes (at least one). It carries no load row.
     pub fn new(watched: usize) -> Self {
         let watched = watched.max(1);
         Self {
@@ -413,36 +396,31 @@ impl Log {
         }
     }
 
-    /// Calls `told` after a write of the watched kinds and after a
-    /// restart: how a reader of those kinds learns the log moved without
-    /// polling it. `told` runs under no lock of the log or of the store: a
-    /// store's write is told once the store has let its locks go
-    /// ([`Journal::released`]), so what `told` wakes holds no writer back.
-    /// It is handed no place, so a telling takes no lock of the log: its
-    /// reader reads the head itself ([`Log::head`]), which stands at or
-    /// after each write told. Writes that landed together may be told
-    /// once.
+    /// Calls `told` after a write of the watched kinds and after a restart: how a reader of those
+    /// kinds learns the log moved without polling. `told` runs under no lock of the log or of the
+    /// store: a store's write is told once the store has let its locks go ([`Journal::released`]),
+    /// so what `told` wakes holds no writer back. It is handed no place, so a telling takes no
+    /// lock of the log: its reader reads the head ([`Log::head`]), which stands at or after each
+    /// write told. Writes that landed together may be told once.
     #[must_use]
     pub fn on_watched(mut self, told: impl Fn() + Send + Sync + 'static) -> Self {
         self.told = Some(Box::new(told));
         self
     }
 
-    /// The log with its places starting after `first`: the number a run
-    /// draws, so that a place of another run names no write of this one.
-    /// The head is that place under no term, and the next
-    /// write follows it: from there the log is its store's whole history
-    /// ([`Log::first`]). The number is one of the store's own line: after
-    /// a restart below it, a write under no term is numbered past it.
+    /// The log with its places starting after `first`: the number a run draws, so a place of
+    /// another run names no write of this one. The head is that place under no term and the next
+    /// write follows it: from there the log is its store's whole history ([`Log::first`]). The
+    /// number is one of the store's own line: after a restart below it, a write under no term is
+    /// numbered past it.
     #[must_use]
     pub fn starting_after(mut self, first: u64) -> Self {
         self.ring.get_mut().start_after(first);
         self
     }
 
-    /// The log of a replica whose lease lives in its own process. No other
-    /// replica can see that lease, so no standby follows the log
-    /// ([`Log::alone`]).
+    /// The log of a replica whose lease lives in its own process. No other replica can see that
+    /// lease, so no standby follows the log ([`Log::alone`]).
     #[must_use]
     pub fn kept_alone(mut self) -> Self {
         self.ring.get_mut().alone = true;
@@ -454,8 +432,8 @@ impl Log {
         self.ring.lock().alone
     }
 
-    /// The last write, with its term; the default before any. It is where
-    /// a cut of the rows stands: the rows are as that write left them.
+    /// The last write, with its term; the default before any. A cut of the rows stands here: the
+    /// rows are as that write left them.
     pub fn head(&self) -> Position {
         self.ring.lock().head
     }
@@ -476,16 +454,14 @@ impl Log {
         self.ring.lock().watched.limited
     }
 
-    /// The earliest place a reader continues from: every event after it is
-    /// retained.
+    /// The earliest place a reader continues from: every event after it is retained.
     pub fn floor(&self) -> Position {
         self.ring.lock().watched.floor
     }
 
-    /// The place before the store's first write, where a reader that holds
-    /// nothing joins the log: while the log is its store's whole history
-    /// and retains every write. `None` once the ring let its first write
-    /// go, and after a restart at another place (what the store held at a
+    /// The place before the store's first write, where a reader that holds nothing joins the log
+    /// while the log is its store's whole history and retains every write. `None` once the ring
+    /// let its first write go, and after a restart at another place (what the store held at a
     /// snapshot is no event here): that reader starts from a snapshot.
     pub fn first(&self) -> Option<Position> {
         let ring = self.ring.lock();
@@ -493,19 +469,16 @@ impl Log {
         (ring.watched.floor == first).then_some(first)
     }
 
-    /// The highest term the log has seen: the store's last take, or a later
-    /// term it applied an event of or restarted at. The store's own writes
-    /// are under it while the store leads, and under no term otherwise.
+    /// The highest term the log has seen: the store's last take, or a later term it applied an
+    /// event of or restarted at.
     pub fn term(&self) -> u64 {
         self.term.load(Ordering::Relaxed)
     }
 
-    /// The term the store followed, `None` while the store leads the log's
-    /// term and its own writes stand under it. The store follows before
-    /// its first take (term `0`) and once it applied an event or restarted
-    /// at a snapshot. A take at or below a term the log has seen starts no
-    /// lead and leaves that term here: the store writes under no term
-    /// until it takes a later one.
+    /// The term the store followed, `None` while the store leads the log's term and its own writes
+    /// stand under it. The store follows before its first take (term `0`) and once it applied an
+    /// event or restarted at a snapshot. A take at or below a term the log has seen starts no lead
+    /// and leaves that term here: the store writes under no term until it takes a later one.
     pub fn followed(&self) -> Option<u64> {
         let ring = self.ring.lock();
         (!ring.leads).then(|| self.term.load(Ordering::Relaxed))
@@ -524,7 +497,6 @@ impl Log {
         self.leads_in(&ring, term)
     }
 
-    /// [`Log::leads`] under a hold of the log's lock.
     fn leads_in(&self, ring: &Ring, term: u64) -> Result<(), NotLeading> {
         let seen = self.term.load(Ordering::Relaxed);
         if seen < term {
@@ -538,32 +510,26 @@ impl Log {
         }
     }
 
-    /// Whether a reader that another store's history left at `at`
-    /// continues from it: the log has that position under that term, so
-    /// the two share the history before it (the replication contract's
-    /// rejoin rule), and every event after it is retained. The log has a
-    /// place while the ring retains its event, and as the place before the
-    /// ring's oldest event, which is the place before every write until
-    /// the ring lets its first go. Refused: another term at the position,
-    /// a position past the head or one the log let go, and a position that
-    /// names no term (nobody led term `0`: two stores may each hold a write
-    /// of their own there, and so may one store before and after its
-    /// process restarts, since a number under no term lives as long as the
-    /// log and no longer).
+    /// Whether a reader that another store's history left at `at` continues from it: the log has
+    /// that position under that term, so the two share the history before it (the replication
+    /// contract's rejoin rule), and every event after it is retained. The log has a place while
+    /// the ring retains its event, and as the place before the ring's oldest event (the place
+    /// before every write until the ring lets its first go). Refused: another term at the
+    /// position, a position past the head or one the log let go, and a position that names no term
+    /// (nobody led term `0`: two stores may each hold a write of their own there, and so may one
+    /// store before and after its process restarts, since a number under no term lives as long as
+    /// the log and no longer).
     pub fn holds(&self, at: Position) -> bool {
         (at.term != 0 || at.seq == 0) && self.ring.lock().continues(at)
     }
 
-    /// Whether a standby's log stands behind `at` and may come to hold it
-    /// by the events it applies: a place past the head, under a term no
-    /// lower than the head's, and no further past the head than the writes
-    /// the log retains. A leader numbers its writes one after the other
-    /// and its terms never fall, so a later place under a lower term is
-    /// another history's. A leader whose log let go a write after this
-    /// head restores the standby from a snapshot, and the log restarts at
-    /// another place. A place that names no term is no leader's
-    /// ([`Log::holds`]). A controller's watch asks it, and no other build
-    /// of the crate.
+    /// Whether a standby's log stands behind `at` and may come to hold it by the events it
+    /// applies: a place past the head, under a term no lower than the head's, and no further past
+    /// the head than the writes the log retains. A leader numbers its writes one after the other
+    /// and its terms never fall, so a later place under a lower term is another history's. A
+    /// leader whose log let go a write after this head restores the standby from a snapshot, and
+    /// the log restarts at another place. A place that names no term is no leader's
+    /// ([`Log::holds`]).
     #[cfg(feature = "controller")]
     pub(crate) fn behind(&self, at: Position) -> bool {
         let head = self.ring.lock().head;
@@ -576,18 +542,14 @@ impl Log {
                 .is_some_and(|ahead| (1..=self.watched).contains(&ahead))
     }
 
-    /// Whether this log's own line of places passed `at` and the ring
-    /// retains it no more: a place under a term, numbered from where the
-    /// line started up to the ring's floor. The line starts at the place
-    /// before every write, and again at a restart's place: what the log
-    /// numbered before a restart is no part of it. A reader at a passed
-    /// place followed this history and fell behind the ring. A place
-    /// before the line's start, past the head or under no term is not one:
-    /// it may be another history's, and a place the log cannot tell reads
-    /// as that. A place of another run whose number falls inside the
-    /// passed range reads as passed: its odds are that range over the
-    /// places a run's start is drawn from. A controller's watch asks it,
-    /// and no other build of the crate.
+    /// Whether this log's own line of places passed `at` and the ring retains it no more: a place
+    /// under a term, numbered from where the line started up to the ring's floor. The line starts
+    /// at the place before every write, and again at a restart's place: what the log numbered
+    /// before a restart is no part of it. A reader at a passed place followed this history and
+    /// fell behind the ring. A place before the line's start, past the head or under no term is
+    /// not one: it may be another history's, and a place the log cannot tell reads as that. A
+    /// place of another run whose number falls inside the passed range reads as passed: its odds
+    /// are that range over the places a run's start is drawn from.
     #[cfg(feature = "controller")]
     pub(crate) fn passed(&self, at: Position) -> bool {
         let ring = self.ring.lock();
@@ -615,12 +577,10 @@ impl Log {
         Ok(())
     }
 
-    /// [`Log::read`] for a reader that comes back whether or not the log
-    /// moved, a watch's stream. `stamp` is what that one reader keeps
-    /// between its reads, and `after` is where it stands. While the log
-    /// stands as the read that set the stamp left it, nothing is read
-    /// (`out` is cleared) and no lock of the log is taken: the reader was
-    /// handed every entry after its place.
+    /// [`Log::read`] for a reader that comes back whether or not the log moved (a watch's
+    /// stream). While the log stands as the read that set `stamp` left it, nothing is read (`out`
+    /// is cleared) and no lock of the log is taken: the reader was handed every entry after
+    /// `after`, its place.
     ///
     /// A read sets the stamp where it reached the end of the log, under the lock every move takes
     /// (a write, a mark, a restart). A read that stopped short, at a full batch or a term change,
@@ -640,9 +600,8 @@ impl Log {
         Ok(())
     }
 
-    /// One batch for [`Log::read`] and [`Log::read_if_moved`]. Where it
-    /// reached the end of what the log holds, it says how often the log
-    /// had moved by then: a [`ReadStamp`] of the state it read.
+    /// One batch for [`Log::read`] and [`Log::read_if_moved`]. Where it reached the end of what the
+    /// log holds, it says how often the log had moved by then: a [`ReadStamp`] of the state read.
     fn batch(
         &self,
         after: Position,
@@ -740,10 +699,9 @@ impl Log {
         Some((result?, entry?))
     }
 
-    /// The term of a write of the store's own: the log's while the store
-    /// leads it, none otherwise. A store that follows another history, or
-    /// never led, writes under no term: after a snapshot's place the term
-    /// it led already named other writes.
+    /// The term of a write of the store's own: the log's while the store leads it, none otherwise
+    /// (it follows another history, or never led). After a snapshot's place the term it led
+    /// already named other writes.
     fn own(&self, ring: &Ring) -> u64 {
         if ring.leads {
             self.term.load(Ordering::Relaxed)
@@ -752,17 +710,16 @@ impl Log {
         }
     }
 
-    /// Whether the store took a term since the place `at` was asked for:
-    /// it leads a term above the place's. A guard is refused a place under
-    /// a term below the log's ([`Log::adopt`]), so the log's term rose
-    /// past it since, and by a take: the store leads.
+    /// Whether the store took a term since the place `at` was asked for: it leads a term above
+    /// the place's. A guard is refused a place under a term below the log's ([`Log::adopt`]), so
+    /// the log's term rose past it since, and by a take: the store leads.
     fn took_since(&self, ring: &Ring, at: Position) -> bool {
         ring.leads && at.term < self.term.load(Ordering::Relaxed)
     }
 
-    /// The store follows the history `at` stands in, a leader's event that
-    /// landed or a snapshot's place: the term it led is over, and no later
-    /// take is at or below the term it followed.
+    /// The store follows the history `at` stands in, a leader's event that landed or a
+    /// snapshot's place: the term it led is over, and no later take is at or below the term it
+    /// followed.
     fn follow(&self, ring: &mut Ring, at: Position) {
         ring.leads = false;
         self.term.fetch_max(at.term, Ordering::Relaxed);
@@ -779,10 +736,9 @@ impl Log {
         self.moved(ring);
     }
 
-    /// Notes that the watched kinds moved: a write of them, a mark, a
-    /// restart. `_held` is the log's lock, held: the count moves under it,
-    /// so a batch read under that lock names the state it read. The move
-    /// is told under no lock, and the count alone owes it ([`Log::tell`]).
+    /// Notes that the watched kinds moved. `_held` is the log's lock, held: the count moves under
+    /// it, so a batch read under that lock names the state it read. The move is told under no
+    /// lock, and the count alone owes it ([`Log::tell`]).
     fn moved(&self, _held: &Ring) {
         self.moves.fetch_add(1, Ordering::Release);
     }
@@ -880,8 +836,8 @@ impl Log {
     /// Joins the history of the leader this store follows from its start: `at` is that history's
     /// first position, the start of the leader's first term. A log still at the place its run drew
     /// is refused a guard there ([`Log::adopt`]), so it starts after the place before `at`, as
-    /// its leader did ([`Log::starting_after`]), and journals `at`, which writes no row. From here
-    /// the log is its leader's history from the first place on ([`Log::first`]). It follows the
+    /// its leader did ([`Log::starting_after`]), and journals `at`, which writes no row; from
+    /// here it is its leader's history from the first place on ([`Log::first`]). It follows the
     /// term, so a take of that term again starts no lead. A write of its own under no term is
     /// numbered past both the first place and the place its run drew. The listener is told at the
     /// end, under no lock of the log.
@@ -905,14 +861,12 @@ impl Log {
         Ok(())
     }
 
-    /// Start again at `at`, the position of a snapshot this store was
-    /// restored from: nothing is retained, the head is `at`,
-    /// and the next write follows it. A reader that stood anywhere else is
-    /// [`LogPositionLost`] at its next read, and the listener is told. The
-    /// store follows the snapshot's leader from here: the term it led is over,
-    /// so a late write of its own takes no position that term wrote before the
-    /// restart, and none a write of its own took under no term: it is numbered
-    /// past both.
+    /// Starts again at `at`, the position of a snapshot this store was restored from: nothing is
+    /// retained, the head is `at`, and the listener is told. A reader that stood anywhere else is
+    /// [`LogPositionLost`] at its next read. The store follows the snapshot's leader from here:
+    /// the term it led is over, so a late write of its own takes no position that term wrote
+    /// before the restart, and none a write of its own took under no term: it is numbered past
+    /// both.
     ///
     /// Refused as an event of that term would be ([`Log::adopt`]): a place
     /// under no term, a term below the highest the log has seen, and the
@@ -923,9 +877,8 @@ impl Log {
         Ok(())
     }
 
-    /// [`Log::restart`] with its telling left out: for a store that
-    /// restores inside its own locks and tells at their release
-    /// ([`Journal::released`]).
+    /// [`Log::restart`] without the telling: for a store that restores inside its own locks and
+    /// tells at their release ([`Journal::released`]).
     fn restart_untold(&self, at: Position) -> Result<(), LogPositionLost> {
         let mut ring = self.ring.lock();
         let term = self.term.load(Ordering::Relaxed);
@@ -941,10 +894,9 @@ impl Log {
     }
 }
 
-/// One leader's event being applied to a standby's store ([`Log::adopt`]).
-/// The place is this guard's own to give up: an applier that keeps one
-/// binding for its guards makes the next guard before the last one drops,
-/// and the last one leaves the next one's place.
+/// One leader's event being applied to a standby's store ([`Log::adopt`]). The place is this
+/// guard's own to give up: an applier that keeps one binding for its guards makes the next guard
+/// before the last one drops, and the last one leaves the next one's place.
 #[derive(Debug)]
 #[must_use = "the place is given up when the guard drops"]
 pub struct AdoptionGuard<'a> {
@@ -955,20 +907,17 @@ pub struct AdoptionGuard<'a> {
 }
 
 impl AdoptionGuard<'_> {
-    /// Whether the applier's write landed: the head is the adopted
-    /// position. A term's start writes no row, and the store's door for it
-    /// journals the place alone ([`Journal::term_followed`]). A store that
-    /// journaled nothing there is not the leader's twin: its tables did
-    /// not take the event, or a write of its own ended the hold first.
+    /// Whether the applier's write landed: the head is the adopted position. A term's start
+    /// writes no row, and the store's door for it journals the place alone
+    /// ([`Journal::term_followed`]). A store that journaled nothing there is not the leader's
+    /// twin: its tables did not take the event, or a write of its own ended the hold first.
     pub fn landed(&self) -> bool {
         self.log.head() == self.at
     }
 
-    /// Applies a leader's event that writes nothing to this store, the
-    /// first position of a term: the place alone is journaled, and the next
-    /// event follows it. A standby marks the place of a load row too: its
-    /// store keeps no load row. The listener is told at its end, under no
-    /// lock of the log.
+    /// Applies a leader's event that writes nothing to this store, the first position of a term:
+    /// the place alone is journaled. A standby marks the place of a load row too: its store keeps
+    /// no load row. The listener is told at its end, under no lock of the log.
     pub fn mark(&self) {
         self.record(Event::Term, || true);
     }
@@ -998,8 +947,8 @@ impl AdoptionGuard<'_> {
         true
     }
 
-    /// The place this guard asked for, taken from the log: none once a
-    /// write took it or a later guard asked for its own.
+    /// The place this guard asked for, taken from the log: none once a write took it or a later
+    /// guard asked for its own.
     fn pending(&self, ring: &mut Ring) -> Option<Position> {
         if ring.adoptions == self.nth {
             ring.adopting.take()
@@ -1027,9 +976,9 @@ impl Journal for Log {
         row: Option<&WorkerRow>,
         left: Option<&WorkerRow>,
     ) -> bool {
-        // A status has its own call and entry kind; kept as a membership entry it would have no
-        // wire form (no watch is told one, and a standby sent one stops). So nothing is appended,
-        // no applier's hold ends, and the answer is no.
+        // A status has its own call and entry kind; as a membership entry it would have no wire
+        // form (no watch is told one, and a standby sent one stops). Nothing is appended and no
+        // applier's hold ends.
         if matches!(change, MembershipChange::StatusChanged { .. }) {
             return false;
         }
@@ -1058,7 +1007,6 @@ impl Journal for Log {
         overloaded: bool,
         models: Arc<[String]>,
     ) -> bool {
-        // The list is shared as it was handed: no row is copied here.
         self.push(
             at,
             term,
@@ -1087,8 +1035,8 @@ impl Journal for Log {
         }
         self.term.store(term, Ordering::Relaxed);
         self.led.store(term, Ordering::Relaxed);
-        // The store took a lease: it applies no more of another leader's
-        // events, and the term starts with a position of its own.
+        // The store took a lease: it applies no more of another leader's events, and the term
+        // starts with a position of its own.
         ring.adopting = None;
         ring.leads = true;
         let at = Position {

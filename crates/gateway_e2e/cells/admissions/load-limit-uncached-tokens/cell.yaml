@@ -1,0 +1,64 @@
+shows: A load limit of sent.uncached_tokens counts a send at the tokens its worker still has to compute, so a new prompt counts whole, its repeat counts the floor, and a prompt the worker holds half of counts the other half.
+
+not_under:
+  - file: not-under-sent-tokens.yaml
+    why: Counted whole, the first two sends fill the limit, so the third would hold.
+
+workers:
+  # One decode pass every 100 ms: a request of 6,000 output tokens stays in flight.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 1 }
+  # The prime has ended, and its send has left the load limit.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+  # 64 tokens that no worker holds: the send counts 64.
+  - send:
+      as: cold
+      open: true
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64" }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # The same 64 tokens, which `a` holds now: the send counts the floor, 16.
+  - send:
+      as: repeat
+      open: true
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64" }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # The first 32 of them and 32 new ones: `a` holds half, and the send counts 32.
+  - send:
+      as: half
+      open: true
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132" }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # Until the three sends are counted. The neighbouring spec counts past
+  # this value, so the wait names the least.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, min: 0.875 }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  - received: { a: 4 }
+  # 64, 16 and 32 tokens of the 128.
+  - metric:
+      name: smg_policy_admission_load_limit_use_ratio
+      labels: { admission: gate }
+      is: 0.875
+  # Each of the three found the worker under its limit.
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: passed }
+      is: 3
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: would-hold }
+      is: 0

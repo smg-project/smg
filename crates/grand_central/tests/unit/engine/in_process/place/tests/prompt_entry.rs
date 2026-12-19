@@ -19,7 +19,7 @@ use crate::{
         decision::{Overlap, OverlapSource},
         decision_engine::{TextKey, TokenKey},
         in_process::single::tests::{
-            handed_whole_of, keyed_under_sessions, lending, lending_text, lent, Also,
+            handed_whole_of, keyed_under_sessions, lending, lending_text, lent, lent_with, Also,
         },
     },
 };
@@ -157,7 +157,9 @@ pub(super) fn holders(tree: &TokenTree, tokens: &[u32]) -> Vec<WorkerId> {
 /// `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_conversation_placed_by_the_one_call_goes_back_to_its_worker() {
-    let (engine, _tree) = lent("cache_aware", Also::Nothing);
+    let (engine, _tree) = lent_with("cache_aware", Also::Nothing, |doc| {
+        doc.view.max_block_hashes = 256;
+    });
     let engine = hosted(engine);
     let list = pool(8);
     let members = PublishedList::new(Arc::clone(&list));
@@ -185,6 +187,7 @@ fn a_conversation_placed_by_the_one_call_goes_back_to_its_worker() {
 fn a_conversation_of_text_placed_by_the_one_call_goes_back_to_its_worker() {
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
     document.generation = 1;
+    document.view.max_block_hashes = 256;
     let spec = AppliedSpec::validate(&document).expect("the document validates");
     let (engine, _tree) = lending_text(spec);
     let engine = hosted(engine);
@@ -207,7 +210,7 @@ fn a_conversation_of_text_placed_by_the_one_call_goes_back_to_its_worker() {
         assert_eq!(entry.asked.get(), 1, "the entry is asked for once");
         placement.id()
     };
-    // A thousand windows of text, past what a host hashes of a prompt.
+    // A thousand windows of text, past the 256-block cap pinned above.
     let mut said = "a system prompt of some length. ".repeat(2_000);
     let first = sent(&said);
     for turn in 1..32 {

@@ -754,6 +754,13 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     // Mistral Large 4's template ends at `[/INST]` whatever the request says (reasoning_effort rides in
     // its `[MODEL_SETTINGS]` block); the model writes `[THINK]` itself or not.
     ("mistral-large-4-1t-a52b", GenerationPrompt::ModelDecides),
+    // NemoChonk renders natively through mistral_common's v15 instruct tokenizer: the prompt ends
+    // at `[/INST]`, or at `[/TOOL_RESULTS]` behind a tool result (reasoning_effort rides in
+    // `[MODEL_SETTINGS]`), and the model writes `[THINK]` itself or not.
+    (
+        "nemochonk-flash-422b-a24b-preview",
+        GenerationPrompt::ModelDecides,
+    ),
     // Llama Nemotron: one JSON list of calls between `<TOOLCALL>` and `</TOOLCALL>`. The Super
     // template has a thought the model writes itself (`/no_think` in the system prompt closes it
     // in the prompt; the request's switch changes nothing); the Nano and DLER templates have none.

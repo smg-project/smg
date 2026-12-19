@@ -194,7 +194,10 @@ fn check_view(view: &ViewSpec, denied: &[&str]) -> Result<(), SpecError> {
         check_header_name(header, format!("view.headers[{i}]"), denied)?;
     }
     check_unique(&view.headers, "view.headers")?;
-    check_priority(&view.priority)?;
+    // The unwritten table is the crate's own and passes: only a written one is checked.
+    if !view.priority.is_default() {
+        check_priority(&view.priority)?;
+    }
     at.nonzero("block_size", view.block_size)?;
     at.number(
         "max_report_age_ms",
@@ -455,7 +458,7 @@ fn check_tenants(spec: &PolicySpec, told: bool, deferred: &mut Deferred) -> Resu
     if stating().next().is_some() && !read {
         deferred.note("tenants".to_owned(), "a tenant's priority");
     }
-    if !cfg!(feature = "in-process") && !super::is_default(&spec.view.priority) {
+    if !cfg!(feature = "in-process") && !spec.view.priority.is_default() {
         deferred.note("view.priority".to_owned(), "a request's priority");
     }
     Ok(())
@@ -2399,7 +2402,7 @@ impl PolicySpec {
         #[cfg(feature = "in-process")]
         {
             let states = self.tenants.values().any(|tenant| tenant.states_priority());
-            let states = states || !super::is_default(&self.view.priority);
+            let states = states || !self.view.priority.is_default();
             let matched = |binding: &BindingSpec| binding.matcher.priority.is_some();
             let holds = engine.admitted().is_some_and(|on| {
                 on.queues_requests()
