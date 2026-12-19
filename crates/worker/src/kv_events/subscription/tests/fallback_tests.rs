@@ -2,17 +2,19 @@ use tokio::sync::mpsc;
 
 use super::*;
 
-struct HeardLoads(mpsc::UnboundedSender<(i32, u32)>);
+struct HeardLoads(mpsc::UnboundedSender<(String, i32, u32)>);
 
 impl PushedLoadSink for HeardLoads {
     fn push_load(
         self: Arc<Self>,
-        _worker: &Arc<dyn Worker>,
+        worker: &Arc<dyn Worker>,
         dp_rank: i32,
         record: &EngineLoad,
         _received_at: Instant,
     ) {
-        let _ = self.0.send((dp_rank, record.running_requests));
+        let _ = self
+            .0
+            .send((worker.url().to_owned(), dp_rank, record.running_requests));
     }
 
     fn stream_connected(&self, _worker: &Arc<dyn Worker>) {}
@@ -72,7 +74,7 @@ async fn assert_falls_back_to_loads_only(events_script: Script, running_requests
         .await
         .expect("loads-only fallback delivers a pushed load record")
         .expect("load sink stays open");
-    assert_eq!(received, (0, running_requests));
+    assert_eq!(received, (worker.url().to_owned(), 0, running_requests));
 
     let asked: Vec<bool> = engine
         .calls()
@@ -140,6 +142,80 @@ async fn a_mid_stream_unimplemented_error_falls_back_to_loads_only() {
         19,
     )
     .await;
+}
+
+/// Loads-only fallback after `FAILED_PRECONDITION` keeps the shared multi-rank roster so non-carrier ranks receive their loads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loads_only_fallback_routes_non_carrier_rank_load_across_shared_roster() {
+    let script = Script::Split {
+        events: Box::new(Script::Refuse(Status::failed_precondition(
+            "SubscribeKvEvents: the relay for bogus://nowhere is down",
+        ))),
+        loads: Box::new(Script::StreamOpen(vec![Ok(load_only_batch(1, 23))])),
+    };
+    let engine = Arc::new(ScriptedEngine::new(script));
+    let connector: Arc<dyn EngineConnector> = Arc::clone(&engine) as Arc<dyn EngineConnector>;
+    let workers: Vec<Arc<dyn Worker>> = (0..2)
+        .map(|rank| {
+            Arc::new(
+                BasicWorkerBuilder::new("grpc://dp-fallback:9000")
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(no_health_check())
+                    .dp_config(rank, 2)
+                    .engine_connector(Arc::clone(&connector))
+                    .build(),
+            ) as Arc<dyn Worker>
+        })
+        .collect();
+    assert_ne!(workers[0].url(), workers[1].url());
+    let roster = Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&workers)));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let load_sink = Arc::new(HeardLoads(tx));
+    let weak_loads: Weak<dyn PushedLoadSink> =
+        Arc::downgrade(&load_sink) as Weak<dyn PushedLoadSink>;
+    let (leave, mut leaving) = oneshot::channel();
+    let carrier = Arc::clone(&workers[0]);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test awaits the spawned subscription task to completion"
+    )]
+    let task = tokio::spawn(async move {
+        let mut backoff = Backoff::new();
+        let url = carrier.url().to_string();
+        Rounds::subscription_loop(
+            carrier,
+            url,
+            roster,
+            Some((Arc::new(Said::default()), 7)),
+            "m".to_string(),
+            &mut leaving,
+            Some(weak_loads),
+            &mut backoff,
+        )
+        .await;
+    });
+
+    let received = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("loads-only fallback delivers rank-1 load record")
+        .expect("load sink stays open");
+    assert_eq!(received, (workers[1].url().to_owned(), 1, 23));
+
+    let asked: Vec<bool> = engine
+        .calls()
+        .into_iter()
+        .map(|(request, _)| request.loads_only)
+        .collect();
+    assert_eq!(asked, [false, true], "events once, then loads-only");
+
+    leave.send(()).expect("task waits on shutdown");
+    task.await.expect("task ends cleanly");
+    assert_eq!(
+        rx.try_recv().ok(),
+        None,
+        "only rank 1 receives the rank-1 load during fallback"
+    );
 }
 
 /// Transient `INTERNAL` and `UNAVAILABLE` refusals keep retrying events without loads fallback.
