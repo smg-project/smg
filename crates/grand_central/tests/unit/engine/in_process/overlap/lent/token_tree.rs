@@ -249,17 +249,17 @@ fn a_host_that_lends_both_trees_is_asked_for_no_token_tree_beside_an_index() {
     assert_eq!(tree.total_token_size(), 0);
 }
 
-/// The hashed record stops at 256 blocks. The tree can match beyond the shared 300-block prefix.
+/// The hashed record stops at 4,096 blocks. The tree can match beyond the shared 4,100-block prefix.
 #[test]
 fn conversations_alike_past_the_hashed_blocks_are_named_their_own_workers() {
     let (affinity, _) = lending(false);
     let bed = Bed::new(affinity, preset("cache_aware"), 4);
-    let head = tokens(1_000, 300);
+    let head = tokens(1_000, 4_100);
     let turn = |tail: u32, blocks: u32| [head.as_slice(), &tokens(tail, blocks)].concat();
     bed.keyed(&turn(900_000, 1), 0, Some(0));
     bed.keyed(&turn(800_000, 1), 0, Some(3));
-    assert_eq!(bed.keyed(&turn(900_000, 2), 0, None), [(0, 0, 301)]);
-    assert_eq!(bed.keyed(&turn(800_000, 2), 0, None), [(3, 0, 301)]);
+    assert_eq!(bed.keyed(&turn(900_000, 2), 0, None), [(0, 0, 4_101)]);
+    assert_eq!(bed.keyed(&turn(800_000, 2), 0, None), [(3, 0, 4_101)]);
     let hashes = hashed(&turn(900_000, 1));
     assert_eq!(hashes_of(&hashes), hashes_of(&hashed(&turn(800_000, 1))));
 }

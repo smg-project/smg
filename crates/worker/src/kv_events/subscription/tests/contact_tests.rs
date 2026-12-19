@@ -44,6 +44,7 @@ async fn a_stream_connect_without_a_batch_leaves_unreachable_and_breaker_open() 
     let sub = WorkerSubscription::<Said> {
         worker: &empty_loads,
         worker_url: empty_loads.url(),
+        roster: EngineRoster::single_cell(&empty_loads),
         role: Role::Loads,
         model_id: "m",
         load_sink: None,
@@ -83,6 +84,7 @@ async fn a_stream_connect_without_a_batch_leaves_unreachable_and_breaker_open() 
     let sub = WorkerSubscription::<Said> {
         worker: &live_loads,
         worker_url: live_loads.url(),
+        roster: EngineRoster::single_cell(&live_loads),
         role: Role::Loads,
         model_id: "m",
         load_sink: None,
