@@ -309,6 +309,20 @@ fn veto_ran(profile: Planned<'_>, veto: &str, emptied_by: &str) -> bool {
     false
 }
 
+#[inline(never)]
+fn earlier_hard_keep(
+    profile: Planned<'_>,
+    until: &'static str,
+    facts: &RequestFacts<'_>,
+    row: &Candidate,
+    cx: &Constraints<'_>,
+) -> bool {
+    profile
+        .hard_filters()
+        .take_while(|f| f.name() != until)
+        .all(|f| f.keep(facts, row, cx))
+}
+
 /// The rule, asked where a hard filter left a pass nobody: `emptied_by` with
 /// the rows the rule kept in `buf.kept` for the plan's pick ([`steered`]) and the
 /// lifted veto in `buf.lifted`, or the stage whose shed stands, `buf.kept` empty.
@@ -345,17 +359,14 @@ pub(super) fn emptied(
     if let Some(classes) = set.partnered {
         // A slot counts only if its worker reached the capacity check.
         if emptied_by == HasCapacity.name() && !cx.overload_lifted {
-            let earlier = profile
-                .hard_filters()
-                .take_while(|f| f.name() != emptied_by);
-            let refused_by_load = |row: &Candidate| {
-                row.has_capacity
+            for row in places::rows(set.candidates, cx) {
+                if row.has_capacity
                     && row.health.overloaded
                     && classed(classes, row.pair_class)
-                    && earlier.clone().all(|f| f.keep(facts, row, cx))
-            };
-            if places::rows(set.candidates, cx).any(refused_by_load) {
-                return NotOverloaded.name();
+                    && earlier_hard_keep(profile, emptied_by, facts, row, cx)
+                {
+                    return NotOverloaded.name();
+                }
             }
         }
         return emptied_by;
@@ -731,12 +742,14 @@ impl<'a> Half<'a> {
     /// of the side is judged by wherever the pair's default or a pair's
     /// shed reads one. No soft filter. On a side whose limit is set aside,
     /// the host's slot check is left out and the overload test stays.
-    fn hard(&self) -> impl Iterator<Item = &'a dyn Filter> {
+    fn hard(&self) -> impl Iterator<Item = &'a dyn Filter> + '_ {
         let aside = self.limit_aside;
         let filters = &self.profile.filters;
-        let listed = aside && filters.iter().any(|f| f.name() == NotOverloaded.name());
         self.profile.hard_filters().filter_map(move |f| {
             if aside && f.name() == HasCapacity.name() {
+                let listed = filters
+                    .iter()
+                    .any(|other| other.name() == NotOverloaded.name());
                 (!listed).then_some(&NotOverloaded as &dyn Filter)
             } else {
                 Some(f)
@@ -856,7 +869,8 @@ impl<'a> Half<'a> {
         if buf.is_empty() {
             return None;
         }
-        for hard in self.limit_aside().hard() {
+        let aside = self.limit_aside();
+        for hard in aside.hard() {
             buf.retain_by(hard, self.facts, self.rows, self.cx);
             if buf.is_empty() {
                 return Some(hard.name());

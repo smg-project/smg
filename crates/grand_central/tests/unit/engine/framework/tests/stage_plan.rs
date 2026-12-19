@@ -149,6 +149,26 @@ fn decisions_call_filter_soft_zero_times_after_build() {
         scorers: vec![],
         picker: Box::new(Best),
     };
+    let pair_prefill_drop = Profile {
+        name: "prefill-drop".into(),
+        filters: vec![
+            CountedFilter::wrap(Box::new(NotTried), Arc::clone(&soft_calls)),
+            CountedFilter::wrap(Box::new(Healthy), Arc::clone(&soft_calls)),
+            CountedFilter::wrap(Box::new(NotOverloaded), Arc::clone(&soft_calls)),
+            CountedFilter::wrap(Box::new(HasCapacity), Arc::clone(&soft_calls)),
+            CountedFilter::wrap(
+                Box::new(CustomFilter {
+                    name: "prefill-drop",
+                    soft: false,
+                    drop_even: false,
+                    drop_all: true,
+                }),
+                Arc::clone(&soft_calls),
+            ),
+        ],
+        scorers: vec![],
+        picker: Box::new(Best),
+    };
     let pair_decode = Profile {
         name: "decode".into(),
         filters: interleaved_filters(&soft_calls),
@@ -182,6 +202,7 @@ fn decisions_call_filter_soft_zero_times_after_build() {
             shadow_prefill,
             shadow_decode,
             encode_profile,
+            pair_prefill_drop,
         ],
         vec![
             Binding {
@@ -211,6 +232,15 @@ fn decisions_call_filter_soft_zero_times_after_build() {
                 decode_shadow: None,
                 sessions: None,
             },
+            Binding {
+                model: "p-drop".into(),
+                plan: Plan::PdPair,
+                profile: 6,
+                decode_profile: Some(2),
+                shadow: None,
+                decode_shadow: None,
+                sessions: None,
+            },
         ],
         1,
         Needs::default(),
@@ -228,21 +258,28 @@ fn decisions_call_filter_soft_zero_times_after_build() {
         ..RequestFacts::default()
     };
     let normal_pool = [candidate(0, 1), candidate(1, 2)];
-    let _ = engine.decide(&single_facts, &pool_facts, &normal_pool, &cx, &mut scratch);
+    let single_pick = engine.decide(&single_facts, &pool_facts, &normal_pool, &cx, &mut scratch);
+    assert_eq!(lead(&single_pick), Some(1));
 
     let mut over_pool = [candidate(0, 1), candidate(1, 2)];
     for row in &mut over_pool {
         row.health.overloaded = true;
     }
-    let _ = engine.decide(&single_facts, &pool_facts, &over_pool, &cx, &mut scratch);
+    let steered_pick = engine.decide(&single_facts, &pool_facts, &over_pool, &cx, &mut scratch);
+    assert_eq!(lead(&steered_pick), Some(1));
     engine.shed_when_all_vetoed(0);
-    let _ = engine.decide(&single_facts, &pool_facts, &over_pool, &cx, &mut scratch);
+    let single_shed = engine.decide(&single_facts, &pool_facts, &over_pool, &cx, &mut scratch);
+    assert_eq!(
+        shed_of(&single_shed),
+        Some((ShedReason::Saturated, "not-overloaded"))
+    );
 
     // 2. RowTest::keeps_hard on an unfolded profile with interleaved hard/soft filters.
-    if let Some(test) = engine.row_test_at(0, &single_facts, &cx) {
-        assert!(test.keeps_hard(&normal_pool[0]));
-        assert!(!test.keeps_hard(&over_pool[0]));
-    }
+    let test = engine
+        .row_test_at(0, &single_facts, &cx)
+        .expect("unfolded single profile must build RowTest");
+    assert!(test.keeps_hard(&normal_pool[0]));
+    assert!(!test.keeps_hard(&over_pool[0]));
 
     // 3. Pair plan: normal pair, overloaded decode lift, pair default, pair shadow, decode-again.
     let pair_facts = RequestFacts {
@@ -263,8 +300,9 @@ fn decisions_call_filter_soft_zero_times_after_build() {
         ..PairPools::default()
     };
     let live = engine.decide_pair(&pair_facts, &pool_facts, pools, &cx, &cx, &mut scratch);
-    if let Some(pick) = live.pick() {
-        let _ = engine.shadow_side(
+    let pick = live.pick().expect("normal pair must pick");
+    let prefill_shadow = engine
+        .shadow_side(
             1,
             PairSide::Prefill,
             &pair_facts,
@@ -275,8 +313,11 @@ fn decisions_call_filter_soft_zero_times_after_build() {
             pick,
             &mut scratch,
             &|_| None,
-        );
-        let _ = engine.shadow_side(
+        )
+        .expect("normal prefill shadow must decide");
+    assert!(prefill_shadow.pick().is_some());
+    let decode_shadow = engine
+        .shadow_side(
             1,
             PairSide::Decode,
             &pair_facts,
@@ -287,8 +328,33 @@ fn decisions_call_filter_soft_zero_times_after_build() {
             pick,
             &mut scratch,
             &|_| None,
-        );
+        )
+        .expect("normal decode shadow must decide");
+    assert!(decode_shadow.pick().is_some());
+
+    // Steering pair with overloaded prefills, a subsequent hard drop filter, and free decodes
+    // reaches `Half::waits_among`, `Half::emptied_limit_aside`, and `Half::refused_room`.
+    let mut over_prefills_free_decodes = paired(2);
+    for row in &mut over_prefills_free_decodes {
+        row.has_capacity = true;
+        row.health.overloaded = true;
     }
+    let drop_pools = PairPools {
+        prefills: &over_prefills_free_decodes,
+        decodes: &decodes,
+        table,
+        ..PairPools::default()
+    };
+    let drop_facts = RequestFacts {
+        model: "p-drop",
+        ..RequestFacts::default()
+    };
+    let drop_shed =
+        engine.decide_pair(&drop_facts, &pool_facts, drop_pools, &cx, &cx, &mut scratch);
+    assert_eq!(
+        shed_of(&drop_shed),
+        Some((ShedReason::NoEndpoints, "prefill-drop"))
+    );
 
     // Force decode overload lift and pair default + shadow_prefill (`reads_rows_alone`).
     for row in &mut prefills {
@@ -305,8 +371,11 @@ fn decisions_call_filter_soft_zero_times_after_build() {
     };
     let defaulted =
         engine.decide_pair(&pair_facts, &pool_facts, over_pools, &cx, &cx, &mut scratch);
-    if let Some(pick) = defaulted.pick() {
-        let _ = engine.shadow_side(
+    let pick = defaulted
+        .pick()
+        .expect("steered overloaded pair must default-pick");
+    let def_prefill_shadow = engine
+        .shadow_side(
             1,
             PairSide::Prefill,
             &pair_facts,
@@ -317,8 +386,11 @@ fn decisions_call_filter_soft_zero_times_after_build() {
             pick,
             &mut scratch,
             &|_| None,
-        );
-        let _ = engine.shadow_side(
+        )
+        .expect("defaulted prefill shadow must decide");
+    assert!(def_prefill_shadow.pick().is_some());
+    let def_decode_shadow = engine
+        .shadow_side(
             1,
             PairSide::Decode,
             &pair_facts,
@@ -329,12 +401,18 @@ fn decisions_call_filter_soft_zero_times_after_build() {
             pick,
             &mut scratch,
             &|_| None,
-        );
-    }
+        )
+        .expect("defaulted decode shadow must decide");
+    assert!(def_decode_shadow.pick().is_some());
 
-    // Pair shed path (`Half::refused_room`, `Half::emptied_limit_aside`, `Half::waits_among`).
+    // Pair shed path (`Count::WhollyOver`).
     engine.shed_when_all_vetoed(1);
-    let _ = engine.decide_pair(&pair_facts, &pool_facts, over_pools, &cx, &cx, &mut scratch);
+    let pair_shed =
+        engine.decide_pair(&pair_facts, &pool_facts, over_pools, &cx, &cx, &mut scratch);
+    assert_eq!(
+        shed_of(&pair_shed),
+        Some((ShedReason::Saturated, "not-overloaded"))
+    );
 
     // Decode-again with first partners (`pair/mod.rs` hard-filter open check).
     let (f_ends, f_classes) = table_of(&[&[1]]);
@@ -345,7 +423,7 @@ fn decisions_call_filter_soft_zero_times_after_build() {
         first: FirstPartners::new(&f_ends, &f_classes),
         ..PairPools::default()
     };
-    let _ = engine.decide_decode(
+    let decode_again = engine.decide_decode(
         &pair_facts,
         &pool_facts,
         first_pools,
@@ -353,6 +431,10 @@ fn decisions_call_filter_soft_zero_times_after_build() {
         None,
         &cx,
         &mut scratch,
+    );
+    assert_eq!(
+        shed_of(&decode_again),
+        Some((ShedReason::Saturated, "not-overloaded"))
     );
 
     // 4. EPD encode: open-encoder scan + `encode::saturation` shed path.
@@ -392,7 +474,7 @@ fn decisions_call_filter_soft_zero_times_after_build() {
         table,
         ..PairPools::default()
     };
-    let _ = engine.decide_encode_pair(
+    let enc_pick = engine.decide_encode_pair(
         &enc_facts,
         &pool_facts,
         enc_pools,
@@ -409,10 +491,11 @@ fn decisions_call_filter_soft_zero_times_after_build() {
         &mut scratch,
         &mut placed,
     );
+    assert!(enc_pick.pick().is_some());
     // Overloaded encoder triggers `encode::saturation`.
     encoders[0].health.overloaded = true;
     engine.shed_when_all_vetoed(2);
-    let _ = engine.decide_encode_pair(
+    let enc_shed = engine.decide_encode_pair(
         &enc_facts,
         &pool_facts,
         enc_pools,
@@ -428,6 +511,10 @@ fn decisions_call_filter_soft_zero_times_after_build() {
         &cx,
         &mut scratch,
         &mut placed,
+    );
+    assert_eq!(
+        shed_of(&enc_shed),
+        Some((ShedReason::Saturated, "not-overloaded"))
     );
 
     assert_eq!(
@@ -827,12 +914,11 @@ fn precomputed_shares_are_bit_identical_across_combine_and_ranked_paths() {
     );
 }
 
-/// Stable hard/soft partition preserves spec order on `Engine::profiles()`, runs hard filters
-/// before soft filters in both inline (<=16) and heap (>16) sizes, and keeps all-vetoed sheds
-/// and pair shadows identical with interleaved hard/soft filters.
+/// Stable hard/soft partition preserves spec order on `Engine::profiles()`, runs a leading hard
+/// prefix followed by soft runs in spec order through the boxed index layout, and names the
+/// rejecting hard filter on a single-plan shed even when soft filters precede it.
 #[test]
 fn interleaved_hard_and_soft_partition_preserves_order_and_sheds() {
-    // 19 filters (> 16 inline threshold): interleaved hard and soft.
     let soft_calls = Arc::new(AtomicUsize::new(0));
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mut filters: Vec<Box<dyn Filter>> = Vec::new();
@@ -845,7 +931,7 @@ fn interleaved_hard_and_soft_partition_preserves_order_and_sheds() {
         "f13", "f14", "f15", "f16", "f17", "f18",
     ];
     for (i, &name) in NAMES.iter().enumerate() {
-        let is_soft = i % 4 == 0;
+        let is_soft = matches!(i % 6, 2 | 3);
         expected_spec_order.push(name);
         if is_soft {
             expected_soft.push(name);
@@ -949,5 +1035,67 @@ fn interleaved_hard_and_soft_partition_preserves_order_and_sheds() {
     assert_eq!(
         shed_of(&decision),
         Some((ShedReason::NoEndpoints, "hard-after-overload"))
+    );
+}
+
+#[test]
+#[should_panic]
+fn planned_at_panics_when_plans_is_shorter_than_profiles() {
+    let mut engine = strict_engine();
+    engine.plans.pop();
+    let _ = engine.planned_at(0);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic]
+fn planned_new_rejects_stale_plan_after_filter_added() {
+    let mut profile = strict_profile();
+    let plan = StagePlan::of(&profile);
+    profile.filters.push(Box::new(HasCapacity));
+    let _ = Planned::new(&profile, &plan);
+}
+
+/// `Half::hard` must not scan filter names for `NotOverloaded` on rows rejected before `HasCapacity`.
+#[test]
+fn half_hard_skips_overload_name_scan_when_not_reaching_has_capacity() {
+    #[derive(Debug)]
+    struct NameCountFilter(Arc<AtomicUsize>);
+    impl Filter for NameCountFilter {
+        fn name(&self) -> &'static str {
+            self.0.fetch_add(1, Relaxed);
+            "name-count"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            true
+        }
+    }
+
+    let name_calls = Arc::new(AtomicUsize::new(0));
+    let profile = Profile {
+        name: "half-scan".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NameCountFilter(Arc::clone(&name_calls))),
+            Box::new(HasCapacity),
+        ],
+        scorers: vec![],
+        picker: Box::new(Best),
+    };
+    let plan = StagePlan::of(&profile);
+    let planned = Planned::new(&profile, &plan);
+    let mut unhealthy = candidate(0, 0);
+    unhealthy.health.healthy = false;
+    let rows = [unhealthy];
+    let facts = RequestFacts::default();
+    let cx = Constraints::default();
+
+    name_calls.store(0, Relaxed);
+    assert!(!Half::new(planned, 0, &facts, &rows, &cx).but_for_the_limit(&rows[0]));
+    assert_eq!(
+        name_calls.load(Relaxed),
+        0,
+        "Half::hard must not scan filter names before reaching HasCapacity"
     );
 }

@@ -126,7 +126,7 @@ pub(crate) use request_match::{HeaderAsked, RequestMatch, Tenant};
 pub(crate) use request_sharing::{BesideAPair, CountedRings, HoldersNamed, OfOneModel, RingRead};
 #[cfg(feature = "in-process")]
 pub(crate) use series::{render_hosts, render_session_table_full, render_spec};
-use stage_plan::{Planned, StagePlan};
+use stage_plan::{FilterParts, Planned, StagePlan};
 use stage_run::{
     combine_stages, keep_folded_rows, retain_rows, retain_soft_stage, STAGE_BATCH,
     STAGE_BATCH_MAX_ROWS,
@@ -151,6 +151,9 @@ pub trait Filter: Any + Send + Sync + Debug {
 
     fn keep(&self, facts: &RequestFacts<'_>, candidate: &Candidate, cx: &Constraints<'_>) -> bool;
 
+    /// Whether the filter steps aside where it would leave nothing. Fixed for
+    /// the filter's life: the engine reads it once, at its build
+    /// ([`Engine::new`]), and no decision asks it.
     fn soft(&self) -> bool {
         false
     }
@@ -3832,8 +3835,8 @@ fn filter(
         }
     }
     let (hard, soft) = match profile.filter_parts() {
-        Ok(slices) => slices,
-        Err((h, s)) => {
+        FilterParts::InOrder(hard, soft) => (hard, soft),
+        FilterParts::Reordered(h, s) => {
             std::hint::cold_path();
             for &i in h {
                 let f = &*profile.filters[i as usize];
@@ -5540,7 +5543,7 @@ fn whole_pass(
     by_rank: bool,
 ) -> Decision {
     let at = usize::from(index);
-    let (profile, rows) = (engine.planned_at(index), engine.row_tests[at]);
+    let (profile, rows) = (|| engine.planned_at(index), engine.row_tests[at]);
     // The stages take the fold with their set. Written in place and
     // first: by count, a copy of the set made for the stages behind the
     // fold's pass cost a pool put to them 17 instructions.
@@ -5565,18 +5568,18 @@ fn whole_pass(
                 .whole_of(candidates)
                 .filter(|_| engine.set_turns[at] && buf.kept_all(candidates.len()));
             if let Some(whole) = turned {
-                return turn_whole(profile, index, facts, pool, candidates, buf, whole.key);
+                return turn_whole(profile(), index, facts, pool, candidates, buf, whole.key);
             }
             if by_rank {
                 return rank_survivors(engine, index, facts, pool, candidates, buf);
             }
-            return score_survivors(profile, index, facts, pool, candidates, buf, None);
+            return score_survivors(profile(), index, facts, pool, candidates, buf, None);
         }
     }
     if by_rank {
         return run_ranked(engine, index, facts, pool, set, cx, buf);
     }
-    run_single(profile, index, facts, pool, set, cx, buf)
+    run_single(profile(), index, facts, pool, set, cx, buf)
 }
 
 /// The rows at a pool's front that settle whether the fold is asked about
