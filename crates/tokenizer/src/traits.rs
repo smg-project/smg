@@ -170,8 +170,15 @@ pub struct ChatTemplateOutput {
     /// header and the renderer honoured it, and when the final message was
     /// continued instead. A renderer with an encoder of its own writes the
     /// header whatever the request asked, as the engines' own encoders do,
-    /// and reports true; the reasoning decisions read this rather than the
-    /// request, since nothing opens a reasoning block without the header.
+    /// and reports true, except DeepSeek V4's after a final assistant
+    /// message and with no message: there it writes the header, as
+    /// DeepSeek's API does, when the request asks for it and no continued
+    /// message's text follows in thinking mode. With no message, the tools
+    /// the prompt lists or a non-empty JSON schema still make one: the
+    /// renderer puts them on an empty system message, and the header follows
+    /// it whatever the request asked. The reasoning decisions read this
+    /// rather than the request, since nothing opens a reasoning block
+    /// without the header.
     pub generation_prompt: bool,
 }
 

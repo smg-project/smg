@@ -1509,19 +1509,21 @@ fn ids_read_at_the_load_ask_the_model_only_across_a_gap() {
 /// (the gateway's `response_format` kwarg) as the encoder's
 /// `## Response Format:` block after the tools on the system message that
 /// carries them, or, without tools, on a system message at the very start
-/// (V4 puts both there in any case). The prompts compared whole (thinking off) are DeepSeek's API's
-/// for these requests (deepseek-recipe 0.2.3, whose prompt token counts the
-/// live API matched); the other checks pin where the block goes.
+/// (V4 puts both there in any case). The prompts rendered with the generation
+/// prompt and compared whole (thinking off) are DeepSeek's API's for these
+/// requests (deepseek-recipe 0.2.3, whose prompt token counts the live API
+/// matched); the other checks pin where the block goes.
 /// V4 writes nothing for a `json_object`, for which the API writes a sentence
 /// of its own, and V3.2, which the API does not serve, writes nothing at all;
 /// nor does a `text` format, a `null` kwarg or an empty schema.
 #[test]
 fn the_deepseek_renderers_write_the_requests_response_format() {
-    let render = |config: &serde_json::Value,
-                  messages: &[serde_json::Value],
-                  tools: Option<&[serde_json::Value]>,
-                  format: Option<serde_json::Value>,
-                  thinking: Option<bool>|
+    let render_with = |config: &serde_json::Value,
+                       messages: &[serde_json::Value],
+                       tools: Option<&[serde_json::Value]>,
+                       format: Option<serde_json::Value>,
+                       thinking: Option<bool>,
+                       add_generation_prompt: bool|
      -> String {
         let temp = TempDir::new().unwrap();
         let tokenizer_path = temp.path().join("tokenizer.json");
@@ -1536,7 +1538,7 @@ fn the_deepseek_renderers_write_the_requests_response_format() {
             .apply_chat_template(
                 messages,
                 ChatTemplateParams {
-                    add_generation_prompt: true,
+                    add_generation_prompt,
                     thinking,
                     tools,
                     template_kwargs: Some(&kwargs),
@@ -1544,6 +1546,13 @@ fn the_deepseek_renderers_write_the_requests_response_format() {
                 },
             )
             .unwrap()
+    };
+    let render = |config: &serde_json::Value,
+                  messages: &[serde_json::Value],
+                  tools: Option<&[serde_json::Value]>,
+                  format: Option<serde_json::Value>,
+                  thinking: Option<bool>| {
+        render_with(config, messages, tools, format, thinking, true)
     };
     let block = |schema: &str| {
         format!(
@@ -1677,9 +1686,10 @@ fn the_deepseek_renderers_write_the_requests_response_format() {
     assert!(!v32_text.contains("## Response Format"), "{v32_text}");
 
     // A text format, a `null` kwarg and an empty schema render the prompt of
-    // the request without one, no system turn added: a conversation that
-    // opens with an assistant turn shows one on V4 too, which writes no
-    // system token.
+    // the request without one, no system turn added. V4 writes no system
+    // token and opens an assistant turn with the header whether a message
+    // comes before it or not, so on V4 an empty system message put first
+    // would not change these prompts.
     let empty_schema =
         json!({"type": "json_schema", "json_schema": {"name": "answer", "schema": {}}});
     let assistant_first = [
@@ -1698,4 +1708,11 @@ fn the_deepseek_renderers_write_the_requests_response_format() {
             }
         }
     }
+    // It would change V4's prompt for an empty conversation rendered without
+    // the generation prompt: that prompt is the engine's, BOS alone, and the
+    // header would follow an empty system message put first.
+    assert_eq!(
+        render_with(&v4, &[], None, Some(empty_schema), off, false),
+        "<｜begin▁of▁sentence｜>"
+    );
 }
