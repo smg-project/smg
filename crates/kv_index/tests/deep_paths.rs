@@ -1,9 +1,10 @@
 //! A path of a tree is as deep as the prompts inserted along it nest: each
 //! shorter prefix of the one before splits it once more. Purging a tenant,
-//! evicting from the token tree and dropping a tree must hold on such a path
-//! with a small thread stack. Each
-//! case runs again in a child process, since a stack overflow aborts the
-//! process instead of failing the case.
+//! evicting from the token tree, dropping a tree, and the text tree's
+//! `snapshot`, restore (`from_snapshot`), `merge` (`merge_tree` /
+//! `merge_snapshot`), `pretty_print`, and `Debug` must hold on such a path
+//! with a small thread stack. Each case runs again in a child process, since a
+//! stack overflow aborts the process instead of failing the case.
 #![expect(clippy::expect_used)]
 
 use std::{process::Command, sync::Arc};
@@ -177,12 +178,13 @@ fn from_snapshot_skip_and_replace_hold_on_a_deep_text_path() {
         "from_snapshot_skip_and_replace_hold_on_a_deep_text_path",
         || {
             // 6,000 exceeds the 256 KiB overflow depth (~5,348 in release) of recursive skip.
+            // A valid sibling follows the malformed chain to prove skip advances the cursor.
             const SKIP_DEPTH: usize = 6_000;
-            let mut skip_nodes = Vec::with_capacity(SKIP_DEPTH + 1);
+            let mut skip_nodes = Vec::with_capacity(SKIP_DEPTH + 2);
             skip_nodes.push(SnapshotNode {
                 edge: String::new(),
                 tenants: Vec::new(),
-                child_count: 1,
+                child_count: 2,
             });
             for i in 0..SKIP_DEPTH {
                 skip_nodes.push(SnapshotNode {
@@ -195,6 +197,11 @@ fn from_snapshot_skip_and_replace_hold_on_a_deep_text_path() {
                     child_count: u32::from(i + 1 < SKIP_DEPTH),
                 });
             }
+            skip_nodes.push(SnapshotNode {
+                edge: "keep".to_string(),
+                tenants: vec![("w0".to_string(), 7)],
+                child_count: 0,
+            });
             let skip_snap = TreeSnapshot { nodes: skip_nodes };
 
             // Root with two children under 'a': a DEPTH chain replaced by a leaf.
@@ -222,7 +229,17 @@ fn from_snapshot_skip_and_replace_hold_on_a_deep_text_path() {
 
             on_small_stack(move || {
                 let skipped = Tree::from_snapshot(&skip_snap);
-                assert_eq!(skipped.total_char_size(), 0);
+                let survivor: TenantId = Arc::from("w0");
+                let skipped_snap = skipped.snapshot();
+                assert_eq!(skipped_snap.node_count(), 2);
+                assert_eq!(skipped_snap.nodes[1].edge, "keep");
+                assert_eq!(skipped.total_char_size(), "keep".len() + 1024);
+                assert_eq!(skipped.tenant_char_size(&survivor), "keep".len() + 1024);
+                assert_eq!(
+                    skipped.get_tenant_char_count(),
+                    skipped.get_used_size_per_tenant()
+                );
+
                 let replaced = Tree::from_snapshot(&replace_snap);
                 assert_eq!(replaced.total_char_size(), 1 + 1024);
                 assert_eq!(
@@ -240,7 +257,7 @@ fn merge_tree_and_merge_snapshot_hold_on_a_deep_text_path() {
         "merge_tree_and_merge_snapshot_hold_on_a_deep_text_path",
         || {
             // Case 1 (exact match), Case 2 (local prefix of remote), Case 3 (remote prefix of local),
-            // disjoint graft (clone_subtree + accumulate_tenant_counts), and merge_snapshot.
+            // disjoint graft (clone_subtree_as + accumulate_tenant_counts), and merge_snapshot.
             let local_exact = text_path();
             let remote_exact = text_path();
 
