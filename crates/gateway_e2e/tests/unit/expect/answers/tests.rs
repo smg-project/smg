@@ -1,5 +1,4 @@
 use super::*;
-use crate::expect::tests::answer;
 
 #[test]
 fn a_header_rule_holds_of_a_value_or_of_none() {
@@ -141,12 +140,8 @@ fn out_of_turn_follows_its_definition_for_every_short_sequence() {
                     workers.push(letters[number % letters.len()]);
                     number /= letters.len();
                 }
-                let got: Vec<Answer> = workers
-                    .iter()
-                    .map(|worker| answer(200, *worker, 2))
-                    .collect();
                 assert_eq!(
-                    out_of_turn(&got),
+                    out_of_turn(&workers),
                     first_out_of_turn(&workers),
                     "{workers:?}"
                 );
