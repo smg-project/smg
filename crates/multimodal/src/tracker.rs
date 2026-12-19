@@ -61,10 +61,9 @@ struct FetchKey {
     len: usize,
 }
 
-/// The settings a fetch runs under, the part of its key that is not the
-/// payload: two parts share a fetch exactly when these are equal. A `Copy`
-/// value compared field by field; the request's settings are one value, so
-/// every part of a request carries the same key without building it.
+/// The settings a fetch runs under, the part of its key that is not the payload: two parts
+/// share a fetch exactly when these are equal. The request's settings are one `Copy` value, so
+/// every part carries the same key without building it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum FetchSettings {
     Image {
@@ -75,9 +74,8 @@ enum FetchSettings {
     Video {
         min_frames: usize,
         max_frames: usize,
-        /// The sampling rate's bits: two rates are the same setting exactly
-        /// when they are the same number (the rate is finite and positive by
-        /// the time it is a setting).
+        /// The sampling rate's bits: two rates are the same setting exactly when they are the
+        /// same number (the rate is finite and positive by the time it is a setting).
         sample_fps_bits: u64,
         max_long_side_pixel: Option<u32>,
         sampling: FrameSampling,
@@ -112,18 +110,15 @@ impl FetchSettings {
     }
 }
 
-/// How many distinct payloads of one `FetchKey` a new part is compared
-/// against byte for byte. Past that the bucket is matched by digest, which
-/// keeps a request full of same-length, long-shared-prefix payloads at one
-/// pass over each payload instead of a pass per earlier candidate.
+/// How many distinct payloads of one `FetchKey` a new part is compared with byte for byte; past
+/// that, the bucket matches by digest, so each payload costs one pass, not one per candidate.
 const COMPARE_CANDIDATES: usize = 4;
 
 /// The fetching slots of one `FetchKey`, remembered so later parts can be
 /// matched against them.
 #[derive(Default)]
 struct Bucket {
-    /// The first distinct payloads, kept so parts can be compared against
-    /// them byte for byte.
+    /// The first distinct payloads, kept to compare parts with byte for byte.
     compared: Vec<Compared>,
     /// Later distinct payloads, kept as their digest only: nothing compares
     /// their bytes again, so the table does not hold them past their fetch.
@@ -187,9 +182,8 @@ impl FetchSourceKind {
         }
     }
 
-    /// The kind a URL part of a request is fetched as: a `data:` URL (the
-    /// tracker's rule: the scheme, however spelled) or a URL fetched over the
-    /// network.
+    /// The kind a URL part is fetched as: a `data:` URL (the tracker's rule: the scheme, however
+    /// spelled) or a URL fetched over the network.
     #[must_use]
     pub fn of_url(url: &str) -> Self {
         if is_data_url(url, "data:") {
@@ -355,14 +349,12 @@ impl AsyncMultiModalTracker {
         self
     }
 
-    /// Sample videos that name no `fps` at this rate (the caller's default for
-    /// its clips: a rate the request or the server's start states, else the
-    /// model's reference default) instead of the connector default. Under
-    /// [`FrameSampling::UpTo`] it is also the rate stated for the engine's
-    /// loader: a clip gives at most `floor(duration x rate)` frames, one at
-    /// least. The loader holds its rate to no range: under that rule a finite
-    /// rate above zero outside the range of a part's `fps` is the loader's
-    /// alone, and the sampling rate stays the connector default.
+    /// Sample videos that name no `fps` at this rate (the caller's default for its clips: a rate
+    /// the request or the server's start states, else the model's reference default) instead of
+    /// the connector default. Under [`FrameSampling::UpTo`] it is also the rate stated for the
+    /// engine's loader: a clip gives at most `floor(duration x rate)` frames, one at least. The
+    /// loader holds its rate to no range: a finite rate above zero outside the range of a part's
+    /// `fps` is the loader's alone, and the sampling rate stays the connector default.
     pub fn with_default_video_sample_fps(mut self, fps: Option<f64>) -> Self {
         self.default_video_sample_fps = fps;
         self
@@ -530,10 +522,9 @@ impl AsyncMultiModalTracker {
             len: source.len(),
         };
         let bucket = self.first_slot.entry(key).or_default();
-        // The first few distinct payloads are compared byte for byte: a repeat
-        // (the common case) matches the first one, a different payload usually
-        // differs within its first bytes. A part that differs from all of them
-        // cannot match them later either, so they never need a digest.
+        // The first few distinct payloads are compared byte for byte: a repeat (the common case)
+        // matches the first one, a different payload usually differs within its first bytes. A
+        // part that differs from all of them cannot match them later, so they need no digest.
         if let Some(first) = bucket
             .compared
             .iter()
@@ -548,8 +539,7 @@ impl AsyncMultiModalTracker {
             });
             return None;
         }
-        // Past them the bucket is matched by digest: one pass over this
-        // payload, and only its digest is kept.
+        // Past them: one pass over this payload, and only its digest is kept.
         bucket.hashed.first_or_keep(source.digest(), next)
     }
 
@@ -706,10 +696,9 @@ impl AsyncMultiModalTracker {
                         let fetching = fetch(connector, source);
                         tokio::spawn(async move {
                             let started = std::time::Instant::now();
-                            // A fetch that panics is reported too (the host's fault:
-                            // nobody's request), then its panic goes on to the join in
-                            // `finalize`. The future is not touched again after it,
-                            // hence the assertion.
+                            // A fetch that panics is reported too (the host's fault), then its
+                            // panic goes on to the join in `finalize`. The future is not touched
+                            // again, hence the assertion.
                             let result = AssertUnwindSafe(fetching).catch_unwind().await;
                             let (outcome, bytes) = match &result {
                                 Ok(fetched) => (
@@ -759,17 +748,13 @@ fn is_data_url(url: &str, canonical_data_prefix: &str) -> bool {
         || url::Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "data")
 }
 
-/// The fetch settings for one video: the part's `fps` when given (and
-/// valid), else the caller's default for its clips
-/// ([`AsyncMultiModalTracker::with_default_video_sample_fps`]), else the
-/// connector default; plus the
-/// long-side cap when given and the model's frame placement. Under
-/// [`FrameSampling::UpTo`] the caller's default is also the rate stated for
-/// the engine's loader ([`VideoFetchConfig::loader_fps`]), which reads the
-/// rate of a request and never a part's own, and holds it to no range: a
-/// finite default above zero is the loader's whatever its size, and outside
-/// the range of a part's rate it is the loader's alone, no sampling rate and
-/// no refusal.
+/// The fetch settings for one video: the part's `fps` when given (and valid), else the caller's
+/// default ([`AsyncMultiModalTracker::with_default_video_sample_fps`]), else the connector
+/// default; plus the long-side cap when given and the model's frame placement. Under
+/// [`FrameSampling::UpTo`] the caller's default is also the loader rate
+/// ([`VideoFetchConfig::loader_fps`]), which is a request's rate, never a part's, held to no
+/// range: a finite default above zero is the loader's whatever its size, and outside the range
+/// of a part's rate it is the loader's alone, no sampling rate and no refusal.
 fn video_fetch_config(
     fps: Option<f64>,
     max_long_side_pixel: Option<u32>,
@@ -870,9 +855,7 @@ mod video_param_tests {
             VideoFetchConfig::default().sample_fps
         );
 
-        // A model's own default is held to the same range as a requested one,
-        // right up to the edge of it: nothing reaches sampling unchecked just
-        // because the model named it rather than the caller.
+        // A model's own default is held to the same range as a requested one, edges included.
         assert!(video_fetch_config(Some(100.0), None, Some(1.0), FrameSampling::Even).is_err());
         for bad_default in [100.0, 5.1, 0.19, 0.0, -1.0, f64::NAN, f64::INFINITY] {
             assert!(
@@ -882,9 +865,8 @@ mod video_param_tests {
         }
     }
 
-    /// The engine's default loader reads the rate of a request and never a
-    /// part's own: under the budget sampler the caller's default is the
-    /// loader's rate, and no other placement carries one.
+    /// The loader reads a request's rate, never a part's: under the budget sampler the caller's
+    /// default is the loader's rate, and no other placement carries one.
     #[test]
     fn the_callers_default_rate_is_the_loaders_under_the_budget_sampler() {
         let budget = FrameSampling::UpTo { max_frames: 32 };
@@ -898,9 +880,8 @@ mod video_param_tests {
         let part_rate_alone = video_fetch_config(Some(0.5), None, None, budget).unwrap();
         assert_eq!(part_rate_alone.loader_fps, None);
 
-        // The loader holds a rate to no range: a default outside the range of
-        // a part's rate is the loader's all the same, beside a part's rate
-        // and without one, where it is no sampling rate and refuses nothing.
+        // The loader holds a rate to no range: a default outside a part's range is the loader's
+        // all the same, beside a part's rate and without one, and refuses nothing.
         let connector_default = VideoFetchConfig::default().sample_fps;
         for wide in [100.0, 5.1, 0.19] {
             let beside = video_fetch_config(Some(0.5), None, Some(wide), budget).unwrap();
@@ -911,7 +892,7 @@ mod video_param_tests {
                 (connector_default, Some(wide))
             );
         }
-        // What the loader reads as no rate is refused as a default, as before.
+        // What the loader reads as no rate is refused as a default.
         for no_rate in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             assert!(
                 video_fetch_config(None, None, Some(no_rate), budget).is_err(),
@@ -924,10 +905,8 @@ mod video_param_tests {
         assert_eq!(other_placement.loader_fps, None);
     }
 
-    /// The rate a request names, and the model's own default, reach the picks
-    /// as the doubles they are: 0.3 frames a second over 20 frames at 3 fps
-    /// picks the reference's `[0, 11]`, not the `[0, 10]` of the rate narrowed
-    /// to binary32 on the way.
+    /// A requested or default rate reaches the picks as the double it is: 0.3 fps over 20 frames at
+    /// 3 fps picks the reference's `[0, 11]`, not the `[0, 10]` of binary32.
     #[test]
     fn the_rate_reaches_the_picks_as_the_double_it_is() {
         let sampling = FrameSampling::UpToThenRate {
@@ -1216,10 +1195,9 @@ mod repeat_tests {
         assert_eq!(failed.1.bytes, 0, "{:?}", failed.1);
     }
 
-    /// Only native SGLang defers the cap to its Pillow processor; vLLM still
-    /// receives decoder-scaled frames, and the aligned resize makes their size
-    /// part of the clip's identity. Explicit caps survive every path. Runs
-    /// where ffmpeg and ffprobe are installed, skips elsewhere.
+    /// Only native SGLang defers the cap to its Pillow processor; vLLM still gets decoder-scaled
+    /// frames, whose size joins the clip's identity. Explicit caps survive every path. Needs
+    /// ffmpeg and ffprobe, else skips.
     #[tokio::test]
     async fn minimax_video_cap_is_deferred_only_for_sglang() {
         use base64::{engine::general_purpose::STANDARD, Engine};
@@ -1291,10 +1269,8 @@ mod repeat_tests {
         }
     }
 
-    /// MiniMax video clips resolve per-item `detail` (`low` = 504, `auto` = default,
-    /// `high` = 1288) on both aligned and SGLang paths, with explicit
-    /// `max_long_side_pixel` taking precedence over `detail`. Runs where ffmpeg
-    /// and ffprobe are installed, skips elsewhere.
+    /// Per-item `detail` (`low` = 504, `auto` = default, `high` = 1288) resolves on both paths;
+    /// an explicit `max_long_side_pixel` wins. Needs ffmpeg and ffprobe, else skips.
     #[tokio::test]
     async fn minimax_video_detail_tiers_and_cap_precedence() {
         use base64::{engine::general_purpose::STANDARD, Engine};
@@ -1484,8 +1460,7 @@ mod repeat_tests {
         assert_eq!(tracker.same_media_as(Modality::Video, one, &clip), Some(0));
     }
 
-    /// The settings key says what the formatted text said: equal settings are
-    /// one key, a difference in any field (the rate included) another.
+    /// Equal settings are one key; a difference in any field (the rate included) is another.
     #[test]
     fn fetch_settings_differ_exactly_where_the_settings_do() {
         let base = VideoFetchConfig::default();
@@ -1562,9 +1537,8 @@ mod repeat_tests {
         (media_type.to_string(), Arc::new(data.to_string()))
     }
 
-    /// A base64 source and the data URL it stands for are one payload to the
-    /// tracker: equal, of one length, kind and digest, so the second of the
-    /// two in a request joins the first's fetch.
+    /// A base64 source and its data URL are one payload (equal, same length, kind and digest),
+    /// so the second joins the first's fetch.
     #[test]
     fn a_base64_source_is_the_data_url_it_stands_for() {
         let as_data_url = FetchSource::DataUrl(Arc::new(TINY_PNG_URL.to_string()));
@@ -1634,9 +1608,8 @@ mod repeat_tests {
                 Some(slot)
             );
         }
-        // The first candidates are kept to be compared, so a part is compared
-        // against at most COMPARE_CANDIDATES payloads; the rest are kept as a
-        // digest and a slot only, so their bytes are not retained by the table.
+        // The first candidates are kept to be compared, so a part is compared with at most
+        // COMPARE_CANDIDATES payloads; the rest are a digest and a slot only.
         let bucket = tracker
             .first_slot
             .values()
@@ -1880,9 +1853,8 @@ mod repeat_tests {
 
     #[test]
     fn a_comma_typed_base64_source_never_joins_its_text_twin() {
-        // Four distinct data URLs fill the bucket's compare window, the fifth
-        // (the twin text) is kept by digest alone; the comma-typed base64
-        // source has a kind of its own and never reaches that bucket.
+        // Four distinct data URLs fill the compare window, the fifth (the twin text) is kept by
+        // digest alone; the comma-typed base64 source has its own kind and never reaches it.
         let mut tracker = tracker();
         let data = "A".repeat(16);
         let text = |payload: &str| {
