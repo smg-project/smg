@@ -240,6 +240,11 @@ impl Link {
         self.shared.closed().await;
     }
 
+    /// The end [`Self::closed`] waits for, as a reader that holds no link: its wait errs there.
+    pub(crate) fn session_end(&self) -> watch::Receiver<()> {
+        self.shared.stopped()
+    }
+
     /// The reports the line dropped at its bound ([`Self::queue_frame`]).
     pub fn frames_dropped(&self) -> usize {
         self.shared.frames_dropped()
