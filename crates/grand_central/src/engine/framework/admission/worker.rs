@@ -1,6 +1,7 @@
 //! Each membership tracks its own load, overload marks and remaining room.
 
 use std::{
+    panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
             fence, AtomicI64, AtomicU32, AtomicU64,
@@ -21,6 +22,7 @@ use super::{
 };
 use crate::{
     engine::{
+        framework::release,
         records::{DecisionClock, WorkerVerdict},
         view::{Role, WorkerId},
     },
@@ -129,6 +131,14 @@ impl Tally {
     pub(super) fn add(&self, part: Part, left: i64) {
         self.requests.fetch_add(1, SeqCst);
         self.tokens.fetch_add(i64::from(part.tokens), SeqCst);
+        if left != 0 {
+            self.left.fetch_add(left, SeqCst);
+        }
+    }
+
+    pub(super) fn more(&self, (requests, tokens, left): (i64, i64, i64)) {
+        self.requests.fetch_add(requests, SeqCst);
+        self.tokens.fetch_add(tokens, SeqCst);
         if left != 0 {
             self.left.fetch_add(left, SeqCst);
         }
@@ -326,31 +336,43 @@ impl LoadLimits {
     }
 }
 
-/// Defers `+free` deltas produced by clearing CAS transitions in [`Since::stabilize`]
-/// until the follow-up re-cross finishes, and absorbs matching `-free` deltas from
-/// re-crosses or subsequent set transitions so `PoolRoom::free` never transiently
-/// exceeds its true count and a self-canceling re-cross does not spuriously dip
-/// `free` or close the latch, while guaranteeing every remaining delta is flushed on
-/// drop.
+/// Defers `+free` deltas from clearing transitions in [`Since::stabilize`] and
+/// [`Since::commit_restate`] until revalidation finishes, absorbing matching `-free`
+/// deltas so `PoolRoom::free` never transiently exceeds its true count. On unwind,
+/// restores unverified cleared marks, fails closed with rechecked non-live crossings
+/// when armed, and flushes remaining deltas.
 struct PendingFree<'a> {
+    since: &'a Since,
     load_limits: &'a LoadLimits,
     pool: usize,
     deltas: [i32; BandEntries::LEVELS],
+    unverified: u64,
+    staged: u64,
+    staged_turn: Option<u32>,
+    fail_closed: bool,
+    armed: bool,
     any: bool,
 }
 
 impl<'a> PendingFree<'a> {
     #[inline]
-    fn new(load_limits: &'a LoadLimits, pool: usize) -> Self {
+    fn new(since: &'a Since, fail_closed: bool) -> Self {
         Self {
-            load_limits,
-            pool,
+            since,
+            load_limits: &since.load_limits,
+            pool: since.pool,
             deltas: [0; BandEntries::LEVELS],
+            unverified: 0,
+            staged: 0,
+            staged_turn: None,
+            fail_closed,
+            armed: true,
             any: false,
         }
     }
 
     fn defer(&mut self, mid: u64, next: u64) {
+        self.unverified |= mid & !next;
         let queue_rules = self.load_limits.queue_rules;
         if self.load_limits.enforced_queue_pools() & (1 << self.pool) == 0
             || (mid ^ next) & queue_rules == 0
@@ -368,7 +390,7 @@ impl<'a> PendingFree<'a> {
         }
     }
 
-    /// Applies a closing transition `(was, is)` (`is = was | added`), cancelling
+    /// Applies `(was, is)`, deferring `+free` gains and cancelling
     /// any `-free` delta against a previously deferred `+free` at the same level
     /// before touching `PoolRoom::free`. Returns whether any level's published
     /// `free` count actually decreased and needs [`LoadLimits::close`].
@@ -402,6 +424,7 @@ impl<'a> PendingFree<'a> {
     }
 
     fn flush(mut self) -> bool {
+        self.armed = false;
         self.apply()
     }
 
@@ -431,6 +454,23 @@ impl<'a> PendingFree<'a> {
 
 impl Drop for PendingFree<'_> {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut marks = self.unverified;
+        if self.fail_closed {
+            marks |= self.since.unwind_marks(self.staged, self.staged_turn);
+        }
+        if marks != 0 {
+            let was = self.since.load.over.fetch_or(marks, SeqCst);
+            let closed = self.apply_closing(was, was | marks);
+            if closed
+                || (self.fail_closed
+                    && self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0)
+            {
+                self.load_limits.close(self.pool);
+            }
+        }
         if self.apply() {
             self.load_limits.latched();
             self.load_limits.owe();
@@ -576,10 +616,15 @@ impl Since {
 
     #[cold]
     #[inline(never)]
-    fn crossed_with_pending(&self, pending: Option<&mut PendingFree<'_>>) -> u64 {
+    fn crossed_with_pending(&self, mut pending: Option<&mut PendingFree<'_>>) -> u64 {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
         let mut marks = 0;
+        if let Some(pending) = pending.as_deref_mut().filter(|p| p.fail_closed) {
+            pending.staged = 0;
+            let turn = self.load.restating.load(SeqCst);
+            pending.staged_turn = (turn & 1 == 0).then_some(turn);
+        }
         let rules = load_limits.readings(&self.load);
         for (at, (rule, stated)) in rules.enumerate() {
             if rule.pool != self.pool || !rule.reads_sends() {
@@ -592,9 +637,19 @@ impl Since {
             let added = rule.added_on(&self.load);
             for level in 0..entries.levels() {
                 if load_limits.reaches(rule.marks(entries, level, cap).0, held, added) {
-                    marks |= over_bit(at, level);
+                    let bit = over_bit(at, level);
+                    marks |= bit;
+                    if rule.terms.in_flight == 0.0 {
+                        if let Some(pending) = pending.as_deref_mut().filter(|p| p.fail_closed) {
+                            pending.staged |= bit;
+                        }
+                    }
                 }
             }
+        }
+        if let Some(pending) = pending.as_deref_mut() {
+            pending.staged = 0;
+            pending.staged_turn = None;
         }
         if self.load.over.load(SeqCst) & marks == marks {
             return 0;
@@ -635,6 +690,53 @@ impl Since {
         self.stabilize(true)
     }
 
+    fn unwind_marks(&self, staged: u64, staged_turn: Option<u32>) -> u64 {
+        let load_limits = &*self.load_limits;
+        let entries = &load_limits.hold.entries;
+        let counted_mask = self.load.over.load(SeqCst);
+        let turn = self.load.restating.load(SeqCst);
+        let consistent = turn & 1 == 0;
+        let staged_valid = staged != 0 && consistent && staged_turn == Some(turn);
+        let mut marks = 0u64;
+        for (at, (rule, stated)) in load_limits.readings(&self.load).enumerate() {
+            if rule.pool != self.pool || !rule.reads_sends() {
+                continue;
+            }
+            marks |= uncounted_bit(at);
+            if consistent && rule.terms.in_flight == 0.0 && counted_mask & uncounted_bit(at) == 0 {
+                let (held, cap) = stated.read();
+                let added = rule.added_on(&self.load);
+                if self.load.restating.load(SeqCst) == turn {
+                    for level in 0..entries.levels() {
+                        let bit = over_bit(at, level);
+                        let (over, back) = rule.marks(entries, level, cap);
+                        let keep_staged = staged_valid
+                            && staged & bit != 0
+                            && !load_limits.is_back((over, back), held, added, 0.0);
+                        if keep_staged || load_limits.reaches(over, held, added) {
+                            marks |= bit;
+                        }
+                    }
+                }
+            }
+        }
+        marks
+    }
+
+    /// Rechecks marks on unwind; if that check panics, [`PendingFree`] marks
+    /// send-reading rules on this pool uncounted while preserving rechecked
+    /// staged and non-`in_flight` crossings.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn recheck_unwind(&self, notify_resized: bool) {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+            let pending = PendingFree::new(self, true);
+            let _ = self.stabilize_with_pending(notify_resized, pending);
+        })) {
+            release(payload);
+        }
+    }
+
     /// Rechecks an unobservable `sent.in_flight` member (no `WorkerRuntime`
     /// observer), serialized under `Admitted::kept`. On a sized pool, only owes
     /// a sizing wake when live `in_flight` actually fell below the last observed
@@ -657,14 +759,18 @@ impl Since {
 
     /// Reconciles overload marks on this member until both clearing CAS
     /// transitions (re-crossed before publishing `+free`) and newly added CAS
-    /// marks (revalidated on live `sent.in_flight` members) stabilize.
+    /// marks stabilize.
     #[cold]
     #[inline(never)]
     fn stabilize(&self, notify_resized: bool) -> bool {
-        let mut pending = PendingFree::new(&self.load_limits, self.pool);
+        self.stabilize_with_pending(notify_resized, PendingFree::new(self, false))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn stabilize_with_pending(&self, notify_resized: bool, mut pending: PendingFree<'_>) -> bool {
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
-        let live = self.load.live_worker.is_some();
         loop {
             let step = self.rejudged_step(notify, &mut pending);
             notify = false;
@@ -679,7 +785,8 @@ impl Since {
                 recrossed = self.crossed_with_pending(Some(&mut pending));
                 net_cleared &= !recrossed;
             }
-            if !live || (recrossed == 0 && step.added == 0) {
+            pending.unverified = 0;
+            if recrossed == 0 && step.added == 0 {
                 break;
             }
         }
@@ -709,6 +816,10 @@ impl Since {
                 was = self.load.over.load(SeqCst);
                 continue;
             }
+            if pending.fail_closed {
+                pending.staged = 0;
+                pending.staged_turn = Some(turn);
+            }
             let mut next = was;
             let rules = load_limits.readings(&self.load);
             for (at, (rule, stated)) in rules.enumerate() {
@@ -724,7 +835,11 @@ impl Since {
                     let overloaded = if was & bit != 0 {
                         !load_limits.is_back((over, back), held, added, 0.0)
                     } else {
-                        load_limits.reaches(over, held, added)
+                        let crossed = load_limits.reaches(over, held, added);
+                        if crossed && pending.fail_closed && rule.terms.in_flight == 0.0 {
+                            pending.staged |= bit;
+                        }
+                        crossed
                     };
                     if overloaded {
                         next |= bit;
@@ -733,6 +848,8 @@ impl Since {
                     }
                 }
             }
+            pending.staged = 0;
+            pending.staged_turn = None;
             if self.load.restating.load(SeqCst) != turn {
                 // A restate began inside the reads: judge again.
                 was = self.load.over.load(SeqCst);
@@ -749,6 +866,8 @@ impl Since {
                     deferred: false,
                 };
             }
+            #[cfg(test)]
+            super::tests::run_the_rejudge_step();
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     let added = next & !was;
@@ -785,26 +904,45 @@ impl Since {
     }
 
     /// Keep marks set or cleared since this restate began, then check any mark
-    /// we cleared. Answers whether this restate cleared an overload or
-    /// not-ready mark.
+    /// or uncounted state we cleared. Answers whether this restate cleared an
+    /// overload or not-ready mark or restored room.
+    #[cfg(test)]
     pub(super) fn restated(&self, read: u64, is: u64) -> bool {
+        self.commit_restate(read, is, false)
+    }
+
+    /// Commits a restate's verdict transition, ends the restate turn when
+    /// `ends_turn` is set, and holds `+free` deltas in [`PendingFree`] through
+    /// racing-send and deferred-`rejudge` revalidation.
+    pub(super) fn commit_restate(&self, read: u64, is: u64, ends_turn: bool) -> bool {
         let mut was = read;
         loop {
             let moved = was ^ read;
             let next = (is & !moved) | (was & moved);
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
+                    let cleared_bits = was & !next & !UNREPORTED;
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
+                    let mut pending = PendingFree::new(self, true);
                     if was != next {
-                        self.load_limits.moved(self.pool, was, next);
-                        if cleared {
-                            // A send may have seen a mark that the restate just cleared.
-                            self.judged();
+                        if pending.apply_closing(was, next) {
+                            self.load_limits.close(self.pool);
                         }
+                        pending.unverified = cleared_bits;
                     }
-                    if was != read {
-                        // The judgment read the tally before a pick or a clear that ran since.
-                        cleared |= self.rejudged();
+                    if ends_turn {
+                        self.load.restating.fetch_add(1, SeqCst);
+                    }
+                    let flagged = self.load.rejudge.swap(false, SeqCst);
+                    // A send or resize may have seen a mark or uncounted state that the restate just cleared.
+                    let recrossed = cleared_bits != 0
+                        && (self.load.on.past(&self.load.near) || self.load.in_flight_past_near())
+                        && self.crossed_with_pending(Some(&mut pending)) != 0;
+                    let rejudge = was != read || flagged;
+                    if rejudge || recrossed {
+                        cleared |= self.stabilize_with_pending(rejudge, pending);
+                    } else {
+                        cleared |= pending.flush();
                     }
                     return cleared;
                 }
@@ -820,6 +958,9 @@ impl Since {
         self.load_limits.size_on(self.pool, (id, first), None);
         let was = self.load.over.fetch_or(UNCOUNTED, SeqCst);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
+        if self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0 {
+            self.load_limits.close(self.pool);
+        }
     }
 }
 
