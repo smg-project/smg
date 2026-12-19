@@ -766,48 +766,29 @@ pub(crate) fn render_messages(
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<PromptScratchHold, DsEncodingError> {
-    // The request's tools ride on the first system message, or on an empty
-    // system message put ahead of the conversation when none stands (the
-    // engine's rule); they are read where they lie, never copied into it.
-    // The carrier keeps its rank among the system turns: no step below drops
-    // or moves a system turn while tools are defined, and a turn that reads
-    // as a system turn only once its marks (in a key or a value) are stripped
-    // stands ahead of it. The request's response format goes on the same
-    // message, as the message's own `response_format`, which the turn writes
-    // after the tools (DeepSeek's API writes it there); without tools it goes
-    // on a system message at the very start, an empty one put first when the
-    // conversation does not open with one (DeepSeek's API's rule). System
-    // turns survive the thinking drop, so it stays with them.
+    // The request's tools and its response format go on a system message at
+    // the start of the conversation, the format after the tools: the
+    // conversation's first message when it is a system message, else an
+    // empty one put ahead of it, even where a system message stands further
+    // on. That is DeepSeek's API's rule (deepseek-recipe 0.2.3, V4.1's
+    // `render_conversation`); the checkpoint's encoder writes the tools on
+    // the first system message wherever it stands. The tools are read where
+    // they lie, never copied into the message, and the format is the
+    // message's own `response_format`. The carrier is the first message,
+    // found by its place: no step below moves it (the merge and the sort
+    // keep it first, and system turns survive the thinking drop). Its role
+    // is read as sent, so a first turn that reads as a system turn only once
+    // its marks are stripped gets an empty one ahead of it.
     let request_tools = request_tools.filter(|tools| !tools.is_empty());
     let request_response_format = request_response_format.filter(truthy);
-    let mut carrier_rank = 0;
-    let carrier_index = if request_tools.is_some() {
-        Some(
-            match messages.iter().position(|m| text(m, "role") == "system") {
-                Some(index) => {
-                    carrier_rank = marks::without_marks(&messages[..index])
-                        .iter()
-                        .filter(|m| text(m, "role") == "system")
-                        .count();
-                    index
-                }
-                None => {
-                    messages.insert(0, json!({ "role": "system", "content": "" }));
-                    0
-                }
-            },
-        )
-    } else if request_response_format.is_some() {
-        if messages.first().is_none_or(|m| text(m, "role") != "system") {
-            messages.insert(0, json!({ "role": "system", "content": "" }));
-        }
-        Some(0)
-    } else {
-        None
-    };
+    if (request_tools.is_some() || request_response_format.is_some())
+        && messages.first().is_none_or(|m| text(m, "role") != "system")
+    {
+        messages.insert(0, json!({ "role": "system", "content": "" }));
+    }
     if let (Some(format), Some(carrier)) = (
         request_response_format,
-        carrier_index.and_then(|index| messages[index].as_object_mut()),
+        messages.first_mut().and_then(Value::as_object_mut),
     ) {
         carrier.insert("response_format".into(), format);
     }
@@ -837,14 +818,8 @@ pub(crate) fn render_messages(
     if params.add_default_bos_token {
         prompt.push_str(BOS);
     }
-    let carrier = request_tools.as_ref().and_then(|_| {
-        full_messages
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| text(m, "role") == "system")
-            .nth(carrier_rank)
-            .map(|(index, _)| index)
-    });
+    // The first message carries the request's tools (see above).
+    let carrier = request_tools.is_some().then_some(0);
     let carried_tools: Option<Vec<&Value>> = request_tools
         .as_deref()
         .map(tools_from_openai_format)
@@ -1439,7 +1414,8 @@ mod tests {
                 messages = rewritten;
             }
 
-            // Rule D4, as the generator and `render_messages` apply it: the
+            // Rule D4, as the generator applied it (the checkpoint's rule;
+            // `render_messages` follows DeepSeek's API instead): the
             // request's tools land on the first system message wherever it
             // sits; without one, an empty system message is inserted up front
             // and carries them.
@@ -1705,8 +1681,10 @@ mod tests {
         }
     }
 
-    fn render(messages: Vec<Value>, tools: Option<&[Value]>) -> String {
-        render_messages(messages, tools, None, ThinkingMode::Chat, &params(None))
+    /// The marked chat-mode prompt of a render with the request's tools and
+    /// response format.
+    fn render(messages: Vec<Value>, tools: Option<&[Value]>, format: Option<Value>) -> String {
+        render_messages(messages, tools, format, ThinkingMode::Chat, &params(None))
             .unwrap()
             .to_owned()
     }
@@ -1719,38 +1697,126 @@ mod tests {
         } })]
     }
 
+    /// The request's tools go on a system message at the start of the
+    /// conversation, as DeepSeek's API puts them: the conversation's first
+    /// message when it is a system message, else an empty one put first,
+    /// even where a system message stands further on, which then renders
+    /// where it stands without them. The tools are read where they lie: the
+    /// prompt is the one of a copy that carries them on that message. A first
+    /// turn whose role reads `system` only once its marks go is not a system
+    /// message, and the turns behind the carrier do not take its tools. A
+    /// request that lists no tool keeps its messages.
     #[test]
-    fn request_tools_render_where_a_copy_would_lay_them() {
+    fn request_tools_go_on_a_system_message_at_the_start_of_the_conversation() {
         let tools = weather_tools();
+        let carrying = |mut message: Value| {
+            message["tools"] = Value::Array(tools.clone());
+            message
+        };
         let system = json!({ "role": "system", "content": "S" });
-        for (case, messages) in [
-            ("first", vec![system.clone(), user("q")]),
-            ("middle", vec![user("q"), system.clone(), user("r")]),
-            ("absent", vec![user("q")]),
+        let empty = json!({ "role": "system", "content": "" });
+        let marked = vec![
+            json!({ "role": "sys\u{FDD0}tem", "content": "A" }),
+            json!({ "ro\u{FDD0}le": "system", "content": "B" }),
+            system.clone(),
+            user("q"),
+        ];
+        for (case, messages, laid) in [
             (
-                "behind turns that read system once their marks go",
+                "a system message further on",
+                vec![user("q"), system.clone(), user("r")],
                 vec![
-                    json!({ "role": "sys\u{FDD0}tem", "content": "A" }),
-                    json!({ "ro\u{FDD0}le": "system", "content": "B" }),
-                    system.clone(),
+                    carrying(empty.clone()),
                     user("q"),
+                    system.clone(),
+                    user("r"),
                 ],
             ),
+            (
+                "a system message first",
+                vec![system.clone(), user("q")],
+                vec![carrying(system.clone()), user("q")],
+            ),
+            (
+                "no system message",
+                vec![user("q")],
+                vec![carrying(empty.clone()), user("q")],
+            ),
+            (
+                "turns that read system once their marks go",
+                marked.clone(),
+                [vec![carrying(empty.clone())], marked].concat(),
+            ),
         ] {
-            let mut laid = messages.clone();
-            let index = laid
-                .iter()
-                .position(|m| m["role"] == "system")
-                .unwrap_or_else(|| {
-                    laid.insert(0, json!({ "role": "system", "content": "" }));
-                    0
-                });
-            laid[index]["tools"] = Value::Array(tools.clone());
             assert_eq!(
-                render(messages, Some(&tools)),
-                render(laid, None),
+                render(messages, Some(&tools), None),
+                render(laid, None, None),
                 "case {case}"
             );
         }
+
+        let moved = render(
+            vec![user("q"), system.clone(), user("r")],
+            Some(&tools),
+            None,
+        );
+        let moved = marks::strip(&moved);
+        assert!(
+            moved.starts_with("<｜begin▁of▁sentence｜><｜System｜>\n\n## Tools\n\n"),
+            "the tools open the prompt: {moved}"
+        );
+        assert!(
+            moved.ends_with("<｜User｜>q<｜System｜>S<｜User｜>r<｜Assistant｜></think>"),
+            "the later system message carries no tools: {moved}"
+        );
+
+        for listed in [None, Some(&[][..])] {
+            let prompt = render(vec![user("q"), system.clone(), user("r")], listed, None);
+            assert_eq!(
+                marks::strip(&prompt),
+                "<｜begin▁of▁sentence｜><｜User｜>q<｜System｜>S<｜User｜>r<｜Assistant｜></think>",
+                "no tool listed, no message put first: {listed:?}"
+            );
+        }
+    }
+
+    /// With tools and a response format, both go on the system message at
+    /// the start, the format after the tools, as DeepSeek's API writes them:
+    /// an empty one put ahead of a user turn, even where a system message
+    /// stands further on, which renders where it stands without either.
+    #[test]
+    fn the_response_format_follows_the_tools_on_the_system_message_at_the_start() {
+        let tools = weather_tools();
+        let format = json!({ "type": "json_object" });
+        let system = json!({ "role": "system", "content": "S" });
+        let laid = json!({
+            "role": "system",
+            "content": "",
+            "tools": tools,
+            "response_format": format,
+        });
+        let prompt = render(
+            vec![user("q"), system.clone()],
+            Some(&tools),
+            Some(format.clone()),
+        );
+        assert_eq!(prompt, render(vec![laid, user("q"), system], None, None));
+        let prompt = marks::strip(&prompt);
+        let tools_at = prompt.find("## Tools").expect("the tools block");
+        let format_at = prompt
+            .find("## Response Format:")
+            .expect("the format block");
+        assert!(
+            prompt.starts_with("<｜begin▁of▁sentence｜><｜System｜>\n\n## Tools\n\n")
+                && tools_at < format_at,
+            "the tools open the prompt, the format follows them: {prompt}"
+        );
+        assert!(
+            prompt.ends_with(concat!(
+                "You MUST strictly adhere to the following schema to reply:\n",
+                "{\"type\": \"json_object\"}<｜User｜>q<｜System｜>S<｜Assistant｜></think>"
+            )),
+            "the later system message carries neither: {prompt}"
+        );
     }
 }
