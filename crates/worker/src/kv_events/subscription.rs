@@ -1064,9 +1064,10 @@ pub fn batch_rank(batch: &KvEventBatch) -> Option<u16> {
 }
 
 /// The steps of one batch past which the sink admits it in a blocking
-/// section of the runtime, a step an event and a step a block the event
-/// names. A sink walks a batch in one synchronous call that takes time by
-/// its steps: past this count the tasks queued on the thread go on on
+/// section of the runtime: a step per event, a step per block the event
+/// names, and a step per token id the sink hashes for a stored block. A
+/// sink walks a batch in one synchronous call that takes time by its
+/// steps: past this count the tasks queued on the thread go on on
 /// another thread meanwhile.
 const BLOCKING_ADMIT_STEPS: usize = 32_768;
 
@@ -1075,13 +1076,24 @@ const BLOCKING_ADMIT_STEPS: usize = 32_768;
 fn takes_more_steps_than(batch: &KvEventBatch, limit: usize) -> bool {
     let mut steps = 0_usize;
     batch.events.iter().any(|event| {
-        let blocks = match &event.data {
-            Some(kv_cache_event::Data::Stored(stored)) => stored.blocks.len(),
-            Some(kv_cache_event::Data::Removed(removed)) => removed.block_hashes.len(),
-            Some(kv_cache_event::Data::Cleared(_)) | None => 0,
-        };
-        steps = steps.saturating_add(1).saturating_add(blocks);
-        steps > limit
+        steps = steps.saturating_add(1);
+        match &event.data {
+            Some(kv_cache_event::Data::Stored(stored)) => {
+                steps = steps.saturating_add(stored.blocks.len());
+                if steps > limit {
+                    return true;
+                }
+                stored.blocks.iter().any(|block| {
+                    steps = steps.saturating_add(block.token_ids.len());
+                    steps > limit
+                })
+            }
+            Some(kv_cache_event::Data::Removed(removed)) => {
+                steps = steps.saturating_add(removed.block_hashes.len());
+                steps > limit
+            }
+            Some(kv_cache_event::Data::Cleared(_)) | None => steps > limit,
+        }
     })
 }
 
@@ -2320,19 +2332,39 @@ mod tests {
         assert_eq!(counted, Some(2.0), "{body}");
     }
 
-    /// One batch of one stored event that names `blocks` blocks.
-    fn one_event_batch(blocks: usize) -> KvEventBatch {
+    /// One batch of one stored event with `blocks` blocks, each carrying
+    /// `tokens_per_block` token ids, optionally marked as a one-chunk snapshot.
+    fn one_event_batch_with_tokens(
+        blocks: usize,
+        tokens_per_block: usize,
+        snapshot: bool,
+    ) -> KvEventBatch {
+        let block = common::KvBlock {
+            token_ids: vec![1; tokens_per_block],
+            ..Default::default()
+        };
         KvEventBatch {
             sequence_number: 1,
             events: vec![common::KvCacheEvent {
                 event_id: 1,
                 data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
-                    blocks: vec![common::KvBlock::default(); blocks],
+                    blocks: vec![block; blocks],
                     ..Default::default()
                 })),
             }],
+            snapshot: snapshot.then_some(KvSnapshotChunk {
+                index: 0,
+                count: 1,
+                blocks: blocks as u64,
+                unknown_before: 0,
+            }),
             ..Default::default()
         }
+    }
+
+    /// One batch of one stored event that names `blocks` tokenless blocks.
+    fn one_event_batch(blocks: usize) -> KvEventBatch {
+        one_event_batch_with_tokens(blocks, 0, false)
     }
 
     /// The event stream `client` answers a subscription with.
@@ -2354,8 +2386,55 @@ mod tests {
         stream
     }
 
-    /// The steps of a batch are its events and the blocks they store or
-    /// remove.
+    /// Run `batch` through `Rounds::process_stream` on a spawned task and
+    /// report whether a task spawned from inside `sink.admit` ran before
+    /// `wait` elapsed (possible on a one-worker multi-thread runtime only when
+    /// `admit_batch` entered a blocking section).
+    async fn admit_ran_meanwhile(batch: KvEventBatch, wait: Duration, label: &str) -> bool {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+
+        let (_worker, client) = connected(Script::Stream(vec![Ok(batch)]));
+        let stream = event_stream(&client).await;
+        // Inside `admit` the sink spawns a task and waits for its answer.
+        // The one worker thread is the sink's, so the task answers only
+        // from a thread the runtime handed the tasks to.
+        let ran_meanwhile = Arc::new(AtomicBool::new(false));
+        let sink = Said {
+            in_admit: Some(Box::new({
+                let ran_meanwhile = Arc::clone(&ran_meanwhile);
+                move || {
+                    let (answer, answered) = mpsc::channel();
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "the task answers the sink, which waits for it"
+                    )]
+                    tokio::spawn(async move { answer.send(()).ok() });
+                    let ran = answered.recv_timeout(wait).is_ok();
+                    ran_meanwhile.store(ran, Ordering::SeqCst);
+                }
+            })),
+            ..Said::default()
+        };
+        // The drain is a task of the worker thread, as in a host.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the case awaits the task to its end"
+        )]
+        let drain = tokio::spawn(async move {
+            Rounds::process_stream(stream, None, URL, &sink, 7, &mut None, |_| {}, |_, _| {}).await
+        });
+        assert!(
+            matches!(drain.await, Ok(StreamResult::Ended)),
+            "{label}: the stream ends"
+        );
+        ran_meanwhile.load(Ordering::SeqCst)
+    }
+
+    /// The steps of a tokenless batch are its events and the blocks they store
+    /// or remove.
     #[test]
     fn the_steps_of_a_batch_are_its_events_and_the_blocks_they_name() {
         let mut batch = one_event_batch(3);
@@ -2372,61 +2451,140 @@ mod tests {
         assert!(!takes_more_steps_than(&batch, 8));
     }
 
+    /// Stored blocks' token ids count toward a batch's steps beside events
+    /// and blocks, so a token-heavy batch crosses the threshold even with few
+    /// blocks while a small live batch stays well below it.
+    #[test]
+    fn the_steps_of_a_batch_include_stored_token_ids() {
+        let mut batch = KvEventBatch {
+            sequence_number: 1,
+            events: vec![
+                common::KvCacheEvent {
+                    event_id: 1,
+                    data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                        blocks: vec![
+                            common::KvBlock {
+                                token_ids: vec![1, 2, 3],
+                                ..Default::default()
+                            },
+                            common::KvBlock {
+                                token_ids: vec![4, 5],
+                                ..Default::default()
+                            },
+                            common::KvBlock::default(),
+                        ],
+                        ..Default::default()
+                    })),
+                },
+                common::KvCacheEvent {
+                    event_id: 2,
+                    data: Some(kv_cache_event::Data::Removed(common::KvBlocksRemoved {
+                        block_hashes: vec![6, 7],
+                        ..Default::default()
+                    })),
+                },
+                // An empty stored event still counts one step for itself.
+                common::KvCacheEvent {
+                    event_id: 3,
+                    data: Some(kv_cache_event::Data::Stored(
+                        common::KvBlocksStored::default(),
+                    )),
+                },
+            ],
+            ..Default::default()
+        };
+        // Three events, three stored blocks, five token ids, two removed blocks = 13 steps.
+        assert!(takes_more_steps_than(&batch, 12));
+        assert!(!takes_more_steps_than(&batch, 13));
+
+        // Adding one more empty stored event crosses 13 even with zero blocks.
+        batch.events.push(common::KvCacheEvent {
+            event_id: 4,
+            data: Some(kv_cache_event::Data::Stored(
+                common::KvBlocksStored::default(),
+            )),
+        });
+        assert!(takes_more_steps_than(&batch, 13));
+        assert!(!takes_more_steps_than(&batch, 14));
+
+        // Small live batch (8 blocks of 16 tokens = 137 steps) stays below the threshold.
+        let small_live = one_event_batch_with_tokens(8, 16, false);
+        assert!(!takes_more_steps_than(&small_live, BLOCKING_ADMIT_STEPS));
+
+        // Snapshot chunk of few wide blocks (32 blocks of 1,152 tokens = 36,897 steps).
+        let wide_chunk = one_event_batch_with_tokens(32, 1_152, true);
+        assert!(takes_more_steps_than(&wide_chunk, BLOCKING_ADMIT_STEPS));
+
+        // Exact token boundary on one stored event with one block (1 + 1 + tokens).
+        let at_limit = one_event_batch_with_tokens(1, BLOCKING_ADMIT_STEPS - 2, true);
+        let past_limit = one_event_batch_with_tokens(1, BLOCKING_ADMIT_STEPS - 1, true);
+        assert!(!takes_more_steps_than(&at_limit, BLOCKING_ADMIT_STEPS));
+        assert!(takes_more_steps_than(&past_limit, BLOCKING_ADMIT_STEPS));
+    }
+
     /// A batch past [`BLOCKING_ADMIT_STEPS`] is admitted in a blocking
     /// section: on a runtime of one worker thread a task runs while the sink
     /// holds the call. A batch at the count is admitted in place, and no
     /// task runs meanwhile.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn a_task_runs_while_a_batch_past_the_count_is_admitted() {
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            mpsc,
-        };
-
         // An event is one step and each of its blocks one more.
         for (blocks, wait, meanwhile) in [
             (BLOCKING_ADMIT_STEPS - 1, Duration::from_millis(100), false),
             (BLOCKING_ADMIT_STEPS, Duration::from_secs(10), true),
         ] {
-            let (_worker, client) = connected(Script::Stream(vec![Ok(one_event_batch(blocks))]));
-            let stream = event_stream(&client).await;
-            // Inside `admit` the sink spawns a task and waits for its answer.
-            // The one worker thread is the sink's, so the task answers only
-            // from a thread the runtime handed the tasks to.
-            let ran_meanwhile = Arc::new(AtomicBool::new(false));
-            let sink = Said {
-                in_admit: Some(Box::new({
-                    let ran_meanwhile = Arc::clone(&ran_meanwhile);
-                    move || {
-                        let (answer, answered) = mpsc::channel();
-                        #[expect(
-                            clippy::disallowed_methods,
-                            reason = "the task answers the sink, which waits for it"
-                        )]
-                        tokio::spawn(async move { answer.send(()).ok() });
-                        let ran = answered.recv_timeout(wait).is_ok();
-                        ran_meanwhile.store(ran, Ordering::SeqCst);
-                    }
-                })),
-                ..Said::default()
-            };
-            // The drain is a task of the worker thread, as in a host.
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "the case awaits the task to its end"
-            )]
-            let drain = tokio::spawn(async move {
-                Rounds::process_stream(stream, None, URL, &sink, 7, &mut None, |_| {}, |_, _| {})
-                    .await
-            });
-            assert!(
-                matches!(drain.await, Ok(StreamResult::Ended)),
-                "{blocks} blocks: the stream ends"
-            );
+            let label = format!("{blocks} blocks");
+            let ran = admit_ran_meanwhile(one_event_batch(blocks), wait, &label).await;
             assert_eq!(
-                ran_meanwhile.load(Ordering::SeqCst),
-                meanwhile,
-                "{blocks} blocks: whether a task ran while the sink held the call"
+                ran, meanwhile,
+                "{label}: whether a task ran while the sink held the call"
+            );
+        }
+    }
+
+    /// On a multi-thread runtime, a small live batch stays on the request
+    /// thread while both block-heavy and token-heavy snapshot chunks leave it
+    /// via a blocking section.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn batch_admission_path_for_live_block_heavy_and_token_heavy_batches() {
+        let cases = [
+            (
+                "small live batch (8 blocks x 16 tokens)",
+                one_event_batch_with_tokens(8, 16, false),
+                Duration::from_millis(100),
+                false,
+            ),
+            (
+                "snapshot chunk heavy in blocks",
+                one_event_batch_with_tokens(BLOCKING_ADMIT_STEPS, 0, true),
+                Duration::from_secs(10),
+                true,
+            ),
+            (
+                "snapshot chunk at exact token limit (1 block x limit-2 tokens)",
+                one_event_batch_with_tokens(1, BLOCKING_ADMIT_STEPS - 2, true),
+                Duration::from_millis(100),
+                false,
+            ),
+            (
+                "snapshot chunk heavy in tokens (32 blocks x 1,152 tokens)",
+                one_event_batch_with_tokens(32, 1_152, true),
+                Duration::from_secs(10),
+                true,
+            ),
+            (
+                "snapshot chunk just past token limit (1 block x limit-1 tokens)",
+                one_event_batch_with_tokens(1, BLOCKING_ADMIT_STEPS - 1, true),
+                Duration::from_secs(10),
+                true,
+            ),
+        ];
+
+        for (label, batch, wait, expected_off_thread) in cases {
+            let ran = admit_ran_meanwhile(batch, wait, label).await;
+            assert_eq!(
+                ran, expected_off_thread,
+                "{label}: whether a task ran while the sink held the call"
             );
         }
     }
