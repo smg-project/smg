@@ -333,13 +333,13 @@ pub enum LookOutcome {
 }
 
 /// A decider's place at its file ([`MemoryStore::at_work`]); while its thread works, hands leave
-/// their frames to it. It locks its turn first, applies where it finds the turn free at each
-/// request it takes, whatever its answer ([`AtWork::apply`]), at each issue and after it gives up
-/// an answer its stream refused. With no job it looks ([`AtWork::look`]), keeping its watch while
-/// the file holds a lease and owing the file its next look within its host's period, or rests
-/// ([`AtWork::rest`]). Resting or dropping its place, it leaves its work, ends a watch it keeps
-/// and, unless it unwinds, locks the turn once more: what was handed since is applied before it
-/// waits, and hands apply in place from there.
+/// their frames to it. It locks its turn as the first step of its work, applies where it finds
+/// the turn free at each request it takes, whatever its answer ([`AtWork::apply`]), and applies
+/// at each issue and after it gives up an answer its stream refused. With no job it looks
+/// ([`AtWork::look`]), keeping its watch while the file holds a lease and owing the file its next
+/// look within its host's period, or rests ([`AtWork::rest`]). Resting or dropping its place, it
+/// leaves its work, ends a watch it keeps and, unless it unwinds, locks the turn once more: what
+/// was handed since its last lock is applied before it waits, and hands apply in place from there.
 pub struct AtWork {
     store: Arc<MemoryStore>,
     file: usize,

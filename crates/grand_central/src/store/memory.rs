@@ -842,8 +842,8 @@ impl MemoryStore {
     ) -> Result<bool, StaleGeneration> {
         let generation = spec.generation();
         let before = {
-            // Taken before the lock, so dropped after: the journal wakes readers with the lock
-            // released.
+            // Taken before the lock, so dropped after it: the journal wakes its readers with the
+            // membership lock released.
             let _released = self.releasing();
             let workers = self.workers.lock();
             let mut loads = self.loads.lock();
