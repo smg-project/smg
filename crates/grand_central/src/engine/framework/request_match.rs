@@ -41,7 +41,7 @@ use crate::document::spec::{
 };
 use crate::{
     document::spec::Needs,
-    engine::view::{fingerprint, Identity, Phase, RequestFacts},
+    engine::view::{fingerprint, Header, Identity, Phase, RequestFacts},
 };
 
 /// What a binding asks of a request beside its model and its phase: the
@@ -114,8 +114,12 @@ impl HeaderAsked {
     /// value is searched among the sorted values, so a long list costs one search wherever the
     /// match was written.
     pub(super) fn carried_by(&self, facts: &RequestFacts<'_>) -> bool {
-        let mut carried = facts.headers.iter();
-        let Some(header) = carried.find(|header| header.name == self.at) else {
+        self.carried_in(facts.headers)
+    }
+
+    #[inline]
+    pub(super) fn carried_in(&self, headers: &[Header<'_>]) -> bool {
+        let Some(header) = headers.iter().find(|header| header.name == self.at) else {
             return false;
         };
         let values = &self.values;
@@ -241,6 +245,30 @@ impl RequestMatch {
             None => (i32::MIN, i32::MAX),
         };
         Some((sizes, bands))
+    }
+
+    /// Evaluates non-estimate fields directly against a view header snapshot and lazy fact readers.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(super) fn matches_direct<'r>(
+        &self,
+        prompt_size_of: &impl Fn() -> u32,
+        band: &impl Fn() -> i32,
+        tenant_of: &impl Fn() -> Identity<'r>,
+        headers: &[Header<'_>],
+    ) -> bool {
+        debug_assert!(self.uncached.is_none(), "direct match excludes estimates");
+        if self
+            .prompt_size
+            .is_some_and(|(lo, hi)| !(lo..=hi).contains(&prompt_size_of()))
+            || self
+                .priority
+                .is_some_and(|(lo, hi)| !(lo..=hi).contains(&band()))
+            || self.tenant.as_ref().is_some_and(|t| !t.is(tenant_of()))
+        {
+            return false;
+        }
+        self.header.as_ref().is_none_or(|h| h.carried_in(headers))
     }
 
     /// What a host feeds a request so that the fields can be asked of it: the prompt's size
@@ -676,6 +704,30 @@ impl Engine {
             }
             let (sizes, bands) = asks.sizes_and_bands()?;
             takers.push(kept(at, entry, sizes, bands));
+        }
+        Some((takers, self.place_of_no_binding()))
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(super) fn request_takers_at<T>(
+        &self,
+        model: &str,
+        phase: Phase,
+        mut kept: impl FnMut(u32, &Entry, &RequestMatch) -> T,
+    ) -> Option<(Vec<T>, usize)> {
+        let table = self.by_model.as_deref().filter(|t| t.asks_requests())?;
+        let mut takers = Vec::new();
+        for ((at, entry), asks) in (0_u32..).zip(&self.bindings).zip(&*table.asked) {
+            if !entry.takes(model, phase) {
+                continue;
+            }
+            if asks.uncached.is_some() {
+                return None;
+            }
+            takers.push(kept(at, entry, asks));
+            if asks.asks_nothing() {
+                break;
+            }
         }
         Some((takers, self.place_of_no_binding()))
     }

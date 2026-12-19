@@ -823,9 +823,42 @@ async fn v1_realtime_transcription_session(
 }
 
 async fn flush_cache(State(state): State<Arc<AppState>>, _req: Request) -> Response {
-    WorkerManager::flush_cache_all(&state.context.worker_registry)
-        .await
-        .into_response()
+    let (result, flushed) =
+        WorkerManager::flush_cache_all_with_keys(&state.context.worker_registry).await;
+    let cleanup = (!flushed.is_empty()).then(|| {
+        let policies = Arc::clone(&state.context.policy_registry);
+        tokio::task::spawn_blocking(move || policies.clear_cache_for_workers(&flushed))
+    });
+    finish_flush_cache(result, cleanup).await
+}
+
+async fn finish_flush_cache(
+    result: smg_worker::worker::FlushCacheResult,
+    cleanup: Option<tokio::task::JoinHandle<()>>,
+) -> Response {
+    if let Some(handle) = cleanup {
+        if let Err(error) = handle.await {
+            error!(%error, "Failed to clear policy caches after flush_cache");
+            let body = serde_json::json!({
+                "status": "error",
+                "message": format!("{}; gateway cache cleanup failed: {error}", result.message),
+                "cache_cleanup_error": error.to_string(),
+                "workers_flushed": result.successful.len(),
+                "total_http_workers": result.http_workers,
+                "total_grpc_workers": result.grpc_workers,
+                "total_zmq_workers_skipped": result.zmq_workers,
+                "total_workers": result.total_workers,
+                "successful": result.successful,
+                "failed": result
+                    .failed
+                    .into_iter()
+                    .map(|(worker, err)| serde_json::json!({"worker": worker, "error": err}))
+                    .collect::<Vec<_>>(),
+            });
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response();
+        }
+    }
+    result.into_response()
 }
 
 async fn start_profile(
@@ -4787,6 +4820,10 @@ mod beside_a_controller_tests;
 #[cfg(test)]
 #[path = "../tests/unit/server/body_clock_tests.rs"]
 mod body_clock_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/server/flush_cache_tests.rs"]
+mod flush_cache_tests;
 
 #[cfg(test)]
 mod tests {
