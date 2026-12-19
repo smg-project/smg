@@ -3,7 +3,12 @@
 //! stream brought, and say to it that the worker left.
 
 use std::{
-    sync::{Arc, Weak},
+    collections::hash_map::RandomState,
+    hash::{BuildHasher, Hasher},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Weak,
+    },
     time::{Duration, Instant},
 };
 
@@ -125,8 +130,9 @@ const SUBSCRIBE_DEADLINE: Duration = Duration::from_secs(2);
 /// token it streams is one) never cut a call short.
 const SUBSCRIBE_RETRY_GRACE: Duration = Duration::from_millis(500);
 
-/// The least a reconnect waits, contact or not: a server that keeps closing
-/// the stream of a worker that is otherwise talking must not be hammered.
+/// The least a contact wake cuts a backoff wait to: a server that keeps
+/// closing the stream of a worker that is otherwise talking must not be
+/// hammered.
 const RECONNECT_FLOOR: Duration = Duration::from_millis(INITIAL_RECONNECT_DELAY_MS);
 
 /// Maximum backoff between subscription attempts. Kept short: a worker that
@@ -209,18 +215,63 @@ enum Drained {
     Shutdown,
 }
 
-/// The reconnect backoff: the delay the next wait sleeps, doubled after each
-/// wait up to the cap, and back at the initial delay once a stream delivered
-/// a batch or the worker asked for a fresh start.
+/// Per-subscriber seed mixed from process entropy and a monotonic counter, so
+/// subscribers started together (in one process or across replicas) draw
+/// independent reconnect waits.
+fn random_seed() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    hasher.finish()
+}
+
+/// One step of SplitMix64: full 2^64 period from any seed, including zero.
+fn next_u64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Equal jitter: draw a wait in `[step_ms / 2, step_ms]` (inclusive) from a
+/// uniform `u64`.
+fn jittered_delay_ms(step_ms: u64, draw: u64) -> u64 {
+    let floor = step_ms / 2;
+    let span = step_ms - floor + 1;
+    let offset = ((u128::from(draw) * u128::from(span)) >> 64) as u64;
+    floor + offset
+}
+
+/// The reconnect backoff: each step doubles after a wait up to
+/// [`MAX_RECONNECT_DELAY_MS`], and the wait slept at each step is drawn evenly
+/// from `[step / 2, step]` so subscribers reconnecting after a shared failure
+/// do not retry in lockstep. A stream that delivered a batch, or an explicit
+/// reset, returns to the initial step.
 pub(super) struct Backoff {
+    step_ms: u64,
     delay_ms: u64,
+    rng_state: u64,
 }
 
 impl Backoff {
-    pub(super) const fn new() -> Self {
-        Self {
+    pub(super) fn new() -> Self {
+        Self::with_seed(random_seed())
+    }
+
+    fn with_seed(seed: u64) -> Self {
+        let mut backoff = Self {
+            step_ms: INITIAL_RECONNECT_DELAY_MS,
             delay_ms: INITIAL_RECONNECT_DELAY_MS,
-        }
+            rng_state: seed,
+        };
+        backoff.draw();
+        backoff
+    }
+
+    fn draw(&mut self) {
+        let sample = next_u64(&mut self.rng_state);
+        self.delay_ms = jittered_delay_ms(self.step_ms, sample);
     }
 
     fn delay(&self) -> Duration {
@@ -231,12 +282,19 @@ impl Backoff {
         self.delay_ms
     }
 
+    #[cfg(test)]
+    fn step_ms(&self) -> u64 {
+        self.step_ms
+    }
+
     fn grow(&mut self) {
-        self.delay_ms = (self.delay_ms * 2).min(MAX_RECONNECT_DELAY_MS);
+        self.step_ms = self.step_ms.saturating_mul(2).min(MAX_RECONNECT_DELAY_MS);
+        self.draw();
     }
 
     fn reset(&mut self) {
-        self.delay_ms = INITIAL_RECONNECT_DELAY_MS;
+        self.step_ms = INITIAL_RECONNECT_DELAY_MS;
+        self.draw();
     }
 }
 
@@ -1160,13 +1218,13 @@ mod tests {
     use super::{super::port::KvCursor, *};
     use crate::{
         common_proto as common,
-        connection::engine::{EngineConnector, ZmqLink},
+        connection::engine::{AdminAnswer, EngineConnector, HealthAnswer, ZmqLink},
         identity::basic::{ConnectionMode, StallReason},
         test_support::{
             no_health_check, BasicWorkerBuilder, LoadReaders, Script, ScriptedEngine,
             WorkerMonitor, WorkerRegistry,
         },
-        worker::{RuntimeType, WorkerType},
+        worker::{ProfileOptions, RuntimeType, WorkerLoadResponse, WorkerType},
     };
 
     /// Where the cases' workers stand, by name alone: nothing dials it.
@@ -1309,32 +1367,59 @@ mod tests {
         }
     }
 
-    /// The reconnect delay a failing stream waits doubles from the initial
-    /// delay to the cap, stays at the cap once there, and a reset returns
-    /// it to the initial delay.
+    /// The reconnect backoff step doubles from the initial delay to the cap,
+    /// stays at the cap once there, draws each wait within `[step / 2, step]`,
+    /// and a reset returns to the initial step.
     #[test]
     fn the_reconnect_backoff_doubles_to_its_cap_and_a_reset_starts_over() {
-        let mut backoff = Backoff::new();
-        assert_eq!(backoff.delay_ms(), INITIAL_RECONNECT_DELAY_MS);
-        let mut delays = Vec::new();
+        let mut backoff = Backoff::with_seed(1);
+        assert_eq!(backoff.step_ms(), INITIAL_RECONNECT_DELAY_MS);
+        let initial = backoff.delay_ms();
+        assert_eq!(
+            backoff.delay(),
+            Duration::from_millis(initial),
+            "delay() and delay_ms() agree before grow()"
+        );
+        assert!(
+            (INITIAL_RECONNECT_DELAY_MS / 2..=INITIAL_RECONNECT_DELAY_MS).contains(&initial),
+            "initial wait {initial} out of [{}, {}]",
+            INITIAL_RECONNECT_DELAY_MS / 2,
+            INITIAL_RECONNECT_DELAY_MS,
+        );
+        let mut steps = Vec::new();
         for _ in 0..8 {
             backoff.grow();
-            delays.push(backoff.delay_ms());
+            let step = backoff.step_ms();
+            steps.push(step);
+            assert!(
+                (step / 2..=step).contains(&backoff.delay_ms()),
+                "wait {} out of [{}, {}]",
+                backoff.delay_ms(),
+                step / 2,
+                step,
+            );
         }
         assert_eq!(
-            delays,
+            steps,
             [200, 400, 800, 1_600, 3_200, 5_000, 5_000, 5_000],
             "doubled from 100 ms up to the 5 s cap, then held there"
         );
-        assert_eq!(
-            backoff.delay(),
-            Duration::from_millis(MAX_RECONNECT_DELAY_MS)
+        assert!(
+            backoff.delay() >= Duration::from_millis(MAX_RECONNECT_DELAY_MS / 2)
+                && backoff.delay() <= Duration::from_millis(MAX_RECONNECT_DELAY_MS),
+            "capped wait {:?} out of half-to-whole cap bounds",
+            backoff.delay()
         );
         backoff.reset();
         assert_eq!(
-            backoff.delay_ms(),
+            backoff.step_ms(),
             INITIAL_RECONNECT_DELAY_MS,
-            "a reset returns the initial delay"
+            "a reset returns to the initial step"
+        );
+        assert!(
+            (INITIAL_RECONNECT_DELAY_MS / 2..=INITIAL_RECONNECT_DELAY_MS)
+                .contains(&backoff.delay_ms()),
+            "a reset draws within the initial step's bounds"
         );
     }
 
@@ -1706,14 +1791,15 @@ mod tests {
     }
 
     /// A stream that fails on its first message is a failed subscription,
-    /// not a working one: the delay before the next attempt doubles from
-    /// attempt to attempt instead of restarting at the initial delay on
-    /// every connect, the worker's own answer to the subscribe call does
-    /// not end the wait early, and the failure is counted by its code. The
-    /// doubling is read from the delays the subscription schedules (its
-    /// retry lines), not from the wall-clock gaps between the connects,
-    /// which a loaded host stretches unevenly; each gap is held to the delay
-    /// slept before it, a floor load can only raise.
+    /// not a working one: the backoff step doubles from attempt to attempt
+    /// (with each jittered delay inside `[step / 2, step]`) instead of
+    /// restarting at the initial step on every connect, the worker's own
+    /// answer to the subscribe call does not end the wait early, and the
+    /// failure is counted by its code. The progression is read from the
+    /// delays the subscription schedules (its retry lines), not from the
+    /// wall-clock gaps between the connects, which a loaded host stretches
+    /// unevenly; each gap is held to the delay slept before it, a floor
+    /// load can only raise.
     #[traced_test]
     #[test]
     fn a_stream_that_fails_on_its_first_message_backs_off_and_is_counted() {
@@ -1744,12 +1830,13 @@ mod tests {
         });
 
         let calls: Vec<Instant> = engine.calls().into_iter().map(|(_, at)| at).collect();
-        // The delay scheduled after each failed stream doubles up to the cap,
-        // and each was slept: the gap before a connect is at least the delay
-        // the retry line before it scheduled. A loaded host only stretches a
-        // gap, so the floor reads the retry lines rather than a fixed value.
-        // A backoff that restarted on every connect would schedule the
-        // initial delay each time, and fail here.
+        // The step behind each failed stream doubles up to the cap, each
+        // retry line logs its jittered delay in `[step / 2, step]`, and each
+        // was slept: the gap before a connect is at least the delay the retry
+        // line before it scheduled. A loaded host only stretches a gap, so the
+        // floor reads the retry lines rather than a fixed value. A backoff
+        // that restarted on every connect would stay inside the initial step's
+        // bounds (`<= 100 ms`), and fail here by the third wait (`>= 200 ms`).
         let gaps: Vec<Duration> = calls.windows(2).map(|pair| pair[1] - pair[0]).collect();
         logs_assert(|lines: &[&str]| {
             let delays = lines
@@ -1769,12 +1856,16 @@ mod tests {
                     delays.len()
                 ));
             }
-            if delays[0] != INITIAL_RECONNECT_DELAY_MS
-                || !delays
-                    .windows(2)
-                    .all(|pair| pair[1] == (pair[0] * 2).min(MAX_RECONNECT_DELAY_MS))
-            {
-                return Err(format!("the scheduled delays do not double: {delays:?}"));
+            let mut step = INITIAL_RECONNECT_DELAY_MS;
+            for (index, &delay) in delays.iter().enumerate() {
+                if !(step / 2..=step).contains(&delay) {
+                    return Err(format!(
+                        "retry {index} scheduled {delay} ms, outside [{}, {}]: {delays:?}",
+                        step / 2,
+                        step,
+                    ));
+                }
+                step = step.saturating_mul(2).min(MAX_RECONNECT_DELAY_MS);
             }
             if let Some((gap, delay)) = gaps
                 .iter()
@@ -1807,8 +1898,8 @@ mod tests {
     /// The subscription takes the contact wake from its worker's own state:
     /// a worker heard from on another path while its stream is in backoff
     /// is retried at the floor, not after the delay. Without the wake a
-    /// connect never comes sooner after the one before it than the delay
-    /// slept between them, however loaded the host, so one that does is the
+    /// connect never comes sooner after the one before it than the step's
+    /// jitter floor, however loaded the host, so one that does is the
     /// wake's doing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_contact_with_the_worker_ends_its_subscriptions_backoff_early() {
@@ -1825,19 +1916,20 @@ mod tests {
 
         let calls: Vec<Instant> = engine.calls().into_iter().map(|(_, at)| at).collect();
         let gaps: Vec<Duration> = calls.windows(2).map(|pair| pair[1] - pair[0]).collect();
-        // The delay scheduled before each connect after the first, in the
-        // loop's own order: no stream here delivers a batch, so none resets.
-        let mut backoff = Backoff::new();
-        let delays: Vec<Duration> = std::iter::repeat_with(|| {
-            let delay = backoff.delay();
-            backoff.grow();
-            delay
+        // The least each connect after the first could wait without a contact
+        // wake: no stream here delivers a batch, so the step doubles every
+        // round and each wait is at least half its step.
+        let mut step = INITIAL_RECONNECT_DELAY_MS;
+        let floors: Vec<Duration> = std::iter::repeat_with(|| {
+            let floor = Duration::from_millis(step / 2);
+            step = step.saturating_mul(2).min(MAX_RECONNECT_DELAY_MS);
+            floor
         })
         .take(gaps.len())
         .collect();
         assert!(
-            gaps.iter().zip(&delays).any(|(gap, delay)| gap < delay),
-            "no connect came before its scheduled delay: gaps {gaps:?}, delays {delays:?}"
+            gaps.iter().zip(&floors).any(|(gap, floor)| gap < floor),
+            "no connect came before its step's jitter floor: gaps {gaps:?}, floors {floors:?}"
         );
     }
 
@@ -2172,7 +2264,13 @@ mod tests {
         backoff.grow();
         let round = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
         assert!(matches!(round, Round::Again));
-        assert_eq!(backoff.delay_ms(), INITIAL_RECONNECT_DELAY_MS);
+        assert_eq!(backoff.step_ms(), INITIAL_RECONNECT_DELAY_MS);
+        assert!(
+            (INITIAL_RECONNECT_DELAY_MS / 2..=INITIAL_RECONNECT_DELAY_MS)
+                .contains(&backoff.delay_ms()),
+            "reset wait {} out of initial bounds",
+            backoff.delay_ms()
+        );
         assert_eq!(
             sink.calls(),
             ["cursor 7 rank 0", "resync 7 None out_of_range"]
@@ -3160,5 +3258,284 @@ mod tests {
         );
         assert_eq!(workers[2].stall_reason(), Some(StallReason::Unreachable));
         assert_eq!(workers[3].stall_reason(), Some(StallReason::Unreachable));
+    }
+
+    /// A [`ScriptedEngine`] wrapper that records each subscribe call's Tokio
+    /// instant so paused-clock tests can read exact scheduled waits.
+    #[derive(Clone, Debug)]
+    struct TimedEngine(Arc<TimedEngineInner>);
+
+    #[derive(Debug)]
+    struct TimedEngineInner {
+        inner: ScriptedEngine,
+        times: Mutex<Vec<tokio::time::Instant>>,
+        called: tokio::sync::Notify,
+    }
+
+    impl TimedEngine {
+        fn new(script: Script) -> Self {
+            Self(Arc::new(TimedEngineInner {
+                inner: ScriptedEngine::new(script),
+                times: Mutex::new(Vec::new()),
+                called: tokio::sync::Notify::new(),
+            }))
+        }
+
+        async fn wait_calls(&self, count: usize) {
+            loop {
+                let notified = self.0.called.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.0.times.lock().unwrap().len() >= count {
+                    return;
+                }
+                notified.await;
+            }
+        }
+
+        fn call_times(&self) -> Vec<tokio::time::Instant> {
+            self.0.times.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EngineConnection for TimedEngine {
+        fn carries_admin_calls(&self) -> bool {
+            self.0.inner.carries_admin_calls()
+        }
+        fn is_alive(&self) -> bool {
+            self.0.inner.is_alive()
+        }
+        async fn health_answer(&self) -> Result<HealthAnswer, Status> {
+            self.0.inner.health_answer().await
+        }
+        async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
+            self.0.inner.get_loads().await
+        }
+        async fn flush_cache(&self, timeout_s: f32) -> Result<AdminAnswer, Status> {
+            self.0.inner.flush_cache(timeout_s).await
+        }
+        async fn start_profile(&self, options: &ProfileOptions) -> Result<AdminAnswer, Status> {
+            self.0.inner.start_profile(options).await
+        }
+        async fn stop_profile(&self) -> Result<AdminAnswer, Status> {
+            self.0.inner.stop_profile().await
+        }
+        async fn model_labels(&self) -> Result<std::collections::HashMap<String, String>, Status> {
+            self.0.inner.model_labels().await
+        }
+        async fn server_labels(&self) -> Result<std::collections::HashMap<String, String>, Status> {
+            self.0.inner.server_labels().await
+        }
+        async fn subscribe_kv_events(
+            &self,
+            start_seq: u64,
+        ) -> Result<tonic::Streaming<KvEventBatch>, Status> {
+            self.0
+                .times
+                .lock()
+                .unwrap()
+                .push(tokio::time::Instant::now());
+            self.0.called.notify_waiters();
+            self.0.inner.subscribe_kv_events(start_seq).await
+        }
+        async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
+            self.0
+                .times
+                .lock()
+                .unwrap()
+                .push(tokio::time::Instant::now());
+            self.0.called.notify_waiters();
+            self.0.inner.subscribe_load_records().await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EngineConnector for TimedEngine {
+        async fn connect_grpc(
+            &self,
+            _base_url: &str,
+            _runtime: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            Ok(Arc::new(self.clone()))
+        }
+        async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("unused".into())
+        }
+        async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Run one subscriber loop against `script` until `calls` subscribe attempts
+    /// have landed, and return the virtual-clock waits between consecutive calls.
+    async fn collect_reconnect_gaps(
+        script: Script,
+        backoff: &mut Backoff,
+        calls: usize,
+    ) -> Vec<Duration> {
+        let engine = TimedEngine::new(script);
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(URL)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .engine_connector(Arc::new(engine.clone()))
+                .build(),
+        );
+        let (leave, mut leaving) = oneshot::channel();
+        let loop_fut = Rounds::subscription_loop(
+            Arc::clone(&worker),
+            worker.url().to_string(),
+            EngineRoster::single_cell(&worker),
+            Some((Arc::new(Said::default()), 7)),
+            "m".to_string(),
+            &mut leaving,
+            None,
+            backoff,
+        );
+        let stop = async {
+            engine.wait_calls(calls).await;
+            let _ = leave.send(());
+        };
+        tokio::join!(loop_fut, stop);
+        let times = engine.call_times();
+        assert!(
+            times.len() >= calls,
+            "expected at least {calls} calls, got {}",
+            times.len()
+        );
+        times[..calls]
+            .windows(2)
+            .map(|pair| pair[1].duration_since(pair[0]))
+            .collect()
+    }
+
+    /// Equal jitter hits both extremes (`step / 2` and `step`), holds bounds
+    /// across all steps and seeds, keeps varying at the 5 s cap, and gives
+    /// default subscribers distinct sequences.
+    #[test]
+    fn jitter_holds_step_bounds_varies_across_seeds_and_at_the_cap() {
+        use std::collections::HashSet;
+
+        let all_steps = [100_u64, 200, 400, 800, 1_600, 3_200, 5_000];
+        for step in all_steps {
+            assert_eq!(jittered_delay_ms(step, 0), step / 2);
+            assert_eq!(jittered_delay_ms(step, u64::MAX), step);
+        }
+
+        let mut step0_draws = HashSet::new();
+        for seed in 0..64_u64 {
+            let mut backoff = Backoff::with_seed(seed);
+            step0_draws.insert(backoff.delay_ms());
+            let mut expected_step = INITIAL_RECONNECT_DELAY_MS;
+            let mut cap_draws = HashSet::new();
+            for _ in 0..12 {
+                assert_eq!(backoff.step_ms(), expected_step);
+                let wait = backoff.delay_ms();
+                assert!(
+                    (expected_step / 2..=expected_step).contains(&wait),
+                    "seed {seed} step {expected_step}: wait {wait} out of [{}, {}]",
+                    expected_step / 2,
+                    expected_step,
+                );
+                if expected_step == MAX_RECONNECT_DELAY_MS {
+                    cap_draws.insert(wait);
+                }
+                backoff.grow();
+                expected_step = expected_step.saturating_mul(2).min(MAX_RECONNECT_DELAY_MS);
+            }
+            assert!(
+                cap_draws.len() > 1,
+                "seed {seed}: cap waits should vary across retries, got {cap_draws:?}"
+            );
+        }
+        assert!(
+            step0_draws.len() > 1,
+            "initial waits should vary across seeds, got {step0_draws:?}"
+        );
+
+        let sample_default = || {
+            let mut b = Backoff::new();
+            (0..8)
+                .map(|_| {
+                    let ms = b.delay_ms();
+                    b.grow();
+                    ms
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_ne!(
+            sample_default(),
+            sample_default(),
+            "two default Backoff instances must draw distinct wait sequences"
+        );
+    }
+
+    /// Two subscribers starting together after a shared failure must not
+    /// reconnect in lockstep; with fixed seeds their waits differ, and every
+    /// wait stays within `[step / 2, step]`.
+    #[tokio::test(start_paused = true)]
+    async fn two_subscribers_do_not_reconnect_in_lockstep() {
+        let mut backoff_a = Backoff::with_seed(1);
+        let mut backoff_b = Backoff::with_seed(2);
+        let refusal = Script::Refuse(Status::unavailable("relay restarting"));
+        let (gaps_a, gaps_b) = tokio::join!(
+            collect_reconnect_gaps(refusal.clone(), &mut backoff_a, 9),
+            collect_reconnect_gaps(refusal, &mut backoff_b, 9),
+        );
+        assert_ne!(
+            gaps_a, gaps_b,
+            "two subscribers reconnected in lockstep: both waited {gaps_a:?}"
+        );
+        assert_ne!(
+            gaps_a[0], gaps_b[0],
+            "even the first reconnect wait should spread across subscribers"
+        );
+        for (label, gaps) in [("a", &gaps_a), ("b", &gaps_b)] {
+            let mut step = INITIAL_RECONNECT_DELAY_MS;
+            for (index, &gap) in gaps.iter().enumerate() {
+                let floor = Duration::from_millis(step / 2);
+                let ceiling = Duration::from_millis(step);
+                assert!(
+                    gap >= floor && gap <= ceiling,
+                    "subscriber {label} retry {index}: gap {gap:?} out of [{floor:?}, {ceiling:?}]"
+                );
+                step = step.saturating_mul(2).min(MAX_RECONNECT_DELAY_MS);
+            }
+        }
+    }
+
+    /// After backing off through failed attempts, a healthy stream that
+    /// delivers a batch resets the backoff to the initial step so the next
+    /// reconnect waits at most `INITIAL_RECONNECT_DELAY_MS` (and at least half).
+    #[tokio::test(start_paused = true)]
+    async fn a_healthy_stream_resets_the_jittered_backoff_to_the_initial_step() {
+        let refused = Script::Refuse(Status::unavailable("relay restarting"));
+        let healthy = Script::Stream(vec![Ok(stored_batch(&[(1, 16)]))]);
+        let script = Script::Sequence(vec![
+            refused.clone(),
+            refused.clone(),
+            refused,
+            healthy,
+            Script::Open,
+        ]);
+        let mut backoff = Backoff::with_seed(7);
+        let gaps = collect_reconnect_gaps(script, &mut backoff, 5).await;
+
+        let expected_steps = [100_u64, 200, 400, INITIAL_RECONNECT_DELAY_MS];
+        for (index, (&gap, &step)) in gaps.iter().zip(&expected_steps).enumerate() {
+            let floor = Duration::from_millis(step / 2);
+            let ceiling = Duration::from_millis(step);
+            assert!(
+                gap >= floor && gap <= ceiling,
+                "gap {index}: {gap:?} out of [{floor:?}, {ceiling:?}] (all gaps: {gaps:?})"
+            );
+        }
+        assert_eq!(
+            backoff.step_ms(),
+            INITIAL_RECONNECT_DELAY_MS * 2,
+            "after sleeping the reset initial step, backoff grows to step 1"
+        );
     }
 }

@@ -296,10 +296,16 @@ async fn relay_failure_without_load_sink_honors_backoff_despite_contact_wakes() 
     )));
     let sink = Arc::new(Said::default());
     let (_leave, mut leaving) = oneshot::channel();
-    let mut backoff = Backoff::new();
-    // 100 ms -> 200 ms -> 400 ms, well past the 100 ms contact-wake floor.
+    let mut backoff = Backoff::with_seed(1);
+    // 100 ms -> 200 ms -> 400 ms; the drawn wait is in [200, 400] ms, well
+    // past the 100 ms contact-wake floor.
     backoff.grow();
     backoff.grow();
+    let scheduled = backoff.delay();
+    assert!(
+        scheduled >= Duration::from_millis(200) && scheduled <= Duration::from_millis(400),
+        "step-2 wait {scheduled:?} out of [200ms, 400ms]"
+    );
 
     let reopen = {
         let loop_fut = Rounds::subscription_loop(
@@ -316,15 +322,17 @@ async fn relay_failure_without_load_sink_honors_backoff_despite_contact_wakes() 
 
         drive_to_unavailable(&worker, &mut loop_fut).await;
 
-        // Advance past RECONNECT_FLOOR (100 ms) while pulsing contact wakes, staying below 400 ms.
+        // Advance past RECONNECT_FLOOR (100 ms) while pulsing contact wakes,
+        // staying below the scheduled wait.
+        let before_end = scheduled - Duration::from_millis(10);
         let early = tokio::select! {
             reopen = &mut loop_fut => Some(reopen),
             () = async {
                 tokio::time::sleep(Duration::from_millis(120)).await;
                 liveness::on_contact(&worker);
-                tokio::time::sleep(Duration::from_millis(120)).await;
+                tokio::time::sleep(Duration::from_millis(40)).await;
                 liveness::on_contact(&worker);
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::sleep(before_end.saturating_sub(Duration::from_millis(160))).await;
             } => None,
         };
         assert_eq!(
@@ -332,12 +340,17 @@ async fn relay_failure_without_load_sink_honors_backoff_despite_contact_wakes() 
             "contact wakes must not cut the no-load-sink relay backoff short"
         );
 
-        tokio::time::timeout(Duration::from_millis(200), loop_fut)
+        tokio::time::timeout(Duration::from_millis(50), loop_fut)
             .await
-            .expect("full 400 ms backoff elapses")
+            .expect("full scheduled backoff elapses")
     };
     assert!(reopen, "no-load-sink relay failure asks to reopen events");
-    assert_eq!(backoff.delay_ms(), 800, "backoff grows after full wait");
+    assert_eq!(backoff.step_ms(), 800, "backoff step grows after full wait");
+    assert!(
+        (400..=800).contains(&backoff.delay_ms()),
+        "grown wait {} ms out of [400, 800] ms",
+        backoff.delay_ms()
+    );
 }
 
 /// A contact noted during the no-load-sink relay backoff must be drained before
