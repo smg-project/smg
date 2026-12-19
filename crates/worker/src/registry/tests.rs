@@ -111,6 +111,10 @@ fn a_promotion_to_ready_puts_an_open_circuit_breaker_on_trial() {
             Some((WorkerStatus::NotReady, WorkerStatus::Ready)),
             "by_probe={by_probe}"
         );
+        assert!(
+            worker.published_available(),
+            "by_probe={by_probe}: readmitting the breaker republishes smg_worker_state"
+        );
         assert_eq!(
             worker.circuit_breaker_state(),
             CircuitState::HalfOpen,
@@ -5331,4 +5335,290 @@ fn worker_id_index_swap_remove_updates_moved_entry_and_handles_retype() {
         .ids
         .is_empty());
     assert_eq!(registry.get_worker_distribution(), (0, 0));
+}
+
+#[test]
+fn load_group_summary_tracks_membership_overrides_replaces_and_refreshes() {
+    let registry = WorkerRegistry::new();
+    let key =
+        |model: &str, worker_type: WorkerType, connection_mode: ConnectionMode| WorkerGroupKey {
+            model_id: model.to_string(),
+            worker_type,
+            connection_mode,
+        };
+    let make = |url: &str,
+                models: &[&str],
+                worker_type: WorkerType,
+                connection_mode: ConnectionMode,
+                interval: Option<u64>|
+     -> Arc<dyn Worker> {
+        let mut spec = crate::worker::WorkerSpec::new(url);
+        spec.load_monitor_interval_secs = interval;
+        Arc::new(
+            BasicWorkerBuilder::from_spec(spec)
+                .worker_type(worker_type)
+                .connection_mode(connection_mode)
+                .models(
+                    models
+                        .iter()
+                        .map(|m| ModelCard::new(*m))
+                        .collect::<Vec<_>>(),
+                )
+                .build(),
+        )
+    };
+
+    let m1_http = key("m1", WorkerType::Regular, ConnectionMode::Http);
+    let m2_http = key("m2", WorkerType::Regular, ConnectionMode::Http);
+    let m1_prefill_grpc = key("m1", WorkerType::Prefill, ConnectionMode::Grpc);
+    assert_eq!(
+        registry.load_group_summary(&m1_http),
+        WorkerGroupSummary::default()
+    );
+
+    let w1 = make(
+        "http://g1:8000",
+        &["m1", "m2"],
+        WorkerType::Regular,
+        ConnectionMode::Http,
+        Some(5),
+    );
+    let w2 = make(
+        "http://g2:8000",
+        &["m1"],
+        WorkerType::Regular,
+        ConnectionMode::Http,
+        Some(2),
+    );
+    let w3 = make(
+        "http://g3:8000",
+        &["m1"],
+        WorkerType::Regular,
+        ConnectionMode::Http,
+        Some(2),
+    );
+    let id1 = registry.register(Arc::clone(&w1)).unwrap();
+    let id2 = registry.register(Arc::clone(&w2)).unwrap();
+    let id3 = registry.register(Arc::clone(&w3)).unwrap();
+
+    assert_eq!(
+        registry.load_group_summary(&m1_http),
+        WorkerGroupSummary {
+            member_count: 3,
+            min_load_monitor_interval_secs: Some(2),
+        }
+    );
+    assert_eq!(
+        registry.load_group_summary(&m2_http),
+        WorkerGroupSummary {
+            member_count: 1,
+            min_load_monitor_interval_secs: Some(5),
+        }
+    );
+    assert_eq!(registry.indexed_group_keys(&w1).len(), 2);
+
+    // Duplicate min override survives removing one holder and lifts when both leave.
+    registry.remove(&id2).unwrap();
+    assert_eq!(
+        registry.load_group_summary(&m1_http),
+        WorkerGroupSummary {
+            member_count: 2,
+            min_load_monitor_interval_secs: Some(2),
+        }
+    );
+    registry.remove(&id3).unwrap();
+    assert_eq!(
+        registry.load_group_summary(&m1_http),
+        WorkerGroupSummary {
+            member_count: 1,
+            min_load_monitor_interval_secs: Some(5),
+        }
+    );
+
+    // Refreshing cards leaves model_index summaries and indexed keys unchanged.
+    assert!(registry.refresh_models(&w1, vec![ModelCard::new("m-refreshed")]));
+    assert_eq!(registry.load_group_summary(&m1_http).member_count, 1);
+    assert_eq!(
+        registry
+            .load_group_summary(&key(
+                "m-refreshed",
+                WorkerType::Regular,
+                ConnectionMode::Http
+            ))
+            .member_count,
+        0
+    );
+    let indexed = registry.indexed_group_keys(&w1);
+    assert!(indexed.contains(&m1_http));
+    assert!(indexed.contains(&m2_http));
+
+    // Replacing w1 with a different type, connection mode, model set, and override moves summaries cleanly.
+    let w1_next = make(
+        "http://g1:8000",
+        &["m1"],
+        WorkerType::Prefill,
+        ConnectionMode::Grpc,
+        None,
+    );
+    assert!(registry.replace(&id1, Arc::clone(&w1_next)));
+    assert_eq!(
+        registry.load_group_summary(&m1_http),
+        WorkerGroupSummary::default()
+    );
+    assert_eq!(
+        registry.load_group_summary(&m2_http),
+        WorkerGroupSummary::default()
+    );
+    assert_eq!(
+        registry.load_group_summary(&m1_prefill_grpc),
+        WorkerGroupSummary {
+            member_count: 1,
+            min_load_monitor_interval_secs: None,
+        }
+    );
+    assert!(registry.indexed_group_keys(&w1).is_empty());
+    assert_eq!(
+        registry.indexed_group_keys(&w1_next),
+        vec![m1_prefill_grpc.clone()]
+    );
+    assert_eq!(registry.load_group_keys(), vec![m1_prefill_grpc.clone()]);
+
+    registry.remove(&id1).unwrap();
+    assert!(registry.load_group_keys().is_empty());
+    assert!(registry.model_group_summaries.is_empty());
+    assert!(registry.worker_indexed_models.is_empty());
+}
+
+#[test]
+fn group_summary_stays_aligned_when_generation_build_panics() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static PANIC_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    #[derive(Debug)]
+    struct PanickingGen(Arc<[Arc<dyn Worker>]>);
+
+    impl Generation for PanickingGen {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            if let Some(remaining) = PANIC_AFTER.get() {
+                if remaining == 0 {
+                    PANIC_AFTER.set(None);
+                    panic!("injected generation build failure");
+                }
+                PANIC_AFTER.set(Some(remaining - 1));
+            }
+            Self(members)
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.0
+        }
+    }
+
+    let make = |url: &str, model: &str, interval: Option<u64>| -> Arc<dyn Worker> {
+        let mut spec = crate::worker::WorkerSpec::new(url);
+        spec.load_monitor_interval_secs = interval;
+        Arc::new(
+            BasicWorkerBuilder::from_spec(spec)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .model(ModelCard::new(model))
+                .build(),
+        )
+    };
+    let key = |model: &str| WorkerGroupKey {
+        model_id: model.to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
+
+    let registry = super::WorkerRegistry::<PanickingGen>::new();
+
+    // Vacant add unwind (2nd `G::of`, after `publish_global`) must not record a ghost summary.
+    let w_vacant = make("http://panic-vacant:8000", "m-vacant", Some(2));
+    PANIC_AFTER.set(Some(1));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        registry.register(Arc::clone(&w_vacant))
+    }));
+    assert!(res.is_err(), "vacant generation build must unwind");
+    assert!(registry.get_by_url("http://panic-vacant:8000").is_some());
+    assert!(registry.get_by_model("m-vacant").is_empty());
+    assert_eq!(
+        registry.load_group_summary(&key("m-vacant")),
+        WorkerGroupSummary::default(),
+        "vacant add unwind must leave summary empty"
+    );
+    assert!(
+        registry.indexed_group_keys(&w_vacant).is_empty(),
+        "vacant add unwind must leave reverse index empty"
+    );
+
+    // Occupied add unwind must keep the prior summary intact.
+    let w_ok = make("http://panic-ok:8000", "m-occ", Some(10));
+    let id_ok = registry.register(Arc::clone(&w_ok)).unwrap();
+    let w_fail = make("http://panic-fail:8000", "m-occ", Some(2));
+    PANIC_AFTER.set(Some(1));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        registry.register(Arc::clone(&w_fail))
+    }));
+    assert!(res.is_err(), "occupied generation build must unwind");
+    assert_eq!(registry.get_by_model("m-occ").len(), 1);
+    assert_eq!(
+        registry.load_group_summary(&key("m-occ")),
+        WorkerGroupSummary {
+            member_count: 1,
+            min_load_monitor_interval_secs: Some(10),
+        },
+        "occupied add unwind must keep summary aligned with model_index"
+    );
+    assert!(
+        registry.indexed_group_keys(&w_fail).is_empty(),
+        "occupied add unwind must not track failed worker"
+    );
+
+    // Remove unwind must not decrement summary while model_index still holds the worker.
+    PANIC_AFTER.set(Some(1));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| registry.remove(&id_ok)));
+    assert!(res.is_err(), "remove generation build must unwind");
+    assert_eq!(registry.get_by_model("m-occ").len(), 1);
+    assert_eq!(
+        registry.load_group_summary(&key("m-occ")),
+        WorkerGroupSummary {
+            member_count: 1,
+            min_load_monitor_interval_secs: Some(10),
+        },
+        "remove unwind must keep summary aligned with model_index"
+    );
+    assert_eq!(registry.indexed_group_keys(&w_ok), vec![key("m-occ")]);
+}
+
+impl<G: Generation> super::WorkerRegistry<G> {
+    pub(crate) fn arm_after_model_index_write_pause(
+        &self,
+    ) -> (test_mpsc::Receiver<()>, test_mpsc::Sender<()>) {
+        let (reached_tx, reached_rx) = test_mpsc::channel();
+        let (resume_tx, resume_rx) = test_mpsc::channel();
+        self.transition_test_hooks.lock().after_model_index_write = Some((reached_tx, resume_rx));
+        (reached_rx, resume_tx)
+    }
+
+    pub(crate) fn arm_before_model_deindex_pause(
+        &self,
+    ) -> (test_mpsc::Receiver<()>, test_mpsc::Sender<()>) {
+        let (reached_tx, reached_rx) = test_mpsc::channel();
+        let (resume_tx, resume_rx) = test_mpsc::channel();
+        self.transition_test_hooks.lock().before_model_deindex = Some((reached_tx, resume_rx));
+        (reached_rx, resume_tx)
+    }
+
+    pub(crate) fn arm_after_worker_leave_pause(
+        &self,
+    ) -> (test_mpsc::Receiver<()>, test_mpsc::Sender<()>) {
+        let (reached_tx, reached_rx) = test_mpsc::channel();
+        let (resume_tx, resume_rx) = test_mpsc::channel();
+        self.transition_test_hooks.lock().after_worker_leave = Some((reached_tx, resume_rx));
+        (reached_rx, resume_tx)
+    }
 }

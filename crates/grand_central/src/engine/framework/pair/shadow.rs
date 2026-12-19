@@ -339,8 +339,9 @@ impl Engine {
                         (index, profile),
                         stated.as_ref().unwrap_or(&prefill_facts),
                         pool,
-                        prefills,
+                        (prefills, pools.prefill_places),
                         run_cx,
+                        None,
                         scratch,
                     )
                 };
@@ -451,8 +452,10 @@ impl Engine {
                             stated.as_ref().unwrap_or(&decode_facts),
                             pool,
                             partners,
+                            pools.decode_places,
                             decode_cx,
                             false,
+                            None,
                             scratch,
                         )
                     } else {
@@ -632,8 +635,10 @@ impl Engine {
                 stated.as_ref().unwrap_or(&decode_facts),
                 pool,
                 partners,
+                pools.decode_places,
                 decode_cx,
                 false,
+                None,
                 scratch,
             ));
         }

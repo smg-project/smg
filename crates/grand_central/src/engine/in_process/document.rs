@@ -504,17 +504,18 @@ impl InForce {
     pub(super) fn of(spec: AppliedSpec) -> Self {
         let generation = spec.generation();
         let mut collapses = ProfileCollapses::default();
-        let document = Self::build(spec, &mut collapses);
+        let document = Self::build(spec, None, &mut collapses);
         collapses.warn(generation);
         document
     }
 
-    fn build(mut spec: AppliedSpec, collapses: &mut ProfileCollapses) -> Self {
+    fn build(mut spec: AppliedSpec, base: Option<u64>, collapses: &mut ProfileCollapses) -> Self {
         let applied = next_applied();
+        let thread_keeps_under = base.unwrap_or(applied);
         // The generation says the number it is held under: a request's
         // maker is handed the generation alone, and finds a list's value
         // by it ([`InProcess::members_under`]).
-        spec.hold_under(applied);
+        spec.hold_under(applied, thread_keeps_under);
         // What a send under no lease takes of this document where it is
         // counted: its end is told while the document stands.
         let ends_unleased = match u32::try_from(applied) {
@@ -527,10 +528,9 @@ impl InForce {
             binding: named.binding,
             number: numbered(&named.name),
             name: named.name,
-            document: named.spec.map(|spec| Self {
-                thread_keeps_under: applied,
-                ..Self::build(spec, collapses)
-            }),
+            document: named
+                .spec
+                .map(|spec| Self::build(spec, Some(thread_keeps_under), collapses)),
         });
         let named = named.collect();
         let samples = spec.engine().explain_sample() != 0;
@@ -625,7 +625,7 @@ impl InForce {
             applied,
             shadow_tables: OnceLock::new(),
             named,
-            thread_keeps_under: applied,
+            thread_keeps_under,
             ends_unleased,
         }
     }
@@ -1146,10 +1146,16 @@ impl InProcess {
     /// other count is built new and takes a copy ([`Engine::succeed`]); a load limit's count can go
     /// on with another standing count (`Engine::keep_from`). Every other stage, a registered one
     /// too, starts empty and hears no word of a lease issued under the standing document; a plugin
-    /// hears on through its stage built anew ([`say`]). A list keeps its value under each document
-    /// until it falls ([`LentList`]). While the task ([`Self::run`]) tells a snapshot, a call reads
-    /// the one before. A joining list reads each worker's latest publication, including withdrawals.
+    /// hears on through its stage built anew ([`say`]). A host must publish each worker list again
+    /// with a fresh [`ListCell`] after `apply` (as the gateway and controller do via
+    /// `WorkerRegistry::publish_again`). Without republishing, each apply adds another value to
+    /// the list's cell chain that stays allocated and walked past until the list is published again
+    /// ([`LentList`]). While the task ([`Self::run`]) tells a snapshot, a call reads the one
+    /// before. A joining list reads each worker's latest publication, including withdrawals.
     /// # Invariants
+    /// - After `apply` succeeds, the host publishes each worker list again with a fresh
+    ///   [`PublishedList`] or [`ListCell`] so lookups under the in-force document hit the cell's
+    ///   first slot and superseded values are freed once ongoing decisions finish.
     /// - On return, on this thread, the stages built new have heard every worker standing in the
     ///   registry the program handed ([`Self::set_registry`]): the first decision finds them told.
     /// - A program that hands no registry says each join again behind the call ([`Self::joined`]).
@@ -1168,6 +1174,8 @@ impl InProcess {
     ///
     /// [`say`]: crate::engine::DecisionEngine::say
     /// [`LentList`]: crate::engine::LentList
+    /// [`ListCell`]: crate::engine::ListCell
+    /// [`PublishedList`]: crate::engine::PublishedList
     /// [`Members::standing`]: super::membership::Members::standing
     /// [`Members::facts_of`]: super::membership::Members::facts_of
     /// [`Engine::succeed`]: crate::engine::Engine::succeed

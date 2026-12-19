@@ -37,6 +37,7 @@ use std::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::Worker,
+    load::state::LoadCursor,
     registry::{
         event::WorkerEvent, worker_model_ids, Generation, WorkerId as ObjectId, WorkerRegistry,
     },
@@ -311,6 +312,14 @@ pub(super) struct Follow {
     /// The models workers lost under their ids, until [`Self::left`] answers them. Kept here so
     /// what a read found before a host panic is answered after the next event or read.
     lost: Vec<Lost>,
+    /// Joined workers indexed by address for O(changed) load tellings.
+    by_address: FxHashMap<Box<str>, Vec<ObjectId>>,
+    /// Live joined workers added or replaced since the last load telling.
+    pub(super) untold: FxHashSet<ObjectId>,
+    /// Cursor of the last load snapshot delivered by `tell_loads`.
+    pub(super) told_cursor: LoadCursor,
+    /// Set when membership changes require the next `tell_loads` to visit every joined worker.
+    pub(super) tell_all: bool,
 }
 
 impl Follow {
@@ -332,6 +341,41 @@ impl Follow {
         let alone = |held: &&Held| self.under.get(&held.id) == Some(&1);
         let held = self.workers.values().filter(alone);
         held.filter_map(|held| Some((held.id, held.joined.as_ref()?)))
+    }
+
+    pub(super) fn joined_object(&self, object: &ObjectId) -> Option<(WorkerId, &Joined)> {
+        let held = self.workers.get(object)?;
+        (self.under.get(&held.id) == Some(&1))
+            .then(|| held.joined.as_ref().map(|joined| (held.id, joined)))
+            .flatten()
+    }
+
+    pub(super) fn joined_at<'a>(
+        &'a self,
+        address: &str,
+    ) -> impl Iterator<Item = (WorkerId, &'a Joined)> + 'a {
+        let objects = self
+            .by_address
+            .get(address)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        objects
+            .iter()
+            .filter_map(|object| self.joined_object(object))
+    }
+
+    fn unindex_address(&mut self, object: &ObjectId, joined: Option<&Joined>) {
+        let Some(joined) = joined else {
+            return;
+        };
+        if let Some(objects) = self.by_address.get_mut(&joined.address) {
+            if let Some(pos) = objects.iter().position(|id| id == object) {
+                objects.swap_remove(pos);
+            }
+            if objects.is_empty() {
+                self.by_address.remove(&joined.address);
+            }
+        }
     }
 
     /// Empties [`Self::lost`] into the models each id left, one answer per id in the ids'
@@ -509,6 +553,10 @@ impl InProcess {
                     filling: false,
                     listing: Vec::new(),
                     lost: Vec::new(),
+                    by_address: FxHashMap::default(),
+                    untold: FxHashSet::default(),
+                    told_cursor: LoadCursor::default(),
+                    tell_all: false,
                 })
             }
         };
@@ -790,6 +838,7 @@ impl InProcess {
         // Built before the count: a panic of the object's code here
         // leaves the follow's count as it was.
         let record = Held::of(id, worker, models, first, keeps_loads);
+        let new_addr = record.joined.as_ref().map(|j| j.address.clone());
         // A worker found as it was held states what it stated: its count
         // is unchanged.
         let held = follow.workers.get(&object);
@@ -797,7 +846,23 @@ impl InProcess {
         if !counted {
             follow.states(record.first.as_deref(), true);
         }
-        if let Some(was) = follow.workers.insert(object, record) {
+        let previous = follow.workers.insert(object.clone(), record);
+        if let Some(was) = &previous {
+            follow.unindex_address(&object, was.joined.as_ref());
+        }
+        if let Some(addr) = new_addr {
+            follow
+                .by_address
+                .entry(addr)
+                .or_default()
+                .push(object.clone());
+            if !follow.tell_all {
+                follow.untold.insert(object);
+            }
+        } else {
+            follow.untold.remove(&object);
+        }
+        if let Some(was) = previous {
             if !counted {
                 follow.states(was.first.as_deref(), false);
             }
@@ -827,6 +892,8 @@ impl InProcess {
             return;
         }
         if let Some(was) = follow.workers.remove(object) {
+            follow.unindex_address(object, was.joined.as_ref());
+            follow.untold.remove(object);
             follow.states(was.first.as_deref(), false);
             self.unnamed(follow, was.id, was.models);
         }
@@ -840,6 +907,10 @@ impl InProcess {
         match follow.under.get_mut(&was) {
             Some(held) if *held > 1 => {
                 *held -= 1;
+                if *held == 1 {
+                    follow.tell_all = true;
+                    follow.untold.clear();
+                }
                 follow.lost.extend(named.map(|named| (was, None, named)));
             }
             _ => {
@@ -897,6 +968,8 @@ impl InProcess {
         let registered: FxHashMap<ObjectId, (WorkerId, Arc<dyn Worker>)> = standing
             .map(|(object, worker)| (object, (follow.id_of(&worker), worker)))
             .collect();
+        follow.tell_all = true;
+        follow.untold.clear();
         let held = follow.workers.keys();
         let gone: Vec<ObjectId> = held
             .filter(|object| !registered.contains_key(*object))

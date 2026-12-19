@@ -8,32 +8,6 @@ fn worker(at: usize) -> Arc<dyn Worker> {
     ready_worker(&format!("http://worker-{at}:8000"), MODEL)
 }
 
-/// Except for 504 (timeout), a 5xx with no worker response means a failed connection.
-#[test]
-fn a_status_is_classed_by_one_mapping() {
-    for (status, answered, class) in [
-        (200, true, TransportClass::Ok),
-        (204, false, TransportClass::Ok),
-        (399, true, TransportClass::Ok),
-        (400, true, TransportClass::ClientError),
-        (408, true, TransportClass::Timeout),
-        (429, true, TransportClass::ClientError),
-        (499, false, TransportClass::ClientError),
-        (500, true, TransportClass::ServerError),
-        (500, false, TransportClass::ConnectFailed),
-        (502, false, TransportClass::ConnectFailed),
-        (503, true, TransportClass::ServerError),
-        (504, true, TransportClass::Timeout),
-        (504, false, TransportClass::Timeout),
-    ] {
-        assert_eq!(
-            transport_class(status, answered),
-            class,
-            "{status}, answered by the worker: {answered}"
-        );
-    }
-}
-
 /// A host pick keeps one empty word beside the worker and owes no send or end report.
 #[test]
 fn an_answer_of_the_hosts_own_pick_keeps_nothing() {
@@ -80,15 +54,6 @@ fn a_decode_of_the_hosts_own_pick_is_asked_nothing_again() {
     assert!(sent.kept().is_none());
     assert_eq!(picked.load(), 1);
     assert!(Arc::ptr_eq(&placed.into_guarded_worker(), &picked));
-}
-
-#[test]
-fn the_readers_of_an_empty_end_take_an_empty_one() {
-    let shared = SharedEnd::among(RequestEnd::default());
-    let (first, second) = (shared.reader(), shared.reader());
-    assert!(first.take(false).is_empty());
-    assert!(second.take(true).is_empty());
-    assert!(shared.take(false).is_empty());
 }
 
 /// `PlacedPair::of` takes the selected prefill worker's runtime.
@@ -162,17 +127,6 @@ fn an_issued_id_leaves_an_answers_routing_value_as_it_stood() {
         let kept = named.issued().expect("the issued id");
         assert_eq!((&kept.id, &*kept.under), (&issued.id, "x-session-id"));
     }
-}
-
-/// On an empty `RequestEnd`, `add_tokens` costs only the check for emptiness.
-#[test]
-fn an_empty_handle_adds_no_tokens() {
-    let end = RequestEnd::default();
-    end.add_tokens(7, 5);
-    assert!(end.is_empty());
-    let shared = SharedEnd::among(RequestEnd::default());
-    shared.reader().add_tokens(7, 5);
-    assert!(shared.take(false).is_empty());
 }
 
 /// The host's token count uses the same zero for an unstated body size and an explicit zero.

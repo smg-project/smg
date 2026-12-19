@@ -312,6 +312,24 @@ pub(crate) fn try_take_f32_cap(cap: usize) -> Result<Vec<f32>, TryReserveError> 
     Ok(v)
 }
 
+/// Takes a `Vec<f32>` of at least `cap` capacity from [`F32_SHELF`] without
+/// touching `F32_LOCAL`, or reserves fresh storage. Returned elements up to
+/// `len` may hold stale values: whole-write callers truncate/resize and append
+/// callers clear.
+pub(crate) fn try_take_f32_from_shelf(cap: usize) -> Result<Vec<f32>, TryReserveError> {
+    try_take_f32_from(&F32_SHELF, cap)
+}
+
+/// Takes a `Vec<f32>` of at least `cap` capacity from `shelf` without touching
+/// `F32_LOCAL`, or reserves fresh storage without zero-filling reused elements.
+fn try_take_f32_from(shelf: &Shelf<f32>, cap: usize) -> Result<Vec<f32>, TryReserveError> {
+    let mut v = shelf.take(cap).unwrap_or_default();
+    if v.capacity() < cap {
+        v.try_reserve_exact(cap - v.len())?;
+    }
+    Ok(v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -539,5 +557,82 @@ mod tests {
         assert_eq!(shelf.trim_if_quiet(), 2 * MIB, "the one set aside is freed");
         assert_eq!(shelf.held(), 0, "the shelf at rest is empty");
         assert_eq!(shelf.trim_if_quiet(), 0);
+    }
+    /// Pins local-shelf reuse without zero-fill and exact capacity on a miss.
+    #[test]
+    fn shelf_take_reuses_dirty_buffer_without_zero_fill() {
+        let shelf = Shelf::<f32>::new();
+        let len = (SHELF_FLOOR / size_of::<f32>()) + 32_771;
+        let fresh = try_take_f32_from(&shelf, len).unwrap();
+        assert!(fresh.is_empty() && fresh.capacity() >= len);
+
+        let dirty = vec![f32::NAN; len];
+        let dirty_ptr = dirty.as_ptr() as usize;
+        shelf.give(dirty);
+
+        let reused = try_take_f32_from(&shelf, len).unwrap();
+        assert_eq!(
+            reused.as_ptr() as usize,
+            dirty_ptr,
+            "must reuse shelf buffer"
+        );
+        assert_eq!(reused.len(), len);
+        assert!(
+            reused[0].is_nan(),
+            "shelf take must not zero-fill dirty storage"
+        );
+
+        // Returning to the shelf feeds a shorter take without zero-fill.
+        shelf.give(reused);
+        let short_len = len - 16_000;
+        let shorter = try_take_f32_from(&shelf, short_len).unwrap();
+        assert_eq!(shorter.as_ptr() as usize, dirty_ptr);
+        assert!(shorter.len() >= short_len && shorter[0].is_nan());
+    }
+
+    /// Pins that `try_take_f32_from_shelf` never initializes `F32_LOCAL`.
+    #[test]
+    fn shelf_take_leaves_thread_pool_uninitialized() {
+        std::thread::spawn(|| {
+            let small = try_take_f32_from_shelf(16).unwrap();
+            assert!(small.capacity() >= 16);
+            assert!(
+                F32_LOCAL.with(|p| p.borrow().is_none()),
+                "below-floor shelf take must not initialize F32_LOCAL"
+            );
+            let large = try_take_f32_from_shelf(floats(1)).unwrap();
+            assert!(large.capacity() >= floats(1));
+            assert!(
+                F32_LOCAL.with(|p| p.borrow().is_none()),
+                "above-floor shelf take must not initialize F32_LOCAL"
+            );
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Pins that a shelf take below [`SHELF_FLOOR`] never acquires the shelf lock.
+    #[test]
+    fn shelf_take_below_floor_never_locks_shelf() {
+        use std::{
+            sync::{mpsc, Arc},
+            time::Duration,
+        };
+
+        let shelf = Arc::new(Shelf::<f32>::new());
+        let held = shelf.kept();
+        let (tx, rx) = mpsc::channel();
+        let shelf_t = Arc::clone(&shelf);
+        let jh = std::thread::spawn(move || {
+            let v = try_take_f32_from(&shelf_t, 16).unwrap();
+            assert!(v.capacity() >= 16);
+            assert!(F32_LOCAL.with(|p| p.borrow().is_none()));
+            let _ = tx.send(());
+        });
+        // Long bound avoids scheduling flakes while the guard still catches locking.
+        let finished = rx.recv_timeout(Duration::from_secs(10)).is_ok();
+        drop(held);
+        jh.join().unwrap();
+        assert!(finished, "take below SHELF_FLOOR must not lock Shelf");
     }
 }

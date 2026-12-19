@@ -923,7 +923,7 @@ impl PolicyRegistry {
         // A hit reads the pin's candidates alone; the eligible list is built
         // only where a worker has to be chosen from it.
         let pin = sticky.peek_pin(workers, key, |idx| {
-            info.admits(workers[idx].routing_state())
+            super::is_pre_admitted() || info.admits(workers[idx].routing_state())
         });
         if let PinState::Pinned(idx) = pin {
             if !over_cap(idx) {
