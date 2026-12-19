@@ -110,7 +110,7 @@ macro_rules! asked {
         let fetched: Fetched = client
             .get_tokenizer()
             .await
-            .map(|bundle| (bundle.compressed_data, bundle.sha256))
+            .and_then(|bundle| Ok((bundle.read_bytes()?, bundle.sha256)))
             .map_err(|e| e.to_string());
         (info.tokenizer_path, fetched)
     }};
