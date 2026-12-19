@@ -338,8 +338,8 @@ fn a_removed_member_passes_its_keys_to_its_successor_and_the_others_keep_theirs(
     let gone = 2usize;
     scorer.on_membership(&Membership::Removed(pool[gone].id));
     assert!(!scorer.ring().contains(pool[gone].id));
-    // A stale view still hands the removed worker in as a candidate and it would rejoin, so
-    // drop it from the pool as the host does.
+    // The host drops the removed worker from the pool. A stale view that still hands it in
+    // relearns nothing: `Ring::remove` fenced its id.
     let rest: Vec<Candidate> = pool
         .iter()
         .copied()

@@ -153,8 +153,9 @@ fn a_pairs_classes_read_each_rows_wires_and_engine_kind() {
 }
 
 /// The rule gets the worker crate's reading of a runtime name: two spellings of one runtime, or two
-/// names that crate reads as one, are one name. The two here state one transport and no other
-/// handoff fact, so they pair under every mode, on a wire whose requests are one runtime's.
+/// names that crate reads as one, are one name. Beside the runtime the two here state one
+/// transport and no other handoff fact, so they pair under every mode, on a wire whose requests are
+/// one runtime's.
 #[test]
 fn two_spellings_of_one_runtime_are_one_name_to_a_pairs_classes() {
     use smg_worker::worker::RuntimeType;

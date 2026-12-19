@@ -1001,7 +1001,8 @@ fn the_pins_pages_follow_the_leases_and_the_last_page_of_all_says_so() {
 }
 
 /// The link keeps the keys it sent last in two generations of 32,768: 65,536 at the most, what a
-/// hello counts. A key sent while the younger is full turns them, and the older one's keys leave.
+/// hello counts. A key the younger lacks, sent while it is full, turns them; the older one's keys
+/// leave.
 #[test]
 fn the_link_keeps_the_keys_it_sent_last_in_two_generations() {
     // The older generation's keys are those no request was sent of while a whole generation of
