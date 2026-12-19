@@ -19,7 +19,7 @@
 //! - Unpartitioned keys never start with marker material: vocabulary ids never carry
 //!   the marker bit and prompt text does not begin with a control character.
 //!   [`CacheNamespace::unpartitioned_tokens`] and [`CacheNamespace::unpartitioned_text`]
-//!   strip any that a client does send, so no request can forge a namespace's subtree.
+//!   strip any that a client does send, so no unpartitioned key can enter a namespace's subtree.
 //! - Occupancy: each live namespace holds its own copy of a shared prefix, so the
 //!   approximate trees' `max_tree_size` bounds the sum. Size it for tenants x working
 //!   set; a per-request salt makes every request a unique path.
