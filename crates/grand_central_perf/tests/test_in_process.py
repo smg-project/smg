@@ -487,19 +487,20 @@ class InProcess(unittest.TestCase):
         # A caller's 256 untimed turns and the 60 prepared, at 17 turns a conversation: 19.
         # With no `--prepared`, a run of 2 decisions prepares its own 258 turns: 16.
         for name in ("cache_aware", "cache_aware_held", "pair_cache_aware_conversations"):
-            for switches, built in [
-                ("--prepared 60 --decisions 2", 19),
-                ("--prepared 60 --decisions 60", 19),
-                ("--decisions 2", 16),
+            for switches, length, built in [
+                ("--decisions 2 --prepared 60", 2, 19),
+                ("--prepared 60 --decisions 2", 2, 19),
+                ("--decisions 60 --prepared 60", 60, 19),
+                ("--decisions 2", 2, 16),
             ]:
                 with self.subTest(cell=name, switches=switches):
                     run = self.bench("--cell", name, *switches.split())
                     self.assertEqual(run.returncode, 0, run.stderr)
-                    counts = ("conversations=", "indexed=")
+                    counts = ("decisions=", "conversations=", "indexed=")
                     index = [f"indexed={built}"] if name == "cache_aware_held" else []
                     self.assertEqual(
                         [word for word in run.stdout.split() if word.startswith(counts)],
-                        [f"conversations={built}", *index],
+                        [f"decisions={length}", f"conversations={built}", *index],
                     )
 
     def test_a_cell_runs_at_the_sizes_it_states_and_is_refused_one_past_them(self):
