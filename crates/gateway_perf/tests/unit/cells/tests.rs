@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    bed::Fleet,
-    paths::{path_named, DEFAULT_GW_ARGS},
+    bed::{Fleet, DEFAULT_GW_ARGS},
+    paths::path_named,
 };
 
 /// A results file from per-id samples: run i holds the i-th value of every id that

@@ -319,7 +319,6 @@ pub static PATHS: LazyLock<Vec<PathSpec>> = LazyLock::new(|| {
 });
 
 pub const DEFAULT_PATHS: &str = "chat,stream,tools,json,messages";
-pub const DEFAULT_GW_ARGS: &str = "--tool-call-parser json";
 
 pub fn path_named(name: &str) -> Option<&'static PathSpec> {
     PATHS.iter().find(|p| p.name == name)
@@ -348,6 +347,27 @@ pub fn parse_paths(text: &str) -> Result<Vec<PathSpec>> {
         .iter()
         .filter_map(|n| path_named(n).cloned())
         .collect())
+}
+
+impl Fleet {
+    /// Whether the fleet's mock engines answer a path in the shape it measures: the
+    /// HTTP wire answers `/generate` in the chat shape, so the generate paths read a
+    /// gRPC fleet only.
+    pub fn serves(self, path: &str) -> bool {
+        match self {
+            Self::Grpc | Self::PrefillDecode => true,
+            Self::Http => !path.starts_with("generate"),
+        }
+    }
+
+    /// The paths a cell run drives when none are named: the same five on
+    /// every fleet, the HTTP fleet included since the mock's HTTP wire serves
+    /// the Messages route.
+    pub fn default_paths(self) -> &'static str {
+        match self {
+            Self::Grpc | Self::PrefillDecode | Self::Http => DEFAULT_PATHS,
+        }
+    }
 }
 
 /// The paths of a run on `fleet`: the named ones, or the fleet's default list, each

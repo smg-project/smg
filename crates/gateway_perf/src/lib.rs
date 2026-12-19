@@ -39,6 +39,7 @@ pub mod http;
 pub mod live;
 pub mod paths;
 pub mod report;
+pub mod results;
 pub mod tokenizer;
 
 /// The two sides of an A/B, in the order the results file and the gate name them.

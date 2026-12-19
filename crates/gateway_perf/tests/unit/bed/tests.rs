@@ -4,7 +4,7 @@ use std::{
 };
 
 use super::*;
-use crate::http::tests::serve;
+use crate::{http::tests::serve, paths::DEFAULT_PATHS};
 
 #[test]
 fn port_block_is_free_and_laid_out_as_the_bed_expects() {
