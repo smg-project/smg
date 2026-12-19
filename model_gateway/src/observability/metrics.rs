@@ -681,7 +681,7 @@ pub(crate) fn init_metrics() {
     );
     describe_histogram!(
         CONTROLLER_ASK_DURATION_SECONDS,
-        "Time from the start of a controller ask until the answer or the end of the wait, once per newly queued frame, by kind (pair or decode) and outcome (answered for a readable decision or Busy, unanswered for a timeout, cancellation, session loss or unreadable reply)"
+        "Time from the start of a controller ask until the answer or the end of the wait, once per newly queued frame, by kind (single, pair or decode) and outcome (answered for a readable decision or Busy, unanswered for a timeout, cancellation, session loss or unreadable reply)"
     );
     describe_histogram!(
         "smg_router_tpot_seconds",

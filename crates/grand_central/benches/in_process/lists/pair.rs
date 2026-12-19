@@ -700,7 +700,7 @@ pub(super) fn conversing(
     caller: u64,
 ) -> (u64, u64, u64) {
     let decodes = CONVERSE.get().expect("the run's decodes");
-    let said = conversations::Said::by(host.engine, caller, CALLER_WARM + decisions);
+    let said = conversations::Said::prepared(host.engine, caller, decisions);
     let (mut carried, mut back, mut last) = (0u64, [0u64; 2], None);
     let turn = |turn: u64| {
         let (prompt, carries) = said.turn(turn);
@@ -730,7 +730,10 @@ pub(super) fn returned() -> String {
     let carried = CARRIED.load(Ordering::Relaxed);
     let rate = |side: &AtomicU64| side.load(Ordering::Relaxed) as f64 / carried.max(1) as f64;
     let (prefill, decode) = (rate(&BACK[0]), rate(&BACK[1]));
-    format!(" turns={carried} prefill_return_rate={prefill:.4} decode_return_rate={decode:.4}")
+    format!(
+        " turns={carried} prefill_return_rate={prefill:.4} decode_return_rate={decode:.4}{}",
+        conversations::word()
+    )
 }
 
 /// Shadow prefill and decode on the first binding at the pair's first decision, even

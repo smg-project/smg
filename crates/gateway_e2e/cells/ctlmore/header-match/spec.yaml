@@ -1,0 +1,17 @@
+# Requests whose x-tier header is gold or silver take the first binding,
+# held by its labels to the worker of one context length; every other
+# request takes the second, held to the other worker.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-tier]
+  labels: [max_model_len=65536, max_model_len=32768]
+profiles:
+  rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*", header: { name: x-tier, values: [gold, silver] } }
+    labels: [max_model_len=65536]
+    profile: rr
+  - match: { model: "*" }
+    labels: [max_model_len=32768]
+    profile: rr
