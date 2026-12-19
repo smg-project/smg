@@ -6,16 +6,16 @@
     "https://docs.anthropic.com/en/api/messages",
     "https://docs.anthropic.com/en/api/messages-count-tokens"
   ],
-  "note": "Request refusal cases drive ValidatedJson directly and assert its extractor rejection envelope (status, error.type, error.code, error.param). In the gateway, MessagesErrorEnvelopeLayer rewrites /v1/messages and /v1/messages/count_tokens error bodies into Anthropic's {\"type\":\"error\",\"error\":{\"type\",\"message\"},\"request_id\"} shape, omitting code and param from JSON. The outer HTTP metrics layer exposes the extractor's rejection code in the x-smg-error-code header. Gateway outcomes can also differ because the /v1/messages handler applies validate_with_betas after the extractor. A /v1/messages body the HTTP router streams reaches no extractor and is forwarded without body validation.",
+  "note": "All request cases drive ValidatedJson directly, and refusal cases assert its extractor rejection envelope (status, error.type, error.code, error.param). In the gateway, MessagesErrorEnvelopeLayer rewrites /v1/messages and /v1/messages/count_tokens error bodies into Anthropic's {\"type\":\"error\",\"error\":{\"type\",\"message\"},\"request_id\"} shape, omitting code and param from JSON. The outer HTTP metrics layer exposes the extractor's rejection code in the x-smg-error-code header. Gateway outcomes can also differ after extraction: the /v1/messages handler applies validate_with_betas, and HTTP relays refuse max_tokens 0 (model_gateway/src/routers/http/mod.rs:58-67). On gRPC routes, message conversion rejects image, document, server-tool-result, and container-upload blocks in system turns with 400 process_messages_failed (model_gateway/src/routers/grpc/utils/message_utils.rs:524-544). A /v1/messages body the HTTP router streams reaches no extractor and is forwarded without body validation.",
   "departures": [
     {
       "id": "sampling_params_accepted",
       "field": "temperature, top_p, top_k",
-      "today": "In-range temperature (0.0..=1.0), top_p ((0, 1] with f32 lower bound and f64 upper bound), and top_k (1..=i32::MAX) are accepted on every request for any valid anthropic-version header.",
+      "today": "The entry check accepts in-range temperature (0.0..=1.0), top_p ((0, 1] with f32 lower bound and f64 upper bound), and top_k (1..=i32::MAX); MessagesHeaders::check_version validates only the anthropic-version date shape and selects no version.",
       "documented": "API version 2026-10-21 removes temperature, top_p, and top_k and returns 400 on every model (see https://platform.claude.com/docs/en/api/versioning and https://platform.claude.com/docs/en/api/migration-2026-10-21). API version 2023-06-01 accepted them on models supporting them, but the live Messages page no longer lists these parameters.",
       "kind": "undecided",
       "source": "https://docs.anthropic.com/en/api/messages",
-      "reason": "Accepted today in crates/protocols/src/messages_validation.rs while MessagesHeaders::check_version in model_gateway/src/endpoints/messages.rs validates only the header date shape and selects no version. Kept until whether the gateway should refuse sampling parameters under API version 2026-10-21 is decided.",
+      "reason": "Accepted by the entry check in crates/protocols/src/messages_validation.rs while MessagesHeaders::check_version in model_gateway/src/endpoints/messages.rs validates only the header date shape and selects no version. Kept until whether the gateway should refuse sampling parameters under API version 2026-10-21 is decided.",
       "case_ids": [
         "request_temperature_in_range_accepted",
         "request_top_p_in_range_accepted",
@@ -25,11 +25,11 @@
     {
       "id": "system_role_in_messages_kept",
       "field": "messages[].role, messages[].content",
-      "today": "A system role inside messages is accepted in any position (including first) and with any content.",
+      "today": "The entry check accepts a system role inside messages in any position (including first) and with any InputContent. On gRPC routes, convert_system_message refuses image, document, server-tool-result, and container-upload blocks in system turns with 400 process_messages_failed (model_gateway/src/routers/grpc/utils/message_utils.rs:524-544, model_gateway/src/routers/grpc/utils/chat_utils.rs:1825-1826).",
       "documented": "The messages prose describes user and assistant turns with top-level system prompts, while MessageParam includes SystemMessageParam (string or text blocks) for mid-conversation system messages. Per https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages, a system message carrying content cannot be the first entry and returns 400 if placement rules fail. It must directly follow a user turn or an assistant turn ending in a server tool result. It must also precede an assistant turn or end the array, and not sit between a tool_use block and its tool_result.",
       "kind": "by_design",
       "source": "https://docs.anthropic.com/en/api/messages",
-      "reason": "Accepted by design for clients that send a system role inside messages. The entry check accepts Role::System in any position (including first) with any content. InputMessage shares InputContent across roles in crates/protocols/src/messages.rs, and validate_message_contents and validate_tool_pairing skip Role::System in crates/protocols/src/messages_validation.rs.",
+      "reason": "Accepted by design in the entry check for clients that send a system role inside messages. InputMessage shares InputContent across roles in crates/protocols/src/messages.rs, and validate_message_contents and validate_tool_pairing skip Role::System in crates/protocols/src/messages_validation.rs. Downstream gRPC routes still refuse unsupported non-text blocks in system turns via convert_system_message (model_gateway/src/routers/grpc/utils/message_utils.rs:524-544).",
       "case_ids": [
         "request_system_role_in_messages_kept",
         "request_system_role_image_content_kept"
@@ -38,11 +38,11 @@
     {
       "id": "unknown_fields_forwarded",
       "field": "*",
-      "today": "Unknown top-level request fields are accepted and preserved in the passthrough map.",
+      "today": "The entry check accepts unknown top-level request fields and preserves them in the flattened other map. HTTP relays forward other in outbound JSON, whereas gRPC request builders and gRPC count_tokens read only typed fields and select keys (model_gateway/src/routers/grpc/router.rs:755-769, crates/grpc_client/src/).",
       "documented": "The Messages page lists only its documented top-level body parameters with no extension fields, and POST /v1/messages/count_tokens lists no max_tokens (see https://platform.claude.com/docs/en/api/messages/count_tokens). Neither page states a general rule for unknown top-level fields.",
       "kind": "by_design",
       "source": "https://docs.anthropic.com/en/api/messages",
-      "reason": "Accepted by design so callers can pass provider- and backend-specific extension fields through the gateway.",
+      "reason": "Accepted by design in the entry check so callers can pass provider- and backend-specific extension fields on JSON-forwarding routes.",
       "case_ids": [
         "request_unknown_top_level_field_forwarded",
         "count_tokens_max_tokens_forwarded"
@@ -51,11 +51,11 @@
     {
       "id": "metadata_user_id_length_unchecked",
       "field": "metadata.user_id",
-      "today": "A user_id of any length is accepted.",
+      "today": "The entry check accepts a metadata.user_id string of any length.",
       "documented": "user_id is a string of at most 512 characters.",
       "kind": "undecided",
       "source": "https://docs.anthropic.com/en/api/messages",
-      "reason": "Accepted today while the published reference bounds metadata.user_id to 512 characters; kept until whether to reject longer values is decided.",
+      "reason": "Accepted by the entry check today (crates/protocols/src/messages.rs) while the published reference bounds metadata.user_id to 512 characters; kept until whether to reject longer values is decided.",
       "case_ids": [
         "request_metadata_user_id_over_512_accepted"
       ]
@@ -63,13 +63,25 @@
     {
       "id": "image_media_type_unchecked",
       "field": "messages[].content[].source.media_type",
-      "today": "A base64 image source of any media_type is accepted.",
+      "today": "The entry check accepts a base64 image source of any media_type string. On gRPC media-reference paths, validation requires an RFC 6838 type/subtype pair (model_gateway/src/routers/grpc/multimodal/refs.rs:1253-1285), and text-only renderers reject images (model_gateway/src/routers/grpc/multimodal/resolve.rs:100-105).",
       "documented": "media_type is one of image/jpeg, image/png, image/gif, or image/webp.",
       "kind": "undecided",
       "source": "https://docs.anthropic.com/en/api/messages",
-      "reason": "Accepted today while the published reference lists only image/jpeg, image/png, image/gif, and image/webp; kept until whether to reject other media types is decided.",
+      "reason": "Accepted by the entry check today (crates/protocols/src/messages.rs) while the published reference lists only image/jpeg, image/png, image/gif, and image/webp; kept until whether to reject other media types is decided.",
       "case_ids": [
         "request_image_media_type_bmp_accepted"
+      ]
+    },
+    {
+      "id": "unused_nullable_response_keys_omitted",
+      "field": "content[].citations, usage.server_tool_use, usage.output_tokens_details",
+      "today": "Message and messages::Usage serialization omits content[].citations, usage.server_tool_use, and usage.output_tokens_details when None.",
+      "documented": "The Messages Returns section lists each as a non-optional nullable key (citations: array of TextCitation or null, server_tool_use: ServerToolUsage or null, output_tokens_details: OutputTokensDetails or null), and its 200 example writes citations: null and both usage objects.",
+      "kind": "by_design",
+      "source": "https://docs.anthropic.com/en/api/messages",
+      "reason": "Omitted by design in crates/protocols/src/messages.rs: ContentBlock::Text skips None citations, and Usage skips None server_tool_use and output_tokens_details so those objects appear only with server tools or thinking.",
+      "case_ids": [
+        "response_unary_text_shape"
       ]
     }
   ],
@@ -212,7 +224,7 @@
         "code": "value_out_of_range",
         "param": null
       },
-      "note": "Refuses top_p at 0 by design (crates/protocols/src/messages_validation.rs): engines reject 0.0 and wire protocols cannot distinguish 0.0 from an omitted field. Like Chat and Responses, the lower bound uses f32 wire precision, while the upper bound v <= 1.0 is judged in f64. API version 2026-10-21 also returns 400 for any top_p (see https://platform.claude.com/docs/en/api/versioning)."
+      "note": "The entry check refuses top_p at 0 by design (crates/protocols/src/messages_validation.rs): engines reject 0.0 and wire protocols cannot distinguish 0.0 from an omitted field. Like Chat and Responses, the lower bound uses f32 wire precision, while the upper bound v <= 1.0 is judged in f64. API version 2026-10-21 also returns 400 for any top_p (see https://platform.claude.com/docs/en/api/versioning)."
     },
     {
       "id": "request_top_k_zero_refused",
@@ -237,7 +249,7 @@
         "code": "value_out_of_range",
         "param": null
       },
-      "note": "Enforces 1..=i32::MAX by design (crates/protocols/src/messages_validation.rs): engines interpret 0 inconsistently and wire protocols cannot distinguish 0 from an omitted field. Chat and Responses share this positive bound and accept signed -1 as disabled. Messages top_k is unsigned u32, so -1 fails deserialization with integer_below_min_value. API version 2026-10-21 also returns 400 for any top_k (see https://platform.claude.com/docs/en/api/versioning)."
+      "note": "The entry check enforces 1..=i32::MAX by design (crates/protocols/src/messages_validation.rs): engines interpret 0 inconsistently and wire protocols cannot distinguish 0 from an omitted field. Chat and Responses share this positive bound and accept signed -1 as disabled. Messages top_k is unsigned u32, so -1 fails deserialization with integer_below_min_value. API version 2026-10-21 also returns 400 for any top_k (see https://platform.claude.com/docs/en/api/versioning)."
     },
     {
       "id": "request_temperature_in_range_accepted",
@@ -509,10 +521,11 @@
           "/messages/1/role": "system",
           "/messages/1/content/0/type": "image",
           "/messages/1/content/0/source/type": "base64",
-          "/messages/1/content/0/source/media_type": "image/png"
+          "/messages/1/content/0/source/media_type": "image/png",
+          "/messages/1/content/0/source/data": "iVBORw0KGgo="
         }
       },
-      "note": "Placement follows a user turn and ends the array, which mid-conversation system message rules allow, so this case isolates non-text content acceptance."
+      "note": "Placement follows a user turn and ends the array, which mid-conversation system message rules allow, so this case isolates entry-check non-text content acceptance (gRPC routers refuse image blocks in system turns via convert_system_message)."
     },
     {
       "id": "request_unknown_top_level_field_forwarded",
@@ -594,7 +607,8 @@
         "re_serialized": {
           "/messages/0/content/0/type": "image",
           "/messages/0/content/0/source/type": "base64",
-          "/messages/0/content/0/source/media_type": "image/bmp"
+          "/messages/0/content/0/source/media_type": "image/bmp",
+          "/messages/0/content/0/source/data": "Qk0="
         }
       }
     },
@@ -621,7 +635,7 @@
           "/messages/0/content": "Hi"
         }
       },
-      "note": "POST /v1/messages/count_tokens requires model and messages; max_tokens is not listed (a supplied max_tokens is forwarded in other; see count_tokens_max_tokens_forwarded)."
+      "note": "POST /v1/messages/count_tokens requires model and messages; max_tokens is not listed (in the entry check, a supplied max_tokens is preserved in other; see count_tokens_max_tokens_forwarded)."
     },
     {
       "id": "count_tokens_max_tokens_forwarded",
@@ -655,6 +669,7 @@
       "page": "https://docs.anthropic.com/en/api/messages",
       "read_on": "2026-12-18",
       "fixture": "unary_text",
+      "departure": "unused_nullable_response_keys_omitted",
       "required_kinds": {
         "/id": "string",
         "/type": "string",
@@ -697,7 +712,7 @@
         "/usage/server_tool_use",
         "/usage/output_tokens_details"
       ],
-      "note": "Pins how Message and messages::Usage::from_counts serialize a unary text response (always-written null stop_sequence, stop_details, and container; exact input_tokens and output_tokens counts; zero cache counters; standard service_tier; not_available inference_geo; server_tool_use and output_tokens_details omitted when unused)."
+      "note": "Pins how Message and messages::Usage::from_counts serialize a unary text response (always-written null stop_sequence, stop_details, and container; exact input_tokens and output_tokens counts; zero cache counters; standard service_tier; not_available inference_geo; citations, server_tool_use, and output_tokens_details omitted when None under unused_nullable_response_keys_omitted)."
     }
   ],
   "stream_cases": []
