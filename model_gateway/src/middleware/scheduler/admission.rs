@@ -159,8 +159,7 @@ pub async fn priority_admission_middleware(
 /// alone must leave the permit on the body. Before the first frame, only local preemption can
 /// make the handle ineligible.
 fn carry_permit(response: &mut Response, permit: SchedulerPermit) {
-    if response.headers().contains_key(HEADER_X_SMG_PREEMPTED) && !permit.handle().is_preemptible()
-    {
+    if response.headers().contains_key(HEADER_X_SMG_PREEMPTED) && !permit.is_preemptible() {
         drop(permit);
         return;
     }

@@ -237,9 +237,7 @@ impl PriorityScheduler {
     }
 
     fn leave_ahead_count(&self, handle: &InflightHandle) {
-        if handle.leave_ahead_count() {
-            self.ahead_of_first_byte[handle.class() as usize].fetch_sub(1, Ordering::AcqRel);
-        }
+        handle.leave_ahead_count(&self.ahead_of_first_byte);
     }
 
     #[cfg(test)]
@@ -512,10 +510,6 @@ impl PriorityScheduler {
         queue_pressure.max(slot_pressure).min(1.0)
     }
 
-    /// Capacity and reservations are separate atomics. Publish reservations first on growth
-    /// so new slots aren't exposed before higher classes can claim their share. On shrink,
-    /// lower capacity first. `slots_available_to` saturates, so temporary excess reservations
-    /// can restrict admissions without creating extra headroom.
     fn apply_new_capacity(&self, new_capacity: u16) {
         let old = self.slot_pool.capacity();
         if new_capacity == old {
@@ -544,19 +538,8 @@ impl PriorityScheduler {
             desired
         };
 
-        if new_capacity > old {
-            for class in Class::ALL {
-                self.slot_pool
-                    .set_reserved(class, new_reserved[class as usize]);
-            }
-            self.slot_pool.set_capacity(new_capacity);
+        if self.slot_pool.resize(new_capacity, new_reserved) {
             self.release_notify.notify_one();
-        } else {
-            self.slot_pool.set_capacity(new_capacity);
-            for class in Class::ALL {
-                self.slot_pool
-                    .set_reserved(class, new_reserved[class as usize]);
-            }
         }
     }
 }
@@ -665,6 +648,11 @@ impl SchedulerPermit {
     /// The scheduler fires this token on preemption. Handlers can `select!` on it.
     pub fn cancel_token(&self) -> CancellationToken {
         self.handle.cancel_token()
+    }
+
+    /// See [`InflightHandle::is_preemptible`].
+    pub fn is_preemptible(&self) -> bool {
+        self.handle.is_preemptible()
     }
 }
 

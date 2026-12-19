@@ -65,8 +65,30 @@ impl SlotPool {
         self.capacity.load(Ordering::Acquire)
     }
 
+    /// Capacity and reservations are separate atomics. Publish reservations first on growth
+    /// so new slots aren't exposed before higher classes can claim their share. On shrink,
+    /// lower capacity first. `slots_available_to` saturates, so temporary excess reservations
+    /// can restrict admissions without creating extra headroom.
+    ///
+    /// Returns whether the pool grew.
+    pub fn resize(&self, new_capacity: u16, new_reserved: [u16; 4]) -> bool {
+        let grows = new_capacity > self.capacity();
+        if grows {
+            for class in Class::ALL {
+                self.set_reserved(class, new_reserved[class as usize]);
+            }
+            self.set_capacity(new_capacity);
+        } else {
+            self.set_capacity(new_capacity);
+            for class in Class::ALL {
+                self.set_reserved(class, new_reserved[class as usize]);
+            }
+        }
+        grows
+    }
+
     /// Returns the previous capacity.
-    pub fn set_capacity(&self, new_capacity: u16) -> u16 {
+    fn set_capacity(&self, new_capacity: u16) -> u16 {
         self.capacity.swap(new_capacity, Ordering::AcqRel)
     }
 
@@ -74,7 +96,7 @@ impl SlotPool {
         self.reserved[class as usize].load(Ordering::Acquire)
     }
 
-    pub fn set_reserved(&self, class: Class, new_reserved: u16) {
+    fn set_reserved(&self, class: Class, new_reserved: u16) {
         self.reserved[class as usize].store(new_reserved, Ordering::Release);
     }
 
