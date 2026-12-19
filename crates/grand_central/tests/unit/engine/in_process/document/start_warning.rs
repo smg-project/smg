@@ -11,7 +11,9 @@ use std::{collections::BTreeMap, fmt};
 
 use super::*;
 use crate::{
-    document::spec::{Bounds, CanarySpec, ConsistentHashParams, Match, ScoreStage, ShadowSpec},
+    document::spec::{
+        Bounds, CanarySpec, ConsistentHashParams, Match, ScoreStage, ShadowSpec, ViewSpec,
+    },
     engine::{
         framework::admission::edges::tests::logged,
         in_process::policy_labels::{PolicyLabelHost, PolicyLabels},
@@ -20,11 +22,12 @@ use crate::{
     store::MemoryStore,
 };
 
-/// The keyless ring and the uncached-token match at default depth trigger both warnings.
+/// The keyless ring and the uncached-token match at shallow depth trigger both warnings.
 fn both(number: u64) -> PolicySpec {
     let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
     document.generation = number;
     document.view.routing_key = None;
+    document.view.max_block_hashes = 256;
     document.bindings[0].matcher.uncached_tokens = Some(Bounds {
         min: Some(1),
         max: None,
@@ -155,6 +158,16 @@ fn a_start_says_each_warning_of_its_document_once() {
     let engine = engine.expect("the engine started");
     let said = logged(|| _ = engine.apply(checked(2)));
     assert_eq!(each_warned(&said), [1, 1], "put in force: {said}");
+    let mut default_depth = both(3);
+    default_depth.view.max_block_hashes = ViewSpec::default().max_block_hashes;
+    let default_depth = AppliedSpec::validate_in(&default_depth, &estimating(), &[])
+        .expect("the document validates");
+    let said = logged(|| _ = engine.apply(default_depth));
+    assert_eq!(
+        each_warned(&said),
+        [1, 0],
+        "default depth does not warn: {said}"
+    );
 }
 
 fn warning_rows(said: &str) -> Vec<&str> {

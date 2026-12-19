@@ -613,11 +613,16 @@ impl Cell {
                 );
             }
         }
+        // The gateway's own words of an encode worker, a role no cell runs yet.
+        if let Some(word) = first_named(&self.gateway.args, ["--epd-disaggregation", "--encode"]) {
+            return Err(not_supported_yet(&format!("`gateway.args` `{word}`")));
+        }
         ensure!(!self.workers.is_empty(), "`workers` names no worker");
         let mut workers = BTreeSet::new();
         for worker in &self.workers {
             worker.check(&mut workers, self.harness_flags())?;
         }
+        worker::check_roles(&self.workers, controller.is_some())?;
         self.programs()?;
         let gateways = self.gateway_names();
         let leader = self.leader();
@@ -666,6 +671,11 @@ impl Cell {
                         ensure!(named, "{}: no gateway is named `{via}`", at());
                     }
                     send.check(&known, &filled).with_context(at)?;
+                    // A pair worker asks a rendezvous of every request: the harness writes none.
+                    if send.to.is_some() && self.workers.iter().any(Worker::is_pair_side) {
+                        return Err(not_supported_yet("a send `to` a prefill or decode worker"))
+                            .with_context(at);
+                    }
                     let name = send.name.as_str();
                     let counts = send.to.is_some() || (send.open && !send.held);
                     if let Some(held) = held_at.filter(|_| counts) {
@@ -842,12 +852,20 @@ impl Cell {
                          for `in_turn`",
                         at()
                     );
+                    let answer_workers = if self.workers.iter().any(Worker::is_pair_side) {
+                        self.workers
+                            .iter()
+                            .filter(|worker| worker.role() == Role::Decode)
+                            .count()
+                    } else {
+                        self.workers.len()
+                    };
                     ensure!(
                         answers.in_turn != Some(Some(false))
                             || (send.count >= 3
                                 && send.to.is_none()
                                 && !answers.one_worker
-                                && self.workers.len() >= 2),
+                                && answer_workers >= 2),
                         "{}: no order of the answers of `{of}` breaks the turns",
                         at()
                     );
