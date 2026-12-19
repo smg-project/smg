@@ -19,7 +19,6 @@ use smg_worker::{
     registry::{event::WorkerEvent, WorkerOrigin},
     worker::{EngineDial, WorkerStatus},
 };
-use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, error, info, warn};
 use wfaas::{
     BackoffStrategy, FailureAction, RetryPolicy, StepDefinition, StepExecutor, StepId, StepResult,
@@ -45,8 +44,6 @@ use crate::{
     },
     workflow::steps::local::{submit_tokenizer_job::tokenizer_source, ReleaseTokenizerStep},
 };
-
-const TOKENIZER_LOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenizerConfigRequest {
@@ -240,10 +237,9 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
     ) -> WorkflowResult<StepResult> {
         let config = &context.data.config;
         let app_context = require_app_context(context.data.app_context.as_ref())?.clone();
-        let deadline = tokio::time::Instant::now() + TOKENIZER_LOAD_TIMEOUT;
 
         info!(
-            "Loading tokenizer '{}' (id: {}) from source: {}{}",
+            "Loading tokenizer '{}' (id: {}), submitted source: {}{}",
             config.name,
             config.id,
             config.source,
@@ -262,7 +258,7 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         let for_worker = config.for_worker;
 
         let result = if for_worker {
-            match load_worker_tokenizer(&app_context, &id, &name, cache_config, deadline).await {
+            match load_worker_tokenizer(&app_context, config).await {
                 Ok(Some(outcome)) => Ok(outcome),
                 Ok(None) => return Ok(StepResult::Success),
                 Err(e) => Err(e),
@@ -327,11 +323,11 @@ fn trust_remote_code_for_source(app_context: &AppContext, source: &str) -> Optio
 
 async fn load_worker_tokenizer(
     ctx: &AppContext,
-    id: &str,
-    name: &str,
-    cache_cfg: Option<TokenizerCacheConfig>,
-    deadline: tokio::time::Instant,
+    config: &TokenizerConfigRequest,
 ) -> Result<Option<LoadOutcome>, llm_tokenizer::LoadError> {
+    use tokio::sync::broadcast::error::RecvError;
+
+    let (id, name) = (config.id.as_str(), config.name.as_str());
     let mut unserved = false;
     let outcome = ctx
         .tokenizer_registry
@@ -358,13 +354,13 @@ async fn load_worker_tokenizer(
                 tokio::select! {
                     biased;
                     () = stop_when_unserved => { unserved = true; Err(String::new()) }
-                    res = load_for_worker(ctx, id, name, deadline) => res,
+                    res = load_for_worker(ctx, config) => res,
                 }
             };
             match loaded {
                 Ok((tok, src)) if !live_grpc_workers(ctx, name).is_empty() => {
                     ctx.worker_loaded_tokenizers.insert(id.to_owned());
-                    Ok((with_optional_cache(tok, cache_cfg), src))
+                    Ok((with_optional_cache(tok, config.cache_config.clone()), src))
                 }
                 res => {
                     ctx.multimodal_config_registry.remove(id);
@@ -433,105 +429,109 @@ async fn resolve_chat_template(
     }
 }
 
-fn candidate_share(deadline: tokio::time::Instant, slots: usize) -> Option<Duration> {
-    let remaining = deadline
-        .checked_duration_since(tokio::time::Instant::now())
-        .filter(|d| !d.is_zero())?;
-    let share = remaining / u32::try_from(slots.max(1)).unwrap_or(u32::MAX);
-    Some(if share.is_zero() { remaining } else { share })
+/// What one attempt of a worker's load has tried, and the first failure of each kind, which
+/// bounds the job's error.
+#[derive(Default)]
+struct LoadAttempt {
+    sources: HashSet<(String, Option<String>)>,
+    /// The templates the model's bundles were tried with.
+    templates: HashSet<Option<String>>,
+    source_failure: Option<String>,
+    /// A chat template that does not load under remote code. It skips the bundles.
+    template_failure: Option<String>,
+    bundle_failure: Option<String>,
 }
 
+/// What an operator's load tries with one source and template: the source, then the model's
+/// bundles with that template. Nothing the attempt has tried is tried again.
+async fn load_source_then_bundles(
+    ctx: &AppContext,
+    config: &TokenizerConfigRequest,
+    source: Option<&str>,
+    template: Option<&str>,
+    attempt: &mut LoadAttempt,
+) -> Option<Arc<dyn Tokenizer>> {
+    let template_tried = template.map(str::to_owned);
+    if let Some(source) = source {
+        if attempt
+            .sources
+            .insert((source.to_owned(), template_tried.clone()))
+        {
+            let trust = trust_remote_code_for_source(ctx, source);
+            let error = match load_from_source(source, template, trust).await {
+                Ok(tokenizer) => return Some(tokenizer),
+                Err(error) => error,
+            };
+            let with_template =
+                template.map_or_else(String::new, |path| format!(" with chat template '{path}'"));
+            let failure = format!("source '{source}'{with_template}: {error}");
+            debug!("Local tokenizer load failed ({failure})");
+            if trust.is_some() && error.is::<ChatTemplateLoadError>() {
+                attempt
+                    .template_failure
+                    .get_or_insert_with(|| failure.clone());
+            }
+            attempt.source_failure.get_or_insert(failure);
+        }
+    }
+    if attempt.template_failure.is_some() || !attempt.templates.insert(template_tried) {
+        return None;
+    }
+    match fetch_tokenizer_from_worker(ctx, &config.id, &config.name, template).await {
+        Ok(tokenizer) => Some(tokenizer),
+        Err(failure) => {
+            attempt.bundle_failure.get_or_insert(failure);
+            None
+        }
+    }
+}
+
+/// A worker's load. First the job's own source and template, as an operator's load tries
+/// them. Then each live worker's in turn, with its template resolved at its turn. A job is
+/// superseded, and starts at the live workers, when they name sources and none is the job's.
 async fn load_for_worker(
     ctx: &AppContext,
-    tokenizer_id: &str,
-    model_id: &str,
-    deadline: tokio::time::Instant,
+    config: &TokenizerConfigRequest,
 ) -> Result<(Arc<dyn Tokenizer>, String), String> {
-    let (mut tried, mut first_err) = (HashSet::new(), None::<String>);
-    loop {
-        let live = live_grpc_workers(ctx, model_id);
-        let has_bundles = live.iter().any(|(w, _)| {
-            *w.connection_mode() == ConnectionMode::Grpc
-                && matches!(w.status(), WorkerStatus::Ready | WorkerStatus::Pending)
-        });
-        let (mut seen, mut remaining) = (HashSet::new(), Vec::new());
-        for (w, imported) in &live {
-            if let Some(src) = worker_source(ctx, w.as_ref()) {
-                let key = (
-                    src.to_owned(),
-                    resolve_chat_template(ctx, w.as_ref(), model_id, *imported).await,
-                );
-                if !tried.contains(&key) && seen.insert(key.clone()) {
-                    remaining.push(key);
-                }
-            }
-        }
-        let Some((source, tpl)) = remaining.first().cloned() else {
-            break;
-        };
-        tried.insert((source.clone(), tpl.clone()));
+    let model = config.name.as_str();
+    let (source, template) = (config.source.as_str(), config.chat_template_path.as_deref());
+    let named: Vec<String> = live_grpc_workers(ctx, model)
+        .iter()
+        .filter_map(|(worker, _)| worker_source(ctx, worker.as_ref()).map(str::to_owned))
+        .collect();
+    let superseded = !named.is_empty() && named.iter().all(|named| named != source);
 
-        let Some(share) = candidate_share(deadline, remaining.len() + usize::from(has_bundles))
-        else {
-            let msg = format!("source '{source}': load budget exhausted");
-            debug!("Local tokenizer load failed for model '{model_id}' ({msg})");
-            first_err.get_or_insert(msg);
-            break;
-        };
-        let trust = trust_remote_code_for_source(ctx, &source);
-        let failure =
-            match tokio::time::timeout(share, load_from_source(&source, tpl.as_deref(), trust))
-                .await
-            {
-                Ok(Ok(tok)) => return Ok((tok, source)),
-                Ok(Err(e)) if trust.is_some() && e.is::<ChatTemplateLoadError>() => {
-                    return Err(e.to_string());
-                }
-                Ok(Err(e)) => format!("source '{source}': {e}"),
-                Err(_) => format!("source '{source}': timed out after {share:?}"),
-            };
-        debug!("Local tokenizer load failed for model '{model_id}' ({failure})");
-        first_err.get_or_insert(failure);
-    }
-
-    let (mut seen, mut suppliers) = (HashSet::new(), Vec::new());
-    for (w, imported) in live_grpc_workers(ctx, model_id) {
-        if *w.connection_mode() != ConnectionMode::Grpc
-            || !matches!(w.status(), WorkerStatus::Ready | WorkerStatus::Pending)
-        {
-            continue;
-        }
-        let tpl = resolve_chat_template(ctx, w.as_ref(), model_id, imported).await;
-        if seen.insert((tokenizer_worker_key(w.as_ref()), tpl.clone())) {
-            suppliers.push((w, tpl));
+    let mut attempt = LoadAttempt::default();
+    if !superseded {
+        let loaded =
+            load_source_then_bundles(ctx, config, Some(source), template, &mut attempt).await;
+        if let Some(tokenizer) = loaded {
+            return Ok((tokenizer, source.to_owned()));
         }
     }
-    let local_err = match tried.len() {
-        0 => None,
-        1 => first_err,
-        n => Some(format!(
-            "{n} source(s), first failure: {}",
-            first_err.unwrap_or_default()
-        )),
-    };
-    match fetch_tokenizer_from_suppliers(ctx, tokenizer_id, model_id, suppliers, Some(deadline))
-        .await
-    {
-        Ok((tok, supplier)) => Ok((
-            tok,
-            worker_source(ctx, supplier.as_ref())
-                .unwrap_or(model_id)
-                .to_owned(),
-        )),
-        Err(worker_err) => Err(match local_err {
-            Some(err) => format!(
-                "Failed to load tokenizer locally ({err}) and remotely from worker ({worker_err})"
-            ),
-            None => format!(
-                "Failed to load tokenizer for model '{model_id}' from worker ({worker_err})"
-            ),
-        }),
+    for (worker, imported) in live_grpc_workers(ctx, model) {
+        let worker = worker.as_ref();
+        let own_template = resolve_chat_template(ctx, worker, model, imported).await;
+        let (own_source, own_template) = (worker_source(ctx, worker), own_template.as_deref());
+        let loaded =
+            load_source_then_bundles(ctx, config, own_source, own_template, &mut attempt).await;
+        if let Some(tokenizer) = loaded {
+            return Ok((tokenizer, own_source.unwrap_or(model).to_owned()));
+        }
     }
+    Err(attempt.template_failure.unwrap_or_else(|| {
+        format!(
+            "Failed to load tokenizer locally ({}) and remotely from worker ({})",
+            attempt
+                .source_failure
+                .as_deref()
+                .unwrap_or("no live worker names a source"),
+            attempt
+                .bundle_failure
+                .as_deref()
+                .unwrap_or("no bundle was asked for"),
+        )
+    }))
 }
 
 /// Try a local path or Hugging Face first, then a gRPC worker bundle on failure.
@@ -775,22 +775,8 @@ async fn fetch_tokenizer_from_worker(
     model_id: &str,
     chat_template_path: Option<&str>,
 ) -> Result<Arc<dyn Tokenizer>, String> {
-    let workers = tokenizer_workers(&app_context.worker_registry, model_id)
-        .into_iter()
-        .map(|worker| (worker, chat_template_path.map(str::to_owned)))
-        .collect();
-    fetch_tokenizer_from_suppliers(app_context, tokenizer_id, model_id, workers, None)
-        .await
-        .map(|(tok, _)| tok)
-}
+    let workers = tokenizer_workers(&app_context.worker_registry, model_id);
 
-async fn fetch_tokenizer_from_suppliers(
-    app_context: &AppContext,
-    tokenizer_id: &str,
-    model_id: &str,
-    workers: Vec<(Arc<dyn Worker>, Option<String>)>,
-    deadline: Option<tokio::time::Instant>,
-) -> Result<(Arc<dyn Tokenizer>, Arc<dyn Worker>), String> {
     if workers.is_empty() {
         return Err(format!(
             "No ready or pending gRPC worker available to fetch tokenizer for model '{model_id}'"
@@ -810,7 +796,7 @@ async fn fetch_tokenizer_from_suppliers(
     };
     let worker_count = workers.len();
 
-    for (idx, (worker, chat_template_path)) in workers.into_iter().enumerate() {
+    for worker in workers {
         let runtime = worker.metadata().spec.runtime_type;
         info!(
             "Fetching tokenizer from worker: {} (runtime: {})",
@@ -818,27 +804,7 @@ async fn fetch_tokenizer_from_suppliers(
             runtime
         );
 
-        let bundle = match deadline {
-            Some(d) => match candidate_share(d, worker_count - idx) {
-                Some(s) => tokio::time::timeout(s, fetch_bundle(worker.as_ref()))
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(format!(
-                            "worker {} (runtime: {runtime}) timed out after {s:?}",
-                            worker.redacted_url()
-                        ))
-                    }),
-                None => {
-                    keep_first(format!(
-                        "worker {} (runtime: {runtime}) skipped: load budget exhausted",
-                        worker.redacted_url()
-                    ));
-                    break;
-                }
-            },
-            None => fetch_bundle(worker.as_ref()).await,
-        };
-        let bundle = match bundle {
+        let bundle = match fetch_bundle(worker.as_ref()).await {
             Ok(bundle) => bundle,
             Err(failure) => {
                 keep_first(failure);
@@ -851,11 +817,11 @@ async fn fetch_tokenizer_from_suppliers(
             tokenizer_id,
             model_id,
             bundle,
-            chat_template_path.as_deref(),
+            chat_template_path,
         )
         .await
         {
-            Ok(tokenizer) => return Ok((tokenizer, worker)),
+            Ok(tokenizer) => return Ok(tokenizer),
             Err(e) => {
                 let failure = format!("worker {} (runtime: {runtime}) {e}", worker.redacted_url());
                 if !load_warned {
@@ -993,7 +959,7 @@ pub fn create_tokenizer_registration_workflow() -> WorkflowDefinition<TokenizerW
             max_attempts: 3,
             backoff: BackoffStrategy::Fixed(Duration::from_secs(2)),
         })
-        .with_timeout(TOKENIZER_LOAD_TIMEOUT) // 5 min for HuggingFace downloads
+        .with_timeout(Duration::from_secs(300)) // 5 min for HuggingFace downloads
         .with_failure_action(FailureAction::FailWorkflow),
     )
 }

@@ -470,11 +470,10 @@ async fn the_record_follows_a_workers_fresh_load_alone() {
     assert!(!app_context.worker_loaded_tokenizers.contains("s1"));
 }
 
-/// A worker's load that publishes after the model's last worker left
-/// (that removal's release found no entry to take) releases its entry
-/// at once, record and all.
+/// A worker's load for a model no live worker serves loads nothing: it
+/// leaves no entry and no record.
 #[tokio::test]
-async fn a_workers_load_that_publishes_after_its_last_worker_left_releases_the_entry() {
+async fn a_workers_load_for_a_model_no_live_worker_serves_publishes_nothing() {
     let dir = test_support::tokenizer_dir();
     let app_context = app_context(WorkerRegistry::new());
     load(&app_context, "t1", "m", dir.path().to_str().unwrap(), true).await;
@@ -1409,108 +1408,10 @@ async fn worker_autoload_falls_back_to_live_peer_source_and_records_winning_sour
     assert!(app_context.worker_loaded_tokenizers.contains(&entry.id));
 }
 
-/// A stalled first live source consumes only its share of the step budget,
-/// cancels its in-flight download, and lets a working second live source win
-/// within the attempt's time budget.
+/// #13192: where the job's template rejects every bundle, the bundles are
+/// asked for again with each other live worker's own chat template.
 #[tokio::test]
-async fn stalled_first_source_does_not_starve_working_second_source_within_budget() {
-    use tokio::io::AsyncReadExt;
-
-    const STALLED_REPO: &str = "cell/stalled-first-source";
-    let home = tempfile::tempdir().unwrap();
-    let hub = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}", hub.local_addr().unwrap());
-    let _env = HubEnv::set(home.path(), &endpoint).await;
-
-    let working_dir = test_support::tokenizer_dir();
-    let working_source = working_dir.path().to_str().unwrap().to_string();
-
-    let workers = WorkerRegistry::new();
-    workers
-        .register(Arc::new(
-            BasicWorkerBuilder::new("tcp://127.0.0.1:31040")
-                .worker_type(WorkerType::Regular)
-                .connection_mode(ConnectionMode::Zmq)
-                .model(ModelCard::new("m"))
-                .label("tokenizer_path", STALLED_REPO)
-                .health_config(no_health_check())
-                .status(WorkerStatus::Ready)
-                .build(),
-        ))
-        .unwrap();
-    workers
-        .register(Arc::new(
-            BasicWorkerBuilder::new("tcp://127.0.0.1:31041")
-                .worker_type(WorkerType::Regular)
-                .connection_mode(ConnectionMode::Zmq)
-                .model(ModelCard::new("m"))
-                .label("tokenizer_path", &working_source)
-                .health_config(no_health_check())
-                .status(WorkerStatus::Ready)
-                .build(),
-        ))
-        .unwrap();
-
-    let app_context = app_context(workers);
-    let mut context = WorkflowContext::new(
-        WorkflowInstanceId::new(),
-        create_tokenizer_workflow_data(
-            worker_request("m", STALLED_REPO, None),
-            Arc::clone(&app_context),
-        ),
-    );
-    let mut step = Box::pin(LoadTokenizerStep.execute(&mut context));
-
-    let request_for_repo = async {
-        loop {
-            let (mut socket, _) = hub.accept().await.unwrap();
-            let mut head = [0; 1024];
-            let read = socket.read(&mut head).await.unwrap_or(0);
-            if String::from_utf8_lossy(&head[..read]).contains(STALLED_REPO) {
-                break socket;
-            }
-        }
-    };
-    let mut asked = tokio::select! {
-        socket = request_for_repo => socket,
-        ended = &mut step => panic!("the step ended before the Hub was asked: {ended:?}"),
-    };
-
-    // Advance virtual time past candidate 1's half-share of the 300s budget.
-    tokio::time::pause();
-    let early = tokio::select! {
-        res = &mut step => Some(res),
-        () = tokio::time::sleep(Duration::from_secs(151)) => None,
-    };
-    tokio::time::resume();
-
-    let outcome = match early {
-        Some(res) => res,
-        None => tokio::time::timeout(Duration::from_secs(2), &mut step)
-            .await
-            .expect("stalled first source must not starve working second source"),
-    };
-    assert_eq!(
-        outcome.expect("working second source should load"),
-        StepResult::Success
-    );
-
-    let mut rest = Vec::new();
-    assert!(
-        tokio::time::timeout(Duration::from_secs(2), asked.read_to_end(&mut rest))
-            .await
-            .is_ok(),
-        "timed-out first source download must close its Hub request"
-    );
-    let entry = app_context.tokenizer_registry.get_by_name("m").unwrap();
-    assert_eq!(entry.source, working_source);
-}
-
-/// #13192: during worker autoload, each GetTokenizer bundle is installed with
-/// that supplier's own resolved chat template rather than a failed peer's
-/// job-level template.
-#[tokio::test]
-async fn worker_autoload_bundle_uses_each_suppliers_own_chat_template() {
+async fn worker_autoload_tries_the_bundles_with_each_live_workers_own_chat_template() {
     let dir = test_support::tokenizer_dir();
     let bundle = Arc::new(bundle_of([
         (
@@ -1579,7 +1480,8 @@ async fn worker_autoload_bundle_uses_each_suppliers_own_chat_template() {
 
     assert_eq!(rendered(&entry), "peer_b: hi");
     assert_eq!(entry.source, "/no/such/peer-b");
-    assert_eq!(calls_a.load(Ordering::SeqCst), 1);
+    // Both are asked with the job's template; the first then serves the peer's.
+    assert_eq!(calls_a.load(Ordering::SeqCst), 2);
     assert_eq!(calls_b.load(Ordering::SeqCst), 1);
 }
 
@@ -1667,8 +1569,8 @@ async fn removing_the_last_worker_during_a_load_stops_the_attempt() {
     assert!(app_context.worker_loaded_tokenizers.is_empty());
 }
 
-/// With `--trust-remote-code`, a `ChatTemplateLoadError` on any live candidate
-/// source stays terminal instead of falling back to another source or bundle.
+/// With `--trust-remote-code`, a `ChatTemplateLoadError` on a live source skips
+/// the bundles: with no other source to load, the attempt answers that error.
 #[tokio::test]
 async fn worker_autoload_keeps_chat_template_load_error_terminal_with_trust_remote_code() {
     let broken_dir = test_support::tokenizer_dir();
@@ -1718,7 +1620,6 @@ async fn worker_autoload_keeps_chat_template_load_error_terminal_with_trust_remo
                 .connection_mode(ConnectionMode::Grpc)
                 .runtime_type(RuntimeType::TokenSpeed)
                 .model(ModelCard::new("m"))
-                .label("tokenizer_path", working_dir.path().to_str().unwrap())
                 .health_config(no_health_check())
                 .status(WorkerStatus::Pending)
                 .build(),
@@ -1745,6 +1646,7 @@ async fn worker_autoload_keeps_chat_template_load_error_terminal_with_trust_remo
         .to_string();
     server.abort();
 
+    assert!(err.contains("chat template"), "{err}");
     assert!(!err.contains("remotely from worker"), "{err}");
     assert!(app_context.tokenizer_registry.get_by_name("m").is_none());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -1937,4 +1839,480 @@ async fn worker_autoload_respects_imported_vs_local_chat_template_precedence() {
         LoadTokenizerStep.execute(&mut context).await.is_err(),
         "local worker card template must not silently fall back to router_config"
     );
+}
+
+/// A ZMQ worker serving `card`, before its labels and status.
+fn zmq_worker(port: u16, card: ModelCard) -> BasicWorkerBuilder {
+    BasicWorkerBuilder::new(format!("tcp://127.0.0.1:{port}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Zmq)
+        .model(card)
+        .health_config(no_health_check())
+}
+
+/// A worker job's own source loads where no live worker names one. Where they
+/// name others the job is superseded: its source is not tried, even if theirs fail.
+#[tokio::test]
+async fn worker_autoload_tries_the_jobs_own_source_unless_live_workers_name_others() {
+    let dir = test_support::tokenizer_dir();
+    let own_source = dir.path().to_str().unwrap();
+
+    let unnamed = WorkerRegistry::new();
+    unnamed
+        .register(Arc::new(
+            zmq_worker(31090, ModelCard::new("m"))
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .unwrap();
+    let unnamed = app_context(unnamed);
+    let entry = registered(&unnamed, worker_request("m", own_source, None)).await;
+    assert_eq!(entry.source, own_source);
+    assert!(unnamed.worker_loaded_tokenizers.contains(&entry.id));
+
+    let named = WorkerRegistry::new();
+    named
+        .register(Arc::new(
+            zmq_worker(31091, ModelCard::new("m"))
+                .label("tokenizer_path", "/no/such/live")
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .unwrap();
+    let named = app_context(named);
+    let mut context = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(worker_request("m", own_source, None), Arc::clone(&named)),
+    );
+    let error = LoadTokenizerStep
+        .execute(&mut context)
+        .await
+        .expect_err("the live worker's source does not load")
+        .to_string();
+    assert!(error.contains("/no/such/live"), "{error}");
+    assert!(named.tokenizer_registry.get_by_name("m").is_none());
+}
+
+/// With `--trust-remote-code`, a ready peer whose chat template cannot be
+/// read does not hold a new worker's load of its own source and template.
+#[tokio::test]
+async fn worker_autoload_loads_a_working_source_behind_a_peers_unreadable_chat_template() {
+    let dir = test_support::tokenizer_dir();
+    let source = dir.path().to_str().unwrap();
+
+    let workers = WorkerRegistry::new();
+    workers
+        .register(Arc::new(
+            zmq_worker(
+                31092,
+                ModelCard::new("m").with_chat_template("/templates/gone.jinja"),
+            )
+            .status(WorkerStatus::Ready)
+            .build(),
+        ))
+        .unwrap();
+    workers
+        .register(Arc::new(
+            zmq_worker(31093, ModelCard::new("m"))
+                .status(WorkerStatus::Pending)
+                .build(),
+        ))
+        .unwrap();
+
+    let mut cfg = RouterConfig::builder()
+        .round_robin_policy()
+        .build_unchecked();
+    cfg.trust_remote_code = true;
+    cfg.model_path = Some(source.to_string());
+    let app_context = app_context_for_tests(cfg, Arc::new(workers));
+
+    let entry = registered(&app_context, worker_request("m", source, None)).await;
+    assert_eq!(entry.source, source);
+    assert_eq!(entry.tokenizer.token_to_id("hello"), Some(0));
+}
+
+/// A worker leaving during a load cancels it only when it was the model's
+/// last: with another still live, the load in flight runs on and publishes.
+#[tokio::test]
+async fn removing_one_of_two_workers_during_a_load_still_publishes() {
+    let dir = test_support::tokenizer_dir();
+    let source = dir.path().to_str().unwrap();
+
+    let workers = WorkerRegistry::new();
+    workers
+        .register(Arc::new(
+            zmq_worker(31094, ModelCard::new("m"))
+                .label("tokenizer_path", source)
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .unwrap();
+    let leaving = workers
+        .register(Arc::new(
+            zmq_worker(31095, ModelCard::new("m"))
+                .status(WorkerStatus::Pending)
+                .build(),
+        ))
+        .unwrap();
+
+    let app_context = app_context(workers);
+    let mut context = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(worker_request("m", source, None), Arc::clone(&app_context)),
+    );
+    let mut step = Box::pin(LoadTokenizerStep.execute(&mut context));
+    assert!(
+        futures::poll!(step.as_mut()).is_pending(),
+        "the load is in flight"
+    );
+    app_context.worker_registry.remove(&leaving);
+
+    assert_eq!(step.await.expect("the load runs on"), StepResult::Success);
+    let entry = app_context
+        .tokenizer_registry
+        .get_by_name("m")
+        .expect("the remaining worker's source publishes");
+    assert_eq!(entry.source, source);
+}
+
+/// The live workers' sources are tried ready before pending and local before
+/// imported, whatever order the workers registered in.
+#[tokio::test]
+async fn worker_autoload_tries_ready_and_local_sources_first() {
+    let dirs = [(); 3].map(|()| test_support::tokenizer_dir());
+    let [imported_ready, local_pending, local_ready] =
+        dirs.each_ref().map(|dir| dir.path().to_str().unwrap());
+
+    let workers = WorkerRegistry::new();
+    let mut spec = smg_worker::worker::WorkerSpec::new("grpc://peer-host:31096");
+    spec.connection_mode = ConnectionMode::Grpc;
+    spec.models = smg_worker::worker::WorkerModels::Single(Box::new(ModelCard::new("m")));
+    spec.labels
+        .insert("tokenizer_path".to_string(), imported_ready.to_string());
+    workers.on_remote_worker_state(&smg_worker::registry::RemoteWorkerState {
+        worker_id: "peer-m".to_string(),
+        model_id: "m".to_string(),
+        url: spec.url.clone(),
+        health: true,
+        version: 1,
+        spec: serde_json::to_vec(&spec).unwrap(),
+    });
+    for (port, source, status) in [
+        (31097, local_pending, WorkerStatus::Pending),
+        (31098, local_ready, WorkerStatus::Ready),
+    ] {
+        workers
+            .register(Arc::new(
+                zmq_worker(port, ModelCard::new("m"))
+                    .label("tokenizer_path", source)
+                    .status(status)
+                    .build(),
+            ))
+            .unwrap();
+    }
+
+    let app_context = app_context(workers);
+    let entry = registered(
+        &app_context,
+        worker_request("m", "/no/such/superseded", None),
+    )
+    .await;
+    assert_eq!(entry.source, local_ready);
+}
+
+/// With `--trust-remote-code`, a worker's own source loads untrusted: only
+/// the source the gateway started with may run checkpoint code.
+#[tokio::test]
+async fn worker_autoload_trusts_the_startup_source_alone() {
+    let (startup_dir, own_dir) = (test_support::tokenizer_dir(), test_support::tokenizer_dir());
+    let startup = startup_dir.path().to_str().unwrap();
+    let own = own_dir.path().to_str().unwrap();
+
+    let workers = WorkerRegistry::new();
+    workers
+        .register(Arc::new(
+            zmq_worker(31099, ModelCard::new("names-its-own"))
+                .label("tokenizer_path", own)
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .unwrap();
+    workers
+        .register(Arc::new(
+            zmq_worker(31100, ModelCard::new("names-none"))
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .unwrap();
+    let mut cfg = RouterConfig::builder()
+        .round_robin_policy()
+        .build_unchecked();
+    cfg.trust_remote_code = true;
+    cfg.tokenizer_path = Some(startup.to_string());
+    let app_context = app_context_for_tests(cfg, Arc::new(workers));
+
+    let entry = registered(&app_context, worker_request("names-its-own", own, None)).await;
+    let untrusted = load_from_source(own, None, Some(false)).await.unwrap();
+    assert!(
+        Arc::ptr_eq(&entry.tokenizer, &untrusted),
+        "a worker's own source loads untrusted"
+    );
+
+    let entry = registered(&app_context, worker_request("names-none", startup, None)).await;
+    let trusted = load_from_source(startup, None, Some(true)).await.unwrap();
+    assert!(
+        Arc::ptr_eq(&entry.tokenizer, &trusted),
+        "the startup source loads trusted"
+    );
+}
+
+/// A worker's load wraps its tokenizer in the cache its request asks for.
+#[tokio::test]
+async fn worker_autoload_wraps_its_tokenizer_in_the_cache_asked_for() {
+    let dir = test_support::tokenizer_dir();
+    let source = dir.path().to_str().unwrap();
+
+    let workers = WorkerRegistry::new();
+    workers
+        .register(Arc::new(
+            zmq_worker(31101, ModelCard::new("m"))
+                .label("tokenizer_path", source)
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .unwrap();
+    let app_context = app_context(workers);
+    let cached = TokenizerConfigRequest {
+        cache_config: Some(TokenizerCacheConfig {
+            enable_l0: true,
+            l0_max_entries: 16,
+            l0_max_memory: 1 << 20,
+            enable_l1: false,
+            l1_max_memory: 0,
+        }),
+        ..worker_request("m", source, None)
+    };
+
+    let entry = registered(&app_context, cached).await;
+    assert!(entry
+        .tokenizer
+        .as_any()
+        .downcast_ref::<CachedTokenizer>()
+        .is_some());
+}
+
+/// A ready peer whose source stalls does not hold a new worker's load: the
+/// job's own source loads, and the peer's is never asked for.
+#[tokio::test]
+async fn worker_autoload_loads_its_own_source_ahead_of_a_ready_peers_stalled_one() {
+    use tokio::io::AsyncReadExt;
+
+    const PEER_REPO: &str = "cell/stalled-peer-source";
+    let home = tempfile::tempdir().unwrap();
+    let hub = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", hub.local_addr().unwrap());
+    let _env = HubEnv::set(home.path(), &endpoint).await;
+
+    let dir = test_support::tokenizer_dir();
+    let own_source = dir.path().to_str().unwrap();
+    let workers = WorkerRegistry::new();
+    workers
+        .register(Arc::new(
+            zmq_worker(31102, ModelCard::new("m"))
+                .label("tokenizer_path", PEER_REPO)
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .unwrap();
+    workers
+        .register(Arc::new(
+            zmq_worker(31103, ModelCard::new("m"))
+                .label("tokenizer_path", own_source)
+                .status(WorkerStatus::Pending)
+                .build(),
+        ))
+        .unwrap();
+
+    let app_context = app_context(workers);
+    let mut context = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(
+            worker_request("m", own_source, None),
+            Arc::clone(&app_context),
+        ),
+    );
+    let asked_for_the_peers_source = async {
+        loop {
+            let (mut socket, _) = hub.accept().await.unwrap();
+            let mut head = [0; 1024];
+            let read = socket.read(&mut head).await.unwrap_or(0);
+            if String::from_utf8_lossy(&head[..read]).contains(PEER_REPO) {
+                break;
+            }
+        }
+    };
+    let ended = tokio::select! {
+        ended = LoadTokenizerStep.execute(&mut context) => ended,
+        () = asked_for_the_peers_source => {
+            panic!("the peer's stalled source was asked for ahead of the job's own")
+        }
+    };
+
+    assert_eq!(
+        ended.expect("the job's own source loads"),
+        StepResult::Success
+    );
+    let entry = app_context.tokenizer_registry.get_by_name("m").unwrap();
+    assert_eq!(entry.source, own_source);
+}
+
+/// Where the job's own source fails, a supplier's bundle is installed with
+/// the job's template, as on main, though the supplier's own cannot be read.
+#[tokio::test]
+async fn worker_autoload_installs_a_bundle_with_the_jobs_template_first() {
+    let dir = test_support::tokenizer_dir();
+    let bundle = Arc::new(bundle_of([
+        (
+            "tokenizer.json",
+            std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap(),
+        ),
+        (
+            "tokenizer_config.json",
+            serde_json::json!({"chat_template": "bundle_default"}).to_string(),
+        ),
+    ]));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (addr, server) = spawn_tokenizer_engine(Arc::clone(&calls), Some(bundle), None).await;
+
+    let workers = WorkerRegistry::new();
+    workers
+        .register(Arc::new(
+            BasicWorkerBuilder::new(format!("grpc://{addr}"))
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .model(ModelCard::new("m").with_chat_template("/templates/gone.jinja"))
+                .health_config(no_health_check())
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .unwrap();
+    workers
+        .register(Arc::new(
+            zmq_worker(31104, ModelCard::new("m"))
+                .label("tokenizer_path", "/no/such/own")
+                .status(WorkerStatus::Pending)
+                .build(),
+        ))
+        .unwrap();
+
+    let app_context = app_context(workers);
+    let entry = registered(&app_context, worker_request("m", "/no/such/own", None)).await;
+    server.abort();
+
+    assert_eq!(rendered(&entry), "bundle_default");
+    assert_eq!(entry.source, "/no/such/own");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// With `--trust-remote-code`, a chat template of the job's own source that
+/// does not load skips the bundles and leaves the other live sources their turn.
+#[tokio::test]
+async fn worker_autoload_tries_the_other_live_sources_past_an_unloadable_chat_template() {
+    let broken_dir = test_support::tokenizer_dir();
+    std::fs::write(
+        broken_dir.path().join("chat_template.jinja"),
+        [0xff_u8, 0xfe],
+    )
+    .unwrap();
+    let working_dir = test_support::tokenizer_dir();
+    let working_source = working_dir.path().to_str().unwrap();
+
+    let bundle = Arc::new(bundle_of([(
+        "tokenizer.json",
+        std::fs::read_to_string(working_dir.path().join("tokenizer.json")).unwrap(),
+    )]));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (addr, server) = spawn_tokenizer_engine(Arc::clone(&calls), Some(bundle), None).await;
+
+    let workers = WorkerRegistry::new();
+    workers
+        .register(Arc::new(
+            zmq_worker(31105, ModelCard::new("m"))
+                .label("tokenizer_path", broken_dir.path().to_str().unwrap())
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .unwrap();
+    workers
+        .register(Arc::new(
+            BasicWorkerBuilder::new(format!("grpc://{addr}"))
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .unwrap();
+    workers
+        .register(Arc::new(
+            zmq_worker(31106, ModelCard::new("m"))
+                .label("tokenizer_path", working_source)
+                .status(WorkerStatus::Pending)
+                .build(),
+        ))
+        .unwrap();
+
+    let mut cfg = RouterConfig::builder()
+        .round_robin_policy()
+        .build_unchecked();
+    cfg.trust_remote_code = true;
+    let app_context = app_context_for_tests(cfg, Arc::new(workers));
+    let own_source = broken_dir.path().to_str().unwrap();
+    let entry = registered(&app_context, worker_request("m", own_source, None)).await;
+    server.abort();
+
+    assert_eq!(entry.source, working_source);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+/// With `--trust-remote-code`, a source that is only missing still falls back
+/// to the bundles: what skips them is a chat template that does not load.
+#[tokio::test]
+async fn worker_autoload_falls_back_to_the_bundles_from_a_missing_source_with_trust_remote_code() {
+    let dir = test_support::tokenizer_dir();
+    let bundle = Arc::new(bundle_of([(
+        "tokenizer.json",
+        std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap(),
+    )]));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (addr, server) = spawn_tokenizer_engine(Arc::clone(&calls), Some(bundle), None).await;
+
+    let workers = WorkerRegistry::new();
+    workers
+        .register(Arc::new(
+            BasicWorkerBuilder::new(format!("grpc://{addr}"))
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .model(ModelCard::new("m"))
+                .label("tokenizer_path", "/no/such/own")
+                .health_config(no_health_check())
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .unwrap();
+    let mut cfg = RouterConfig::builder()
+        .round_robin_policy()
+        .build_unchecked();
+    cfg.trust_remote_code = true;
+    let app_context = app_context_for_tests(cfg, Arc::new(workers));
+
+    let entry = registered(&app_context, worker_request("m", "/no/such/own", None)).await;
+    server.abort();
+
+    assert_eq!(entry.tokenizer.token_to_id("hello"), Some(0));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
