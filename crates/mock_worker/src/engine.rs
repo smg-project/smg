@@ -1023,6 +1023,15 @@ impl GlobalL3 {
             .take_while(|k| self.tick_of.contains_key(k))
             .count()
     }
+
+    fn write_pass(&mut self, keys: &[u64], restored_tokens: u32, capacity: u64) {
+        self.restored_tokens += u64::from(restored_tokens);
+        self.insert(keys, capacity);
+    }
+
+    fn stats(&self) -> (usize, u64) {
+        (self.tick_of.len(), self.restored_tokens)
+    }
 }
 
 /// The process-wide shared KV tier every engine writes to and restores from.
@@ -1034,7 +1043,7 @@ fn global_l3() -> &'static Mutex<GlobalL3> {
 /// Blocks held and tokens restored by the shared tier so far.
 pub(crate) fn global_l3_stats() -> (usize, u64) {
     let l3 = global_l3().lock().unwrap_or_else(|p| p.into_inner());
-    (l3.tick_of.len(), l3.restored_tokens)
+    l3.stats()
 }
 
 /// What a pass leaves in the shared tier once its time has passed (`run`
@@ -1047,8 +1056,7 @@ fn publish_to_global_l3(p: &EngineParams, inserted: &[(u64, u8)], restored_token
     }
     let keys: Vec<u64> = inserted.iter().map(|(key, _)| *key).collect();
     let mut l3 = global_l3().lock().unwrap_or_else(|p| p.into_inner());
-    l3.restored_tokens += u64::from(restored_tokens);
-    l3.insert(&keys, p.global_l3_blocks);
+    l3.write_pass(&keys, restored_tokens, p.global_l3_blocks);
 }
 
 /// Blocks the shared tier would restore for a prompt of `prompt_len` tokens
@@ -1892,19 +1900,16 @@ async fn run(
         // The step's outputs become observable only after its simulated time,
         // plus the fixed per-request overhead when one is calibrated (every
         // event of a stream shifts by the same amount, so order is kept).
-        let mut sends = step.sends;
         if params.request_overhead_ms > 0.0 {
             let at = Instant::now() + Duration::from_secs_f64(params.request_overhead_ms / 1000.0);
-            for (tx, ev) in sends.drain(..) {
+            state.deliver_sends(step.sends, |tx, ev| {
                 let _ = shared.deliver_tx.send((at, tx, ev));
-            }
+            });
         } else {
-            for (tx, ev) in sends.drain(..) {
+            state.deliver_sends(step.sends, |tx, ev| {
                 let _ = tx.send(ev);
-            }
+            });
         }
-        // The emptied vector goes back for the next pass to fill.
-        state.spare_sends = sends;
         if step.cleared || !step.inserted.is_empty() || !step.evicted.is_empty() {
             let mut mirror = shared
                 .cache_mirror
@@ -2283,8 +2288,21 @@ impl BlockPool {
             keys,
             &p.kv_cache_groups,
             p.block_size.max(1) as usize,
-            |key| self.groups.get(&key).copied().unwrap_or(unrecorded),
+            |key| self.groups_of(key, unrecorded),
         )
+    }
+
+    /// The groups that stored block `key`, `unrecorded` where none is recorded.
+    fn groups_of(&self, key: u64, unrecorded: u8) -> u8 {
+        self.groups.get(&key).copied().unwrap_or(unrecorded)
+    }
+
+    fn take_groups_of(&mut self, key: u64, unrecorded: u8) -> u8 {
+        self.groups.remove(&key).unwrap_or(unrecorded)
+    }
+
+    fn mark_stored(&mut self, key: u64, group: usize) {
+        *self.groups.entry(key).or_insert(0) |= 1u8 << group;
     }
 
     /// Reserve `n` anonymous blocks, evicting idle cached blocks (LRU first)
@@ -3084,12 +3102,7 @@ impl SchedulerState {
         let unrecorded = unrecorded_mask(&p.kv_cache_groups);
         let inserted = inserted
             .into_iter()
-            .map(|key| {
-                (
-                    key,
-                    self.pool.groups.get(&key).copied().unwrap_or(unrecorded),
-                )
-            })
+            .map(|key| (key, self.pool.groups_of(key, unrecorded)))
             .collect();
         Step {
             duration,
@@ -3103,6 +3116,18 @@ impl SchedulerState {
             admitted,
             restored_tokens,
         }
+    }
+
+    fn deliver_sends(
+        &mut self,
+        mut sends: Vec<(mpsc::UnboundedSender<GenEvent>, GenEvent)>,
+        mut deliver: impl FnMut(mpsc::UnboundedSender<GenEvent>, GenEvent),
+    ) {
+        for (tx, ev) in sends.drain(..) {
+            deliver(tx, ev);
+        }
+        // The emptied vector goes back for the next pass to fill.
+        self.spare_sends = sends;
     }
 
     /// Make room for `add` more tokens of `running[idx]`, evicting idle cached
@@ -3303,7 +3328,7 @@ impl SchedulerState {
             // group alone, which keeps every block, at whatever index the
             // engine publishes it; an engine without one never stored it
             // ([`unrecorded_mask`]).
-            let mask = self.pool.groups.remove(&key).unwrap_or(unrecorded);
+            let mask = self.pool.take_groups_of(key, unrecorded);
             for (group, hashes) in per_group.iter_mut().enumerate() {
                 if mask & (1u8 << group) != 0 {
                     hashes.push(key as i64);
@@ -3389,8 +3414,7 @@ impl SchedulerState {
                     continue;
                 }
                 for block in &kept {
-                    *self.pool.groups.entry(block.block_hash as u64).or_insert(0) |=
-                        1u8 << group_idx;
+                    self.pool.mark_stored(block.block_hash as u64, group_idx);
                 }
                 if kept.len() < blocks.len() {
                     // The engine writes a masked group's store with the
