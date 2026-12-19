@@ -1,17 +1,16 @@
-//! The DeepSeek V3.1 checkpoint template renders a request's tools as a
-//! system message block the template itself never writes (see the tokenizer
-//! crate's `huggingface::deepseek_v31`): a checkpoint of the V3 architecture
-//! family whose template is the hybrid-thinking one gets the block, byte for
-//! byte what the engines' tool chat template for the family renders between
-//! the system prompt and the first user turn; a request without tools, the
-//! family's earlier templates, another architecture with the same template
-//! and a replacement template that reads `tools` render as before.
+//! The DeepSeek V3.1 checkpoint template renders a request's tools as a system message block
+//! the template itself never writes (see the tokenizer crate's `huggingface::deepseek_v31`).
 //!
-//! The expected prompts were produced with transformers' `apply_chat_template`
-//! on the checkpoint's template, with the block the engines' tool template
-//! renders (jinja2 under transformers' settings) placed into the system
-//! prompt as the model card documents it, `{system prompt}\n\n{tool
-//! description}`.
+//! - A checkpoint of the V3 architecture family whose template is the hybrid-thinking one gets
+//!   the block, byte for byte what the engines' tool chat template for the family renders
+//!   between the system prompt and the first user turn.
+//! - A request without tools, the family's earlier templates, another architecture with the same
+//!   template and a replacement template that reads `tools` get no block.
+//!
+//! The expected prompts were produced with transformers' `apply_chat_template` on the
+//! checkpoint's template, with the block the engines' tool template renders (jinja2 under
+//! transformers' settings) placed into the system prompt as the model card documents it,
+//! `{system prompt}\n\n{tool description}`.
 
 #![allow(
     clippy::unwrap_used,
@@ -43,7 +42,7 @@ const EARLIER_TEMPLATE: &str = r"{{ bos_token }}{% for message in messages %}{% 
 /// request's tools itself, as an engine's tool template does.
 const TOOLS_AWARE_TEMPLATE: &str = r"{% if not thinking is defined %}{% set thinking = false %}{% endif %}{{ bos_token }}{% if tools is defined and tools is not none %}TOOLS:{{ tools | length }}{% endif %}{% for message in messages %}<|{{ message['role'] }}|>{{ message['content'] }}{% endfor %}{% if add_generation_prompt %}<｜Assistant｜>{% if not thinking %}</think>{% else %}<think>{% endif %}{% endif %}";
 
-/// The issue's request: one small tool, the user's question, no system prompt.
+/// One small tool, the user's question, no system prompt.
 const ONE_TOOL: &str = r#"<｜begin▁of▁sentence｜>
 
 ## Tools
@@ -111,7 +110,7 @@ Where:
 - `tool_call_arguments` must be valid JSON that strictly follows the tool's Parameters Schema
 - For multiple tool calls, chain them directly without separators or spaces
 <｜User｜>Is 97 prime?<｜Assistant｜><think>"#;
-/// A tool call and its result in the history, rendered by the template as before.
+/// A tool call and its result in the history: the template renders them, after the block.
 const HISTORY_ONE_TOOL: &str = r#"<｜begin▁of▁sentence｜>
 
 ## Tools
@@ -159,9 +158,8 @@ fn user(text: &str) -> Value {
 /// and writes nothing for the tools: `<IMG>` stands for each image part.
 const PARTS_TEMPLATE: &str = r"{% if not thinking is defined %}{% set thinking = false %}{% endif %}{% for message in messages %}<|{{ message['role'] }}|>{% if message['content'] is string %}{{ message['content'] }}{% else %}{% for part in message['content'] %}{% if part['type'] == 'text' %}{{ part['text'] }}{% else %}<IMG>{% endif %}{% endfor %}{% endif %}{% endfor %}{% if add_generation_prompt %}<｜Assistant｜>{% if not thinking %}</think>{% else %}<think>{% endif %}{% endif %}";
 
-/// A model directory with the architecture, the template inside
-/// `tokenizer_config.json` beside the checkpoint's special tokens, and a
-/// tokenizer that loads.
+/// A model directory for `architecture`, with `template` in `tokenizer_config.json` beside the
+/// checkpoint's special tokens.
 fn load(architecture: &str, template: &str) -> (TempDir, HuggingFaceTokenizer) {
     let dir = TempDir::new().unwrap();
     let tokenizer_path = dir.path().join("tokenizer.json");
@@ -364,9 +362,8 @@ fn a_replacement_template_that_reads_tools_keeps_its_rendering() {
 /// history call's arguments object instead of concatenating the string.
 const SERIALIZING_TEMPLATE: &str = r"{{ bos_token }}{% for m in messages %}{% if m.tool_calls %}{% for t in m.tool_calls %}<call>{{ t.function.name }}:{{ t.function.arguments | tojson }}</call>{% endfor %}{% else %}<|{{ m.role }}|>{{ m.content }}{% endif %}{% endfor %}";
 
-/// The first user turn after a call and its result, no tools in the request:
-/// the checkpoint's template run by transformers' `apply_chat_template` on
-/// the request as the API carries it, the call's arguments the string sent.
+/// The first user turn after a call and its result, no tools: the checkpoint's template under
+/// transformers' `apply_chat_template`, on the request as the API carries it (arguments as sent).
 const FIRST_TURN_AFTER_A_CALL: &str = r#"<｜begin▁of▁sentence｜><｜User｜>What is the weather in Paris in celsius?<｜Assistant｜></think><｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>{"city": "Paris", "unit": "celsius"}<｜tool▁call▁end｜><｜tool▁calls▁end｜><｜end▁of▁sentence｜><｜tool▁output▁begin｜>{"temp_c": 18, "sky": "cloudy"}<｜tool▁output▁end｜><｜User｜>Thanks. Now the same for Rome, also in celsius, with the tool.<｜Assistant｜></think>"#;
 
 /// The same oracle on arguments spelled compactly, with non-ASCII text and
@@ -381,10 +378,9 @@ fn tool_result(id: &str, text: &str) -> Value {
     json!({"role": "tool", "tool_call_id": id, "content": text})
 }
 
-/// The checkpoint's template writes a history call's arguments by string
-/// concatenation, so it takes them as the text the request sent and says so
-/// in its renderer capabilities (the gateway hands them on unparsed); a
-/// replacement template that serializes the object answers for itself.
+/// The checkpoint's template concatenates a history call's arguments, so its renderer capabilities
+/// say it takes the text as sent (the gateway passes it unparsed); a replacement template that
+/// serializes the object answers for itself.
 #[test]
 fn the_checkpoint_template_takes_tool_call_arguments_as_the_text_the_request_sent() {
     let (_dir, mut tokenizer) = load("DeepseekV3ForCausalLM", V31_TEMPLATE);
@@ -399,9 +395,8 @@ fn the_checkpoint_template_takes_tool_call_arguments_as_the_text_the_request_sen
     assert!(tokenizer.renderer_capabilities().raw_tool_call_arguments);
 }
 
-/// A history with a call and its result, then the first user turn after it,
-/// renders byte for byte what the checkpoint's template renders for the
-/// request as the API carries it; the arguments keep their spelling.
+/// A call, its result and a later user turn render byte for byte as the checkpoint's template
+/// renders the request as the API carries it; the arguments keep their spelling.
 #[test]
 fn a_history_call_renders_with_its_arguments_as_the_request_sent_them() {
     let (_dir, tokenizer) = load("DeepseekV3ForCausalLM", V31_TEMPLATE);
@@ -428,12 +423,10 @@ fn a_history_call_renders_with_its_arguments_as_the_request_sent_them() {
     assert_eq!(render(&tokenizer, &messages, &[]), ARGUMENTS_AS_WRITTEN);
 }
 
-/// Under a template that takes a parts list the block merges a leading
-/// developer message no other message would merge, and the merge keeps the
-/// text of that message alone: the prompt holds no image of it, and the
-/// order the tokenizer answers for the request leaves its place out. The
-/// same request without tools, or with a declared list that holds no tool,
-/// gets no block and keeps both images, in request order.
+/// Under a parts-list template the block merges a leading developer message no other message
+/// would merge, keeping its text alone: its image is not in the prompt and its place is not in
+/// the rendered order. Without tools, or with a declared list that holds no tool: no block, both
+/// images, in request order.
 #[test]
 fn a_message_the_block_merges_under_a_parts_list_is_left_out_of_the_rendered_order() {
     let (_dir, tokenizer) = load("DeepseekV3ForCausalLM", PARTS_TEMPLATE);
@@ -460,8 +453,7 @@ fn a_message_the_block_merges_under_a_parts_list_is_left_out_of_the_rendered_ord
     assert_eq!(without_tools.matches("<IMG>").count(), 2, "{without_tools}");
     assert_eq!(tokenizer.rendered_message_order(&roles, None), None);
 
-    // `render` hands an empty list on as no tools: the declared empty list
-    // goes to the template by its own parameters.
+    // `render` hands an empty list on as no tools; here the declared empty list goes as is.
     let params = ChatTemplateParams {
         add_generation_prompt: true,
         tools: Some(&[]),

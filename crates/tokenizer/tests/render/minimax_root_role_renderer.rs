@@ -1,9 +1,8 @@
 //! Render parity of the `root` role with the checkpoints' own chat templates.
 //!
-//! The chat template of the newest MiniMax checkpoint reads a leading `root`
-//! message into its high-priority system slot and a `system` or `developer`
-//! message right after it into its developer slot; its role mapping, quoted
-//! from `tests/fixtures/minimax_m3/chat_template.jinja`:
+//! The template in `tests/fixtures/minimax_m3/chat_template.jinja` reads a leading `root`
+//! message into its high-priority system slot and a `system` or `developer` message right
+//! after it into its developer slot; its role mapping:
 //!
 //! ```jinja
 //! {#- Role mapping: root -> system sp (high priority), system/developer -> developer sp (low priority) -#}
@@ -20,11 +19,10 @@
 //! {%- endif -%}
 //! ```
 //!
-//! A root message that reaches that template as a `system` message lands in
-//! the developer slot under the template's default identity, and a system
-//! message after it is dropped, since the template reads one leading system
-//! or developer message. The templates of the earlier checkpoints have no
-//! root branch at all; `tests/fixtures/minimax_m2/chat_template.jinja`:
+//! A root message that reaches that template as a `system` message lands in the developer slot
+//! under the template's default identity, and a system message after it is dropped, since the
+//! template reads one leading system or developer message. The templates of the earlier
+//! checkpoints have no root branch at all (`tests/fixtures/minimax_m2/chat_template.jinja`):
 //!
 //! ```jinja
 //! {#- Extract system message (only first message if it's system) -#}
@@ -36,26 +34,24 @@
 //! {%- endif -%}
 //! ```
 //!
-//! and their message loop has user, assistant and tool branches only, so a
-//! root message handed to them as is would be dropped: the renderer hands
-//! such a template every root message as a system message, and merges the
-//! system messages at the front, as it does for developer messages.
+//! Their message loop has user, assistant and tool branches only, so a root message handed to
+//! them as is would be dropped: the renderer hands such a template every root message as a
+//! system message, and merges the system messages at the front, as it does for developer
+//! messages.
 //!
-//! Every case in the two `render_fixtures.json` files is a chat request as a
-//! client sends it, the prompt the checkpoint's own template renders for it
-//! through the reference implementation (the renderer of the engine's own
-//! server), and the text's ids under the checkpoint's tokenizer; a case that
-//! the gateway reshapes before the render (several roots merged into one,
-//! roots handed to a template without the branch as system messages) also
-//! carries `rendered_from`, the list the template was given. Each request is
-//! normalized under its provider profile the way `ValidatedJson` does before
-//! the gateway's chat path renders it, its messages are serialized the way
-//! that path hands them to the template, and the result is rendered: the
-//! text must match (checked with a minimal tokenizer) and so must the ids
-//! for the template with the root branch (checked with the real one:
-//! `MINIMAX_M3_MODEL_DIR` or a one-time download into
-//! `.tokenizer_cache/minimax_m3/`; without it the id check prints a skip
-//! notice and passes); the cases of the other template record the text only.
+//! Every case in the two `render_fixtures.json` files is a chat request as a client sends it, the
+//! prompt the checkpoint's own template renders for it through the reference implementation (the
+//! renderer of the engine's own server) and, for the template with the root branch, the text's ids
+//! under the checkpoint's tokenizer. A case the gateway reshapes before the render (several roots
+//! merged into one, roots handed to a template without the branch as system messages) also carries
+//! `rendered_from`, the list the template was given.
+//!
+//! Each request is normalized under its provider profile the way `ValidatedJson` does before the
+//! gateway's chat path renders it, and its messages are serialized the way that path hands them
+//! to the template. The text must match (checked with a minimal tokenizer) and so must the ids
+//! for the template with the root branch (checked with the real one: `MINIMAX_M3_MODEL_DIR` or
+//! a one-time download into `.tokenizer_cache/minimax_m3/`; without it the id check prints a
+//! skip notice and passes).
 
 #![allow(
     clippy::expect_used,
@@ -90,20 +86,17 @@ const M3_RENDER_FIXTURES: &str = include_str!("../fixtures/minimax_m3/render_fix
 const M2_TEMPLATE_PATH: &str = "tests/fixtures/minimax_m2/chat_template.jinja";
 const M2_TEMPLATE: &str = include_str!("../fixtures/minimax_m2/chat_template.jinja");
 const M2_RENDER_FIXTURES: &str = include_str!("../fixtures/minimax_m2/render_fixtures.json");
-/// The template of the newest checkpoint: its system slot prints a date and
-/// a location off the root message, as the template without a root branch
-/// prints them off its system message.
+/// The template whose system slot prints a date and a location off the root message, as the
+/// template without a root branch prints them off its system message.
 const M31_TEMPLATE_PATH: &str = "tests/fixtures/minimax_m31/chat_template.jinja";
 const M31_TEMPLATE: &str = include_str!("../fixtures/minimax_m31/chat_template.jinja");
 
-/// The model id the requests are normalized under: it selects the MiniMax
-/// provider profile, the one that accepts the `root` role, for both
-/// templates (the profile goes by the vendor's name, not the checkpoint).
+/// The model id the requests are normalized under: it selects the MiniMax provider profile,
+/// which accepts the `root` role, for every template (the profile goes by the vendor's name).
 const MODEL: &str = "MiniMax-M3";
 
-/// One request as a client sends it, with the template's prompt for it.
-/// Unknown fields are rejected so a regenerated fixture carrying a new knob
-/// fails here instead of rendering with it ignored.
+/// One request as a client sends it, with the template's prompt for it. Unknown fields are
+/// rejected so a regenerated fixture carrying a new knob fails here instead of being ignored.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Case {
@@ -143,8 +136,7 @@ fn fixture_path(relative: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative)
 }
 
-/// A tokenizer that renders with the given fixture template, whatever
-/// template the tokenizer's own directory carries.
+/// A tokenizer rendering with the fixture template, not the one in its own directory.
 fn tokenizer_with_template(tokenizer_json: &Path, template: &str) -> HuggingFaceTokenizer {
     HuggingFaceTokenizer::from_file_with_chat_template(
         tokenizer_json.to_str().expect("UTF-8 path"),
@@ -153,17 +145,14 @@ fn tokenizer_with_template(tokenizer_json: &Path, template: &str) -> HuggingFace
     .expect("the tokenizer with the fixture template should load")
 }
 
-/// A minimal tokenizer rendering with the given fixture template.
 fn minimal_tokenizer_with_template(temp: &TempDir, template: &str) -> HuggingFaceTokenizer {
     let tokenizer_json = temp.path().join("tokenizer.json");
     fs::write(&tokenizer_json, common::MIN_TOKENIZER_JSON).expect("tokenizer.json");
     tokenizer_with_template(&tokenizer_json, template)
 }
 
-/// The case's messages as the gateway hands them to the template: the
-/// request deserialized and normalized under its provider profile (what
-/// `ValidatedJson` does before the chat path runs), then every message
-/// serialized the way the chat path does.
+/// The case's messages as the gateway hands them to the template: the request deserialized and
+/// normalized under its provider profile (as `ValidatedJson` does), each message serialized.
 fn messages_as_rendered(case: &Case) -> Vec<Value> {
     let mut request: ChatCompletionRequest = serde_json::from_value(json!({
         "model": MODEL,
@@ -198,9 +187,8 @@ fn render(tok: &HuggingFaceTokenizer, case: &Case) -> String {
         .unwrap_or_else(|e| panic!("case {}: render failed: {e}", case.name))
 }
 
-/// The texts of the request's leading instruction messages (root, system
-/// and developer messages before the first turn): whatever slot the template
-/// gives them, every one of them has to be in the prompt.
+/// The texts of the leading root, system and developer messages before the first turn:
+/// whatever slot the template gives them, every one has to be in the prompt.
 fn leading_instruction_texts(case: &Case) -> Vec<&str> {
     case.messages
         .iter()
@@ -214,9 +202,8 @@ fn leading_instruction_texts(case: &Case) -> Vec<&str> {
         .collect()
 }
 
-/// The case's text and ids against the template rendered with the given
-/// tokenizer: the request through the profile and the renderer, and, for a
-/// reshaped request, the recorded list straight through the template too.
+/// The case's text (and ids, if `check_ids`) against the given tokenizer's rendering: the request
+/// through the profile and the renderer and, if reshaped, `rendered_from` through the template.
 fn check_case(tok: &HuggingFaceTokenizer, case: &Case, check_ids: bool) {
     let name = &case.name;
     let text = render(tok, case);
@@ -251,9 +238,8 @@ fn check_case(tok: &HuggingFaceTokenizer, case: &Case, check_ids: bool) {
     }
 }
 
-/// The templates under test keep the shapes the fixtures were recorded
-/// from: a regenerated fixture that lost them would make the parity below
-/// meaningless.
+/// The templates keep the shapes the fixtures were recorded from; a regenerated fixture that
+/// lost them would make the parity below meaningless.
 #[test]
 fn the_fixture_templates_keep_their_role_mappings() {
     for line in [
@@ -292,9 +278,8 @@ fn root_messages_render_as_the_template_with_the_root_branch_does() {
     }
 }
 
-/// Through a template without a root branch, a root message renders as the
-/// system message, a system message after it merged into that one, and the
-/// text equals the template's own prompt for that list.
+/// Through a template without a root branch, a root message renders as the system message, with
+/// a system message after it merged in; the text equals the template's own prompt for that list.
 #[test]
 fn root_messages_render_in_the_system_slot_of_a_template_without_a_root_branch() {
     let temp = TempDir::new().expect("temp dir");
@@ -320,12 +305,10 @@ fn root_message_ids_match_the_template_with_the_root_branch() {
     }
 }
 
-/// The `current_date` and `current_location` of a root message reach the
-/// template: each of the two templates that read them prints one line for
-/// each right behind the root's text. The request goes the gateway's road
-/// and renders as the template renders the list the client sent (for the
-/// template without a root branch, that list with the root as its system
-/// message, which is what the renderer hands it).
+/// The `current_date` and `current_location` of a root message reach the two templates that
+/// read them, each printing one line for each right behind the root's text. The request renders
+/// as the template renders the list the client sent (for the template without a root branch,
+/// that list with the root as its system message, as the renderer hands it).
 #[test]
 fn the_date_and_location_of_a_root_message_reach_the_template() {
     let root = json!({
@@ -382,11 +365,9 @@ fn the_date_and_location_of_a_root_message_reach_the_template() {
     }
 }
 
-/// A system message behind a dated root, on the template without a root
-/// branch: the renderer hands the root on as a system message and merges the
-/// two by the engine's own rule for several system messages, which keeps
-/// their texts alone. The merged message carries neither key, so the
-/// template prints the two texts and neither line.
+/// On the template without a root branch, the renderer hands a dated root on as a system message
+/// and merges a system message behind it by the engine's rule for several system messages, which
+/// keeps their texts alone: the merged message carries neither key, so neither line is printed.
 #[test]
 fn a_system_message_behind_a_dated_root_merges_it_without_its_date_and_location() {
     let temp = TempDir::new().expect("temp dir");
