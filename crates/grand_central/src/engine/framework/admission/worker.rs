@@ -550,18 +550,18 @@ impl Since {
     /// thresholds before reading the tally. Sequential consistency forces one to see
     /// the other's write.
     ///
-    /// On a live `sent.in_flight` member, newly published overload marks are
-    /// revalidated against current live load in [`Self::stabilize`]: `+free`
-    /// deltas from clearing CAS transitions are held until the follow-up
-    /// re-cross finishes so concurrent increments cannot observe transient free
-    /// capacity, newly set CAS marks are also revalidated, and the net bitmask
-    /// of cleared bits across iterations determines whether the latch opens and
-    /// owes a wake.
+    /// A mark this judgment publishes is revalidated against current load in
+    /// [`Self::stabilize`]: a release between the tally read and the publication
+    /// saw no mark to clear. There, `+free` deltas from clearing CAS transitions
+    /// are held until the follow-up re-cross finishes so concurrent increments
+    /// cannot observe transient free capacity, a live `sent.in_flight` member also
+    /// revalidates newly set CAS marks, and the net bitmask of cleared bits across
+    /// iterations determines whether the latch opens and owes a wake.
     #[inline(always)]
     pub(super) fn judged(&self) -> bool {
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
             let newly_set = self.crossed();
-            if newly_set != 0 && self.load.live_worker.is_some() {
+            if newly_set != 0 {
                 return self.stabilize(false);
             }
         }

@@ -143,6 +143,39 @@ fn a_restate_keeps_no_mark_that_a_clear_dropped_since_its_read() {
 }
 
 #[test]
+fn a_pick_that_marks_its_worker_behind_a_release_judges_the_worker_again() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let requests = load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, Some(&tally));
+    let tokens = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally))
+    };
+    let (room, _) = leaked(vec![requests, tokens]);
+    let named = (room.ids[0], 0);
+    let member = room.admitted.member_of(&room.load_limits, 0, named);
+    let member = member.expect("a load limit counts the worker");
+    assert!(member.load.live_worker.is_none(), "no rule reads live load");
+    assert!(room.pick(1, 0, Part::default()));
+    // The second rule's step runs between the first rule's tally read and the write of its mark.
+    let release = move || room.admitted.unbook(Key::Seed(1), FIRST);
+    let at_the_first_rule =
+        move || AT_THE_CROSSING.with(|step| *step.borrow_mut() = Some(Box::new(release)));
+    AT_THE_CROSSING.with(|step| *step.borrow_mut() = Some(Box::new(at_the_first_rule)));
+    assert!(room.pick(2, 0, Part::default()));
+    assert_eq!(
+        member.load.on.read(),
+        (1, 0, 0),
+        "the release ran inside the pick"
+    );
+    assert_eq!(
+        member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "one request of two, at the reopen mark of one"
+    );
+    assert!(room.load_limits.open(), "the worker has room");
+}
+
+#[test]
 fn a_close_after_the_latch_read_keeps_the_last_worker_closed() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
