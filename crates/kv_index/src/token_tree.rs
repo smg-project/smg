@@ -1,16 +1,9 @@
-//! Token-based radix tree for gRPC router with pre-tokenized input.
+//! Token-based radix tree for the gRPC router, over pre-tokenized input (`u32` token ids, as in
+//! SGLang's Python scheduler).
 //!
-//! This implementation uses token IDs (`u32`) instead of characters,
-//! matching SGLang's Python scheduler which operates on token arrays.
-//!
-//! **Page-aligned design**: Following SGLang's radix cache, tokens are grouped
-//! into pages (default 16 tokens). Only page-aligned prefixes are cached.
-//! Sequences shorter than PAGE_SIZE get no cache benefit (matching engine behavior).
-//!
-//! Benefits:
-//! - O(1) page-key comparisons vs O(n) single-token lookups
-//! - Aligned with SGLang's internal KV cache page structure
-//! - Reduced hash table overhead (1 lookup per PAGE_SIZE tokens)
+//! Page-aligned, following SGLang's radix cache: tokens group into pages (default 16 tokens) and
+//! only page-aligned prefixes are cached. A sequence shorter than one page gets no cache benefit
+//! (matching engine behavior). A walk does one hash lookup per page, not per token.
 
 use std::{
     collections::HashMap,
@@ -31,34 +24,28 @@ use super::{
     RadixTree,
 };
 
-/// Token ID type (matches SGLang's token representation)
 pub type TokenId = u32;
 
-/// Default page size for token grouping (matches SGLang's default radix cache page size).
-/// Configure per tree via `TokenTree::with_config` to match the backend's
-/// KV page size; affinity below one backend page is unusable by the engine.
+/// Default page size, SGLang's radix cache default. `TokenTree::with_config` sets it per tree to
+/// the backend's KV page size; affinity below one backend page is unusable by the engine.
 pub const PAGE_SIZE: usize = 16;
 
-/// Children map key: a 64-bit digest of a node edge's first page.
-/// A digest (not the tokens) keeps the key size independent of page size;
-/// collisions are caught by the token comparison every walk already does,
-/// and the insert path treats them as a non-match.
+/// Children map key: a 64-bit digest of a node edge's first page. A digest keeps the key size
+/// independent of page size; the token comparison every walk does catches collisions, and the
+/// insert path treats one as a non-match.
 pub type TokenPageKey = u64;
 
 type NodeRef = Arc<Node>;
 
-/// Shard counts for DashMaps to balance concurrency vs allocation overhead.
-/// Root node has more shards due to higher contention.
+/// Shard count of the root's maps and of `tenant_token_count` (higher contention).
 const ROOT_SHARD_COUNT: usize = 32;
-/// A node's tenant and children maps hold a handful of entries, so their
-/// shards buy no concurrency and cost twice: every shard a walk enters is one
-/// allocation (dashmap's iterator wraps each shard guard in an `Arc`), so the
-/// holders read of every match allocates once per shard, and every shard is
-/// a cache-padded lock in every node. Two is dashmap's minimum.
+/// Shard count of every other node's maps. They hold a handful of entries, so shards add no
+/// concurrency, yet each shard a walk enters allocates once (dashmap's iterator wraps its guard in
+/// an `Arc`) and is a cache-padded lock per node. Two is dashmap's minimum.
 const NODE_SHARD_COUNT: usize = 2;
 
-/// Eviction policy matching SGLang's scheduler options.
-/// The gateway should use the same policy as the backend worker to stay in sync.
+/// Eviction policy, matching SGLang's scheduler options. The gateway should use the same policy
+/// as the backend worker to stay in sync.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum EvictionPolicy {
     /// Least Recently Used - evict oldest by last access time (default)
@@ -76,8 +63,7 @@ pub enum EvictionPolicy {
     Priority,
 }
 
-/// Align token count to page boundary (truncate to nearest page).
-/// Matches SGLang's: `page_aligned_len = len(key) // page_size * page_size`
+/// Truncates `len` to a page boundary: `len / page_size * page_size`, as in SGLang.
 #[inline]
 fn align_to_page(len: usize, page_size: usize) -> usize {
     (len / page_size) * page_size
@@ -109,13 +95,10 @@ fn page_key_of(tokens: &[TokenId], page_size: usize) -> TokenPageKey {
     acc
 }
 
-/// Length of the common prefix of `a` and `b` in whole pages (a multiple of
-/// `page_size`). The walks round the common prefix down to the page in any
-/// case, so the pages are compared as slices instead of the tokens one by
-/// one: the trailing partial page a token-wise count would have found is the
-/// one the rounding discards. The usual outcome is that one run is a prefix
-/// of the other (a re-insert, a hit on a full node): one compare of the
-/// whole aligned span settles it, and only a diverging node counts pages.
+/// Length of the common prefix of `a` and `b` in whole pages (a multiple of `page_size`). Pages
+/// are compared as slices: the walks round down to the page anyway, so a trailing partial page is
+/// never needed. Usually one run is a prefix of the other and one compare of the aligned span
+/// settles it; only a diverging node counts pages.
 #[inline]
 fn common_page_prefix(a: &[TokenId], b: &[TokenId], page_size: usize) -> usize {
     let span = align_to_page(a.len().min(b.len()), page_size);
@@ -130,8 +113,7 @@ fn common_page_prefix(a: &[TokenId], b: &[TokenId], page_size: usize) -> usize {
     pages * page_size
 }
 
-/// A fast hasher for token page keys.
-/// Uses FxHash-style multiplication mixing for excellent distribution.
+/// A fast hasher for token page keys; `write_u64` passes the key through.
 #[derive(Default)]
 struct TokenPageHasher(u64);
 
@@ -162,19 +144,16 @@ impl Hasher for TokenPageHasher {
 
 type TokenPageHasherBuilder = BuildHasherDefault<TokenPageHasher>;
 
-/// Create a children DashMap with page-key lookup
 #[inline]
 fn new_children_map() -> DashMap<TokenPageKey, NodeRef, TokenPageHasherBuilder> {
     DashMap::with_hasher_and_shard_amount(TokenPageHasherBuilder::default(), NODE_SHARD_COUNT)
 }
 
-/// Per-tenant maps keyed by interned worker ids. Tenant ids are operator
-/// controlled worker URLs, hashed on every request-path lookup, so a fast
-/// non-keyed hash is the right trade; map order was already arbitrary (the
-/// default hasher is randomly seeded per map).
+/// Per-tenant maps keyed by interned worker ids. Tenant ids are operator-controlled worker URLs
+/// hashed on every request-path lookup, so a fast non-keyed hash fits; map order is arbitrary
+/// either way (the default hasher is seeded randomly per map).
 type TenantMap<V> = DashMap<TenantId, V, FxBuildHasher>;
 
-/// Create a tenant access time DashMap
 #[inline]
 fn new_tenant_map() -> TenantMap<u64> {
     DashMap::with_hasher_and_shard_amount(FxBuildHasher, NODE_SHARD_COUNT)
@@ -185,14 +164,12 @@ fn new_tenant_map() -> TenantMap<u64> {
 pub struct PrefixMatchResult {
     /// The tenant that owns the matched prefix
     pub tenant: TenantId,
-    /// Number of tokens matched
+    /// Tokens matched.
     pub matched_token_count: usize,
-    /// Total number of tokens in the input
+    /// Tokens in the input.
     pub input_token_count: usize,
-    /// Tenants holding the deepest matched node (capped at
-    /// `MATCHED_TENANTS_CAP`): every one of them has the matched prefix,
-    /// so a router can pressure-select among them instead of being bound to
-    /// the single cached `tenant`. Empty when nothing matched.
+    /// Tenants holding the deepest matched node, capped at `MATCHED_TENANTS_CAP`: each has the
+    /// matched prefix, so a router can pressure-select among them. Empty when nothing matched.
     pub matched_tenants: Vec<TenantId>,
 }
 
@@ -217,21 +194,19 @@ fn next_timestamp() -> u64 {
     GLOBAL_TIMESTAMP.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Node in the token-based radix tree.
-/// Uses parking_lot RwLock for better performance (no poisoning, smaller size).
-/// Parent pointers enable O(d) ancestor cleanup during eviction.
+/// Node in the token-based radix tree. Locks are `parking_lot` (no poisoning, smaller). Parent
+/// pointers give O(d) ancestor cleanup during eviction.
 struct Node {
-    /// Token sequence stored at this node (always page-aligned length, multiple of PAGE_SIZE)
+    /// Tokens stored at this node; always a page-aligned length.
     tokens: ParkingLotRwLock<Vec<TokenId>>,
-    /// Children nodes keyed by first PAGE_SIZE tokens (page key)
+    /// Children, keyed by the page key of their first page.
     children: DashMap<TokenPageKey, NodeRef, TokenPageHasherBuilder>,
-    /// Tenants that own this node with last access timestamps
+    /// Tenants that own this node, with last access timestamps.
     tenant_last_access_time: TenantMap<u64>,
-    /// Cached last tenant for fast access: written when a lookup misses it
-    /// (the next lookup of the node takes the fast path), refreshed on one
-    /// touch in sixteen (the write-contention bound).
+    /// Cached tenant for the fast path: written when a lookup misses it, refreshed on one touch
+    /// in sixteen (write-contention bound).
     last_tenant: ParkingLotRwLock<Option<TenantId>>,
-    /// Parent node (Weak to avoid reference cycles). None for root.
+    /// `Weak` to avoid reference cycles; does not upgrade for the root.
     parent: ParkingLotRwLock<Weak<Node>>,
     /// This node's key in parent's children map (for O(1) removal)
     page_key: ParkingLotRwLock<Option<TokenPageKey>>,
@@ -241,16 +216,15 @@ struct Node {
     creation_time: u64,
     /// Priority for priority-based eviction (higher = less likely to evict)
     priority: AtomicI32,
-    /// The 8-byte hash of the root-to-node token path, set when an insert
-    /// that carried one ended here (see [`TokenTree::insert_tokens_with_hash`]);
-    /// `0` when none did. A split leaves it on the node that keeps the path.
+    /// Root-to-node token path hash set by a hashed insert that ended here (see
+    /// [`TokenTree::insert_tokens_with_hash`]); `0` when none did. A split leaves it on the node
+    /// that keeps the path.
     path_hash: AtomicU64,
 }
 
-/// Takes the children apart by a stack: the derived drop would recurse one
-/// frame per level, and a path is as deep as the sequences inserted along it
-/// nest. Only the last owner of a child takes its children; a child another
-/// holder keeps leaves them to its own drop.
+/// Takes the children apart with a stack: the derived drop would recurse one frame per level, and
+/// a path is as deep as the sequences inserted along it nest. Only the last owner of a child takes
+/// its children; a child another holder keeps leaves them to its own drop.
 impl Drop for Node {
     fn drop(&mut self) {
         fn take(
@@ -312,20 +286,18 @@ impl Node {
         }
     }
 
-    /// Set parent pointer and page key for this node
     fn set_parent(&self, parent: &NodeRef, key: TokenPageKey) {
         *self.parent.write() = Arc::downgrade(parent);
         *self.page_key.write() = Some(key);
     }
 
-    /// Check if this node is empty (no tenants and no children)
     fn is_empty(&self) -> bool {
         self.tenant_last_access_time.is_empty() && self.children.is_empty()
     }
 
-    /// Get any tenant that owns this node (for match results)
+    /// Any tenant that owns this node, for match results.
     fn get_any_tenant(&self) -> Option<TenantId> {
-        // Fast path: check cached tenant (parking_lot has no poisoning)
+        // Fast path: the cached tenant.
         let guard = self.last_tenant.read();
         if let Some(ref tenant) = *guard {
             // Use borrowed lookup to avoid Arc clone for validation
@@ -335,11 +307,9 @@ impl Node {
         }
         drop(guard);
 
-        // Slow path: the first tenant in map order, written into the cache so
-        // the next lookup takes the fast path (the string tree populates its
-        // cache on the same miss). The shard walk behind `iter()` allocates
-        // once per shard it enters, so a node that never caches pays it on
-        // every match, and more the later its tenant's shard.
+        // Slow path: the first tenant in map order, cached so the next lookup is fast (the string
+        // tree caches on the same miss). `iter()` allocates once per shard it enters, so a node
+        // that never caches pays that on every match.
         let tenant = self
             .tenant_last_access_time
             .iter()
@@ -360,34 +330,28 @@ impl Node {
             .collect()
     }
 
-    /// Update tenant access and cache (with probabilistic update to reduce contention).
+    /// Stamps `tenant` with `ts` (attaching it if absent), and refreshes the cached tenant on one
+    /// timestamp in sixteen (write-contention bound). `track_lfu` also bumps `hit_count`; only the
+    /// LFU policy needs it.
     ///
-    /// # Arguments
-    /// * `tenant` - The tenant to touch
-    /// * `track_lfu` - If true, increment hit_count for LFU policy (only needed when eviction_policy == LFU)
-    /// Returns true when this call newly attached the tenant to the node —
-    /// the atomic winner under concurrency, so token accounting tied to it is
-    /// exact.
+    /// Returns true when this call newly attached the tenant: the atomic winner under concurrency,
+    /// so token accounting tied to it is exact.
     fn touch_tenant(&self, tenant: &TenantId, ts: u64, track_lfu: bool) -> bool {
-        // Conditionally increment hit count (only for LFU policy to reduce contention)
         if track_lfu {
             self.hit_count.fetch_add(1, Ordering::Relaxed);
         }
 
-        // Fast path: try to update existing entry without Arc clone
-        // DashMap supports Borrow<str> lookups, avoiding allocation
+        // Borrowed lookup: no `Arc` clone when the entry exists.
         let newly_attached =
             if let Some(mut entry) = self.tenant_last_access_time.get_mut(tenant.as_ref()) {
                 *entry = ts;
                 false
             } else {
-                // Slow path: insert new entry (requires Arc clone)
                 self.tenant_last_access_time
                     .insert(Arc::clone(tenant), ts)
                     .is_none()
             };
 
-        // Probabilistic cache update (1/16 chance) to reduce write contention
         if ts & 0xF == 0 {
             if let Some(mut guard) = self.last_tenant.try_write() {
                 *guard = Some(Arc::clone(tenant));
@@ -397,16 +361,13 @@ impl Node {
         newly_attached
     }
 
-    /// `get_any_tenant` and `touch_tenant` in one map operation: stamp the
-    /// cached tenant if it still owns this node, else the first tenant in map
-    /// order. One write-locked lookup instead of a read-locked check followed
-    /// by a write-locked update. `None` when no tenant owns the node (then
-    /// nothing is stamped or counted, as before).
+    /// `get_any_tenant` and `touch_tenant` in one write-locked lookup: stamps the cached tenant if
+    /// it still owns this node, else the first tenant in map order. `None` when no tenant owns
+    /// the node (then nothing is stamped or counted).
     ///
-    /// A returned tenant is always one this call stamped: both branches pick
-    /// and stamp under the same shard guard, so an eviction cannot remove the
-    /// pick in between and leave the match naming a tenant that no longer
-    /// owns the node. A match never re-attaches an evicted tenant.
+    /// A returned tenant is always one this call stamped: both branches pick and stamp under the
+    /// same shard guard, so an eviction cannot remove the pick in between. A match never
+    /// re-attaches an evicted tenant.
     fn touch_any_tenant(&self, ts: u64, track_lfu: bool) -> Option<TenantId> {
         let cached = self.last_tenant.read().clone();
         let mut missed = false;
@@ -430,9 +391,8 @@ impl Node {
         if track_lfu {
             self.hit_count.fetch_add(1, Ordering::Relaxed);
         }
-        // A miss writes the cache (the next touch takes the fast path instead
-        // of the per-shard walk); a hit refreshes it on one timestamp in
-        // sixteen, the write-contention bound.
+        // A miss writes the cache, so the next touch skips the per-shard walk; a hit refreshes it
+        // on one timestamp in sixteen (write-contention bound).
         if missed || ts & 0xF == 0 {
             if let Some(mut guard) = self.last_tenant.try_write() {
                 *guard = Some(Arc::clone(&tenant));
@@ -445,7 +405,7 @@ impl Node {
 /// Token-based radix tree for cache-aware routing.
 pub struct TokenTree {
     root: NodeRef,
-    /// Track total tokens per tenant for eviction decisions
+    /// Tokens per tenant, for eviction decisions.
     tenant_token_count: TenantMap<usize>,
     /// Tree-wide token total (sum of `tenant_token_count`); the budget
     /// checked by `evict_tenant_by_size`
@@ -454,10 +414,9 @@ pub struct TokenTree {
     eviction_policy: EvictionPolicy,
     /// Page size for token grouping (should match the backend worker's page size)
     page_size: usize,
-    /// The node each hashed insert ended at, by path hash, so a path named
-    /// by its hash alone (a mesh delta) resolves to its node without a
-    /// second copy of the tokens; an entry leaves with its node, under the
-    /// same eviction (see [`TokenTree::cleanup_empty_ancestors_with_parent`]).
+    /// The node each hashed insert ended at, by path hash, so a path named by its hash alone (a
+    /// mesh delta) resolves without a second copy of the tokens. An entry leaves with its node,
+    /// under the same eviction (see [`TokenTree::cleanup_empty_ancestors_with_parent`]).
     hashed: DashMap<u64, Weak<Node>, FxBuildHasher>,
     /// Bumped after [`TokenTree::clear`] empties the root so parked iterators
     /// stop instead of walking subtrees unlinked by clearing the root.
@@ -485,13 +444,13 @@ impl Default for TokenTree {
 }
 
 impl TokenTree {
-    /// Create a new TokenTree with default settings (page_size=16, eviction_policy=LRU).
+    /// A tree with the default page size (16) and LRU eviction.
     pub fn new() -> Self {
         Self::with_config(PAGE_SIZE, EvictionPolicy::default())
     }
 
-    /// Create a new TokenTree with a specific eviction policy (uses default page_size=16).
-    /// The policy should match the backend worker's policy to stay in sync.
+    /// A tree with `policy` and the default page size (16). The policy should match the backend
+    /// worker's policy to stay in sync.
     pub fn with_policy(policy: EvictionPolicy) -> Self {
         Self::with_config(PAGE_SIZE, policy)
     }
@@ -522,12 +481,10 @@ impl TokenTree {
         }
     }
 
-    /// Get the current eviction policy.
     pub fn eviction_policy(&self) -> EvictionPolicy {
         self.eviction_policy
     }
 
-    /// Get the page size used for token grouping.
     pub fn page_size(&self) -> usize {
         self.page_size
     }
@@ -538,33 +495,26 @@ impl TokenTree {
         align_to_page(len, self.page_size)
     }
 
-    /// Insert a token sequence with associated tenant.
-    ///
-    /// **Page-aligned**: Input is aligned to PAGE_SIZE boundary.
-    /// Sequences shorter than PAGE_SIZE are skipped (no cache benefit).
+    /// Insert a token sequence with associated tenant. The input is aligned down to a page
+    /// boundary; a sequence shorter than one page is skipped (no cache benefit).
     pub fn insert_tokens(&self, tokens: &[TokenId], tenant: &str) {
         self.insert_tokens_hashed(tokens, tenant, Naming::None);
     }
 
-    /// [`Self::insert_tokens`], and the node the (page-aligned) path ends
-    /// at remembers `path_hash`: the caller's [`crate::hash_token_path`] of
-    /// the page-aligned prefix of `tokens`, the path the tree stores and the
-    /// one a peer's delta names, so that [`Self::insert_tenant_by_hash`]
-    /// finds the node later. The hash lives and dies with the node under the
-    /// tree's own eviction. A sequence under one page inserts nothing and
-    /// remembers nothing. The caller hashes, so a tree never asked by hash
-    /// never pays for one.
+    /// [`Self::insert_tokens`], and the node the page-aligned path ends at remembers `path_hash`:
+    /// the caller's [`crate::hash_token_path`] of the page-aligned prefix of `tokens`, which is
+    /// the path a peer's delta names, so [`Self::insert_tenant_by_hash`] finds the node later. The
+    /// hash lives and dies with the node under the tree's eviction. A sequence under one page
+    /// inserts and remembers nothing. The caller hashes, so a tree never asked by hash never pays
+    /// for one.
     pub fn insert_tokens_with_hash(&self, tokens: &[TokenId], tenant: &str, path_hash: u64) {
         self.insert_tokens_hashed(tokens, tenant, Naming::Newest(path_hash));
     }
 
-    /// [`Self::insert_tokens_with_hash`] for a path a peer repaired: the node
-    /// takes `path_hash` only when it carries none, so a repair never
-    /// displaces the hash this tree recorded from its own request. The
-    /// request path and a repair page both hash a node's page-aligned path,
-    /// so the two agree whenever their callers do; the rule guards the node's
-    /// own record against any caller handing it another hash. A node the
-    /// tree never named itself answers to the repair's hash.
+    /// [`Self::insert_tokens_with_hash`] for a path a peer repaired: the node takes `path_hash`
+    /// only when it carries none, so a repair never displaces the hash this tree recorded from
+    /// its own request. Both paths hash a node's page-aligned path, so they agree whenever their
+    /// callers do; the rule guards the node's own record against a caller handing it another hash.
     pub fn insert_tokens_with_hash_unless_named(
         &self,
         tokens: &[TokenId],
@@ -574,15 +524,13 @@ impl TokenTree {
         self.insert_tokens_hashed(tokens, tenant, Naming::UnlessNamed(path_hash));
     }
 
-    /// Attach `tenant` to the path an earlier hashed insert recorded under
-    /// `path_hash`, as [`Self::insert_tokens`] of those tokens would: along
-    /// the whole path. `false` when no live node carries the hash, the shape
-    /// of a path the tree evicted or never held; the caller then asks a peer
-    /// for the tokens. The path is read back from the node's parent chain,
-    /// each edge with its parent under the node's tokens guard (the pair a
-    /// split rewrites in one section), and inserted through the same descent
-    /// as any other sequence, so the attach meets every split and eviction
-    /// rule once, there.
+    /// Attach `tenant` to the path an earlier hashed insert recorded under `path_hash`, as
+    /// [`Self::insert_tokens`] of those tokens would: along the whole path. `false` when no live
+    /// node carries the hash (a path the tree evicted or never held); the caller then asks a peer
+    /// for the tokens. The path is read back from the node's parent chain, each edge with its
+    /// parent under the node's tokens guard (the pair a split rewrites in one section), and
+    /// inserted through the same descent as any other sequence, so the attach meets every split
+    /// and eviction rule once.
     pub fn insert_tenant_by_hash(&self, path_hash: u64, tenant: &str) -> bool {
         let Some(node) = self
             .hashed
@@ -643,13 +591,11 @@ impl TokenTree {
         path_from_root(&self.root, node)
     }
 
-    /// Apply `naming` at `node`, the end of an inserted path. The two named
-    /// arms may race on one node (a repair page streams while requests
-    /// route); their orders are chosen so that every interleaving ends with
-    /// the request's hash on the node and one entry in the map: a request
-    /// inserts its entry, swaps the node's hash and removes the earlier
-    /// entry (`record_hash`); a repair that has read the node as unnamed
-    /// claims it through [`Self::claim_unless_named`].
+    /// Apply `naming` at `node`, the end of an inserted path. The two named arms may race on one
+    /// node (a repair page streams while requests route); their step orders make every
+    /// interleaving end with the request's hash on the node and one map entry: a request inserts
+    /// its entry, swaps the node's hash and removes the earlier entry (`record_hash`); a repair
+    /// that read the node as unnamed claims it through [`Self::claim_unless_named`].
     fn record(&self, node: &NodeRef, naming: Naming) {
         match naming {
             Naming::None => {}
@@ -662,13 +608,10 @@ impl TokenTree {
         }
     }
 
-    /// A repair's claim of a node it read as unnamed: insert the entry,
-    /// compare-exchange the node's hash from 0, and take the entry back only
-    /// when the exchange lost to a different hash. A request that named the
-    /// node with this same hash in between wrote this same entry (the request
-    /// path and a repair page hash a node's page-aligned path alike), so the
-    /// entry is the request's as much as the repair's and stays; removing it
-    /// would leave a named node that no lookup reaches until its eviction.
+    /// A repair's claim of a node it read as unnamed: insert the entry, compare-exchange the
+    /// node's hash from 0, and take the entry back only when the exchange lost to a different
+    /// hash. A request that named the node with this same hash in between wrote this same entry,
+    /// so it stays; removing it would leave a named node no lookup reaches until its eviction.
     fn claim_unless_named(&self, node: &NodeRef, path_hash: u64) {
         self.hashed.insert(path_hash, Arc::downgrade(node));
         if let Err(current) =
@@ -683,14 +626,12 @@ impl TokenTree {
         }
     }
 
-    /// Remember `node` as the end of the path hashed `path_hash`: the node
-    /// carries the hash and the map names the node. A node that already
-    /// carries it costs one load; a hash moving to another node (its earlier
-    /// node was detached and the tokens re-inserted) replaces the entry; a
-    /// node handed a second hash (two sequences that differ only inside
-    /// their last, unaligned page end at one node) keeps the newer one and
-    /// its earlier entry leaves the map, so a node is named once and the
-    /// map holds at most one entry per hashed node.
+    /// Remember `node` as the end of the path hashed `path_hash`: the node carries the hash and
+    /// the map names the node. A node that already carries it costs one load. A hash moving to
+    /// another node (its earlier node was detached and the tokens re-inserted) replaces the
+    /// entry. A node handed a second hash (sequences differing only inside their last, unaligned
+    /// page end at one node) keeps the newer; its earlier entry leaves the map, so the map holds
+    /// at most one entry per hashed node.
     fn record_hash(&self, node: &NodeRef, path_hash: Option<u64>) {
         let Some(path_hash) = path_hash else {
             return;
@@ -720,7 +661,6 @@ impl TokenTree {
 
     fn insert_tokens_hashed(&self, tokens: &[TokenId], tenant: &str, naming: Naming) {
         let page_size = self.page_size;
-        // Align to page boundary (truncate to nearest page)
         let aligned_len = align_to_page(tokens.len(), page_size);
         if aligned_len == 0 {
             // Sequence too short for cache benefit (matches SGLang behavior)
@@ -730,14 +670,12 @@ impl TokenTree {
 
         let tenant_id = intern_tenant(tenant);
 
-        // Ensure tenant exists at root
         ensure_tenant_row(&self.root.tenant_last_access_time, &tenant_id);
         ensure_tenant_row(&self.tenant_token_count, &tenant_id);
 
-        // Compute once: only track hit counts for LFU policy
+        // Only LFU tracks hit counts.
         let track_lfu = self.eviction_policy == EvictionPolicy::Lfu;
 
-        // Descend from the root inserting the whole sequence.
         let (tokens_added, ends_at) = Self::insert_from(
             Arc::clone(&self.root),
             tokens,
@@ -747,31 +685,25 @@ impl TokenTree {
             page_size,
         );
 
-        // Update tenant token count and tree-wide total
         self.add_tenant_tokens(tenant_id, tokens_added);
         if let Some(end) = ends_at {
             self.record(&end, naming);
         }
     }
 
-    /// Insert `remaining` for `tenant_id` starting the descent at `current`
-    /// (treated as the parent of the first edge), returning the number of new
-    /// tokens to add to the tenant's count and the node the sequence ends at
-    /// (none when nothing was inserted). Holds the exact node-split /
-    /// tenant-attach / counting logic of [`Self::insert_tokens`]; the caller
-    /// owns root bookkeeping and folding the returned count into
+    /// Insert `remaining` for `tenant_id`, starting the descent at `current` (the parent of the
+    /// first edge). Returns the new tokens to add to the tenant's count and the node the sequence
+    /// ends at (none when nothing was inserted). Holds the node-split / tenant-attach / counting
+    /// logic of [`Self::insert_tokens`]; the caller owns root bookkeeping and folds the count into
     /// `tenant_token_count`.
     ///
-    /// [`Self::match_and_insert_with`] reuses this to splice only the *unmatched
-    /// suffix* at the fall-off node (after re-attaching the tenant to the matched
-    /// ancestor nodes), so the already-matched prefix is never re-walked; except
-    /// when its replay finds an edge gone (an eviction detached a path node while
-    /// the caller chose the tenant): then it descends again from the root over the
-    /// whole aligned sequence, so that the suffix lands under live nodes. The
-    /// credit stays exact, since a node the replay already attached is a full
-    /// match here and adds nothing, though such a node is touched a second time
-    /// (under LFU its hit count rises twice for the one request), on that rare
-    /// path alone.
+    /// [`Self::match_and_insert_with`] splices only the unmatched suffix at the fall-off node
+    /// (after re-attaching the tenant to the matched ancestors), so the matched prefix is not
+    /// re-walked. If its replay finds an edge gone (an eviction detached a path node while the
+    /// caller chose the tenant), it descends again from the root over the whole aligned sequence,
+    /// so the suffix lands under live nodes. The credit stays exact: a node the replay already
+    /// attached is a full match here and adds nothing, though on that rare path such a node is
+    /// touched twice (under LFU its hit count rises twice for the one request).
     fn insert_from(
         mut current: NodeRef,
         mut remaining: &[TokenId],
@@ -785,8 +717,7 @@ impl TokenTree {
         // last node a full match descended into.
         let mut ends_at: Option<NodeRef> = None;
 
-        // Result type to carry state out of the match block
-        // This allows the entry guard to be dropped before we update current
+        // Carries state out of the match so the entry guard drops before `current` changes.
         enum InsertStep {
             Done(usize, Option<NodeRef>),
             Continue {
@@ -797,12 +728,10 @@ impl TokenTree {
         }
 
         while remaining.len() >= page_size {
-            // Use first PAGE_SIZE tokens as key for children lookup
             let page_key = page_key_of(remaining, page_size);
 
             let step = match current.children.entry(page_key) {
                 Entry::Vacant(entry) => {
-                    // No child with this page key - create new node
                     let new_node = Arc::new(Node::new(remaining.to_vec()));
                     new_node.set_parent(&current, page_key);
                     new_node.touch_tenant(&tenant_id, ts, track_lfu);
@@ -814,7 +743,6 @@ impl TokenTree {
                     let child_tokens = child.tokens.read();
                     let child_len = child_tokens.len();
 
-                    // The common prefix, in whole pages
                     let common_len = common_page_prefix(remaining, &child_tokens, page_size);
 
                     if common_len == 0 {
@@ -822,10 +750,8 @@ impl TokenTree {
                         drop(child_tokens);
                         InsertStep::Done(0, None)
                     } else if common_len == child_len {
-                        // Full match with child - continue traversal. Count
-                        // the tokens only on first attach (atomic via
-                        // touch_tenant), or repeat traffic inflates
-                        // `tenant_token_count`.
+                        // Full match: continue. Count the tokens only on first attach (atomic in
+                        // `touch_tenant`), or repeat traffic inflates `tenant_token_count`.
                         drop(child_tokens);
                         let newly_attached = child.touch_tenant(&tenant_id, ts, track_lfu);
                         InsertStep::Continue {
@@ -834,9 +760,9 @@ impl TokenTree {
                             counted: if newly_attached { common_len } else { 0 },
                         }
                     } else if common_len >= remaining.len() {
-                        // Input is prefix of child - split child at page boundary
-                        // Strategy: Create NEW intermediate node with prefix tokens,
-                        // keep original child as suffix (preserving its children/tenants)
+                        // Input is a prefix of the child: split it at a page boundary. A new
+                        // intermediate node takes the prefix tokens; the original child stays as
+                        // the suffix, keeping its children and tenants.
                         let common_len = align_to_page(remaining.len(), page_size);
                         let intermediate_node = Self::split_child(
                             &current,
@@ -860,9 +786,9 @@ impl TokenTree {
                         let new_tokens = if newly_attached { common_len } else { 0 };
                         InsertStep::Done(new_tokens, Some(intermediate_node))
                     } else {
-                        // Partial match - need to split and add new branch at page boundary
-                        // Strategy: Create NEW intermediate node with common prefix,
-                        // keep original child as one suffix, create new node for other suffix
+                        // Partial match: split at a page boundary and add a new branch. A new
+                        // intermediate node takes the common prefix; the original child stays as
+                        // one suffix and a new node holds the other.
                         let intermediate_node = Self::split_child(
                             &current,
                             &child,
@@ -893,7 +819,6 @@ impl TokenTree {
                         let newly_attached =
                             intermediate_node.touch_tenant(&tenant_id, ts, track_lfu);
 
-                        // Replace entry with intermediate node
                         entry.insert(intermediate_node);
 
                         let common_tokens = if newly_attached { common_len } else { 0 };
@@ -924,31 +849,25 @@ impl TokenTree {
             }
         }
 
-        // The caller folds this into `tenant_token_count` (once, after any
-        // matched-prefix re-attach in match_and_insert_with).
         (tokens_added, ends_at)
     }
 
-    /// Split `child`, the edge of `current` under `page_key`, at the page-aligned
-    /// `common_len`: the child keeps its suffix, a new intermediate node takes the
-    /// prefix, the child's tenants and metadata (it represents the same prefix)
-    /// and the child's place under `current`, and the child hangs under it.
-    /// `child_tokens` is the caller's read guard on the child, consumed here so
-    /// the prefix is copied before the write lock is taken.
+    /// Split `child`, the edge of `current` under `page_key`, at the page-aligned `common_len`: a
+    /// new intermediate node takes the prefix, the child's tenants and metadata (it represents the
+    /// same prefix) and the child's place under `current`; the child keeps its suffix and hangs
+    /// under it. `child_tokens` is the caller's read guard on the child, consumed here so the
+    /// prefix is copied before the write lock is taken.
     ///
-    /// The truncation, the tenant map's clone and the re-parent happen in one
-    /// `tokens` write section: lock-free walkers read the length and validate
-    /// the parent pointer under a `tokens` read guard, so they observe the
-    /// pre-split node or the post-split one — never a truncated text still
-    /// reachable through the stale edge (which would silently shift their depth
-    /// on self-similar content). Replayers likewise credit the live length under
-    /// the read guard, so the clone inherits exactly the tenants credited for
-    /// the pre-split span.
+    /// The truncation, the tenant map's clone and the re-parent happen in one `tokens` write
+    /// section: lock-free walkers read the length and validate the parent pointer under a `tokens`
+    /// read guard, so they see the pre-split node or the post-split one, never a truncated text
+    /// still reachable through the stale edge (which would silently shift their depth on
+    /// self-similar content). Replayers credit the live length under the read guard, so the clone
+    /// inherits exactly the tenants credited for the pre-split span.
     ///
-    /// Returns the intermediate unpublished: nothing reaches it until the caller
-    /// replaces `current`'s entry with it, after attaching its tenant (and, for
-    /// a diverging input, the new branch), so the attach's return is
-    /// authoritative.
+    /// Returns the intermediate unpublished: nothing reaches it until the caller replaces
+    /// `current`'s entry with it, after attaching its tenant (and, for a diverging input, the new
+    /// branch), so the attach's return is authoritative.
     fn split_child(
         current: &NodeRef,
         child: &NodeRef,
@@ -980,9 +899,8 @@ impl TokenTree {
             path_hash: AtomicU64::new(0),
         });
 
-        // Populate the fresh private intermediate node's child link before
-        // exposing it via `child.parent` so upward readers never see a
-        // half-linked split.
+        // Link the child under the still-private intermediate node before exposing it via
+        // `child.parent`, so upward readers never see a half-linked split.
         intermediate_node
             .children
             .insert(suffix_page_key, Arc::clone(child));
@@ -992,18 +910,14 @@ impl TokenTree {
         intermediate_node
     }
 
-    /// Find longest matching prefix with detailed counts.
-    ///
-    /// **Page-aligned**: Input is aligned to PAGE_SIZE boundary before lookup.
-    /// Sequences shorter than PAGE_SIZE return 0 matched tokens.
+    /// Find the longest matching prefix with detailed counts. The input is aligned down to a page
+    /// boundary before lookup; a sequence shorter than one page matches 0 tokens.
     pub fn match_prefix_with_counts(&self, tokens: &[TokenId]) -> PrefixMatchResult {
         let page_size = self.page_size;
         let input_token_count = tokens.len();
 
-        // Align to page boundary (truncate to nearest page)
         let aligned_len = align_to_page(tokens.len(), page_size);
         if aligned_len == 0 {
-            // Sequence too short for cache lookup (matches SGLang behavior)
             return PrefixMatchResult {
                 tenant: self
                     .root
@@ -1022,7 +936,7 @@ impl TokenTree {
         let mut remaining = tokens;
         let mut current = Arc::clone(&self.root);
 
-        // Compute once: only track hit counts for LFU policy
+        // Only LFU tracks hit counts.
         let track_lfu = self.eviction_policy == EvictionPolicy::Lfu;
 
         enum MatchStep {
@@ -1041,7 +955,6 @@ impl TokenTree {
         }
 
         while remaining.len() >= page_size {
-            // Use first PAGE_SIZE tokens as key for children lookup
             let page_key = page_key_of(remaining, page_size);
 
             let step = match current.children.get(&page_key) {
@@ -1063,7 +976,6 @@ impl TokenTree {
                         break 'probe MatchStep::Retry;
                     }
 
-                    // The matched prefix, in whole pages
                     let match_len = common_page_prefix(remaining, &child_tokens, page_size);
 
                     if match_len == 0 {
@@ -1071,13 +983,12 @@ impl TokenTree {
                     } else {
                         let tenant = child.get_any_tenant();
 
-                        // If node has no tenants (all evicted), stop matching here
-                        // This ensures we only route to workers that still have the prefix cached
+                        // No tenants (all evicted): stop here, so only workers that still have
+                        // the prefix cached match.
                         if tenant.is_none() {
                             MatchStep::Done
                         } else {
-                            // Update timestamp on match to keep LRU in sync with backend
-                            // SGLang does: child.last_access_time = access_time
+                            // Stamp on match to keep LRU in sync with the backend.
                             if let Some(ref t) = tenant {
                                 child.touch_tenant(t, next_timestamp(), track_lfu);
                             }
@@ -1091,7 +1002,6 @@ impl TokenTree {
                                     node: child,
                                 }
                             } else {
-                                // Full match - continue
                                 drop(child_tokens);
                                 MatchStep::Continue {
                                     next: child,
@@ -1147,27 +1057,25 @@ impl TokenTree {
 
     /// Combined match + insert for a known `tenant` in a single descent.
     ///
-    /// Thin wrapper over [`Self::match_and_insert_with`] for callers that already
-    /// know the tenant to insert for before matching (e.g. the imbalanced
-    /// min-load path, which routes by worker load, not cache affinity). Returns
-    /// the match result for any cache bookkeeping the caller needs.
+    /// Thin wrapper over [`Self::match_and_insert_with`] for callers that know the tenant before
+    /// matching (e.g. the imbalanced min-load path, which routes by worker load, not cache
+    /// affinity). Returns the match result.
     pub fn match_and_insert(&self, tokens: &[TokenId], tenant: &str) -> PrefixMatchResult {
         self.match_and_insert_with(tokens, move |_| Some(tenant))
     }
 
-    /// Match in a single descent, then insert for a tenant chosen from the match
-    /// result — still one top-to-bottom traversal of the prefix.
+    /// Match in a single descent, then insert for a tenant chosen from the match result, still one
+    /// top-to-bottom traversal of the prefix.
     ///
-    /// The inserting tenant is derived from the match outcome (route to the matched
-    /// worker on a hit, else the least-loaded worker), so it is not known until the
-    /// match completes. `select` is invoked once with the [`PrefixMatchResult`];
-    /// `Some(tenant)` inserts `tokens` for it, `None` skips the insert.
+    /// The inserting tenant is derived from the match outcome (route to the matched worker on a
+    /// hit, else the least-loaded worker), so it is not known until the match completes. `select`
+    /// is invoked once with the [`PrefixMatchResult`]; `Some(tenant)` inserts `tokens` for it,
+    /// `None` skips the insert.
     ///
-    /// Equivalent to match-then-[`Self::insert_tokens`] single-threaded. Under
-    /// concurrent node splits, `tenant_token_count` and routing stay exact (per-node
-    /// advances are frozen at match time); only per-node access timestamps are
-    /// approximate — a concurrently-split intermediate may miss a bump and evict
-    /// slightly early.
+    /// Equivalent to match-then-[`Self::insert_tokens`] single-threaded. Under concurrent node
+    /// splits, `tenant_token_count` and routing stay exact (per-node advances are frozen at match
+    /// time); only per-node access timestamps are approximate: a concurrently-split intermediate
+    /// may miss a bump and evict slightly early.
     #[inline]
     pub fn match_and_insert_with<'t, F>(&self, tokens: &[TokenId], select: F) -> PrefixMatchResult
     where
@@ -1181,10 +1089,9 @@ impl TokenTree {
         })
     }
 
-    /// [`Self::match_and_insert_with`], and, with `path_hash` given, the node
-    /// the inserted path ends at remembers it (see [`Self::insert_tokens_with_hash`]);
-    /// `None` is the plain fused walk, so one call site serves a caller that
-    /// hashes only while something will ask by hash.
+    /// [`Self::match_and_insert_with`], and, with `path_hash` given, the node the inserted path
+    /// ends at remembers it (see [`Self::insert_tokens_with_hash`]); `None` is the plain fused
+    /// walk, so one call site serves a caller that hashes only while something will ask by hash.
     #[inline]
     pub fn match_and_insert_with_hash<'t, F>(
         &self,
@@ -1201,10 +1108,9 @@ impl TokenTree {
         })
     }
 
-    /// The whole fused descent, behind one indirect call. It is deliberately
-    /// not generic over the closure: a generic walk is monomorphized into
-    /// every calling crate and compiled at that crate's optimization level,
-    /// whereas this body is compiled once, here, at this crate's.
+    /// The whole fused descent, behind one indirect call. Deliberately not generic over the
+    /// closure: a generic walk is monomorphized into every calling crate at that crate's
+    /// optimization level, whereas this body is compiled once, here.
     fn match_and_insert_dyn<'t>(
         &self,
         tokens: &[TokenId],
@@ -1216,10 +1122,9 @@ impl TokenTree {
 
         let aligned_len = align_to_page(tokens.len(), page_size);
         if aligned_len == 0 {
-            // Too short to cache: `insert_tokens` is a no-op regardless of the
-            // selected tenant, so just resolve + return the match result. We
-            // still invoke `select` so the caller's routing side effects (if
-            // any) run, matching a separate match-then-(skipped)-insert.
+            // Too short to cache: `insert_tokens` is a no-op whatever tenant is selected, so
+            // resolve and return the match result. `select` still runs, so the caller's routing
+            // side effects (if any) happen as with a separate match then skipped insert.
             let result = PrefixMatchResult {
                 tenant: self
                     .root
@@ -1235,25 +1140,20 @@ impl TokenTree {
         let tokens = &tokens[..aligned_len];
 
         let track_lfu = self.eviction_policy == EvictionPolicy::Lfu;
-        // One LRU stamp per request. Every node this request touches gets the
-        // same value, which orders it after every earlier request and before
-        // every later one, the only property eviction needs. That is one
-        // contended atomic per request instead of one per node on the match
-        // and another per node on the insert replay.
+        // One LRU stamp per request: every node it touches gets the same value, which orders it
+        // after every earlier request and before every later one, the only property eviction
+        // needs. That is one contended atomic per request, not one per node on match and replay.
         let ts = next_timestamp();
 
         // ---- Phase 1: MATCH descent (mirrors match_prefix_with_counts) ----
-        // Additionally record every traversed edge so insert can replay its
-        // per-node work without re-walking, and capture the fall-off node +
-        // remaining slice for the splice.
+        // Also records every traversed edge so the insert can replay its per-node work without
+        // re-walking, and captures the fall-off node and remaining slice for the splice.
         let mut matched_tokens = 0usize;
         let mut remaining = tokens;
-        // Every full-match node we descended through, in order, with the tenant
-        // the match stamped on it (`None` once the match is frozen) and the page
-        // key its edge was descended by, so the replay can confirm an edge still
-        // exists before it attaches a tenant under it. Each node is cloned once,
-        // into `path`; `current` indexes it (`None` = root). One list, so one
-        // allocation a request.
+        // Every full-match node descended through, in order, with the tenant the match stamped on
+        // it (`None` once the match is frozen) and the page key its edge was descended by, so the
+        // replay can confirm an edge still exists before attaching a tenant under it. Each node is
+        // cloned once, into `path`; `current` indexes it (`None` = root). One list, one allocation.
         struct Step {
             node: NodeRef,
             stamped: Option<TenantId>,
@@ -1389,8 +1289,7 @@ impl TokenTree {
             // No insert (router selected no worker).
             return result;
         };
-        // Intern through the shared pool so the stored Arc dedups with every
-        // other call (matches insert_tokens' interning).
+        // Intern through the shared pool so the stored Arc dedups with every other call.
         let tenant_id = intern_tenant(tenant);
 
         // ---- Phase 2: INSERT replay for `tenant_id` (no second walk) ----
@@ -1400,34 +1299,27 @@ impl TokenTree {
 
         let mut tokens_added = 0usize;
 
-        // Replay insert's per-node work on every edge the match descended:
-        // `insert_tokens` touches the inserting tenant on each full-match node
-        // and counts its tokens.
+        // Replay insert's per-node work on every edge the match descended: `insert_tokens` touches
+        // the inserting tenant on each full-match node and counts its tokens.
         //
-        // Nothing held the path while `select` ran. An eviction that emptied
-        // a path node meanwhile has detached it from its parent, and a tenant
-        // attached to a detached node is credited tokens no eviction can find
-        // again. So each attach below is made under the parent's child entry
-        // (its shard read guard), after confirming the entry still names the
-        // node: the detach takes the same shard's write lock and removes the
-        // node only while it is still empty (see
-        // `cleanup_empty_ancestors_with_parent`), so the two serialize. A
-        // detach that came first shows here as a lost edge; an attach that
-        // came first leaves a node the detach keeps.
+        // Nothing held the path while `select` ran. An eviction that emptied a path node meanwhile
+        // has detached it from its parent, and a tenant attached to a detached node is credited
+        // tokens no eviction can find again. So each attach is made under the parent's child entry
+        // (its shard read guard), after confirming the entry still names the node: the detach takes
+        // the same shard's write lock and removes the node only while it is still empty (see
+        // `cleanup_empty_ancestors_with_parent`), so the two serialize. A detach that came first
+        // shows here as a lost edge; an attach that came first leaves a node the detach keeps.
         let mut lost_edge = false;
         for (i, step) in path.iter().enumerate() {
             let (node, matched) = (&step.node, &step.stamped);
-            // The match stamped this very tenant on this node a moment ago (the
-            // common hit: the request routes to the worker it matched). While
-            // it is still attached there is nothing to re-stamp or credit: the
-            // stamp already is this request's `ts` and `touch_any_tenant` did
-            // the `last_tenant` refresh, so only the LFU hit that the replay's
-            // `touch_tenant` would have counted is still owed. A read-locked
-            // lookup confirms the attachment; if an eviction took the tenant
-            // off this node in between, fall through so the replay re-attaches
-            // and credits it exactly as the two-pass version did. An eviction
-            // that lands after this check is indistinguishable from one that
-            // lands right after the request returns.
+            // The match stamped this very tenant on this node a moment ago (the common hit: the
+            // request routes to the worker it matched). While it is still attached there is
+            // nothing to re-stamp or credit: the stamp is this request's `ts` and
+            // `touch_any_tenant` refreshed `last_tenant`, so only the LFU hit the replay's
+            // `touch_tenant` would count is owed. A read-locked lookup confirms the attachment; if
+            // an eviction took the tenant off this node in between, fall through so the replay
+            // re-attaches and credits it. An eviction landing after this check is
+            // indistinguishable from one right after the request returns.
             if matched.as_ref().is_some_and(|t| Arc::ptr_eq(t, &tenant_id))
                 && node
                     .tenant_last_access_time
@@ -1451,12 +1343,11 @@ impl TokenTree {
                 lost_edge = true;
                 break;
             }
-            // Credit the live length under the `tokens` read guard: a
-            // concurrent split truncates the node and clones its tenant map in
-            // one `tokens` write section, so this ordering decides both what
-            // the tenant now owns and whether the clone inherits it. The
-            // match-time length would over-credit a node truncated since.
-            // Count only newly-attached edges (atomic via touch_tenant).
+            // Credit the live length under the `tokens` read guard: a concurrent split truncates
+            // the node and clones its tenant map in one `tokens` write section, so this ordering
+            // decides what the tenant owns and whether the clone inherits it. The match-time
+            // length would over-credit a node truncated since. Count only newly-attached edges
+            // (atomic in `touch_tenant`).
             let node_tokens = node.tokens.read();
             if node.touch_tenant(&tenant_id, ts, track_lfu) {
                 tokens_added += node_tokens.len();
@@ -1466,12 +1357,10 @@ impl TokenTree {
         }
 
         if lost_edge {
-            // A path node left the tree between the match and the replay. The
-            // nodes credited above are attached and live; descend again from
-            // the root for the whole aligned sequence. `insert_from` credits
-            // only the edges it newly attaches, so nothing is counted twice,
-            // and it splices the suffix under live nodes, so the prompt is
-            // cached. One extra descent, in the rare case.
+            // A path node left the tree between the match and the replay. The nodes credited above
+            // are attached and live; descend again from the root for the whole aligned sequence.
+            // `insert_from` credits only the edges it newly attaches, so nothing is counted twice,
+            // and it splices the suffix under live nodes. One extra descent, in the rare case.
             let (added, ends_at) = Self::insert_from(
                 Arc::clone(&self.root),
                 tokens,
@@ -1485,14 +1374,11 @@ impl TokenTree {
                 self.record_hash(&end, path_hash);
             }
         } else if remaining.len() >= page_size {
-            // Splice only the unmatched suffix at the fall-off node
-            // (`current`), reusing insert_tokens' exact descent loop. It
-            // re-probes `current`'s children for `remaining` (a single
-            // child-map op, not a re-walk of the matched prefix) and handles
-            // the vacant / split / — and, under a concurrent split race,
-            // full-match-continue — cases identically to a standalone
-            // `insert_tokens`. The matched prefix above `current` was already
-            // re-attached by the loop above and is never re-walked.
+            // Splice only the unmatched suffix at the fall-off node (`current`), reusing
+            // `insert_from`'s descent loop. It re-probes `current`'s children for `remaining` (one
+            // child-map op, not a re-walk of the matched prefix) and handles the vacant, split and
+            // (under a concurrent split race) full-match-continue cases as a standalone
+            // `insert_tokens` does. The matched prefix above `current` is already re-attached.
             let fall_off = match current {
                 Some(i) => Arc::clone(&path[i].node),
                 None => Arc::clone(&self.root),
@@ -1539,47 +1425,43 @@ impl TokenTree {
             .collect()
     }
 
-    /// Compute eviction priority for a node based on the configured policy.
-    /// Returns (primary_key, tiebreaker) where lower values are evicted first.
+    /// Eviction priority of a node under the configured policy: (primary_key, tiebreaker), lower
+    /// values evicted first.
     ///
-    /// Uses wrapping arithmetic for u64→i64 conversion. This preserves relative ordering
-    /// for values within i64::MAX of each other, which is sufficient since our timestamps
-    /// are monotonic counters starting from 0.
+    /// Wrapping u64→i64 casts preserve relative ordering for values within i64::MAX of each other,
+    /// enough since timestamps are monotonic counters starting from 0.
     fn compute_eviction_priority(&self, node: &Node, last_access_time: u64) -> (i64, u64) {
         match self.eviction_policy {
             EvictionPolicy::Lru => {
-                // Lower last_access_time = older = evict first
-                // Wrapping cast preserves ordering for nearby values
+                // Oldest first; the wrapping cast keeps order for nearby values
                 (last_access_time as i64, 0)
             }
             EvictionPolicy::Lfu => {
-                // Lower hit_count = less used = evict first, tiebreak by last_access_time
                 let hit_count = node.hit_count.load(Ordering::Relaxed);
                 (hit_count as i64, last_access_time)
             }
             EvictionPolicy::Fifo => {
-                // Lower creation_time = older = evict first
+                // Oldest creation first
                 (node.creation_time as i64, 0)
             }
             EvictionPolicy::Mru => {
-                // Higher last_access_time = newer = evict first (negate for min-heap)
-                // wrapping_neg handles i64::MIN correctly (wraps to itself)
+                // Negated so the newest pops first from the min-heap; `wrapping_neg` handles
+                // i64::MIN.
                 ((last_access_time as i64).wrapping_neg(), 0)
             }
             EvictionPolicy::Filo => {
-                // Higher creation_time = newer = evict first (negate for min-heap)
+                // Newest creation first (negated for the min-heap)
                 ((node.creation_time as i64).wrapping_neg(), 0)
             }
             EvictionPolicy::Priority => {
-                // Lower priority = less important = evict first, tiebreak by last_access_time
                 let priority = node.priority.load(Ordering::Relaxed);
                 (priority as i64, last_access_time)
             }
         }
     }
 
-    /// Evict entries for a tenant to reduce to max_tokens.
-    /// Uses leaf-first eviction with the configured policy (matching SGLang's behavior).
+    /// Evict entries for a tenant down to `max_tokens`, leaf-first in the configured policy's
+    /// order (as SGLang does).
     pub fn evict_tenant(&self, tenant: &TenantId, max_tokens: usize) {
         use std::{cmp::Reverse, collections::BinaryHeap};
 
@@ -1602,9 +1484,8 @@ impl TokenTree {
         // Min-heap by eviction priority (policy-dependent)
         let mut heap: BinaryHeap<Reverse<((i64, u64), usize)>> = BinaryHeap::new();
 
-        // Pre-allocate for initial leaves. Additional capacity for leaf promotions
-        // (when a parent becomes a leaf after child eviction) will be handled by
-        // Vec's amortized growth strategy.
+        // Capacity for the initial leaves; promotions (a parent that becomes a leaf after child
+        // eviction) grow the Vec.
         let mut leaf_data: Vec<NodeRef> = Vec::with_capacity(leaves.len());
 
         for (node, ts) in leaves.drain(..) {
@@ -1652,11 +1533,10 @@ impl TokenTree {
         tenant_id: &TenantId,
         result: &mut Vec<(NodeRef, u64)>,
     ) {
-        // A stack, not recursion, as in `collect_tenant_nodes_pruned`. A node
-        // leaves it ahead of its children, and its children last first, so the
-        // run this walk adds, reversed at the end, is the order of a walk of
-        // the children first in map order: the heap of an eviction breaks ties
-        // by that order.
+        // A stack, not recursion, as in `collect_tenant_nodes_pruned`. A node leaves it ahead
+        // of its children, and its children last first, so the run this walk adds, reversed at
+        // the end, is the order of a walk of the children first in map order: the heap of an
+        // eviction breaks ties by that order.
         let start = result.len();
         let mut stack = vec![Arc::clone(node)];
         while let Some(node) = stack.pop() {
@@ -1715,12 +1595,11 @@ impl TokenTree {
         node: &NodeRef,
         tenant_id: &TenantId,
     ) -> (usize, Option<(NodeRef, u64)>) {
-        // The ownership leaves and the length is read under one `tokens` read
-        // guard, as a replay credits it: a concurrent split truncates the node
-        // and clones its tenant map in one `tokens` write section, so it hands
-        // the tenant's prefix to the new node with its count, or it runs behind
-        // both steps. Read apart, a split between the two debited the truncated
-        // length alone: the prefix stayed counted with no node behind it.
+        // The ownership leaves and the length is read under one `tokens` read guard, as a replay
+        // credits it: a concurrent split truncates the node and clones its tenant map in one
+        // `tokens` write section, so it hands the tenant's prefix to the new node with its count,
+        // or it runs behind both steps. Read apart, a split between the two would debit only the
+        // truncated length, leaving the prefix counted with no node behind it.
         let tokens = node.tokens.read();
         if node
             .tenant_last_access_time
@@ -1772,17 +1651,16 @@ impl TokenTree {
             };
             drop(page_key_guard);
 
-            // Detach only if the parent still holds this exact node under the key,
-            // and only while the node is still empty. The children map is concurrent
-            // and this walk runs during eviction, so a store can install a different
-            // node under the same page key after the emptiness check above, and the
-            // fused walk's insert replay can attach a tenant to this very node under
-            // this entry's shard read guard (it confirms the edge first, see
-            // `match_and_insert_dyn`). Removing the key unconditionally would drop
-            // that live replacement, or a node whose tenant was just credited for
-            // it, with every descendant it owns: the index silently shrinks or the
-            // credit leaks. `remove_if` evaluates the predicate under the shard
-            // lock, so the checks and the removal cannot be split.
+            // Detach only if the parent still holds this exact node under the key, and only
+            // while the node is still empty. The children map is concurrent and this walk runs
+            // during eviction, so a store can install a different node under the same page key
+            // after the emptiness check above, and the fused walk's insert replay can attach a
+            // tenant to this very node under this entry's shard read guard (it confirms the edge
+            // first, see `match_and_insert_dyn`). Removing the key unconditionally would drop
+            // that live replacement, or a node whose tenant was just credited, with every
+            // descendant it owns: the index silently shrinks or the credit leaks. `remove_if`
+            // evaluates the predicate under the shard lock, so the checks and the removal cannot
+            // be split.
             let detached = parent
                 .children
                 .remove_if(&page_key, |_, child| {
@@ -1806,7 +1684,6 @@ impl TokenTree {
         parent_leaf_info
     }
 
-    /// Get the token count for a specific tenant.
     pub fn tenant_token_size(&self, tenant: &TenantId) -> usize {
         // Use borrowed lookup to avoid Arc hash overhead
         self.tenant_token_count
@@ -1865,25 +1742,20 @@ impl TokenTree {
         self.clear_epoch.fetch_add(1, Ordering::Release);
     }
 
-    /// Remove a tenant from every node (including the root), detach nodes
-    /// the removal emptied, and drop the tenant's token-count entry once it
-    /// reads zero. Size-based eviction never fires for a tenant whose count
-    /// no longer grows, so removed workers must be purged eagerly.
+    /// Remove a tenant from every node (including the root), detach nodes the removal emptied, and
+    /// drop the tenant's token-count entry once it reads zero. Size-based eviction never fires for
+    /// a tenant whose count no longer grows, so removed workers must be purged eagerly.
     ///
-    /// Inserts for the tenant may run beside the purge, so its count is
-    /// debited by what each removal took out, as eviction debits, and is
-    /// never dropped whole. An insert counts behind the nodes it attached,
-    /// and a split hands the tenant's prefix to a new node: a count dropped
-    /// whole left such a node standing uncounted, so the total read short
-    /// by it and the tenant's next purge returned at a count of zero. A
-    /// node a split makes between a walk and its child's removal names the
-    /// tenant, counted, behind that walk: while the count reads above zero
-    /// the purge walks the whole tree again, `PURGE_PASSES` passes at most,
-    /// until a walk finds no node. What the last walk leaves stays
-    /// the tenant's, counted, until its next purge. What can still drift is
-    /// a count with no node behind it: a node attached ahead of the walk
-    /// whose insert counts behind the debit. Such a count stays with the
-    /// tenant's entry.
+    /// Inserts for the tenant may run beside the purge, so its count is debited by what each
+    /// removal took out, as eviction debits, and is never dropped whole. An insert counts behind
+    /// the nodes it attached, and a split hands the tenant's prefix to a new node: a count dropped
+    /// whole would leave such a node standing uncounted, so the total would read short by it and
+    /// the tenant's next purge would return at a count of zero. A node a split makes between a
+    /// walk and its child's removal names the tenant, counted, behind that walk: while the count
+    /// reads above zero the purge walks the whole tree again, `PURGE_PASSES` passes at most, until
+    /// a walk finds no node. What the last walk leaves stays the tenant's, counted, until its next
+    /// purge. What can still drift is a count with no node behind it: a node attached ahead of the
+    /// walk whose insert counts behind the debit. Such a count stays with the tenant's entry.
     pub fn remove_tenant_all(&self, tenant_id: &TenantId) {
         let expected_tokens = self.tenant_token_size(tenant_id);
         self.root.tenant_last_access_time.remove(tenant_id.as_ref());
@@ -1895,10 +1767,9 @@ impl TokenTree {
         let mut nodes: Vec<NodeRef> = Vec::new();
         Self::collect_tenant_nodes_pruned(&self.root, tenant_id, &mut nodes);
 
-        // Inserts and leaf-first eviction keep tenant ownership prefix-closed,
-        // so the pruned walk normally sees exactly the maintained token count.
-        // Fall back to a complete walk if imported or concurrently-mutated
-        // state violates that invariant.
+        // Inserts and leaf-first eviction keep tenant ownership prefix-closed, so the pruned walk
+        // normally sees exactly the maintained token count. Fall back to a complete walk if
+        // imported or concurrently-mutated state violates that invariant.
         let collected_tokens: usize = nodes.iter().map(|node| node.tokens.read().len()).sum();
         if collected_tokens != expected_tokens {
             nodes.clear();
@@ -1911,10 +1782,9 @@ impl TokenTree {
                 removed += self.remove_tenant_and_cleanup(node, tenant_id).0;
             }
             self.sub_tenant_tokens(tenant_id, removed);
-            // Another tenant's insert that split a node between the walk and
-            // that node's removal left the tenant's prefix on a node the walk
-            // never saw, under ancestors this pass cleared: the count still
-            // holds it, and only the complete walk reaches it.
+            // Another tenant's insert that split a node between the walk and that node's removal
+            // left the tenant's prefix on a node the walk never saw, under ancestors this pass
+            // cleared: the count still holds it, and only the complete walk reaches it.
             if passes == Self::PURGE_PASSES || self.tenant_token_size(tenant_id) == 0 {
                 break;
             }
@@ -1940,9 +1810,8 @@ impl TokenTree {
             .remove_if(tenant_id.as_ref(), |_, count| *count == 0);
     }
 
-    /// Fast tenant walk for the common prefix-closed ownership shape. If a
-    /// child does not contain the tenant, none of its descendants can contain
-    /// it either, so the entire unrelated subtree can be skipped.
+    /// Fast tenant walk for the common prefix-closed ownership shape: a child that lacks the
+    /// tenant has no descendant that has it, so the unrelated subtree is skipped.
     fn collect_tenant_nodes_pruned(
         node: &NodeRef,
         tenant_id: &TenantId,
@@ -1990,13 +1859,12 @@ impl TokenTree {
         }
     }
 
-    /// Evict cache entries until the tree-wide token total is at or under
-    /// `max_size`. Matches the StringTree API.
+    /// Evict cache entries until the tree-wide token total is at or under `max_size`. Matches the
+    /// StringTree API.
     ///
-    /// The budget is shared across all tenants of this tree: eviction triggers
-    /// on the tree-wide total (no single tenant has to exceed anything) and
-    /// removes leaves in policy order across tenants — least recently used
-    /// first under LRU — using the same leaf-first machinery as
+    /// The budget is shared across all tenants: eviction triggers on the tree-wide total (no
+    /// single tenant has to exceed anything) and removes leaves in policy order across tenants
+    /// (least recently used first under LRU), using the same leaf-first machinery as
     /// [`Self::evict_tenant`].
     pub fn evict_tenant_by_size(&self, max_size: usize) {
         use std::{cmp::Reverse, collections::BinaryHeap};
@@ -2128,35 +1996,29 @@ impl TokenTree {
         result[start..].reverse();
     }
 
-    /// Lazily walk the tree in pre-order, yielding each node's
-    /// `(prefix_tokens, [(tenant, epoch)])` pair without
-    /// materializing the full tree as a single buffer.
-    /// Empty-tenant nodes are skipped (they're routing
-    /// intermediates, not real entries). Children are visited in
-    /// lexicographic page-key order so callers paging the
-    /// iterator can resume by re-running and skipping the first
-    /// N items if the tree is unchanged.
+    /// Lazily walk the tree in pre-order, yielding each node's `(prefix_tokens, [(tenant, epoch)])`
+    /// pair without materializing the full tree as a single buffer. Empty-tenant nodes are
+    /// skipped (routing intermediates, not real entries). Children are visited in lexicographic
+    /// page-key order, so a caller paging the iterator can resume by re-running and skipping the
+    /// first N items if the tree is unchanged.
     ///
-    /// The walk is not atomic — concurrent `insert_tokens` may
-    /// split or replace nodes mid-walk; the iterator may then
-    /// reflect a mix of pre- and post-split state. Acceptable
-    /// for mesh sync (eventual consistency).
+    /// The walk is not atomic: a concurrent `insert_tokens` may split or replace nodes mid-walk,
+    /// so the iterator may reflect a mix of pre- and post-split state. Acceptable for mesh sync
+    /// (eventual consistency).
     pub fn iter_entries(&self) -> EntriesIter {
         EntriesIter::new(self)
     }
 }
 
-/// Reconstruct and verify the root-to-`node` token sequence by walking parent
-/// pointers upward and confirming `parent.children` still points to each node
-/// via `Arc::ptr_eq`.
+/// Reconstruct and verify the root-to-`node` token sequence by walking parent pointers upward and
+/// confirming `parent.children` still points to each node via `Arc::ptr_eq`.
 ///
-/// Every token split holds `parent.children.entry(page_key)` across
-/// `split_child` (updating `child.parent`/`page_key` inside `tokens.write()`
-/// before releasing the slot) and strictly shortens an ancestor edge by at
-/// least one page. Thus an unchanged `(parent, page_key)` link after a missed
-/// probe confirms detachment/replacement and returns `None` immediately, while
-/// retries only re-check the affected hop on real splits (bounded by the finite
-/// page count of the path).
+/// Every token split holds `parent.children.entry(page_key)` across `split_child` (updating
+/// `child.parent`/`page_key` inside `tokens.write()` before releasing the slot) and strictly
+/// shortens an ancestor edge by at least one page. Thus an unchanged `(parent, page_key)` link
+/// after a missed probe confirms detachment/replacement and returns `None` immediately, while
+/// retries only re-check the affected hop on real splits (bounded by the finite page count of the
+/// path).
 fn path_from_root(root: &NodeRef, node: &NodeRef) -> Option<Vec<TokenId>> {
     let mut edges: Vec<Vec<TokenId>> = Vec::new();
     let mut current = Arc::clone(node);
@@ -2203,20 +2065,18 @@ fn path_from_root(root: &NodeRef, node: &NodeRef) -> Option<Vec<TokenId>> {
     Some(path)
 }
 
-/// Iterator yielded by [`TokenTree::iter_entries`]. Owns
-/// `Arc<Node>` clones for the path it's currently inside so it
-/// survives across awaits or temporary releases of `&TokenTree`.
+/// Iterator yielded by [`TokenTree::iter_entries`]. Owns `Arc<Node>` clones for the path it is
+/// currently inside, so it survives across awaits or temporary releases of `&TokenTree`.
 pub struct EntriesIter {
     /// Root retained while the walk is active; released once exhausted or cleared.
     root: Option<NodeRef>,
     /// Shared clear counter captured at iterator creation.
     clear_epoch: Arc<AtomicU64>,
     expected_clear_epoch: u64,
-    /// DFS frame stack. The top frame's `remaining_children` is
-    /// the queue of children we still have to visit at the
-    /// current depth.
+    /// DFS frame stack; the top frame's `remaining_children` queues the children still to visit at
+    /// the current depth.
     stack: Vec<EntryFrame>,
-    /// Single mutable accumulated path-from-root tokens across the traversal.
+    /// The path-from-root tokens, accumulated across the traversal.
     path: Vec<TokenId>,
     /// Pre-staged emission (the root entry when non-empty).
     pending: Option<EntryItem>,
