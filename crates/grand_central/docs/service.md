@@ -602,6 +602,9 @@ The `client` feature turns on `follower` and `controller` together.
 - The service tells the sizes in `Welcome.hashing`, and again within a tenth of the grace period of a size it learns, corrects or drops.
   A gateway of an earlier release reads neither, and hashes by `view.block_size` or by 16 tokens.
 
+- A request that waits on a ticket keeps the block size of its first ask.
+  The service counted its cached blocks by that size, so the ask at its turn states it again.
+
 - When `view.block_size` is set explicitly, the service's leader warns once per model whose block size of record differs, naming both sizes.
   It warns again when either size moves, and not when `view.block_size` is unset or the spec reads no block.
 

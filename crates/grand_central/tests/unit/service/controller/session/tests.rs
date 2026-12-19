@@ -1795,3 +1795,38 @@ async fn a_block_size_that_moves_behind_a_welcome_is_told_at_the_sweeps_next_pas
     bed.step("", 1);
     assert_eq!(unread.frame().await, not_leader(2, 1, ""));
 }
+
+/// A model whose last events subscription ends with no block size of record moved no size: the
+/// pass behind it wakes no session, and the session's next frame bears its next number.
+#[tokio::test]
+async fn a_model_that_leaves_with_no_block_size_of_record_tells_no_gateway() {
+    use crate::worker_host::tests::block_size_of_record;
+
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let tables = bed
+        .shared
+        .objects
+        .kv_tables()
+        .expect("the bed's objects keep KV tables");
+    let mut session = open(bed.addr).await;
+    session.send(reading(GATEWAY)).await;
+    let welcome = session.frame().await;
+    assert!(
+        matches!(&welcome.frame, Some(controller_frame::Frame::Welcome(_))),
+        "{welcome:?}"
+    );
+    let resized = bed.shared.gateways.resized();
+
+    block_size_of_record(&tables, "model-a", None);
+    bed.shared.gateways.sweep(Instant::now());
+    let woken = resized.has_changed().expect("the sweep stands");
+    assert!(
+        !woken,
+        "a model that had no size of record left: no size moved"
+    );
+
+    assert!(bed.elector.release().expect("the release"));
+    bed.step("", 1);
+    assert_eq!(session.frame().await, not_leader(2, 1, ""));
+}

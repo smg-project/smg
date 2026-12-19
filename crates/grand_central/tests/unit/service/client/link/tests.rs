@@ -1695,3 +1695,56 @@ async fn a_hashing_push_takes_the_place_of_the_block_sizes_its_welcome_told() {
     assert_eq!(told("kept"), None);
     assert!(link.stands());
 }
+
+/// The reader makes a push's sizes ahead of the link's lock, which every ask and the reader of
+/// every answer take. The lock keeps the frame's count, so that count moves when the list is
+/// made already, and the sizes follow at once. A reader that made the list under the lock would
+/// hold it, the new count kept and the old sizes told, for the whole of the making.
+#[tokio::test]
+async fn a_hashing_push_is_made_ahead_of_the_links_lock() {
+    let sized = |block_size| {
+        let of = |at: u32| ModelHashing {
+            model: format!("model-{at}"),
+            block_size,
+            ..ModelHashing::default()
+        };
+        (0..100_000).map(of).collect::<Vec<_>>()
+    };
+    let peer = Peer::hashing(1, sized(1));
+    let link = peer.link.clone();
+    let first = link.shared.state().session;
+    let counts = link.gateways();
+    // The looks taken while a frame was read, and how many of them found its count kept and
+    // its sizes not yet told.
+    let read = |count: u32| {
+        let frame = ControllerFrame {
+            term: WELCOME_TERM,
+            gateways: Some(count),
+            frame: Some(controller_frame::Frame::Hashing(HashingPush {
+                models: sized(count),
+            })),
+            ..ControllerFrame::default()
+        };
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| link.shared.read_session(first, frame));
+            let (mut looks, mut between) = (0_u64, 0_u64);
+            while !reader.is_finished() {
+                let kept = *counts.borrow() == count;
+                let told = link.hashing_block_size("model-0") == Some(count);
+                looks += 1;
+                between += u64::from(kept && !told);
+            }
+            (looks, between)
+        })
+    };
+    // The looks count the freeing of the list before and of the frame too, which follow the
+    // lock: a making under it holds a fifth of them and more, one ahead of it a handful. A
+    // reader that loses its processor between the two writes is read again.
+    let reads: Vec<_> = (2..5).map(read).collect();
+    let ahead = |&(looks, between): &(u64, u64)| between * 100 < looks;
+    assert!(
+        reads.iter().any(ahead),
+        "the lock was held while the list was made: (looks, with the lock held) {reads:?}"
+    );
+    assert_eq!(link.hashing_block_size("model-99999"), Some(4));
+}

@@ -513,6 +513,7 @@ impl Shared {
         controller: impl Stream<Item = Result<ControllerFrame, Status>> + Send + 'static,
         decisions: impl Stream<Item = Result<DecideAnswer, Status>> + Send + 'static,
     ) -> Option<[JoinHandle<()>; 2]> {
+        let told = hashing_of(&welcome.hashing);
         let (stopped, line, welcome, old_hashing) = {
             let mut state = self.state.lock();
             if state.session != session {
@@ -539,7 +540,7 @@ impl Shared {
                 state.floor = term;
                 open.credit = welcome.decide_window;
             }
-            let old_hashing = self.hashing.set(hashing_of(&welcome.hashing));
+            let old_hashing = self.hashing.set(told);
             let welcome = Arc::new(welcome);
             state.unpaged = false;
             state.welcome = Arc::clone(&welcome);
@@ -1137,6 +1138,11 @@ impl Shared {
     }
 
     pub(super) fn read_session(&self, session: u64, frame: ControllerFrame) {
+        // A push's sizes are made ahead of the lock, which every ask and answer takes.
+        let told = match &frame.frame {
+            Some(controller_frame::Frame::Hashing(push)) => hashing_of(&push.models),
+            _ => None,
+        };
         let mut state = self.state.lock();
         // A frame its reader held across its session's end.
         if state.session != session {
@@ -1162,10 +1168,9 @@ impl Shared {
                 drop(state);
                 drop(before);
             }
-            // The sizes take the place of the ones the welcome or an earlier such frame told,
-            // whole. The map they replace is freed outside the lock.
-            Some(controller_frame::Frame::Hashing(push)) => {
-                let before = self.hashing.set(hashing_of(&push.models));
+            // They replace the sizes told before, whole; that map is freed outside the lock.
+            Some(controller_frame::Frame::Hashing(_)) => {
+                let before = self.hashing.set(told);
                 drop(state);
                 drop(before);
             }

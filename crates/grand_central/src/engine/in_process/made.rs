@@ -631,13 +631,14 @@ impl<'r, 'a> Made<'r, 'a> {
     fn block_size_for(&self, spec: &AppliedSpec, model: &str) -> Option<u32> {
         #[cfg(feature = "follower")]
         if let Some(link) = self.asking {
-            if let Some(explicit) = spec.view_block_size() {
-                return Some(explicit);
-            }
-            if let Some(size) = link.hashing_block_size(model) {
-                return Some(size);
-            }
-            return self.engine.affinity.local_block_size(model);
+            // A ticket's held blocks were counted, of token ids alone, in the size of the frame
+            // that took it: the frame that hands it back states that size, whatever is told since.
+            let tokens = self.request.prompt.tokens.is_some();
+            let ticket = self.request.ticket.filter(|_| tokens);
+            let size = ticket.and_then(|ticket| self.engine.asked_hashed(ticket.id));
+            let size = size.or_else(|| spec.view_block_size());
+            let size = size.or_else(|| link.hashing_block_size(model));
+            return size.or_else(|| self.engine.affinity.local_block_size(model));
         }
         self.engine.affinity.block_size_under(spec, model)
     }

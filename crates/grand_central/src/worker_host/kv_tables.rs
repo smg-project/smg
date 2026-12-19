@@ -779,8 +779,9 @@ impl KvTables {
 
     /// Drop the size of record so a returning model can set it anew.
     pub(super) fn forget_block_size(&self, model: &str) {
-        self.table.lock().block_sizes.remove(model);
-        self.block_sizes_epoch.fetch_add(1, Ordering::Release);
+        if self.table.lock().block_sizes.remove(model).is_some() {
+            self.block_sizes_epoch.fetch_add(1, Ordering::Release);
+        }
     }
 
     fn note(&self, reason: ResyncReason) {
