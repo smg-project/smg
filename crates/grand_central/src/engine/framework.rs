@@ -2691,18 +2691,10 @@ impl Buffers {
         H: Deref<Target = dyn Filter>,
     {
         let filter: &dyn Filter = &**soft;
-        if (filter as &dyn Any).is::<NotTried>() {
-            if self.kept.len() > NOT_TRIED_INDEX_MIN_KEPT {
-                self.exclusions.retain_not_tried(
-                    facts.tried,
-                    cx.excluded,
-                    candidates,
-                    &mut self.kept,
-                );
-                return;
-            }
+        if (filter as &dyn Any).is::<NotTried>() && self.kept.len() > NOT_TRIED_INDEX_MIN_KEPT {
             self.exclusions
-                .reserve(facts.tried.len(), cx.excluded.len());
+                .retain_not_tried(facts.tried, cx.excluded, candidates, &mut self.kept);
+            return;
         }
         self.retain_by(filter, facts, candidates, cx);
     }
@@ -3804,6 +3796,7 @@ fn filter(
     // Reserve every buffer up front: an intact pass skips `before_soft`
     // copies, and fewer survivors later may batch more `stage` columns.
     buf.reserve(candidates.len());
+    buf.reserve_exclusions(set.fold, facts.tried, cx.excluded);
     // Once, ahead of the three ways the set opens ([`Buffers::keep_none`]).
     buf.keep_none();
     let mut intact = false;

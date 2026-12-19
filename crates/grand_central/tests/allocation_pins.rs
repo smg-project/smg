@@ -866,6 +866,64 @@ fn a_staged_not_tried_pass_allocates_nothing_when_rows_cross_index_threshold() {
 }
 
 #[test]
+fn a_staged_not_tried_pass_allocates_nothing_after_an_emptied_hard_filter() {
+    #[derive(Debug)]
+    struct NarrowOnFirst;
+
+    impl Filter for NarrowOnFirst {
+        fn name(&self) -> &'static str {
+            "narrow-on-first"
+        }
+
+        fn soft(&self) -> bool {
+            true
+        }
+
+        fn keep(&self, facts: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+            facts.seed != 1 || c.position < 8
+        }
+    }
+
+    let mut stages = StageRegistry::builtin();
+    stages
+        .filter("narrow-on-first", || Box::new(NarrowOnFirst))
+        .expect("a free filter name");
+    let profile = serde_yaml::from_str(
+        "filter: [healthy, narrow-on-first, not-tried]\nscore: [least-load]\npick: best",
+    )
+    .expect("staged profile");
+    let engine = PolicySpec::new([("p".to_string(), profile)].into())
+        .validate_in(&stages, &[])
+        .expect("staged profile validates");
+
+    let mut view = fleet(16);
+    for row in &mut view {
+        row.health.healthy = false;
+    }
+    let ids: Vec<WorkerId> = view.iter().map(|c| c.id).collect();
+    let mut cx = Constraints::default();
+    cx.excluded = &ids[8..16];
+    let mut scratch = Scratch::new();
+
+    // First decision: hard filter empties the pool before any soft stage runs.
+    let first = engine.decide(&facts(1), &pool(16), &view, &cx, &mut scratch);
+    assert!(first.pick().is_none(), "every row is unhealthy");
+
+    // Second decision: rows recover and reach indexed `not-tried` with the same pool size.
+    for row in &mut view {
+        row.health.healthy = true;
+    }
+    let (decision, allocations) =
+        allocations_during(|| engine.decide(&facts(2), &pool(16), &view, &cx, &mut scratch));
+    let pick = decision.pick().expect("rows 0..8 survive");
+    assert!(pick.targets.first().expect("a target").position < 8);
+    assert_eq!(
+        allocations, 0,
+        "staged not-tried allocated exclusion storage after an emptied hard filter"
+    );
+}
+
+#[test]
 fn a_decision_over_a_doubted_pool_allocates_nothing_after_the_first() {
     // When all ready rows stall, the pass that lifts the liveness veto reads them
     // from scratch with the doubt cleared. The first such pass sizes that buffer.
