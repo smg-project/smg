@@ -124,8 +124,8 @@ fn bench_qwen3_vl(c: &mut Criterion) {
 }
 
 /// These sizes force a resize to the 32-pixel grid. Frames already at their target size
-/// skip resizing and use borrowed bytes. Pairs of frames share one pooled patch buffer.
-/// Throughput is frames per CPU-second.
+/// skip resizing and use borrowed bytes. Frames are patchified in pairs into one pooled
+/// buffer for the whole clip. Throughput is frames per CPU-second.
 fn bench_qwen3_vl_video(c: &mut Criterion<CpuTime>) {
     const FRAMES: usize = 8;
     let config = PreProcessorConfig::from_json(
@@ -507,10 +507,12 @@ impl ValueFormatter for CpuTimeFormatter {
     }
 }
 
-/// The vector formula writes bf16. Selected classes also measure table-based f16 writes.
+/// bf16 (the vector formula's write) and f32. Classes marked `true` in the tables below also
+/// measure the table-based f16 write.
 const WIRE_DTYPES: [EncoderDtype; 2] = [EncoderDtype::BFloat16, EncoderDtype::Float32];
 
-/// For each dtype, `preprocess_wire` must match the bytes from the two-pass assembly path.
+/// Time the two-pass write (`preprocess`, then the wire write assembly performs) against the
+/// one-pass `preprocess_wire` for each dtype. Both arms produce the same bytes and recycle them.
 fn bench_wire_arms<P: VisionPreProcessor>(
     group: &mut BenchmarkGroup<'_, CpuTime>,
     processor: &P,

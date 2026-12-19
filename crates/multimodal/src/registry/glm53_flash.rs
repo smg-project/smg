@@ -23,7 +23,9 @@ const END: &str = "<|end_of_image|>";
 /// at twice the rate re-spread evenly; its processor takes them as they come.
 const LOADER_MAX_FRAMES: usize = 2048;
 /// The loader's sampling rate: the default of its sampling kwargs, which the servicer refuses
-/// to override for this family; the processor config's `fps` reaches only a whole-clip re-sample.
+/// to override for this family. The processor config's `fps` (2 on the released checkpoints)
+/// reaches only the processor's re-sample, by the same rule, of a clip the loader kept whole,
+/// which changes nothing.
 const LOADER_FPS: f64 = 2.0;
 /// Frames per temporal group: the engine's timestamps take every second sampled frame, whatever
 /// the configured temporal patch size; the loader's walk is scaled by the same two.
@@ -845,9 +847,10 @@ mod tests {
             .all(|(_, layout)| *layout == FieldLayout::Batched));
     }
 
-    /// A video batch takes the legacy map through `from_legacy_fields` too, its pixels sliced by
-    /// `patches_per_image` (written beside `patches_per_video`); a change to one that forgets the
-    /// other fails every clip at assembly.
+    /// With no per-modality override, a video batch takes the legacy map through
+    /// `from_legacy_fields` too, its pixels sliced by `patches_per_image`, which the video
+    /// processor writes beside `patches_per_video`. A change to the layout or the processor that
+    /// forgets the other fails every clip at assembly; the processor's own test pins the same pair.
     #[test]
     fn a_video_batch_is_sliced_by_the_image_patch_count() {
         let layouts = Glm53FlashSpec.encoder_field_layouts_for(Modality::Video);
