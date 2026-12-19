@@ -47,6 +47,7 @@ pub(super) fn run_engines(
     let (profile, rows) = (engine.planned_at(index), engine.row_tests[at]);
     let candidates = set.candidates;
     buf.reserve(candidates.len());
+    buf.reserve_exclusions(rows, facts.tried, cx.excluded);
     let mut draw = Draw::new(facts.seed);
     // The draw can skip folded tests that keep every row under these facts.
     let rows = rows.map(|tests| tests.asked(facts, cx));
@@ -122,6 +123,7 @@ pub(super) fn run_owned(
     let weighted = profile.scorers.first()?;
     let stage = &weighted.scorer;
     buf.reserve_empty(candidates.len());
+    buf.reserve_exclusions(rows, facts.tried, cx.excluded);
     let owned = match rows {
         Some(tests) if tests.masked(cx) => {
             let mut keep = |c: &Candidate| tests.keeps(facts, c, cx) && !cx.masks(c.position);

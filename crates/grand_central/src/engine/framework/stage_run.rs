@@ -4,8 +4,8 @@
 use std::ops::Deref;
 
 use super::{
-    bandless, AscendingMask, Buffers, Candidate, Constraints, Filter, Planned, RequestFacts,
-    TieBand, WeightedScorer,
+    bandless, needs_index, AscendingMask, Buffers, Candidate, Constraints, Filter, Planned,
+    RequestFacts, TieBand, WeightedScorer, WorkerId,
 };
 use crate::stages::filters::RowTests;
 
@@ -107,11 +107,14 @@ pub(super) fn retain_soft_stage<H>(
     cx: &Constraints<'_>,
     intact: &mut bool,
 ) where
-    H: Deref,
-    H::Target: Filter,
+    H: Deref<Target = dyn Filter>,
 {
     if *intact {
-        buf.retain_by(&**soft, facts, candidates, cx);
+        if needs_index(facts.tried, cx.excluded) {
+            buf.retain_soft_indexed(soft, facts, candidates, cx);
+        } else {
+            buf.retain_by(&**soft, facts, candidates, cx);
+        }
         if buf.is_empty() {
             buf.keep_rows(0..candidates.len() as u32);
         } else {
@@ -124,14 +127,15 @@ pub(super) fn retain_soft_stage<H>(
 
 /// Folded whole-pool filter pass writing directly into a pre-sized slice.
 #[inline(always)]
-pub(super) fn keep_folded_rows(
+pub(super) fn keep_folded_rows<const INDEXED: bool>(
     tests: RowTests,
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     cx: &Constraints<'_>,
     kept: &mut Vec<u32>,
+    not_excluded: impl Fn(WorkerId) -> bool,
 ) -> bool {
-    if tests == RowTests::none() {
+    if !INDEXED && tests == RowTests::none() {
         kept.clear();
         kept.extend(0..candidates.len() as u32);
         return !kept.is_empty();
@@ -153,13 +157,13 @@ pub(super) fn keep_folded_rows(
     if masked {
         let mut stalled = AscendingMask::new(cx.stalled);
         for (i, c) in (0u32..).zip(candidates) {
-            if !stalled.contains(i) && tests.keeps(facts, c, cx) {
+            if !stalled.contains(i) && tests.keeps(facts, c, cx) && not_excluded(c.id) {
                 keep_row(i);
             }
         }
     } else {
         for (i, c) in (0u32..).zip(candidates) {
-            if tests.keeps(facts, c, cx) {
+            if tests.keeps(facts, c, cx) && not_excluded(c.id) {
                 keep_row(i);
             }
         }
