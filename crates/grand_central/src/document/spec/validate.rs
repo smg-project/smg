@@ -243,8 +243,8 @@ fn check_view(view: &ViewSpec, denied: &[&str]) -> Result<(), SpecError> {
         }
     }
     check_list(&view.zones, "view.zones", MAX_ZONES)?;
-    // The document's key for this list is `runtimes`; a document that writes the key's first
-    // name, `engines`, is refused by the key that took its place.
+    // A refusal names the list's key, `runtimes`, even where the document wrote its first name,
+    // `engines`, which is still read for one release (`ViewSpec::engines`).
     check_list(&view.engines, "view.runtimes", MAX_ENGINES)?;
     match &view.routing_key {
         Some(block) => check_routing_key(block, denied, &at.sub("routing_key")),
@@ -1035,7 +1035,7 @@ const SESSIONS_KEY_BY_REQUEST: &str = "a sessions key chosen by a fact of the re
 /// fact of the request. The engine of such a document finds a request's binding by the request
 /// where it decides, under every plan and in every host.
 ///
-/// Noted, by the field's path and in the plan's words ([`UnderAPlan`]):
+/// Noted, by the field's path (a side's in the plan's words, [`UnderAPlan`]):
 /// - on a binding of one profile, a shadow by side, or one whose profile reads who holds a prompt
 ///   (a list keeps its holder tables for the profiles that decide its model's requests, so such a
 ///   shadow is owed rows of its own, which no caller builds, [`check_holders_alike`]);
@@ -1059,9 +1059,10 @@ const SESSIONS_KEY_BY_REQUEST: &str = "a sessions key chosen by a fact of the re
 ///   [`check_keys_alike`] holds the bindings one request can be taken by to one key.
 /// - The routing key (`view.routing_key`): its sources are the same for every binding. It places a
 ///   pair's sides alone; an item's encoder is picked by the item's own key. Its target source is
-///   read off the key of the binding that takes the request, ahead of the one estimate where the
-///   binding matches by it ([`matches_estimate`]); a source the estimate could choose stays refused
-///   ([`check_estimated_targets`]).
+///   read off the key of the binding that takes the request: in a document one of whose bindings
+///   matches by the estimate ([`matches_estimate`]), the one the whole prompt finds, ahead of the
+///   one estimate. A source the estimate could choose, where the whole prompt finds a binding that
+///   reads no number or no binding, stays refused ([`check_estimated_targets`]).
 /// - A side that reads a hash ring on a binding with no canary, beside another binding's canary
 ///   too: what answers for the model's place on a lent ring names the model's first such profile on
 ///   a side too ([`Engine::ring_profiles`]), and the side walks the ring from the place its request
@@ -1604,9 +1605,10 @@ fn reads_number(binding: &Binding, plain: &[bool]) -> bool {
 /// Holds the spec's target source to the binding that a request's whole prompt finds, in a
 /// document a binding of which matches by a request's estimated uncached tokens. The number a
 /// request names its worker by is read ahead of the call's one estimate, off that binding, where
-/// it reads the number (`reads`, by place: [`reads_number`]). A request whose number it does not
-/// read is decided by its estimate, which may give it to another binding; were that one to read
-/// the number, its hash ring would place a request that carries a number nobody read.
+/// it reads the number (`reads`, by place: [`reads_number`]); a request that names its worker so
+/// takes no estimate, and that binding decides it. A request whose number it does not read is
+/// decided by its estimate, which may give it to another binding; were that one to read the
+/// number, its hash ring would place a request that carries a number nobody read.
 ///
 /// So a binding the estimate can give a request reads the number only where the binding the whole
 /// prompt finds reads it. Two bindings stand so where the earlier matches by the estimate and one
@@ -2032,9 +2034,9 @@ impl PolicySpec {
     /// host's build: that word's note names the ones the standalone controller makes.
     ///
     /// A catalog's judge ([`StageRegistry::judged_by`]) is asked first: its refusal is answered
-    /// ahead of every check of the document's content. Then, still ahead of the content, the host's
-    /// word on what a caller of its requests can be ([`StageRegistry::resolving_callers`]), where
-    /// the catalog says one.
+    /// ahead of every check of the document's content. Then, still ahead of the content, the host
+    /// is asked what a caller of its requests can be ([`StageRegistry::resolving_callers`]), where
+    /// its catalog says one.
     pub fn validate_in(
         &self,
         catalog: &StageRegistry,
