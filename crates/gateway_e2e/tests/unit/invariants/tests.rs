@@ -1654,23 +1654,26 @@ fn a_restarted_controllers_page_does_not_put_earlier_admissions_on_a_gateway() {
     );
     assert!(findings.is_empty(), "{findings:?}");
 
-    // Six that `g2` passed alone are over its half of ten, whatever its counter reads.
-    let findings = rate_limit::check(
-        &cell,
-        &spec,
-        &seen(6),
-        &[("g1", &page(0.0)), ("g2", &page(5.0))],
-        window,
-        Some(("lead", &page(0.0))),
-        &fill,
-    );
-    assert_eq!(findings.len(), 1, "{findings:?}");
-    assert!(
-        findings[0].starts_with("`g2`: rate limit:")
-            && findings[0].contains("routed 6 requests")
-            && findings[0].contains("window limit of 5"),
-        "{findings:?}"
-    );
+    // Six that `g2` passed alone are over its half of ten, whatever its counter reads: its
+    // five, or nothing, where it placed the six and charged no budget.
+    for counted in [5.0, 0.0] {
+        let findings = rate_limit::check(
+            &cell,
+            &spec,
+            &seen(6),
+            &[("g1", &page(0.0)), ("g2", &page(counted))],
+            window,
+            Some(("lead", &page(0.0))),
+            &fill,
+        );
+        assert_eq!(findings.len(), 1, "`g2` counts {counted}: {findings:?}");
+        assert!(
+            findings[0].starts_with("`g2`: rate limit:")
+                && findings[0].contains("routed 6 requests")
+                && findings[0].contains("window limit of 5"),
+            "`g2` counts {counted}: {findings:?}"
+        );
+    }
 }
 
 /// Where no gateway passed a request, a controller decided every answer, and
@@ -1730,11 +1733,15 @@ fn a_controllers_answers_are_held_on_the_process_that_ran_when_they_were_sent() 
     let later = "rate limit: admission `ten` rate_limit `0` routed 3 requests for tenant `ip` in \
                  0.030 s, above the window limit of 2";
     assert_eq!(check(&spec(false, 2), 3, 3, 2.0), [later]);
+    // Three under the ended process and two under the later one are no finding: the page that
+    // is left counted the later two, and says nothing of the three.
+    let earlier = check(&spec(false, 2), 3, 2, 2.0);
+    assert!(earlier.is_empty(), "{earlier:?}");
 }
 
 /// While the controller stands frozen a gateway decides by itself, as while
 /// it is killed: the answers sent then are held on the gateway, whatever ends
-/// the freeze and whatever the controller's page reads.
+/// the freeze and whatever the pages read.
 #[test]
 fn a_gateways_answers_under_a_frozen_controller_are_held_on_the_gateway() {
     let spec = json!({
@@ -1772,22 +1779,33 @@ fn a_gateways_answers_under_a_frozen_controller_are_held_on_the_gateway() {
                 the window limit of 2";
 
     // Three in 30 ms are over the gateway's two at once, and under its seven of five seconds.
-    let restarted = "  - pause: lead\n  - send: { as: frozen, count: 3 }\n  - restart: lead";
-    assert_eq!(check(restarted, &[("frozen", 3)], 3.0, 0.0), [over]);
-
+    let restarted = "  - pause: lead\n  - send: { as: alone, count: 3 }\n  - restart: lead";
+    let killed = "  - kill: lead\n  - send: { as: alone, count: 3 }\n  - restart: lead";
     // A woken controller that then passes two of its own changes nothing of that.
-    let woken = "  - pause: lead\n  - send: { as: frozen, count: 3 }\n  - resume: lead\n  \
+    let woken = "  - pause: lead\n  - send: { as: alone, count: 3 }\n  - resume: lead\n  \
                  - send: { as: under, count: 2 }";
-    assert_eq!(
-        check(woken, &[("frozen", 3), ("under", 2)], 3.0, 2.0),
-        [over]
-    );
+    let sends = [("alone", 3), ("under", 2)];
+    // Each holds where the gateway's page counts its three, and where the gateway placed them
+    // and its page counts none.
+    for counted in [3.0, 0.0] {
+        let held = [
+            check(restarted, &sends[..1], counted, 0.0),
+            check(killed, &sends[..1], counted, 0.0),
+            check(woken, &sends, counted, 2.0),
+        ];
+        assert_eq!(held, [[over]; 3], "the gateway counts {counted}");
+    }
 
     // Three sent while the controller ran, of which it passed two and the gateway one, are
     // held on neither: no page says which answer was whose.
     let mixed = "  - send: { as: under, count: 3 }\n  - pause: lead\n  - resume: lead";
     let unknown = check(mixed, &[("under", 3)], 1.0, 2.0);
     assert!(unknown.is_empty(), "{unknown:?}");
+
+    // With no fault in the script and nothing counted on either page, three in 30 ms are held
+    // once: on the controller, and not on the gateway as well.
+    let plain = "  - send: { as: under, count: 3 }";
+    assert_eq!(check(plain, &[("under", 3)], 0.0, 0.0), [over]);
 }
 
 #[test]

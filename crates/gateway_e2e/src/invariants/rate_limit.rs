@@ -920,10 +920,13 @@ fn check_policy_limit(
                         let page = if back == 0 { ctl_page } else { &[] };
                         check_policy_windows(limit, None, page, 1.0, routed, "", findings);
                     }
-                } else {
-                    // With no controller a gateway decides alone, as under one that passed none.
-                    let alone = by_process.len() == 2 && reported_zero_admissions(ctl_page, limit);
-                    let own = if alone { by_gateway } else { &by_process[0].1 };
+                }
+                // With no controller a gateway decides alone, as under one that passed none.
+                let alone = !all_gw_zero
+                    && by_process.len() == 2
+                    && reported_zero_admissions(ctl_page, limit);
+                let own = if alone { by_gateway } else { &by_process[0].1 };
+                if !own.is_empty() {
                     for (gw_name, gw_page, gw_share, prefix) in gw_resolved {
                         if let Some(share) = gw_share {
                             let routed = own.get(gw_name).unwrap_or(&empty);
