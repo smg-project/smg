@@ -36,6 +36,7 @@ pub(crate) enum Cursor {
     /// Nothing admitted yet: the first batch sets the cursor wherever it is.
     #[default]
     Initial,
+    /// The last sequence number applied.
     Live(u64),
 }
 

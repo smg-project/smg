@@ -317,8 +317,8 @@ impl ResponseOutcome {
         }
     }
 
-    /// The body failed after the head went out: count the head's status with the failure
-    /// named, unless the head carried a gateway error code.
+    /// The body failed after the head went out: count the head's status; the failure is
+    /// named unless the head carried a gateway error code.
     pub(super) fn body_failed(&mut self) {
         if std::mem::replace(&mut self.recorded, true) {
             return;

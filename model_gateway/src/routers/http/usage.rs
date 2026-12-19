@@ -228,6 +228,7 @@ impl InterruptedUsage {
 /// none. With neither reader the body is not read: a route makes the same two tests first
 /// ([`end_takes`], and its target's), so it builds a guard's handle and this call's arguments
 /// only where a reader is owed.
+///
 /// `cached` says whether the end takes the answer's cached part too ([`CachedPart`]).
 #[inline(always)]
 pub(crate) fn read_whole(
