@@ -58,9 +58,9 @@ use crate::{
     python_chat::PythonChatRenderer,
     token_text::{TokenTextStream, TokenTextTable},
     traits::{
-        append_step_text, AppendedStep, ChatTemplateOutput, DecodeStep, Decoder, EncodeJob,
-        Encoder, Encoding, IncrementalDecoder, MediaHandling, PromptEncoding, RendererCapabilities,
-        SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait, ToolTurn,
+        append_step_text, AppendedStep, ChatTemplateOutput, DecodeStep, Decoder, DecoderChain,
+        EncodeJob, Encoder, Encoding, IncrementalDecoder, MediaHandling, PromptEncoding,
+        RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait, ToolTurn,
     },
     unigram::{UnigramEncoder, UnigramLoadError},
     word_cache::{LateBoundModel, Listing, LoadingTokenizer, ModelView, ReadBpe, TokenizerOf},
@@ -768,6 +768,19 @@ impl EncoderCore {
         vocabulary.index.get(&*vocabulary.listing, token.as_bytes())
     }
 
+    /// The token of `id` as the pipeline answers it, the added vocabulary
+    /// first (its decode spelling), then the model; where the load built no
+    /// model, the listing answers for it, and nothing is built.
+    fn id_to_token(&self, id: u32) -> Option<String> {
+        let Some(vocabulary) = &self.vocabulary else {
+            return self.tokenizer.id_to_token(id);
+        };
+        self.tokenizer
+            .get_added_vocabulary()
+            .simple_id_to_token(id)
+            .or_else(|| vocabulary.listing.get(id).map(str::to_owned))
+    }
+
     /// The pipeline with its model: the one held, or, where the load built
     /// no model, a copy with the model built of the listing and the direct
     /// path's merges, once, at the first ask.
@@ -1062,6 +1075,31 @@ impl HuggingFaceTokenizer {
     /// Unsupported configurations retain the existing encode path.
     pub fn uses_v1_encoder(&self) -> bool {
         self.encode_path() == EncodePath::V1
+    }
+
+    /// The decoder chain that follows token boundaries through this
+    /// tokenizer's decoder, for decoding scored tokens: `Ok(None)` without a
+    /// decoder, an error for a decoder the scores cannot follow (see
+    /// [`DecoderChain::new`]). It reads the decoder's stages and each id's
+    /// token from the crate's own tables; it never builds the `tokenizers`
+    /// model, and it is not a way to encode.
+    pub fn decoder_chain(&self) -> Result<Option<DecoderChain<'_>>> {
+        let Some(decoder) = self.core.tokenizer.get_decoder() else {
+            return Ok(None);
+        };
+        // Where `vocabulary` is `None`, the load built the model and
+        // `pipeline()` returns `&self.core.tokenizer`, so reading its
+        // `id_to_token` directly matches the pipeline without boxing a
+        // callback.
+        let chain = if self.core.vocabulary.is_none() {
+            DecoderChain::new(&self.core.tokenizer)
+        } else {
+            let core = &self.core;
+            DecoderChain::of_decoder(decoder, move |id| core.id_to_token(id))
+        };
+        chain
+            .map(Some)
+            .ok_or_else(|| Error::msg("the scores cannot follow this decoder"))
     }
 
     /// The `tokenizers` pipeline behind this tokenizer, as loaded: the
