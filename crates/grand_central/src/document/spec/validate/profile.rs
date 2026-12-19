@@ -247,9 +247,9 @@ fn depth_edge(
 /// A consistent-hash stage's prefix depths against the view. A key ends with the last whole block
 /// at or under its depth, so `prefix_tokens` and each of the view's boundaries hold at least one
 /// block and no more blocks than a request carries. Under a host that lends its ring
-/// (`StageRegistry::lending_rings`), a profile the lent ring places is held to neither bound: that
-/// ring keys a prompt by its heads, cut in tokens. Every other profile of such a host is held to
-/// both ([`check_own_rings`]).
+/// ([`StageRegistry::lending_rings`](crate::stages::StageRegistry::lending_rings)), a profile the
+/// lent ring places is held to neither bound: that ring keys a prompt by its heads, cut in tokens.
+/// Every other profile of such a host is held to both ([`check_own_rings`]).
 fn check_prefix_depth(
     stage: &ScoreStage,
     gates: Gates,
@@ -595,10 +595,10 @@ fn kept_name(path: String, kind: StageKind, name: &str) -> SpecError {
 }
 
 /// The refusal of a document that names a stage whose build answers another name than the one it is
-/// registered under, whatever is written under it: a factory that reads the document's map, and a
-/// plain factory, whose stage the catalog's lookup dropped ([`Found::Misnamed`]). So the name a
-/// document writes is the name its stage answers at that build. `path` is the stage's own, and
-/// names the profile.
+/// registered under: a factory that reads the document's map, once built from it, and a plain
+/// factory, whose stage the catalog's lookup dropped ([`Found::Misnamed`]) whatever is written
+/// under it. So the name a document writes is the name its stage answers at that build. `path` is
+/// the stage's own, and names the profile.
 fn misnamed(path: String, kind: StageKind, named: &str, answers: &str) -> SpecError {
     SpecError::BadStage {
         path,

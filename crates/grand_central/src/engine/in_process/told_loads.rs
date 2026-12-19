@@ -2,9 +2,9 @@
 //! report ([`Signal::Load`]).
 //!
 //! The engine's task ([`InProcess::run`]) tells at each snapshot it takes from the channel set by
-//! [`InProcess::set_loads`], and only then keeps the snapshot. So a report is told at the first
-//! snapshot that holds it, before a decision can read it in the engine's snapshot. Outside that
-//! order:
+//! [`InProcess::set_loads`], and only then keeps the snapshot. So a report told at the first
+//! snapshot that holds it is told before a decision can read it in the engine's snapshot. Outside
+//! that order:
 //! - a worker told as joined behind that snapshot: its report is told at the next snapshot, or at
 //!   the upkeep of a whole read that was put off; a decision can read it first;
 //! - a decision that runs during a telling: it reads the snapshot before, beside what the stages
@@ -43,8 +43,9 @@
 //! lent for the stage's call, copied out by a stage that keeps them.
 //!
 //! **Passed over.** The channel keeps one snapshot, and a snapshot one report a worker. So of two
-//! reports of one worker with no snapshot taken between, the earlier is told to no stage, and
-//! nothing counts them. A worker told as joined behind the last snapshot of a channel that
+//! reports of one worker with no snapshot taken between, the earlier is told to no stage. The
+//! sample instants told do not say whether a report was passed over, and nothing counts the
+//! reports passed over. A worker told as joined behind the last snapshot of a channel that
 //! publishes no more is told no report, unless an upkeep behind a put-off whole read tells the
 //! snapshot at hand. Of two workers held under one id, the one that stays when the other goes is
 //! told from its next new sample on: a report told ahead of the other's join is not told again.
