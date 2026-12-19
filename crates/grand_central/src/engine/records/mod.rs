@@ -2687,6 +2687,53 @@ impl Buffers {
             &mut self.scratch,
         )
     }
+
+    /// Every record of `pool` written over the list the thread keeps whole
+    /// ([`PoolRecords::write_over`]), with the pool's facts and the scratch.
+    #[inline(always)]
+    fn write_whole<'f>(
+        &mut self,
+        pool: &'f PoolRecords,
+        workers: &[Arc<dyn Worker>],
+        live: &Live<'f>,
+    ) -> (&mut [Candidate], PoolFacts<'f>, &mut Scratch) {
+        let (rows, facts) =
+            pool.write_over::<true, false>(workers, live, &mut self.whole, &mut self.stands);
+        (rows, facts, &mut self.scratch)
+    }
+
+    /// [`Self::write_whole`] of the records at `places` alone
+    /// ([`PoolRecords::write_held`]).
+    #[inline(always)]
+    fn write_held<'f>(
+        &mut self,
+        pool: &'f PoolRecords,
+        workers: &[Arc<dyn Worker>],
+        live: &Live<'f>,
+        places: &[u32],
+    ) -> (&mut [Candidate], PoolFacts<'f>, &mut Scratch) {
+        let (rows, facts) =
+            pool.write_held(workers, live, &mut self.whole, &mut self.stands, places);
+        (rows, facts, &mut self.scratch)
+    }
+
+    /// Readies the buffers for one decision: states its word to the scratch
+    /// ([`Live::unread`]), and under `ALONE` the word of a caller that reads
+    /// the first target alone ([`Live::first_alone`]), which no front states
+    /// beside a canary or a shadow. Hands out the rows a claim or a draw
+    /// writes one by one, with the scratch.
+    #[inline(always)]
+    fn ready<const ALONE: bool>(&mut self, live: &Live<'_>) -> (&mut Vec<Candidate>, &mut Scratch) {
+        if live.unread {
+            self.scratch.unread(true);
+            // A caller that reads the first target alone reads no best row
+            // of the trace either: the word is asked under that one.
+            if ALONE && live.first_alone {
+                self.scratch.first_alone(true);
+            }
+        }
+        (&mut self.rows, &mut self.scratch)
+    }
 }
 
 thread_local! {
