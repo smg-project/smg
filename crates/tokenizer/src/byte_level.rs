@@ -977,11 +977,10 @@ impl Withheld {
                 let valid = error.valid_up_to();
                 let Some(invalid) = error.error_len() else {
                     // The start of a character whose other bytes have not come: it renders as
-                    // U+FFFD until they do. On the first withheld token keep `checked` at 0 for
-                    // valid prefixes shorter than `REREAD_PREFIX`, so the completing token
-                    // validates the whole slice once and takes `Settled::Valid`; any later withheld
-                    // token advances `checked`, so chained splits do not re-validate completed
-                    // characters.
+                    // U+FFFD until they do. On the first withheld token keep `checked` at 0 for a
+                    // valid prefix under `REREAD_PREFIX`, so the completing token validates the
+                    // whole slice once and takes `Settled::Valid`; a later withheld token advances
+                    // `checked`, so chained splits do not re-validate completed characters.
                     #[cfg(test)]
                     count_validated(rest.len());
                     if valid != 0 && (valid >= REREAD_PREFIX || had_pending()) {
