@@ -2601,7 +2601,7 @@ fn spec_under_the_schema(
     let callable = choice
         .narrow_tools(declared)
         .unwrap_or_else(|| declared.to_vec());
-    let schema = forced_call_schema(&callable, choice)
+    let schema = forced_call_schema(&callable, choice, !request.disables_parallel_tool_calls())
         .expect("a constraint")
         .expect("a forced call has a schema")
         .to_tuple();

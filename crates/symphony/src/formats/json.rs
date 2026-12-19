@@ -36,6 +36,16 @@ pub fn json() -> Format {
 /// schema resolves; two tools that define one name differently are refused, since one list can
 /// hold one definition of it.
 pub fn required_calls_schema(tools: &[Tool]) -> Result<Value, String> {
+    required_calls_schema_with_parallel(tools, true)
+}
+
+/// Build the required-call list for a request's parallel-call setting.
+/// Disabling parallel calls limits only the outer list, leaving each
+/// function's parameter schema intact.
+pub fn required_calls_schema_with_parallel(
+    tools: &[Tool],
+    parallel: bool,
+) -> Result<Value, String> {
     let mut any_of = Vec::with_capacity(tools.len());
     let mut defs = Map::new();
     for tool in tools {
@@ -69,6 +79,9 @@ pub fn required_calls_schema(tools: &[Tool]) -> Result<Value, String> {
         "minItems": 1,
         "items": {"type": "object", "anyOf": any_of}
     });
+    if !parallel {
+        schema["maxItems"] = json!(1);
+    }
     if !defs.is_empty() {
         schema["$defs"] = Value::Object(defs);
     }
