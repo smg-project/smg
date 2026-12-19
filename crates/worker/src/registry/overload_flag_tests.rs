@@ -188,12 +188,13 @@ fn a_leave_lowers_the_flag_and_writes_the_entry_under_one_hold() {
         assert!(registry.set_worker_overloaded(&worker, true));
 
         let mut seen_in_prepare = None;
-        let left = registry.leave_with_flag_lowered(&id, Some(&worker), entering, || {
+        let (left, update) = registry.leave_with_flag_lowered(&id, Some(&worker), entering, || {
             seen_in_prepare = Some((
                 registry.overload_transitions.try_lock().is_none(),
                 worker.is_overloaded(),
             ));
         });
+        drop(update);
 
         let row = format!("replaced: {replaced}");
         assert_eq!(seen_in_prepare, Some((true, false)), "{row}");
