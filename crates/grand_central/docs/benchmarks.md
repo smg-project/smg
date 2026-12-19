@@ -172,9 +172,6 @@ An entry can mark its ids `whole_pass`: such an id times a whole pass over many 
 - The gateway's own placement benchmark has a gate too, at 10%: [Gateway policy selection](../../../.github/bench-gates/policy-selection.toml).
   A change to this crate alone does not start it.
 
-The main cost gate is [`crates/grand_central_perf`](../../grand_central_perf/README.md).
-It runs Grand Central's bench programs base against head at 8, 64 and 512 workers, and gates instruction counts, allocation calls, resident memory, scaling and bars.
-
 In this repository a gate runs for a pull request to `main` or to a release branch that changes one of these:
 
 - the crate's sources under `src/`;
@@ -189,6 +186,12 @@ The same workflows run each benchmark once on a push to `main` that changes one 
 Those runs compare nothing.
 Where the base has no such bench file, the two store gates judge nothing either: the pull request's benchmark runs once.
 [Benchmark workflows](../../../CONTRIBUTING.md#benchmark-workflows) says how a fork turns the workflows on.
+
+Beside the gate files, the main cost gate is [`crates/grand_central_perf`](../../grand_central_perf/README.md).
+It runs Grand Central's bench programs base against head at 8, 64 and 512 workers.
+[Its workflow](../../../.github/workflows/benchmark-grand-central-perf.yml) runs for a pull request to `main` that changes a path it lists.
+That run fails on allocation calls, on valgrind instruction counts of the steady cells, on a gated cell gone from the head, and on scaling (`growth.toml`).
+Resident memory and time are reported only, and the speed bars are not read there.
 
 ## How a gate judges
 

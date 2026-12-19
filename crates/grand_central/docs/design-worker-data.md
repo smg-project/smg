@@ -118,10 +118,10 @@ A worker whose pushed records are fresh is not polled.
 A new snapshot is published after each poll, and for pushed records at most once in 20 ms.
 A snapshot is never changed after it is published.
 
-After a failed load call, the next snapshot omits the worker's entry.
-The monitor keeps the last report separately if it shows running or waiting requests.
-It drops that report no later than the first poll that finds the sample 30 seconds old (decision 12).
-`LoadSnapshot::report_or_kept` reads the live or retained report by URL.
+After a failed load call, the worker's entry stays, but its report is no longer live: `LoadSnapshot::get` and `LoadSnapshot::report` skip it.
+A recent report that shows running or waiting requests stays eligible for scoring, and any other is kept for admission only.
+Scoring loses that report no later than the first poll that finds the sample 30 seconds old (decision 12).
+`LoadSnapshot::report_or_kept` reads the live report or the one kept for scoring, by URL.
 Controller metrics use `LoadSnapshot::report_or_kept_for` to check that the registered worker produced it.
 
 **Who opens the stream.**

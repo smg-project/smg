@@ -1,6 +1,6 @@
 # The full policy spec in one file
 
-**Main reads 158 of this target spec's 165 keys; [What changed against the spec on main](#what-changed-against-the-spec-on-main) lists each remaining difference.**
+**Main reads this target spec but for the keys and names below; [What changed against the spec on main](#what-changed-against-the-spec-on-main) lists the changes, and main has made some already.**
 **Unread on main: `has-capacity.limits`, `has-capacity.refusal`, `rate_limits[].tenants`, `queues[].limit_percent`, and the load-limit names `candidate.in_flight`, `request.prompt_tokens` and `request.max_output_tokens`.**
 
 The page shows every key of the target spec at once, as one annotated file.

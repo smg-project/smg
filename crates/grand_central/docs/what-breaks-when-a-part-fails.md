@@ -54,10 +54,10 @@ This table says what each section of this page means for such a gateway:
   Set `--grand-central-answer-wait-ms` to choose a wait from 1 to 50 ms.
 - With no answer in time, the gateway's own copy of Grand Central, its *own engine*, decides, over the worker list it follows.
 - The same happens while the gateway has no link to the controller.
-- A gateway is not ready until its first worker list arrives from the controller, so a gateway started during an outage adds no capacity.
 - It also happens where an answer gives only workers that the gateway cannot send to: ones its own [circuit breaker](#a-worker-fails) shuts out, or ones it does not know yet.
 - It decides under the spec the controller last sent it.
 - Before the first one arrives, it runs the spec that its own flags imply.
+- A gateway is not ready until its first worker list arrives from the controller, so a gateway started during an outage adds no capacity.
 - A gateway under a controller polls no worker's load, so its own engine decides with no load report.
 - The stages that read a worker's load then do what they do with no report: [The load reports stop](#the-load-reports-stop) names them.
 - Such a gateway judges no worker overloaded, and runs no health check.
@@ -68,7 +68,12 @@ This table says what each section of this page means for such a gateway:
 - A budget refills evenly, the whole amount in a minute.
 - For the requests it decides by itself, each gateway counts those limits by itself, and may hand out only its `share` of each budget.
 - `share` is a field of the spec's admission, `admissions.NAME.share`, and `auto` by default: under a controller each gateway divides each budget by the controller's count of gateways.
-- Before the first count arrives, or with no count from the controller, it assumes one gateway; set a number to fix the part: [Several gateways](rate-limit-tenants.md#several-gateways) has the rule.
+- Until a gateway's first count is in force, `auto` in a spec the controller sent reads as a share of 0.
+  The gateway then reads not ready, and a rate limit has room for no request: where it refuses one, the retry hint is one second.
+- While the controller is unreachable, the gateway keeps the last count.
+- A controller whose build states no count leaves the gateway the whole of each budget, as one gateway alone.
+  So does one that left ahead of its first count, once the gateway has had no link to a controller for 10 seconds.
+- Set `share` to a number to fix the part: [Several gateways](rate-limit-tenants.md#several-gateways) has the rule.
 - An answer `Busy` means the same: decide this one yourself.
 - `smg_grand_central_decide_busy_total` counts the controller's `Busy` answers, and `smg_grand_central_decide_budget_outlasted_total` the decisions it dropped because too little time was left.
 - A controller that is down raises neither counter: its `/readiness` no longer answers 200.

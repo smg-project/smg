@@ -1,6 +1,6 @@
 # Grand Central: the target design of the policy spec
 
-**Main reads 158 of this target spec's 165 keys; [What changes against main](#what-changes-against-main) lists each remaining difference.**
+**Main reads this target spec but for the keys and names below; [What changes against main](#what-changes-against-main) lists the changes, and main has made some already.**
 **Unread on main: `has-capacity.limits`, `has-capacity.refusal`, `rate_limits[].tenants`, `queues[].limit_percent`, and the load-limit names `candidate.in_flight`, `request.prompt_tokens` and `request.max_output_tokens`.**
 
 Section 17 of [the design](design.md), on a page of its own.
