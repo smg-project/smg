@@ -28,8 +28,8 @@ const RANK: u16 = 1;
 const BLOCK_SIZE: u32 = 32;
 
 impl KvAdapter {
-    /// An adapter that writes `tables`, every batch to its stream's row, with no holder:
-    /// cases that build one state their rows to the tables themselves.
+    /// An adapter that writes `tables`, every batch to its stream's row, with no holder: the
+    /// cases that build such an adapter state their rows to the tables themselves.
     fn new(tables: Arc<KvTables>) -> Self {
         Self::over(tables, None)
     }
@@ -147,10 +147,10 @@ fn within(shown: impl Fn() -> bool) -> bool {
 
 /// Whether every one of `openings` is parked in the adapter's wait on a mark. A wake that
 /// finds as many waiters as openings woke each of them, and each re-reads its mark and waits
-/// on; the helper then waits 50 ms for them to park again, so the wake a case holds finds them
-/// parked (a tree without that wake passes only where an opening stalls those 50 ms). Wakes
-/// are 1 ms apart so a woken opening can wait again. `false` where an opening ended or they
-/// were not all parked within ten seconds.
+/// on. The helper then waits 50 ms for them to park again, so the wake a case holds finds
+/// them parked. A tree without that wake passes only where an opening stalls those 50 ms.
+/// Wakes are 1 ms apart so a woken opening can wait again. `false` where an opening ended or
+/// they were not all parked within ten seconds.
 fn parked<T>(sink: &KvAdapter, openings: &[&std::thread::ScopedJoinHandle<'_, T>]) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let ended = || openings.iter().any(|opening| opening.is_finished());

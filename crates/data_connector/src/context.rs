@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::hooks::ExtraColumns;
+use serde_json::Value;
 
 /// Before storage operations the gateway populates this context from sources such as HTTP
 /// headers and middleware. Hooks read it through [`current_request_context`].
@@ -33,6 +33,10 @@ impl RequestContext {
         &self.data
     }
 }
+
+/// Hooks can supply values for schema-defined extra columns on writes.
+/// On reads, `after` receives the values from `before`.
+pub type ExtraColumns = HashMap<String, Value>;
 
 tokio::task_local! {
     static REQUEST_CONTEXT: RequestContext;

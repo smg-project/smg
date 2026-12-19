@@ -123,13 +123,23 @@ impl Draw {
     }
 }
 
+thread_local! {
+    static NEXT: Cell<u64> = Cell::new(RandomState::new().hash_one(thread::current().id()));
+}
+
+/// Starts this thread's seeds from `stream` alone, so two runs of one program draw alike on it
+/// whatever its thread ID. A bench that compares two runs names each thread that places, before
+/// its first decision (`test-util`). Any other thread, as in a serving process, starts at random.
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub fn same_seeds_each_run(stream: u64) {
+    NEXT.with(|next| next.set(Draw::new(stream).next_u64()));
+}
+
 /// Requests on this thread get distinct seeds, including for a picker placing on its own.
 /// A fixed seed would repeat a drawing policy's pick on an unchanged pool. The randomized
 /// thread ID hash varies the starting point across threads and process runs.
 pub(crate) fn fresh_seed() -> u64 {
-    thread_local! {
-        static NEXT: Cell<u64> = Cell::new(RandomState::new().hash_one(thread::current().id()));
-    }
     NEXT.with(|next| {
         let mut draw = Draw::new(next.get());
         let seed = draw.next_u64();
