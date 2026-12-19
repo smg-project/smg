@@ -123,7 +123,7 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     /// A constant for the policy's lifetime: the registry reads it once, where the policy
     /// enters, so a policy that says no and acts on an end later may never be told of one.
     /// While no policy of a registry hears, a request's end is reported to no policy; once one
-    /// hears, every end is reported to all policies, those that say no included.
+    /// hears, each end is reported to its worker's policy, even one that says no.
     fn hears_request_complete(&self) -> bool {
         true
     }
@@ -502,9 +502,9 @@ impl WorkerRole {
 pub struct SelectWorkerInfo<'a> {
     /// Request text for cache-aware routing
     pub request_text: Option<&'a str>,
-    /// Tokenized request, for `PrefixHashPolicy`'s token-based prefix hashing. The HTTP router
-    /// substitutes a valid `x-smg-routing-tokens` hint here: it wins over body-derived
-    /// tokens/text for selection.
+    /// Tokenized request, for the policies that read its tokens or their count (prefix hash,
+    /// cache-aware, bucket, least load). The HTTP router substitutes a valid
+    /// `x-smg-routing-tokens` hint here: it wins over body-derived tokens/text for selection.
     pub tokens: Option<&'a [u32]>,
     /// HTTP headers for header-based routing policies, e.g. `X-SMG-Target-Worker` (a specific
     /// worker by index) and `X-SMG-Routing-Key` (consistent hash routing for session affinity).
