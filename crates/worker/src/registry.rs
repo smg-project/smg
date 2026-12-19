@@ -173,8 +173,10 @@ pub struct WorkerDescriptor {
 pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
     /// Build a per-model value under its model index guard (and the fleet value
     /// when [`Self::of_fleet`] returns `None`).
-    /// Only the worker crate's routing projection reads members here.
-    /// Take no lock and call nothing of the registry.
+    /// Only the worker crate's routing projection reads members here and
+    /// attaches each pool's `PoolRoutingSummary` without blocking (using a
+    /// nonblocking `try_lock` with a lock-free pending handoff). Take no
+    /// blocking lock and call nothing of the registry.
     fn of(members: Arc<[Arc<dyn Worker>]>) -> Self;
 
     /// Build the fleet's value for [`WorkerRegistry::global_generation`]

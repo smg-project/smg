@@ -68,6 +68,7 @@ fn the_harness_own_table_names_its_cells_and_what_each_is_read_beside() {
             ("sessions-no-key", None),
             ("sessions-first", None),
             ("sessions-held", None),
+            ("sessions-ruled", None),
             ("consistent-hashing", None),
             ("consistent-hashing-no-key", None),
             ("pick-random", None),
@@ -198,6 +199,34 @@ fn each_rebuild_adds_one_step_to_the_same_decision() {
         assert_eq!(cell.args, format!("{} --rebuild {mode}", plain.args));
         assert_eq!(cell.counts, Some([5_000, 15_000]), "{name}");
     }
+}
+
+#[test]
+fn sessions_ruled_cell_covers_ruled_sticky_pin_hits() {
+    let table = Table::current().expect("the current table");
+    let cell = table
+        .cell("sessions-ruled")
+        .expect("the sessions-ruled cell");
+    assert_eq!(cell.set, CellSet::PullRequest);
+    assert_eq!(cell.control, None);
+    assert_eq!(cell.program, "in_process");
+    assert_eq!(
+        cell.line(64, 20_000),
+        [
+            "--cell",
+            "session_affinity_sessions",
+            "--workers",
+            "64",
+            "--callers",
+            "1",
+            "--decisions",
+            "20000",
+            "--entry",
+            "place_keyed_ruled",
+            "--upkeep-thread",
+            "0",
+        ]
+    );
 }
 
 #[test]
