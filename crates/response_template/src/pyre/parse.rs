@@ -1505,7 +1505,7 @@ impl Reader {
         if lo > hi {
             return syntax("bad character range");
         }
-        class.ranges.push((lo, hi));
+        class.add_range(lo, hi);
         Ok(())
     }
 
@@ -1714,6 +1714,10 @@ impl Class {
             }
             SetItem::Property(p) => self.properties.push(p),
         }
+    }
+
+    fn add_range(&mut self, lo: u32, hi: u32) {
+        self.ranges.push((lo, hi));
     }
 
     /// The class, without the surrogate code points no text holds. A class

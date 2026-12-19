@@ -1187,8 +1187,9 @@ fn a_reporting_error_keeps_cells_and_results_files_on_disk() {
     assert!(err.contains("ns_per_decision"), "{err}");
     assert!(out.join(CELLS_FILE).exists(), "cells.json must survive");
     assert!(out.join(RESULTS_FILE).exists(), "results.json must survive");
-    let (pages, warned) = finished(&out, None, None, None, &FailingMetrics::default()).unwrap();
-    assert_eq!(warned, 0);
+    // Only the calls fail this report: the memory gate and a warning follow real memory readings.
+    let calls = FailingMetrics::new(vec!["allocation_calls_per_decision".to_string()]);
+    let (pages, _) = finished(&out, None, None, None, &calls).unwrap();
     assert_eq!(pages.code, 0);
 }
 
