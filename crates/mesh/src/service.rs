@@ -41,22 +41,18 @@ pub struct MeshServerConfig {
     pub mtls_config: Option<MTLSConfig>,
 }
 
-/// MeshServerHandler
-/// It is the handler for the mesh server, which is responsible for the node management.
-/// Includes some basic node management logic, like shutdown,
-/// node discovery(TODO), node status update(TODO), etc.
+/// Handler for the mesh server, which is responsible for node management: basic logic such as
+/// shutdown (node discovery and node status update are TODO).
 pub struct MeshServerHandler {
     pub state: ClusterState,
     pub self_name: String,
     signal_tx: watch::Sender<bool>,
     partition_detector: Option<Arc<PartitionDetector>>,
-    /// Shared with the MeshServer so adapters can subscribe to stream
-    /// namespaces (broadcast/targeted) and publish values that reach
-    /// peers via the gossip loop.
+    /// Shared with the MeshServer so adapters can subscribe to stream namespaces
+    /// (broadcast/targeted) and publish values that reach peers via the gossip loop.
     mesh_kv: Arc<MeshKV>,
-    /// The node's dials, shared with the gossip loop: the `Leaving` broadcast
-    /// goes through the channels the probes keep, with the node's TLS
-    /// identity when the mesh has one.
+    /// The node's dials, shared with the gossip loop: the `Leaving` broadcast goes through the
+    /// channels the probes keep, with the node's TLS identity if the mesh has one.
     dialer: Arc<Dialer>,
     peers_sought: Arc<AtomicBool>,
     membership_tx: Arc<watch::Sender<u64>>,
@@ -87,7 +83,6 @@ impl MeshServerHandler {
         }
     }
 
-    /// Get partition detector
     pub fn partition_detector(&self) -> Option<&Arc<PartitionDetector>> {
         self.partition_detector.as_ref()
     }
@@ -105,14 +100,13 @@ impl MeshServerHandler {
         self.signal_tx.send(true).ok();
     }
 
-    /// Graceful shutdown: broadcast LEAVING status to all alive nodes,
-    /// wait for propagation, then shutdown
+    /// Graceful shutdown: broadcast LEAVING status to all alive nodes, wait for propagation, then
+    /// shut down.
     pub async fn graceful_shutdown(&self) -> Result<()> {
         log::info!("Graceful shutdown for node {}", self.self_name);
 
         let maybe_leaving = {
             let mut state = self.state.write();
-            // Broadcast targets: the live members other than this node.
             let alive_nodes = state
                 .values()
                 .filter(|node| {
@@ -142,7 +136,6 @@ impl MeshServerHandler {
             alive_nodes.len()
         );
 
-        // Broadcast LEAVING status to all alive nodes
         let (success_count, total_count) = broadcast_node_states(
             vec![leaving_node],
             alive_nodes,
@@ -157,7 +150,6 @@ impl MeshServerHandler {
             total_count
         );
 
-        // Wait a bit more for state propagation
         let propagation_delay = Duration::from_secs(1);
         log::info!(
             "Waiting {} seconds for LEAVING status propagation",
@@ -170,9 +162,7 @@ impl MeshServerHandler {
         Ok(())
     }
 
-    /// Shared MeshKV handle — adapters subscribe to stream namespaces
-    /// and publish values through this. The handle is Arc-cloned, so
-    /// subscribers created here see the same events as the gossip loop.
+    /// The shared `MeshKV` handle; subscribers created from it see the gossip loop's events.
     pub fn mesh_kv(&self) -> &Arc<MeshKV> {
         &self.mesh_kv
     }
@@ -280,8 +270,7 @@ pub struct MeshServer {
     init_peers: Vec<SocketAddr>,
     signal_rx: watch::Receiver<bool>,
     partition_detector: Option<Arc<PartitionDetector>>,
-    /// The node's dials, shared by the gossip controller, the service and
-    /// the handler.
+    /// The node's dials, shared by the gossip controller, the service and the handler.
     dialer: Arc<Dialer>,
     /// Node-wide MeshKV handle shared by the gossip controller and service.
     mesh_kv: Arc<MeshKV>,
@@ -322,14 +311,12 @@ impl MeshServer {
         self.prepare_with_listener(listener).await?.serve().await
     }
 
-    /// Everything this server does before it serves from `listener`, which
-    /// the caller bound on the configured bind address: the listener against
-    /// that address, the gossip service and its controller, the tonic server
-    /// with the TLS configuration from the node's material. Every failure the
-    /// mesh server can raise before it serves surfaces here, so a caller can
-    /// refuse its own start on it instead of learning of it from the task
-    /// the server runs in, after it serves. [`PreparedMeshServer::serve`]
-    /// runs the result.
+    /// Everything this server does before it serves from `listener`, which the caller bound on
+    /// the configured bind address: the listener against that address, the gossip service and its
+    /// controller, the tonic server with the TLS configuration from the node's material. Every
+    /// failure the mesh server can raise before it serves surfaces here, so a caller can refuse
+    /// its own start instead of learning of it from the server's task.
+    /// [`PreparedMeshServer::serve`] runs the result.
     pub async fn prepare_with_listener(
         self,
         listener: tokio::net::TcpListener,
@@ -360,17 +347,15 @@ impl MeshServer {
             .clone()
             .expect("partition detector missing");
 
-        // Build controller first so we can share its current_stream_batch
-        // with server-side sync_stream handlers.
+        // Build the controller first: the server-side sync_stream handlers share its
+        // current_stream_batch.
         let controller = self.build_controller();
 
         let mut service = self.build_gossip_service();
 
         service = service.with_partition_detector(partition_detector);
 
-        // Share the controller's current_stream_batch so server-side
-        // sync_stream handlers see the same drained stream entries as
-        // client-side.
+        // The server-side handlers see the same drained stream entries as the client side.
         service = service.with_current_stream_batch(controller.current_stream_batch());
 
         // The node's dials, and with them its TLS identity for the listener.
@@ -388,9 +373,8 @@ impl MeshServer {
     }
 }
 
-/// A mesh server with everything that can fail before it serves already
-/// done ([`MeshServer::prepare_with_listener`]); [`serve`](Self::serve) runs
-/// it for the life of the process.
+/// A mesh server with everything that can fail before it serves already done
+/// ([`MeshServer::prepare_with_listener`]); [`serve`](Self::serve) runs it for the process's life.
 pub struct PreparedMeshServer {
     self_name: String,
     bind_addr: SocketAddr,
@@ -2105,8 +2089,8 @@ fn replaces(
     later || (same && (leave || word))
 }
 
-/// A node's membership table, for a writer outside the mesh such as a watch
-/// of pods: its writes keep the membership rule (`write_member`).
+/// A node's membership table, for a writer outside the mesh such as a watch of pods: its writes
+/// happen only where the membership rule (`write_member`) lets them.
 #[derive(Clone)]
 pub struct MemberTable {
     state: ClusterState,
@@ -2115,7 +2099,6 @@ pub struct MemberTable {
 }
 
 impl MemberTable {
-    /// The table `state` of the node `self_name`.
     pub fn new(state: ClusterState, self_name: impl Into<String>) -> Self {
         Self {
             state,
@@ -2124,22 +2107,18 @@ impl MemberTable {
         }
     }
 
-    /// Writes the pod `name` ready at `address`, where the rule lets it.
     pub fn pod_ready(&self, name: &str, address: String) -> Option<Written> {
         self.write(Write::Ready { name, address })
     }
 
-    /// Writes the pod `name` not ready, where the rule lets it.
     pub fn pod_not_ready(&self, name: &str) -> Option<Written> {
         self.pod_not_ready_at(name, None)
     }
 
-    /// Writes the pod `name` not ready, at `socket` if it has one, where the rule lets it.
     pub fn pod_not_ready_at(&self, name: &str, socket: Option<String>) -> Option<Written> {
         self.write(Write::NotReady { name, socket })
     }
 
-    /// Writes the pod `name` terminating, at `socket` if it has one, where the rule lets it.
     pub fn pod_terminating(&self, name: &str, socket: Option<String>) -> Option<Written> {
         self.write(Write::Terminating { name, socket })
     }
@@ -2172,7 +2151,6 @@ impl MemberTable {
         next_claim_mark()
     }
 
-    /// Writes the pod `name` gone, where the rule lets it.
     pub fn pod_deleted(&self, name: &str) -> Option<Written> {
         self.write(Write::Deleted(name))
     }
@@ -2222,10 +2200,10 @@ impl MemberTable {
     }
 }
 
-/// The one info line a member's status change writes, whoever changes the
-/// table: `Member <name> is <Status> at version <n> (<how>)`. `how` names
-/// what changed it (the README's table of log lines lists the spellings);
-/// the caller writes the line only when the status held before differs.
+/// The info line a member's status change writes, whoever changes the table:
+/// `Member <name> is <Status> at version <n> (<how>)`, where `how` names what changed it (the
+/// README's table of log lines lists the spellings). The caller writes it only when the status
+/// held before differs.
 pub fn member_transition_line(entry: &NodeState, how: impl std::fmt::Display) -> String {
     format!(
         "Member {} is {:?} at version {} ({how})",
@@ -2235,14 +2213,11 @@ pub fn member_transition_line(entry: &NodeState, how: impl std::fmt::Display) ->
     )
 }
 
-/// Broadcast node state updates to target nodes, each dialed through
-/// `dialer` (the channel the probes keep to it, with the node's TLS identity
-/// when the mesh has one). `timeout` (3 s when `None`) bounds each dial, not
-/// the wait for all of them: a peer that stalls costs the broadcast the
-/// deadline and nothing else, the answers that arrived are counted, and no
-/// dial outlives the call (the dials are the call's own futures, so dropping
-/// the call drops them too).
-/// Returns (success_count, total_count)
+/// Broadcasts node state updates to target nodes, each dialed through `dialer` (the channel the
+/// probes keep to it). `timeout` (3 s when `None`) bounds each dial, not the wait for all of them:
+/// a stalled peer costs the broadcast the deadline and nothing else, the answers that arrived are
+/// counted, and no dial outlives the call (dropping the call drops them). Returns
+/// `(success_count, total_count)`.
 pub(crate) async fn broadcast_node_states(
     nodes_to_broadcast: Vec<NodeState>,
     target_nodes: Vec<NodeState>,
