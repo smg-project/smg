@@ -607,7 +607,7 @@ admissions:                          # at most 16
           can_preempt: false         # true only over a queue that writes preemptible: before_first_byte or always
           preemptible: never         # never | before_first_byte | always: how far a put-out reaches into the queue's own requests
       refusal:                       # how a full queue's refusal and a wait that ran out are answered
-        status: 503                  # 400 to 599
+        status: 429                  # 400 to 599
         headers: {}                  # at most 64, each added to the answer as written
 ```
 

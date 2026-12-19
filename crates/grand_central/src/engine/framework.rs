@@ -103,9 +103,7 @@ mod stage_run;
 mod vetoed;
 
 #[cfg(feature = "in-process")]
-pub(crate) use alone::AloneAsks;
-#[cfg(feature = "in-process")]
-pub(crate) use alone::ModelTakers;
+pub(crate) use alone::{AloneAsks, MatchedTaker, ModelTakers, SingleTakers};
 pub use alone::{AloneProfile, InTheWay, NotAlone, Place};
 #[cfg(feature = "in-process")]
 pub(crate) use canary::NumberHolds;

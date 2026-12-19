@@ -301,7 +301,7 @@ The gateway's access log names each request's tenant where `--access-log-fields`
 Several gateways can ask one standalone Grand Central service, the *controller*: [Run the service](service.md) covers it.
 With no controller, each gateway counts alone.
 `share` is the part of each budget that one gateway may hand out: a number, or `auto`, the default.
-Under `auto` a gateway with a mesh or a router selector under Kubernetes discovery (`--router-selector`) hands out one part in as many as there are gateways.
+Under `auto` a gateway under a controller divides by the controller's count, and a gateway alone divides where a mesh or `--router-selector` gives a count.
 Any other gateway hands out the whole: set its admission's `share` to one over the number of gateways, or together they hand out that many budgets.
 
 A request can ask more than one gateway's part of a budget.
@@ -312,7 +312,7 @@ One that asks more than the limit's amount is refused, and no retry helps.
 
 Under a controller, the controller counts once for every gateway, and reads no `share`.
 A gateway still decides some requests itself, for example when the controller answers too late or replies `Busy` without deciding.
-It counts those requests itself, by `share`, so set `share` there too.
+It counts those requests itself, by `share`: under `auto` it divides by the controller's count of gateways.
 A request of a band that an admission holds waits at its gateway instead: the gateway waits for the controller's answer still due, or asks it again.
 The last table of this page says what a change of the controller's leader does.
 
@@ -367,5 +367,5 @@ To watch one tenant, give it an admission of its own, as [One tenant's own budge
 | A tenant spends a minute's budget in one burst. | That is allowed where the limit writes no `burst_s`. Write one to bound it; a load limit of the same admission still protects the pool. |
 | One caller arrives from many addresses. | Each address is a tenant where the caller shows no key. A limit with `shared: true` bounds them together. |
 | A client leaves its stream before the end. | The end states no count, so the answer's tokens are not charged. The request's other amounts still bound its caller. |
-| A controller gives no answer. | Each gateway limits alone, by `share`; at the default, as at a `share` of 1, each hands out a whole budget. |
+| A controller gives no answer. | Each gateway limits alone, by `share`; under `auto`, the default, it divides by the controller's last count of gateways. |
 | The controller changes leader. | A standby keeps the [last spending it copied](guarantees.md#replication). It can miss newer charges. With no copy, a tenant can spend another full bucket. |
