@@ -226,9 +226,9 @@ impl<'a> LeastLoaded<'a> {
 ///
 /// Workers vetoed by overload alone are taken first, so a liveness veto still steers while any
 /// other worker can take the request. Under `--worker-overload-shed` (`shedding`) an overloaded
-/// worker is never taken: callers shed an all-overloaded pool before asking here. `None` when the
-/// pool is not all-vetoed, or when no worker in it is routable (then the caller's unavailable
-/// answer stands).
+/// worker is never taken: the shed is that flag's answer to overload, and callers shed an
+/// all-overloaded pool before asking here. `None` when the pool is not all-vetoed, or when no
+/// worker in it is routable (then the caller's unavailable answer stands).
 pub fn fallback_if_all_vetoed(
     candidates: &[Arc<dyn Worker>],
     model_id: &str,
@@ -245,7 +245,7 @@ pub fn fallback_if_all_vetoed(
 
 /// With shedding on, check the chosen worker's flag once for a change since selection. Only that
 /// worker is known to be overloaded, so refuse its dispatch without claiming the whole pool is
-/// full. Otherwise the pick stands. Under Grand Central local registration drops worker
+/// full. Otherwise the pick stands. Under Grand Central, local registration drops worker
 /// thresholds. Dispatch never evaluates the role's load limits a second time.
 pub fn shed_if_worker_overloaded(
     worker: &dyn Worker,
@@ -330,7 +330,7 @@ fn shed(branch: &'static str, stage: &'static str, worker: &str, message: String
 }
 
 /// The least-loaded of `candidates`; one of them drawn uniformly when several share the lowest
-/// load, so equally loaded workers do not all send their fallback to the first.
+/// load, so an equally loaded pool does not send every fallback to its first worker.
 pub(crate) fn least_loaded_uniform<'a, R: RngExt>(
     candidates: impl Iterator<Item = &'a Arc<dyn Worker>>,
     rng: &mut R,
