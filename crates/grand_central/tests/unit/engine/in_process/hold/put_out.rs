@@ -384,10 +384,9 @@ async fn a_request_put_out_ahead_of_its_first_byte_is_put_back_first_in_its_queu
     drop((first, first_wait, again));
 }
 
-/// A put-back's turn comes back to a worker that is full again: its ticket
-/// waits again, first in its queue. Its host took the turn once, so the
-/// ticket is that host's: the wait of the run that was put out, let go
-/// behind the answer, gives it up no more.
+/// A put-back's turn comes back to a worker that is full again: its ticket waits again, first in
+/// its queue. Its host took the turn once, so the ticket is that host's: the wait of the run that
+/// was put out, let go behind the answer, gives it up no more.
 #[tokio::test]
 async fn a_put_back_that_waits_again_outlasts_the_wait_of_its_first_run() {
     let engine = engine_of_two(4);
@@ -412,8 +411,7 @@ async fn a_put_back_that_waits_again_outlasts_the_wait_of_its_first_run() {
     engine.sweep(Instant::now());
     assert_eq!(engine.turn(back).await, Turn::Now);
 
-    // A send of a band that is not held fills the worker ahead of the
-    // put-back's next ask.
+    // A send of a band that is not held fills the worker ahead of the put-back's next ask.
     let mut sent = single_on(engine, &members, 1, 0, None).expect("no admission holds its band");
     sent.sent(Side::Single);
     let (again, _) = place(-100, Some(back));

@@ -15,9 +15,9 @@ use arc_swap::Guard;
 use tracing::warn;
 
 use super::{
-    fits, has_room, member_among, over_bit, reaches, uncounted_bit, under, Admitted, BandEntries,
-    Held, Key, LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update,
-    NOT_READY, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED,
+    fits, has_room, member_among, open_to_turn, over_bit, reaches, uncounted_bit, under, Admitted,
+    BandEntries, Held, Key, LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated,
+    Tally, Update, NOT_READY, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED,
 };
 use crate::{
     engine::{
@@ -300,45 +300,25 @@ impl LoadLimits {
                 if had != has {
                     free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
                 }
+                self.add_open(pool, level, self.opens(was, is, level));
             }
         }
-        self.moved_unreported(pool, was, is);
         self.moved_counted(pool, was, is);
-    }
-
-    /// [`Self::moved`] for `PoolRoom::unreported`, told of every write of a worker's marks. Two
-    /// tests for any worker but one with no report under a limit that reads one and counts sends.
-    #[inline(always)]
-    fn moved_unreported(&self, pool: usize, was: u64, is: u64) {
-        if (was | is) & UNREPORTED != 0 && self.report_rules & self.queue_rules != 0 {
-            self.unreported_moved(pool, was, is);
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn unreported_moved(&self, pool: usize, was: u64, is: u64) {
-        let rules = self.queue_rules;
-        if self.enforced_queue_pools() & (1 << pool) == 0 {
-            return;
-        }
-        // Closed under the limits that count sends, and open as the overload veto reads it.
-        let alone = |word: u64, level| {
-            word & UNREPORTED != 0
-                && !has_room(word & rules, level)
-                && has_room(word & rules & !self.report_rules, level)
-        };
-        let counts = self.pools[pool].unreported.iter().enumerate();
-        for (level, count) in counts.take(self.hold.entries.levels()) {
-            let (had, has) = (alone(was, level), alone(is, level));
-            if had != has {
-                count.fetch_add(i32::from(has) - i32::from(had), SeqCst);
-            }
-        }
     }
 
     fn add_free(&self, pool: usize, level: usize, by: i32) {
         self.pools[pool].free[level].fetch_add(by, SeqCst);
+    }
+
+    fn opens(&self, was: u64, is: u64, level: usize) -> i32 {
+        let open = |word| i32::from(open_to_turn(word, self.queue_rules, level));
+        open(is) - open(was)
+    }
+
+    fn add_open(&self, pool: usize, level: usize, by: i32) {
+        if by != 0 {
+            self.pools[pool].open[level].fetch_add(by, SeqCst);
+        }
     }
 
     fn moved_counted(&self, pool: usize, was: u64, is: u64) {
@@ -368,6 +348,7 @@ struct PendingFree<'a> {
     load_limits: &'a LoadLimits,
     pool: usize,
     deltas: [i32; BandEntries::LEVELS],
+    open: [i32; BandEntries::LEVELS],
     any: bool,
 }
 
@@ -378,12 +359,12 @@ impl<'a> PendingFree<'a> {
             load_limits,
             pool,
             deltas: [0; BandEntries::LEVELS],
+            open: [0; BandEntries::LEVELS],
             any: false,
         }
     }
 
     fn defer(&mut self, mid: u64, next: u64) {
-        self.load_limits.moved_unreported(self.pool, mid, next);
         let queue_rules = self.load_limits.queue_rules;
         if self.load_limits.enforced_queue_pools() & (1 << self.pool) == 0
             || (mid ^ next) & queue_rules == 0
@@ -398,6 +379,9 @@ impl<'a> PendingFree<'a> {
                 self.deltas[level] += delta;
                 self.any = true;
             }
+            let gain = self.load_limits.opens(mid, next, level);
+            self.open[level] += gain;
+            self.any |= gain != 0;
         }
     }
 
@@ -428,9 +412,13 @@ impl<'a> PendingFree<'a> {
                     *deferred += delta;
                     self.any = true;
                 }
+                // A mark set opens no worker: the loss cancels what waits first.
+                let lost = self.load_limits.opens(was, is, level);
+                let cancel = self.open[level].min(-lost);
+                self.open[level] -= cancel;
+                self.load_limits.add_open(self.pool, level, lost + cancel);
             }
         }
-        self.load_limits.moved_unreported(self.pool, was, is);
         self.load_limits.moved_counted(self.pool, was, is);
         decreased
     }
@@ -458,6 +446,8 @@ impl<'a> PendingFree<'a> {
                     restored = true;
                 }
             }
+            let open = std::mem::take(&mut self.open[level]);
+            self.load_limits.add_open(self.pool, level, open);
         }
         restored
     }

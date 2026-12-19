@@ -379,6 +379,7 @@ fn a_request_asked_again_after_a_take_is_answered_as_on_a_replica_that_never_led
                     id,
                     max_wait_micros,
                     filed: true,
+                    again: false,
                 },
                 other => other,
             };

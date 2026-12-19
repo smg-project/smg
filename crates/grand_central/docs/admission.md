@@ -770,10 +770,11 @@ This section is a host's own process.
 - **A turn that comes back to full workers** is not taken up.
   The request waits again on its ticket, at its place, and is counted `held` once.
   Neither cap refuses it: a ticket that waits again was filed once.
+  A ticket whose longest wait has passed does not wait again: its turn is taken up.
 
 - **How a turn is judged again.**
-  By the workers that the overload veto leaves to a pick under the limits that count sends, beyond the other turns out.
-  A worker with no report counts where only a limit that reads a report refuses it.
+  By the workers that are ready and over the mark of no limit that counts sends, beyond the other turns out.
+  A limit that cannot count a worker closes it to no turn: no turn waits on a report that is missing or too old.
 
 - **A turn nobody takes up.**
   A turn has the bound a lease has for its dispatch, five seconds on main.

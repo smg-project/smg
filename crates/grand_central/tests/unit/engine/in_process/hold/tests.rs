@@ -1798,11 +1798,15 @@ fn a_close_is_said_under_an_admission_and_is_silent_with_none() {
     assert_eq!(logged(|| engine.close_admission()), "");
 }
 
-/// The caps bound the tickets that are filed, and a ticket that waits again
-/// was filed once: it stands over a queue that filled while its turn was
-/// out, ahead of the ticket that filled it, and a new arrival is refused.
+/// The caps bound the tickets that are filed, and a ticket that waits again was filed once: it
+/// stands over a queue that filled while its turn was out, and a new arrival is refused.
 #[tokio::test]
 async fn a_turn_that_waits_again_stands_over_its_queues_size() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Waker},
+    };
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 1));
@@ -1829,7 +1833,6 @@ async fn a_turn_that_waits_again_stands_over_its_queues_size() {
     let second = waits(place(-100, None));
     assert_eq!(waiting(), 1);
 
-    // A send of a band that is not held takes the worker that had room.
     let mut sent = place(0, None).expect("no admission holds its band");
     sent.sent(Side::Single);
     assert_eq!(stood(engine).0, [[1.0, 1.0]], "each worker at its limit");
@@ -1850,17 +1853,20 @@ async fn a_turn_that_waits_again_stands_over_its_queues_size() {
     );
     assert_eq!(counted(engine, AdmissionResult::Held), 2, "each held once");
 
+    // Its host's wait stands open again: it reads no turn ahead of room.
+    let mut next = pin!(engine.turn(again));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(next.as_mut().poll(&mut cx).is_pending(), "it waits again");
     drop(stays);
     engine.sweep(Instant::now());
-    assert_eq!(engine.turn(again).await, Turn::Now);
+    assert_eq!(next.await, Turn::Now);
     assert!(!engine.tickets.turned_for(second.id, MODEL, FIRST));
     drop(place(-100, Some(again)).expect("its turn came"));
     drop(sent);
 }
 
-/// A controller's ask at its ticket's turn finds the worker full again: the
-/// ticket waits again under its own number. A take of the lead drops it as
-/// it drops every ticket, and the older term's ask, late, brings none back.
+/// A controller's ask at its ticket's turn finds the worker full again: the ticket waits again
+/// under its number. A take of the lead drops it as any ticket; the older term's ask brings none.
 #[test]
 fn a_ticket_that_waits_again_is_dropped_at_a_take_of_the_lead_as_any_ticket() {
     let load_limits =
@@ -1899,8 +1905,7 @@ fn a_ticket_that_waits_again_is_dropped_at_a_take_of_the_lead_as_any_ticket() {
     engine.sweep(Instant::now());
     assert_eq!(stood(engine).1, 1, "the ticket's turn is out");
 
-    // A send of a band that is not held fills the worker ahead of the
-    // gateway's next ask.
+    // A send of a band that is not held fills the worker ahead of the gateway's next ask.
     let mut sent = place(0);
     sent.sent(Side::Single);
     let again = ask(Some(ticket));
@@ -1943,7 +1948,6 @@ async fn a_pairs_turn_that_comes_back_to_full_prefills_waits_on_its_own_ticket()
             ..sides.request(false)
         })
     };
-    // Each prefill takes one pair.
     let mut fitted: Vec<_> = (0..2).map(|_| place(-100, None).expect("room")).collect();
     let waits = place(-100, None).map(|_| ());
     let Err(Unplaced::Held(ticket)) = waits else {

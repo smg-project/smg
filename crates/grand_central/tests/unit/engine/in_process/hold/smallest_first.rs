@@ -77,9 +77,8 @@ async fn the_smaller_waiting_request_takes_the_room_under_smallest_first_alone()
     }
 }
 
-/// A ticket that waits again kept its issue, so it is filed by size again
-/// though a ticket was filed behind it while its turn was out: the band's
-/// pass by size runs on, and the smaller request takes the room that opens.
+/// A ticket that waits again kept its issue, so it is filed by size again though a ticket was
+/// filed behind it while its turn was out: the smaller request takes the room that opens.
 #[tokio::test]
 async fn a_ticket_that_waits_again_leaves_its_band_ordered_by_size() {
     let ids = [7_u32; 150];
@@ -100,7 +99,6 @@ async fn a_ticket_that_waits_again_leaves_its_band_ordered_by_size() {
         Err(Unplaced::Held(ticket)) => ticket,
         other => panic!("no worker has room for it: {other:?}"),
     };
-    // Each worker takes one request of its whole limit.
     let stays = place(-100, 100, None).expect("room");
     let ends = place(-100, 100, None).expect("room");
     let large = waits(place(-100, 130, None));
@@ -110,7 +108,6 @@ async fn a_ticket_that_waits_again_leaves_its_band_ordered_by_size() {
     // A smaller request is filed while the larger one's turn is out.
     let small = waits(place(-100, 80, None));
 
-    // A send of a band that is not held takes the worker that had room.
     let mut sent = place(0, 100, None).expect("no admission holds its band");
     sent.sent(Side::Single);
     let again = waits(place(-100, 130, Some(large)));

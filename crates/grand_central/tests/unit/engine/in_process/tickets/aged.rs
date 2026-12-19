@@ -598,3 +598,40 @@ fn a_starved_turn_is_told_to_its_gateways_session() {
     assert_eq!(turns.take(), [low]);
     assert_eq!(stands(&tickets, high), None);
 }
+
+/// A starved turn that comes back to full workers is judged under the whole mark, as it was booked.
+/// Its ticket waits again, and its next turn says again whether it came starved: one that its
+/// order gives is judged by its band, and the ticket's end counts as a turn.
+#[test]
+fn a_starved_turn_that_waits_again_is_judged_by_its_next_turn() {
+    let spec = ageing(&[entry((-100, -100), 500)]);
+    let (tickets, pool, now) = (Tickets::default(), spec.pool(), Instant::now());
+    let low = held(tickets.admit(&asked(-100, 1), pool, &spec, now));
+    let high = held(tickets.admit(&asked(-10, 2), pool, &spec, now));
+    pool.free.set(1);
+    wake(&tickets, ADMISSION, MODEL, pool, now + AGE);
+    assert_eq!(stands(&tickets, low), Some(Wait::Now), "starved");
+
+    // Its workers filled again, and no room is left for a second starved turn.
+    pool.stands.set(false);
+    pool.free.set(0);
+    pool.judged.set(Some(0));
+    let waits = tickets.admit(&again(-100, low), pool, &spec, now + AGE);
+    assert_eq!(held_again(waits), low);
+    assert_eq!(pool.judged.get(), None, "judged under the whole mark");
+
+    // A document whose entry ages no ticket gives the next turns in order.
+    let plain = ageing(&[entry((-100, -100), 0)]);
+    plain.pool().free.set(2);
+    wake(&tickets, ADMISSION, MODEL, plain.pool(), now + AGE);
+    assert_eq!(stands(&tickets, high), Some(Wait::Now));
+    assert_eq!(
+        stands(&tickets, low),
+        Some(Wait::Now),
+        "behind the higher band"
+    );
+    let passed = tickets.admit(&again(-100, low), plain.pool(), &plain, now + AGE);
+    assert!(matches!(passed, Admitted::Passed { booked: Some(_) }));
+    assert_eq!(plain.pool().judged.get(), Some(-100), "by its band");
+    assert_eq!(ended(plain.pool()), [(-100, TicketEnd::Turn, AGE)]);
+}

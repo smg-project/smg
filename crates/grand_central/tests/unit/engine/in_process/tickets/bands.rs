@@ -49,6 +49,7 @@ fn a_ticket_waits_its_bands_own_longest_wait() {
         id,
         max_wait_micros,
         filed: true,
+        again: false,
     } = short
     else {
         panic!("{short:?}");

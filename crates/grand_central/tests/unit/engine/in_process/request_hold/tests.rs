@@ -166,6 +166,11 @@ async fn a_request_that_is_held_again_states_no_longer_wait() {
 /// keeps that ticket for a second wait, of no longer a wait, and states it at the second turn.
 #[tokio::test]
 async fn a_hold_waits_again_on_the_ticket_of_a_turn_that_stands_no_more() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Waker},
+    };
     let engine = holding(1, 60_000);
     let members = one_worker();
     let first = ask(engine, &members, None).expect("the load limit has room");
@@ -184,7 +189,10 @@ async fn a_hold_waits_again_on_the_ticket_of_a_turn_that_stands_no_more() {
     let again = held(ask(engine, &members, Some(&hold)));
     assert_eq!(again.id, once.id, "its own ticket");
     assert!(again.max_wait_micros <= once.max_wait_micros, "{again:?}");
-    let wait = hold.turn().expect("the request waits again");
+    // Its wait stands open again: it reads no turn ahead of room.
+    let mut wait = pin!(hold.turn().expect("the request waits again"));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(wait.as_mut().poll(&mut cx).is_pending(), "it waits again");
     sent.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
     engine.sweep(Instant::now());
     let hold = wait.await.expect("the second turn comes");

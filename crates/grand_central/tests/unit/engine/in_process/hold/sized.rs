@@ -931,9 +931,8 @@ async fn a_ticket_keeps_the_part_it_was_issued_for() {
     );
 }
 
-/// The step that a sized request takes inside its decision judges its
-/// turn again as every step does: sends fill the worker ahead of the
-/// request's next ask, and it waits on its own ticket.
+/// The step that a sized request takes inside its decision judges its turn again as every step
+/// does: sends fill the worker ahead of the request's next ask, and it waits on its own ticket.
 #[tokio::test]
 async fn a_sized_requests_turn_that_comes_back_to_a_full_worker_waits_on_its_own_ticket() {
     let (engine, _tree) = lending(sized(stock("cache_aware")));

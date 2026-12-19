@@ -1073,7 +1073,18 @@ fn filed<'m>(
             id,
             max_wait_micros,
             filed,
+            again,
         } => {
+            if again {
+                let turn = Booking {
+                    load_limits,
+                    part,
+                    pools: booked_on,
+                    turn: true,
+                    aged: false,
+                };
+                turn.end(own);
+            }
             // A held request is counted where the file files its ticket: its own ticket that waits on
             // was counted there, and one its host minted itself at that mint. The file files every ask
             // that states no ticket, which a debug build asserts.

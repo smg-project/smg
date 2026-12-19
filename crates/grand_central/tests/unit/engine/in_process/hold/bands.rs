@@ -307,9 +307,8 @@ async fn a_band_under_a_reserve_waits_while_the_reserve_takes_the_band_over_it()
     drop((placed, low));
 }
 
-/// A turn of the band under a reserve comes back to a worker at that
-/// band's mark again: its ticket waits again, and the room that its turn
-/// kept goes to the ticket of the band over it, which the worker has room for.
+/// A turn of the band under a reserve comes back to a worker at that band's mark again: its ticket
+/// waits again, and the room that its turn kept goes to the ticket of the band over it.
 #[tokio::test]
 async fn a_turn_given_back_under_a_reserve_goes_to_the_band_over_it() {
     // The worker holds two sends. The half reserve leaves one for band -100.

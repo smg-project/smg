@@ -1286,3 +1286,47 @@ fn a_turn_by_arrival_in_fits_ahead_removes_the_ticket_from_the_rings() {
     );
     assert_eq!(ring(&tickets), Some(vec![b1]));
 }
+
+/// A ticket that waits again stands in its tenant's line where its number puts it, ahead of its
+/// tenant's later ticket: the tenant's next turn is its own, though tickets of another tenant
+/// stand ahead of it in the order of arrival.
+#[test]
+fn a_ticket_that_waits_again_stands_first_in_its_tenants_line() {
+    let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
+    let asked = [
+        of_tenant(1, A),
+        of_tenant(2, A),
+        of_tenant(3, A),
+        of_tenant(4, B),
+        of_tenant(5, B),
+    ];
+    let [a1, a2, a3, b1, b2] = filed(&tickets, &spec, now, asked);
+    let pool = spec.pool();
+    // The ring gives a turn to each tenant's first ticket.
+    pool.free.set(2);
+    wake(&tickets, ADMISSION, MODEL, pool, now);
+    pool.free.set(0);
+    assert_eq!(stands(&tickets, a1), Some(Wait::Now));
+    assert_eq!(stands(&tickets, b1), Some(Wait::Now));
+
+    // The second tenant's turn comes back to full workers.
+    pool.stands.set(false);
+    let returns = Asked {
+        ticket: Some(b1),
+        ..of_tenant(4, B)
+    };
+    assert_eq!(held_again(tickets.admit(&returns, pool, &spec, now)), b1);
+    pool.stands.set(true);
+    // Its caller ends its turn, and the first tenant's turn is given up.
+    caller_ends_the_turn(pool);
+    tickets.give_up(a1, &spec, now);
+    assert_eq!(lined(&tickets), Some(4), "it stands in a line again");
+
+    let mut waiting = vec![a2, a3, b1, b2];
+    let mut turns = Vec::new();
+    while let Some(id) = next_turn(&tickets, &spec, &waiting, now) {
+        waiting.retain(|waits| *waits != id);
+        turns.push(id);
+    }
+    assert_eq!(turns, [a2, b1, a3, b2], "its tenant's turn is its own");
+}

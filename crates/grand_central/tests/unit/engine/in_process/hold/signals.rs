@@ -211,8 +211,7 @@ async fn the_signals_of_a_load_limit_add_up_in_the_order_of_their_names() {
     task.abort();
 }
 
-/// One report a worker of the list, sampled now: the worker at each place
-/// states that many requests running.
+/// One report a worker of the list, sampled now: each states that many requests running.
 fn running(counts: &[i32]) -> HashMap<String, WorkerLoadResponse> {
     let sampled_at = Some(tokio::time::Instant::now().into_std());
     let report = |&running: &i32| {
@@ -227,16 +226,14 @@ fn running(counts: &[i32]) -> HashMap<String, WorkerLoadResponse> {
     stated.map(|(at, report)| (url(at), report)).collect()
 }
 
-/// The next report of each worker lands, sampled behind its last one, and
-/// the engine's task reads it.
+/// Each worker's next report lands, sampled behind its last one, and the engine's task reads it.
 async fn lands(feed: &TestFeed, counts: &[i32]) {
     tokio::time::advance(Duration::from_millis(10)).await;
     feed.publish(&running(counts));
     settle().await;
 }
 
-/// A load limit of two requests a worker, counted by the worker's report
-/// and this host's sends.
+/// A load limit of two requests a worker, counted by its report and this host's sends.
 fn two_running() -> Value {
     json!({
         "single": [
@@ -254,9 +251,8 @@ fn waits<T>(answer: Result<T, Unplaced>) -> Ticket {
     }
 }
 
-/// A report fills the worker that a ticket's turn was given for, ahead of
-/// the request's next ask: the request waits again on its own ticket, at
-/// its place, and is counted held once.
+/// A report fills the worker that a ticket's turn was given for, ahead of the request's next ask:
+/// the request waits again on its own ticket, at its place, and is counted held once.
 #[tokio::test(start_paused = true)]
 async fn a_turn_that_comes_back_to_a_pool_closed_again_waits_on_its_own_ticket() {
     let engine = hosted(&holding(stock("round_robin"), 1, two_running(), 2));
@@ -298,9 +294,8 @@ async fn a_turn_that_comes_back_to_a_pool_closed_again_waits_on_its_own_ticket()
     task.abort();
 }
 
-/// Two turns are out and a report fills one of the two workers they were
-/// given for: the request that comes back first waits again, and the other
-/// takes the one worker that has room.
+/// Two turns are out and a report fills one of their two workers: the request that comes back
+/// first waits again, and the other takes the one worker that has room.
 #[tokio::test(start_paused = true)]
 async fn of_two_turns_out_over_one_open_worker_the_first_back_waits_again() {
     let engine = hosted(&holding(stock("round_robin"), 1, two_running(), 2));
@@ -335,9 +330,8 @@ async fn of_two_turns_out_over_one_open_worker_the_first_back_waits_again() {
     task.abort();
 }
 
-/// A worker with no report is refused by no load limit that reads one: a
-/// turn that comes back while every worker with a report is full is placed
-/// on it, and waits for no report.
+/// A worker with no report is refused by no load limit that reads one: a turn that comes back
+/// while every worker with a report is full is placed on it, and waits for no report.
 #[tokio::test(start_paused = true)]
 async fn a_turn_that_comes_back_to_a_worker_with_no_report_is_placed_on_it() {
     let engine = hosted(&holding(stock("round_robin"), 1, two_running(), 2));
@@ -359,6 +353,35 @@ async fn a_turn_that_comes_back_to_a_worker_with_no_report_is_placed_on_it() {
     let placed = place(Some(first)).expect("the worker with no report takes it");
     assert!(Arc::ptr_eq(&placed.worker, &list[2]));
     assert_eq!(stood(engine).1, 0);
+    drop(placed);
+    task.abort();
+}
+
+/// No report lands while a turn is out, until each worker's last one is too old: the load limit
+/// counts no worker then, and no load rose. The turn waits on no report: it is taken up.
+#[tokio::test(start_paused = true)]
+async fn a_turn_that_comes_back_to_reports_grown_old_is_taken_up() {
+    let mut document = holding(stock("round_robin"), 1, two_running(), 2);
+    document.view.max_report_age_ms = Some(300);
+    let engine = hosted(&document);
+    let members = PublishedList::new(pool(2));
+    let (feed, channel) = monitor(&running(&[2, 2]));
+    engine.set_loads(channel);
+    let task = spawned(engine.run()).await;
+    let place = |ticket: Option<Ticket>| {
+        let request = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let first = waits(place(None));
+    lands(&feed, &[1, 2]).await;
+    assert_eq!(engine.turn(first).await, Turn::Now);
+
+    // The upkeep's pass finds both reports older than a report may be.
+    engine.sweep(Instant::now() + Duration::from_millis(400));
+    let counted = stood(engine).0;
+    assert!(counted.iter().all(Vec::is_empty), "no worker: {counted:?}");
+    let placed = place(Some(first)).expect("the turn waits on no report");
+    assert_eq!(stood(engine).1, 0, "the turn was taken up");
     drop(placed);
     task.abort();
 }
@@ -403,9 +426,8 @@ async fn a_turn_under_a_profile_that_reads_no_load_waits_again_once() {
     task.abort();
 }
 
-/// A load limit that reads a report alone holds no queue: a turn is judged
-/// again by the load limits that count sends, so it passes where the
-/// report's load limit alone is full, and waits again where the sends' is.
+/// A load limit that reads a report alone holds no queue. A turn is judged again by the limits
+/// that count sends: it passes where the report's limit alone is full, and waits where theirs is.
 #[tokio::test(start_paused = true)]
 async fn a_turn_is_judged_again_by_the_load_limits_that_count_sends() {
     let load_limits = json!({

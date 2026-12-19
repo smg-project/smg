@@ -294,9 +294,8 @@ impl LoadLimits {
         })
     }
 
-    /// Whether a turn that [`Self::book`] took on `pools` for a band of `level` still stands
-    /// where its request takes it up: each pool that counts sends has a worker that the overload
-    /// veto leaves to a pick, beyond the other turns out. Three counts a pool, and no write.
+    /// Whether a turn that [`Self::book`] took on `pools` at `level` still stands at its take-up:
+    /// each pool that counts sends has a worker open to it beyond the other turns out.
     pub(crate) fn turn_stands(&self, pools: u8, level: usize) -> bool {
         let enforced = self.enforced_queue_pools();
         let on = pools & enforced & (FIRST | DECODES);
@@ -307,10 +306,11 @@ impl LoadLimits {
             }
             // Its own count stands among the turns out of a pool that it counts on.
             let others = i64::from(room.turns_out.load(SeqCst)) - i64::from(on & bit != 0);
-            let free = room.free.get(level).map_or(0, |free| free.load(SeqCst));
-            let unreported = room.unreported.get(level);
-            let open = i64::from(free) + unreported.map_or(0, |only| only.load(SeqCst).into());
-            open > others
+            if self.unbooking_closed() {
+                return false;
+            }
+            let open = room.open.get(level).map_or(0, |open| open.load(SeqCst));
+            i64::from(open) > others
         })
     }
 

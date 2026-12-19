@@ -1281,9 +1281,8 @@ fn a_send_that_lands_behind_its_members_leaving_counts_on_no_worker() {
     assert_eq!(room.first(), (5.0, 10.0, 1));
 }
 
-/// Two rooms count one worker, and a report restates it full. The first
-/// room's latch closes with that room's own count, inside the pass: at the
-/// second room's part of the restate an arrival of the first reads it closed.
+/// Two rooms count one worker, and a report restates it full. The first room's latch closes inside
+/// the pass: at the second room's part of the restate an arrival of the first reads it closed.
 #[test]
 fn a_restate_that_fills_a_rooms_last_worker_closes_its_latch_inside_the_pass() {
     let room = room(vec![queued_and_sent(4.0)], 1);
@@ -1613,24 +1612,17 @@ fn two_turns_asked_at_once_take_the_one_worker_with_room_once() {
     assert!(room.load_limits.open(), "the turn ended");
 }
 
-/// A turn is judged again by the workers that the overload veto leaves to
-/// a pick, beyond the other turns out: those with room, and those that a
-/// missing report alone keeps from a new turn. A worker at its limit is none.
+/// A turn is judged again by the workers open to it beyond the other turns out: ready, and over
+/// the mark of no limit that counts them. A report missing or too old closes none: a turn waits on
+/// no report.
 #[test]
-fn a_turn_stands_by_the_workers_open_to_a_pick_beyond_the_other_turns_out() {
+fn a_turn_stands_by_the_workers_open_to_it_beyond_the_other_turns_out() {
     let room = room(vec![queued_and_sent(4.0)], 3);
     let start = Instant::now();
     // Two workers report a queue under their limit, and the third reports nothing.
     room.staffed(&room.loads(&[(0, 1), (1, 1)], start), start);
-    let counts = || {
-        let pool = &room.load_limits.pools[0];
-        (pool.free[0].load(Relaxed), pool.unreported[0].load(Relaxed))
-    };
-    assert_eq!(
-        counts(),
-        (2, 1),
-        "the workers with room, and the one with no report"
-    );
+    let counts = || super::booked::tests::rooms_of(&room.load_limits);
+    assert_eq!(counts(), (2, 3), "the workers with room, and those open");
     let part = Part::of(&request(-100));
     let book = || room.load_limits.book(part, FIRST);
     assert!(book() && book(), "a turn for each worker with room");
@@ -1654,6 +1646,30 @@ fn a_turn_stands_by_the_workers_open_to_a_pick_beyond_the_other_turns_out() {
     room.admitted.reported(&full, &room.clock, last);
     assert_eq!(counts(), (0, 0));
     assert!(!room.load_limits.turn_stands(FIRST, 0));
+
+    // No report lands until each one is too old: no limit counts a worker.
+    let stale = last + MAX_AGE + Duration::from_secs(1);
+    room.admitted.swept(&room.clock, stale);
+    assert_eq!(counts(), (0, 3), "none has room, and none closes a turn");
+    assert!(room.load_limits.turn_stands(FIRST, 0));
+    room.load_limits.unbook(FIRST);
+}
+
+/// A turn that comes back while a turn's release holds the room closed, or while the counts of
+/// unobservable workers are stale, stands no more: [`LoadLimits::candidate`] grants none there.
+#[test]
+fn a_turn_stands_no_more_while_the_room_is_held_closed() {
+    let room = room(vec![queued_and_sent(4.0)], 1);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 1)], start), start);
+    assert!(room.load_limits.book(Part::of(&request(-100)), FIRST));
+    assert!(room.load_limits.turn_stands(FIRST, 0));
+    room.load_limits.mark_unobservable_stale();
+    assert!(room.load_limits.unbooking_closed());
+    assert!(
+        !room.load_limits.turn_stands(FIRST, 0),
+        "the counts are stale"
+    );
     room.load_limits.unbook(FIRST);
 }
 
