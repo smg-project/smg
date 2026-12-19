@@ -213,7 +213,7 @@ impl GossipController {
                     // Pick the peer after the round wait so a member marked
                     // Down or Leaving during the sleep is not treated as live.
                     let targets = self.probe_targets();
-                    let Some(target) = self.peer_to_dial(&targets, probe_round) else {
+                    let Some(target) = self.peer_to_dial(&targets, probe_round, &unprobed) else {
                         log::debug!("No peer address available to connect");
                         continue;
                     };
@@ -322,20 +322,28 @@ impl GossipController {
     }
 
     /// Alternate with join peers so a stalled restart cannot prevent joining.
+    /// A join peer in `unprobed` comes before a live member: that member may
+    /// have dialed this node first and hold nobody of the join peer's mesh.
     fn peer_to_dial(
         &self,
         targets: &BTreeMap<String, NodeState>,
         round: u64,
+        unprobed: &HashSet<usize>,
     ) -> Option<DialTarget> {
-        let alternate = !targets.is_empty()
-            && !self.init_peers.is_empty()
-            && targets
-                .iter()
-                .all(|(name, node)| !self.is_live_peer(name, node));
-        if targets.is_empty() || (alternate && round.is_multiple_of(2)) {
+        let live = targets
+            .iter()
+            .any(|(name, node)| self.is_live_peer(name, node));
+        let alternate = !targets.is_empty() && !self.init_peers.is_empty() && !live;
+        let index = if targets.is_empty() || (alternate && round.is_multiple_of(2)) {
             let round = if alternate { round / 2 } else { round };
             let count = u64::try_from(self.init_peers.len()).ok()?;
-            let index = usize::try_from(round.checked_rem(count)?).ok()?;
+            Some(usize::try_from(round.checked_rem(count)?).ok()?)
+        } else if live {
+            unprobed.iter().min().copied()
+        } else {
+            None
+        };
+        if let Some(index) = index {
             return self.init_peers.get(index).map(|init_peer| DialTarget {
                 key: PeerKey::Join(index),
                 node: NodeState {

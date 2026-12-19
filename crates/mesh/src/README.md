@@ -87,7 +87,7 @@ file of its own.
 | `--mesh-host <ip>` | Bind address of the mesh listener; an IP literal, IPv6 with or without brackets. Default `0.0.0.0`. |
 | `--mesh-port <port>` | The listener's port, default `39527`; must differ from `--port`, `--prometheus-port`, `--health-check-port` and `--admin-port`, and cannot be `0`. |
 | `--mesh-advertise-host <ip>` | The address peers dial for this node; required when `--mesh-host` is unspecified (`0.0.0.0`, `::`). Advertised with `--mesh-port`. |
-| `--mesh-peer-urls <ip:port> ...` | Give separate or comma-separated addresses. With no live peer, the node tries each in turn with independent retry delays doubling from 1 s to 60 s. |
+| `--mesh-peer-urls <ip:port> ...` | Give separate or comma-separated addresses. In its first rounds the node dials each once, whatever its table holds. After that, with no live peer, it tries each in turn with independent retry delays doubling from 1 s to 60 s. |
 | `--mesh-tls-ca-cert`, `--mesh-tls-cert`, `--mesh-tls-key` | Mutual TLS between members: all three or none. The listener then serves TLS with the node certificate and requires a peer certificate from the CA; every dial presents this node's certificate. The node certificate carries the node's IP as a SAN. |
 
 A member whose mesh port is held by another process, or whose TLS material

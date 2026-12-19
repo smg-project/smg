@@ -1032,6 +1032,18 @@ async fn two_members_that_cannot_reach_each_other_stay_alive_through_the_one_tha
     let (addr_b, handler_b) = mtls_node_with("B", ip, vec![addr_a], trusting_both(&certs)).await;
     let (addr_c, handler_c) = mtls_node_with("C", ip, vec![addr_b], mtls_config(&certs)).await;
 
+    // C reaches B before B's first round, which must still dial its join peer A.
+    let c_first = gossip_message::Payload::Ping(Ping {
+        state_sync: Some(StateSync {
+            nodes: vec![node_state("C", addr_c)],
+        }),
+    });
+    let c_to_b = handler_c
+        .dialer
+        .ping(&node_state("B", addr_b), Some(c_first))
+        .await;
+    assert!(c_to_b.is_ok(), "C did not reach B: {c_to_b:?}");
+
     // The bed: A and C refuse each other, B reaches both.
     let a_to_c = handler_a
         .dialer
@@ -1051,6 +1063,9 @@ async fn two_members_that_cannot_reach_each_other_stay_alive_through_the_one_tha
         assert!(from_b.is_ok(), "B did not reach {name}: {from_b:?}");
     }
 
+    let held = |member: &MeshServerHandler| -> Vec<String> {
+        member.state.read().keys().cloned().collect()
+    };
     wait_for(
         || {
             [&handler_a, &handler_b, &handler_c]
@@ -1058,7 +1073,13 @@ async fn two_members_that_cannot_reach_each_other_stay_alive_through_the_one_tha
                 .all(|handler| handler.state.read().len() == 3)
         },
         Duration::from_secs(20),
-        "the three members know each other",
+        std::fmt::from_fn(|f| {
+            let [a, b, c] = [&handler_a, &handler_b, &handler_c].map(held);
+            write!(
+                f,
+                "the three members know each other: A holds {a:?}, B holds {b:?}, C holds {c:?}"
+            )
+        }),
     )
     .await;
 

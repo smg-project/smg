@@ -186,11 +186,11 @@ async fn every_join_peer_is_dialed_under_its_own_retry_state() {
         let round = u64::try_from(index).expect("join index");
         let (controller, state, _) = controller_with_peer(node(name));
         let member = controller
-            .peer_to_dial(&controller.probe_targets(), round)
+            .peer_to_dial(&controller.probe_targets(), round, &HashSet::new())
             .expect("member");
         state.write().remove(name);
         let join = controller
-            .peer_to_dial(&controller.probe_targets(), round)
+            .peer_to_dial(&controller.probe_targets(), round, &HashSet::new())
             .expect("configured join peer");
         let mut retries = HashMap::new();
         let outcome = GossipController::dial_with_backoff(
@@ -227,7 +227,7 @@ async fn every_join_peer_is_dialed_under_its_own_retry_state() {
 
 /// While the table holds nobody to probe, the rounds dial the configured
 /// join peers in turn, each under its placeholder; a member in the table
-/// takes precedence over all of them.
+/// comes after the join peers not dialed yet and before the others.
 #[test]
 fn the_rounds_dial_the_join_peers_in_turn_while_the_table_is_empty() {
     let seeds: Vec<SocketAddr> = vec![
@@ -245,11 +245,12 @@ fn the_rounds_dial_the_join_peers_in_turn_while_the_table_is_empty() {
         Arc::default(),
     );
     let nobody = BTreeMap::new();
+    let unprobed = |join_peers: &[usize]| join_peers.iter().copied().collect::<HashSet<_>>();
 
     let dialed: Vec<(String, String)> = (0..6)
         .map(|round| {
             let peer = controller
-                .peer_to_dial(&nobody, round)
+                .peer_to_dial(&nobody, round, &unprobed(&[]))
                 .expect("a join peer to dial");
             (peer.node.name, peer.node.address)
         })
@@ -268,10 +269,14 @@ fn the_rounds_dial_the_join_peers_in_turn_while_the_table_is_empty() {
     );
 
     let members = BTreeMap::from([("peer-a".to_string(), node("peer-a"))]);
-    let peer = controller.peer_to_dial(&members, 0).expect("a member");
+    let first = [&[2, 1][..], &[2], &[]].map(|join_peers| {
+        let peer = controller.peer_to_dial(&members, 0, &unprobed(join_peers));
+        peer.expect("a peer").node.name
+    });
     assert_eq!(
-        peer.node.name, "peer-a",
-        "a member in the table comes first"
+        first,
+        ["init_peer_1", "init_peer_2", "peer-a"],
+        "a member in the table comes after the join peers not dialed yet"
     );
 
     let alone = GossipController::new(
@@ -283,9 +288,68 @@ fn the_rounds_dial_the_join_peers_in_turn_while_the_table_is_empty() {
         Arc::default(),
     );
     assert!(
-        alone.peer_to_dial(&nobody, 0).is_none(),
+        alone.peer_to_dial(&nobody, 0, &unprobed(&[])).is_none(),
         "no join peer configured, nobody to dial"
     );
+}
+
+/// A member serving pings on loopback, and its controller with `join` for join peers.
+async fn serving_member(
+    name: &str,
+    join: Vec<SocketAddr>,
+) -> (GossipController, ClusterState, SocketAddr) {
+    use crate::{gossip_service::GossipService, tests::test_utils::bind_node};
+
+    let (listener, addr) = bind_node().await;
+    let own = NodeState {
+        address: addr.to_string(),
+        ..node(name)
+    };
+    let state = Arc::new(RwLock::new(BTreeMap::from([(name.to_string(), own)])));
+    let server = GossipService::new(Arc::clone(&state), addr, addr, name)
+        .prepare(Some(listener))
+        .await
+        .expect("prepare the member's gossip service");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the member serves in the background until the test's runtime ends"
+    )]
+    tokio::spawn(server.serve(std::future::pending()));
+    let dialer = Dialer::new(None);
+    let controller =
+        GossipController::new(Arc::clone(&state), addr, name, join, dialer, Arc::default());
+    (controller, state, addr)
+}
+
+/// C joins B and B joins A, which joins nobody. C's first round comes before
+/// B's and puts C in B's table. B's first round still dials A, and B's next
+/// probe of C tells C of A: counted in rounds, every table holds the three.
+#[tokio::test]
+async fn a_member_reached_before_its_first_round_still_dials_its_join_peer() {
+    let (_, a_table, a_addr) = serving_member("A", Vec::new()).await;
+    let (b, b_table, b_addr) = serving_member("B", vec![a_addr]).await;
+    let (c, c_table, _) = serving_member("C", vec![b_addr]).await;
+    let unprobed = HashSet::from([0]);
+    let held = |table: &ClusterState| table.read().keys().cloned().collect::<Vec<_>>();
+
+    let join = c.peer_to_dial(&c.probe_targets(), 0, &unprobed);
+    c.connect_to_peer(&join.expect("C's join peer"))
+        .await
+        .expect("B answers C");
+    assert_eq!(held(&b_table), ["B", "C"], "B after C's first round");
+
+    let first = b.peer_to_dial(&b.probe_targets(), 0, &unprobed);
+    b.connect_to_peer(&first.expect("a peer for B's first round"))
+        .await
+        .expect("B's first dial is answered");
+    assert_eq!(held(&a_table), ["A", "B", "C"], "A after B's first round");
+    assert_eq!(held(&b_table), ["A", "B", "C"], "B after its first round");
+
+    let c_at_b = b_table.read()["C"].clone();
+    b.connect_to_peer(&DialTarget::member(c_at_b))
+        .await
+        .expect("C answers B");
+    assert_eq!(held(&c_table), ["A", "B", "C"], "C after B's probe of it");
 }
 
 #[test]
@@ -306,7 +370,7 @@ fn a_node_named_for_the_first_join_peer_still_records_its_reply() {
         Arc::default(),
     );
     let seed = controller
-        .peer_to_dial(&controller.probe_targets(), 0)
+        .peer_to_dial(&controller.probe_targets(), 0, &HashSet::from([0]))
         .expect("join peer");
     assert_eq!(seed.node.name, own.name);
     let probe = seed.probe(&state.read(), &own.name);
@@ -344,7 +408,7 @@ fn a_join_probe_checks_the_leave_under_the_answering_name() {
             };
             let (controller, state, own) = controller_with_peer(leave.clone());
             let seed = controller
-                .peer_to_dial(&controller.probe_targets(), round)
+                .peer_to_dial(&controller.probe_targets(), round, &HashSet::new())
                 .expect("configured join peer");
             let probe = seed.probe(&state.read(), &own.name);
             if newer_leave {
@@ -1045,7 +1109,7 @@ fn a_ready_socket_is_probed_without_reopening_the_departing_owner() {
         assert_eq!(controller.probe_targets(), targets, "retry after a leave");
         let peers = [0, 1, 2, 3].map(|round| {
             controller
-                .peer_to_dial(&targets, round)
+                .peer_to_dial(&targets, round, &HashSet::from([0, 1]))
                 .expect("a peer")
                 .node
                 .name
@@ -1162,14 +1226,17 @@ fn a_ready_relist_before_a_leave_keeps_the_retired_alias_in_reach() {
     assert!(!controller.has_another_member());
     assert_eq!(
         controller
-            .peer_to_dial(&targets, 0)
+            .peer_to_dial(&targets, 0, &HashSet::new())
             .expect("join peer")
             .node
             .name,
         "init_peer"
     );
     assert_eq!(
-        controller.peer_to_dial(&targets, 1).expect("alias").node,
+        controller
+            .peer_to_dial(&targets, 1, &HashSet::new())
+            .expect("alias")
+            .node,
         alias
     );
     let retry = Probe::start(&targets["pod"], &state.read(), "self");
