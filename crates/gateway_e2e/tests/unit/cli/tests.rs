@@ -1033,6 +1033,21 @@ fn list_prints_a_line_a_cell_and_coverage_its_tables_or_its_findings_then_the_to
     }
 }
 
+/// The crate's own cells are the one input whose check is clean: the gaps file must be exact
+/// for them, by the coverage test over the same folder.
+#[test]
+fn a_clean_coverage_check_prints_the_totals_alone_and_exits_0() {
+    let cells = Path::new(env!("CARGO_MANIFEST_DIR")).join("cells");
+    let read = Coverage::read(&load(&cells, &[]).unwrap()).unwrap();
+    let mut printed = Vec::new();
+    let code = coverage(coverage_args(&cells, true), &mut printed).unwrap();
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(
+        String::from_utf8(printed).unwrap(),
+        format!("{}\n", read.totals())
+    );
+}
+
 #[test]
 fn list_and_coverage_ignore_broken_pipe() {
     let closed = io::ErrorKind::BrokenPipe;

@@ -205,15 +205,12 @@ fn list(args: CellsArgs, out: &mut impl Write) -> Result<ExitCode> {
 
 fn coverage(args: CoverageCmd, out: &mut impl Write) -> Result<ExitCode> {
     let coverage = Coverage::read(&load(&args.cells.cells, &[])?)?;
-    let findings = if args.check {
-        coverage.findings()
+    let (findings, body) = if args.check {
+        let findings = coverage.findings();
+        let body = findings.iter().try_for_each(|line| writeln!(out, "{line}"));
+        (findings, body)
     } else {
-        Vec::new()
-    };
-    let body = if args.check {
-        findings.iter().try_for_each(|line| writeln!(out, "{line}"))
-    } else {
-        write!(out, "{}", coverage.tables())
+        (Vec::new(), write!(out, "{}", coverage.tables()))
     };
     let report = body.and_then(|()| writeln!(out, "{}", coverage.totals()));
     ignore_broken_pipe(report.and_then(|()| out.flush())).context("writing coverage")?;
