@@ -2835,6 +2835,7 @@ fn the_refusal_line_writes_the_callers_model_name_quoted() {
         function: "Router::route_typed_request",
         mode: "Regular",
         pools: &[("regular", RoutingPool::HttpRegular)],
+        canonical: false,
     };
     let throttle = KeyedLogThrottle::new(2, Duration::from_millis(100), REFUSAL_LOG_MODELS);
     let model = "nope\n2026-01-01 00:00:00  WARN forged";
@@ -2884,6 +2885,7 @@ fn a_refusal_is_marked_and_written_once_at_warn_with_the_pools_state() {
         function: "Router::route_typed_request",
         mode: "Regular",
         pools: &[("regular", RoutingPool::HttpRegular)],
+        canonical: false,
     };
     let window = Duration::from_millis(100);
     let throttle = KeyedLogThrottle::new(2, window, REFUSAL_LOG_MODELS);
@@ -3016,6 +3018,7 @@ fn an_unbound_plans_refusal_is_written_under_its_own_sentence_and_allowance() {
         function: "PDRouter::execute_dual_dispatch_attempt",
         mode: "PrefillDecode",
         pools: &[("regular", RoutingPool::HttpRegular)],
+        canonical: false,
     };
     let throttle = KeyedLogThrottle::new(1, Duration::from_secs(60), REFUSAL_LOG_MODELS);
     let refuse = |model: &str| {
@@ -3080,6 +3083,7 @@ fn an_overload_shed_is_marked_and_throttled_under_its_own_allowance() {
         function: "Router::route_typed_request",
         mode: "Regular",
         pools: &[("regular", RoutingPool::HttpRegular)],
+        canonical: false,
     };
     let throttle = KeyedLogThrottle::new(1, Duration::from_secs(60), REFUSAL_LOG_MODELS);
     let refuse = |model: &str| {
@@ -3167,6 +3171,7 @@ fn overload_shed_omits_mismatched_overloaded_field_for_wildcard_and_mixed_transp
         function: "Router::route_typed_request",
         mode: "Regular",
         pools: &[("regular", RoutingPool::HttpRegular)],
+        canonical: false,
     };
     let throttle = KeyedLogThrottle::new(10, Duration::from_secs(60), REFUSAL_LOG_MODELS);
 
@@ -3226,6 +3231,7 @@ fn a_503_for_a_name_without_workers_shares_one_allowance_with_the_other_unknown_
         function: "PDRouter::execute_dual_dispatch_attempt",
         mode: "PrefillDecode",
         pools: &[("regular", RoutingPool::HttpRegular)],
+        canonical: false,
     };
     let window = Duration::from_millis(100);
     let throttle = KeyedLogThrottle::new(2, window, REFUSAL_LOG_MODELS);
@@ -3301,6 +3307,7 @@ fn the_refusal_line_names_the_reason_the_router_gives_not_the_clients_message() 
         function: "WorkerSelectionStage::execute",
         mode: "PrefillDecode",
         pools: &[("regular", RoutingPool::HttpRegular)],
+        canonical: false,
     };
     let throttle = KeyedLogThrottle::new(2, Duration::from_secs(60), REFUSAL_LOG_MODELS);
     let refused = no_available_workers_because(
