@@ -16,8 +16,8 @@
 //! - The watch and a decision travel apart: a decision can name a row whose
 //!   event the watch has not told yet, and the owner passes that target over
 //!   and asks again.
-//! - Where its settings name an engine, the task tells it of each session's
-//!   start and end and of each write of the list, for the engine's page.
+//! - Where its settings name an engine, the engine hears of each session's
+//!   start and end and of each write of the list, for its page.
 //! - The owner's requests ask through the keeper's link and that holder, in a
 //!   cell ([`UnderControllerCell`]) the keeper empties where it stops: a
 //!   request behind the stop asks no controller, and one in flight keeps its own.
@@ -705,21 +705,18 @@ fn lead_lost(error: &Error) -> bool {
     status.code() == Code::Aborted && status.message() == WATCH_LEAD_LOST
 }
 
-/// Tells the keeper's engine that the link holds a session, and that it holds none
-/// where this is dropped: at that session's end, or with the keeper's task.
-struct Standing(&'static InProcess);
-
-impl Standing {
-    fn told(engine: &'static InProcess) -> Self {
-        engine.controller_session(true);
-        Self(engine)
-    }
-}
-
-impl Drop for Standing {
-    fn drop(&mut self) {
-        self.0.controller_session(false);
-    }
+/// Tells `engine` that the link holds a session, and that it holds none at that session's own
+/// end: a request in flight can put that end behind the keeper's stop. The task holds no link.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the task ends with its session, and a shutdown waits for no gauge"
+)]
+fn standing(engine: &'static InProcess, mut ended: watch::Receiver<()>) -> JoinHandle<()> {
+    engine.controller_session(true);
+    tokio::spawn(async move {
+        let _ = ended.changed().await;
+        engine.controller_session(false);
+    })
 }
 
 /// The keeper's loop. Each turn dials `link`'s next session and follows the
@@ -751,10 +748,14 @@ async fn run<G: Generation>(
         let error = match settings.redial(&link, address).await {
             Ok(()) => {
                 let welcomed = Instant::now();
-                let _standing = engine.map(Standing::told);
+                let standing = engine.map(|engine| standing(engine, link.session_end()));
                 let (after, told) = (&after_event, &progress);
                 let ended = kept(&link, &mut watcher, after, told, &mut waits, &mut followed).await;
                 waits.ended(welcomed, Instant::now());
+                // The session is over: the engine hears that ahead of the next one's start.
+                if let Some(standing) = standing {
+                    let _ = standing.await;
+                }
                 ended
             }
             Err(error) => error,
