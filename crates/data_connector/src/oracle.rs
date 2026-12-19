@@ -603,7 +603,7 @@ impl ConversationStorage for OracleConversationStorage {
         let id_str = id.0.clone();
         let schema = self.store.schema.clone();
 
-        let res = self
+        let deleted = self
             .store
             .execute(move |conn| {
                 let s = &schema.conversations;
@@ -614,15 +614,13 @@ impl ConversationStorage for OracleConversationStorage {
                     &format!("DELETE FROM {table} WHERE {col_id} = :1"),
                     &[&id_str],
                 )
+                .and_then(|stmt| stmt.row_count())
                 .map_err(map_oracle_error)
             })
             .await
             .map_err(ConversationStorageError::from_failure)?;
 
-        Ok(res
-            .row_count()
-            .map_err(|e| ConversationStorageError::from_failure(map_oracle_error(e)))?
-            > 0)
+        Ok(deleted > 0)
     }
 }
 
@@ -2047,16 +2045,13 @@ impl ResponseStorage for OracleResponseStorage {
                     ),
                     &[&cutoff_secs],
                 )
+                .and_then(|stmt| stmt.row_count())
                 .map_err(map_oracle_error)
             })
             .await
             .map_err(ResponseStorageError::from_failure)?;
 
-        let deleted = affected
-            .row_count()
-            .map_err(|e| ResponseStorageError::from_failure(map_oracle_error(e)))?
-            as usize;
-        Ok(deleted)
+        Ok(affected as usize)
     }
 
     async fn delete_identifier_responses(
@@ -2087,16 +2082,13 @@ impl ResponseStorage for OracleResponseStorage {
                 );
 
                 conn.execute(&format!("DELETE FROM {table} WHERE {filter}"), &binds[..])
+                    .and_then(|stmt| stmt.row_count())
                     .map_err(map_oracle_error)
             })
             .await
             .map_err(ResponseStorageError::from_failure)?;
 
-        let deleted = affected
-            .row_count()
-            .map_err(|e| ResponseStorageError::from_failure(map_oracle_error(e)))?
-            as usize;
-        Ok(deleted)
+        Ok(affected as usize)
     }
 }
 

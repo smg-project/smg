@@ -110,6 +110,12 @@ fn a_statement_on_a_connection_that_is_gone_reads_as_unavailable() {
         gone.push((0, format!("{wrapped}\nORA-{code:05}: {text}")));
         gone.push((code, format!("ORA-{code:05}: {text}")));
     }
+    // The client library wraps any error that ended the session, not only the three above.
+    gone.push((
+        0,
+        "DPI-1080: connection was closed by ORA-00028\nORA-00028: your session has been killed"
+            .to_string(),
+    ));
     let storage_errors: Vec<&str> = gone
         .iter()
         .filter(|(code, text)| !reads_as_unavailable(*code, text))
