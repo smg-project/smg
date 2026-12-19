@@ -1,0 +1,15 @@
+# The live profile leaves out the overloaded worker; its shadow, twin,
+# reads no load and takes both workers in turn. A controller judges a
+# worker overloaded from 8 queued requests on, where no load limit says
+# otherwise.
+apiVersion: smg.policy/v1
+profiles:
+  live:
+    filter: [not-overloaded]
+    pick: round-robin
+  twin:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: live
+    shadow: twin
