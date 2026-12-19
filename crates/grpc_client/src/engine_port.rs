@@ -26,6 +26,7 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
+use smg_peer_tls::Refusal;
 use smg_worker::{
     connection::engine::{
         AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
@@ -35,7 +36,7 @@ use smg_worker::{
 use tonic::{Status, Streaming};
 
 use crate::{
-    channel::connect_channel_with_timeout,
+    channel::{connect_channel_with_timeout, Channel},
     common_proto::{FlushCacheResponse, KvEventBatch, ProfileResponse, StartProfileRequest},
     engine_labels::{ModelInfo, ServerInfo},
     engine_load::LOAD_SECTIONS,
@@ -75,6 +76,12 @@ fn profiled(answer: ProfileResponse) -> AdminAnswer {
         success: answer.success,
         message: answer.message,
     }
+}
+
+/// Why the channel's side refuses its engine's certificate, by the rule's
+/// code ([`Channel::tls_refusal`]).
+fn peer_refusal_of(channel: &Channel) -> Option<&'static str> {
+    channel.tls_refusal().map(Refusal::code)
 }
 
 /// The answer of a call the family's wire lacks.
@@ -186,6 +193,14 @@ impl EngineConnection for SglangSchedulerClient {
         true
     }
 
+    fn peer_refusal(&self) -> Option<&'static str> {
+        peer_refusal_of(self.channel())
+    }
+
+    fn bind_models(&self, models: &[&str]) {
+        self.channel().bind_models(models.iter().copied());
+    }
+
     async fn health_answer(&self) -> Result<HealthAnswer, Status> {
         let answer = self.health_check().await?;
         Ok(HealthAnswer {
@@ -239,6 +254,14 @@ impl EngineConnection for VllmEngineClient {
 
     fn is_alive(&self) -> bool {
         true
+    }
+
+    fn peer_refusal(&self) -> Option<&'static str> {
+        peer_refusal_of(self.channel())
+    }
+
+    fn bind_models(&self, models: &[&str]) {
+        self.channel().bind_models(models.iter().copied());
     }
 
     async fn health_answer(&self) -> Result<HealthAnswer, Status> {
@@ -296,6 +319,14 @@ impl EngineConnection for TrtllmServiceClient {
         true
     }
 
+    fn peer_refusal(&self) -> Option<&'static str> {
+        peer_refusal_of(self.channel())
+    }
+
+    fn bind_models(&self, models: &[&str]) {
+        self.channel().bind_models(models.iter().copied());
+    }
+
     async fn health_answer(&self) -> Result<HealthAnswer, Status> {
         let answer = self.health_check().await?;
         Ok(HealthAnswer {
@@ -347,6 +378,14 @@ impl EngineConnection for MlxEngineClient {
 
     fn is_alive(&self) -> bool {
         true
+    }
+
+    fn peer_refusal(&self) -> Option<&'static str> {
+        peer_refusal_of(self.channel())
+    }
+
+    fn bind_models(&self, models: &[&str]) {
+        self.channel().bind_models(models.iter().copied());
     }
 
     async fn health_answer(&self) -> Result<HealthAnswer, Status> {
@@ -401,6 +440,14 @@ impl EngineConnection for TokenSpeedSchedulerClient {
 
     fn is_alive(&self) -> bool {
         true
+    }
+
+    fn peer_refusal(&self) -> Option<&'static str> {
+        peer_refusal_of(self.channel())
+    }
+
+    fn bind_models(&self, models: &[&str]) {
+        self.channel().bind_models(models.iter().copied());
     }
 
     async fn health_answer(&self) -> Result<HealthAnswer, Status> {

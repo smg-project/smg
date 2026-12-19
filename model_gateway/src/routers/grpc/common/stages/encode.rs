@@ -328,8 +328,10 @@ impl PreparedEncodeItem {
                         Err(STALE_POOL_TLS_POLICY.to_string())
                     }
                     EncodeTarget::Grpc => {
+                        let models: Vec<&str> = worker.metadata().spec.model_names().collect();
                         send_tokenspeed_encode_rpc(
                             worker.base_url(),
+                            &models,
                             EngineDial::for_worker(worker)?,
                             request,
                             count,

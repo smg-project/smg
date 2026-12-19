@@ -341,6 +341,9 @@ The stock image holds neither command, so the provider cannot start there: run i
   Register these workers on a standalone gateway.
   Workers added by `RegisterWorker` receive no key.
 
+- A keyed `grpcs://` worker is refused.
+  The worker channel sends no key under TLS.
+
 - The key stays in the process.
   No row, log, watch, snapshot or replication frame holds it.
 

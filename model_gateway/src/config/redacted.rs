@@ -156,6 +156,8 @@ const PLAIN: &[&str] = &[
     "grand_central_answer_wait_ms",
     "grand_central_ca_cert_path",
     "gateway_api",
+    "server_peer_rules",
+    "require_peer_tls",
 ];
 
 /// The fields `redacted` rewrites before they leave, as the classification

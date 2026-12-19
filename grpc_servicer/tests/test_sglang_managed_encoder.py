@@ -2019,6 +2019,90 @@ async def test_serve_uses_mm_dtype_mm_max_inflight_and_zmq_socket_dir(monkeypatc
         await epd_launcher.serve(dict(config, processor_options={"model_id": "m"}), args)
 
 
+def test_run_server_refuses_the_encoder_under_the_tls_variables(monkeypatch, caplog):
+    """The managed encoder's listeners are plain: a launch that set the
+    servicer's TLS variables is refused before the encoder starts, with the
+    one error line and the exit code of a configuration error."""
+    from smg_grpc_servicer.sglang import rust
+
+    started = []
+    monkeypatch.setattr(rust, "resolve_servicer_impl", lambda args: "rust")
+    monkeypatch.setattr(epd_launcher, "encoder_main", lambda args: started.append(args))
+    monkeypatch.setenv("SMG_SERVICER_TLS_CERT_PATH", "/tls/chain.pem")
+    with caplog.at_level("ERROR"), pytest.raises(SystemExit) as refused:
+        epd_launcher.run_server(SimpleNamespace(encoder_only=True))
+    assert refused.value.code == 2
+    assert refused.value.__cause__ is None and refused.value.__suppress_context__
+    said = [record.getMessage() for record in caplog.records]
+    assert len(said) == 1, said
+    assert "servicer configuration error: SMG_SERVICER_TLS_CERT_PATH is set" in said[0]
+    assert "the managed encoder serves no TLS" in said[0]
+    assert started == []
+    monkeypatch.delenv("SMG_SERVICER_TLS_CERT_PATH")
+    epd_launcher.run_server(SimpleNamespace(encoder_only=True))
+    assert len(started) == 1
+
+
+def test_run_server_answers_a_managed_workers_configuration_error_with_its_exit(
+    monkeypatch, tmp_path, caplog
+):
+    """A managed prefill or decode worker whose servicer refuses a setting
+    (under TLS the Rust server refuses every managed worker) ends the same
+    way: one error line and exit code 2, not a traceback."""
+    from smg_grpc_servicer.rust_lifecycle import ServicerConfigError
+    from smg_grpc_servicer.sglang import rust
+
+    class RefusingLauncher:
+        async def serve(self, args):
+            raise ServicerConfigError("managed workers cannot serve under TLS")
+
+    monkeypatch.setattr(rust, "resolve_servicer_impl", lambda args: "rust")
+    monkeypatch.setattr(epd_launcher, "complete", lambda args, mode: {"role": "decode"})
+    monkeypatch.setattr(epd_launcher, "launcher", lambda config: RefusingLauncher())
+    monkeypatch.setattr(epd_plugin, "load_role_hooks", lambda: None)
+    monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path))
+    # Record unset variables so teardown restores direct launcher writes.
+    for name in (epd_plugin.ROLE_ENV, epd_plugin.EVENTS_ENV):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    args = SimpleNamespace(encoder_only=False, disaggregation_mode="decode")
+    with caplog.at_level("ERROR"), pytest.raises(SystemExit) as refused:
+        epd_launcher.run_server(args)
+    assert refused.value.code == 2
+    assert "managed workers cannot serve under TLS" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("impl", "role", "said"),
+    [
+        ("python", "decode", "managed EPD requires the Rust servicer"),
+        ("rust", "null", "managed P/D requires native --disaggregation-mode prefill or decode"),
+    ],
+    ids=["python-servicer", "no-role"],
+)
+def test_run_server_answers_what_it_refuses_itself_with_the_configuration_exit(
+    monkeypatch, caplog, impl, role, said
+):
+    """The entry refuses two launches before anything is built: one that
+    chose the Python servicer, and one with no prefill or decode role. Each
+    ends as a configuration error does: one error line and exit code 2, not
+    a traceback."""
+    from smg_grpc_servicer.sglang import rust
+
+    built = []
+    monkeypatch.setattr(rust, "resolve_servicer_impl", lambda args: impl)
+    monkeypatch.setattr(epd_launcher, "complete", lambda args, mode: {"role": mode})
+    monkeypatch.setattr(epd_launcher, "launcher", lambda config: built.append(config))
+    args = SimpleNamespace(encoder_only=False, disaggregation_mode=role)
+    with caplog.at_level("ERROR"), pytest.raises(SystemExit) as refused:
+        epd_launcher.run_server(args)
+    assert refused.value.code == 2
+    assert refused.value.__cause__ is None and refused.value.__suppress_context__
+    lines = [record.getMessage() for record in caplog.records]
+    assert lines == [f"servicer configuration error: {said}"]
+    assert built == []
+
+
 def test_run_server_uses_zmq_socket_dir_and_clears_stale_events_for_decode(monkeypatch, tmp_path):
     from smg_grpc_servicer.sglang import rust
 

@@ -767,6 +767,29 @@ mod tests {
         }
     }
 
+    /// A key is refused at a worker dialled under TLS. The reason says the
+    /// rule and what to do. It asks for no TLS: such a worker has it.
+    #[test]
+    fn a_keyed_worker_under_tls_is_told_to_register_without_its_key() {
+        use crate::identity::metadata::{check_worker_key, KEYED_GRPC_NEEDS_TLS};
+
+        for (url, mode) in [
+            ("grpcs://worker:50051", None),
+            ("grpcs://worker:50051", Some(ConnectionMode::Grpc)),
+            ("https://worker:50051", Some(ConnectionMode::Grpc)),
+        ] {
+            let reason = check_worker_key(url, mode, true).expect_err("a keyed worker under TLS");
+            assert_eq!(reason, KEYED_GRPC_NEEDS_TLS, "{url}");
+            assert!(reason.contains("sends no API key"), "{url}: {reason}");
+            assert!(reason.contains("without one"), "{url}: {reason}");
+            assert!(!reason.contains("requires"), "{url}: {reason}");
+            assert!(!reason.contains("does not support"), "{url}: {reason}");
+        }
+        check_worker_key("grpc://worker:50051", None, true).expect("a keyed grpc:// worker");
+        check_worker_key("grpcs://worker:50051", Some(ConnectionMode::Grpc), false)
+            .expect("a grpcs:// worker without a key");
+    }
+
     #[tokio::test]
     async fn a_keyed_grpc_worker_with_an_http_url_cannot_reuse_a_connection() {
         use crate::test_support::{CountingConnector, NoEngine};

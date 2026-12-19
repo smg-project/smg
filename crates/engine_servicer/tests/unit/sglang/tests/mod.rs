@@ -4875,6 +4875,150 @@ fn managed_test_config(role: &str) -> ManagedConfig {
     }
 }
 
+/// Under TLS a KV-event publisher another host reaches is refused before
+/// the servicer reads a file or binds
+/// (`ServicerConfig::validate_with_publisher`).
+#[test]
+fn a_publisher_another_host_reaches_is_refused_under_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut model = model_info();
+    model.kv_events_endpoint = "tcp://*:5557".to_string();
+    let mut config = config(dir.path(), "tcp://127.0.0.1:29999", model);
+    config.servicer.tls = Some(crate::ServicerTls::with_no_files(dir.path()));
+    let Err(ServicerError::InvalidConfig(reason)) = SglangServicerServer::start(config) else {
+        panic!("a servicer under TLS starts beside a publisher on every interface");
+    };
+    assert!(
+        reason.starts_with(
+            "kv_events_endpoint must be ipc://<path>, or a loopback tcp:// address with"
+        ),
+        "{reason}"
+    );
+}
+
+/// Under TLS an `ipc://` path is refused as the publisher's when the
+/// launcher runs several data-parallel ranks: the servicer would reach the
+/// first rank's publisher alone (`Publisher::ranks`).
+#[test]
+fn one_ipc_publisher_path_for_several_ranks_is_refused_under_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut model = model_info();
+    model.kv_events_endpoint = "ipc:///tmp/kv-events.sock".to_string();
+    model.data_parallel_size = 2;
+    let mut config = config(dir.path(), "tcp://127.0.0.1:29999", model);
+    config.servicer.tls = Some(crate::ServicerTls::with_no_files(dir.path()));
+    let Err(ServicerError::InvalidConfig(reason)) = SglangServicerServer::start(config) else {
+        panic!("a servicer under TLS starts with one ipc:// publisher path for two ranks");
+    };
+    assert!(
+        reason.starts_with("kv_events_endpoint cannot be an ipc:// path when the servicer"),
+        "{reason}"
+    );
+    assert!(
+        reason.ends_with("each rank takes the next port"),
+        "{reason}"
+    );
+}
+
+/// Under TLS a `tcp://` address of one host is refused as the publisher's,
+/// unless the launcher wrote that SGLang binds it
+/// (`kv_events_publisher_binds`: `"bind": true` on a release that reads
+/// the flag). Without that word SGLang's publisher connects to the address
+/// and binds nothing, so the servicer would relay no event. With the
+/// launcher's word that SGLang is told not to bind (`"bind": false`), the
+/// publisher connects to every endpoint, and an `ipc://` path is refused
+/// as well.
+#[test]
+fn a_publisher_address_sglang_is_not_told_to_bind_is_refused_under_tls() {
+    const LOOPBACK: &str = "tcp://127.0.0.1:5557";
+    let start = |endpoint: &str, binds: Option<bool>| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut model = model_info();
+        model.kv_events_endpoint = endpoint.to_string();
+        if let Some(binds) = binds {
+            let mut args: serde_json::Value =
+                serde_json::from_str(&model.server_args_json).unwrap();
+            args["kv_events_publisher_binds"] = binds.into();
+            model.server_args_json = args.to_string();
+        }
+        let mut config = config(dir.path(), "tcp://127.0.0.1:29999", model);
+        config.servicer.tls = Some(crate::ServicerTls::with_no_files(dir.path()));
+        match SglangServicerServer::start(config) {
+            Err(ServicerError::InvalidConfig(reason)) => reason,
+            Err(other) => other.to_string(),
+            Ok(_) => panic!("a servicer with no TLS files starts"),
+        }
+    };
+
+    let reason = start(LOOPBACK, None);
+    assert!(
+        reason.contains("SGLang's publisher connects to a tcp:// address of one host"),
+        "{reason}"
+    );
+    // Told to bind, SGLang binds no address of IPv6 all the same: its
+    // publisher turns none on.
+    let reason = start("tcp://[::1]:5557", Some(true));
+    assert!(
+        reason.contains("SGLang's publisher turns no IPv6 on for an address it is given"),
+        "{reason}"
+    );
+    for endpoint in [LOOPBACK, "ipc:///tmp/kv-events.sock"] {
+        let reason = start(endpoint, Some(false));
+        assert!(
+            reason.starts_with("kv_events_endpoint cannot go with \"bind\": false"),
+            "{endpoint}: {reason}"
+        );
+    }
+    // Told to bind, the address passes, and so does a path the launch says
+    // nothing of: the start fails later, at the TLS files this test has
+    // none of.
+    for (endpoint, binds) in [(LOOPBACK, Some(true)), ("ipc:///tmp/kv-events.sock", None)] {
+        let reason = start(endpoint, binds);
+        assert!(
+            !reason.contains("kv_events_endpoint"),
+            "{endpoint}: {reason}"
+        );
+    }
+}
+
+/// A language-side worker sends each request's media references on to the
+/// encoders in plain text: its servicer refuses a TLS setting by that
+/// reason, before it reads a file or binds.
+#[test]
+fn a_language_only_worker_refuses_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path(), &handshake_address(dir.path()), model_info());
+    ScriptedDispatcher::new(DispatchAnswer::Encoders).configure(1)(&mut config);
+    config.servicer.tls = Some(crate::ServicerTls::with_no_files(dir.path()));
+    let Err(ServicerError::InvalidConfig(reason)) = SglangServicerServer::start(config) else {
+        panic!("a language-only worker under TLS starts");
+    };
+    assert_eq!(
+        reason,
+        "a language-only worker cannot serve under TLS: its encode dispatch sends media \
+         references to the encoders in plain text"
+    );
+}
+
+/// A managed pool's media comes through the encoder server, whose listener
+/// has no TLS: the pool's servicer refuses a TLS setting by that reason,
+/// before it reads a file or binds.
+#[test]
+fn a_managed_pool_refuses_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path(), &handshake_address(dir.path()), model_info());
+    config.servicer.tls = Some(crate::ServicerTls::with_no_files(dir.path()));
+    let Err(ServicerError::InvalidConfig(reason)) =
+        SglangServicerServer::start_managed(config, managed_test_config("decode"))
+    else {
+        panic!("a managed pool under TLS starts");
+    };
+    assert_eq!(
+        reason,
+        "managed workers cannot serve under TLS: the managed encoder's listener has none"
+    );
+}
+
 fn prepared_binding(prefill_rid: &str, decode_rid: &str) -> InputBinding {
     use smg_grpc_client::sglang_managed::{proto, LAYOUT};
     InputBinding {

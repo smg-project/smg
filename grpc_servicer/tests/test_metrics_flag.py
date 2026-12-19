@@ -269,6 +269,342 @@ def test_serve_passes_the_metrics_bind_address_to_the_rust_server(
     assert stopped, "a launch that fails stops the already bound server"
 
 
+class _WarmingLauncher(_Launcher):
+    """A launcher with a planned warm-up, which counts the times it was asked
+    for the plan's inputs."""
+
+    warmup_env = "X_WARMUP"
+    planned = 0
+
+    def warmup_inputs(self, args, facts):
+        self.planned += 1
+        return None
+
+
+@pytest.mark.parametrize("under_tls", [False, True], ids=["plain", "tls"])
+def test_serve_passes_the_listeners_tls_and_plans_no_warmup_under_it(
+    monkeypatch, tmp_path, caplog, under_tls
+):
+    """The TLS of the listener reaches the Rust server as the environment
+    gives it. Under it no warm-up is planned: the warm-up dials the servicer's
+    own listener with no certificate, and the launcher says so once."""
+    created: dict = {}
+
+    class FakeServer:
+        def __init__(self, **kwargs):
+            created.update(kwargs)
+            self.address = kwargs["bind_address"]
+            self.metrics_address = kwargs["metrics_bind_address"]
+
+        def stop(self, timeout_secs=5.0):
+            pass
+
+    for name in rust_lifecycle.TLS_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    if under_tls:
+        monkeypatch.setenv("SMG_SERVICER_TLS_CERT_PATH", "/tls/chain.pem")
+        monkeypatch.setenv("SMG_SERVICER_TLS_KEY_PATH", "/tls/key.pem")
+        monkeypatch.setenv("SMG_SERVICER_TLS_CA_CERT_PATHS", "/tls/roots.pem")
+        monkeypatch.setenv(
+            "SMG_SERVICER_TLS_CALLERS", "spiffe://example/router=/pkg.Engine/Generate"
+        )
+    monkeypatch.delenv("X_WARMUP", raising=False)
+    monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path))
+    _install(monkeypatch, "smg")
+    _install(
+        monkeypatch,
+        "smg.servicer",
+        TestGrpcServer=FakeServer,
+        init_servicer_tracing=lambda level=None: None,
+    )
+    launcher = _WarmingLauncher()
+    caplog.set_level("WARNING")
+    with pytest.raises(RuntimeError, match="the launch is where this test stops"):
+        asyncio.run(launcher.serve(SimpleNamespace(host="127.0.0.1", port=50051)))
+    said = "Planned warm-up off: the servicer's listener is under TLS"
+    if under_tls:
+        assert created["tls"] == {
+            "cert_path": "/tls/chain.pem",
+            "key_path": "/tls/key.pem",
+            "ca_cert_paths": ["/tls/roots.pem"],
+            "deny_list_path": None,
+            "allow_list_path": None,
+            "callers": [("spiffe://example/router", ["/pkg.Engine/Generate"])],
+        }
+        assert launcher.planned == 0
+        assert caplog.text.count(said) == 1
+    else:
+        assert "tls" not in created, "a plain listener names no TLS to the binding"
+        assert launcher.planned == 1
+        assert said not in caplog.text
+
+
+@pytest.mark.parametrize("under_tls", [False, True], ids=["plain", "tls"])
+def test_serve_with_a_binding_from_before_the_tls_keyword(monkeypatch, tmp_path, under_tls):
+    """A binding from before the ``tls`` keyword still builds a plain server.
+    Asked for TLS it has none to give, and the launch is refused by name: a
+    servicer meant for TLS does not come up plain."""
+    built: list = []
+
+    class OlderServer:
+        """The keywords the launcher passed before the listener's TLS, and
+        no other."""
+
+        def __init__(
+            self,
+            *,
+            bind_address,
+            ipc_base_url,
+            handshake_address,
+            engine_count,
+            tokenizer_dir,
+            engine_startup_timeout_secs,
+            engine_startup_ceiling_secs,
+            engine_silence_timeout_secs,
+            engine_prefill_tokens_per_sec,
+            metrics_bind_address,
+            warmup_nonce,
+            data_parallel_size,
+            kv_events_endpoint,
+            model_path,
+        ):
+            built.append(bind_address)
+            self.address = bind_address
+            self.metrics_address = metrics_bind_address
+
+        def stop(self, timeout_secs=5.0):
+            pass
+
+    for name in rust_lifecycle.TLS_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    if under_tls:
+        monkeypatch.setenv("SMG_SERVICER_TLS_CERT_PATH", "/tls/chain.pem")
+        monkeypatch.setenv("SMG_SERVICER_TLS_KEY_PATH", "/tls/key.pem")
+        monkeypatch.setenv("SMG_SERVICER_TLS_CA_CERT_PATHS", "/tls/roots.pem")
+        monkeypatch.setenv(
+            "SMG_SERVICER_TLS_CALLERS", "spiffe://example/router=/pkg.Engine/Generate"
+        )
+    monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path))
+    _install(monkeypatch, "smg")
+    _install(
+        monkeypatch,
+        "smg.servicer",
+        TestGrpcServer=OlderServer,
+        init_servicer_tracing=lambda level=None: None,
+    )
+    args = SimpleNamespace(host="127.0.0.1", port=50051)
+    if under_tls:
+        with pytest.raises(rust_lifecycle.ServicerConfigError, match="takes no TLS"):
+            asyncio.run(_Launcher().serve(args))
+        assert not built
+    else:
+        with pytest.raises(RuntimeError, match="the launch is where this test stops"):
+            asyncio.run(_Launcher().serve(args))
+        assert built == ["127.0.0.1:50051"]
+
+
+@pytest.mark.parametrize(
+    ("refusal", "said"),
+    [
+        (
+            "invalid servicer config: kv_events_endpoint must be ipc://<path> when the "
+            "servicer serves under TLS",
+            "--kv-events-config endpoint: invalid servicer config: kv_events_endpoint must be",
+        ),
+        (
+            "invalid servicer config: kv_events_replay_endpoint must be ipc://<path>",
+            "--kv-events-config replay_endpoint: invalid servicer config: kv_events_replay_endpoint",
+        ),
+        (
+            "invalid servicer config: tls.callers: 'spiffe://example/router': 'Generate' is no "
+            "full method name (/package.Service/Method)",
+            "SMG_SERVICER_TLS_CALLERS: invalid servicer config: tls.callers: ",
+        ),
+        (
+            "invalid servicer config: a language-only worker cannot serve under TLS",
+            "invalid servicer config: a language-only worker cannot serve under TLS",
+        ),
+    ],
+    ids=["kv-endpoint", "kv-replay-endpoint", "callers", "no-field"],
+)
+def test_serve_answers_a_setting_the_rust_server_refuses_as_a_configuration_error(
+    monkeypatch, tmp_path, refusal, said
+):
+    """The Rust server refuses a setting as it is built, with a
+    ``ValueError`` that names its own field. The launch ends as it does for
+    any other knob: a :class:`ServicerConfigError`, which the entry points
+    answer with one line and exit code 2. The line leads with the flag or the
+    variable the operator set, where the server's name is another."""
+
+    def refuses(**kwargs):
+        raise ValueError(refusal)
+
+    for name in rust_lifecycle.TLS_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path))
+    _install(monkeypatch, "smg")
+    _install(
+        monkeypatch,
+        "smg.servicer",
+        TestGrpcServer=refuses,
+        init_servicer_tracing=lambda level=None: None,
+    )
+    with pytest.raises(rust_lifecycle.ServicerConfigError) as refused:
+        asyncio.run(_Launcher().serve(SimpleNamespace(host="127.0.0.1", port=50051)))
+    assert str(refused.value).startswith(said), str(refused.value)
+    assert isinstance(refused.value.__cause__, ValueError)
+
+
+TLS_FILES_ERROR = "servicer failed to start: the TLS files of the gRPC listener: "
+
+
+@pytest.mark.parametrize(
+    ("failure", "said"),
+    [
+        (
+            TLS_FILES_ERROR + "the peer TLS files do not read: /tls/key.pem: No such file or "
+            "directory (os error 2)",
+            "SMG_SERVICER_TLS_KEY_PATH: servicer failed to start: the TLS files of the gRPC "
+            "listener: the peer TLS files do not read: /tls/key.pem: No such file",
+        ),
+        (
+            TLS_FILES_ERROR + "the peer TLS files do not read: /tls/more-roots.pem: holds no "
+            "certificate",
+            "SMG_SERVICER_TLS_CA_CERT_PATHS: servicer failed to start: ",
+        ),
+        (
+            TLS_FILES_ERROR + "the peer TLS files do not read: /tls/key.pem.denied: Permission "
+            "denied",
+            "SMG_SERVICER_TLS_DENY_LIST_PATH: servicer failed to start: ",
+        ),
+        (
+            TLS_FILES_ERROR + "the peer TLS configuration does not build: no key the provider "
+            "takes",
+            "SMG_SERVICER_TLS_CERT_PATH: servicer failed to start: ",
+        ),
+    ],
+    ids=["key", "second-root", "longest-path", "no-path"],
+)
+def test_serve_answers_tls_files_that_do_not_read_as_a_configuration_error(
+    monkeypatch, tmp_path, failure, said
+):
+    """The Rust server reads its TLS files as it starts, and a file that
+    does not read is a ``RuntimeError`` that names its path. The launch ends
+    as it does for any other knob: a :class:`ServicerConfigError`, which the
+    entry points answer with one line and exit code 2, not a traceback. The
+    line leads with the variable the path was set with: the longest path the
+    error holds, where one path starts another."""
+
+    def fails(**kwargs):
+        raise RuntimeError(failure)
+
+    for name in rust_lifecycle.TLS_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("SMG_SERVICER_TLS_CERT_PATH", "/tls/chain.pem")
+    monkeypatch.setenv("SMG_SERVICER_TLS_KEY_PATH", "/tls/key.pem")
+    monkeypatch.setenv("SMG_SERVICER_TLS_CA_CERT_PATHS", "/tls/roots.pem, /tls/more-roots.pem")
+    monkeypatch.setenv("SMG_SERVICER_TLS_CALLERS", "spiffe://example/router=/pkg.Engine/Generate")
+    # The key's path starts the deny list's.
+    monkeypatch.setenv("SMG_SERVICER_TLS_DENY_LIST_PATH", "/tls/key.pem.denied")
+    monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path))
+    _install(monkeypatch, "smg")
+    _install(
+        monkeypatch,
+        "smg.servicer",
+        TestGrpcServer=fails,
+        init_servicer_tracing=lambda level=None: None,
+    )
+    with pytest.raises(rust_lifecycle.ServicerConfigError) as refused:
+        asyncio.run(_Launcher().serve(SimpleNamespace(host="127.0.0.1", port=50051)))
+    assert str(refused.value).startswith(said), str(refused.value)
+    assert isinstance(refused.value.__cause__, RuntimeError)
+
+
+@pytest.mark.parametrize("under_tls", [False, True], ids=["plain", "tls"])
+def test_serve_leaves_any_other_start_error_of_the_rust_server_as_it_is(
+    monkeypatch, tmp_path, under_tls
+):
+    """A start error that is not of the TLS files is no configuration error:
+    a port that is taken, say. It stays a ``RuntimeError``, under TLS too.
+    And with no TLS asked for, an error that names TLS files is not read as
+    the launch's own."""
+    failure = (
+        "servicer failed to start: bind 127.0.0.1:50051: Address already in use"
+        if under_tls
+        else TLS_FILES_ERROR + "the peer TLS files do not read: /tls/key.pem"
+    )
+
+    def fails(**kwargs):
+        raise RuntimeError(failure)
+
+    for name in rust_lifecycle.TLS_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    if under_tls:
+        monkeypatch.setenv("SMG_SERVICER_TLS_CERT_PATH", "/tls/chain.pem")
+        monkeypatch.setenv("SMG_SERVICER_TLS_KEY_PATH", "/tls/key.pem")
+        monkeypatch.setenv("SMG_SERVICER_TLS_CA_CERT_PATHS", "/tls/roots.pem")
+        monkeypatch.setenv(
+            "SMG_SERVICER_TLS_CALLERS", "spiffe://example/router=/pkg.Engine/Generate"
+        )
+    monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path))
+    _install(monkeypatch, "smg")
+    _install(
+        monkeypatch,
+        "smg.servicer",
+        TestGrpcServer=fails,
+        init_servicer_tracing=lambda level=None: None,
+    )
+    with pytest.raises(RuntimeError) as raised:
+        asyncio.run(_Launcher().serve(SimpleNamespace(host="127.0.0.1", port=50051)))
+    assert not isinstance(raised.value, rust_lifecycle.ServicerConfigError)
+    assert str(raised.value) == failure
+
+
+def test_serve_leaves_a_configuration_error_of_the_launchers_own_as_it_is(monkeypatch, tmp_path):
+    """A hook of the launcher that refuses a knob says so in its own words:
+    they are not read as the Rust server's."""
+
+    class Refusing(_Launcher):
+        def server_extras(self, args, tokenizer_dir):
+            raise rust_lifecycle.ServicerConfigError("X_KNOB=7: kv_events_endpoint is not for it")
+
+    for name in rust_lifecycle.TLS_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path))
+    _install(monkeypatch, "smg")
+    _install(
+        monkeypatch,
+        "smg.servicer",
+        TestGrpcServer=lambda **kwargs: None,
+        init_servicer_tracing=lambda level=None: None,
+    )
+    with pytest.raises(rust_lifecycle.ServicerConfigError) as refused:
+        asyncio.run(Refusing().serve(SimpleNamespace(host="127.0.0.1", port=50051)))
+    assert str(refused.value) == "X_KNOB=7: kv_events_endpoint is not for it"
+
+
+def test_serve_refuses_a_part_of_the_listeners_tls_before_the_server_is_built(
+    monkeypatch, tmp_path
+):
+    """A certificate with no key is a servicer meant for TLS: it is refused
+    with the launcher's other knobs, and no server is built."""
+    built: list = []
+    for name in rust_lifecycle.TLS_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("SMG_SERVICER_TLS_CERT_PATH", "/tls/chain.pem")
+    monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path))
+    _install(monkeypatch, "smg")
+    _install(
+        monkeypatch,
+        "smg.servicer",
+        TestGrpcServer=lambda **kwargs: built.append(kwargs),
+        init_servicer_tracing=lambda level=None: None,
+    )
+    with pytest.raises(rust_lifecycle.ServicerConfigError, match="also needs"):
+        asyncio.run(_Launcher().serve(SimpleNamespace(host="127.0.0.1", port=50051)))
+    assert not built
+
+
 def test_serve_draws_the_handshake_port_clear_of_the_grpc_and_metrics_ports(monkeypatch, tmp_path):
     created: dict = {}
     excluded: list = []

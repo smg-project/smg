@@ -1850,6 +1850,102 @@ not name the backend. A router shapes a forced tool call's grammar by it: the
 thought and then the calls, so the call is not forced into the thought. The
 engine's own servicer does not report the field.
 
+### TLS on the Rust request path
+
+The gRPC listener of the Rust request path serves under TLS when these
+variables are set, whichever engine the launcher starts. A client then shows a
+certificate that passes the listener's rules or is refused at the handshake,
+and may call only the methods of its rule.
+
+| Variable | Value |
+|---|---|
+| `SMG_SERVICER_TLS_CERT_PATH` | The servicer's certificate chain (PEM) |
+| `SMG_SERVICER_TLS_KEY_PATH` | The key of that certificate (PEM) |
+| `SMG_SERVICER_TLS_CA_CERT_PATHS` | The trust roots (PEM): one path, or several between commas |
+| `SMG_SERVICER_TLS_CALLERS` | The clients served, and what each may call: `name=method,method` rules between semicolons |
+| `SMG_SERVICER_TLS_DENY_LIST_PATH` | Optional: a file of certificate serial numbers no client may present |
+| `SMG_SERVICER_TLS_ALLOW_LIST_PATH` | Optional: a file of certificate serial numbers a client presents one of |
+
+A caller's name is the URI name of its certificate: an exact name
+(`spiffe://cluster/router`), every name with a start (`spiffe://cluster/*`), or
+a pattern with `{model}`. A method is its full name on the wire, as in
+`spiffe://cluster/router=/vllm.grpc.engine.VllmEngine/Generate,/vllm.grpc.engine.VllmEngine/Abort`.
+The files are read again when they change, without a restart.
+
+A client whose certificate runs out of date keeps its connection for 180
+seconds more, for the calls in flight on it. A new call on that connection is
+answered `UNAVAILABLE`: the client dials again, with a certificate in date.
+
+The first four variables go together. A set that lacks one is refused before
+the port is bound: a servicer meant for TLS does not come up plain. With none
+set the listener is plain, as before. A file that does not read ends the
+launch the same way, before the engine starts: one error line that leads
+with the file's variable and names its path, and exit code 2.
+
+Only the Rust request path reads the variables. A launch through this package
+that sets one and serves by anything else is refused before its engine starts,
+with one error line that names the variable: the Python servicers
+(`--servicer-impl python`), the MLX servicer, TensorRT-LLM's own servicer
+started by `python -m smg_grpc_servicer.trtllm`, and SGLang's managed encoder
+would come up in plain text.
+
+One launch is outside this package. `trtllm-serve <model> --grpc
+--grpc-protocol smg` without `SMG_TRTLLM_SERVICER_IMPL=rust` runs the servicer
+in TensorRT-LLM's own tree, which reads none of these variables: it comes up
+in plain text with them set, and nothing here refuses it. Under TLS, start
+TensorRT-LLM with `SMG_TRTLLM_SERVICER_IMPL=rust`.
+
+Under TLS:
+
+- The engine's wire stays on the servicer's host: an `ipc://` path or a
+  loopback `tcp://` address. It carries requests in plain text, so a
+  multi-node layout whose engines dial the servicer over the network is
+  refused. SGLang's multi-node attention DP is such a layout, and the
+  launcher refuses it on every node: a follower node starts no servicer,
+  and would dial the leader in plain text. vLLM's multi-node data
+  parallelism is another: the leader's launch is refused, with an error
+  line that names the variable and `--data-parallel-address`.
+- The engine's KV event publisher stays on the servicer's host too. Its
+  events carry the token ids of cached prompts in plain text, to any
+  subscriber. So the launcher does not turn the default publisher on (it
+  binds every interface) and logs one warning: a cache-aware router gets no
+  events from this engine. An explicit `--kv-events-config` is kept, and its
+  `endpoint` must be an `ipc://` path: any address another host reaches is
+  refused. So is a loopback `tcp://` address such as `tcp://127.0.0.1:5557`.
+  The engines' publishers connect to an address of one host and bind
+  nothing there, and the servicer's relay connects too, so no event would
+  flow. SGLang 0.5.23 and later bind such an address with `"bind": true`
+  in `--kv-events-config`, and it is taken then. TokenSpeed's publisher
+  binds an address with `::` in it, so `tcp://[::1]:5557` is taken for its
+  `endpoint`. With `"bind": false` SGLang 0.5.23 and later connect to
+  every `endpoint`, an `ipc://` path too, and each is refused: leave
+  `"bind"` out for an `ipc://` path. A `replay_endpoint` is bound
+  whatever it names: an `ipc://` path or a loopback `tcp://` address.
+  The loopback address is `127.0.0.1` for vLLM and SGLang: their publishers
+  turn no IPv6 on for an address they are given, so `tcp://[::1]:5557` is
+  refused for both addresses. Write it as an IP address:
+  `tcp://localhost:5557` is refused for an address a publisher binds. A
+  bind may resolve no host name (libzmq 4.3.4 and older resolve none), and
+  the engine would end there.
+- With several data-parallel ranks, each rank has a publisher of its own,
+  and an `ipc://` path reaches the first rank's alone: it is refused, for
+  the `endpoint` and for the `replay_endpoint`. SGLang 0.5.23 and later
+  take a loopback `tcp://` endpoint with `"bind": true`, and each rank
+  publishes on the port after its predecessor's. TokenSpeed takes
+  `tcp://[::1]:<port>` the same way. vLLM has no `endpoint` left for
+  several ranks under TLS: such a worker runs without
+  `--kv-events-config`, and a cache-aware router gets no events from it.
+- The planned warm-up does not run: it dials the servicer's own listener with
+  no certificate. The launcher logs one warning, and the first use of a prompt
+  length during serving compiles then.
+- SGLang's managed prefill/decode workers are refused: the managed encoder's
+  listener has no TLS.
+- SGLang's language-side workers (`--language-only`) are refused: the encode
+  dispatch sends each request's media references to the encoders in plain
+  text.
+- `smg serve` refuses to start: it dials the workers it starts in plain text.
+  Start the workers and the router apart to put TLS between them.
+
 ## Architecture
 
 ```

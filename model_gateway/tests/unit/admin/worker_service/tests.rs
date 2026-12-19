@@ -1493,6 +1493,32 @@ async fn a_grpc_key_patch_is_checked_before_queueing() {
 /// carries labels, reserved ones included. A PATCH of what no provider
 /// publishes, and a DELETE, are taken (the provider adds a deleted
 /// worker back while it still publishes it).
+/// A gateway that holds a key advises one for a worker added without it,
+/// where the worker would be taken with a key: an HTTP worker, and a gRPC
+/// worker at an explicit `grpc://` URL. A worker dialled under TLS is
+/// refused with a key, and so is a gRPC worker with no such URL: the
+/// advice would send its owner into that refusal.
+#[test]
+fn a_worker_added_without_a_key_is_told_to_register_one_where_one_is_taken() {
+    use openai_protocol::worker::ConnectionMode;
+
+    assert!(!advised_a_key(true, &worker_spec("grpcs://engine:50051")));
+    for url in ["https://engine:50051", "http://scheduler:50051"] {
+        let mut dialled_as_grpc = worker_spec(url);
+        dialled_as_grpc.connection_mode = ConnectionMode::Grpc;
+        assert!(!advised_a_key(true, &dialled_as_grpc), "{url}");
+    }
+
+    for url in ["http://engine:8000", "grpc://engine:50051"] {
+        let taken = worker_spec(url);
+        assert!(advised_a_key(true, &taken), "{url}");
+        assert!(!advised_a_key(false, &taken), "{url}");
+    }
+    let mut keyed = worker_spec("http://engine:8000");
+    keyed.api_key = Some("worker-secret".to_string());
+    assert!(!advised_a_key(true, &keyed));
+}
+
 #[tokio::test]
 async fn put_and_a_label_patch_of_a_discovered_worker_are_refused_naming_its_provider() {
     let registry = Arc::new(WorkerRegistry::new());

@@ -44,24 +44,48 @@ const DEFAULT_SHM_MIN_BYTES: usize = 64 * 1024;
 struct MmTransportDefaults {
     mode: TransportMode,
     shm_min_bytes: usize,
+    /// The router keeps every tensor on its gRPC connections
+    /// (`--require-peer-tls`): no worker's own setting moves one to shared
+    /// memory, and the RDMA lane stays off.
+    inline_only: bool,
+}
+
+impl MmTransportDefaults {
+    /// The transport mode for a worker whose spec states `own`: its own
+    /// before the router's, and inline alone for a router that keeps every
+    /// tensor on its gRPC connections.
+    fn mode_for(self, own: Option<TransportMode>) -> TransportMode {
+        if self.inline_only {
+            TransportMode::Inline
+        } else {
+            own.unwrap_or(self.mode)
+        }
+    }
 }
 
 static DEFAULTS: OnceLock<MmTransportDefaults> = OnceLock::new();
 
 /// Seed the process-wide transport defaults from router config. Config values
 /// win; unset values fall back to env, then the built-in defaults. Call once at
-/// startup before serving; idempotent (first call wins).
+/// startup before serving; idempotent (first call wins). `inline_only` keeps
+/// every tensor on the router's gRPC connections, whatever a worker's own
+/// spec states.
 pub(crate) fn init_mm_transport_defaults(
     mode: Option<TransportMode>,
     shm_min_bytes: Option<usize>,
+    inline_only: bool,
 ) {
     let resolved = MmTransportDefaults {
-        mode: mode
-            .or_else(mm_tensor_transport_mode_from_env)
-            .unwrap_or_default(),
+        mode: if inline_only {
+            TransportMode::Inline
+        } else {
+            mode.or_else(mm_tensor_transport_mode_from_env)
+                .unwrap_or_default()
+        },
         shm_min_bytes: shm_min_bytes
             .or_else(mm_shm_min_bytes_from_env)
             .unwrap_or(DEFAULT_SHM_MIN_BYTES),
+        inline_only,
     };
     let _ = DEFAULTS.set(resolved);
     log_transport_config_once(resolved);
@@ -76,6 +100,7 @@ fn mm_transport_defaults() -> MmTransportDefaults {
     MmTransportDefaults {
         mode: mm_tensor_transport_mode_from_env().unwrap_or_default(),
         shm_min_bytes: mm_shm_min_bytes_from_env().unwrap_or(DEFAULT_SHM_MIN_BYTES),
+        inline_only: false,
     }
 }
 
@@ -149,8 +174,7 @@ pub(super) fn resolve_mm_shm_enabled(
     workers: Option<&WorkerSelection>,
     skip_pixel_values: bool,
 ) -> bool {
-    let mode =
-        worker_transport_mode_override(workers).unwrap_or_else(|| mm_transport_defaults().mode);
+    let mode = mm_transport_defaults().mode_for(worker_transport_mode_override(workers));
     match mode {
         TransportMode::Shm => mm_shm_dev_writable(),
         TransportMode::Auto => {
@@ -231,7 +255,9 @@ pub(crate) fn mm_rdma_exporter() -> Option<&'static RdmaExporter> {
 /// (`--multimodal-tensor-transport rdma` / `SMG_MM_TENSOR_TRANSPORT=rdma`), with
 /// the legacy `--mm-pixel-rdma` / `SMG_MM_PIXEL_RDMA` switch as a fallback.
 fn rdma_lane_enabled() -> bool {
-    mm_transport_defaults().mode == TransportMode::Rdma || mm_settings().pixel_rdma.value
+    let defaults = mm_transport_defaults();
+    !defaults.inline_only
+        && (defaults.mode == TransportMode::Rdma || mm_settings().pixel_rdma.value)
 }
 
 /// Build the exporter config from the `SMG_RDMA_*` env knobs. All RDMA policy lives
@@ -752,18 +778,17 @@ fn pixels_ride_in_the_message(
     match spec.runtime_type {
         RuntimeType::Sglang => true,
         RuntimeType::TokenSpeed if rdma_lane_stages() => false,
-        RuntimeType::Vllm | RuntimeType::TokenSpeed => match spec
-            .multimodal_tensor_transport
-            .unwrap_or_else(|| mm_transport_defaults().mode)
-        {
-            TransportMode::Inline | TransportMode::Rdma => true,
-            TransportMode::Shm => !mm_shm_dev_writable(),
-            TransportMode::Auto => {
-                !(mm_shm_dev_writable()
-                    && local_shm_namespace_id()
-                        .is_some_and(|local| worker_matches_shm_namespace(worker, local)))
+        RuntimeType::Vllm | RuntimeType::TokenSpeed => {
+            match mm_transport_defaults().mode_for(spec.multimodal_tensor_transport) {
+                TransportMode::Inline | TransportMode::Rdma => true,
+                TransportMode::Shm => !mm_shm_dev_writable(),
+                TransportMode::Auto => {
+                    !(mm_shm_dev_writable()
+                        && local_shm_namespace_id()
+                            .is_some_and(|local| worker_matches_shm_namespace(worker, local)))
+                }
             }
-        },
+        }
         RuntimeType::Trtllm
         | RuntimeType::Mlx
         | RuntimeType::External

@@ -31,7 +31,7 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -773,6 +773,9 @@ pub struct McpOrchestrator {
     reconnect_attempt_bound: Duration,
     /// Original config for reference.
     config: McpConfig,
+    /// Whether this orchestrator connects to no server
+    /// ([`Self::refuse_servers`]).
+    servers_refused: AtomicBool,
 }
 
 impl McpOrchestrator {
@@ -834,6 +837,7 @@ impl McpOrchestrator {
             reconnection: ReconnectionManager::default(),
             reconnect_attempt_bound: config.reconnect_attempt_timeout(),
             config: config.clone(),
+            servers_refused: AtomicBool::new(false),
         };
 
         // Connect to static servers
@@ -895,12 +899,33 @@ impl McpOrchestrator {
             },
             reconnect_attempt_bound: config.reconnect_attempt_timeout(),
             config,
+            servers_refused: AtomicBool::new(false),
         }
     }
 
     // ========================================================================
     // Server Connection
     // ========================================================================
+
+    /// Has this orchestrator connect to no server from here on, whoever
+    /// names it: a server of the configuration, and a server a request
+    /// names for itself, are refused before any dial with
+    /// [`McpError::ServerAccessDenied`]. For a host that lets what its
+    /// requests carry leave over its own connections alone. It is not
+    /// undone, and a connection made before it is not closed.
+    pub fn refuse_servers(&self) {
+        self.servers_refused.store(true, Ordering::Release);
+    }
+
+    /// The refusal of `server`, where this orchestrator connects to none.
+    fn refused(&self, server: &str) -> McpResult<()> {
+        if self.servers_refused.load(Ordering::Acquire) {
+            return Err(McpError::ServerAccessDenied(format!(
+                "{server}: this gateway connects to no MCP server"
+            )));
+        }
+        Ok(())
+    }
 
     /// Connect to a static server from config.
     ///
@@ -912,6 +937,7 @@ impl McpOrchestrator {
     ///
     /// Static servers are never evicted from the connection pool.
     pub async fn connect_static_server(&self, config: &McpServerConfig) -> McpResult<()> {
+        self.refused(&config.name)?;
         // Skip if already connected (handles duplicate registrations from workflow)
         if self.static_servers.contains_key(&config.name) {
             debug!(
@@ -2243,6 +2269,7 @@ impl McpOrchestrator {
             ServiceExt,
         };
 
+        self.refused(&config.name)?;
         let pool_key = PoolKey::from_config(&config, tenant_id);
         let server_key = pool_key.url.clone();
 
@@ -2595,6 +2622,7 @@ impl<'a> McpRequestContext<'a> {
 
     /// Add a dynamic server for this request.
     pub async fn add_dynamic_server(&self, config: &McpServerConfig) -> McpResult<()> {
+        self.orchestrator.refused(&config.name)?;
         let handler = SmgClientHandler::new(
             &config.name,
             Arc::clone(&self.orchestrator.approval_manager),

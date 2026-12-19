@@ -20,6 +20,14 @@ Python processors are chosen: a ``media_processor`` object
 ``media_refs``. The alternative, ``smg_media_processor`` (a dict of settings),
 runs smg's own media pipeline inside the server with no Python on the path.
 
+Every class takes the listener's TLS in the ``tls`` keyword: a mapping with
+``cert_path``, ``key_path``, ``ca_cert_paths`` and ``callers`` (pairs of a
+client's URI name and the full names of the methods it may call), and the
+optional ``deny_list_path`` and ``allow_list_path``. With it the server serves
+only clients whose certificate passes those rules; without it the listener is
+plain. The launchers read it from the ``SMG_SERVICER_TLS_*`` variables
+(``smg_grpc_servicer.rust_lifecycle.read_servicer_tls``).
+
 The launcher that does all of that is ``serve_rust`` in
 ``smg_grpc_servicer.vllm.rust``, the default of upstream vLLM's gRPC
 entrypoint once this package's plugin is installed

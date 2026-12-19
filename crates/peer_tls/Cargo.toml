@@ -1,0 +1,55 @@
+[package]
+name = "smg-peer-tls"
+version = "0.1.0"
+edition = "2021"
+description = "Mutual TLS by peer rules: trust roots, a URI name, serial lists, and a re-check of live connections when the files change"
+license = "Apache-2.0"
+repository = "https://github.com/smg-project/smg"
+readme = "README.md"
+keywords = ["smg", "tls", "mtls", "spiffe", "grpc"]
+categories = ["network-programming"]
+
+[lib]
+name = "smg_peer_tls"
+
+[features]
+default = []
+# The post-quantum hybrid key exchange. The configurations of this crate are
+# then built on aws-lc-rs and offer X25519MLKEM768 first, X25519 second.
+# Without the feature they are built on ring and nothing new is linked.
+post-quantum = ["rustls/aws_lc_rs"]
+# The test support (`testing`): an authority that issues certificates and the
+# files of each side, for the tests of a crate that dials or accepts under
+# the rules.
+test-util = ["dep:rcgen", "dep:tempfile", "dep:time", "tokio/io-util"]
+
+[dependencies]
+arc-swap = "1.9.1"
+notify.workspace = true
+# The test support's certificates, their directory and their dates.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"], optional = true }
+tempfile = { version = "3", optional = true }
+time = { version = "0.3", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# The chain check under an explicit time and key usage, and the reader of a
+# certificate's serial and URI names. No crypto feature: the algorithms are
+# the rustls provider's.
+rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false }
+tracing.workspace = true
+
+[dev-dependencies]
+# The test support, in a test build that asks no `test-util`.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+# A peer that offers TLS 1.2 alone, for the test that refuses it.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tempfile = "3"
+time = "0.3"
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }
+
+[lints]
+workspace = true

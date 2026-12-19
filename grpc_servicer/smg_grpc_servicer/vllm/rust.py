@@ -76,14 +76,18 @@ from smg_grpc_servicer.rust_lifecycle import (  # noqa: F401
     DEFAULT_STARTUP_TIMEOUT_SECS,
     DRAIN_LINGER_SECS,
     IMPLS,
+    KV_EVENTS_ENDPOINT_UNDER_TLS,
+    SERVICER_IMPL_FLAG,
     SOURCE_DEFAULT,
     EngineProcess,
     EngineProcessGroup,
     RustLauncher,
     ServicerConfigError,
     apply_kv_events_default,
+    refuse_servicer_tls,
     resolve_tokenizer_dir,
     servicer_switch,
+    servicer_tls_given,
 )
 from smg_grpc_servicer.vllm import METRICS_HOST_ENV, METRICS_PORT_ENV, MULTIPROC_METHOD_ENV
 from smg_grpc_servicer.vllm.config_view import (
@@ -284,14 +288,18 @@ def default_kv_events_config(
         if (skip_multinode and _is_multinode_dp_args(args))
         else None
     )
+    ranks = int(getattr(args, "data_parallel_size", None) or 1)
     return apply_kv_events_default(
         args,
         _zmq_publisher_config,
         env_name=KV_EVENTS_ENV,
         environ=environ,
-        ranks=int(getattr(args, "data_parallel_size", None) or 1),
+        ranks=ranks,
         unless=unless,
         exclude=exclude,
+        # vLLM's publisher connects to a tcp:// address of one host, and
+        # binds no IPv6: under TLS nothing is left for several ranks.
+        endpoint_under_tls=KV_EVENTS_ENDPOINT_UNDER_TLS if ranks < 2 else None,
         replay=True,
     )
 
@@ -1040,6 +1048,30 @@ def resolve_multinode_dp(
     )
 
 
+def refuse_multinode_dp_under_tls(
+    plan: MultinodeDpPlan, environ: Mapping[str, str] | None = None
+) -> None:
+    """A multi-node data-parallel plan under the servicer's TLS variables is
+    a :class:`ServicerConfigError`.
+
+    The engine cores of the other nodes dial the leader at
+    ``tcp://<address>:<port>`` in plain text, and the requests' token ids
+    cross hosts on it: the listener's TLS covers none of that. The leader's
+    Rust servicer refuses the address when it is built, by its own name for
+    it (``ipc_base_url``), which the operator never set. This refusal comes
+    before, and names the flag. A worker node starts no servicer of this
+    package (``vllm serve --headless``): nothing there reads the variables."""
+    given = servicer_tls_given(environ)
+    if given:
+        joined_at = host_port(plan.data_parallel_address, plan.data_parallel_rpc_port)
+        raise ServicerConfigError(
+            f"{given[0]} is set, and multi-node data parallelism joins its nodes at "
+            f"tcp://{joined_at} (--data-parallel-address) in plain text: the requests' token "
+            "ids would cross hosts outside the servicer's TLS. Unset the variable to serve in "
+            "plain text, or serve the model from one node"
+        )
+
+
 def headless_namespace(
     args: argparse.Namespace,
     *,
@@ -1434,6 +1466,7 @@ class VllmLauncher(RustLauncher):
                 facts,
                 listener_ports=listener_ports,
             )
+        refuse_multinode_dp_under_tls(plan)
         _validate_multinode_ec_transfer(getattr(self.vllm_config, "ec_transfer_config", None))
         from vllm.engine.arg_utils import AsyncEngineArgs
 
@@ -1508,9 +1541,21 @@ def require_python_impl(environ: Mapping[str, str] | None = None) -> None:
     """Refuse to start the Python servicer unless it was chosen explicitly. A
     launcher that gets this far with the flag asking for Rust, or with nothing
     chosen (the Rust servicer is the default), ran without the switch; a
-    silent Python servicer would report Rust coverage that never ran."""
+    silent Python servicer would report Rust coverage that never ran.
+
+    A Python servicer that was chosen is refused all the same under the
+    servicer's TLS variables (:func:`refuse_servicer_tls`): its listener is
+    plain. The switch refuses that launch first, with its exit code. This is
+    the answer for a launcher the switch never ran in: its flag for the Rust
+    servicer is read by nothing here, so the refusal names the launch that
+    reads it."""
     impl, origin = servicer_impl_source(environ=environ)
     if impl == "python":
+        refuse_servicer_tls(
+            "vLLM's Python servicer",
+            rust_by=f"Start through `vllm serve <model> --grpc` with {SERVICER_IMPL_FLAG} rust",
+            environ=environ,
+        )
         return
     asked = (
         f"{SERVICER_IMPL_ENV}={impl}, but"

@@ -79,6 +79,9 @@ smg-grand-central = { workspace = true, features = ["in-process", "operator", "f
 smg-grpc-client.workspace = true
 smg-mcp.workspace = true
 smg-mesh.workspace = true
+# The TLS crate's test support: an authority that issues test certificates,
+# and the files of each side of a connection under the peer rules.
+smg-peer-tls = { workspace = true, features = ["test-util"] }
 smg-rl.workspace = true
 smg-service-discovery = { workspace = true, features = ["consul", "file", "fs-watch", "kubernetes", "slurm", "test-util"] }
 smg-symphony.workspace = true

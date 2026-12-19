@@ -54,6 +54,7 @@ from smg_grpc_servicer.rust_lifecycle import (  # noqa: F401
     EngineProcess,
     RustLauncher,
     ServicerConfigError,
+    configuration_exit,
     resolve_tokenizer_dir,
     servicer_switch,
 )
@@ -416,7 +417,9 @@ def serve_rust_from_engine(
 ) -> int:
     """What the engine's own gRPC entrypoint calls when its switch says
     ``rust``: :func:`serve_rust` on the arguments it was given, blocking
-    until the process is done. Returns the exit code."""
+    until the process is done. Returns the exit code: for a setting the
+    servicer cannot use, the one ERROR line that names it and the code of a
+    configuration error, as this package's own entry points answer it."""
     import asyncio
 
     args = ServeArgs(
@@ -426,4 +429,7 @@ def serve_rust_from_engine(
         llm_args=dict(llm_args),
         served_model_name=served_model_name,
     )
-    return asyncio.run(serve_rust(args))
+    try:
+        return asyncio.run(serve_rust(args))
+    except ServicerConfigError as error:
+        return configuration_exit(error, logger).code

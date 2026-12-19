@@ -739,6 +739,96 @@ def test_read_launcher_knobs_reads_every_knob_once_with_its_default(tmp_path):
             rust_lifecycle.read_launcher_knobs(**names, environ={name: value, **socket_dir})
 
 
+def test_read_servicer_tls_reads_the_listeners_tls_or_none():
+    assert rust_lifecycle.read_servicer_tls({}) is None
+    assert rust_lifecycle.read_servicer_tls({"SMG_SERVICER_TLS_CERT_PATH": "  "}) is None
+    needed = {
+        "SMG_SERVICER_TLS_CERT_PATH": "/tls/chain.pem",
+        "SMG_SERVICER_TLS_KEY_PATH": "/tls/key.pem",
+        "SMG_SERVICER_TLS_CA_CERT_PATHS": "/tls/roots.pem",
+        "SMG_SERVICER_TLS_CALLERS": "spiffe://example/router=/pkg.Engine/Generate",
+    }
+    assert rust_lifecycle.read_servicer_tls(needed) == {
+        "cert_path": "/tls/chain.pem",
+        "key_path": "/tls/key.pem",
+        "ca_cert_paths": ["/tls/roots.pem"],
+        "deny_list_path": None,
+        "allow_list_path": None,
+        "callers": [("spiffe://example/router", ["/pkg.Engine/Generate"])],
+    }
+    # Several roots, several rules, a client that may call nothing, and the
+    # two lists.
+    read = rust_lifecycle.read_servicer_tls(
+        {
+            **needed,
+            "SMG_SERVICER_TLS_CA_CERT_PATHS": "/tls/a.pem, /tls/b.pem",
+            "SMG_SERVICER_TLS_CALLERS": (
+                "spiffe://example/router=/pkg.Engine/Generate,/pkg.Engine/Abort; "
+                "spiffe://example/probe/*=/pkg.Engine/HealthCheck;spiffe://example/idle;"
+            ),
+            "SMG_SERVICER_TLS_DENY_LIST_PATH": "/tls/deny.txt",
+            "SMG_SERVICER_TLS_ALLOW_LIST_PATH": "/tls/allow.txt",
+        }
+    )
+    assert read["ca_cert_paths"] == ["/tls/a.pem", "/tls/b.pem"]
+    assert read["callers"] == [
+        ("spiffe://example/router", ["/pkg.Engine/Generate", "/pkg.Engine/Abort"]),
+        ("spiffe://example/probe/*", ["/pkg.Engine/HealthCheck"]),
+        ("spiffe://example/idle", []),
+    ]
+    assert (read["deny_list_path"], read["allow_list_path"]) == ("/tls/deny.txt", "/tls/allow.txt")
+
+
+def test_refuse_servicer_tls_refuses_a_server_that_reads_no_tls():
+    """A server that does not read the TLS variables would come up in plain
+    text. One variable set is enough to refuse it, in words that name the
+    variable and say what to do."""
+    refuse = rust_lifecycle.refuse_servicer_tls
+    refuse("the Python servicer", environ={})
+    refuse("the Python servicer", environ={"SMG_SERVICER_TLS_CERT_PATH": "  "})
+    for name in rust_lifecycle.TLS_ENVS:
+        with pytest.raises(
+            rust_lifecycle.ServicerConfigError,
+            match=f"{name} is set, and the Python servicer serves no TLS",
+        ) as refused:
+            refuse("the Python servicer", environ={name: "/tls/file"})
+        assert "--servicer-impl rust" in str(refused.value)
+    # A server with no Rust servicer to choose is not told to choose it.
+    with pytest.raises(rust_lifecycle.ServicerConfigError) as refused:
+        refuse("the MLX servicer", rust_serves=False, environ={"SMG_SERVICER_TLS_CALLERS": "a=/b"})
+    assert "--servicer-impl" not in str(refused.value)
+    assert "Unset the variable" in str(refused.value)
+
+
+def test_read_servicer_tls_refuses_a_set_that_would_leave_the_listener_plain():
+    """A servicer meant for TLS does not come up plain over a variable that
+    was left out: each set that lacks a part is refused by name."""
+    needed = {
+        "SMG_SERVICER_TLS_CERT_PATH": "/tls/chain.pem",
+        "SMG_SERVICER_TLS_KEY_PATH": "/tls/key.pem",
+        "SMG_SERVICER_TLS_CA_CERT_PATHS": "/tls/roots.pem",
+        "SMG_SERVICER_TLS_CALLERS": "spiffe://example/router=/pkg.Engine/Generate",
+    }
+    for left_out in needed:
+        environ = {name: value for name, value in needed.items() if name != left_out}
+        with pytest.raises(rust_lifecycle.ServicerConfigError, match=f"also needs {left_out}$"):
+            rust_lifecycle.read_servicer_tls(environ)
+    with pytest.raises(
+        rust_lifecycle.ServicerConfigError,
+        match="SMG_SERVICER_TLS_DENY_LIST_PATH is set, and the servicer's TLS also needs "
+        "SMG_SERVICER_TLS_CERT_PATH, SMG_SERVICER_TLS_KEY_PATH, "
+        "SMG_SERVICER_TLS_CA_CERT_PATHS, SMG_SERVICER_TLS_CALLERS",
+    ):
+        rust_lifecycle.read_servicer_tls({"SMG_SERVICER_TLS_DENY_LIST_PATH": "/tls/deny.txt"})
+    for name, value, text in [
+        ("SMG_SERVICER_TLS_CALLERS", "=/pkg.Engine/Generate", "names no client"),
+        ("SMG_SERVICER_TLS_CALLERS", " ; ", "names nothing"),
+        ("SMG_SERVICER_TLS_CA_CERT_PATHS", " , ", "names nothing"),
+    ]:
+        with pytest.raises(rust_lifecycle.ServicerConfigError, match=f"{name}.*{text}"):
+            rust_lifecycle.read_servicer_tls({**needed, name: value})
+
+
 def test_configuration_exit_is_one_error_line_and_exit_code_2(caplog):
     caplog.set_level(logging.ERROR)
     error = rust_lifecycle.ServicerConfigError("X_DRAIN='abc' is not a number")
@@ -1126,6 +1216,91 @@ def test_the_kv_events_draw_keeps_its_block_clear_of_the_excluded_ports(monkeypa
     draws = iter([30000] * 3)
     with pytest.raises(rust_lifecycle.ServicerConfigError, match="after 3 draws"):
         rust_lifecycle.free_kv_events_endpoint(exclude=(30000,))
+
+
+def test_the_kv_events_default_stays_off_under_the_servicers_tls(caplog):
+    """The default publisher binds every interface and sends the token ids of
+    cached prompts in plain text. Under the servicer's TLS it is left off,
+    said once with the way to turn one on; an explicit configuration is kept
+    as given, and the engine's own reason is said first."""
+    apply = rust_lifecycle.apply_kv_events_default
+    env = "SMG_TEST_SERVICER_KV_EVENTS"
+    under_tls = {"SMG_SERVICER_TLS_CA_CERT_PATHS": "/tls/roots.pem"}
+    built: list[str] = []
+
+    def build(endpoint: str) -> dict[str, str]:
+        built.append(endpoint)
+        return {"publisher": "zmq", "endpoint": endpoint}
+
+    target = types.SimpleNamespace(kv_events_config=None)
+    with caplog.at_level("WARNING", logger=rust_lifecycle.logger.name):
+        assert apply(target, build, env_name=env, environ=under_tls) is None
+    assert target.kv_events_config is None and built == []
+    assert caplog.text.count("KV event publishing left off") == 1
+    assert "the servicer's listener is under TLS (SMG_SERVICER_TLS_CA_CERT_PATHS)" in caplog.text
+    assert "--kv-events-config with an endpoint on this host (ipc://<path>)" in caplog.text
+    # An explicit configuration is the operator's: kept, and nothing is said.
+    caplog.clear()
+    given = {"publisher": "zmq", "endpoint": "ipc:///run/kv-events.sock"}
+    target = types.SimpleNamespace(kv_events_config=given)
+    with caplog.at_level("WARNING", logger=rust_lifecycle.logger.name):
+        assert apply(target, build, env_name=env, environ=under_tls) is None
+    assert target.kv_events_config is given and caplog.text == ""
+    # The opt-out and the engine's own reason come first, as without TLS.
+    with caplog.at_level("INFO", logger=rust_lifecycle.logger.name):
+        assert (
+            apply(types.SimpleNamespace(), build, env_name=env, environ={**under_tls, env: "off"})
+            is None
+        )
+        assert caplog.text == ""
+        assert (
+            apply(
+                types.SimpleNamespace(),
+                build,
+                env_name=env,
+                environ=under_tls,
+                unless=lambda: "no span",
+            )
+            is None
+        )
+    assert "KV event publishing left off: no span" in caplog.text
+    assert "under TLS" not in caplog.text and built == []
+
+
+def test_the_kv_events_warning_under_tls_names_what_is_left_for_several_ranks(caplog):
+    """An ``ipc://`` path reaches the first rank alone of several, and the Rust
+    server refuses it for them under TLS. So the warning names what the
+    launcher says is left for its engine and its ranks, or says that nothing
+    is: an operator who followed a path would meet that refusal next."""
+    apply = rust_lifecycle.apply_kv_events_default
+    env = "SMG_TEST_SERVICER_KV_EVENTS"
+    under_tls = {"SMG_SERVICER_TLS_CA_CERT_PATHS": "/tls/roots.pem"}
+
+    def build(endpoint: str) -> dict[str, str]:
+        raise AssertionError(f"a default publisher was built at {endpoint}")
+
+    for left, said in (
+        (
+            "tcp://[::1]:<port>: each rank takes the next port",
+            "pass --kv-events-config with an endpoint on this host "
+            "(tcp://[::1]:<port>: each rank takes the next port) to turn the publisher on",
+        ),
+        (
+            None,
+            "no endpoint on this host serves the engine's 2 data-parallel ranks under TLS, "
+            "so the publisher stays off",
+        ),
+    ):
+        caplog.clear()
+        target = types.SimpleNamespace(kv_events_config=None)
+        with caplog.at_level("WARNING", logger=rust_lifecycle.logger.name):
+            applied = apply(
+                target, build, env_name=env, environ=under_tls, ranks=2, endpoint_under_tls=left
+            )
+        assert applied is None and target.kv_events_config is None
+        assert caplog.text.count("KV event publishing left off") == 1
+        assert said in caplog.text, caplog.text
+        assert "ipc://<path>" not in caplog.text
 
 
 def test_the_kv_events_default_draws_clear_of_the_targets_grpc_port(monkeypatch):

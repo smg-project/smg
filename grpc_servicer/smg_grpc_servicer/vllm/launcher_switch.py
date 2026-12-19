@@ -154,6 +154,7 @@ def with_servicer_switch(
             announce_kv_events_default,
             announce_servicer_impl,
             configuration_exit,
+            refuse_servicer_tls,
         )
         from smg_grpc_servicer.vllm.rust import (
             KV_EVENTS_ENV,
@@ -171,6 +172,9 @@ def with_servicer_switch(
             announce_servicer_impl(impl, origin, SERVICER_IMPL_ENV, logger)
             if impl == "rust":
                 raise SystemExit(await serve_rust(args))
+            # The launcher's own listener is plain: a launch that set the
+            # servicer's TLS variables is refused before the model loads.
+            refuse_servicer_tls("vLLM's Python servicer")
             # The Python servicer's media mode is known here, from the flags
             # and the environment: one it cannot serve is refused now, before
             # the launcher's own coroutine builds the engine and loads the

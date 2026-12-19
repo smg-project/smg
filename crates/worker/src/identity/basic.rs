@@ -581,6 +581,23 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         None
     }
 
+    /// The code of the rule by which this side refuses the certificate of
+    /// the worker's engine, as things stand
+    /// ([`EngineConnection::peer_refusal`]). `None` for a worker that
+    /// passes, for one whose connection is under no such rules, and for
+    /// one that holds no connection yet.
+    ///
+    /// No routing read asks it: it reads the connection, under its locks.
+    /// The host that keeps such rules asks it where they change, and takes
+    /// a refused worker out of service by its status
+    /// ([`WorkerRegistry::transition_status`](crate::registry::WorkerRegistry::transition_status)),
+    /// which routing does read. The worker's health probe dials under the
+    /// rules in use, so a worker that passes again is promoted as one that
+    /// came back is.
+    fn peer_refusal(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Set or clear the liveness veto, returning `true` when it changed.
     /// Route writes through the `liveness` module, which logs and counts the
     /// transition. A worker that holds its registry's signal sender says
@@ -1618,6 +1635,10 @@ impl BasicWorker {
     /// the shared cell already dedupes a handshake in flight, and a cleared
     /// guard lets the replacement retry (and signal under its own revision) if
     /// that handshake fails.
+    ///
+    /// A gRPC connection is bound to the models of the worker that dialled
+    /// it ([`Self::bound_model_names`]). A replacement that serves other
+    /// models dials its own, which is bound to its own.
     fn adopt_backend_client_from(&self, other: &BasicWorker) {
         if self.key_check.result().is_err()
             || self.metadata.spec.connection_mode != other.metadata.spec.connection_mode
@@ -1628,10 +1649,18 @@ impl BasicWorker {
                     || self.http_client_policy_guard().is_some()
                     || other.http_client_policy_guard().is_some()))
             || self.engine_connection.load_full().get().is_some()
+            || (self.metadata.spec.connection_mode == ConnectionMode::Grpc
+                && self.bound_model_names() != other.bound_model_names())
         {
             return;
         }
         self.engine_connection.adopt(&other.engine_connection);
+    }
+
+    /// The names a gRPC connection of this worker is bound to
+    /// ([`WorkerSpec::model_names`]).
+    fn bound_model_names(&self) -> Vec<&str> {
+        self.metadata.spec.model_names().collect()
     }
 }
 
@@ -2136,6 +2165,13 @@ impl Worker for BasicWorker {
         self.runtime.load().stall_reason()
     }
 
+    fn peer_refusal(&self) -> Option<&'static str> {
+        self.engine_connection
+            .load_full()
+            .get()
+            .and_then(|connection| connection.peer_refusal())
+    }
+
     fn set_stall(&self, reason: Option<StallReason>) -> bool {
         let changed = self.runtime.load().set_stall(reason);
         if changed {
@@ -2482,6 +2518,7 @@ impl Worker for BasicWorker {
                                         "Successfully connected gRPC client ({runtime}) for worker: {}",
                                         self.metadata.redacted_url
                                     );
+                                    client.bind_models(&self.bound_model_names());
                                     Ok(client)
                                 }
                                 Err(e) => {

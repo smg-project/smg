@@ -35,6 +35,7 @@ use crate::{
     kv_events::{record_with_queue, KvEventRelay, RankLoads, TOKENSPEED_DISABLED_MESSAGE},
     metrics::{Identity, ServicerMetrics},
     servicer::{self, Shared, WireState},
+    servicer_config::{OneAddress, Publisher},
     ServicerConfig, ServicerError,
 };
 
@@ -385,7 +386,13 @@ impl TokenSpeedServicerServer {
         config: TokenSpeedServicerConfig,
         tokenizer: Option<Arc<dyn Tokenizer>>,
     ) -> Result<Self, ServicerError> {
-        config.servicer.validate()?;
+        config.servicer.validate_with_publisher(&Publisher {
+            endpoint: &config.model.kv_events_endpoint,
+            replay_endpoint: &config.model.kv_events_replay_endpoint,
+            ranks: u32::try_from(config.model.data_parallel_size).unwrap_or(1),
+            one_address: OneAddress::Connects("TokenSpeed"),
+            binds_ipv6: true,
+        })?;
         if config.model.model_path.trim().is_empty() {
             return Err(ServicerError::InvalidConfig(
                 "model_path must not be empty".to_string(),

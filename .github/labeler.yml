@@ -31,6 +31,7 @@ grpc:
   - changed-files:
       - any-glob-to-any-file:
           - 'crates/grpc_client/**/*'
+          - 'crates/peer_tls/**/*'
           - 'crates/worker/proto/**/*'
           - 'grpc_servicer/**/*'
           - 'model_gateway/src/routers/grpc/**/*'

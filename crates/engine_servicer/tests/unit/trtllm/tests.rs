@@ -1073,6 +1073,25 @@ async fn beam_search_and_an_unenforceable_constraint_are_refused_before_the_engi
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
+/// Under TLS a KV-event publisher another host reaches is refused before
+/// the servicer reads a file or binds
+/// (`ServicerConfig::validate_with_publisher`).
+#[test]
+fn a_publisher_another_host_reaches_is_refused_under_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut model = model_info();
+    model.kv_events_endpoint = "tcp://*:5557".to_string();
+    let mut config = config(dir.path(), "tcp://127.0.0.1:29999", model);
+    config.servicer.tls = Some(crate::ServicerTls::with_no_files(dir.path()));
+    let Err(ServicerError::InvalidConfig(reason)) = TrtllmServicerServer::start(config) else {
+        panic!("a servicer under TLS starts beside a publisher on every interface");
+    };
+    assert!(
+        reason.starts_with("kv_events_endpoint must be ipc://<path> or a loopback tcp://"),
+        "{reason}"
+    );
+}
+
 /// The capability read at the handshake: a shim whose struct layout moved
 /// under this servicer fails the link by name, before any request.
 #[tokio::test]

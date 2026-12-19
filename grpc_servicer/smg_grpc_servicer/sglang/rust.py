@@ -90,6 +90,7 @@ from smg_grpc_servicer.rust_lifecycle import (  # noqa: F401
     DEFAULT_STARTUP_CEILING_SECS,
     DEFAULT_STARTUP_TIMEOUT_SECS,
     IMPLS,
+    KV_EVENTS_ENDPOINT_UNDER_TLS,
     EngineProcess,
     EngineProcessGroup,
     FaultLatch,
@@ -102,6 +103,7 @@ from smg_grpc_servicer.rust_lifecycle import (  # noqa: F401
     env_port,
     on_fault_signal,
     servicer_switch,
+    servicer_tls_given,
     shutdown_signal_handler,
     terminate_engine,
 )
@@ -625,6 +627,31 @@ def resolve_multinode_plan(
     )
 
 
+def refuse_a_tcp_plan_under_tls(
+    plan: MultinodePlan | None, environ: Mapping[str, str] | None = None
+) -> None:
+    """A multi-node attention-DP plan under the servicer's TLS variables is a
+    :class:`ServicerConfigError`, on every node.
+
+    The nodes of such a plan meet on the leader's handshake address over TCP,
+    in plain text, and the requests' token ids cross hosts on it: the
+    listener's TLS covers none of that. The leader's Rust servicer refuses the
+    address when it is built. A follower node starts no servicer, so nothing
+    else would tell it. A plan that keeps the leader on its host's ``ipc://``
+    (pure TP/PP) is not this rule's: no request's bytes leave the servicer's
+    host on the engine's wire."""
+    if plan is None or not plan.uses_tcp_transport:
+        return
+    given = servicer_tls_given(environ)
+    if given:
+        raise ServicerConfigError(
+            f"{given[0]} is set, and multi-node attention DP joins its nodes at "
+            f"{plan.handshake_address} in plain text: the requests' token ids would cross "
+            "hosts outside the servicer's TLS. Unset the variable to serve in plain text, or "
+            "serve the model from one node"
+        )
+
+
 def read_prefill_step_setting(environ: Mapping[str, str] | None = None) -> str:
     """The prefill-step warm-up knob's setting from ``environ[PREFILL_STEP_ENV]``
     (:func:`~smg_grpc_servicer.sglang.warmup.parse_prefill_step`; the process
@@ -818,6 +845,14 @@ def server_facts(server_args: Any, model_config: Any | None = None) -> dict[str,
     kv_events_endpoint, kv_events_replay_endpoint, kv_events_topic = kv_events_publisher(
         server_args
     )
+    # Under TLS the Rust servicer refuses a publisher endpoint SGLang would
+    # only connect to. It reads here what this launch told SGLang to do with
+    # the endpoint, whatever it names: bind it (true), or connect to it
+    # (false). No key is written where SGLang goes by the endpoint itself.
+    args_dict.pop(KV_EVENTS_PUBLISHER_BINDS_KEY, None)
+    told = kv_events_publisher_binds(server_args)
+    if told is not None:
+        args_dict[KV_EVENTS_PUBLISHER_BINDS_KEY] = told
     return {
         # allow_nan=False: a non-finite float would otherwise become `NaN` text,
         # which the Rust side rejects as a whole object.
@@ -841,20 +876,54 @@ def kv_events_publisher(server_args: Any) -> tuple[str, str, str]:
     replay endpoint when SGLang runs no replay socket. The Rust servicer relays
     this publisher on ``SubscribeKvEvents`` and asks the replay socket for gaps
     and for the batches published before its subscription joined."""
-    raw = EngineConfigView(resolved_server_args(server_args)).server_args.kv_events_config
-    if not raw:
-        return "", "", ""
-    try:
-        config = json.loads(raw) if isinstance(raw, str) else dict(raw)
-    except (TypeError, ValueError):
-        return "", "", ""
-    if not isinstance(config, dict) or config.get("publisher", "null") != "zmq":
+    config = _zmq_kv_events_config(server_args)
+    if config is None:
         return "", "", ""
     return (
         str(config.get("endpoint") or "tcp://*:5557"),
         str(config.get("replay_endpoint") or ""),
         str(config.get("topic") or ""),
     )
+
+
+def _zmq_kv_events_config(server_args: Any) -> dict[str, Any] | None:
+    """SGLang's ``--kv-events-config`` as a mapping, when it names the ZMQ
+    publisher; None when events are off, the publisher is another, or the
+    value does not parse."""
+    raw = EngineConfigView(resolved_server_args(server_args)).server_args.kv_events_config
+    if not raw:
+        return None
+    try:
+        config = json.loads(raw) if isinstance(raw, str) else dict(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(config, dict) or config.get("publisher", "null") != "zmq":
+        return None
+    return config
+
+
+# The ``server_args`` entry that says what SGLang's publisher was told to do
+# with its endpoint, whatever it names (:func:`kv_events_publisher_binds`).
+KV_EVENTS_PUBLISHER_BINDS_KEY = "kv_events_publisher_binds"
+
+
+def kv_events_publisher_binds(server_args: Any) -> bool | None:
+    """What SGLang's ZMQ publisher is told to do with its ``endpoint``,
+    whatever the endpoint names: True to bind it (``"bind": true`` in
+    ``--kv-events-config``), False to connect to it (``"bind": false``),
+    None where it goes by the endpoint itself. It is told nothing by a
+    launch that leaves the flag out, and by an installed SGLang that does
+    not read it (:func:`kv_events_supports_bind`; 0.5.23 and later read it):
+    an earlier release drops the flag.
+
+    Left to itself the publisher connects to an endpoint of one host, such
+    as ``tcp://127.0.0.1:5557``. Told not to bind, it connects to an
+    ``ipc://`` path too. The servicer's relay connects as well, so no event
+    flows. The Rust servicer refuses both under TLS."""
+    config = _zmq_kv_events_config(server_args)
+    if config is None or not kv_events_supports_bind():
+        return None
+    return parse_kv_bind(config.get("bind"))
 
 
 def _set_kv_events_config(server_args: Any, config: str) -> bool:
@@ -893,15 +962,23 @@ def default_kv_events_config(
         if (skip_multinode and _is_multinode_dp_args(server_args))
         else None
     )
+    ranks = EngineConfigView(resolved).server_args.scheduler_count
     return apply_kv_events_default(
         server_args,
         default_kv_events_json,
         env_name=KV_EVENTS_ENV,
         environ=environ,
-        ranks=EngineConfigView(resolved).server_args.scheduler_count,
+        ranks=ranks,
         unless=unless,
         exclude=exclude,
         assign=_set_kv_events_config,
+        # SGLang binds a tcp:// address of one host where it is told to.
+        endpoint_under_tls=(
+            KV_EVENTS_ENDPOINT_UNDER_TLS
+            if ranks < 2
+            else 'tcp://127.0.0.1:<port> with "bind": true, on SGLang 0.5.23 and later: '
+            "each rank takes the next port"
+        ),
         replay=True,
     )
 
@@ -1482,6 +1559,8 @@ class SglangLauncher(RustLauncher):
             handshake_port=env_port(self.handshake_port_env),
             excluded_ports=excluded,
         )
+        # Before either path: a follower starts no servicer to refuse it.
+        refuse_a_tcp_plan_under_tls(plan)
         if plan is not None and plan.node_rank > 0:
             return await serve_follower(args, plan)
         try:

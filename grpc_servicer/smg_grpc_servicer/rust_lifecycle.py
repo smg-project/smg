@@ -487,6 +487,118 @@ def read_launcher_knobs(
     )
 
 
+# The TLS of the servicer's gRPC listener, one set of variables for every
+# engine: one process serves one engine. With none set the listener is plain.
+TLS_CERT_PATH_ENV = "SMG_SERVICER_TLS_CERT_PATH"
+TLS_KEY_PATH_ENV = "SMG_SERVICER_TLS_KEY_PATH"
+TLS_CA_CERT_PATHS_ENV = "SMG_SERVICER_TLS_CA_CERT_PATHS"
+TLS_DENY_LIST_PATH_ENV = "SMG_SERVICER_TLS_DENY_LIST_PATH"
+TLS_ALLOW_LIST_PATH_ENV = "SMG_SERVICER_TLS_ALLOW_LIST_PATH"
+TLS_CALLERS_ENV = "SMG_SERVICER_TLS_CALLERS"
+TLS_ENVS = (
+    TLS_CERT_PATH_ENV,
+    TLS_KEY_PATH_ENV,
+    TLS_CA_CERT_PATHS_ENV,
+    TLS_CALLERS_ENV,
+    TLS_DENY_LIST_PATH_ENV,
+    TLS_ALLOW_LIST_PATH_ENV,
+)
+
+
+def servicer_tls_given(environ: Mapping[str, str] | None = None) -> list[str]:
+    """The variables of the servicer's TLS that are set, in the order of
+    :data:`TLS_ENVS`: none for a launch that asked for no TLS."""
+    source = os.environ if environ is None else environ
+    return [name for name in TLS_ENVS if source.get(name, "").strip()]
+
+
+def read_servicer_tls(environ: Mapping[str, str] | None = None) -> dict[str, Any] | None:
+    """The TLS of the servicer's gRPC listener from the environment, as the
+    binding's ``tls`` keyword takes it; ``None`` with no variable set (a plain
+    listener).
+
+    ``SMG_SERVICER_TLS_CERT_PATH`` and ``SMG_SERVICER_TLS_KEY_PATH`` are the
+    servicer's certificate chain and its key, in PEM.
+    ``SMG_SERVICER_TLS_CA_CERT_PATHS`` holds the trust roots, one path or
+    several between commas. ``SMG_SERVICER_TLS_CALLERS`` names the clients the
+    listener serves and what each may call: ``name=method,method`` rules
+    between semicolons, a name being the URI name of the clients'
+    certificates (an exact name, a start that ends in ``*``, or a pattern with
+    ``{model}``) and a method its full name on the wire
+    (``/vllm.grpc.engine.VllmEngine/Generate``). The four go together.
+    ``SMG_SERVICER_TLS_DENY_LIST_PATH`` and
+    ``SMG_SERVICER_TLS_ALLOW_LIST_PATH`` are the optional files of
+    certificate serial numbers.
+
+    A set that lacks one of the four is a :class:`ServicerConfigError` naming
+    the variables it lacks, before the port is bound and before the engine
+    starts: a servicer meant for TLS must not come up plain. The names and the
+    methods are checked by the Rust server when it is built."""
+    source = os.environ if environ is None else environ
+    read = {name: source.get(name, "").strip() for name in TLS_ENVS}
+    given = [name for name in TLS_ENVS if read[name]]
+    if not given:
+        return None
+    needed = (TLS_CERT_PATH_ENV, TLS_KEY_PATH_ENV, TLS_CA_CERT_PATHS_ENV, TLS_CALLERS_ENV)
+    missing = [name for name in needed if not read[name]]
+    if missing:
+        raise ServicerConfigError(
+            f"{given[0]} is set, and the servicer's TLS also needs {', '.join(missing)}"
+        )
+    callers = []
+    for rule in read[TLS_CALLERS_ENV].split(";"):
+        name, _, methods = rule.partition("=")
+        if not rule.strip():
+            continue
+        if not name.strip():
+            raise ServicerConfigError(
+                f"{TLS_CALLERS_ENV}: the rule {rule.strip()!r} names no client"
+            )
+        callers.append(
+            (name.strip(), [method.strip() for method in methods.split(",") if method.strip()])
+        )
+    roots = [path.strip() for path in read[TLS_CA_CERT_PATHS_ENV].split(",") if path.strip()]
+    if not callers or not roots:
+        empty = TLS_CALLERS_ENV if not callers else TLS_CA_CERT_PATHS_ENV
+        raise ServicerConfigError(f"{empty}={read[empty]!r} names nothing")
+    return {
+        "cert_path": read[TLS_CERT_PATH_ENV],
+        "key_path": read[TLS_KEY_PATH_ENV],
+        "ca_cert_paths": roots,
+        "deny_list_path": read[TLS_DENY_LIST_PATH_ENV] or None,
+        "allow_list_path": read[TLS_ALLOW_LIST_PATH_ENV] or None,
+        "callers": callers,
+    }
+
+
+def refuse_servicer_tls(
+    what: str,
+    *,
+    rust_serves: bool = True,
+    rust_by: str = f"Use {SERVICER_IMPL_FLAG} rust",
+    environ: Mapping[str, str] | None = None,
+) -> None:
+    """A variable of the servicer's TLS (:data:`TLS_ENVS`) set where ``what``
+    serves is a :class:`ServicerConfigError`. ``what`` is a server that does
+    not read the variables: it would come up in plain text, and the launch
+    that asked for TLS would not be told. Only the Rust servicer reads them
+    (:func:`read_servicer_tls`), and ``rust_serves`` says whether this launch
+    could have chosen it. ``rust_by`` says how, where the launcher's flag is
+    not the way: a launcher the switch never ran in has no such flag to
+    read."""
+    given = servicer_tls_given(environ)
+    if not given:
+        return
+    way_out = (
+        f"{rust_by}, which serves TLS, or unset the variable"
+        if rust_serves
+        else "Unset the variable to serve in plain text"
+    )
+    raise ServicerConfigError(
+        f"{given[0]} is set, and {what} serves no TLS: it would come up in plain text. {way_out}"
+    )
+
+
 def read_warmup_setting(
     name: str,
     *,
@@ -514,6 +626,55 @@ def servicer_loopback(address: str) -> str:
     wildcard host mapped to its loopback address."""
     host, _, port = address.rpartition(":")
     return loopback_target(host, int(port))
+
+
+# The Rust server names a setting it refuses by its own field. The operator
+# set it with a flag or a variable: the error line leads with that name.
+SERVICER_FIELDS_AS_SET = (
+    ("tls.callers", TLS_CALLERS_ENV),
+    ("kv_events_replay_endpoint", "--kv-events-config replay_endpoint"),
+    ("kv_events_endpoint", "--kv-events-config endpoint"),
+)
+
+
+def named_as_the_operator_set_it(message: str) -> str:
+    """``message``, the Rust server's refusal of a setting, led by the flag or
+    the variable the operator set it with, where the server's own name for
+    the setting is another (:data:`SERVICER_FIELDS_AS_SET`)."""
+    for field, set_with in SERVICER_FIELDS_AS_SET:
+        if field in message:
+            return f"{set_with}: {message}"
+    return message
+
+
+# How the Rust server's start error names the TLS files of its listener
+# that do not read.
+TLS_FILES_DO_NOT_READ = "the TLS files of the gRPC listener: "
+
+
+def tls_files_refused(message: str, tls: Mapping[str, Any] | None) -> ServicerConfigError | None:
+    """The configuration error for ``message``, the Rust server's start
+    error, when it is the one of TLS files that do not read; ``None`` for any
+    other start error, and for a launch that asked for no TLS.
+
+    The server reads the files as it starts, and names the one it could not
+    read by its path. The line leads with the variable that path was set
+    with, as :func:`named_as_the_operator_set_it` does for a field: with the
+    longest path the message holds, as one path can start another. A message
+    that holds none leads with the certificate's variable, the first of the
+    set."""
+    if tls is None or TLS_FILES_DO_NOT_READ not in message:
+        return None
+    set_with = [
+        (tls["cert_path"], TLS_CERT_PATH_ENV),
+        (tls["key_path"], TLS_KEY_PATH_ENV),
+        *((root, TLS_CA_CERT_PATHS_ENV) for root in tls["ca_cert_paths"]),
+        (tls.get("deny_list_path"), TLS_DENY_LIST_PATH_ENV),
+        (tls.get("allow_list_path"), TLS_ALLOW_LIST_PATH_ENV),
+    ]
+    named = [(len(path), name) for path, name in set_with if path and path in message]
+    lead = max(named, key=lambda found: found[0])[1] if named else TLS_CERT_PATH_ENV
+    return ServicerConfigError(f"{lead}: {message}")
 
 
 def configuration_exit(error: ServicerConfigError, log: logging.Logger = logger) -> SystemExit:
@@ -777,6 +938,12 @@ def kv_events_ports(endpoint: str, ranks: int = 1) -> tuple[int, ...]:
     return tuple(range(base, base + max(int(ranks), 1)))
 
 
+# The endpoint of an explicit ``--kv-events-config`` that the servicer takes
+# under TLS for an engine of one rank, as a line names it: every engine's
+# publisher binds an ``ipc://`` path, and the path stays on this host.
+KV_EVENTS_ENDPOINT_UNDER_TLS = "ipc://<path>"
+
+
 def kv_events_left_off(reason: str) -> str:
     """The line for a publisher the engine's own word keeps off: logged once
     by :func:`apply_kv_events_default`, and what a servicer whose launcher
@@ -796,6 +963,7 @@ def apply_kv_events_default(
     ranks: int = 1,
     unless: Callable[[], str | None] | None = None,
     exclude: Iterable[int | None] = (),
+    endpoint_under_tls: str | None = KV_EVENTS_ENDPOINT_UNDER_TLS,
     assign: Callable[[Any, Any], bool] | None = None,
     replay: bool = False,
 ) -> Any | None:
@@ -831,6 +999,18 @@ def apply_kv_events_default(
     about to bind. When ``replay=True``, two non-overlapping ``ranks``-wide
     blocks are drawn together via :func:`_free_kv_events_endpoint_pair` and
     handed to ``default(endpoint, replay_endpoint)``.
+
+    Under the servicer's TLS (:func:`servicer_tls_given`) no default applies:
+    the default publisher binds every interface, and its events carry the
+    token ids of cached prompts in plain text to any subscriber. That is said
+    once in a warning, with the way to turn a publisher on: an explicit
+    configuration whose endpoint stays on this host, which the Rust server
+    checks when it is built. ``endpoint_under_tls`` is the endpoint that
+    check takes for this engine and its ``ranks``, as the warning names it,
+    or ``None`` where it takes none: an ``ipc://`` path serves one rank and
+    reaches the first alone of several, so each launcher says what is left
+    for its engine. A warning that named the path to an engine of several
+    ranks would send it to a launch the server refuses.
     """
     source = os.environ if environ is None else environ
     given = getattr(target, "kv_events_config", None)
@@ -841,6 +1021,23 @@ def apply_kv_events_default(
     reason = unless() if unless is not None else None
     if reason:
         logger.info("%s", kv_events_left_off(reason))
+        return None
+    under_tls = servicer_tls_given(source)
+    if under_tls:
+        turn_on = (
+            f"pass --kv-events-config with an endpoint on this host ({endpoint_under_tls}) "
+            "to turn the publisher on"
+            if endpoint_under_tls
+            else f"no endpoint on this host serves the engine's {max(int(ranks), 1)} "
+            "data-parallel ranks under TLS, so the publisher stays off"
+        )
+        logger.warning(
+            "KV event publishing left off: the servicer's listener is under TLS (%s), and the "
+            "default publisher binds every interface and sends the token ids of cached "
+            "prompts in plain text; %s",
+            under_tls[0],
+            turn_on,
+        )
         return None
     grpc_port = getattr(target, "port", None)
     base_exclude = (grpc_port if isinstance(grpc_port, int) else None, *exclude)
@@ -1997,6 +2194,7 @@ class RustLauncher:
         warmup_setting = read_warmup_setting(
             self.warmup_env, default_budget_secs=self.warmup_default_budget_secs
         )
+        tls = read_servicer_tls()
         servicer = importlib.import_module("smg.servicer")
         self.prepare(args)
         servicer.init_servicer_tracing()
@@ -2033,7 +2231,18 @@ class RustLauncher:
         # launcher's own: the server constructed with it admits those alone
         # while readiness is held (``hold_readiness``).
         warmup_nonce = draw_nonce()
-        if self.warmup_env:
+        if self.warmup_env and tls is not None:
+            # The warm-up dials this servicer's own listener in plain text,
+            # with no certificate, and a listener under TLS refuses that.
+            if warmup_setting.enabled:
+                logger.warning(
+                    "Planned warm-up off: the servicer's listener is under TLS (%s), and the "
+                    "warm-up has no certificate to dial it with. A prompt length's first use "
+                    "during serving compiles then (%s=off says the same without this line)",
+                    TLS_CERT_PATH_ENV,
+                    self.warmup_env,
+                )
+        elif self.warmup_env:
             # The inputs (a tokenizer load, the media material of a language-side
             # worker) are built only when the knob is on: plan_for logs the off
             # reason first and reads no inputs then.
@@ -2049,7 +2258,11 @@ class RustLauncher:
             facts,
             listener_ports=listener_ports,
         )
-        server = getattr(servicer, self.server_class)(
+        # The listener's TLS is named only when it is set. A binding from
+        # before the keyword then still builds a plain server, and one asked
+        # for TLS says it has none: a servicer meant for TLS is refused.
+        listener_tls = {} if tls is None else {"tls": tls}
+        settings = dict(
             bind_address=self.bind_address(args),
             ipc_base_url=ipc_base_url,
             handshake_address=handshake_address,
@@ -2061,9 +2274,34 @@ class RustLauncher:
             engine_prefill_tokens_per_sec=knobs.prefill_tokens_per_sec,
             metrics_bind_address=metrics_bind_address,
             warmup_nonce=warmup_nonce,
+            **listener_tls,
             **self.server_extras(args, tokenizer_dir),
             **facts,
         )
+        try:
+            server = getattr(servicer, self.server_class)(**settings)
+        except TypeError as error:
+            if tls is None or "unexpected keyword argument 'tls'" not in str(error):
+                raise
+            raise ServicerConfigError(
+                f"{TLS_CERT_PATH_ENV} is set, and the installed smg package's "
+                f"{self.server_class} takes no TLS: it is from before the servicer's TLS. "
+                "Install the smg release this package came with"
+            ) from error
+        except ValueError as error:
+            # A setting the Rust server refuses as it is built: a
+            # configuration error like any other, with its one line and its
+            # exit code, not the traceback of an engine that died.
+            raise ServicerConfigError(named_as_the_operator_set_it(str(error))) from error
+        except RuntimeError as error:
+            # The Rust server reads the TLS files as it starts, after the
+            # settings it refuses as it is built. Files that do not read are
+            # the operator's to mend: the same line and exit code, not a
+            # traceback. Any other start error stays what it is.
+            refused = tls_files_refused(str(error), tls)
+            if refused is None:
+                raise
+            raise refused from error
         supervision: dict[str, Any] = {}
         if plan is not None:
             # Readiness is held from the first probe: the health flips to

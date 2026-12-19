@@ -16,7 +16,10 @@ use std::{
     any::Any,
     collections::HashMap,
     future::Future,
-    sync::{Arc, LazyLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock, Mutex, PoisonError,
+    },
     time::Duration,
 };
 
@@ -30,14 +33,15 @@ use openai_protocol::{
     worker::{ProfileOptions, WorkerLoadResponse},
 };
 use smg_grpc_client::{
-    common_proto, connect_channel_with_timeout,
+    common_proto, connect_channel_with_timeout, connect_refusal,
     engine_labels::{ModelInfo, ServerInfo},
     sglang_encoder_proto as sglang_encoder, sglang_proto,
     tokenizer_bundle::StreamBundle,
     tokenspeed_encoder::{tokenspeed_encoder_proto as tokenspeed_encoder, TokenSpeedEncoderClient},
     tokenspeed_proto, vllm_proto, OutputConstraint, SglangGenerateRequestOptions,
-    SglangSchedulerClient, TokenSpeedSchedulerClient, VllmEngineClient,
+    SglangSchedulerClient, TokenSpeedSchedulerClient, VllmEngineClient, DEFAULT_CONNECT_TIMEOUT,
 };
+use smg_peer_tls::Refusal;
 use smg_worker::{
     connection::engine::{
         AdminAnswer, ConnectorDefault, EngineConnection, EngineConnector, FailedConnects,
@@ -51,7 +55,7 @@ use smg_worker::{
     },
     worker::EngineDial,
 };
-use tokio::sync::OnceCell;
+use tokio::sync::{watch, OnceCell};
 
 use crate::{
     routers::{
@@ -441,6 +445,21 @@ impl EngineConnection for BackendClient {
         }
     }
 
+    /// The gRPC channel's answer: a `grpcs://` engine is dialled under the
+    /// rules for its certificate. A ZMQ connection is under no such rules.
+    fn peer_refusal(&self) -> Option<&'static str> {
+        match self {
+            Self::Grpc(client) => client.channel().tls_refusal().map(Refusal::code),
+            Self::Zmq(_) => None,
+        }
+    }
+
+    fn bind_models(&self, models: &[&str]) {
+        if let Self::Grpc(client) = self {
+            client.channel().bind_models(models.iter().copied());
+        }
+    }
+
     /// The client's own health read, whole, in the worker's words. The
     /// inherent method answers the client's reply, so this path cannot come
     /// back here: without that method the reply has no fields to take.
@@ -593,7 +612,9 @@ impl EngineConnector for BackendConnector {
         runtime: RuntimeType,
         dial: &EngineDial,
     ) -> Result<Arc<dyn EngineConnection>, String> {
-        let client = connect_stock_grpc(base_url, runtime, dial).await?;
+        let client = connect_stock_grpc(base_url, runtime, dial)
+            .await
+            .map_err(|failed| failed.reason)?;
         Ok(Arc::new(client))
     }
 
@@ -660,11 +681,37 @@ async fn connect_stock_grpc(
     base_url: &str,
     runtime: RuntimeType,
     dial: &EngineDial,
-) -> Result<BackendClient, String> {
+) -> Result<BackendClient, ConnectFailed> {
     match GrpcClient::connect_with(base_url, &runtime.to_string(), dial).await {
         Ok(client) => Ok(BackendClient::Grpc(client)),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(ConnectFailed {
+            reason: e.to_string(),
+            refusal: connect_refusal(e.as_ref()).map(Refusal::code),
+        }),
     }
+}
+
+/// A connect of the gateway's client that failed.
+struct ConnectFailed {
+    reason: String,
+    /// This side's refusal of the engine's certificate, where that is why
+    /// the connect failed.
+    refusal: Option<&'static str>,
+}
+
+/// Told each time the making of a front's back ends in this side's refusal
+/// of the engine's certificate ([`Fronted::make`]).
+static REFUSED_BACKS: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::Sender::new(()));
+
+/// The makings of a front's back that this side's refusal of the engine's
+/// certificate ended, from here on: one change for each.
+///
+/// A back is made under a request, where no call of the worker runtime
+/// runs, and behind a host's connection whose own health may read well. So
+/// nothing else says the refusal as it is found. The rules of `grpcs://`
+/// workers listen here, and take the worker out of service.
+pub(crate) fn refused_backs() -> watch::Receiver<()> {
+    REFUSED_BACKS.subscribe()
 }
 
 /// A host's connection in front of the gateway's client.
@@ -682,7 +729,31 @@ async fn connect_stock_grpc(
 /// connection, so the back ends with the host's connection.
 pub struct Fronted {
     front: Arc<dyn EngineConnection>,
+    /// What stands behind the front. The task that dials a refused back
+    /// holds it too ([`Fronted::back_passes`]).
+    rear: Arc<Rear>,
+}
+
+/// What stands behind a front: the back, and what its making and its dials
+/// go by.
+struct Rear {
     back: Back,
+    /// The models the worker of this connection is registered for, once it
+    /// said ([`EngineConnection::bind_models`]): a back made later is bound
+    /// to them as it is made.
+    models: Mutex<Option<Vec<String>>>,
+    /// The dial of a back this side refuses, where one runs.
+    redial: Redial,
+}
+
+impl Rear {
+    fn of(back: Back) -> Arc<Self> {
+        Arc::new(Self {
+            back,
+            models: Mutex::default(),
+            redial: Redial::default(),
+        })
+    }
 }
 
 /// The gateway's client behind a front.
@@ -699,6 +770,11 @@ enum Back {
         dial: EngineDial,
         client: OnceCell<Option<Arc<BackendClient>>>,
         failed: FailedConnects,
+        /// Why this side refused the engine's certificate when the back
+        /// was last made, where it did. A making that fails keeps no
+        /// client, so no client stands to say it. `None` once a making
+        /// passed the rules.
+        refused: Mutex<Option<&'static str>>,
     },
 }
 
@@ -713,8 +789,8 @@ impl Fronted {
         let Some(back) = back.downcast_arc::<BackendClient>() else {
             return Err(NOT_A_BACK.to_string());
         };
-        let back = Back::Handed(back);
-        Ok(Arc::new(Self { front, back }))
+        let rear = Rear::of(Back::Handed(back));
+        Ok(Arc::new(Self { front, rear }))
     }
 
     /// The gateway's own front around `front`, the connection a host made
@@ -732,13 +808,78 @@ impl Fronted {
             dial: dial.clone(),
             client: OnceCell::new(),
             failed: FailedConnects::default(),
+            refused: Mutex::default(),
         };
-        Self { front, back }
+        let rear = Rear::of(back);
+        Self { front, rear }
     }
 
     /// The host's connection, for a host that reads its own type back.
     pub fn front(&self) -> &Arc<dyn EngineConnection> {
         &self.front
+    }
+
+    /// The back as it stands ([`Rear::standing`]).
+    fn standing(&self) -> Option<Option<Arc<BackendClient>>> {
+        self.rear.standing()
+    }
+
+    /// The back, made where it is not ([`Rear::make`]).
+    async fn make(&self) -> Result<Option<Arc<BackendClient>>, String> {
+        self.rear.make().await
+    }
+
+    /// Whether the back passes the rules for its engine's certificate, once
+    /// it was dialled again where this side refuses it: `Err` while it
+    /// still does.
+    ///
+    /// The requests go through the back, and the worker runtime's health
+    /// call is the one call that dials for a worker out of service. The
+    /// front's own answer says nothing of the back's channel: without this
+    /// dial a refusal of the back never cleared, and the worker read as
+    /// healthy with no way for a request to reach its engine.
+    ///
+    /// The dial is the back's own ([`Rear::dial`]), and a handshake that
+    /// passes clears the refusal whatever the engine then answers. This
+    /// call waits for the dial's end under the bound of the back's first
+    /// ask. The dial runs in a task of its own and outlasts the call
+    /// ([`Redial`]): a handshake may take longer than this call's bound, or
+    /// than its caller's, and a dial cut there each time would never pass.
+    /// The call that finds the refusal cleared answers for the back.
+    async fn back_passes(&self) -> Result<(), tonic::Status> {
+        let rear = &self.rear;
+        if rear.refusal().is_none() {
+            return Ok(());
+        }
+        let dial = || {
+            let rear = Arc::clone(rear);
+            async move { rear.dial().await }
+        };
+        let ended = rear.redial.ended_within(ASK_BOUND, dial).await;
+        let Some(refusal) = rear.refusal() else {
+            return Ok(());
+        };
+        match ended {
+            Some(Some(status)) => Err(status),
+            Some(None) | None => Err(tonic::Status::unavailable(format!(
+                "the engine's certificate is refused: {refusal}"
+            ))),
+        }
+    }
+}
+
+impl Rear {
+    /// Binds `back` to the models the worker said, if it said any.
+    fn bind(&self, back: &BackendClient) {
+        let models = self
+            .models
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(models) = models {
+            let models: Vec<&str> = models.iter().map(String::as_str).collect();
+            back.bind_models(&models);
+        }
     }
 
     /// The back as it stands: `None` until it is made, and `Some(None)`
@@ -750,14 +891,52 @@ impl Fronted {
         }
     }
 
+    /// Why this side refused the engine's certificate when the back was
+    /// last made, where it did and no back stands.
+    fn making_refused(&self) -> Option<&'static str> {
+        match &self.back {
+            Back::Handed(_) => None,
+            Back::Made { refused, .. } => *refused.lock().unwrap_or_else(PoisonError::into_inner),
+        }
+    }
+
+    /// This side's refusal of the back's engine: the standing back's own,
+    /// and before a back stands the one its making last ended with.
+    fn refusal(&self) -> Option<&'static str> {
+        match self.standing() {
+            Some(back) => back.and_then(|back| back.peer_refusal()),
+            None => self.making_refused(),
+        }
+    }
+
+    /// One dial of the back under the rules in use, with the status it
+    /// failed with where it did. A back that stands is asked its health,
+    /// and the call dials its channel. A back whose making was refused does
+    /// not stand: it is made again.
+    async fn dial(&self) -> Redialled {
+        match self.standing() {
+            Some(Some(back)) => back.health_check().await.err(),
+            Some(None) => None,
+            None => {
+                let made = Box::pin(self.make()).await;
+                made.err().map(tonic::Status::unavailable)
+            }
+        }
+    }
+
     /// The back, made where it is not: the gateway's client connected to
     /// the engine's address and asked its health once ([`asked`]). An
     /// engine that speaks the wire keeps the client. One that does not is
     /// kept too, as `None`, and is not dialed again: so is a runtime the
     /// client has no wire for, which is known ahead of any dial. A connect
     /// that fails, or an ask the channel itself ends, is the error, also of
-    /// the calls queued behind it ([`FailedConnects`]): nothing is kept, and
-    /// the next call tries again.
+    /// the calls queued behind it ([`FailedConnects`]): no client is kept,
+    /// and the next call tries again.
+    ///
+    /// One thing is kept of a making that fails: this side's refusal of the
+    /// engine's certificate, where that is why ([`Self::refusal`]). The
+    /// worker then reads as refused, as one whose standing client is, and
+    /// the listeners of [`refused_backs`] are told.
     async fn make(&self) -> Result<Option<Arc<BackendClient>>, String> {
         let Back::Made {
             base_url,
@@ -765,25 +944,48 @@ impl Fronted {
             dial,
             client,
             failed,
+            refused,
         } = &self.back
         else {
             return Ok(self.standing().flatten());
         };
         let failed_before = failed.count();
+        let made_here = AtomicBool::new(false);
         let made = client.get_or_try_init(|| async {
             if let Some(reason) = failed.since(failed_before) {
                 return Err(reason);
             }
+            made_here.store(true, Ordering::Relaxed);
             let url = Endpoint::redacted_str(base_url);
             if !GrpcClient::has_wire(*runtime) {
                 tracing::warn!(worker_url = %url, %runtime, "The gateway's client has no wire for the runtime behind a host's connection");
                 return Ok(None);
             }
+            let keep = |refusal: Option<&'static str>| {
+                *refused.lock().unwrap_or_else(PoisonError::into_inner) = refusal;
+                if refusal.is_some() {
+                    REFUSED_BACKS.send_replace(());
+                }
+            };
             let stock = match connect_stock_grpc(base_url, *runtime, dial).await {
                 Ok(stock) => stock,
-                Err(reason) => return Err(failed.record(reason)),
+                Err(ConnectFailed { reason, refusal }) => {
+                    // A connect that failed for another reason says nothing
+                    // of the certificate, and leaves what was found before.
+                    if refusal.is_some() {
+                        keep(refusal);
+                    }
+                    return Err(failed.record(reason));
+                }
             };
-            match asked(stock.health_check()).await {
+            // The ask below is the back's first dial: bound first, the back
+            // refuses an engine named for another model there.
+            self.bind(&stock);
+            let asked = asked(stock.health_check()).await;
+            // The connect's handshake passed, and the ask judged the model
+            // the certificate names: the client says how its engine stands.
+            keep(stock.peer_refusal());
+            match asked {
                 Asked::Speaks => {
                     tracing::info!(worker_url = %url, %runtime, "Connected the gateway's client behind a host's connection");
                     Ok(Some(Arc::new(stock)))
@@ -795,7 +997,13 @@ impl Fronted {
                 Asked::Lost(reason) => Err(failed.record(reason)),
             }
         });
-        made.await.cloned()
+        let made = made.await.cloned()?;
+        // A worker that said its models while this call made the back found
+        // no back to bind: it is bound again here, once it stands.
+        if let (true, Some(back)) = (made_here.load(Ordering::Relaxed), &made) {
+            self.bind(back);
+        }
+        Ok(made)
     }
 }
 
@@ -805,6 +1013,76 @@ const NOT_A_BACK: &str = "the back of a fronted connection is not the gateway's 
 /// an engine whether it speaks a wire. A request may carry no deadline, and
 /// each first request of a worker waits on the one making.
 const ASK_BOUND: Duration = Duration::from_secs(CLASSIFY_PROBE_TIMEOUT_SECS);
+
+/// The bound of a dial of a refused back in its task ([`Redial`]). The
+/// channel's dial has bounds of its own: its connect timeout, and as long
+/// again where it waits for the engine's answer to a ping. The call that
+/// carries the dial then waits for the engine's answer, which no deadline
+/// bounds: it gets the bound of the back's first ask.
+const REDIAL_BOUND: Duration =
+    Duration::from_secs(2 * DEFAULT_CONNECT_TIMEOUT.as_secs() + ASK_BOUND.as_secs());
+
+/// How a dial of a refused back ended: the status it failed with, where it
+/// did.
+type Redialled = Option<tonic::Status>;
+
+/// The dial of a back this side refuses, one at a time, in a task of its
+/// own.
+///
+/// The worker runtime's health call starts the dial and waits for it under
+/// a bound, and its own caller may drop it sooner. A dial that ended with
+/// the call would never pass where a handshake takes longer than that: an
+/// engine whose first address does not answer is one. So the dial runs on,
+/// to its end or to [`REDIAL_BOUND`], and the calls that come meanwhile
+/// wait for the same one.
+#[derive(Default)]
+struct Redial(Mutex<Option<watch::Receiver<Option<Redialled>>>>);
+
+impl Redial {
+    /// How the dial that runs ended, where it ends within `bound`: `None`
+    /// where it still runs then. With no dial running, `dial` is started
+    /// first.
+    async fn ended_within<D>(&self, bound: Duration, dial: impl FnOnce() -> D) -> Option<Redialled>
+    where
+        D: Future<Output = Redialled> + Send + 'static,
+    {
+        let mut running = self.running_or(dial);
+        let ended = tokio::time::timeout(bound, running.wait_for(Option::is_some)).await;
+        match ended {
+            Ok(Ok(ended)) => ended.clone(),
+            // The dial still runs at the bound, or its task is gone with no
+            // word of its end.
+            Ok(Err(_)) | Err(_) => None,
+        }
+    }
+
+    /// The dial that runs, started from `dial` where none does.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a dial leaves nothing to finish: the gateway may shut down with one in flight"
+    )]
+    fn running_or<D>(&self, dial: impl FnOnce() -> D) -> watch::Receiver<Option<Redialled>>
+    where
+        D: Future<Output = Redialled> + Send + 'static,
+    {
+        let mut running = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(running) = running.as_ref() {
+            // A dial runs for as long as its task has said no end and holds
+            // the sender.
+            if running.borrow().is_none() && running.has_changed().is_ok() {
+                return running.clone();
+            }
+        }
+        let (ended, dialled) = watch::channel(None);
+        let dial = dial();
+        tokio::spawn(async move {
+            let how = tokio::time::timeout(REDIAL_BOUND, dial).await;
+            ended.send_replace(Some(how.unwrap_or(None)));
+        });
+        *running = Some(dialled.clone());
+        dialled
+    }
+}
 
 /// What the back's one health ask says of an engine.
 #[derive(Debug, PartialEq, Eq)]
@@ -840,6 +1118,8 @@ async fn asked<T>(ask: impl Future<Output = Result<T, tonic::Status>>) -> Asked 
 }
 
 // Forward the worker runtime's calls to the host, including provided methods.
+// The two health calls first dial a back that stands refused
+// (`Fronted::back_passes`).
 #[async_trait]
 impl EngineConnection for Fronted {
     fn carries_admin_calls(&self) -> bool {
@@ -850,11 +1130,35 @@ impl EngineConnection for Fronted {
         self.front.is_alive()
     }
 
+    /// The front's refusal, else the back's: the requests go through the
+    /// back, on a channel of its own under the same rules. A back that was
+    /// refused as it was made says so too (`Rear::refusal`).
+    fn peer_refusal(&self) -> Option<&'static str> {
+        self.front.peer_refusal().or_else(|| self.rear.refusal())
+    }
+
+    /// Both connections are bound: the front, and the back, as it stands
+    /// or as it is made.
+    fn bind_models(&self, models: &[&str]) {
+        self.front.bind_models(models);
+        *self
+            .rear
+            .models
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            Some(models.iter().map(|model| (*model).to_string()).collect());
+        if let Some(Some(back)) = self.standing() {
+            back.bind_models(models);
+        }
+    }
+
     async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+        self.back_passes().await?;
         self.front.health_answer().await
     }
 
     async fn health_check(&self) -> Result<bool, tonic::Status> {
+        self.back_passes().await?;
         self.front.health_check().await
     }
 
@@ -936,6 +1240,13 @@ impl Fronting {
     pub(crate) fn around(host: Arc<dyn EngineConnector>) -> Arc<dyn EngineConnector> {
         Arc::new(Self(host))
     }
+}
+
+/// `host` as the gateway's context wraps the connector a host hands it, for
+/// a test outside the crate that builds its workers by hand.
+#[cfg(any(test, feature = "test-util"))]
+pub fn fronting(host: Arc<dyn EngineConnector>) -> Arc<dyn EngineConnector> {
+    Fronting::around(host)
 }
 
 #[async_trait]
@@ -1121,8 +1432,14 @@ pub(crate) async fn send_tokenspeed_encode_frame(
 /// channel, which sends the worker's API key of `dial` on every call. The
 /// worker acknowledges after shipping the embedding to the prefill side; a
 /// request it did not accept is an error.
+///
+/// `models` are the names the worker's models go by
+/// (`WorkerSpec::model_names`). The channel is bound to them as the
+/// worker's engine client is, so under TLS an encoder whose certificate
+/// names another model gets none of the request.
 pub(crate) async fn send_tokenspeed_encode_rpc(
     endpoint: &str,
+    models: &[&str],
     dial: EngineDial,
     request: tokenspeed_encoder::EncodeRequest,
     count: CountAtSend,
@@ -1130,8 +1447,7 @@ pub(crate) async fn send_tokenspeed_encode_rpc(
     // Format the masked dial address only on failure.
     let shown = || Endpoint::redacted_url(endpoint);
     count.count();
-    let client = TokenSpeedEncoderClient::connect_cached_with(endpoint, &dial)
-        .await
+    let client = TokenSpeedEncoderClient::connect_cached_for(endpoint, models, &dial)
         .map_err(|e| format!("connect to encode worker {} failed: {e}", shown()))?;
     let response = client
         .encode(request)
@@ -1401,8 +1717,10 @@ mod tests {
     use std::{
         fs,
         path::{Path, PathBuf},
+        sync::atomic::AtomicUsize,
     };
 
+    use openai_protocol::model_card::ModelCard;
     use smg_worker::{
         identity::basic::ConnectionMode,
         test_support::{no_health_check, NoEngine},
@@ -1529,7 +1847,7 @@ mod tests {
     /// A host's connector that keeps the API key each keyed gRPC connect
     /// brought, and makes a connection of its own.
     #[derive(Debug, Default)]
-    struct TakesKeys(std::sync::Mutex<Vec<Option<String>>>);
+    struct TakesKeys(Mutex<Vec<Option<String>>>);
 
     #[async_trait]
     impl EngineConnector for TakesKeys {
@@ -1655,6 +1973,38 @@ mod tests {
         engine.abort();
     }
 
+    /// A worker says its models as it connects, and on a host's connection
+    /// that is ahead of the gateway's client behind the front. That client
+    /// is bound to them as it is made, so the rule that reads a model from
+    /// an engine's certificate holds for the requests too. A word of the
+    /// worker's after that binds the client that stands.
+    #[tokio::test]
+    async fn the_client_behind_a_front_is_bound_to_the_workers_models() {
+        let (url, engine) = mock_engine("m").await;
+        let worker = BasicWorkerBuilder::new(url.replacen("http://", "grpc://", 1))
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .engine_connector(Fronting::around(Arc::new(Hosts)))
+            .build();
+        let bound = |client: &BackendClient| match client {
+            BackendClient::Grpc(client) => client.channel().bound_models(),
+            BackendClient::Zmq(_) => None,
+        };
+
+        let front = worker.engine_connection().await.unwrap().expect("a front");
+        let client = get_backend_client(&worker).await.unwrap().unwrap();
+        assert_eq!(bound(&client).as_deref(), Some(&["m".to_string()][..]));
+
+        front.bind_models(&["m", "another"]);
+        assert_eq!(
+            bound(&client).as_deref(),
+            Some(&["m".to_string(), "another".to_string()][..])
+        );
+        engine.abort();
+    }
+
     /// An engine that does not speak the gateway's wire answers the back's
     /// one health ask `Unimplemented`. Its worker is refused by name on
     /// each reader, and the engine is not dialed again: the refusal stands
@@ -1704,8 +2054,6 @@ mod tests {
     /// closes it, so the back's health ask is ended by the channel.
     #[tokio::test]
     async fn the_requests_queued_behind_a_failed_connect_take_its_failure() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("grpc://{}", listener.local_addr().unwrap());
         let accepts = AtomicUsize::new(0);
@@ -1812,6 +2160,89 @@ mod tests {
             "{waited:?}"
         );
         assert_eq!(pending, Asked::Speaks);
+    }
+
+    /// A dial of a refused back that takes `takes`, counted in `dials` as it
+    /// starts, and its end.
+    fn dial_taking(
+        dials: &Arc<AtomicUsize>,
+        takes: Duration,
+        ends: Redialled,
+    ) -> impl FnOnce() -> std::pin::Pin<Box<dyn Future<Output = Redialled> + Send>> {
+        let dials = Arc::clone(dials);
+        move || {
+            dials.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move {
+                tokio::time::sleep(takes).await;
+                ends
+            })
+        }
+    }
+
+    /// The code of the status a dial ended with, in the shape of
+    /// [`Redial::ended_within`]'s answer.
+    fn code_of(ended: Option<Redialled>) -> Option<Option<tonic::Code>> {
+        ended.map(|failed| failed.map(|status| status.code()))
+    }
+
+    /// A handshake may take longer than the call that dials for it: the
+    /// bound of the back's ask, or the sooner end of a health call its
+    /// caller drops. The dial runs on in its own task, the calls that come
+    /// meanwhile wait for the same one, and the one under which it ends
+    /// reads its end. The call after that starts a dial of its own.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_of_a_refused_back_outlasts_the_call_that_started_it() {
+        let redial = Redial::default();
+        let dials = Arc::new(AtomicUsize::new(0));
+        let takes = ASK_BOUND * 2 + ASK_BOUND / 4;
+        let slow = || dial_taking(&dials, takes, None);
+
+        // The call that starts the dial waits to its bound: the dial runs.
+        let started = tokio::time::Instant::now();
+        assert_eq!(code_of(redial.ended_within(ASK_BOUND, slow()).await), None);
+        assert_eq!(started.elapsed(), ASK_BOUND);
+
+        // A call its caller drops ahead of the bound leaves the dial too.
+        let dropped =
+            tokio::time::timeout(ASK_BOUND / 2, redial.ended_within(ASK_BOUND, slow())).await;
+        assert!(dropped.is_err());
+
+        // The dial ends under the third call, which started none.
+        assert_eq!(
+            code_of(redial.ended_within(ASK_BOUND, slow()).await),
+            Some(None)
+        );
+        assert_eq!(started.elapsed(), takes);
+        assert_eq!(dials.load(Ordering::Relaxed), 1);
+
+        // With no dial running, the next call starts one, and reads the
+        // status it fails with.
+        let refused = Some(tonic::Status::unavailable("refused"));
+        let fails = dial_taking(&dials, ASK_BOUND / 2, refused);
+        assert_eq!(
+            code_of(redial.ended_within(ASK_BOUND, fails).await),
+            Some(Some(tonic::Code::Unavailable))
+        );
+        assert_eq!(dials.load(Ordering::Relaxed), 2);
+    }
+
+    /// A dial that does not end is let go at its own bound, so it holds the
+    /// place of no dial after it.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_of_a_refused_back_that_does_not_end_is_let_go_at_its_bound() {
+        let redial = Redial::default();
+        let dials = Arc::new(AtomicUsize::new(0));
+        let hung = || dial_taking(&dials, REDIAL_BOUND * 10, None);
+
+        assert_eq!(code_of(redial.ended_within(ASK_BOUND, hung()).await), None);
+        tokio::time::sleep(REDIAL_BOUND - ASK_BOUND * 3).await;
+        assert_eq!(code_of(redial.ended_within(ASK_BOUND, hung()).await), None);
+        assert_eq!(dials.load(Ordering::Relaxed), 1, "the dial still runs");
+
+        // Past its bound the dial is gone: the next call dials anew.
+        tokio::time::sleep(ASK_BOUND * 2).await;
+        assert_eq!(code_of(redial.ended_within(ASK_BOUND, hung()).await), None);
+        assert_eq!(dials.load(Ordering::Relaxed), 2);
     }
 
     /// The back ends with the host's connection: when the worker's
@@ -1963,7 +2394,7 @@ mod tests {
     /// A host's connection that tells each call it takes, and answers as a
     /// connection with no engine does.
     #[derive(Default)]
-    struct Told(std::sync::Mutex<Vec<&'static str>>);
+    struct Told(Mutex<Vec<&'static str>>);
 
     impl Told {
         fn tell(&self, call: &'static str) {
@@ -1981,6 +2412,15 @@ mod tests {
         fn is_alive(&self) -> bool {
             self.tell("is_alive");
             true
+        }
+
+        fn peer_refusal(&self) -> Option<&'static str> {
+            self.tell("peer_refusal");
+            Some("denied")
+        }
+
+        fn bind_models(&self, _models: &[&str]) {
+            self.tell("bind_models");
         }
 
         async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
@@ -2067,6 +2507,8 @@ mod tests {
 
         fronted.carries_admin_calls();
         fronted.is_alive();
+        assert_eq!(fronted.peer_refusal(), Some("denied"));
+        fronted.bind_models(&["model"]);
         fronted.health_answer().await.ok();
         fronted.health_check().await.ok();
         fronted.get_loads().await.ok();
@@ -2084,6 +2526,8 @@ mod tests {
             [
                 "carries_admin_calls",
                 "is_alive",
+                "peer_refusal",
+                "bind_models",
                 "health_answer",
                 "health_check",
                 "get_loads",

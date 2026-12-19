@@ -1,0 +1,714 @@
+//! The dial of `grpcs://` workers: the gateway's own certificate and key
+//! (`--client-cert-path`, `--client-key-path`), the trust roots
+//! (`--ca-cert-paths`), the names a worker's certificate may carry
+//! (`--worker-peer-names`), and the two files of serial numbers
+//! (`--worker-deny-list-path`, `--worker-allow-list-path`).
+//!
+//! The files are read at start-up, and a start with files that do not read
+//! is refused. They are read again whenever they change, without a restart
+//! and without `--secrets-auto-reload`: the lists are how a worker is turned
+//! away while the gateway serves. A worker that no longer passes loses its
+//! connection at once. Files that stop reading leave the rules in use for
+//! 10 seconds, the time a writer has to finish a set it writes file by
+//! file, and admit no worker after that until they read again.
+//!
+//! Routing follows the rules by the worker's status ([`follow`]). The read
+//! of the files that refuses a worker takes it out of service before it
+//! returns, as a failed health probe does at its threshold: no policy
+//! chooses it, and neither does the fallback for a pool whose every worker
+//! is vetoed. Its health probes dial under the rules in use, so the first
+//! probes that pass put it back. A worker whose health checks are off has
+//! no probe: its engine is asked here instead, at each change of the rules
+//! and at its health check interval, and the first call the engine answers
+//! puts it back (`readmit`), whatever the answer: it was in service
+//! unasked before. A model left with no worker for this reason answers
+//! 503 `no_trusted_workers`.
+//!
+//! A worker may be stated ready while its certificate is still refused: an
+//! update of a worker whose health checks are off does that, whatever the
+//! worker was. So does the mesh, at each of its passes, for a worker another
+//! gateway owns and calls healthy. The registry tells each such turn, and
+//! the worker is taken out again (`keep_refused_out`). The wait that dials
+//! it stays the one it was: a worker has one wait, however often it is
+//! taken out (`Waits`).
+
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Weak,
+    },
+    time::Duration,
+};
+
+use openai_protocol::worker::WorkerStatus;
+use parking_lot::Mutex;
+use smg_grpc_client::{is_transport_failure, require_tls, set_tls_dial, unset_tls_dial, TLS_ALPN};
+use smg_peer_tls::{Names, PeerTrust, Watch, POST_QUANTUM};
+use smg_worker::{
+    health::liveness,
+    identity::{
+        basic::Worker,
+        url_door::{set_door_settings, unset_door_settings},
+    },
+    registry::{event::WorkerEvent, WorkerId},
+};
+use tokio::{
+    runtime::Handle,
+    sync::{broadcast, watch},
+    time::{sleep, timeout},
+};
+use tracing::{debug, info, warn};
+
+use crate::{
+    config::RouterConfig,
+    routers::{common::snapshot::WorkerRegistry, grpc::backend_client::refused_backs},
+};
+
+/// The waits that run, each under its worker's id: the number of the wait
+/// ([`Counted`]) and the worker it dials.
+type Waiting = HashMap<WorkerId, (u64, Weak<dyn Worker>)>;
+
+/// What the waits of [`readmit`] share, for as long as the rules live.
+#[derive(Debug)]
+struct Waits {
+    /// The changes of the rules, as the waits hear them. Each wait holds a
+    /// receiver, which keeps what it saw last: a change that lands while
+    /// the wait dials is heard when the dial is over. A wake-up sent to
+    /// whoever waits at that moment would be lost on a wait that dials,
+    /// and the worker would stay out for one more interval.
+    changed: watch::Sender<()>,
+    /// The worker each wait dials, under the worker's id: a worker has one
+    /// wait. One that is taken out again while its wait runs starts no
+    /// second, and the first keeps the time of its next dial. The mesh
+    /// states a worker ready at each of its passes, 30 seconds apart: a
+    /// wait for each turn would leave 2,880 of them after a day, each
+    /// dialling the same engine, and a wait begun anew at each turn would
+    /// never reach an interval of 60 seconds.
+    ///
+    /// Beside the worker stands the number of its wait ([`Counted`]).
+    waiting: Mutex<Waiting>,
+    /// How many waits were counted so far: the number of the next.
+    begun: AtomicU64,
+}
+
+impl Waits {
+    fn new() -> Self {
+        Self {
+            changed: watch::Sender::new(()),
+            waiting: Mutex::new(HashMap::new()),
+            begun: AtomicU64::new(0),
+        }
+    }
+
+    /// Tells the waits that the rules changed: each dials its worker now.
+    fn rules_changed(&self) {
+        self.changed.send_replace(());
+    }
+
+    /// Counts a wait for `worker`, which stands under `id`, unless one
+    /// dials it already. The count of the wait that is to start, which the
+    /// wait keeps for as long as it runs.
+    ///
+    /// The caller holds the worker's lock, and takes the worker out as it
+    /// lets go. A wait looks at its worker under the same lock
+    /// ([`Counted::is_over`]): it sees the worker as it was before this
+    /// step, or taken out. It never sees it between the two, where the
+    /// worker is ready still and a dial that passed may have cleared the
+    /// refusal.
+    fn begins(self: &Arc<Self>, id: &WorkerId, worker: &Arc<dyn Worker>) -> Option<Counted> {
+        let own = Arc::downgrade(worker);
+        let mut waiting = self.waiting.lock();
+        if waiting
+            .get(id)
+            .is_some_and(|(_, counted)| Weak::ptr_eq(counted, &own))
+        {
+            return None;
+        }
+        // A wait counted here for another worker ends at its next look:
+        // that worker stands under the id no more.
+        let number = self.begun.fetch_add(1, Ordering::Relaxed);
+        waiting.insert(id.clone(), (number, own));
+        Some(Counted {
+            waits: Arc::downgrade(self),
+            id: id.clone(),
+            number,
+            ended: AtomicBool::new(false),
+        })
+    }
+}
+
+/// One wait, as [`Waits`] counts it. The count goes when this value does,
+/// however the wait ends: over, in a panic under its dial, or dropped with
+/// its runtime before it ran. A count that outlived its wait would keep
+/// every later wait away from the worker, which would stay out of service
+/// for as long as the gateway runs.
+///
+/// The count is known by its number, and not by its worker. The next wait
+/// for the same worker has a number of its own, which the end of this one
+/// leaves.
+#[derive(Debug)]
+struct Counted {
+    waits: Weak<Waits>,
+    /// The id the wait's worker stands under.
+    id: WorkerId,
+    number: u64,
+    /// Whether the wait ended under its worker's lock ([`Self::ends`]): it
+    /// put its worker back, or found it the wait's no more.
+    ended: AtomicBool,
+}
+
+impl Counted {
+    /// Ends the wait, and counts it no more: its worker is put back, or was
+    /// found the wait's no more. The caller holds the worker's lock, and
+    /// makes a worker it puts back ready as it lets go ([`put_back`]).
+    ///
+    /// Whoever takes the worker out after that step finds no wait, and
+    /// starts one. And the worker is this wait's no more, whatever becomes
+    /// of it. The mesh may take it out for its health a moment later. A
+    /// wait that looked at its worker then, and went on for a worker out
+    /// of service, would put it back at its next round: nothing refuses
+    /// the certificate, its engine answers, and the mesh's word would be
+    /// undone.
+    fn ends(&self) {
+        self.ended.store(true, Ordering::Release);
+        self.forget();
+    }
+
+    /// Whether the wait for `worker` is over. One that is over is counted
+    /// no more. One that put its worker back, or found it the wait's no
+    /// more, is over with that step ([`Self::ends`]).
+    ///
+    /// The worker is looked at under its lock, and a wait that is over is
+    /// counted no more in the same step. That lock is the one a worker is
+    /// taken out under, with a wait counted for it ([`Waits::begins`]).
+    /// Whoever takes the worker out after this look finds no wait, and
+    /// starts one. Whoever took it out before is seen here, and the wait
+    /// goes on. A look outside that lock could fall between that count and
+    /// the write of the status. A wait that found its worker there, ready
+    /// and its refusal cleared by another dial, would end: the worker
+    /// would be written out of service with no wait left to dial it.
+    fn is_over(&self, registry: &WorkerRegistry, worker: &Arc<dyn Worker>) -> bool {
+        if self.ended.load(Ordering::Acquire) {
+            return true;
+        }
+        let over = under_its_lock(registry, &self.id, worker, |standing| {
+            let over = !still_waits(standing, worker);
+            if over {
+                self.forget();
+            }
+            (over, None)
+        });
+        // No worker stands under the id, or another does: nothing takes
+        // this one out, and its wait is over.
+        over.unwrap_or_else(|| {
+            self.forget();
+            true
+        })
+    }
+
+    /// Counts this wait no more. Another wait, counted under the same id
+    /// since, is left. With the rules gone nothing is counted.
+    fn forget(&self) {
+        let Some(waits) = self.waits.upgrade() else {
+            return;
+        };
+        let mut waiting = waits.waiting.lock();
+        if waiting
+            .get(&self.id)
+            .is_some_and(|(number, _)| *number == self.number)
+        {
+            waiting.remove(&self.id);
+        }
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.forget();
+    }
+}
+
+/// Whether `worker` is still for a wait of [`readmit`] to dial: it is the
+/// worker that stands under its id (`standing`), and it is out of service,
+/// or stated ready while this side refuses its certificate still. Such a
+/// worker is taken out again within a moment ([`keep_refused_out`]), and a
+/// wait that ended on that moment would lose the dial it woke for.
+fn still_waits(standing: &Arc<dyn Worker>, worker: &Arc<dyn Worker>) -> bool {
+    let status = worker.status();
+    Arc::ptr_eq(standing, worker)
+        && (status == WorkerStatus::NotReady
+            || (status == WorkerStatus::Ready && worker.peer_refusal().is_some()))
+}
+
+/// The gateway's rules for `grpcs://` workers, for as long as it serves:
+/// the files as they were last read, and the watch that reads them again.
+///
+/// The dial, the worker URL door's settings and the requirement of TLS are
+/// the process's, and [`Self::start`] sets them. They go when this value
+/// does: a start that failed after this one passed, or a server that
+/// stopped, leaves a process that can start a gateway again.
+#[derive(Debug)]
+pub struct WorkerPeerRules {
+    trust: PeerTrust,
+    _watch: Watch,
+}
+
+impl Drop for WorkerPeerRules {
+    fn drop(&mut self) {
+        unset_tls_dial();
+        unset_door_settings();
+    }
+}
+
+impl WorkerPeerRules {
+    /// Reads the files `config` names, sets the process's dial for
+    /// `grpcs://` workers, opens the worker URL door to them, and starts
+    /// the watch of the files. `None` where `config` does not hold every
+    /// part of the dial: `grpcs://` workers stay refused.
+    ///
+    /// It runs inside a tokio runtime, whose task the watch is.
+    ///
+    /// # Errors
+    ///
+    /// The reason in words, where a file does not read, a name is no rule,
+    /// or the process dials `grpcs://` workers already.
+    pub fn start(config: &RouterConfig) -> Result<Option<Self>, String> {
+        let Some(settings) = config.worker_peer_tls() else {
+            return Ok(None);
+        };
+        let names = Names::one_of(&settings.names)
+            .map_err(|error| format!("--worker-peer-names: {error}"))?;
+        let trust = PeerTrust::load(settings.files)
+            .map_err(|error| format!("the TLS files of grpcs:// workers: {error}"))?;
+        let dial = trust
+            .connector(names, TLS_ALPN)
+            .map_err(|error| format!("the TLS dial of grpcs:// workers: {error}"))?;
+        set_tls_dial(dial).map_err(|error| format!("grpcs:// workers: {error}"))?;
+        // From here on the process's settings are this value's to take
+        // back, whichever way the start goes on.
+        let watch = trust.watch();
+        let rules = Self {
+            trust,
+            _watch: watch,
+        };
+        // Every way a worker's address arrives takes `grpcs://` from here
+        // on, and under `--require-peer-tls` no other: the door refuses the
+        // rest, and the dial refuses a plain engine that came past it. A
+        // second statement of the same settings changes nothing.
+        let _ = set_door_settings(config.door_settings());
+        if config.require_peer_tls {
+            require_tls();
+        }
+        info!(
+            names = ?settings.names,
+            plain_workers_refused = config.require_peer_tls,
+            post_quantum_key_exchange = POST_QUANTUM,
+            "grpcs:// workers are on: TLS 1.3 with the gateway's certificate, each worker's \
+             checked by the trust roots, its name and the serial lists"
+        );
+        Ok(Some(rules))
+    }
+
+    /// Has the workers of `registry` follow these rules ([`follow`]).
+    pub fn follow(&self, registry: &Arc<WorkerRegistry>) {
+        follow(&self.trust, registry);
+    }
+}
+
+/// Has the workers of `registry` follow `trust`: from here on, each read of
+/// the files that changes the rules takes out of service the ready workers
+/// it refuses, before that read returns. A worker that turns ready while
+/// its certificate is refused is taken out again (`keep_refused_out`).
+/// The registry is held weakly: one that is gone is followed no more.
+///
+/// It runs inside a tokio runtime, whose task the watch of the registry
+/// is. Outside one the rules' own changes are followed and no more.
+pub fn follow(trust: &PeerTrust, registry: &Arc<WorkerRegistry>) {
+    // A change of the rules is when a refused worker may pass again: it
+    // wakes the waits of [`readmit`].
+    let waits = Arc::new(Waits::new());
+    match Handle::try_current() {
+        Ok(runtime) => {
+            runtime.spawn(keep_refused_out(
+                registry.subscribe_events(),
+                refused_backs(),
+                Arc::downgrade(registry),
+                Arc::downgrade(&waits),
+                waits.changed.subscribe(),
+            ));
+        }
+        Err(_) => warn!(
+            "no runtime is here to watch the worker registry by: a worker stated ready while \
+             its certificate is refused stays in routing until the rules change"
+        ),
+    }
+    let registry = Arc::downgrade(registry);
+    trust.on_change(move || {
+        if let Some(registry) = registry.upgrade() {
+            waits.rules_changed();
+            demote_refused(&registry, &waits);
+        }
+    });
+}
+
+/// Takes out of service again each worker of `registry` that turns ready
+/// while this side refuses its certificate, for as long as the rules live.
+///
+/// The rules take a refused worker out when they change ([`demote_refused`]),
+/// and others may state it ready after that. An update of a worker whose
+/// health checks are off does: it lays a ready worker in the place of the
+/// one it found, over the same connection. So does a registration that
+/// adopts a connection. So does each pass of the mesh, for a worker whose
+/// owner calls it healthy. The registry says each of these, and the worker
+/// is looked at here as a change of the rules looks at it.
+///
+/// One refusal the registry does not say: that of an engine behind a host's
+/// connection, found as the gateway makes its own client for it under the
+/// first request. The host's connection may read healthy all the while.
+/// Each such refusal is a change of `backs`, and every worker is looked at.
+///
+/// Between the turn and this look a request may be placed on the worker.
+/// Its dial is refused, as any dial of that engine is: no request reaches
+/// an engine the rules refuse.
+///
+/// The watch ends when the rules do (the sender of `rules` is gone) or the
+/// registry does.
+async fn keep_refused_out(
+    mut events: broadcast::Receiver<WorkerEvent>,
+    mut backs: watch::Receiver<()>,
+    registry: Weak<WorkerRegistry>,
+    waits: Weak<Waits>,
+    mut rules: watch::Receiver<()>,
+) {
+    loop {
+        let event = tokio::select! {
+            event = events.recv() => Some(event),
+            Ok(()) = backs.changed() => None,
+            () = async { while rules.changed().await.is_ok() {} } => return,
+        };
+        let (Some(registry), Some(waits)) = (registry.upgrade(), waits.upgrade()) else {
+            return;
+        };
+        match event {
+            Some(Ok(
+                WorkerEvent::StatusChanged {
+                    worker_id,
+                    worker,
+                    new_status: WorkerStatus::Ready,
+                    ..
+                }
+                | WorkerEvent::Registered { worker_id, worker }
+                | WorkerEvent::Replaced {
+                    worker_id,
+                    new: worker,
+                    ..
+                },
+            )) => demote_if_refused(&registry, &waits, &worker_id, &worker),
+            Some(Ok(WorkerEvent::StatusChanged { .. } | WorkerEvent::Removed { .. })) => {}
+            // A back was refused as it was made, or turns were missed:
+            // every worker is looked at.
+            None | Some(Err(broadcast::error::RecvError::Lagged(_))) => {
+                demote_refused(&registry, &waits);
+            }
+            Some(Err(broadcast::error::RecvError::Closed)) => return,
+        }
+    }
+}
+
+/// Takes out of service every ready worker of `registry` whose certificate
+/// the gateway refuses as things stand (`Worker::peer_refusal`): its status
+/// goes to not ready, the status of a worker whose probes fail, so routing
+/// leaves it out and its probes go on. A worker whose health checks are off
+/// has no probe to go on, and is dialled by [`readmit`] from here on.
+///
+/// A worker that holds no connection when the rules change has shown no
+/// certificate to judge. It is refused at its next dial, and leaves the
+/// choice as a worker that is down does: by its probes, or by its circuit
+/// breaker.
+fn demote_refused(registry: &Arc<WorkerRegistry>, waits: &Arc<Waits>) {
+    for (id, worker) in registry.get_all_with_ids() {
+        demote_if_refused(registry, waits, &id, &worker);
+    }
+}
+
+/// [`demote_refused`] for one worker: `worker`, as `registry` held it
+/// under `id` a moment ago, or as an event of the registry carried it.
+///
+/// Another worker may stand under `id` by now. One laid in this one's
+/// place over the same address shares its status and its revision, so
+/// neither tells the two apart. The worker is known by itself, under its
+/// lock, where its status and this side's refusal are read in one step
+/// with the write ([`under_its_lock`]). One that stands there no more is
+/// left alone: the registry tells of the worker that does, and that one is
+/// judged by its own connection.
+///
+/// A worker whose health checks are off may be taken out here again and
+/// again while one wait dials it: another states it ready at each turn.
+/// The first time is a warning. The later ones start no wait and say less.
+fn demote_if_refused(
+    registry: &Arc<WorkerRegistry>,
+    waits: &Arc<Waits>,
+    id: &WorkerId,
+    worker: &Arc<dyn Worker>,
+) {
+    let health = &worker.metadata().health_config;
+    // The reload runs inside the gateway's runtime: on its blocking
+    // threads from the watch, on a task's from a caller of its own.
+    let runtime = Handle::try_current();
+    // Only where a wait can start: a wait counted and never started would
+    // keep every later one away.
+    let dialled_here = health.disable_health_check && runtime.is_ok();
+    let taken_out = under_its_lock(registry, id, worker, |standing| {
+        if !Arc::ptr_eq(standing, worker) || standing.status() != WorkerStatus::Ready {
+            return (None, None);
+        }
+        let Some(refusal) = standing.peer_refusal() else {
+            return (None, None);
+        };
+        // Counted under the lock that takes the worker out, which a
+        // replacement takes too: a count that landed after another worker
+        // was laid here would take that worker's place in it.
+        let counted = dialled_here.then(|| waits.begins(id, worker)).flatten();
+        (Some((refusal, counted)), Some(WorkerStatus::NotReady))
+    });
+    let Some((refusal, counted)) = taken_out.flatten() else {
+        return;
+    };
+    if dialled_here && counted.is_none() {
+        debug!(
+            worker = worker.redacted_url(),
+            refusal,
+            "the worker was stated ready while its certificate is refused still: \
+             it is out of service again, and the wait that dials it goes on"
+        );
+        return;
+    }
+    warn!(
+        worker = worker.redacted_url(),
+        refusal,
+        "the worker's certificate does not pass the rules of grpcs:// workers: \
+         it is out of service until it passes them and its engine answers"
+    );
+    if !health.disable_health_check {
+        return;
+    }
+    // A wait is counted wherever a runtime is here to run it.
+    let (Ok(runtime), Some(counted)) = (runtime, counted) else {
+        warn!(
+            worker = worker.redacted_url(),
+            "the worker's health checks are off and no runtime is here to dial it by: \
+             it stays out of service"
+        );
+        return;
+    };
+    let every = Duration::from_secs(health.check_interval_secs.max(1));
+    runtime.spawn(readmit(
+        Arc::downgrade(registry),
+        Arc::downgrade(worker),
+        counted,
+        waits.changed.subscribe(),
+        every,
+    ));
+}
+
+/// Runs `step` on the worker that stands under `id`, under that worker's
+/// lock, and writes the status `step` asks for
+/// ([`WorkerRegistry::apply_if_revision`]). `step` says itself whether the
+/// worker it is given is `worker`. `None` where no worker stands under
+/// `id`, or one that shares nothing with `worker`.
+///
+/// The registry asks for a revision, which is no name for a worker: the
+/// mesh raises it in place at each of its passes, for a worker that goes
+/// on as it is. One raised between its read here and the lock is read
+/// again, for as long as `worker` stands: a step dropped there would
+/// leave a refused worker in routing, with no event to look at it again.
+fn under_its_lock<T>(
+    registry: &WorkerRegistry,
+    id: &WorkerId,
+    worker: &Arc<dyn Worker>,
+    step: impl Fn(&Arc<dyn Worker>) -> (T, Option<WorkerStatus>),
+) -> Option<T> {
+    loop {
+        if let Some((answer, _)) = registry.apply_if_revision(id, worker.revision(), &step) {
+            return Some(answer);
+        }
+        let stands = registry
+            .get(id)
+            .is_some_and(|standing| Arc::ptr_eq(&standing, worker));
+        if !stands {
+            return None;
+        }
+    }
+}
+
+/// Puts back in service a worker that [`demote_refused`] took out and that
+/// no health probe will: its health checks are off. The worker's engine is
+/// asked at each change of the rules and every `every`, over a dial under
+/// the rules in use, and the first call it answers makes the worker ready
+/// again ([`engine_answers`]).
+///
+/// A handshake that passes is not enough. In TLS 1.3 this side's handshake
+/// is over before the engine has read the gateway's certificate, and an
+/// engine that refuses the gateway ends the connection under the first
+/// call. The handshake says that this side's rules pass the engine. Only
+/// an answer says that the engine serves the gateway. A call that ends
+/// with no answer leaves the worker out, and its engine is asked again at
+/// the next round.
+///
+/// An answer counts as a health probe that passed
+/// ([`liveness::on_probe_passed`]), whoever states the worker's status.
+/// Each dial this side refused failed as a lost connection does, for the
+/// worker's event stream and its load poll too, and a few seconds of those
+/// leave the worker vetoed as unreachable. A stream that connects again
+/// ends no such veto before it delivers. An engine that sends nothing
+/// unasked, and whose method list refuses the gateway's other calls, would
+/// stay vetoed: ready, and never chosen. The answer ends the veto and
+/// promotes no worker: the status is written under the worker's lock
+/// ([`put_back`]).
+///
+/// The wait ends with the step that puts its worker back ([`put_back`]).
+/// It ends too with the worker `demoted`: once it is gone, another is laid
+/// in its place, it is ready with a certificate that passes, or anyone
+/// moved it to a status that is neither ([`still_waits`]). The worker is
+/// known by itself and not by its revision, which the mesh raises in place
+/// for a worker that goes on as it is.
+///
+/// It is the worker's one wait, and `counted` is its count, which goes
+/// with this task however it ends ([`Counted`]). `changed` holds the
+/// changes of the rules this wait has not seen yet, those that landed
+/// while it dialled included ([`Waits::changed`]).
+async fn readmit(
+    registry: Weak<WorkerRegistry>,
+    demoted: Weak<dyn Worker>,
+    counted: Counted,
+    mut changed: watch::Receiver<()>,
+    every: Duration,
+) {
+    loop {
+        tokio::select! {
+            // With the rules gone no change comes: the interval alone.
+            heard = changed.changed() => if heard.is_err() {
+                sleep(every).await;
+            },
+            () = sleep(every) => {}
+        }
+        let (Some(registry), Some(worker)) = (registry.upgrade(), demoted.upgrade()) else {
+            return;
+        };
+        if counted.is_over(&registry, &worker) {
+            return;
+        }
+        // What the engine answers is not weighed: the worker's health
+        // checks are off, and it was in service unasked until the rules
+        // refused it.
+        if engine_answers(&worker).await {
+            liveness::on_probe_passed(&worker);
+            if put_back(&registry, &counted, &worker) == Dialled::PutBack {
+                info!(
+                    worker = worker.redacted_url(),
+                    "the worker's certificate passes the rules of grpcs:// workers again: \
+                     it is back in service"
+                );
+            }
+        }
+        // Asked again, whatever the call left. A wait that put its worker
+        // back, or found it its own no more, is over with that step. One
+        // whose worker was stated ready by another, and is refused still,
+        // goes on.
+        if counted.is_over(&registry, &worker) {
+            return;
+        }
+    }
+}
+
+/// Whether the engine of `worker` answers a call: its health call, asked
+/// on the worker's connection whatever the worker's settings, within the
+/// worker's health timeout. The call dials where the connection is refused
+/// or gone, and a handshake that passes clears the refusal.
+///
+/// An answer is the engine's verdict, of either kind, or its own refusal
+/// of the call. An engine whose method list for the gateway holds no
+/// health check answers `PERMISSION_DENIED`: it served the gateway's
+/// connection to say so.
+///
+/// No answer is a call that ended with its connection: a dial that failed
+/// or that this side refused, a connection the engine closed under the
+/// call, a call that ran out of time. The code tells a connection that is
+/// gone ([`liveness::is_connection_code`]): an engine that answers
+/// `UNAVAILABLE` itself reads as gone too, as it does for its polls and
+/// its streams. The status's source tells a failure below gRPC that tonic
+/// gave a code of the engine's own ([`is_transport_failure`]).
+async fn engine_answers(worker: &Arc<dyn Worker>) -> bool {
+    let Ok(Some(engine)) = worker.engine_connection().await else {
+        return false;
+    };
+    let within = Duration::from_secs(worker.metadata().health_config.timeout_secs.max(1));
+    match timeout(within, engine.health_answer()).await {
+        Ok(Ok(_)) => true,
+        Ok(Err(status)) => {
+            !liveness::is_connection_code(status.code()) && !is_transport_failure(&status)
+        }
+        Err(_) => false,
+    }
+}
+
+/// What a round of [`readmit`] whose engine answered left of its worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dialled {
+    /// Nothing refuses the worker: it is ready again.
+    PutBack,
+    /// This side still refuses the worker's certificate: it waits.
+    Waits,
+    /// The worker is not one to put back: gone, replaced, or moved by
+    /// anyone else to another status. Its wait is over.
+    Moved,
+}
+
+/// Makes `worker` ready again if it still waits for that and this side no
+/// longer refuses its certificate, and ends the wait `counted` in the same
+/// step ([`Counted::ends`]).
+///
+/// Both are read under the worker's lock. A read of the files that refused
+/// the worker while it was dialled wrote the refusal before it looked at
+/// the worker's status ([`demote_refused`]): the refusal is seen here and
+/// the worker waits on, or the worker is ready by then and that read takes
+/// it out again.
+///
+/// The step ends the wait too where the worker is the wait's no more
+/// ([`still_waits`]): another put it in service while it was dialled, with
+/// a certificate that passes, or moved it, or laid another in its place.
+/// A wait that went on from there to its next look could find the worker
+/// taken out for its health in between, and would put it back. So the step
+/// is never dropped for a revision raised ahead of the lock
+/// ([`under_its_lock`]).
+fn put_back(registry: &WorkerRegistry, counted: &Counted, worker: &Arc<dyn Worker>) -> Dialled {
+    let dialled = under_its_lock(registry, &counted.id, worker, |standing| {
+        if !Arc::ptr_eq(standing, worker) {
+            counted.ends();
+            return (Dialled::Moved, None);
+        }
+        match (standing.status(), standing.peer_refusal()) {
+            (WorkerStatus::NotReady, None) => {
+                counted.ends();
+                (Dialled::PutBack, Some(WorkerStatus::Ready))
+            }
+            // Out of service, or stated ready by another and taken out
+            // again within a moment: the worker is the wait's still.
+            (WorkerStatus::NotReady | WorkerStatus::Ready, Some(_)) => (Dialled::Waits, None),
+            _ => {
+                counted.ends();
+                (Dialled::Moved, None)
+            }
+        }
+    });
+    // No worker stands under the id, or another does.
+    dialled.unwrap_or_else(|| {
+        counted.ends();
+        Dialled::Moved
+    })
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/worker_peer_tls/tests.rs"]
+mod tests;

@@ -673,6 +673,87 @@ fn start_rejects_malformed_config() {
     }
 }
 
+/// Under TLS a KV-event publisher another host reaches is refused before
+/// the servicer reads a file or binds
+/// (`ServicerConfig::validate_with_publisher`).
+#[test]
+fn a_publisher_another_host_reaches_is_refused_under_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut model = model_info();
+    model.kv_events_endpoint = "tcp://*:5557".to_string();
+    let mut config = config(dir.path(), "tcp://127.0.0.1:29999", model);
+    config.servicer.tls = Some(crate::ServicerTls::with_no_files(dir.path()));
+    let Err(ServicerError::InvalidConfig(reason)) = VllmServicerServer::start(config) else {
+        panic!("a servicer under TLS starts beside a publisher on every interface");
+    };
+    assert!(
+        reason.starts_with("kv_events_endpoint must be ipc://<path> when the servicer"),
+        "{reason}"
+    );
+}
+
+/// Under TLS an `ipc://` path is refused as the publisher's when the
+/// launcher runs several data-parallel ranks: the servicer would reach the
+/// first rank's publisher alone (`Publisher::ranks`).
+#[test]
+fn one_ipc_publisher_path_for_several_ranks_is_refused_under_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut model = model_info();
+    model.kv_events_endpoint = "ipc:///tmp/kv-events.sock".to_string();
+    model.data_parallel_size = 2;
+    let mut config = config(dir.path(), "tcp://127.0.0.1:29999", model);
+    config.servicer.tls = Some(crate::ServicerTls::with_no_files(dir.path()));
+    let Err(ServicerError::InvalidConfig(reason)) = VllmServicerServer::start(config) else {
+        panic!("a servicer under TLS starts with one ipc:// publisher path for two ranks");
+    };
+    assert!(
+        reason.starts_with("kv_events_endpoint cannot be an ipc:// path when the servicer"),
+        "{reason}"
+    );
+    assert!(
+        reason.ends_with("leave --kv-events-config out to serve without KV events"),
+        "{reason}"
+    );
+}
+
+/// Under TLS a `tcp://` address of one host is refused as the publisher's:
+/// vLLM's publisher connects to it and binds nothing, so the servicer
+/// would relay no event (`OneAddress`).
+#[test]
+fn a_publisher_address_the_engine_only_connects_to_is_refused_under_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut model = model_info();
+    model.kv_events_endpoint = "tcp://127.0.0.1:5557".to_string();
+    let mut config = config(dir.path(), "tcp://127.0.0.1:29999", model);
+    config.servicer.tls = Some(crate::ServicerTls::with_no_files(dir.path()));
+    let Err(ServicerError::InvalidConfig(reason)) = VllmServicerServer::start(config) else {
+        panic!("a servicer under TLS starts beside a publisher that binds nothing");
+    };
+    assert!(
+        reason.contains("vLLM's publisher connects to a tcp:// address of one host"),
+        "{reason}"
+    );
+}
+
+/// Under TLS the loopback address of IPv6 is refused as the publisher's:
+/// vLLM's publisher turns no IPv6 on for an address it is given, and the
+/// engine would end at the bind (`Publisher::binds_ipv6`).
+#[test]
+fn an_ipv6_publisher_address_is_refused_under_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut model = model_info();
+    model.kv_events_endpoint = "tcp://[::1]:5557".to_string();
+    let mut config = config(dir.path(), "tcp://127.0.0.1:29999", model);
+    config.servicer.tls = Some(crate::ServicerTls::with_no_files(dir.path()));
+    let Err(ServicerError::InvalidConfig(reason)) = VllmServicerServer::start(config) else {
+        panic!("a servicer under TLS starts beside a publisher that cannot bind");
+    };
+    assert!(
+        reason.contains("vLLM's publisher turns no IPv6 on for an address it is given"),
+        "{reason}"
+    );
+}
+
 /// The gRPC listener is up before the engine is; health says so until the
 /// handshake lands, and flips back to NOT_SERVING on drain.
 #[tokio::test]

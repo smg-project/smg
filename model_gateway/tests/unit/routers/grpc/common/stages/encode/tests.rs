@@ -410,6 +410,7 @@ async fn a_failed_encode_send_names_its_worker_masked() {
     ] {
         let sent = send_tokenspeed_encode_rpc(
             &with_secrets(port),
+            &[],
             EngineDial::default(),
             request(),
             CountAtSend::default(),
@@ -628,6 +629,7 @@ async fn encode_sends_that_meet_a_new_endpoint_together_share_its_pool() {
             Duration::from_millis(200),
             send_tokenspeed_encode_rpc(
                 &endpoint,
+                &[],
                 EngineDial::default(),
                 tokenspeed_encoder::EncodeRequest::default(),
                 CountAtSend::default(),

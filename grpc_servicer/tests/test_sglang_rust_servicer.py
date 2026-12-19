@@ -408,6 +408,43 @@ def test_server_facts_carry_the_kv_events_publisher(monkeypatch):
     assert rust.kv_events_publisher(_server_args(kv_events_config="not json")) == ("", "", "")
 
 
+@pytest.mark.parametrize(
+    ("kv_events_config", "release_reads_bind", "binds"),
+    [
+        ('{"publisher": "zmq", "endpoint": "tcp://127.0.0.1:6100", "bind": true}', True, True),
+        ({"publisher": "zmq", "endpoint": "tcp://127.0.0.1:6100", "bind": "yes"}, True, True),
+        # A release before 0.5.23 drops the flag, whatever it says.
+        ('{"publisher": "zmq", "endpoint": "tcp://127.0.0.1:6100", "bind": true}', False, None),
+        ('{"publisher": "zmq", "endpoint": "ipc:///tmp/kv.sock", "bind": false}', False, None),
+        # Told not to bind, the publisher connects to an ipc:// path too.
+        ('{"publisher": "zmq", "endpoint": "ipc:///tmp/kv.sock", "bind": false}', True, False),
+        ({"publisher": "zmq", "endpoint": "tcp://127.0.0.1:6100", "bind": "off"}, True, False),
+        ('{"publisher": "zmq", "endpoint": "tcp://127.0.0.1:6100"}', True, None),
+        ('{"publisher": "null", "bind": true}', True, None),
+        ("not json", True, None),
+        (None, True, None),
+    ],
+)
+def test_server_facts_say_what_the_publisher_is_told_whatever_its_endpoint_names(
+    monkeypatch, kv_events_config, release_reads_bind, binds
+):
+    """Under TLS the Rust servicer refuses a publisher endpoint SGLang would
+    only connect to. It reads ``kv_events_publisher_binds`` in the server
+    args for that: the ``"bind"`` of ``--kv-events-config``, true or false,
+    where the installed SGLang reads the flag, and left out otherwise. A
+    false that was left out would read as a launch that says nothing, and
+    an ``ipc://`` path the publisher only connects to would pass."""
+    monkeypatch.setattr(rust, "pairing_protocol_from_env", lambda: "")
+    monkeypatch.setattr(rust, "kv_events_supports_bind", lambda: release_reads_bind)
+    args = _server_args(kv_events_config=kv_events_config)
+    assert rust.kv_events_publisher_binds(args) is binds
+    reported = json.loads(rust.server_facts(args)["server_args_json"])
+    if binds is None:
+        assert "kv_events_publisher_binds" not in reported
+    else:
+        assert reported["kv_events_publisher_binds"] is binds
+
+
 def test_epd_roles_this_process_cannot_serve_are_refused_up_front(monkeypatch):
     """An encoder-only launch is refused before the server binds (SGLang's
     entrypoint runs that role on its own encoder server, never on a
@@ -2259,6 +2296,28 @@ def test_resolve_multinode_plan_validates_kv_bind_and_cross_host_port_reuse(monk
             )
 
 
+def test_the_kv_events_warning_under_tls_names_an_address_sglang_binds_for_its_ranks(caplog):
+    """Under the servicer's TLS the default publisher stays off, and the warning
+    names what turns one on. One scheduler is told of an ``ipc://`` path. With
+    several the path reaches the first alone, and the Rust server refuses it:
+    they are told of the loopback address SGLang binds where it is told to."""
+    under_tls = {"SMG_SERVICER_TLS_CA_CERT_PATHS": "/tls/roots.pem"}
+    several = _server_args(dp_size=2, attn_dp_size=2, enable_dp_attention=False)
+    for args, said in (
+        (_server_args(), "an endpoint on this host (ipc://<path>)"),
+        (
+            several,
+            'an endpoint on this host (tcp://127.0.0.1:<port> with "bind": true, on SGLang '
+            "0.5.23 and later: each rank takes the next port)",
+        ),
+    ):
+        caplog.clear()
+        with caplog.at_level("WARNING", logger=rust_lifecycle.logger.name):
+            assert rust.default_kv_events_config(args, environ=under_tls) is None
+        assert said in caplog.text, caplog.text
+        assert ("ipc://<path>" in caplog.text) == (args is not several)
+
+
 def test_default_kv_events_config_skips_multinode_dp_when_requested(monkeypatch):
     monkeypatch.delenv(rust.KV_EVENTS_ENV, raising=False)
     args = _multinode_args(kv_events_config=None)
@@ -2474,6 +2533,47 @@ def test_serve_follower_off_main_thread_serves_scheduler_metrics(monkeypatch):
     assert rc == [0]
     assert len(recorded_dirs) == 1 and recorded_dirs[0] is not None
     assert "PROMETHEUS_MULTIPROC_DIR" not in os.environ
+
+
+def test_a_multinode_attention_dp_node_is_refused_under_the_servicers_tls(monkeypatch):
+    """Its nodes meet on the leader's handshake over plain TCP, across hosts,
+    which the listener's TLS does not cover. A follower starts no servicer to
+    refuse it, so the launcher does, before it picks the follower's path."""
+    dispatched: list[int] = []
+
+    async def fake_serve_follower(_args, plan):
+        dispatched.append(plan.node_rank)
+        return 0
+
+    monkeypatch.setattr(rust, "serve_follower", fake_serve_follower)
+    for name in rust_lifecycle.TLS_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    follower = _multinode_args(node_rank=1)
+
+    # With no TLS asked for, the follower is dispatched as it was.
+    assert asyncio.run(rust.SglangLauncher().serve(follower)) == 0
+    assert dispatched == [1]
+
+    monkeypatch.setenv(rust_lifecycle.TLS_CERT_PATH_ENV, "/etc/smg/tls/chain.pem")
+    with pytest.raises(rust_lifecycle.ServicerConfigError) as refused:
+        asyncio.run(rust.SglangLauncher().serve(follower))
+    assert dispatched == [1], "the follower's ranks were launched under TLS"
+    message = str(refused.value)
+    assert rust_lifecycle.TLS_CERT_PATH_ENV in message
+    assert "tcp://10.0.0.1:20029 in plain text" in message
+
+    # The leader is refused by the same rule, before its servicer is built. A
+    # plan whose leader keeps to its host's ipc:// (pure TP/PP) is not, and
+    # neither is one node alone.
+    leader = rust.resolve_multinode_plan(_multinode_args())
+    with pytest.raises(rust_lifecycle.ServicerConfigError, match="in plain text"):
+        rust.refuse_a_tcp_plan_under_tls(leader)
+    same_host = rust.resolve_multinode_plan(
+        _multinode_args(node_rank=1, dp_size=1, enable_dp_attention=False)
+    )
+    assert same_host is not None and not same_host.uses_tcp_transport
+    rust.refuse_a_tcp_plan_under_tls(same_host)
+    rust.refuse_a_tcp_plan_under_tls(None)
 
 
 def test_start_bootstrap_server_skips_follower_nodes():

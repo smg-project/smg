@@ -11,10 +11,13 @@ from pathlib import Path
 from smg_grpc_servicer.hostport import host_port
 from smg_grpc_servicer.rust_lifecycle import (
     DEFAULT_DRAIN_SECS,
+    ServicerConfigError,
+    configuration_exit,
     default_socket_dir,
     env_float,
     prepare_socket_dir,
     read_warmup_setting,
+    refuse_servicer_tls,
 )
 
 from .epd_plugin import EVENTS_ENV, ROLE_ENV
@@ -314,16 +317,35 @@ def launcher(config):
 
 
 def run_server(args):
-    """Entry point dispatching managed E, P, or D worker startup behind SGLang's launcher."""
+    """Entry point dispatching managed E, P, or D worker startup behind SGLang's launcher.
+
+    A setting the servicer cannot use ends the launch as it does at the other
+    entry points: one ERROR line that names it and exit code 2, no traceback.
+    That holds for what this entry refuses itself and for what the launcher
+    under it refuses. The checks of a managed role's own flags
+    (:func:`complete`, :func:`encoder_main`) raise a plain ``ValueError``."""
+    try:
+        return _run_server(args)
+    except ServicerConfigError as error:
+        raise configuration_exit(error, logger) from None
+
+
+def _run_server(args):
+    """:func:`run_server`, with a configuration error raised as it is."""
     from smg_grpc_servicer.sglang.rust import resolve_servicer_impl
 
     if resolve_servicer_impl(args) != "rust":
-        raise ValueError("managed EPD requires the Rust servicer")
+        raise ServicerConfigError("managed EPD requires the Rust servicer")
     if args.encoder_only:
+        # The encoder's listeners are plain: a launch that set the servicer's
+        # TLS variables is refused before the vision tower loads.
+        refuse_servicer_tls("the managed encoder", rust_serves=False)
         return encoder_main(args)
     config = complete(args, args.disaggregation_mode)
     if config["role"] not in ("prefill", "decode"):
-        raise ValueError("managed P/D requires native --disaggregation-mode prefill or decode")
+        raise ServicerConfigError(
+            "managed P/D requires native --disaggregation-mode prefill or decode"
+        )
     os.environ[ROLE_ENV] = config["role"]
     socket_dir = prepare_socket_dir(default_socket_dir())
     with tempfile.TemporaryDirectory(prefix="smg-managed-", dir=socket_dir) as directory:

@@ -342,6 +342,220 @@ fn a_pinned_runtime_cannot_turn_a_missing_decode_into_an_overload_refusal() {
     }
 }
 
+/// An encode pool whose one encoder is refused by its certificate is not
+/// answered as an overload. The encoder is ready still, in the moment
+/// before the rules take it out, and over: the engine sheds the request as
+/// saturated. The answer is the role's own, 503 `no_trusted_workers`, and
+/// no overload shed is counted.
+#[tokio::test]
+async fn an_encode_pool_refused_whole_is_not_answered_as_an_overload() {
+    use smg_worker::test_support::RefusedEngine;
+
+    let (stage, registry) = overload_stage(true);
+    let refused =
+        BasicWorkerBuilder::carrying(&worker_at(&registry, 9160)).engine_connection(RefusedEngine);
+    registry.register_or_replace(Arc::new(refused.build()));
+    let encoder = worker_at(&registry, 9160);
+    encoder.set_status(WorkerStatus::Ready);
+    assert!(registry.set_worker_overloaded(&encoder, true));
+    let body = serde_json::json!({"model": MODEL, "text": "Hello", "cache_salt": ""});
+    let mut ctx = prepared_ctx_of(Arc::clone(&registry), None, body);
+    ctx.state.multimodal_intermediate = Some(image_intermediate(None));
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let answer = stage
+        .execute(&mut ctx)
+        .await
+        .expect_err("an encode pool nobody trusts");
+    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&answer),
+        placement::NO_TRUSTED_WORKERS_CODE
+    );
+    assert_eq!(selection_sheds(&recorder.handle().render()), None);
+}
+
+/// The same answer where an encoder the request cannot use stands beside
+/// the refused one: idle and trusted, it takes no vision input. Every
+/// encoder the request may use is refused, and the answer says so. The
+/// roles' own verdicts judge every encoder registered, and would answer
+/// for this one that no worker is available.
+#[test]
+fn an_encode_pool_whose_capable_workers_are_refused_answers_no_trusted_workers() {
+    use smg_worker::test_support::RefusedEngine;
+
+    let (stage, registry) = overload_stage(true);
+    let refused =
+        BasicWorkerBuilder::carrying(&worker_at(&registry, 9160)).engine_connection(RefusedEngine);
+    registry.register_or_replace(Arc::new(refused.build()));
+    let encoder = worker_at(&registry, 9160);
+    encoder.set_status(WorkerStatus::Ready);
+    assert!(registry.set_worker_overloaded(&encoder, true));
+    let metadata = encoder.metadata();
+    let mut spec = (*metadata.spec).clone();
+    spec.url = "grpc://127.0.0.1:9163".to_owned();
+    let blind = BasicWorkerBuilder::from_spec(spec)
+        .health_config(metadata.health_config.clone())
+        .label("supports_vision", "false");
+    registry
+        .register(Arc::new(blind.build()))
+        .expect("a second encoder");
+    worker_at(&registry, 9163).set_status(WorkerStatus::Ready);
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let result = stage.select_encode_prefill_decode_workers(
+        MODEL,
+        PlacementInputs::default(),
+        &[vec![1]],
+        tests::one_image(false),
+        None,
+    );
+    let Err(EpdSelectionFailure::Placement(failure)) = result else {
+        panic!("every encoder the request may use is refused");
+    };
+    let answer = stage.pair_failure(MODEL, *failure);
+    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&answer),
+        placement::NO_TRUSTED_WORKERS_CODE
+    );
+    assert_eq!(selection_sheds(&recorder.handle().render()), None);
+}
+
+/// A side of the pair refused whole by its certificate is answered the
+/// same for a request with an image: 503 `no_trusted_workers` for that
+/// side, and no overload shed counted. The encoder is trusted and idle.
+/// The refused worker is ready still and over, or it is a decode out of
+/// service beside a prefill that is over. The engine sheds each request as
+/// saturated ahead of the pair's own verdict, which a request with no
+/// image reaches.
+#[test]
+fn an_encode_requests_pair_side_refused_whole_answers_no_trusted_workers() {
+    use smg_worker::test_support::RefusedEngine;
+
+    for (port, ready, role) in [
+        (9161, true, WorkerRole::Prefill),
+        (9162, true, WorkerRole::Decode),
+        (9162, false, WorkerRole::Decode),
+    ] {
+        let (stage, registry) = overload_stage(true);
+        let refused = BasicWorkerBuilder::carrying(&worker_at(&registry, port))
+            .engine_connection(RefusedEngine);
+        registry.register_or_replace(Arc::new(refused.build()));
+        worker_at(&registry, port).set_status(if ready {
+            WorkerStatus::Ready
+        } else {
+            WorkerStatus::NotReady
+        });
+        // The worker that is over: the refused one where it is ready, and
+        // the prefill beside a decode that is out of service.
+        let over = worker_at(&registry, if ready { port } else { 9161 });
+        assert!(registry.set_worker_overloaded(&over, true));
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let result = stage.select_encode_prefill_decode_workers(
+            MODEL,
+            PlacementInputs::default(),
+            &[vec![1]],
+            tests::one_image(false),
+            None,
+        );
+        let case = format!("{port}, ready={ready}");
+        let Err(EpdSelectionFailure::Placement(failure)) = result else {
+            panic!("{case}: a side of the pair is refused whole");
+        };
+        let answered = failure.role;
+        let answer = stage.pair_failure(MODEL, *failure);
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE, "{case}");
+        assert_eq!(
+            error::extract_error_code_from_response(&answer),
+            placement::NO_TRUSTED_WORKERS_CODE,
+            "{case}"
+        );
+        assert_eq!(answered, role, "{case}");
+        assert_eq!(selection_sheds(&recorder.handle().render()), None, "{case}");
+    }
+}
+
+/// A side refused whole does not hide a gap that no retry mends. The
+/// request carries a cache salt and an image its decode must take. The
+/// decode that applies the salt takes no image. The other decode takes
+/// images and applies no salt. No pair serves the request, whatever a
+/// certificate says: the answer is the 400 `cache_partition_not_supported`
+/// with the first decode trusted, and the same with it refused by its
+/// certificate. The refused side's 503 would have the client try again for
+/// nothing. The encoder is over, so the engine sheds each request as
+/// saturated ahead of the pair's own verdict.
+#[test]
+fn a_pair_side_refused_whole_does_not_hide_a_partition_no_pair_applies() {
+    use openai_protocol::common::CachePartition;
+    use smg_worker::{
+        labels::{CACHE_PARTITION_FIELDS_LABEL, SUPPORTS_VISION_LABEL},
+        test_support::RefusedEngine,
+    };
+
+    for refused in [false, true] {
+        let (stage, registry) = overload_stage(true);
+        // A second decode, built as the first was: it takes images and
+        // applies no salt.
+        let first = worker_at(&registry, 9162);
+        let metadata = first.metadata();
+        let mut spec = (*metadata.spec).clone();
+        spec.url = "grpc://127.0.0.1:9163".to_owned();
+        let sighted =
+            BasicWorkerBuilder::from_spec(spec).health_config(metadata.health_config.clone());
+        registry
+            .register(Arc::new(sighted.build()))
+            .expect("a second decode");
+        worker_at(&registry, 9163).set_status(WorkerStatus::Ready);
+        let prefill = BasicWorkerBuilder::carrying(&worker_at(&registry, 9161))
+            .label(CACHE_PARTITION_FIELDS_LABEL, "cache_salt");
+        registry.register_or_replace(Arc::new(prefill.build()));
+        let mut salted = BasicWorkerBuilder::carrying(&worker_at(&registry, 9162))
+            .label(CACHE_PARTITION_FIELDS_LABEL, "cache_salt")
+            .label(SUPPORTS_VISION_LABEL, "false");
+        if refused {
+            salted = salted.engine_connection(RefusedEngine);
+        }
+        registry.register_or_replace(Arc::new(salted.build()));
+        worker_at(&registry, 9162).set_status(WorkerStatus::Ready);
+        assert!(registry.set_worker_overloaded(&worker_at(&registry, 9160), true));
+        let partition = CachePartitionDemand::of(&CachePartition {
+            cache_salt: Some("s"),
+            ..Default::default()
+        });
+        let demand = EpdDemands {
+            partition,
+            ..tests::one_image(true)
+        };
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let result = stage.select_encode_prefill_decode_workers(
+            MODEL,
+            PlacementInputs::default(),
+            &[vec![1]],
+            demand,
+            None,
+        );
+        match result {
+            Err(EpdSelectionFailure::CachePartitionUnsupported(named)) => {
+                assert_eq!(named, partition, "refused={refused}");
+            }
+            Err(EpdSelectionFailure::Placement(failure)) => {
+                let answer = stage.pair_failure(MODEL, *failure);
+                let code = error::extract_error_code_from_response(&answer);
+                panic!("refused={refused}: answered {} {code}", answer.status());
+            }
+            _ => panic!("refused={refused}: no pair applies the salt to an image"),
+        }
+        assert_eq!(
+            selection_sheds(&recorder.handle().render()),
+            None,
+            "refused={refused}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn an_encode_overload_refusal_reaches_the_client_and_counts_once() {
     use smg_worker::labels::CACHE_PARTITION_FIELDS_LABEL;

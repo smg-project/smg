@@ -89,6 +89,25 @@ def test_a_launcher_flag_decision_is_written_back_for_the_python_guard():
     assert environ == {}
 
 
+def test_python_servicer_refuses_to_start_under_the_servicers_tls_variables():
+    """A launcher the switch never ran in (one run as a file path) reaches
+    the Python servicer with the switch's refusal skipped. Chosen explicitly,
+    it is refused here under the TLS variables: it would come up in plain
+    text, and the launch that asked for TLS would not be told. Nothing in
+    such a launcher reads the switch's flag, so the way out it names is the
+    launch that does."""
+    chosen = {"SMG_VLLM_SERVICER_IMPL": "python"}
+    rust.require_python_impl(environ=chosen)
+    for name in rust_lifecycle.TLS_ENVS:
+        with pytest.raises(rust_lifecycle.ServicerConfigError) as refused:
+            rust.require_python_impl(environ={**chosen, name: "/tls/value"})
+        assert str(refused.value) == (
+            f"{name} is set, and vLLM's Python servicer serves no TLS: it would come up in "
+            "plain text. Start through `vllm serve <model> --grpc` with --servicer-impl rust, "
+            "which serves TLS, or unset the variable"
+        )
+
+
 def test_python_servicer_refuses_to_start_when_the_flag_asks_for_rust():
     rust.require_python_impl(environ={"SMG_VLLM_SERVICER_IMPL": "python"})
     # Nothing exported: the default is the Rust servicer, so a Python servicer
@@ -2574,6 +2593,33 @@ def test_the_switch_refuses_a_host_with_no_free_publisher_port_as_the_rust_path_
     assert refusal in caplog.text and "--kv-events-config" in caplog.text
 
 
+def test_the_switch_refuses_the_python_servicer_under_the_tls_variables(monkeypatch, caplog):
+    """The launcher's own listener is plain. A launch that set the servicer's
+    TLS variables and selected the Python servicer is one ERROR line and exit
+    code 2 before the launcher's serve_grpc runs, not a plain listener."""
+    import logging
+
+    from smg_grpc_servicer.vllm import launcher_switch
+
+    served = []
+
+    async def serve_grpc(args):
+        served.append(args)
+
+    switched = launcher_switch.with_servicer_switch(serve_grpc)
+    monkeypatch.setenv(rust.SERVICER_IMPL_ENV, "python")
+    monkeypatch.setenv("SMG_SERVICER_TLS_CERT_PATH", "/tls/chain.pem")
+    caplog.set_level(logging.ERROR)
+    with pytest.raises(SystemExit) as raised:
+        asyncio.run(
+            switched(argparse.Namespace(servicer_impl=None, model="org/m", kv_events_config=None))
+        )
+    assert raised.value.code == 2 and served == []
+    assert (
+        "SMG_SERVICER_TLS_CERT_PATH is set, and vLLM's Python servicer serves no TLS" in caplog.text
+    )
+
+
 def test_the_switch_turns_the_kv_event_publisher_on_for_the_python_servicer_too(
     monkeypatch, caplog
 ):
@@ -3454,6 +3500,25 @@ def test_headless_namespace_preserves_multinode_dp_plan(monkeypatch):
     assert ns.data_parallel_hybrid_lb is False and ns.data_parallel_external_lb is False
 
 
+def test_the_kv_events_warning_under_tls_sends_no_data_parallel_launch_to_a_path(caplog):
+    """Under the servicer's TLS the default publisher stays off, and the warning
+    names what turns one on. One engine is told of an ``ipc://`` path. Several
+    data-parallel engines are not: the path reaches the first alone, vLLM's
+    publisher only connects to a ``tcp://`` address of one host, and the Rust
+    server would refuse the launch that followed either."""
+    under_tls = {"SMG_SERVICER_TLS_CA_CERT_PATHS": "/tls/roots.pem"}
+    for size, said in (
+        (1, "pass --kv-events-config with an endpoint on this host (ipc://<path>)"),
+        (2, "no endpoint on this host serves the engine's 2 data-parallel ranks under TLS"),
+    ):
+        caplog.clear()
+        args = argparse.Namespace(model="org/m", data_parallel_size=size)
+        with caplog.at_level("WARNING", logger=rust_lifecycle.logger.name):
+            assert rust.default_kv_events_config(args, environ=under_tls) is None
+        assert said in caplog.text, caplog.text
+        assert ("ipc://<path>" in caplog.text) == (size == 1)
+
+
 def test_default_kv_events_config_skips_auto_publisher_for_multinode_dp_but_keeps_explicit(
     monkeypatch,
 ):
@@ -3870,6 +3935,56 @@ def test_vllm_launcher_engine_endpoints_refuses_vllm_config_ec_mooncake_consumer
         launcher.engine_endpoints(
             args, knobs, {"data_parallel_size": 4}, listener_ports=(50051, None)
         )
+
+
+def test_a_multinode_dp_leader_is_refused_under_the_servicers_tls(monkeypatch):
+    """The engine cores of the other nodes dial the leader over plain TCP,
+    across hosts, which the listener's TLS does not cover. The Rust servicer
+    would refuse the address by its own name for it, ``ipc_base_url``. The
+    launcher refuses first, before it builds the headless config, and names
+    the flag the operator set."""
+    for name in rust_lifecycle.TLS_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    plan = rust.MultinodeDpPlan(
+        data_parallel_size=4,
+        data_parallel_size_local=2,
+        data_parallel_address="fd00::5",
+        data_parallel_rpc_port=13345,
+    )
+    # With no TLS asked for, the plan stands as it did.
+    rust.refuse_multinode_dp_under_tls(plan)
+    rust.refuse_multinode_dp_under_tls(plan, environ={})
+    with pytest.raises(rust.ServicerConfigError) as refused:
+        rust.refuse_multinode_dp_under_tls(
+            plan, environ={rust_lifecycle.TLS_KEY_PATH_ENV: "/etc/smg/tls/key.pem"}
+        )
+    assert str(refused.value).startswith(
+        f"{rust_lifecycle.TLS_KEY_PATH_ENV} is set, and multi-node data parallelism joins its "
+        "nodes at tcp://[fd00::5]:13345 (--data-parallel-address) in plain text"
+    )
+
+    monkeypatch.setenv(rust_lifecycle.TLS_CERT_PATH_ENV, "/etc/smg/tls/chain.pem")
+    launcher = rust.VllmLauncher()
+    launcher.vllm_config = SimpleNamespace(ec_transfer_config=None)
+    args = argparse.Namespace(
+        model="org/m",
+        port=50051,
+        data_parallel_size=4,
+        data_parallel_size_local=2,
+        data_parallel_address="10.0.0.5",
+        data_parallel_rpc_port=13345,
+    )
+    with pytest.raises(rust.ServicerConfigError) as refused:
+        launcher.engine_endpoints(
+            args,
+            SimpleNamespace(handshake_port=None),
+            {"data_parallel_size": 4},
+            listener_ports=(50051, None),
+        )
+    message = str(refused.value)
+    assert rust_lifecycle.TLS_CERT_PATH_ENV in message
+    assert "tcp://10.0.0.5:13345 (--data-parallel-address) in plain text" in message
+    assert "ipc_base_url" not in message
 
 
 def test_the_launchers_kv_events_default_hands_its_exclusions_to_the_draw(monkeypatch):

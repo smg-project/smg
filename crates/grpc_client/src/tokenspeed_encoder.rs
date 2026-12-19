@@ -19,7 +19,7 @@ use tonic::Request;
 use tracing::{debug, warn};
 
 use crate::{
-    channel::{checked_key, Channel, Shared, DEFAULT_CONNECT_TIMEOUT},
+    channel::{checked_key, tls_dial_changes, Channel, Shared, DEFAULT_CONNECT_TIMEOUT},
     BoxedTraceInjector, NoopTraceInjector,
 };
 
@@ -38,12 +38,20 @@ use crate::{
 ///
 /// Each connection retains its key, so a key change replaces the pool.
 /// The same address and key can serve callers with different live policies.
-fn channel_cache() -> &'static Mutex<HashMap<String, KeyedPool>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, KeyedPool>>> = OnceLock::new();
+fn channel_cache() -> &'static Mutex<HashMap<String, Pool>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Pool>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-struct KeyedPool {
+/// One endpoint's connections, with the key and the process's dial they
+/// were made under.
+///
+/// The cache is the process's and outlives the host that filled it. A
+/// connection keeps the dial it was made with: a pool made under an earlier
+/// dial, or before the process required TLS, is not handed out.
+struct Pool {
+    /// [`tls_dial_changes`] as it stood before the connections were made.
+    dial: u64,
     api_key: Option<Arc<str>>,
     channels: Vec<Arc<Shared>>,
 }
@@ -75,6 +83,12 @@ impl TokenSpeedEncoderClient {
     /// A new endpoint's pool is built under the cache lock, of channels that
     /// dial on their first call: built with the lock released, every request
     /// of a burst dialled a pool of its own and dropped it.
+    ///
+    /// A pool made under another dial of the process is made again here:
+    /// the cache outlives the host that set the dial (see `Pool`).
+    ///
+    /// The pool's channels are bound to no model here. A caller that knows
+    /// its worker's models uses [`Self::connect_cached_for`].
     pub async fn connect_cached(
         endpoint: &str,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
@@ -91,30 +105,82 @@ impl TokenSpeedEncoderClient {
         endpoint: &str,
         dial: &EngineDial,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::pooled(endpoint, None, dial)
+    }
+
+    /// [`Self::connect_cached_with`] for a worker of `models`: the pool's
+    /// channels are bound to them ([`Channel::bind_models`]), as the
+    /// worker's engine client is. Under TLS an encoder whose certificate
+    /// names another model is then refused at the dial, before a request's
+    /// images reach it. A pool bound to other models, or to none, is bound
+    /// again here: the worker at an address may come to serve another model.
+    pub fn connect_cached_for(
+        endpoint: &str,
+        models: &[&str],
+        dial: &EngineDial,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::pooled(endpoint, Some(models), dial)
+    }
+
+    fn pooled(
+        endpoint: &str,
+        models: Option<&[&str]>,
+        dial: &EngineDial,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let key = checked_key(dial)?;
+        let channel = |shared: &Arc<Shared>| Channel::from_shared(Arc::clone(shared), dial);
+        // Round-robin, so concurrent images spread across the pool's sockets.
         let pick = |pool: &[Arc<Shared>]| {
-            let index = ENCODE_CONN_CURSOR.fetch_add(1, Ordering::Relaxed) % pool.len();
-            Channel::from_shared(Arc::clone(&pool[index]), dial)
+            channel(&pool[ENCODE_CONN_CURSOR.fetch_add(1, Ordering::Relaxed) % pool.len()])
         };
+        // A pool is bound whole, under the cache lock: its first channel
+        // says what all of them are bound to.
+        let bind = |pool: &[Arc<Shared>]| {
+            let Some(models) = models else {
+                return;
+            };
+            let bound = channel(&pool[0])
+                .bound_models()
+                .is_some_and(|bound| bound.iter().map(String::as_str).eq(models.iter().copied()));
+            if !bound {
+                for shared in pool {
+                    channel(shared).bind_models(models.iter().copied());
+                }
+            }
+        };
+        // Read before any channel is made (`tls_dial_changes`).
+        let made_under = tls_dial_changes();
         let mut cache = channel_cache()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(pool) = cache.get(endpoint) {
-            if pool.api_key.as_ref() == key {
+            let same_dial = pool.dial == made_under;
+            if same_dial && pool.api_key.as_ref() == key {
+                bind(&pool.channels);
                 return Ok(Self::from_channel(pick(&pool.channels)));
+            }
+            if !same_dial {
+                // Made under another dial of the process: its connections
+                // close once the calls in flight on them end.
+                cache.remove(endpoint);
             }
         }
         let channels = (0..ENCODE_CONNS_PER_ENDPOINT)
             .map(|_| Shared::unconnected(endpoint, DEFAULT_CONNECT_TIMEOUT, key.map(Arc::as_ref)))
             .collect::<Result<Vec<_>, _>>()?;
-        let channel = pick(&channels);
+        bind(&channels);
+        let picked = pick(&channels);
         debug!(
             "pooling {ENCODE_CONNS_PER_ENDPOINT} connections to the TokenSpeed encoder at {}, each dialled on its first call",
-            channel.peer()
+            picked.peer()
         );
-        let client = Self::from_channel(channel);
-        let api_key = key.cloned();
-        cache.insert(endpoint.to_string(), KeyedPool { api_key, channels });
+        let client = Self::from_channel(picked);
+        let pool = Pool {
+            dial: made_under,
+            api_key: key.cloned(),
+            channels,
+        };
+        cache.insert(endpoint.to_string(), pool);
         Ok(client)
     }
 

@@ -1010,6 +1010,16 @@ impl std::fmt::Debug for WorkerSpec {
 }
 
 impl WorkerSpec {
+    /// The names this worker's models go by: each model's id and its
+    /// aliases. A connection that reads a model from its peer's
+    /// certificate serves a peer named for one of them, and no other. A
+    /// worker of any model has none.
+    pub fn model_names(&self) -> impl Iterator<Item = &str> {
+        self.models.iter().flat_map(|model| {
+            std::iter::once(model.id.as_str()).chain(model.aliases.iter().map(String::as_str))
+        })
+    }
+
     /// Create a new `WorkerSpec` with the given URL and sensible defaults.
     pub fn new(url: impl Into<String>) -> Self {
         Self {

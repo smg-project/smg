@@ -753,3 +753,34 @@ fn the_pools_answer_the_one_runtime_their_workers_run() {
         );
     }
 }
+
+/// A worker's own transport mode stands before the router's, except in a
+/// router that keeps every tensor on its gRPC connections: there the mode
+/// is inline, whatever the worker's spec or the router's own default says.
+#[test]
+fn a_router_that_keeps_tensors_inline_takes_no_workers_own_transport() {
+    let defaults = |inline_only| MmTransportDefaults {
+        mode: TransportMode::Auto,
+        shm_min_bytes: DEFAULT_SHM_MIN_BYTES,
+        inline_only,
+    };
+    let own = [
+        None,
+        Some(TransportMode::Inline),
+        Some(TransportMode::Shm),
+        Some(TransportMode::Auto),
+        Some(TransportMode::Rdma),
+    ];
+    for mode in own {
+        assert_eq!(
+            defaults(false).mode_for(mode),
+            mode.unwrap_or(TransportMode::Auto),
+            "{mode:?}"
+        );
+        assert_eq!(
+            defaults(true).mode_for(mode),
+            TransportMode::Inline,
+            "{mode:?}"
+        );
+    }
+}

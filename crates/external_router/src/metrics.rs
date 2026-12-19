@@ -197,6 +197,9 @@ pub mod metrics_labels {
     /// Every worker of the model was unavailable (unhealthy, behind an open
     /// circuit breaker, or declined by the policy).
     pub const REASON_NO_AVAILABLE_WORKERS: &str = "no_available_workers";
+    /// Every worker of the model is refused by its certificate, under the
+    /// rules the gateway dials its workers by.
+    pub const REASON_NO_TRUSTED_WORKERS: &str = "no_trusted_workers";
     /// No worker of the model has what the request needs (media
     /// processing, a compatible prefill/decode pair): a configuration
     /// verdict, not a pool state.

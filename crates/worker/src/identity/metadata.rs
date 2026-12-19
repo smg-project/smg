@@ -163,9 +163,13 @@ impl DecodingLabels {
     }
 }
 
-/// Why a keyed gRPC worker that asks for TLS is refused.
+/// Why a keyed gRPC worker that asks for TLS is refused: the worker channel
+/// sends a key in clear text alone, over an explicit `grpc://` URL. A worker
+/// dialled under TLS (`grpcs://`, or `https://` read as gRPC) gets none. The
+/// text reaches the caller as it is (the admin API's 400, a failed
+/// detection), so it says what to do: register the worker without one.
 pub const KEYED_GRPC_NEEDS_TLS: &str =
-    "the gRPC worker channel does not support authenticated TLS.";
+    "the gRPC worker channel sends no API key under authenticated TLS. Register the worker without one.";
 
 /// A keyed gRPC worker must explicitly select the plaintext worker channel.
 pub const KEYED_GRPC_NEEDS_EXPLICIT_URL: &str =

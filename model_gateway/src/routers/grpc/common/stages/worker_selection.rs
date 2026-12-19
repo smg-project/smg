@@ -4409,7 +4409,7 @@ impl WorkerSelectionStage {
                 demand,
                 prefill_capacity,
                 || stated,
-                Some(if refused || matches!(miss, EngineMiss::Saturated) {
+                Some(if refused || matches!(miss, EngineMiss::Saturated(_)) {
                     Err(miss)
                 } else {
                     Ok(&ask)
@@ -4532,7 +4532,8 @@ impl WorkerSelectionStage {
                 );
             }
         }
-        let check_availability = needs_encode && !matches!(again, Some(Err(EngineMiss::Saturated)));
+        let check_availability =
+            needs_encode && !matches!(again, Some(Err(EngineMiss::Saturated(_))));
         let mut available_encode = if check_availability {
             Self::available_workers(&snapshot, RoutingPool::GrpcEncode)
         } else {
@@ -4607,7 +4608,33 @@ impl WorkerSelectionStage {
             return Err(EpdSelectionFailure::CachePartitionUnsupported(partition));
         }
         if no_encoder {
-            if let Some(Err(miss @ EngineMiss::Saturated)) = again {
+            // An encode pool whose every capable worker is refused by its
+            // certificate is not over: no load keeps a request from it. It
+            // is answered here (`placement::no_trusted_workers`), for no
+            // side of the pair. The roles' own verdicts judge every encoder
+            // registered: one the request cannot use, idle and trusted,
+            // would have them answer that no worker is available.
+            //
+            // A side of the pair refused whole comes ahead of the encoders,
+            // and is answered for itself (`EngineMiss::into_failure`). Both
+            // stand behind the partition gap above, which no retry mends.
+            if matches!(again, Some(Err(EngineMiss::Saturated(None)))) {
+                let mut encoders = registered_encode
+                    .iter()
+                    .filter(|worker| capable(worker))
+                    .peekable();
+                if encoders.peek().is_some()
+                    && encoders.all(|worker| worker.peer_refusal().is_some())
+                {
+                    let verdict =
+                        PlacementFailure::Refused(placement::no_trusted_workers(model_id));
+                    return Err(EpdSelectionFailure::Placement(Box::new(PairFailure {
+                        role: WorkerRole::Single,
+                        verdict,
+                    })));
+                }
+            }
+            if let Some(Err(miss @ EngineMiss::Saturated(_))) = again {
                 return Err(EpdSelectionFailure::Placement(miss.into_failure(model_id)));
             }
             // Only membership can prove a permanent configuration gap.
