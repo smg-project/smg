@@ -79,7 +79,7 @@ impl PreparedGossipServer {
 }
 
 /// Server-side handler for the `Gossip` service: one per mesh node, built by
-/// `service.rs::MeshServerBuilder`. See the module doc for the tasks spawned per sync stream.
+/// `service.rs::MeshServer`. See the module doc for the tasks spawned per sync stream.
 #[derive(Debug)]
 pub struct GossipService {
     state: ClusterState,
@@ -346,9 +346,9 @@ impl Gossip for GossipService {
                 loop {
                     interval.tick().await;
 
-                    // The inbound handler dropped its end of the mpsc: exit instead of looping
-                    // forever, which matters when the peer never identifies (so try_send never
-                    // learns the channel is closed).
+                    // Tonic dropped the response stream (`rx`), so nothing reads this channel:
+                    // exit instead of looping forever, which matters when the peer never
+                    // identifies (so we never reach try_send to learn the channel is closed).
                     if tx_sender.is_closed() {
                         return;
                     }
@@ -394,7 +394,8 @@ impl Gossip for GossipService {
             while let Some(msg) = next_frame(&mut incoming, &peer_id).await {
                 // Bind peer_id to the first non-empty inbound id; a later frame with a different
                 // peer_id (empty or otherwise) is an identity change and closes the stream.
-                // Pre-mTLS defence; mTLS-derived identity is the authoritative fix.
+                // A pre-mTLS-binding defence: mTLS-derived identity is the authoritative
+                // long-term fix.
                 if peer_id.is_empty() {
                     if !msg.peer_id.is_empty() {
                         peer_id = msg.peer_id.clone();
