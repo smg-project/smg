@@ -16,12 +16,12 @@ use serde_json::Value;
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
 use super::core::{
-    id_held_by_another_record, make_item_id, sql_string_list, unmoved_store_outcome,
-    ConditionalStore, Conversation, ConversationId, ConversationItem, ConversationItemId,
-    ConversationItemStorage, ConversationItemStorageError, ConversationMetadata,
-    ConversationStorage, ConversationStorageError, Failure, ListParams, NewConversation,
-    NewConversationItem, ResponseId, ResponseStorage, ResponseStorageError, SortOrder,
-    StoredResponse, TERMINAL_RESPONSE_STATUSES,
+    contact_blocking, id_held_by_another_record, make_item_id, sql_string_list,
+    unmoved_store_outcome, ConditionalStore, Conversation, ConversationId, ConversationItem,
+    ConversationItemId, ConversationItemStorage, ConversationItemStorageError,
+    ConversationMetadata, ConversationStorage, ConversationStorageError, Failure, ListParams,
+    NewConversation, NewConversationItem, ResponseId, ResponseStorage, ResponseStorageError,
+    SortOrder, StoreContactError, StoredResponse, TERMINAL_RESPONSE_STATUSES,
 };
 use crate::{
     common::{
@@ -30,7 +30,6 @@ use crate::{
     },
     config::OracleConfig,
     context::current_extra_columns,
-    factory::{contact_blocking, StoreContactError},
     oracle_migrations::ORACLE_HISTORY_MIGRATIONS,
     schema::{SchemaConfig, TableConfig},
     versioning::{
