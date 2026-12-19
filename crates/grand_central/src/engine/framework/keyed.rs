@@ -8,6 +8,8 @@ use std::cell::Cell;
 use super::{
     places, shadow_index, slot, trace_ordered, vetoed, Engine, Entry, Filter, Marks, Plan, Profile,
 };
+#[cfg(feature = "in-process")]
+use crate::engine::view::Phase;
 use crate::{
     engine::{
         decision::{Decision, Pick, Targets, Trace, MAX_TARGETS},
@@ -116,6 +118,7 @@ impl Engine {
                 stands: _,
             canary: _,
         } = entry;
+        // Keep these eligibility gates in step with `decide_pin_among`.
         if binding.plan != Plan::Single {
             return None;
         }
@@ -153,6 +156,39 @@ impl Engine {
         } else {
             self.walk_ring::<R, false>((index, profile), facts, rows, cx, kept)
         }
+    }
+
+    /// Fast pre-check before trying the sticky-pin path: true when `phase` has a keyed
+    /// single-plan binding (including ring walkers) and the engine holds live session pins.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn pins_at(&self, phase: Phase) -> bool {
+        self.keyed[slot(phase)] && !self.sessions.is_empty()
+    }
+
+    /// Try only the indexed sticky-pin path ([`Self::follow_pin`]), never a ring walk.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn decide_pin_among<R: PoolRows>(
+        &self,
+        facts: &RequestFacts<'_>,
+        rows: &R,
+        cx: &Constraints<'_>,
+    ) -> Option<Decision> {
+        // Keep eligibility gates in step with `decide_keyed_among`.
+        if !self.keyed[slot(facts.phase)] || facts.session_key.is_none() {
+            return None;
+        }
+        let (entry, index, _) = self.resolve_of(facts, facts.phase)?;
+        let binding = &entry.binding;
+        if binding.plan != Plan::Single || !facts.affinity.is_empty() {
+            return None;
+        }
+        let shadow = shadow_index(binding, facts.phase);
+        if shadow.is_some() || self.marks[usize::from(index)].scoped() || places::stated(cx) {
+            return None;
+        }
+        let rule = binding.sessions.as_ref()?;
+        self.follow_pin(index, rule, facts, rows, cx)
     }
 
     /// While any row passes all filters, no soft filter steps aside, so pin order gives the

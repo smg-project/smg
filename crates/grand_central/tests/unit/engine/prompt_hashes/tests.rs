@@ -392,3 +392,31 @@ fn the_prompt_token_count_saturates_at_u32_max() {
     let past_max = (u32::MAX as usize).saturating_add(1);
     assert_eq!(prompt_token_count(past_max), u32::MAX);
 }
+
+#[test]
+fn the_default_depth_hashes_past_256_blocks_up_to_4096() {
+    let spec = document();
+    assert_eq!(spec.max_block_hashes(), 4_096);
+    let block = BLOCK_SIZE as usize;
+    let preamble: Vec<u32> = (0..300 * block as u32).collect();
+    let first: Vec<u32> = preamble
+        .iter()
+        .copied()
+        .chain(1_000_000..1_000_000 + block as u32)
+        .collect();
+    let second: Vec<u32> = preamble
+        .iter()
+        .copied()
+        .chain(2_000_000..2_000_000 + block as u32)
+        .collect();
+    let first_hashes = hashed(Some(&first), None, HashSeeds::PLAIN);
+    let second_hashes = hashed(Some(&second), None, HashSeeds::PLAIN);
+    assert_eq!(written(&first_hashes).block_hashes.len(), 301);
+    assert_ne!(
+        written(&first_hashes).block_hashes,
+        written(&second_hashes).block_hashes
+    );
+    let over: Vec<u32> = (0..4_100 * block as u32).collect();
+    let capped = hashed(Some(&over), None, HashSeeds::PLAIN);
+    assert_eq!(written(&capped).block_hashes.len(), 4_096);
+}

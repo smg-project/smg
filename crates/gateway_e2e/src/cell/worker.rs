@@ -64,8 +64,15 @@ impl Worker {
             self.joins != Some(None),
             "the worker `{name}`: `joins` is null: write `at-start` or `later`, or leave the key out"
         );
+        ensure!(
+            self.role != Some(None),
+            "the worker `{name}`: `role` is null: write `single`, `prefill`, `decode` or `encode`, or leave the key out"
+        );
         let unsupported = first_written([
-            (self.role.is_some(), "`workers[].role`"),
+            (
+                self.role == Some(Some(Role::Encode)),
+                "`workers[].role` `encode`",
+            ),
             (self.ranks.is_some(), "`workers[].ranks`"),
             (self.provider.is_some(), "`workers[].provider`"),
         ]);
@@ -81,6 +88,11 @@ impl Worker {
         };
         if let Some(word) = self.args.iter().find(listener) {
             bail!("the worker `{name}` names in its `args` `{word}`: its address, ports and listeners are the harness's");
+        }
+        if let Some(word) = first_named(&self.args, ["--worker-type"]) {
+            bail!(
+                "the worker `{name}` names in its `args` `{word}`: write `workers[].role` instead"
+            );
         }
         for flag in harness {
             let words = flag.worker_words().iter().copied();
@@ -103,6 +115,54 @@ impl Worker {
     pub(crate) fn starts_later(&self) -> bool {
         self.joins.flatten() == Some(Joins::Later)
     }
+
+    /// The part of a request the worker serves. Unwritten, `single`.
+    pub(crate) fn role(&self) -> Role {
+        self.role.flatten().unwrap_or(Role::Single)
+    }
+
+    /// Whether the worker serves one side of a disaggregated pair.
+    pub(crate) fn is_pair_side(&self) -> bool {
+        matches!(self.role(), Role::Prefill | Role::Decode)
+    }
+
+    /// Whether the worker opens a bootstrap port for KV handoff.
+    pub(crate) fn needs_bootstrap_port(&self) -> bool {
+        self.role() == Role::Prefill
+    }
+}
+
+/// Checks worker roles across the cell: no mixing `single` with pair sides,
+/// at least one `prefill` and one `decode` starting with the bed, and no
+/// disaggregated roles under `controller` yet.
+pub(super) fn check_roles(workers: &[Worker], has_controller: bool) -> Result<()> {
+    if !workers.iter().any(Worker::is_pair_side) {
+        return Ok(());
+    }
+    ensure!(
+        !workers.iter().any(|worker| worker.role() == Role::Single),
+        "`workers` mixes `single` with `prefill` or `decode` roles"
+    );
+    let has_prefill = workers.iter().any(|worker| worker.role() == Role::Prefill);
+    let has_decode = workers.iter().any(|worker| worker.role() == Role::Decode);
+    ensure!(
+        has_prefill && has_decode,
+        "disaggregated `workers` must include at least one `prefill` and at least one `decode` worker"
+    );
+    let prefill_at_start = workers
+        .iter()
+        .any(|worker| worker.role() == Role::Prefill && !worker.starts_later());
+    let decode_at_start = workers
+        .iter()
+        .any(|worker| worker.role() == Role::Decode && !worker.starts_later());
+    ensure!(
+        prefill_at_start && decode_at_start,
+        "disaggregated `workers` must start with at least one `prefill` and at least one `decode` worker"
+    );
+    if has_controller {
+        return Err(not_supported_yet("worker roles under `controller`"));
+    }
+    Ok(())
 }
 
 /// What a cell with a gRPC worker asks that the bed cannot run yet: the
@@ -158,6 +218,18 @@ pub enum Role {
     Prefill,
     Decode,
     Encode,
+}
+
+impl Role {
+    /// The gateway and mock-worker word for this role.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Single => "regular",
+            Self::Prefill => "prefill",
+            Self::Decode => "decode",
+            Self::Encode => "encode",
+        }
+    }
 }
 
 /// An external provider's API.

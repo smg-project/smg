@@ -246,7 +246,7 @@ impl Engine {
         if self.side_apart(at, side) {
             return None;
         }
-        let profile = self.profiles.get(usize::from(index))?;
+        let profile = self.planned(index)?;
         let entry = self.bindings.get(at as usize)?;
         let lives = live_sides(&entry.binding);
         // The front vouched for the live pickers only. A shadow may take
@@ -336,7 +336,7 @@ impl Engine {
                     self.placed_prefill::<true>(
                         (firsts, false),
                         &entry.binding,
-                        (index, profile),
+                        (index, &profile),
                         stated.as_ref().unwrap_or(&prefill_facts),
                         pool,
                         (prefills, pools.prefill_places),
@@ -387,7 +387,7 @@ impl Engine {
                 // the request lends, where the shadow itself is lent none.
                 if !waits && refused(&run) {
                     let live_decode = lives[PairSide::Decode.index()];
-                    let live_decode_profile = self.profiles.get(usize::from(live_decode))?;
+                    let live_decode_profile = self.planned(live_decode)?;
                     let whole = if unlent.is_some() {
                         Some(pools.side(PairSide::Decode, came)?.1)
                     } else {
@@ -448,7 +448,7 @@ impl Engine {
                         self.placed_side::<true, true>(
                             &entry.binding,
                             index,
-                            profile,
+                            &profile,
                             stated.as_ref().unwrap_or(&decode_facts),
                             pool,
                             partners,
@@ -601,7 +601,7 @@ impl Engine {
         let lives = live_sides(&entry.binding);
         let placed = self.places_side(entry, lives[side.index()], side, facts)
             && self.places_shadow(&entry.binding, index, facts);
-        let profile = self.profiles.get(usize::from(index))?;
+        let profile = self.planned(index)?;
         // The place stated on a lent ring, by the rule of a side's at the
         // pair's first decision.
         let unlent = self.unlent(index, held_to(&lives, side, facts), facts);
@@ -631,7 +631,7 @@ impl Engine {
             return Some(self.placed_side::<true, true>(
                 &entry.binding,
                 index,
-                profile,
+                &profile,
                 stated.as_ref().unwrap_or(&decode_facts),
                 pool,
                 partners,
