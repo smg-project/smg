@@ -2,15 +2,12 @@
 
 use super::*;
 
-/// A bound a case waits out: short, and long against a host that is held
-/// between a frame and the poll behind it.
+/// A bound a case waits out: short, and long against a host that is held between a frame and
+/// the poll behind it.
 const BRIEF: Duration = Duration::from_millis(200);
 
-/// A standby's watch reads the standby's own log: the snapshot is its
-/// leader's rows at the leader's place, and each event its applier lands
-/// is told at the leader's place and term. The word that nobody leads
-/// here is told at every move of a standby's serve, and ends no such
-/// watch.
+/// A standby's watch reads the standby's own log: the snapshot is its leader's rows at the
+/// leader's place, and each event its applier lands is told at the leader's place and term.
 #[tokio::test]
 async fn a_standbys_watch_is_told_what_its_applier_lands_at_the_leaders_places() {
     let leader = leader();
@@ -30,6 +27,8 @@ async fn a_standbys_watch_is_told_what_its_applier_lands_at_the_leaders_places()
     let ids: Vec<u64> = rows.workers.iter().map(|row| row.id).collect();
     assert_eq!((ids, rows.last), (vec![first.0], true));
 
+    // The word that nobody leads here is told at every move of a standby's serve, and ends no
+    // such watch.
     standby.role.send_replace(None);
     let second = leader.register(1, 1, "model-a");
     stand(&leader.objects, &leader.store, second, WorkerStatus::Ready);
@@ -59,9 +58,9 @@ async fn a_standbys_watch_is_told_what_its_applier_lands_at_the_leaders_places()
     );
 }
 
-/// A standby that is restored from its leader's snapshot drops the log
-/// its watches stood in: an open tail is told to start again, and a watch
-/// that starts again reads the restored rows at the snapshot's place.
+/// A standby restored from its leader's snapshot drops the log its watches stood in: an open
+/// tail is told to start again, and a watch that starts again reads the restored rows at the
+/// snapshot's place.
 #[tokio::test]
 async fn a_standby_that_is_restored_tells_its_watch_to_start_again() {
     let leader = leader();
@@ -92,14 +91,13 @@ async fn a_standby_that_is_restored_tells_its_watch_to_start_again() {
     assert_eq!(rows.workers.len(), 2);
 }
 
-/// A standby's watch stands through its own replica's take where its next
-/// step finds the fence leading. The log it reads goes on under the term
-/// taken, and the replica's own writes are told there. The standby's loop
-/// forgets its frame once the replica holds the lease, and a watch under
-/// a term reads no sync. From then the watch stands under that term, and
-/// the word that its replica does not lead ends it.
+/// A standby's watch stands through its own replica's take where its next step finds the fence
+/// leading, and the word that its replica does not lead then ends it.
 #[tokio::test]
 async fn a_standbys_watch_stands_through_its_replicas_take_and_ends_with_that_lead() {
+    // The log it reads goes on under the term taken, and the replica's own writes are told there.
+    // The standby's loop forgets its frame once the replica holds the lease, and a watch under a
+    // term reads no sync; from then the watch stands under that term.
     let leader = leader();
     leader.register(0, 1, "model-a");
     let mut standby = standby();
@@ -195,10 +193,9 @@ async fn a_standbys_watch_of_one_model_is_told_the_rows_that_serve_it() {
     assert_eq!(status.worker_id, mine.0);
 }
 
-/// A watcher that took its leader's last event resumes at a standby that
-/// has not applied it yet: the standby's log is the leader's, a write
-/// behind. The stream is held, not told to start again, and tells the
-/// tail after its place once the applier lands that place.
+/// A watcher that took its leader's last event resumes at a standby a write behind, which has
+/// not applied it yet: the stream is held, not told to start again, and tells the tail after its
+/// place once the applier lands that place.
 #[tokio::test]
 async fn a_standbys_watch_resumed_ahead_of_its_log_is_held_until_its_applier_lands_the_place() {
     let leader = leader();
@@ -225,9 +222,8 @@ async fn a_standbys_watch_resumed_ahead_of_its_log_is_held_until_its_applier_lan
     );
 }
 
-/// A place a standby's log cannot come to holds no stream: each is told
-/// to start again at once. The furthest place the log may come to, and a
-/// place under a later term than its head's, are held.
+/// A place a standby's log cannot come to holds no stream: each is told to start again at once.
+/// The furthest place the log may reach, and a place under a later term than its head's, are held.
 #[tokio::test]
 async fn a_standbys_watch_resumed_where_its_log_cannot_come_is_told_to_start_again() {
     let leader = leader();
@@ -298,9 +294,8 @@ async fn a_standbys_watch_resumed_where_its_log_cannot_come_is_told_to_start_aga
     );
 }
 
-/// A held place of a leader that died is never landed: the later leader's
-/// term starts before it. The hold ends where the head's term passes the
-/// place's, and the stream is told to start again.
+/// A held place of a leader that died is never landed: the later leader's term starts before it.
+/// The hold ends where the head's term passes the place's: the stream is told to start again.
 #[tokio::test]
 async fn a_standbys_held_watch_is_told_to_start_again_where_a_later_term_starts_before_its_place() {
     let leader = leader();
@@ -334,16 +329,14 @@ async fn a_standbys_held_watch_is_told_to_start_again_where_a_later_term_starts_
     assert!(stream.next().await.is_none(), "one word, then the end");
 }
 
-/// A watcher held ahead of its standby's log is not held through that
-/// standby's own take of the lead. The place it holds is a write of the
-/// leader that left, which this replica never applied. The take wakes the
-/// parked stream with no row written. Its step finds its own replica
-/// leading, and a replica that leads holds no place past its own head. So
-/// the stream is told to start again at the take, and does not wait for
-/// that replica's first write. The standby holds a row of its leader, so
-/// the list it leads is proven at the take.
+/// A watcher held ahead of its standby's log is not held through that standby's own take of the
+/// lead: the stream is told to start again at the take, not at that replica's first write.
 #[tokio::test]
 async fn a_standbys_held_watch_is_told_to_start_again_at_its_own_replicas_take() {
+    // The place it holds is a write of the leader that left, which this replica never applied.
+    // The take wakes the parked stream with no row written; its step finds its own replica
+    // leading, and a replica that leads holds no place past its own head. The standby holds a
+    // row of its leader, so the list it leads is proven at the take.
     let leader = leader();
     leader.register(0, 1, "model-a");
     let mut standby = standby();
@@ -357,9 +350,8 @@ async fn a_standbys_held_watch_is_told_to_start_again_at_its_own_replicas_take()
     let (woken, waker) = Woken::waker();
     parks(&mut stream, &waker);
 
-    // The take, as the serve makes it: the lease, the list's word, the
-    // term's start, the forgotten frame, then the role's word. No row is
-    // written.
+    // The take, as the serve makes it: the lease, the list's word, the term's start, the
+    // forgotten frame, then the role's word. No row is written.
     assert_eq!(
         standby.elector.tick(Instant::now()).expect("a tick"),
         TickOutcome::Acquired { term: 2 }
@@ -368,8 +360,7 @@ async fn a_standbys_held_watch_is_told_to_start_again_at_its_own_replicas_take()
     standby.store.set_term(2);
     standby.lag.forget();
     standby.role.send_replace(Some(2));
-    // The new term started one place past the standby's head: the held
-    // place is past the head still.
+    // The new term started one place past the standby's head: the held place is past it still.
     let head = standby.feed.log.head();
     assert_eq!((head.seq, head.term), (lost.seq - 1, 2));
     woken.reads(1).await;
@@ -381,17 +372,16 @@ async fn a_standbys_held_watch_is_told_to_start_again_at_its_own_replicas_take()
     assert!(stream.next().await.is_none(), "one word, then the end");
 }
 
-/// A standby that holds no row leads an unproven list from its take. A
-/// watcher it held ahead of its log is then held on, as a leader holds a
-/// watcher of another run: the place it holds is another history's, and
-/// the list it holds is a proven one. It is told to start again where
-/// the word ends: here at the bound, since no row was registered.
+/// A standby that holds no row leads an unproven list from its take, so a watcher it held ahead
+/// of its log is then held on, as a leader holds a watcher of another run.
 #[tokio::test(start_paused = true)]
 async fn a_standby_that_takes_the_lead_over_no_row_holds_its_held_watch_on() {
+    // The place it holds is another history's, and the list it holds is a proven one. It is told
+    // to start again where the word ends: here at the bound, since no row was registered.
     let leader = leader();
     let mut standby = standby();
-    // The standby follows its leader's term and no row: the leader told
-    // its two registrations to a watcher and to no standby.
+    // The standby follows its leader's term and no row: the leader told its two registrations to
+    // a watcher and to no standby.
     standby.follows(&leader);
     leader.register(1, 1, "model-a");
     leader.register(2, 1, "model-a");
@@ -403,8 +393,7 @@ async fn a_standby_that_takes_the_lead_over_no_row_holds_its_held_watch_on() {
         standby.elector.tick(Instant::now()).expect("a tick"),
         TickOutcome::Acquired { term: 2 }
     );
-    // The take's own step opens the lead: the list's bound counts from
-    // there.
+    // The take's own step opens the lead: the list's bound counts from there.
     standby.store.lead_taken(2, true);
     standby.store.set_term(2);
     standby.store.lead_opened(clock());
@@ -421,18 +410,15 @@ async fn a_standby_that_takes_the_lead_over_no_row_holds_its_held_watch_on() {
     assert!(stream.next().await.is_none(), "one word, then the end");
 }
 
-/// A standby's watch stands while its standby is synced and ends at the
-/// lapse of that sync: no sooner, and at the first step behind it. Frames
-/// that land inside the bound keep the watch open past the lapse of the
-/// frame it was opened under: a stream notes no instant of its own. The
-/// end is the refusal of a watch's open by a standby that is not synced,
-/// with the leader its lease names.
-///
-/// Each poll is held to the lapse that stood before it: a poll that
-/// stands began ahead of that lapse, and the watch ends no sooner than
-/// it. A host that is held makes the case less sharp and never red.
+/// A standby's watch stands while its standby is synced and ends at the lapse of that sync: no
+/// sooner, and at the first step behind it.
 #[tokio::test]
 async fn a_standbys_watch_ends_at_the_lapse_of_its_standbys_sync_and_not_before() {
+    // Frames that land inside the bound keep the watch open past the lapse of the frame it was
+    // opened under: a stream notes no instant of its own. The end is the refusal of a watch's
+    // open by a standby that is not synced, with the leader its lease names. Each poll is held to
+    // the lapse that stood before it: a poll that stands began ahead of that lapse, and the watch
+    // ends no sooner than it. A host that is held makes the case less sharp and never red.
     let leader = leader();
     leader.register(0, 1, "model-a");
     let standby = standby_within(BRIEF);
@@ -466,10 +452,9 @@ async fn a_standbys_watch_ends_at_the_lapse_of_its_standbys_sync_and_not_before(
     assert!(stream.next().await.is_none(), "the end");
 }
 
-/// A watcher whose watch a standby ended resumes at the leader that end
-/// names, from the place of the last event it took. It is told every
-/// event since, the ones its standby never applied among them, and none
-/// twice.
+/// A watcher whose watch a standby ended resumes at the leader that end names, from the place of
+/// the last event it took. It is told every event since, those its standby never applied
+/// included, and none twice.
 #[tokio::test]
 async fn a_watcher_its_standby_ended_resumes_at_the_leader_and_misses_no_event() {
     let leader = leader();
@@ -486,8 +471,7 @@ async fn a_watcher_its_standby_ended_resumes_at_the_leader_and_misses_no_event()
     };
     assert_eq!(row.id, second.0);
 
-    // The standby is cut off: its leader's next write does not reach it,
-    // and its sync goes.
+    // The standby is cut off: its leader's next write does not reach it, and its sync goes.
     let third = leader.register(2, 1, "model-a");
     standby.lag.forget();
     let ended = last_word(&mut stream).await;
@@ -511,14 +495,13 @@ async fn a_watcher_its_standby_ended_resumes_at_the_leader_and_misses_no_event()
     parks(&mut resumed, &waker);
 }
 
-/// A standby's loop forgets its frame where its lease names another
-/// leader's term, and once its own replica holds the lease. Either ends
-/// that standby's watches at their next step, ahead of any bound: a
-/// change of leader does not wait for the sync's lapse. The end names the
-/// leader that lease names: the new one, or nobody where the lease names
-/// this replica and its fence does not lead yet.
+/// A standby's watches end at their next step, ahead of any bound, where its loop forgets its
+/// frame: its lease names another leader's term, or its own replica holds the lease.
 #[tokio::test]
 async fn a_standbys_watch_ends_at_once_where_its_standbys_frame_is_forgotten() {
+    // A change of leader does not wait for the sync's lapse. The end names the leader that lease
+    // names: the new one, or nobody where the lease names this replica and its fence does not
+    // lead yet.
     for (holder, named) in [("controller-2@127.0.0.1:3", "127.0.0.1:3"), (STANDBY, "")] {
         let leader = leader();
         leader.register(0, 1, "model-a");
@@ -530,8 +513,8 @@ async fn a_standbys_watch_ends_at_once_where_its_standbys_frame_is_forgotten() {
         let (woken, waker) = Woken::waker();
         parks(&mut stream, &waker);
 
-        // The election's sight of the take, the loop's forgetting, and
-        // the role's word that the serve tells at that turn of the lag.
+        // The election's sight of the take, the loop's forgetting, and the role's word that the
+        // serve tells at that turn of the lag.
         standby.standing.send_replace(lease_names(holder, 2));
         standby.lag.forget();
         standby.role.send_replace(None);
@@ -567,18 +550,16 @@ async fn a_standbys_held_watch_ends_where_its_standby_is_no_longer_synced() {
     assert!(stream.next().await.is_none(), "the end");
 }
 
-/// A standby's sync is read where the fence is: before the cut is taken,
-/// before each page of a snapshot and before each entry of a read is
-/// handed over. A watch at any of the three ends there, though its next
-/// page and its next entry were ready before the sync was gone.
+/// A standby's sync is read where the fence is: before the cut is taken, before each page of a
+/// snapshot and before each entry of a read is handed over. A watch at any of the three ends
+/// there, though its next page and entry were ready before the sync was gone.
 #[tokio::test]
 async fn a_standbys_sync_is_read_before_the_cut_and_before_each_page_and_each_entry() {
     let leader = leader();
     leader.register(0, 1, "model-a");
     let standby = standby();
     standby.follows(&leader);
-    // One watch inside a read of its tail: the read took three entries,
-    // and the watcher one of them.
+    // One watch inside a read of its tail: the read took three entries, and the watcher one.
     let mut tailing = standby.watch(Start::Snapshot, &[]);
     next(&mut tailing).await;
     let wide = 3;
@@ -606,9 +587,8 @@ async fn a_standbys_sync_is_read_before_the_cut_and_before_each_page_and_each_en
     }
 }
 
-/// A watch its standby ended gives its seat back when the transport lets
-/// the stream go, as every watch does. The watcher's next open is not
-/// refused for the watches that ended.
+/// A watch its standby ended gives its seat back when the transport lets the stream go, as every
+/// watch does. The watcher's next open is not refused for the watches that ended.
 #[tokio::test]
 async fn a_watch_its_standby_ended_gives_its_seat_back() {
     let standby = standby();
@@ -631,9 +611,9 @@ async fn a_watch_its_standby_ended_gives_its_seat_back() {
     open().expect("a seat given back");
 }
 
-/// A watch under a term reads no sync. A leader follows nobody and its
-/// lag holds no frame: asked, it would refuse as a standby that is not
-/// synced. Its watch is cut, told its tail and parked all the same.
+/// A watch under a term reads no sync. A leader follows nobody and its lag holds no frame: asked,
+/// it would refuse as a standby that is not synced. Its watch is cut, told its tail and parked all
+/// the same.
 #[tokio::test]
 async fn a_watch_under_a_term_reads_no_sync() {
     let leader = leader();
@@ -654,10 +634,9 @@ async fn a_watch_under_a_term_reads_no_sync() {
     parks(&mut stream, &waker);
 }
 
-/// The role's word wakes a standby's parked watch, and the step it wakes
-/// finds the sync standing: nothing ends. The serve tells that word at
-/// every move while its replica does not lead, so such a watch pays one
-/// read of the lag a move and parks again.
+/// The role's word wakes a standby's parked watch, and the step it wakes finds the sync
+/// standing: nothing ends. The serve tells that word at every move while its replica does not
+/// lead, so such a watch pays one read of the lag a move and parks again.
 #[tokio::test]
 async fn a_word_of_the_role_that_finds_the_sync_standing_ends_no_standbys_watch() {
     let leader = leader();
@@ -685,22 +664,20 @@ async fn a_word_of_the_role_that_finds_the_sync_standing_ends_no_standbys_watch(
     assert_eq!(row.id, second.0);
 }
 
-/// The serve's own teller ends a standby's parked watch at the lapse of
-/// its sync, with no poll of its transport and no write to its log. The
-/// teller's loop moves at that lapse and tells there, as at every move,
-/// that this replica does not lead. The word wakes the parked stream,
-/// and the step it wakes reads the sync gone. Told at its change alone,
-/// the word would not be told there, and the watch would stay parked at
-/// a standby cut off from its leader.
+/// The serve's own teller ends a standby's parked watch at the lapse of its sync, with no poll
+/// of its transport and no write to its log.
 #[tokio::test]
 async fn a_standbys_parked_watch_is_ended_at_the_lapse_by_the_serves_teller_of_the_role() {
+    // The teller's loop moves at that lapse and tells there, as at every move, that this replica
+    // does not lead. The word wakes the parked stream, and the step it wakes reads the sync gone.
+    // Told at its change alone, the word would not be told there, and the watch would stay parked
+    // at a standby cut off from its leader.
     let leader = leader();
     leader.register(0, 1, "model-a");
     let standby = standby_within(BRIEF);
     standby.follows(&leader);
-    // The teller as the serve runs it: over this replica's fence, its
-    // election's sights and its lag. Its first words are told ahead of
-    // the watch.
+    // The teller as the serve runs it: over this replica's fence, its election's sights and its
+    // lag. Its first words are told ahead of the watch.
     let (phase, readiness) = detached(
         standby.elector.fence(),
         standby.standing.subscribe(),
@@ -719,9 +696,8 @@ async fn a_standbys_parked_watch_is_ended_at_the_lapse_by_the_serves_teller_of_t
         .expect("a seat for the watch");
     turns().await;
     let (woken, waker) = Woken::waker();
-    // The transport takes the page and comes back for more: the stream
-    // parks. A host held past the bound ends the watch here, at its
-    // lapse, and the case has nothing to show.
+    // The transport takes the page and comes back for more: the stream parks. A host held past
+    // the bound ends the watch here, at its lapse, and the case has nothing to show.
     while let Poll::Ready(told) = poll(&mut stream, &waker) {
         if !matches!(told, Some(Ok(_))) {
             assert!(
@@ -731,8 +707,8 @@ async fn a_standbys_parked_watch_is_ended_at_the_lapse_by_the_serves_teller_of_t
             return;
         }
     }
-    // From here the stream is polled behind a wake alone. The first wake
-    // is the teller's word at the lapse, and the watch ends there.
+    // From here the stream is polled behind a wake alone. The first wake is the teller's word at
+    // the lapse, and the watch ends there.
     woken.passes(0).await;
     let Poll::Ready(Some(Err(ended))) = poll(&mut stream, &waker) else {
         panic!("the word at the lapse found the watch standing");
