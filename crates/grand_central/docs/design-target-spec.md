@@ -1046,7 +1046,8 @@ The spec that a gateway builds from its flags writes the decode cap so, and a sp
 The decode limit gives up one thing against today's gate.
 A request of several sub-requests counts once, where today it takes one place for each.
 
-A gateway that runs a spec refuses five flags, as it already refuses the routing flags:
+A gateway that runs a spec refuses five flags, as it already refuses the routing flags.
+Beside `--policy-spec` a gateway refuses the first three **[built]**:
 
 | Flag | What it does today | What a spec writes |
 |---|---|---|
@@ -1115,7 +1116,7 @@ The interfaces that a gateway or a plugin builds on stay.
 | Several gateways with no controller | `share` is `auto` by default. A gateway states its count of gateways only with a mesh or `--router-selector`: under `auto` any other takes the whole. | Under `share: auto` a gateway takes one part in as many as there are gateways. |
 | Refusing where every worker is overloaded | A binding's `overload.shed_when_all_vetoed`. | `refuse_when_all_overloaded`, on the filter. |
 | A request that is sent anyway, where every worker is overloaded | The engine picks the worker with the fewest requests in flight, by a rule of its own. | Workers under their cap come first, and the profile's scorers and picker choose among them. |
-| A pair's wait for a prefill or decode worker | A line of the gateway's own, set by five flags. A request can wait twice. | The scheduler's queue: one wait. A gateway that runs a spec refuses the five flags. |
+| A pair's wait for a prefill or decode worker | A line of the gateway's own, set by five flags. Beside `--policy-spec` the gateway refuses the prefill line's three. The decode line stands, so a request can wait twice. | The scheduler's queue: one wait. A gateway that runs a spec refuses the five flags. |
 | A decode worker's free places | Each decode worker states its own number, and a request takes one place for each sub-request. | A load limit on `candidate.in_flight`, against the worker's own number by `load.max_running`. A request counts once. |
 | The metric that load limits must name | A `sent.` name, once for the admission. | A `sent.` name or `candidate.in_flight`, once for each role that writes limits. |
 | A binding | It has settings: `overload`, `match.phase` and `match.labels`. It names its profile by two keys. | Who and what: `match`, and the names of things defined elsewhere. One key names the profile. |

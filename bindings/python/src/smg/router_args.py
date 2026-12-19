@@ -1167,7 +1167,10 @@ class RouterArgs:
                 f" pairing settings, --{prefix}routing-key-override,"
                 f" --{prefix}grouped-dp-sticky and --{prefix}dp-minimum-tokens-scheduler"
                 " are each refused beside it by name where not at the default. The"
-                " document states its own load limits."
+                " document states its own load limits. The gateway's own Prefill admission"
+                f" (--{prefix}prefill-max-inflight-requests-per-worker and its two queue"
+                " options) is refused beside it too: the document writes that cap as a load"
+                " limit and that wait as a queue."
             ),
         )
         if not use_router_prefix:
@@ -1865,6 +1868,9 @@ class RouterArgs:
             help=(
                 "Maximum in-flight Prefill requests per worker in PD or EPD mode."
                 " A non-positive value disables the limit (default: -1)."
+                f" Refused beside --{prefix}policy-spec, as the two Prefill queue options are:"
+                " a policy spec writes the cap as a load limit of its `prefill` role, and"
+                " holds the wait in a queue of that admission's scheduler."
             ),
         )
         pd_group.add_argument(
@@ -1874,6 +1880,7 @@ class RouterArgs:
             help=(
                 "Maximum number of requests waiting for Prefill admission."
                 " Defaults to 100 when Prefill admission is enabled; 0 disables waiting."
+                f" Refused beside --{prefix}policy-spec."
             ),
         )
         pd_group.add_argument(
@@ -1883,6 +1890,7 @@ class RouterArgs:
             help=(
                 "Maximum time in seconds a request may wait for Prefill admission."
                 " Defaults to 60 when Prefill admission is enabled."
+                f" Refused beside --{prefix}policy-spec."
             ),
         )
         parser.add_argument(
