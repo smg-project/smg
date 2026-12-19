@@ -1589,8 +1589,8 @@ impl Loaded<'_, '_> {
 
     /// Strictly O(1) pick for [`single::alone_by_request`]: catalog pickers probe at most
     /// [`super::framework::DRAW_BOUND`] workers or one turn (CAS-committed when the fallback draws
-    /// a list turn, fetched directly otherwise); misses and custom pickers defer to the whole
-    /// decision.
+    /// a list turn, fetched directly otherwise); misses, a lost CAS and custom pickers defer to
+    /// the whole decision.
     #[inline]
     pub(super) fn pick_direct(
         self,
