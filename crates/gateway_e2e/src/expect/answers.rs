@@ -7,12 +7,19 @@ use std::{
 
 use super::{broken, tally};
 use crate::{
-    cell::{Answers, Bound, EndOrder, HeaderRule, Statuses},
+    cell::{Answers, Bound, EndOrder, HeaderRule, Role, Statuses, Worker},
+    receipts::Receipts,
     script::{Answer, Seen},
 };
 
 /// One send's answers against what the cell expects of them.
-pub(super) fn answers(want: &Answers, got: &[Answer], seen: &Seen, findings: &mut Vec<String>) {
+pub(super) fn answers(
+    want: &Answers,
+    got: &[Answer],
+    workers: &[Worker],
+    seen: &Seen,
+    findings: &mut Vec<String>,
+) {
     let of = want.of.as_str();
     // The rules below read the answers that came: a request that got none
     // is a finding of its own.
@@ -89,13 +96,15 @@ pub(super) fn answers(want: &Answers, got: &[Answer], seen: &Seen, findings: &mu
             by_worker()
         ));
     }
+    let named: Vec<Option<&str>> = got.iter().map(|answer| answer.worker.as_deref()).collect();
     match want.in_turn.flatten() {
         Some(true) => {
-            if let Some(answer) = out_of_turn(got) {
+            if let Some(answer) = out_of_turn(&named) {
                 findings.push(format!(
                     "`{of}`: the workers did not serve in turn from answer {answer}"
                 ));
             }
+            findings.extend(prefill_out_of_turn(of, got, workers, &seen.receipts));
         }
         Some(false) => {
             if let Some(missing) = got.iter().position(|answer| answer.worker.is_none()) {
@@ -103,7 +112,7 @@ pub(super) fn answers(want: &Answers, got: &[Answer], seen: &Seen, findings: &mu
                     "`{of}`: answer {} names no worker, so the turn order cannot be read",
                     missing + 1
                 ));
-            } else if out_of_turn(got).is_none() {
+            } else if out_of_turn(&named).is_none() {
                 findings.push(format!(
                     "`{of}`: the workers served in turn, where the cell expects the turns broken"
                 ));
@@ -261,13 +270,50 @@ fn end_times(target: &EndOrder, seen: &Seen) -> Result<Vec<Option<Duration>>, St
     }
 }
 
+/// The finding where a pair's prefill workers did not serve in turn. A request
+/// whose receipts name no prefill worker, or several, breaks the turns there.
+fn prefill_out_of_turn(
+    of: &str,
+    got: &[Answer],
+    workers: &[Worker],
+    receipts: &Receipts,
+) -> Option<String> {
+    let prefill: BTreeSet<&str> = workers
+        .iter()
+        .filter(|worker| worker.role() == Role::Prefill)
+        .map(|worker| worker.name.as_str())
+        .collect();
+    if prefill.is_empty() {
+        return None;
+    }
+    let received = |answer: &Answer| {
+        let mut by = receipts.workers_of(&answer.id);
+        by.retain(|worker| prefill.contains(worker));
+        by
+    };
+    let served: Vec<Option<&str>> = got
+        .iter()
+        .map(|answer| match received(answer)[..] {
+            [one] => Some(one),
+            _ => None,
+        })
+        .collect();
+    let at = out_of_turn(&served)?;
+    let first = &got[at - 1];
+    Some(format!(
+        "`{of}`: the prefill workers did not serve in turn from answer {at} (request `{}`, \
+         prefill receipts of {:?})",
+        first.id,
+        received(first)
+    ))
+}
+
 /// The first answer, counted from 1, that breaks the turns, in request
-/// order. With n the number of distinct workers the answers name: the first
-/// n answers each name a different worker; every later answer names the
-/// worker of the answer n before it; an answer that names no worker breaks
-/// the turns at its own place.
-fn out_of_turn(got: &[Answer]) -> Option<usize> {
-    let workers: Vec<Option<&str>> = got.iter().map(|answer| answer.worker.as_deref()).collect();
+/// order, by the worker of each answer. With n the number of distinct workers
+/// named: the first n answers each name a different worker; every later
+/// answer names the worker of the answer n before it; an answer that names no
+/// worker breaks the turns at its own place.
+fn out_of_turn(workers: &[Option<&str>]) -> Option<usize> {
     let round = tally(workers.iter().flatten()).len();
     let mut served = BTreeSet::new();
     for (at, worker) in workers.iter().enumerate() {
