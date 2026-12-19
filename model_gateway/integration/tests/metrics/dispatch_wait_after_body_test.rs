@@ -300,7 +300,8 @@ async fn a_slow_multipart_upload_is_in_the_dispatch_wait_and_not_in_the_wait_aft
         output_tokens: 4,
     })
     .await;
-    // For this audio turn, template text skips media processing. IDs from 100 up need words.
+    // For this audio turn, template text skips media processing. The canned worker answers with
+    // IDs from 100 up, so naming them makes the transcript text.
     let tokenizer = MockTokenizer::new()
         .with_renderer_capabilities(RendererCapabilities {
             media_handling: MediaHandling::TemplateText,

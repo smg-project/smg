@@ -1,7 +1,7 @@
 //! Even without prior validation, startup must match the refusal from
-//! `ConfigValidator::validate_scheduler_beside_a_waiting_pair` when the gateway's Grand Central
-//! flags make a pair wait beside the priority scheduler. A loaded spec or controller address
-//! exempts the gateway from this rule.
+//! `ConfigValidator::validate_scheduler_beside_a_waiting_pair` when Grand Central is on and the
+//! gateway's own flags (decode admission or a prefill cap) make a pair wait beside the priority
+//! scheduler. A loaded spec or controller address exempts the gateway from this rule.
 
 use smg_grand_central::document::PolicySpec;
 use smg_worker::identity::basic::ConnectionMode;

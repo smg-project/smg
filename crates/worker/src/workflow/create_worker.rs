@@ -69,9 +69,8 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             return Err(already_exists(&config.url));
         }
 
-        // Validate operator-supplied bootstrap port label before merging so a
-        // malformed override fails loudly instead of discarding a valid
-        // discovered port.
+        // Validated before merging: a malformed override fails instead of discarding a
+        // valid discovered port.
         validate_bootstrap_port_label(&config.labels, &config.url, "create_worker")?;
 
         // Labels from the spec take precedence over discovered labels.
@@ -81,8 +80,8 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
         let (kv_connector, kv_role, kv_engine_id) = take_kv_transfer_metadata(config, &mut labels);
 
         let model_id = resolve_model_id(config, &labels);
-        // A ZMQ worker does not report its model before creation. Use the
-        // host's model path when the spec and labels give no identity.
+        // A ZMQ worker reports no model before creation: when the spec and labels give no
+        // identity, use the host's model path.
         let model_id = if model_id == UNKNOWN_MODEL_ID && *connection_mode == ConnectionMode::Zmq {
             settings
                 .model_path
@@ -169,18 +168,16 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             && *connection_mode == ConnectionMode::Zmq
             && config.dp_size.is_none()
             && host.discovers_zmq_ranks();
-        // The workers that stand for this address, read from the registry:
-        // the plain one, and the rank workers at `{base}@{rank}`, which the
-        // base address checked above does not find.
+        // The workers standing for this address: the plain one and the rank workers at
+        // `{base}@{rank}`, which the base address checked above does not find.
         let standing = find_workers_by_url(registry, &url);
-        // A create is refused by any of them, whatever shape this
-        // registration read.
+        // Any of them refuses a create, whatever shape this registration read.
         if create_only && !standing.is_empty() {
             return Err(already_exists(&config.url));
         }
 
-        // An upsert of the same endpoint keeps its discovered ranks. A fresh
-        // endpoint registers pending; its connection reveals the count later.
+        // An upsert of the same endpoint keeps its discovered ranks; a fresh endpoint
+        // registers pending and its connection reveals the count.
         let existing_group = standing.iter().find_map(|worker| {
             let basic = worker.as_any().downcast_ref::<BasicWorker>()?;
             match &basic.zmq_rank_discovery {
@@ -198,8 +195,6 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
         };
         let dp_ranks = dp_rank_expansion(width);
 
-        // Keep the spec's other fields. Set the resolved address, model,
-        // labels, KV transfer fields and placement on each worker below.
         let mut spec = config.clone();
         spec.url.clone_from(&url);
         spec.dp_base_url = None;
@@ -219,8 +214,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
         spec.kv_engine_id = None;
         let (overrides, defaults) = settings.overload_for(&spec);
 
-        // The engines of a ZMQ group dial one socket set, whichever worker
-        // binds it: the group's rank workers share one connection.
+        // The engines of a ZMQ group dial one socket set: its rank workers share a connection.
         let zmq_rank_connection = (*connection_mode == ConnectionMode::Zmq && dp_ranks.len() > 1)
             .then(|| Arc::new(EngineConnectionCache::new(OnceCell::new())));
 
@@ -239,14 +233,13 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                     .health_config(health_config.clone())
                     .health_endpoint(health_endpoint)
                     .zmq_startup_timeout(Duration::from_secs(settings.zmq_startup_timeout_secs))
-                    // The request bound of the HTTP worker client, for the
-                    // ZMQ link: a stream the engine leaves silent ends at it.
+                    // The HTTP client's request bound, for the ZMQ link: ends a silent stream.
                     .zmq_request_timeout(zmq_request_timeout(&spec, settings.request_timeout_secs))
                     .overload(overrides)
                     .overload_defaults(defaults)
                     .labels(labels_for_rank(&labels, dp, &config.labels))
-                    // Keep a copy of the report in this rank's space. A later
-                    // refresh leaves every label in the spec as the operator set it.
+                    // A copy of the report in this rank's space; a later refresh leaves
+                    // every label in the spec as the operator set it.
                     .discovered_labels(
                         report_for_rank(&context.data.discovered_labels, dp, &labels)
                             .into_iter()
@@ -290,20 +283,17 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             })
             .collect();
 
-        // Any other registration replaces every worker of this node that
-        // stands, or changes nothing. The registry step replaces a worker
-        // under its own address alone, so a standing worker is replaced where
-        // one was built at its address, whatever rank either states. A
-        // registration that read another shape would leave a worker beside
-        // its own, and the registry would hold the engine twice: a plain
-        // worker beside rank workers, where a server info failed to read on
-        // either registration, or a rank above the size read now.
+        // Any other registration replaces every worker of this node that stands, or
+        // changes nothing. The registry step replaces a worker under its own address
+        // alone, so a registration that read another shape would leave a worker beside
+        // its own and the registry would hold the engine twice: a plain worker beside
+        // rank workers (server info failed to read on either registration), or a rank
+        // above the size read now.
         //
-        // A peer's worker, imported from its published state, holds nothing
-        // back: this node takes the addresses it is configured with, where
-        // the registry step claims an import, and a peer's worker of another
-        // shape stays the import's to settle. The engine can then stand
-        // twice on this node until the peer's state changes.
+        // A peer's imported worker holds nothing back: this node takes the addresses it
+        // is configured with, where the registry step claims an import, and a peer's
+        // worker of another shape stays the import's to settle. The engine can then stand
+        // twice here until the peer's state changes.
         let own: Vec<&Arc<dyn Worker>> = standing
             .iter()
             .filter(|stands| {
@@ -452,25 +442,21 @@ pub fn validate_constrained_decoding_label(
     }
 }
 
-/// What a registration says, once, of a worker whose labels name no grammar
-/// start: its `constrained_decoding_start` label is neither `first_token` nor
-/// `after_reasoning`, so it is sent the grammars that fit an engine of either
-/// start ([`GrammarStart::Unknown`]) and nothing else tells its operator so.
-/// `None` for a worker that names its start, and for one no grammar of a
-/// gateway's shaping reaches: a worker off the gRPC pipeline (its engine's own
-/// server shapes the grammar), one of a role that generates no token, and one
-/// of a runtime whose request carries no constraint. The roles and the
-/// runtimes that owe the warning are allow-listed, so one added later owes
-/// none until it is named.
+/// The warning, once, for a worker whose `constrained_decoding_start` label is neither
+/// `first_token` nor `after_reasoning`: it is sent the grammars that fit an engine of
+/// either start ([`GrammarStart::Unknown`]) and nothing else tells its operator so.
 ///
-/// `None` too for a gRPC worker whose `report` is empty: the read of its
-/// engine failed (`DiscoverMetadataStep` leaves no label behind one), so the
-/// engine has named nothing yet. The label refresh of the worker's first
-/// transition into service reads it again, and a label set by hand on this
-/// line's advice would stand over the start the engine names then.
+/// `None` for a worker that names its start, and for one no grammar of a gateway's
+/// shaping reaches: off the gRPC pipeline (its engine shapes the grammar), a role that
+/// generates no token, or a runtime whose request carries no constraint. Those roles and
+/// runtimes are allow-listed, so one added later owes no warning until it is named.
 ///
-/// A label refresh says the same of a worker it leaves without a start: its
-/// step calls this with the report it read and the labels it wrote.
+/// `None` too for a gRPC worker whose `report` is empty: the read of its engine failed
+/// (`DiscoverMetadataStep` leaves no label behind one). The label refresh on its first
+/// transition into service reads it again, and a label set by hand on this warning's
+/// advice would stand over the start the engine names then.
+///
+/// The label refresh calls this too, with the report it read and the labels it wrote.
 pub fn unnamed_grammar_start_warning(
     url: &str,
     connection_mode: ConnectionMode,
@@ -555,9 +541,8 @@ pub fn build_model_card(
 ) -> ModelCard {
     let mut card = card_from_labels(config.models.find(model_id), model_id, labels);
 
-    // Keep the card's own aliases and attach each new alias once. The map
-    // names an alias once, so it can only repeat one the card came with:
-    // those alone are searched.
+    // Attach each new alias once. The map names an alias once, so only the card's own
+    // aliases (searched here) can repeat one.
     let own = card.aliases.len();
     for (alias, canonical) in model_aliases {
         if canonical == &card.id && alias != &card.id && !card.aliases[..own].contains(alias) {
@@ -625,7 +610,6 @@ fn card_from_labels(
         }
     }
 
-    // Classification model id2label
     if let Some(json) = labels.get("id2label_json").filter(|s| !s.is_empty()) {
         if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(json) {
             let id2label: HashMap<u32, String> = map
@@ -645,7 +629,6 @@ fn card_from_labels(
         card = card.with_id2label(id2label);
     }
 
-    // Fill context_length from whichever backend key is available
     if card.context_length.is_none() {
         card.context_length = CONTEXT_WINDOW_LABELS
             .iter()
@@ -654,7 +637,6 @@ fn card_from_labels(
             .filter(|&n| n > 0);
     }
 
-    // Fill tokenizer_path
     if card.tokenizer_path.is_none() {
         card.tokenizer_path = labels
             .get("tokenizer_path")
@@ -673,7 +655,6 @@ fn card_from_labels(
             .cloned();
     }
 
-    // Infer model_type capabilities from discovered signals
     let has_vision = labels
         .get(SUPPORTS_VISION_LABEL)
         .or_else(|| labels.get("has_image_understanding"))
@@ -914,11 +895,10 @@ fn already_exists(url: &str) -> WorkflowError {
     }
 }
 
-/// Ranks to register for a worker, from the shape the DP read left. A width
-/// above one expands into one dp-annotated worker per rank. A width-1
-/// advertisement (older servicers emit it as a capability signal) and a
-/// missing one both register a plain worker: there is no placement to
-/// choose, and pinning rank 0 anyway still alters engine-side scheduling.
+/// Ranks to register for a worker, from the DP read. A width above one expands into one
+/// dp-annotated worker per rank. A width-1 advertisement (older servicers emit it as a
+/// capability signal) and a missing one both register a plain worker: there is no
+/// placement to choose, and pinning rank 0 anyway alters engine-side scheduling.
 fn dp_rank_expansion(size: Option<usize>) -> Vec<Option<(usize, usize)>> {
     match size {
         Some(size) if size > 1 => (0..size).map(|rank| Some((rank, size))).collect(),
