@@ -70,8 +70,8 @@ use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
     view::{
-        Candidate, DecodeKv, Engines, FixedFacts, Health, LoadRow, OverloadRegime, PoolFacts, Role,
-        WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
+        Candidate, DecodeKv, Engines, FixedFacts, Health, LoadRow, OverloadRegime, Phase,
+        PoolFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
 use crate::{
@@ -261,11 +261,13 @@ thread_local! {
 
 impl<'a> Live<'a> {
     /// Lend the worker column for the decode side of a PD placement.
-    pub(crate) fn decode_kv(&self) -> DecodeKv<'a> {
-        DecodeKv {
-            pages: self.loads.map_or(&[], |loads| loads.decode_pages()),
-            covered: self.loads.is_some_and(|loads| loads.all_decodes_measured()),
-        }
+    pub(crate) fn decode_kv(&self, engine: &Engine) -> Option<DecodeKv<'a>> {
+        let loads = self.loads?;
+        let pages = loads.decode_pages();
+        (!pages.is_empty() && engine.needs_for_phase(Phase::Decode).loads).then(|| DecodeKv {
+            pages,
+            covered: loads.all_decodes_measured(),
+        })
     }
 
     /// These reads with each row's overload bit taken from `verdicts` for

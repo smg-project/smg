@@ -124,6 +124,7 @@ fn decode_prices_active_kv_after_credit_release() {
 
     let ll = LeastLoad::new(0.15, 1024, 2000.0);
     let spec = AppliedSpec::validate(&PolicySpec::preset("least_load").unwrap()).unwrap();
+    let rr = AppliedSpec::validate(&PolicySpec::preset("round_robin").unwrap()).unwrap();
     let clock = DecisionClock::new();
     let workers = ["http://a:1", "http://b:2", "http://c:3"]
         .map(|url| worker_with_model_aliases(url, "model", &[], WorkerType::Decode));
@@ -151,13 +152,14 @@ fn decode_prices_active_kv_after_credit_release() {
             |url| workers.iter().find(|w| w.url() == url).cloned(),
         );
         let live = Live::at(spec.engine(), &clock, at, Some(&loads), None);
+        assert!(live.decode_kv(rr.engine()).is_none());
         let mut rows = Vec::new();
         for contended in [true, false] {
             let _claim = contended.then(|| records.hold_conversion());
             let (pool, _) = records.write(&workers, &live, &mut rows);
-            let view = live.decode_kv();
+            let view = live.decode_kv(spec.engine());
             let facts = RequestFacts {
-                decode_kv: Some(&view),
+                decode_kv: view.as_ref(),
                 ..Default::default()
             };
             send_to(&ll, &pool[0], 1_000, 84_000);
@@ -209,17 +211,32 @@ fn decode_prices_active_kv_after_credit_release() {
 }
 
 #[test]
-fn decode_transfer_counts_once_while_waiting_and_running() {
-    let ll = LeastLoad::new(0.0, 1024, 2000.0);
-    let mut page = [0; DECODE_PAGE];
-    page[0] = 33_792;
+fn equal_decode_floors_tie_above_f32_integer_precision() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
     let view = DecodeKv {
-        pages: &[Arc::new(page)],
+        pages: &[Arc::new([17_000_002; DECODE_PAGE])],
         covered: true,
     };
-    let mut c = candidate(0, 0);
-    c.role = Role::Decode;
-    c.decode_slot = std::num::NonZeroU32::new(1);
+    let facts = RequestFacts {
+        decode_kv: Some(&view),
+        ..Default::default()
+    };
+    let mut pool = [candidate(0, 0), candidate(1, 0)];
+    for (i, row) in pool.iter_mut().enumerate() {
+        row.role = Role::Decode;
+        row.decode_slot = std::num::NonZeroU32::new(i as u32 + 1);
+        row.load = Some(report(128, 1027 + 2 * i as u32));
+    }
+    let mut scores = [0.0; 2];
+    ll.score(&facts, &pool, &[0, 1], &mut scores);
+    let mut full = [0.0; 2];
+    ll.score_front(&facts, &pool, &[0, 1], &[0, 1], &mut full);
+    assert_eq!([scores, full], [[1.0; 2]; 2]);
+}
+
+#[test]
+fn decode_transfer_counts_once_while_waiting_and_running() {
+    let ll = LeastLoad::new(0.0, 1024, 2000.0);
     for (row, expected) in [
         (report(1, 32_768), 33_792.0),
         (report(2, 0), 33_792.0),
@@ -230,9 +247,8 @@ fn decode_transfer_counts_once_while_waiting_and_running() {
             tokens: 256,
             unsized_requests: 0,
         };
-        let base = ll.owed_row(&row, 0, sent, 1024.0);
         assert_eq!(
-            base + ll.decode_extra(&c, &row, Some(&view)),
+            ll.owed_row(&row, 0, sent, 1024.0, Some(33_792)),
             expected + 256.0
         );
     }
@@ -291,7 +307,7 @@ fn a_dispatch_that_states_no_size_is_credited_at_the_stages_own_mean() {
         let running_mean = mean as f32 * LeastLoad::running_work_share(pool[0].role);
         // Two requests in flight that no report and no credit account
         // for cost the stage's mean each.
-        let in_flight = ll.owed_row(report, 2, SentCredit::default(), running_mean);
+        let in_flight = ll.owed_row(report, 2, SentCredit::default(), running_mean, None);
         assert_eq!(in_flight, 2.0 * mean as f32);
         // The first dispatch to a rank enters it and the second finds
         // it: each is credited at that mean, so the two cost dispatched
@@ -312,7 +328,7 @@ fn a_dispatch_that_states_no_size_is_credited_at_the_stages_own_mean() {
             (0, 2)
         );
         assert_eq!(
-            ll.owed_row(report, 2, unstated_sent, running_mean),
+            ll.owed_row(report, 2, unstated_sent, running_mean, None),
             in_flight
         );
         // A stated size is credited as stated.
@@ -323,7 +339,10 @@ fn a_dispatch_that_states_no_size_is_credited_at_the_stages_own_mean() {
             tokens: stated_read.tokens,
             unsized_requests: stated_read.unsized_requests,
         };
-        assert_eq!(ll.owed_row(report, 2, stated_sent, running_mean), 96.0);
+        assert_eq!(
+            ll.owed_row(report, 2, stated_sent, running_mean, None),
+            96.0
+        );
     }
 }
 
@@ -1367,7 +1386,7 @@ fn the_stages_costs_are_the_formulas_over_drawn_fleets() {
                     tokens: sent.tokens,
                     unsized_requests: sent.unsized_requests,
                 };
-                let owed = ll.owed_row(report, row.in_flight, sent_credit, running_mean);
+                let owed = ll.owed_row(report, row.in_flight, sent_credit, running_mean, None);
                 let drain = if LeastLoad::uses_default_rate(row.role) {
                     ll.default_throughput
                 } else if report.live_rate > 0 {

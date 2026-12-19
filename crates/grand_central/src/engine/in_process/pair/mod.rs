@@ -778,12 +778,12 @@ impl<'a> PairLists<'a> {
             let mut read = None;
             let apart;
             let came = facts.seed;
-            let view = decode_live.decode_kv();
-            let facts = &RequestFacts {
-                decode_kv: Some(&view),
+            let view = decode_live.decode_kv(spec.engine());
+            let measured = view.as_ref().map(|kv| RequestFacts {
+                decode_kv: Some(kv),
                 ..*facts
-            };
-            let mut facts = facts;
+            });
+            let mut facts = measured.as_ref().unwrap_or(facts);
             if spec.engine().pairs_drawn()
                 && held.is_none()
                 && PoolRecords::pair_drawn_now(
