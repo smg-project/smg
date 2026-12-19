@@ -1,7 +1,7 @@
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Barrier, Condvar, Mutex,
     },
     thread,
     time::Duration,
@@ -1122,30 +1122,41 @@ fn concurrent_nonblocking_attach_and_state_updates_converge_without_torn_counts(
     let members: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w1), Arc::clone(&w2)]);
     let dup_slice = [Arc::clone(&w1), Arc::clone(&w2), Arc::clone(&w1)];
 
-    let stop = AtomicBool::new(false);
+    struct FinishReader<'a>(&'a AtomicUsize);
+    impl Drop for FinishReader<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    const READERS: usize = 2;
+    const ITERS_PER_READER: usize = 512;
+    const KEPT_PER_READER: usize = 32;
+
+    let start = Barrier::new(READERS + 1);
+    let readers_left = AtomicUsize::new(READERS);
     let kept: Mutex<Vec<(Arc<PoolRoutingSummary>, Arc<PoolRoutingSummary>)>> =
         Mutex::new(Vec::new());
     thread::scope(|scope| {
-        let _stop = StopOnDrop(&stop);
         let w1_ref = &w1;
-        let stop_ref = &stop;
+        let start_ref = &start;
+        let readers_left_ref = &readers_left;
         scope.spawn(move || {
-            let _stop_w = StopOnDrop(stop_ref);
-            for _ in 0..3_000 {
-                if stop_ref.load(Ordering::Relaxed) {
-                    break;
-                }
+            start_ref.wait();
+            while readers_left_ref.load(Ordering::Acquire) > 0 {
                 let _ = w1_ref.set_overloaded(true);
                 let _ = w1_ref.set_overloaded(false);
             }
         });
-        for _ in 0..2 {
+        for _ in 0..READERS {
             let members = Arc::clone(&members);
             let dup = dup_slice.clone();
             let kept = &kept;
             scope.spawn(move || {
-                let mut local = Vec::new();
-                while !stop_ref.load(Ordering::Acquire) {
+                let _finish = FinishReader(readers_left_ref);
+                start_ref.wait();
+                let mut local = Vec::with_capacity(KEPT_PER_READER);
+                for iter in 0..ITERS_PER_READER {
                     let snap = RoutingSnapshot::of(Arc::clone(&members));
                     let s1 = Arc::clone(
                         snap.pool_summary(RoutingPool::GrpcPipelineRegular)
@@ -1168,7 +1179,7 @@ fn concurrent_nonblocking_attach_and_state_updates_converge_without_torn_counts(
                             "torn dup summary: avail={avail} over={over}"
                         );
                     }
-                    if local.len() < 32 {
+                    if iter % (ITERS_PER_READER / KEPT_PER_READER) == 0 {
                         local.push((s1, s2));
                     }
                 }
@@ -1178,7 +1189,9 @@ fn concurrent_nonblocking_attach_and_state_updates_converge_without_torn_counts(
     });
 
     let _ = w1.set_overloaded(false);
-    for (s1, s2) in kept.into_inner().expect("kept") {
+    let kept = kept.into_inner().expect("kept");
+    assert_eq!(kept.len(), READERS * KEPT_PER_READER);
+    for (s1, s2) in kept {
         let p1 = s1.try_snapshot().expect("settled s1");
         assert_eq!(p1.count(PublishedRouting::Available), 2);
         assert_eq!(p1.count(PublishedRouting::Overloaded), 0);
@@ -1186,4 +1199,35 @@ fn concurrent_nonblocking_attach_and_state_updates_converge_without_torn_counts(
         assert_eq!(p2.count(PublishedRouting::Available), 3);
         assert_eq!(p2.count(PublishedRouting::Overloaded), 0);
     }
+}
+
+#[test]
+fn deferred_attachments_past_in_flight_bit_width_stay_in_flight_until_drained() {
+    let rt = Arc::new(WorkerRuntime::new(
+        "http://overflow-attach:8000",
+        WorkerStatus::Ready,
+    ));
+    rt.swap_published_state(AVAILABLE_CODE);
+
+    let guard = rt.lock_routing_summaries_for_test();
+    let count = 1usize << 20;
+    let runtimes = vec![Arc::clone(&rt); count];
+    let summary = PoolRoutingSummary::from_runtimes(&runtimes);
+    assert!(
+        summary.try_snapshot().is_none(),
+        "summary with 2^20 deferred attachments must stay in-flight until drained"
+    );
+    drop(guard);
+
+    let snap = summary
+        .try_snapshot()
+        .expect("summary settles after lock release");
+    assert_eq!(summary.len(), count);
+    assert_eq!(snap.count(PublishedRouting::Available), count);
+    assert!(summary.all_available());
+
+    rt.swap_published_state(6); // Overloaded
+    let snap = summary.try_snapshot().expect("post-transition snapshot");
+    assert_eq!(snap.count(PublishedRouting::Available), 0);
+    assert_eq!(snap.count(PublishedRouting::Overloaded), count);
 }
