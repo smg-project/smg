@@ -2117,15 +2117,19 @@ impl ChainIndex {
         mut offsets: Vec<u32>,
     ) -> bool {
         offsets.sort_unstable();
-        offsets.dedup();
         let mut held = self.held_by(run_id, worker);
-        offsets.retain(|&offset| (offset as usize) < held);
         // Contiguous ranges, highest first, so earlier ranges keep their offsets after the splits
-        // a later range causes.
+        // a later range causes. The offsets are sorted: one equal to the offset before it is
+        // passed, and the walk ends at the first the worker does not hold, as it holds none
+        // after it.
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         for &offset in &offsets {
             let offset = offset as usize;
+            if offset >= held {
+                break;
+            }
             match ranges.last_mut() {
+                Some((_, high)) if *high == offset => {}
                 Some((_, high)) if *high + 1 == offset => *high = offset,
                 _ => ranges.push((offset, offset)),
             }
