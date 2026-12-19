@@ -98,7 +98,12 @@ fn repository(dir: &Path) {
 /// still hold the copy open for writing, so it is started as a run starts one.
 fn printed(program: &Path) -> String {
     let mut command = Command::new(program);
-    let (child, _) = spawn_past_busy_file(command.stdout(Stdio::piped())).unwrap();
+    // The streams as `Command::output` sets them: no input, both outputs read.
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (child, _) = spawn_past_busy_file(&mut command).unwrap();
     let said = child.wait_with_output().unwrap();
     String::from_utf8_lossy(&said.stdout).into_owned()
 }
