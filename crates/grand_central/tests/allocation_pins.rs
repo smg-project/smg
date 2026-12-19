@@ -2202,10 +2202,11 @@ mod status_tells {
     }
 
     /// The keeper builds a model ID list only for a journal entry. Neither the store nor
-    /// the log copies the IDs again.
+    /// the log copies the IDs again. Three models: with the fleet's, four routing summaries,
+    /// which fill a worker state's inline slots (the case below).
     #[test]
     fn a_status_tell_copies_its_models_once_and_for_a_journal_alone() {
-        const MODELS: usize = 4;
+        const MODELS: usize = 3;
         for journaled in [false, true] {
             let one = a_connect_signal(journaled, 1);
             let many = a_connect_signal(journaled, MODELS);
@@ -2216,6 +2217,16 @@ mod status_tells {
                 "a journal {journaled}: {one} for one model, {many} for {MODELS}"
             );
         }
+    }
+
+    /// A worker is in one generation a model and in the fleet's, each with a routing summary of
+    /// its role. A move of its published state lists the summaries past its state's four inline
+    /// slots: one allocation, from the fifth summary on.
+    #[cfg(feature = "in-process")]
+    #[test]
+    fn a_status_tell_lists_the_summaries_past_its_states_four_slots() {
+        let (three, four) = (a_connect_signal(false, 3), a_connect_signal(false, 4));
+        assert_eq!(four, three + 1, "four models and the fleet: five summaries");
     }
 }
 

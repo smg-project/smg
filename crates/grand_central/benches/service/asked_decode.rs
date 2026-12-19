@@ -43,7 +43,7 @@ use smg_grand_central::{
     tracking::{Outcome, Placement, PlacementSide, Side, TransportClass},
     worker_host::Members,
 };
-use smg_worker::identity::basic::Worker;
+use smg_worker::{identity::basic::Worker, runtime::PoolRoutingSummary};
 use tokio::runtime::Runtime;
 
 /// Allow ample time for loopback even under Callgrind.
@@ -138,8 +138,12 @@ fn main() {
     let (host, rows) = Host::of(later(), &roles, link);
     assert_eq!(rows, served.rows, "one numbering of the workers");
     let (prefills, decodes) = host.list.lent().workers.split_at(workers);
-    let prefills = PublishedList::new(prefills.iter().cloned().collect());
-    let decodes = PublishedList::new(decodes.iter().cloned().collect());
+    // Each side published with its routing summary, as a gateway publishes its lists.
+    let summed = |side: &[Arc<dyn Worker>]| {
+        let summary = PoolRoutingSummary::from_workers(side);
+        PublishedList::with_summary(side.iter().cloned().collect(), summary)
+    };
+    let (prefills, decodes) = (summed(prefills), summed(decodes));
     // The host's own word of a pair: every prefill with every decode.
     let every: Vec<u32> = (0..).take(workers).collect();
     let classes = PartnerClasses::number(workers, (0..workers).map(|_| &every[..]));

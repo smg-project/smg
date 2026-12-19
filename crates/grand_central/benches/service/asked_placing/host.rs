@@ -19,7 +19,10 @@ use smg_grand_central::{
     store::{MemoryStore, Registrant, WorkerFacts},
     worker_host::{Members, Objects},
 };
-use smg_worker::{identity::basic::Worker, registry::WorkerRegistry, worker::WorkerStatus};
+use smg_worker::{
+    identity::basic::Worker, registry::WorkerRegistry, runtime::PoolRoutingSummary,
+    worker::WorkerStatus,
+};
 use tokio::{runtime, sync::oneshot};
 use tonic::transport::Endpoint;
 
@@ -195,10 +198,12 @@ impl Host {
             worker
         };
         let workers: Arc<[Arc<dyn Worker>]> = rows.iter().map(object).collect();
+        // Published with its routing summary, as a gateway publishes its lists.
+        let summary = PoolRoutingSummary::from_workers(&workers);
         let host = Self {
             engine: Box::leak(Box::new(InProcess::new(document))),
             link,
-            list: PublishedList::new(workers),
+            list: PublishedList::with_summary(workers, summary),
             objects,
         };
         (host, rows)

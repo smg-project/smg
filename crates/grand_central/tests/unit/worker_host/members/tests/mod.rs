@@ -4,13 +4,20 @@
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     ptr,
-    sync::Barrier,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Barrier,
+    },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use openai_protocol::model_card::ModelCard;
-use smg_worker::{registry::WorkerRegistry, test_support::ready_worker};
+use smg_worker::{
+    registry::WorkerRegistry,
+    runtime::published_word,
+    test_support::{count_worker_reads, ready_worker},
+};
 
 use super::*;
 use crate::{
@@ -63,6 +70,12 @@ impl Replica {
         let row = self.objects.read_row_under(url).expect("a row");
         let removed = self.objects.remove(&self.store, row.id, row.revision);
         assert!(removed.is_some());
+    }
+
+    /// Tells the row under `url` connected: its worker reads ready.
+    fn connect(&self, url: &str) {
+        let row = self.objects.read_row_under(url).expect("a row");
+        self.objects.connect_row(&self.store, row.id, row.revision);
     }
 
     /// A worker another writer registers: the holder lays no row for it.
@@ -470,6 +483,203 @@ fn a_generations_debug_form_prints_no_credential() {
     assert!(!shown().contains("secret"), "no ring laid");
     replica.objects.ring(&generation, MODEL);
     assert!(!shown().contains("secret"), "its ring laid");
+}
+
+/// A membership change publishes a generation with its summaries built already. Its first lend,
+/// the fill of the list's cell and the first decision's question ask no worker and attach no
+/// summary, and wait for no lock of a worker's state: every such lock is held across the three.
+#[test]
+fn the_first_lend_after_a_membership_change_asks_no_worker_and_takes_no_runtime_lock() {
+    let replica = Replica::new();
+    let url = |at: usize| format!("http://single-{at}:8000");
+    for at in 0..64 {
+        replica.write(&url(at), Role::Single, false);
+        replica.connect(&url(at));
+    }
+    let generation = replica.generation();
+    let states: Vec<_> = generation
+        .members()
+        .iter()
+        .map(|member| member.runtime_state().expect("the worker's state"))
+        .collect();
+    let attached = || -> Vec<usize> {
+        let states = states.iter();
+        states
+            .map(|state| state.live_routing_summary_count())
+            .collect()
+    };
+    let before = attached();
+    let engine = engine();
+
+    let held: Vec<_> = states
+        .iter()
+        .map(|state| state.lock_routing_summaries_for_test())
+        .collect();
+    let (tell, told) = mpsc::channel();
+    let first = thread::scope(|scope| {
+        scope.spawn(|| {
+            let lent = replica.objects.lent(&generation, Role::Single);
+            let members = engine.members_of(lent);
+            let records = members.records(engine.standing_spec(), engine.clock());
+            let asked = Arc::new(AtomicUsize::new(0));
+            let behind = |worker| count_worker_reads(Arc::clone(worker), Arc::clone(&asked));
+            let counted: Vec<Arc<dyn Worker>> = lent.workers.iter().map(behind).collect();
+            let stands = records.stands(&counted, published_word());
+            let summary = lent.summary();
+            let summed = summary.map(|summary| (summary.len(), summary.all_available()));
+            let said = (asked.load(Ordering::Relaxed), stands, summed);
+            tell.send(said).expect("the case waits");
+        });
+        let first = told.recv_timeout(Duration::from_secs(10));
+        drop(held);
+        first
+    });
+    let (asked, stands, summed) = first.expect("the first lend waits for no worker's lock");
+    assert_eq!(asked, 0, "workers asked by the generation's first decision");
+    assert!(stands, "every worker is available");
+    assert_eq!(summed, Some((64, true)), "the list's summary, whole ahead");
+    assert_eq!(attached(), before, "the lend attached no summary");
+}
+
+/// A generation is built with one summary a role, at the registry's write. Every lend hands
+/// that one, and so does a generation published again over the same members, whether the
+/// first was cut by then or not. No republish attaches another summary to a worker.
+#[test]
+fn a_generations_summaries_are_built_once_and_shared_by_a_republish() {
+    let replica = Replica::new();
+    replica.write(SINGLE_0, Role::Single, false);
+    replica.write(SINGLE_1, Role::Single, false);
+    replica.write(PREFILL, Role::Prefill, false);
+    let summary = |generation: &Members, role| {
+        let lent = replica.objects.lent(generation, role);
+        lent.summary().cloned()
+    };
+    let first = replica.generation();
+    let states: Vec<_> = first
+        .members()
+        .iter()
+        .map(|member| member.runtime_state().expect("the worker's state"))
+        .collect();
+    let attached = || -> Vec<usize> {
+        let states = states.iter();
+        states
+            .map(|state| state.live_routing_summary_count())
+            .collect()
+    };
+    // The model's generation and the fleet's each built one, ahead of any lend.
+    assert_eq!(attached(), [2; 3], "built with the generations");
+
+    replica.objects.registry().publish_again();
+    let uncut = replica.generation();
+    let singles = summary(&first, Role::Single).expect("the singles' summary");
+    assert_eq!(singles.len(), 2);
+    let prefills = summary(&first, Role::Prefill).expect("the prefill's summary");
+    assert_eq!(prefills.len(), 1);
+    assert!(
+        summary(&first, Role::Decode).is_none(),
+        "a role of no member"
+    );
+    let again = summary(&first, Role::Single).expect("lent again");
+    assert!(Arc::ptr_eq(&singles, &again), "one a generation");
+    let again = summary(&uncut, Role::Single).expect("published again uncut");
+    assert!(
+        Arc::ptr_eq(&singles, &again),
+        "shared ahead of the first cut"
+    );
+
+    // Eight more: past a worker's four inline slots, were each to attach anew.
+    let mut last = uncut;
+    for _ in 0..8 {
+        replica.objects.registry().publish_again();
+        let next = replica.generation();
+        let (before, after) = (
+            replica.objects.lent(&last, Role::Single),
+            replica.objects.lent(&next, Role::Single),
+        );
+        assert!(Arc::ptr_eq(before.workers, after.workers), "the cut shared");
+        assert!(!ptr::eq(before.cell, after.cell), "a cell of its own");
+        let again = after.summary().expect("published again");
+        assert!(Arc::ptr_eq(&singles, again), "the summary shared");
+        last = next;
+    }
+    assert_eq!(attached(), [2; 3], "no republish attached a summary");
+    for state in &states {
+        assert_eq!(state.routing_summary_overflow_len(), 0);
+    }
+}
+
+/// A role's summary is of every member of the role. A list the cut leaves a member out of is
+/// lent with none: the engine asks that list's workers, as it did.
+#[test]
+fn a_list_that_leaves_a_member_out_is_lent_with_no_summary() {
+    let replica = Replica::new();
+    replica.register_stray();
+    replica.write(SINGLE_0, Role::Single, false);
+    replica.write(PREFILL, Role::Prefill, false);
+    for generation in [replica.generation(), {
+        replica.objects.registry().publish_again();
+        replica.generation()
+    }] {
+        let single = replica.objects.lent(&generation, Role::Single);
+        assert_eq!(single.workers.len(), 1, "the stray is left out");
+        assert!(single.summary().is_none(), "the summary of two members");
+        let prefill = replica.objects.lent(&generation, Role::Prefill);
+        let whole = prefill.summary().map(|summary| summary.len());
+        assert_eq!(whole, Some(1), "a list left whole");
+    }
+}
+
+/// A summary is of its own generation's members and follows their published states. Behind
+/// a join, a replacement in place and a leave, each generation's summary says what the
+/// workers of its list say.
+#[test]
+fn each_membership_change_publishes_summaries_of_its_own_members() {
+    let replica = Replica::new();
+    let says = |generation: &Members| {
+        let lent = replica.objects.lent(generation, Role::Single);
+        let summary = lent.summary().expect("the singles' summary");
+        assert_eq!(summary.len(), lent.workers.len(), "one count a worker");
+        let every = lent
+            .workers
+            .iter()
+            .all(|worker| worker.published_available());
+        assert_eq!(summary.all_available(), every, "the workers' own word");
+        every
+    };
+    replica.write(SINGLE_0, Role::Single, false);
+    replica.connect(SINGLE_0);
+    let alone = replica.generation();
+    assert!(says(&alone), "one connected worker");
+
+    replica.write(SINGLE_1, Role::Single, false);
+    let joined = replica.generation();
+    assert!(!says(&joined), "the worker that joined is not connected");
+    replica.connect(SINGLE_1);
+    assert!(says(&joined) && says(&alone), "connected");
+
+    // The row's facts move: another object stands in the first one's place.
+    replica.write(SINGLE_0, Role::Single, true);
+    let replaced = replica.generation();
+    let list = replica.objects.lent(&replaced, Role::Single);
+    let stands = |worker: &&Arc<dyn Worker>| worker.url() == SINGLE_0;
+    let object = Arc::clone(list.workers.iter().find(stands).expect("its object"));
+    let moved = joined
+        .members()
+        .iter()
+        .all(|old| !Arc::ptr_eq(old, &object));
+    assert!(moved, "another object");
+    let was = says(&replaced);
+    assert!(object.set_overloaded(true));
+    assert!(!says(&replaced), "the standing object overloaded");
+    says(&joined);
+    assert!(object.set_overloaded(false));
+    assert_eq!(says(&replaced), was, "the veto lifted");
+
+    replica.remove(SINGLE_1);
+    let rest = replica.generation();
+    says(&rest);
+    let left = replica.objects.lent(&rest, Role::Single).workers.len();
+    assert_eq!(left, 1, "the rest");
 }
 
 mod encode;
