@@ -64,7 +64,7 @@ fn array_classes_round_up_and_back() {
 #[test]
 fn the_arena_holds_whole_chunks_and_keeps_them() {
     const CHUNK_BYTES: usize = WORD_CHUNK * size_of::<AtomicU64>();
-    // Two header words and a 16-word class array: the 18 words a short chain's hashes take.
+    // Two header words and a 16-word class array: the 18 words of one small hash array.
     const ARRAY_WORDS: usize = 16 + 2;
     let contents = [7u64; 16];
     let arena = WordArena::new();
@@ -334,9 +334,9 @@ fn a_short_chain_grown_block_by_block_sits_in_a_twelve_word_class() {
         "the content array's class"
     );
     assert_eq!(
-        index.arena.array_capacity(engine),
-        12,
-        "the engine twin's class"
+        engine,
+        block + 12,
+        "the engine twin behind the content array's twelve words"
     );
 }
 
@@ -1309,21 +1309,29 @@ fn emptiness_follows_the_blocks() {
     assert!(index.is_empty());
 }
 
-/// A content array recycled from a larger class gets an engine-hash twin of at least that
-/// capacity, so an in-place append (which claims room from the content header and writes
-/// both arrays) never runs past the twin into the words behind it.
+/// A content array recycled from a larger class gets an engine-hash twin of that capacity,
+/// the pair being recycled whole, so an in-place append (which claims room from the content
+/// header and writes both arrays) never runs past the twin into the words behind it.
 #[test]
 fn the_engine_twin_is_as_large_as_a_recycled_content_array() {
     let index = ChainIndex::with_max_workers(8);
     let w = index.intern_worker("w").expect("id");
     let mut mw = ChainBlockMap::default();
-    // One freed array two classes above what 140 blocks ask for: the content array takes
-    // it, the twin must not come out smaller.
+    // One freed pair two classes above what 140 blocks ask for, left by a chain of 199 blocks
+    // that came and went: the content array takes it, the twin must not come out smaller.
+    let gone: Vec<ContentHash> = (0..199).map(|p| content(8, p)).collect();
+    let gone = blocks_of(&gone);
+    index
+        .apply_stored(w, &gone, None, &mut mw)
+        .expect("a chain of the larger class");
     let big = index
-        .arena
-        .alloc_array([0; 200].into_iter(), 200)
-        .expect("room");
-    index.arena.array_release(big);
+        .slab
+        .run(mw.get(gone[0].seq_hash).expect("mapped").run)
+        .block
+        .load(Ordering::Relaxed);
+    assert_eq!(index.arena.array_capacity(big), 224);
+    let hashes: Vec<SequenceHash> = gone.iter().map(|block| block.seq_hash).collect();
+    index.apply_removed(w, &hashes, &mut mw);
     let chain: Vec<ContentHash> = (0..200).map(|p| content(9, p)).collect();
     let blocks = blocks_of(&chain);
     index
@@ -1336,11 +1344,15 @@ fn the_engine_twin_is_as_large_as_a_recycled_content_array() {
         run.engine.load(Ordering::Relaxed),
     );
     assert_eq!(block, big, "the recycled array was taken");
-    assert!(
-        index.arena.array_capacity(engine) >= index.arena.array_capacity(block),
-        "twin {} words, content {}",
-        index.arena.array_capacity(engine),
-        index.arena.array_capacity(block)
+    assert_eq!(
+        index.arena.array_capacity(block),
+        224,
+        "at the class it was freed at"
+    );
+    assert_eq!(
+        engine,
+        block + 224,
+        "the twin has the content array's words, to the end of the pair"
     );
     // Words bumped right behind the twin: an overflowing append would land here.
     let guard = index
@@ -1508,6 +1520,153 @@ fn other_content_under_known_engine_hashes_is_counted_and_placed_by_content() {
     index.apply_removed(b, &hashes, &mut mb);
     assert_eq!(scores(&index, &other), vec![(a, 10)]);
     assert!(mb.is_empty());
+}
+
+/// A run's content and engine hashes lie in one allocation behind one header where the pair
+/// fits one chunk: a child of two blocks takes 18 words of the arena, two 8-word arrays and
+/// two header words, its engine array starting where the content array's eight words end. The
+/// fewest words a store takes are those of a store that grows no child table.
+#[test]
+fn a_run_lays_its_two_hash_arrays_behind_one_header() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("id");
+    let mut map = ChainBlockMap::default();
+    let first: Vec<ContentHash> = (0..4).map(|p| content(1, p)).collect();
+    index
+        .apply_stored(w, &blocks_of(&first), None, &mut map)
+        .expect("store");
+    let mut fewest = u64::MAX;
+    for stream in 10..16 {
+        let child = child_of_the_first_run(stream);
+        let before = index.arena.used();
+        index
+            .apply_stored(w, &child, None, &mut map)
+            .expect("store");
+        fewest = fewest.min(index.arena.used() - before);
+        let run = index
+            .slab
+            .run(map.get(child[3].seq_hash).expect("mapped").run);
+        let (block, engine) = (
+            run.block.load(Ordering::Relaxed),
+            run.engine.load(Ordering::Relaxed),
+        );
+        assert_eq!(
+            index.arena.array_capacity(block),
+            8,
+            "two blocks and their slack take the 8-word floor"
+        );
+        assert_eq!(engine, block + 8, "no header between the two arrays");
+    }
+    assert_eq!(fewest, 2 * 8 + 2, "one header for the two arrays");
+}
+
+/// A pair that would pass the words one allocation may take is laid as two arrays, each with
+/// its header, so the longest run stands where it stood: under a 64-word cap a run of 40
+/// blocks takes two 48-word arrays of 50 words each, where the pair would take 98. The content
+/// array's header counts the runs that share the two, and the last to go frees both.
+#[test]
+fn a_pair_past_one_allocation_is_laid_as_two_arrays() {
+    let mut index = ChainIndex::with_max_workers(8);
+    index.lower_arena_cap(64);
+    let w = index.intern_worker("w").expect("id");
+    let mut map = ChainBlockMap::default();
+    let held: Vec<ContentHash> = (0..40).map(|p| content(4, p)).collect();
+    let blocks = blocks_of(&held);
+    index
+        .apply_stored(w, &blocks, None, &mut map)
+        .expect("store");
+    let run = index
+        .slab
+        .run(map.get(blocks[0].seq_hash).expect("mapped").run);
+    let (block, engine) = (
+        run.block.load(Ordering::Relaxed),
+        run.engine.load(Ordering::Relaxed),
+    );
+    assert_eq!(index.arena.array_capacity(block), 48);
+    assert_eq!(index.arena.array_capacity(engine), 48);
+    assert_eq!(engine, block + 48 + 2, "a header of its own ahead of it");
+    // A hole cuts the run in two, which share the arrays.
+    index.apply_removed(w, &[blocks[20].seq_hash], &mut map);
+    assert_eq!(scores(&index, &held), vec![(w, 20)]);
+    assert_eq!(index.stats().splits_by_hole, 1);
+    assert_eq!(
+        index.arena.word(block - 1).load(Ordering::Relaxed),
+        2,
+        "two runs share the content array"
+    );
+    assert_eq!(
+        index.arena.word(engine - 1).load(Ordering::Relaxed),
+        1,
+        "and the engine array with it, under the one count"
+    );
+    index.apply_cleared(w, &mut map);
+    let stats = index.stats();
+    assert_eq!(stats.runs_live, 0);
+    assert_eq!(
+        stats.arena_free_bytes,
+        stats.arena_bytes - 8,
+        "every array and table is back in a free list"
+    );
+}
+
+/// The content array of a pair laid as two arrays may be the arena's last words, where its
+/// start and its capacity sum to the arena's 2^32 words, one more than a `u32` holds: the
+/// release still tells the pair from one behind one header. Under a 64-word cap a run that
+/// grows from 40 blocks to 50 moves to two 56-word arrays, here two freed ones, the content
+/// array the one that ends the arena; the run's end gives both back as single arrays.
+#[test]
+fn a_two_array_pair_whose_content_array_ends_the_arena_is_released() {
+    let mut index = ChainIndex::with_max_workers(8);
+    index.lower_arena_cap(64);
+    let w = index.intern_worker("w").expect("id");
+    let mut map = ChainBlockMap::default();
+    let held: Vec<ContentHash> = (0..50).map(|p| content(4, p)).collect();
+    let blocks = blocks_of(&held);
+    index
+        .apply_stored(w, &blocks[..40], None, &mut map)
+        .expect("store");
+    // Two freed 56-word arrays, the first freed the arena's last 58 words: a free list hands
+    // its arrays out in the order they came, so the content array takes that one.
+    let low = index
+        .arena
+        .alloc_array([0; 56].into_iter(), 56)
+        .expect("room");
+    index
+        .arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK - 58) as u64, Ordering::Relaxed);
+    let last = index
+        .arena
+        .alloc_array([0; 56].into_iter(), 56)
+        .expect("the arena's last 58 words");
+    assert_eq!(
+        last as usize + 56,
+        WORD_DIR * WORD_CHUNK,
+        "it ends the arena"
+    );
+    index.arena.array_release(last);
+    index.arena.array_release(low);
+    index
+        .apply_stored(w, &blocks[40..], Some(blocks[39].seq_hash), &mut map)
+        .expect("ten more blocks move the run to the two freed arrays");
+    let run = index
+        .slab
+        .run(map.get(blocks[0].seq_hash).expect("mapped").run);
+    assert_eq!(
+        (
+            run.block.load(Ordering::Relaxed),
+            run.engine.load(Ordering::Relaxed),
+        ),
+        (last, low),
+        "two arrays, the content array the arena's last words"
+    );
+    index.apply_cleared(w, &mut map);
+    assert_eq!(index.stats().runs_live, 0);
+    assert_eq!(
+        index.arena.free_arrays[array_class(56)].len(),
+        2,
+        "both are back on the list of single arrays"
+    );
 }
 
 /// The race the release harness caught: a split of the parent between a store walk's plan
@@ -2430,7 +2589,7 @@ fn a_store_whose_moves_forget_the_worker_is_declined_with_nothing_placed() {
 }
 
 /// Puts the arena at its end with no table on a free list: a table can come from no word, while
-/// the arrays the free lists keep still give a new run its two arrays.
+/// the pairs the free lists keep still give a new run its two arrays.
 fn end_the_arena_keeping_free_arrays(index: &ChainIndex) {
     index
         .arena
@@ -2469,8 +2628,8 @@ fn a_first_child_at_the_end_of_the_arena_is_declined_without_a_table() {
     index
         .apply_stored(a, &blocks_of(&first), None, &mut map_a)
         .expect("store");
-    // A run of two blocks comes and goes: the free lists keep the two arrays a child of two
-    // blocks takes.
+    // A run of two blocks comes and goes: the free lists keep the pair of arrays a child of
+    // two blocks takes.
     let spare: Vec<ContentHash> = (0..2).map(|p| content(9, p)).collect();
     let spare = blocks_of(&spare);
     index

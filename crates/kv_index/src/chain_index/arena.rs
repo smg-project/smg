@@ -53,15 +53,16 @@ pub(super) fn slots_for(needed: usize) -> usize {
 }
 
 /// Append-only storage of 64-bit words in fixed chunks with free lists per size class. Holds
-/// hash arrays (`used | capacity << 32`, `refs`, then the hashes) and child tables
-/// (`slots | used << 32`, `live`, then `(head hash, run id | generation << 32)` slots). An
-/// allocation never crosses a chunk, so any array is one slice.
+/// hash arrays (`used | capacity << 32`, `refs`, then the hashes; `pair.rs` for a run's two)
+/// and child tables (`slots | used << 32`, `live`, then `(head hash, run id | generation << 32)`
+/// slots). An allocation never crosses a chunk, so any array is one slice.
 pub(super) struct WordArena {
     pub(super) dir: Box<[OnceLock<Box<[AtomicU64]>>]>,
     pub(super) next: AtomicU64,
     /// Words one allocation may take (a chunk); a larger table or array is refused, which the grow
     /// paths ask first (`largest_table_slots`, `array_fits`). Tests lower it to reach the caps.
     pub(super) cap_words: usize,
+    /// Freed arrays by class, then freed pairs (`free_pairs`) by the class of their two arrays.
     pub(super) free_arrays: Vec<SegQueue<u32>>,
     pub(super) free_tables: Vec<SegQueue<u32>>,
     pub(super) free_partials: Vec<SegQueue<u32>>,
@@ -79,7 +80,7 @@ impl WordArena {
             dir: (0..WORD_DIR).map(|_| OnceLock::new()).collect(),
             next: AtomicU64::new(1),
             cap_words: WORD_CHUNK,
-            free_arrays: (0..ARRAY_CLASSES).map(|_| SegQueue::new()).collect(),
+            free_arrays: (0..2 * ARRAY_CLASSES).map(|_| SegQueue::new()).collect(),
             free_tables: (0..TABLE_CLASSES).map(|_| SegQueue::new()).collect(),
             free_partials: (0..TABLE_CLASSES).map(|_| SegQueue::new()).collect(),
             #[cfg(test)]
@@ -119,7 +120,7 @@ impl WordArena {
     /// an array. The list hands the block from its push to this pop in order.
     /// The fence covers only the taker's stores; any other holder must write the block by release,
     /// by a read-modify-write behind a store of the taker's, or behind a step's start.
-    fn freed(list: &SegQueue<u32>) -> Option<u32> {
+    pub(super) fn freed(list: &SegQueue<u32>) -> Option<u32> {
         let block = list.pop()?;
         fence(Ordering::Release);
         Some(block)
@@ -180,8 +181,7 @@ impl WordArena {
 
     /// Words sitting in free lists.
     pub(super) fn free_words(&self) -> usize {
-        let arrays: usize = self
-            .free_arrays
+        let arrays: usize = self.free_arrays[..ARRAY_CLASSES]
             .iter()
             .enumerate()
             .map(|(class, list)| list.len() * (class_capacity(class) + 2))
@@ -198,7 +198,7 @@ impl WordArena {
             .enumerate()
             .map(|(class, list)| list.len() * (2 + (MIN_TABLE_SLOTS << class)))
             .sum();
-        arrays + tables + partials
+        arrays + self.free_pair_words() + tables + partials
     }
 
     // ---- hash arrays: [used | capacity << 32][refs][hash; capacity], data = start + 2 ----
@@ -245,7 +245,7 @@ impl WordArena {
         unpack(self.array_header(data).load(Ordering::Relaxed)).1 as usize
     }
 
-    /// One more run shares this array.
+    /// One more run shares this array, and the engine array of its pair with it.
     pub(super) fn array_retain(&self, data: u32) {
         self.word(data - 1).fetch_add(1, Ordering::Relaxed);
     }
