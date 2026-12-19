@@ -1481,17 +1481,21 @@ fn load_tokenizer(slug: &str, manifest: &Manifest) -> Result<(Arc<dyn Tokenizer>
     Ok((tok, dir))
 }
 
-/// Tried in order: a `tokenizers` file; a tiktoken file for models without `tokenizer.json` (Kimi);
-/// `vocab.json` + `merges.txt` for models with neither (Qwen3-Omni), counted only whole.
-const VOCABULARIES: [&[&str]; 3] = [
+/// Tried in order: `tekken.json`, which the loader prefers to a `tokenizer.json` beside it
+/// (`factory.rs`), so a cold download tests the backend production loads; a `tokenizers` file; a
+/// tiktoken file for models without `tokenizer.json` (Kimi); `vocab.json` + `merges.txt` for
+/// models with neither (Qwen3-Omni), counted only whole.
+const VOCABULARIES: [&[&str]; 4] = [
+    &["tekken.json"],
     &["tokenizer.json"],
     &["tiktoken.model"],
     &["vocab.json", "merges.txt"],
 ];
 
 /// The checkpoint's tokenizer files at the manifest's revision: the Hugging Face cache snapshot
-/// when it is there, else a one-time download of `tokenizer_config.json`, the first of
-/// [`VOCABULARIES`] served whole, and `config.json` when it has one (renderer detection reads it).
+/// when it is there, else a one-time download of `tokenizer_config.json` and the first of
+/// [`VOCABULARIES`] served whole (or a self-contained `tekken.json` when there is no
+/// `tokenizer_config.json`), plus the files [`download_beside`] names when it serves them.
 /// A download is written beside its name and renamed into place, so an interrupted write never
 /// leaves a short file the next run would trust.
 fn tokenizer_dir(model: &str, revision: &str, slug: &str) -> Result<PathBuf, String> {
@@ -1501,7 +1505,7 @@ fn tokenizer_dir(model: &str, revision: &str, slug: &str) -> Result<PathBuf, Str
     let dir = PathBuf::from(CACHE_DIR).join(slug).join(revision);
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let client = common::http_client();
-    download(
+    let has_config = download(
         &client,
         HUB,
         model,
@@ -1510,8 +1514,19 @@ fn tokenizer_dir(model: &str, revision: &str, slug: &str) -> Result<PathBuf, Str
         "tokenizer_config.json",
         100,
     )?
-    .ok_or_else(|| format!("{model} at {revision} serves no tokenizer_config.json"))?;
-    download(&client, HUB, model, revision, &dir, "config.json", 2)?;
+    .is_some();
+    if !has_config {
+        download(&client, HUB, model, revision, &dir, "tekken.json", 100_000)?.ok_or_else(
+            || {
+                format!(
+                    "{model} at {revision} serves neither tokenizer_config.json nor tekken.json"
+                )
+            },
+        )?;
+        download_beside(&client, model, revision, &dir)?;
+        return Ok(dir);
+    }
+    download_beside(&client, model, revision, &dir)?;
     let mut vocabulary = None;
     for files in VOCABULARIES {
         let mut whole = true;
@@ -1527,7 +1542,27 @@ fn tokenizer_dir(model: &str, revision: &str, slug: &str) -> Result<PathBuf, Str
     Ok(dir)
 }
 
-/// [`VOCABULARIES`] for a message: `tokenizer.json, tiktoken.model, vocab.json + merges.txt`.
+/// The files read beside the vocabulary, each when the checkpoint serves it: a standalone chat
+/// template (a template selects the renderer: a v15 `tekken.json` beside one renders through it, as
+/// the render-parity harness downloads it) and `config.json` (renderer detection reads it).
+fn download_beside(
+    client: &reqwest::blocking::Client,
+    model: &str,
+    revision: &str,
+    dir: &Path,
+) -> Result<(), String> {
+    for (file, min_bytes) in [
+        ("chat_template.jinja", 1),
+        ("chat_template.json", 1),
+        ("config.json", 2),
+    ] {
+        download(client, HUB, model, revision, dir, file, min_bytes)?;
+    }
+    Ok(())
+}
+
+/// [`VOCABULARIES`] for a message:
+/// `tekken.json, tokenizer.json, tiktoken.model, vocab.json + merges.txt`.
 fn vocabularies() -> String {
     VOCABULARIES
         .iter()
@@ -1600,7 +1635,10 @@ fn hf_cache_snapshot(model: &str, revision: &str) -> Option<PathBuf> {
 }
 
 /// The snapshot of `model` at `revision` under the hub cache `hub`, when it
-/// holds `tokenizer_config.json` and one of [`VOCABULARIES`] whole.
+/// holds `tokenizer_config.json` and one of [`VOCABULARIES`] whole. One that
+/// holds only `tekken.json` is not taken: a Mistral loader's cache holds it
+/// without `tokenizer_config.json` even for a checkpoint that serves one, so
+/// the download asks the Hub instead.
 fn snapshot_under(hub: &Path, model: &str, revision: &str) -> Option<PathBuf> {
     let dir = hub
         .join(format!("models--{}", model.replace('/', "--")))
@@ -1946,6 +1984,7 @@ fn a_cache_snapshot_with_any_whole_vocabulary_is_the_tokenizer_dir() {
             "org/pair",
             &["tokenizer_config.json", "vocab.json", "merges.txt"],
         ),
+        snapshot("org/tekken", &["tekken.json"]),
         snapshot("org/half-pair", &["tokenizer_config.json", "vocab.json"]),
         snapshot("org/no-config", &["vocab.json", "merges.txt"]),
     ]
@@ -1959,6 +1998,7 @@ fn a_cache_snapshot_with_any_whole_vocabulary_is_the_tokenizer_dir() {
         ("org/json", true),
         ("org/tiktoken", true),
         ("org/pair", true),
+        ("org/tekken", false),
         ("org/half-pair", false),
         ("org/no-config", false),
         ("org/absent", false),

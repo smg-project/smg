@@ -1,8 +1,6 @@
-//! A client of a made-up protocol, and the connector that hands it to a
-//! controller.
+//! A client of a made-up protocol, and the connector that hands it to a controller.
 //!
-//! The protocol is as small as one can be. A caller opens a TCP connection,
-//! writes one word and a line end, and reads one line back:
+//! A caller opens a TCP connection, writes one word and a line end, and reads one line back:
 //!
 //! | The caller writes | The worker answers |
 //! |---|---|
@@ -10,11 +8,10 @@
 //! | `model` | the name of the model it serves |
 //! | `load` | its requests running and waiting, as two numbers |
 //!
-//! [`Lines`] is the connector: a controller asks it for a connection to a
-//! worker ([`EngineConnector`]). [`Line`] is that connection: the
-//! controller asks it the worker's health, its labels and its load
-//! ([`EngineConnection`]). Each answer goes back in the worker crate's own
-//! types, so the controller reads it as it reads an engine's own.
+//! [`Lines`] is the connector: a controller asks it for a connection to a worker
+//! ([`EngineConnector`]). [`Line`] is that connection: the controller asks it the worker's
+//! health, its labels and its load ([`EngineConnection`]). Each answer goes back in the worker
+//! crate's own types, so the controller reads it as it reads an engine's own.
 
 use std::{collections::HashMap, io, sync::Arc, time::Duration};
 
@@ -33,17 +30,15 @@ use tokio::{
 };
 use tonic::{Status, Streaming};
 
-/// The connector of the made-up protocol: what a controller is handed in
-/// the place of the engine clients' own.
+/// The connector of the made-up protocol, in place of the engine clients' own.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Lines;
 
 #[async_trait]
 impl EngineConnector for Lines {
-    /// A connection to the worker a row names on the gRPC wire. The
-    /// protocol has one dialect: whatever `runtime` the caller names, the
-    /// connection is the same. Nothing is dialed here: each call of the
-    /// connection dials.
+    /// A connection to the worker a row names on the gRPC wire. The protocol has one dialect: the
+    /// connection is the same whatever `runtime` the caller names. Nothing is dialed here: each
+    /// call of the connection dials.
     async fn connect_grpc(
         &self,
         base_url: &str,
@@ -68,8 +63,8 @@ impl EngineConnector for Lines {
     }
 }
 
-/// The `host:port` of a worker's address. A row names a worker by a URL,
-/// and the protocol dials a socket address.
+/// The `host:port` of a worker's address: a row names a worker by a URL, and the protocol dials a
+/// socket address.
 fn address_of(base_url: &str) -> &str {
     let address = base_url
         .split_once("://")
@@ -77,9 +72,8 @@ fn address_of(base_url: &str) -> &str {
     address.trim_end_matches('/')
 }
 
-/// A connection to one worker of the made-up protocol. It keeps no socket:
-/// each call dials anew, so the connection serves for as long as its worker
-/// answers.
+/// A connection to one worker of the made-up protocol. It keeps no socket: each call dials
+/// anew, so the connection serves for as long as its worker answers.
 #[derive(Debug)]
 pub struct Line {
     address: String,

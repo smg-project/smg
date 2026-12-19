@@ -50,7 +50,9 @@ use index_sink::{IndexSink, OpenRow};
 // Kept at this path for the submodules' `event_monitor::port` imports.
 use smg_worker::kv_events::port;
 pub use smg_worker::kv_events::SubscriptionKind;
-use smg_worker::kv_events::{port::KvEventSink, KvEventCollector, KvEventFeed, KvEventHost};
+use smg_worker::kv_events::{
+    port::KvEventSink, KvEventCollector, KvEventFeed, KvEventHost, KvEventOpen,
+};
 
 /// Seconds between publications of each model's index size and, for the chain index, its
 /// shape and memory (`smg_kv_index_*` gauges by model).
@@ -124,6 +126,7 @@ impl KvEventHost for IndexHost {
                 );
             }
         }
+        self.sink.prepare_engine(worker.base_url());
         indexer
     }
 
@@ -133,10 +136,8 @@ impl KvEventHost for IndexHost {
         worker: &Arc<dyn Worker>,
         model: &str,
     ) -> Option<KvEventFeed<OpenRow>> {
-        match self
-            .sink
-            .open(ticket, model, worker.url(), worker.dp_rank())
-        {
+        let (engine, url, rank) = (worker.base_url(), worker.url(), worker.dp_rank());
+        match self.sink.open(ticket, model, engine, url, rank, false) {
             Ok(row) => Some(row.into_feed()),
             Err(e) => {
                 error!(
@@ -149,6 +150,29 @@ impl KvEventHost for IndexHost {
                 None
             }
         }
+    }
+
+    fn open_stream(
+        &self,
+        ticket: Arc<KvIndex>,
+        worker: &Arc<dyn Worker>,
+        model: &str,
+    ) -> KvEventOpen<OpenRow> {
+        self.open(ticket, worker, model)
+            .map_or(KvEventOpen::LoadsOnly, KvEventOpen::Feed)
+    }
+
+    fn enroll_member(&self, engine: &str, worker: &Arc<dyn Worker>, model: &str) -> bool {
+        if let Some(bs) = worker.metadata().spec.kv_block_size.filter(|&bs| bs > 0) {
+            self.sink
+                .set_block_size(model, u32::try_from(bs).unwrap_or(u32::MAX));
+        }
+        self.sink
+            .enroll_member(engine, worker.url(), worker.dp_rank())
+    }
+
+    fn remove_member(&self, engine: &str, worker_url: &str) {
+        self.sink.remove_member(engine, worker_url);
     }
 
     fn model_left(&self, model: &str) {
