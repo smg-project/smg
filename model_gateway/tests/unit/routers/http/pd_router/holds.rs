@@ -164,6 +164,31 @@ fn counted(router: &PDRouter, family: &str, last: &str) -> u64 {
     counts.sum()
 }
 
+/// Beside a supplied spec the gateway keeps no prefill admission of its own. The spec's load
+/// limit of the `prefill` role then bounds the prefill worker, and its ticket is the one wait.
+#[tokio::test]
+async fn with_no_prefill_admission_a_pair_waits_on_its_ticket_alone() {
+    let (prefill, prefill_seen) = spawn_recording_stub("{}").await;
+    let (decode, decode_seen) = spawn_recording_stub("{}").await;
+    let sent = || (seen_by(&prefill_seen), seen_by(&decode_seen));
+    let router = create_test_pd_router();
+    assert!(router.prefill_admission.is_none());
+    register_fleet(&router, Shape::Parallel, &prefill, &[&decode]);
+    let engine = holding_engine(&router.worker_registry, 60_000, true);
+    router.policy_registry.set_engine(engine);
+    let ahead = pair_ahead_of(&router).await;
+    let waiting = generate(&router);
+    tokio::pin!(waiting);
+    let waits = tokio::time::timeout(Duration::from_millis(300), &mut waiting).await;
+    assert!(waits.is_err(), "the spec's load limit holds the pair");
+    assert_eq!(counted(&router, "held", ""), 1, "it waits on a ticket");
+    assert_eq!(sent(), (0, 0), "a held pair sends no byte");
+    drop(ahead);
+    let answered = waiting.await;
+    assert_eq!(answered.status(), StatusCode::OK);
+    assert_eq!(sent(), (1, 1), "both workers answer it at its turn");
+}
+
 #[tokio::test]
 async fn the_ask_behind_a_held_pairs_turn_states_its_ticket() {
     // If the run count spanned rounds, `at_run` would mark the first run after a turn as a repeat.

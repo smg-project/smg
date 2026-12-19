@@ -1,15 +1,15 @@
-//! The lifecycle frames of a `Session` (`docs/design-controller.md`, "On main, call by
-//! call"): `Dispatched`, `Completed` and `Released`, a gateway's report of each request it sent
-//! to a worker.
+//! The lifecycle frames of a `Session` (`docs/design-controller.md`, "On main, call by call"):
+//! `Dispatched`, `Completed` and `Released`, a gateway's report of each request it sent to a
+//! worker.
 //!
-//! The gateway is the stream's principal: no field of a frame names one, and a lease is keyed by
-//! its gateway, so a gateway reaches no lease of another. What a frame says of a lease is handed to
-//! the lease's file, never written by its session ([`MemoryStore::hand`]), and applied in the
-//! order the frames were read. Where the lease is on file, whoever applies the frame notifies the
-//! engine that issued it ([`lease_words::told`]) and records a completion on the served worker's
-//! circuit breaker ([`ended`]). A controller serves no request, so a gateway's report is the one
-//! outcome that breaker hears; a decision reads it in place, so a worker whose requests keep
-//! failing is held back for every gateway.
+//! The gateway is the stream's principal: no frame field names one, and a lease is keyed by its
+//! gateway, so a gateway reaches no other's lease. A frame's word on a lease is handed to the
+//! lease's file ([`MemoryStore::hand`]), never written by its session, and applied in the order
+//! read. Where the lease is on file, whoever applies it notifies the engine that issued it
+//! ([`lease_words::told`]) and records a completion on the served worker's circuit breaker
+//! ([`ended`]). A controller serves no request, so a gateway's report is the one outcome that
+//! breaker hears; a decision reads it in place, so a worker whose requests keep failing is held
+//! back for every gateway.
 //!
 //! A frame under a gateway's own id ([`own`]) is handed to no file. Only its completion may be
 //! recorded, inside its session's bound ([`ended_own`], [`OwnFailed`]); its dispatch and release
@@ -20,8 +20,8 @@
 //!
 //! - A frame is read whole before its first write; one that reads wrong is refused by its field's
 //!   name and writes nothing.
-//! - A lease or a ticket no longer on file is no error. A late `Dispatched` files again a lease
-//!   its file still remembers (`store::memory::remembered`); `Completed` and `Released` find none.
+//! - A lease or ticket no longer on file is no error. A late `Dispatched` files again a lease its
+//!   file still remembers (`store::memory::remembered`); `Completed` and `Released` find none.
 //! - A frame on a pair moves and notifies only the side it names (a `Released` naming none: every
 //!   side that stood); one on a side not held, or ended, writes and notifies nothing.
 //! - A single's lease reads no side.
@@ -78,14 +78,12 @@ pub(crate) fn dispatched(
     Ok(())
 }
 
-/// A `Completed` frame: the lease's side ends with its outcome. Under a
-/// gateway's own id the frame is handed to no file ([`own`]): the end is
-/// recorded here, on `objects`, the replica's worker objects, inside the
-/// bound `said` keeps for the frame's session ([`ended_own`]).
+/// A `Completed` frame: the lease's side ends with its outcome. Under a gateway's own id the
+/// frame is handed to no file ([`own`]); the end is recorded on `objects` inside the bound `said`
+/// keeps for the frame's session ([`ended_own`]).
 ///
-/// The answer names a worker once a session: the one whose failed end is
-/// the first that bound keeps from a breaker. The session writes its one
-/// warning of it.
+/// The answer names a worker once a session: the one whose failed end is the first that bound
+/// keeps from a breaker. The session writes its one warning of it.
 ///
 /// # Errors
 ///
@@ -105,14 +103,12 @@ pub(crate) fn completed(
     Ok(None)
 }
 
-/// A `Released` frame: the gateway gives its lease up, on one side or on
-/// every side. Under a gateway's own id the frame is handed to no file
-/// ([`own`]).
+/// A `Released` frame: the gateway gives its lease up, on one side or on every side. Under a
+/// gateway's own id the frame is handed to no file ([`own`]).
 ///
-/// A ticket holds no lease, so no file is handed it: the engine's file of
-/// tickets ends it here, at the word of the hand's gateway. A turn it held
-/// frees what it booked, and the tickets behind it move up. A ticket that
-/// another gateway holds stands. One on file no more is no error.
+/// A ticket holds no lease, so no file is handed it: the engine's file of tickets ends it here, at
+/// the word of the hand's gateway. A turn it held frees what it booked, and the tickets behind it
+/// move up. A ticket that another gateway holds stands. One on file no more is no error.
 ///
 /// # Errors
 ///
@@ -127,7 +123,6 @@ pub(crate) fn released(
     match lease {
         Some(lease) if own(lease) => {}
         Some(lease) => store.hand(hand, lease, Said::Released(side, reason)),
-        // No lease: the frame names a ticket.
         None => {
             if let Some(What::Ticket(ticket)) = frame.what {
                 ticket_given_up(store, hand.gateway(), ticket);
@@ -137,35 +132,30 @@ pub(crate) fn released(
     Ok(())
 }
 
-/// Gives up `ticket` in the engine's file at the word of `gateway`: its
-/// `Released` names the ticket, or the answer that minted it did not
-/// leave. Such an answer tells its gateway no number, so nobody holds the
-/// ticket. It would keep its place to its turn, and that turn's booking
-/// to the dispatch deadline.
+/// Gives up `ticket` in the engine's file at the word of `gateway`: its `Released` names the
+/// ticket, or the answer that minted it did not leave. Such an answer tells its gateway no number,
+/// so nobody holds the ticket; it would keep its place to its turn, and that turn's booking to the
+/// dispatch deadline.
 pub(crate) fn ticket_given_up(store: &MemoryStore, gateway: GatewayId, ticket: u64) {
     store.with_snapshot(|world| world.front().given_up_by(gateway, ticket));
 }
 
-/// Whether `lease` is a gateway's own id ([`LeaseId::OWN`]): one the
-/// gateway's own engine minted, for a request the gateway placed itself. A
-/// controller's id never carries the bit, so no lease on file stands under
-/// such an id. A frame under one is handed to no file: none could find a
-/// lease, and each would take a slot of a file's ring, where a full ring
-/// holds its hand.
+/// Whether `lease` is a gateway's own id ([`LeaseId::OWN`]): one its own engine minted for a
+/// request the gateway placed itself. A controller's id never carries the bit, so no lease on file
+/// stands under such an id. A frame under one is handed to no file: none could find a lease, and
+/// each would take a slot of a file's ring, where a full ring holds its hand.
 pub(super) const fn own(lease: LeaseId) -> bool {
     lease.0 & LeaseId::OWN != 0
 }
 
-/// Gives the store the word to the engine of a frame applied to a lease:
-/// whoever applies the frame tells with it. The word holds `objects`, the
-/// replica's worker objects, and asks them whether the worker a dispatch
-/// names stands at its rank ([`Objects::lists_rank`]). A completion is
-/// recorded on the served worker's object behind its word ([`ended`]).
+/// Gives the store the word that tells the engine of a frame applied to a lease; whoever applies
+/// the frame tells with it. The word asks `objects`, the replica's worker objects, whether the
+/// worker a dispatch names stands at its rank ([`Objects::lists_rank`]), and records a completion
+/// on the served worker's object ([`ended`]).
 ///
-/// A replica gives it where its shared state is built, ahead of its
-/// deciders' start and so before a session or a `Decide` stream opens a
-/// hand. The first word a store is given stays, and the answer says
-/// whether this one was kept: a replica's own must be.
+/// A replica gives it where its shared state is built, before its deciders start and so before a
+/// session or a `Decide` stream opens a hand. The first word a store is given stays; the answer
+/// says whether this one was kept, and a replica's own must be.
 pub(crate) fn tells(store: &MemoryStore, objects: &Arc<Objects<Members>>) -> bool {
     let objects = Arc::clone(objects);
     store.tell_through(move |store, world, found, said, by| {
@@ -224,9 +214,8 @@ fn ended_own(
     let role = recorded_role(outcome.side)?;
     let served = objects.object_of(outcome.served);
     let Some(worker) = served.filter(|worker| Role::from(*worker.worker_type()) == role) else {
-        // A row that left, or a worker of another role than the side. A
-        // host that tells in another id space than this holder's rows
-        // lands here every time, and nothing refuses its frame.
+        // A row that left, or a worker of another role than the side. A host that tells in another
+        // id space than this holder's rows lands here every time; nothing refuses its frame.
         debug!(
             worker = outcome.served.0,
             side = ?outcome.side,
@@ -237,13 +226,12 @@ fn ended_own(
     said.record_held(objects, &*worker, outcome.served, status)
 }
 
-/// What one session recorded of its gateway's failed ends under own ids
-/// ([`ended_own`]): for each worker, how many in a row. It stands in the
-/// place of a lease's count.
+/// What one session recorded of its gateway's failed ends under own ids ([`ended_own`]): for each
+/// worker, how many in a row. It stands in the place of a lease's count.
 ///
-/// It is the session's own: no lock holds it and no store keeps it. A
-/// gateway whose session ends and starts again counts from nothing, so
-/// two lives of one gateway can say the failures one life may not.
+/// It is the session's own: no lock holds it and no store keeps it. A gateway whose session ends
+/// and starts again counts from nothing, so two lives of one gateway can say the failures one life
+/// may not.
 #[derive(Debug, Default)]
 pub(crate) struct OwnFailed {
     /// Each worker's failed ends in a row, made at a recorded one. A row leaves at the session's
@@ -261,7 +249,6 @@ struct Row {
     /// The breaker the ends were recorded on, not that of a worker back under its id. Weak: it
     /// holds the allocation and not the breaker, so no later breaker stands at this one's address.
     breaker: Weak<CircuitBreaker>,
-    /// How many in a row.
     failed: u32,
 }
 
@@ -277,9 +264,8 @@ impl Row {
 }
 
 impl OwnFailed {
-    /// Records an end under an own id ([`Self::record`]), and holds the
-    /// count to the rows of `objects` behind an end that added a row
-    /// ([`Self::held_to`]). The answer is the record's.
+    /// Records an end under an own id ([`Self::record`]), then holds the count to the rows of
+    /// `objects` if the end added a row ([`Self::held_to`]). The answer is the record's.
     fn record_held(
         &mut self,
         objects: &Objects<Members>,
@@ -324,11 +310,10 @@ impl OwnFailed {
         self.record_on(stated, &breaker, id, status)
     }
 
-    /// [`Self::record`] on `breaker`, the one read of `worker`'s breaker
-    /// that the end takes. The row is held against that breaker and the
-    /// outcome is recorded on it, whichever breaker the worker shows by
-    /// then. A count kept for one breaker beside a record on another would
-    /// let the session's ends past its bound.
+    /// [`Self::record`] on `breaker`, the one read of `worker`'s breaker that the end takes. The
+    /// row is held against that breaker and the outcome is recorded on it, whichever breaker the
+    /// worker shows by then. A count kept for one breaker beside a record on another would let the
+    /// session's ends past its bound.
     fn record_on(
         &mut self,
         worker: &BasicWorker,
@@ -373,17 +358,15 @@ impl OwnFailed {
             // Capacity pushback records nothing, as under a lease.
             return None;
         } else if worker.record_outcome_while_closed(breaker, true) {
-            // A good end: the session's row starts again, as the breaker's.
-            // A row of another breaker that still lives stays: this end
-            // started no row of that breaker again.
+            // A good end: the session's row starts again, as the breaker's. A row of another
+            // breaker that still lives stays: this end started no row of that breaker again.
             let row = self.in_a_row.get(&id);
             if row.is_some_and(|row| !row.of_another_living(breaker)) {
                 self.in_a_row.remove(&id);
             }
             return None;
         }
-        // The breaker took nothing of the end, and the session counts
-        // nothing.
+        // The breaker took nothing of the end, and the session counts nothing.
         debug!(
             worker = id.0,
             "an end under a gateway's own id finds its worker's breaker not closed: not recorded"
@@ -404,10 +387,9 @@ impl OwnFailed {
     }
 }
 
-/// The role of the worker a side's end is recorded on, under a gateway's
-/// own id ([`ended_own`]); `None` for the encode side. No lease books an
-/// encoder on a side of its own, so no encoder's end is recorded under a
-/// lease, and none is here.
+/// The role of the worker a side's end is recorded on under a gateway's own id ([`ended_own`]);
+/// `None` for the encode side: no lease books an encoder on a side of its own, so no encoder's end
+/// is recorded under a lease, and none is here.
 const fn recorded_role(side: Side) -> Option<Role> {
     match side {
         Side::Single => Some(Role::Single),
@@ -488,16 +470,15 @@ fn outcome(frame: &proto::Completed) -> Result<(LeaseId, Outcome), Status> {
             tokens_in: frame.tokens_in,
             tokens_out: frame.tokens_out,
             duration_micros: frame.duration_micros,
-            // A gateway built before the field states none: zero, and the
-            // input counts as uncached, whole.
+            // A gateway built before the field states none: zero, so all the input counts as
+            // uncached.
             tokens_cached: frame.tokens_cached,
         },
     ))
 }
 
-/// What a `Released` frame says, read whole: the lease (`None` is a
-/// ticket), the side given up (`None` is the frame's unspecified side,
-/// every side) and the reason.
+/// What a `Released` frame says, read whole: the lease (`None` is a ticket), the side given up
+/// (`None` is the frame's unspecified side, every side) and the reason.
 fn release(
     frame: &proto::Released,
 ) -> Result<(Option<LeaseId>, Option<Side>, ReleaseReason), Status> {
@@ -518,7 +499,6 @@ fn release(
     Ok((lease, side, reason(frame.reason)?))
 }
 
-/// The side a frame names.
 fn side(field: &'static str, number: i32) -> Result<Side, Status> {
     match proto::Side::try_from(number) {
         Ok(proto::Side::Single) => Ok(Side::Single),
@@ -529,7 +509,6 @@ fn side(field: &'static str, number: i32) -> Result<Side, Status> {
     }
 }
 
-/// The transport class a `Completed` names.
 fn class(number: i32) -> Result<TransportClass, Status> {
     match Class::try_from(number) {
         Ok(Class::Ok) => Ok(TransportClass::Ok),
@@ -542,7 +521,6 @@ fn class(number: i32) -> Result<TransportClass, Status> {
     }
 }
 
-/// The reason a `Released` names.
 fn reason(number: i32) -> Result<ReleaseReason, Status> {
     match Reason::try_from(number) {
         Ok(Reason::Abandoned) => Ok(ReleaseReason::Abandoned),
@@ -556,8 +534,7 @@ fn reason(number: i32) -> Result<ReleaseReason, Status> {
     }
 }
 
-/// The refusal of a field whose number names none of its kind in this
-/// version.
+/// The refusal of a field whose number names none of its kind in this version.
 fn none(field: &'static str, number: i32) -> Status {
     Status::invalid_argument(format!(
         "{field} is {number}, which names none this version knows"
