@@ -99,7 +99,7 @@ impl OracleStore {
                 &params.password,
                 &params.connect_descriptor,
             )
-            .map_err(map_oracle_error)
+            .map_err(oracle_error_text)
         })
         .await
     }
@@ -124,11 +124,10 @@ impl OracleStore {
     }
 
     /// Capture hook values first because `spawn_blocking` does not inherit task locals.
-    /// Pool failures mean unavailability. Statement failures retain the caller's error text
-    /// as [`Failure::Storage`].
+    /// Pool failures mean unavailability. Statement failures keep the class `func` gave them.
     pub async fn execute<F, T>(&self, func: F) -> Result<T, Failure>
     where
-        F: FnOnce(&Connection) -> Result<T, String> + Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, Failure> + Send + 'static,
         T: Send + 'static,
     {
         let connection = self.pool.get().await.map_err(|e| Failure::pool(&e))?;
@@ -140,7 +139,6 @@ impl OracleStore {
         })
         .await
         .map_err(|e| Failure::Storage(format!("Task execution failed: {e}")))?
-        .map_err(Failure::Storage)
     }
 }
 
@@ -186,7 +184,7 @@ impl Clone for OracleStore {
     }
 }
 
-pub(crate) fn map_oracle_error(err: oracle::Error) -> String {
+pub(crate) fn oracle_error_text(err: oracle::Error) -> String {
     if let Some(db_err) = err.db_error() {
         format!(
             "Oracle error (code {}): {}",
@@ -195,6 +193,19 @@ pub(crate) fn map_oracle_error(err: oracle::Error) -> String {
         )
     } else {
         err.to_string()
+    }
+}
+
+/// DPI-1080 is the driver's wrap of an error that ended the session (such as ORA-03113) and
+/// DPI-1010 its answer on a closed connection: both are unavailable, as are the codes unwrapped.
+pub(crate) fn map_oracle_error(err: oracle::Error) -> Failure {
+    let gone = matches!(err.dpi_code(), Some(1010 | 1080))
+        || matches!(err.oci_code(), Some(3113 | 3114 | 3135));
+    let text = oracle_error_text(err);
+    if gone {
+        Failure::Unavailable(text)
+    } else {
+        Failure::Storage(text)
     }
 }
 
@@ -337,7 +348,7 @@ impl Manager for OracleConnectionManager {
 
     async fn recycle(&self, conn: &mut Connection, _: &Metrics) -> RecycleResult<Self::Error> {
         // Local status avoids a synchronous ping on the runtime thread. An unnoticed
-        // disconnect surfaces as a store error on the next statement.
+        // disconnect surfaces as unavailable on the next statement, after which this check fails.
         match conn.status() {
             Ok(ConnStatus::Normal) => Ok(()),
             Ok(status) => Err(RecycleError::message(format!("connection {status:?}"))),
@@ -383,7 +394,7 @@ impl OracleConversationStorage {
                 ),
                 &[],
             )
-            .map_err(map_oracle_error)?;
+            .map_err(oracle_error_text)?;
 
         if exists == 0 {
             let mut col_defs = vec![format!("{} VARCHAR2(64) PRIMARY KEY", s.col("id"))];
@@ -402,7 +413,7 @@ impl OracleConversationStorage {
                 &format!("CREATE TABLE {table} ({})", col_defs.join(", ")),
                 &[],
             )
-            .map_err(map_oracle_error)?;
+            .map_err(oracle_error_text)?;
         }
 
         Ok(())
@@ -521,7 +532,8 @@ impl ConversationStorage for OracleConversationStorage {
                     } else {
                         row.get(s.col("metadata")).map_err(map_oracle_error)?
                     };
-                    let metadata = Self::parse_metadata(metadata_raw).map_err(|e| e.to_string())?;
+                    let metadata = Self::parse_metadata(metadata_raw)
+                        .map_err(|e| Failure::Storage(e.to_string()))?;
                     let tenant: Option<String> = if s.is_skipped("tenant") {
                         None
                     } else {
@@ -609,7 +621,7 @@ impl ConversationStorage for OracleConversationStorage {
 
         Ok(res
             .row_count()
-            .map_err(|e| ConversationStorageError::StorageError(map_oracle_error(e)))?
+            .map_err(|e| ConversationStorageError::from_failure(map_oracle_error(e)))?
             > 0)
     }
 }
@@ -636,7 +648,7 @@ impl OracleConversationItemStorage {
                 ),
                 &[],
             )
-            .map_err(map_oracle_error)?;
+            .map_err(oracle_error_text)?;
 
         if exists_items == 0 {
             let mut col_defs = vec![format!("{} VARCHAR2(64) PRIMARY KEY", si.col("id"))];
@@ -660,7 +672,7 @@ impl OracleConversationItemStorage {
                 &format!("CREATE TABLE {si_table} ({})", col_defs.join(", ")),
                 &[],
             )
-            .map_err(map_oracle_error)?;
+            .map_err(oracle_error_text)?;
         }
 
         let sl = &schema.conversation_item_links;
@@ -674,7 +686,7 @@ impl OracleConversationItemStorage {
                 ),
                 &[],
             )
-            .map_err(map_oracle_error)?;
+            .map_err(oracle_error_text)?;
 
         if exists_links == 0 {
             let col_cid = sl.col("conversation_id");
@@ -698,13 +710,13 @@ impl OracleConversationItemStorage {
                 &format!("CREATE TABLE {sl_table} ({})", col_defs.join(", ")),
                 &[],
             )
-            .map_err(map_oracle_error)?;
+            .map_err(oracle_error_text)?;
 
             conn.execute(
                 &format!("CREATE INDEX {idx_name} ON {sl_table} ({col_cid}, {col_added})"),
                 &[],
             )
-            .map_err(map_oracle_error)?;
+            .map_err(oracle_error_text)?;
         }
 
         Ok(())
@@ -1118,7 +1130,7 @@ impl ConversationItemStorage for OracleConversationItemStorage {
     }
 }
 
-fn build_item_from_oracle_row(row: &Row, si: &TableConfig) -> Result<ConversationItem, String> {
+fn build_item_from_oracle_row(row: &Row, si: &TableConfig) -> Result<ConversationItem, Failure> {
     let id: String = row.get(si.col("id")).map_err(map_oracle_error)?;
     let response_id: Option<String> = if si.is_skipped("response_id") {
         None
@@ -1140,7 +1152,7 @@ fn build_item_from_oracle_row(row: &Row, si: &TableConfig) -> Result<Conversatio
     } else {
         let raw: Option<String> = row.get(si.col("content")).map_err(map_oracle_error)?;
         match raw {
-            Some(s) => serde_json::from_str(&s).map_err(|e| e.to_string())?,
+            Some(s) => serde_json::from_str(&s).map_err(|e| Failure::Storage(e.to_string()))?,
             None => Value::Null,
         }
     };
@@ -1245,7 +1257,7 @@ impl OracleResponseStorage {
                 ),
                 &[],
             )
-            .map_err(map_oracle_error)?;
+            .map_err(oracle_error_text)?;
 
         if exists == 0 {
             let mut col_defs = vec![format!("{} VARCHAR2(64) PRIMARY KEY", s.col("id"))];
@@ -1270,7 +1282,7 @@ impl OracleResponseStorage {
                 &format!("CREATE TABLE {table} ({})", col_defs.join(", ")),
                 &[],
             )
-            .map_err(map_oracle_error)?;
+            .map_err(oracle_error_text)?;
 
             // Build the unstored index on a new, empty table. Operators can add it to existing
             // tables. If creation fails (e.g. busy object, long name or insufficient temporary
@@ -1319,7 +1331,10 @@ impl OracleResponseStorage {
         Ok(())
     }
 
-    fn build_response_from_row(row: &Row, schema: &SchemaConfig) -> Result<StoredResponse, String> {
+    fn build_response_from_row(
+        row: &Row,
+        schema: &SchemaConfig,
+    ) -> Result<StoredResponse, Failure> {
         let s = &schema.responses;
         let col_id = s.col("id");
         let col_created = s.col("created_at");
@@ -1371,8 +1386,8 @@ impl OracleResponseStorage {
         };
 
         let previous_response_id = previous.map(ResponseId);
-        let raw_response = parse_raw_response(raw_response_json)?;
-        let input = parse_json_value(input_json)?;
+        let raw_response = parse_raw_response(raw_response_json).map_err(Failure::Storage)?;
+        let input = parse_json_value(input_json).map_err(Failure::Storage)?;
 
         Ok(StoredResponse {
             id: ResponseId(id),
@@ -2039,7 +2054,7 @@ impl ResponseStorage for OracleResponseStorage {
 
         let deleted = affected
             .row_count()
-            .map_err(|e| ResponseStorageError::StorageError(map_oracle_error(e)))?
+            .map_err(|e| ResponseStorageError::from_failure(map_oracle_error(e)))?
             as usize;
         Ok(deleted)
     }
@@ -2079,7 +2094,7 @@ impl ResponseStorage for OracleResponseStorage {
 
         let deleted = affected
             .row_count()
-            .map_err(|e| ResponseStorageError::StorageError(map_oracle_error(e)))?
+            .map_err(|e| ResponseStorageError::from_failure(map_oracle_error(e)))?
             as usize;
         Ok(deleted)
     }
@@ -2106,7 +2121,7 @@ fn create_index_if_missing(
             ),
             &[&index_name],
         )
-        .map_err(map_oracle_error)?;
+        .map_err(oracle_error_text)?;
 
     if count == 0 {
         if let Err(err) = conn.execute(ddl, &[]) {
@@ -2115,10 +2130,10 @@ fn create_index_if_missing(
                 // ORA-01408: such column list already indexed
                 // ORA-00904: invalid identifier (column not yet added by migration)
                 if db_err.code() != 955 && db_err.code() != 1408 && db_err.code() != 904 {
-                    return Err(map_oracle_error(err));
+                    return Err(oracle_error_text(err));
                 }
             } else {
-                return Err(map_oracle_error(err));
+                return Err(oracle_error_text(err));
             }
         }
     }
