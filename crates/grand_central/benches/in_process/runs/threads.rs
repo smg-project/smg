@@ -399,6 +399,7 @@ fn one<const EACH: bool, O: Own>(
     mut own: O,
     turn: &impl Fn(&mut O, u64) -> Option<u32>,
 ) -> Told {
+    smg_grand_central::same_seeds_each_run(caller + 1);
     let seed = |at: u64| mix(caller << 40 | at);
     for at in 0..CALLER_WARM {
         black_box(turn(&mut own, seed(at)));
