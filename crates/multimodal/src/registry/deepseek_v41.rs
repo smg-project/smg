@@ -4,8 +4,7 @@
 //! `models/deepseek_v4_1/common/mm_preprocess.py`: each `<｜deepseek_image｜>`
 //! placeholder expands to a span where every position carries
 //! `image_token_id` (the roles ride in the per-image `types` tensor). The
-//! span is spliced verbatim — vLLM dropped its compressor-alignment pad
-//! (vllm-project/vllm#56554), so no pad token is prepended.
+//! span is spliced verbatim: no compressor-alignment pad token is prepended.
 
 use std::collections::HashMap;
 
@@ -20,10 +19,8 @@ use crate::{
     vision::{DeepseekV41Processor, PreProcessorConfig, VisionPreProcessor},
 };
 
-/// The placeholder text inlined at each image's position; the multimodal
-/// pipeline later expands it into the image span. Public so the renderer can
-/// emit it without re-resolving the spec (mirrors the reference encoding's
-/// hard-coded `IMAGE_PLACEHOLDER`).
+/// Placeholder text inlined at each image's position; the pipeline later expands it into the
+/// image span. Public so the renderer can emit it (mirrors the reference `IMAGE_PLACEHOLDER`).
 pub const DEEPSEEK_V41_IMAGE_PLACEHOLDER: &str = "<｜deepseek_image｜>";
 
 pub(super) struct DeepseekV41VisionSpec;
@@ -53,19 +50,17 @@ impl ModelProcessorSpec for DeepseekV41VisionSpec {
                 .contains("deepseek_v41")
     }
 
-    /// The V4.1 renderer inlines the placeholder at each image part's
-    /// position, so part order is protocol-visible: a string template of the
-    /// family gets the media parts where the request put them. The family's
-    /// own renderer takes the parts and places them itself, whatever this
-    /// says, and its profile wins over any template, so this is read only
-    /// for a model of the family served without it.
+    /// The V4.1 renderer inlines the placeholder at each image part's position, so part order is
+    /// protocol-visible: a string template of the family gets the parts where the request put
+    /// them. The family's own renderer places the parts itself, whatever this says, and its
+    /// profile wins over any template, so this is read only for a model of the family served
+    /// without it.
     fn media_part_order(&self) -> MediaPartOrder {
         MediaPartOrder::Authored
     }
 
-    /// `<｜deepseek_image｜>` (the config's `image_token_id`) is the single
-    /// token the serving engine's prompt updates target, so a worker can
-    /// expand it itself.
+    /// `<｜deepseek_image｜>` (the config's `image_token_id`) is the single token the serving
+    /// engine's prompt updates target, so a worker can expand it itself.
     fn worker_expandable(&self, modality: Modality) -> bool {
         matches!(modality, Modality::Image)
     }
@@ -78,25 +73,13 @@ impl ModelProcessorSpec for DeepseekV41VisionSpec {
         Self::image_token_id(metadata)
     }
 
-    /// The family sets no per-request image count of its own: its serving
-    /// engines read the count as unlimited (the family's processing info
-    /// declares `image: None`), the checkpoint's config bounds an image's
-    /// tokens and pixels, not the number of images, and the context length
-    /// is the practical bound. Images stay declared (an undeclared modality
-    /// is refused as unsupported) without a bound of the spec's, so the
-    /// effective limit is the engine's advertised one, else the deployment's
-    /// `--mm-per-request-image-limit` / `SMG_IMAGE_MAX_COUNT`.
-    ///
-    /// What still bounds such a request, and where it lives. Before any
-    /// fetch: the per-request limit the model's workers advertise for their
-    /// engine, which caps the router's own limit in the gateway's limit
-    /// resolution, and the deployment's `SMG_IMAGE_MAX_COUNT` /
-    /// `SMG_VIDEO_MAX_COUNT` / `SMG_AUDIO_MAX_COUNT` (and
-    /// `--mm-per-request-image-limit` for images), read in the same
-    /// resolution. At or after the fetch: the gateway's cap on media bytes
-    /// in flight (`multimodal_max_inflight_bytes`), the engine's advertised
-    /// encoder budget and the context length. A number of the spec's own
-    /// would be a declared default again, not a bound of the family's.
+    /// No per-request image count of the spec's own: its serving engines read the count as
+    /// unlimited (the family's processing info declares `image: None`), and the checkpoint's
+    /// config bounds an image's tokens and pixels, not the number of images; the context length
+    /// is the practical bound. Images stay declared (an undeclared modality is refused as
+    /// unsupported), so the effective limit is the engine's advertised one, else the deployment's
+    /// `--mm-per-request-image-limit` / `SMG_IMAGE_MAX_COUNT`. A number here would be a declared
+    /// default, not a bound of the family's.
     fn modality_limits(
         &self,
         _metadata: &ModelMetadata,
@@ -125,9 +108,8 @@ impl ModelProcessorSpec for DeepseekV41VisionSpec {
     ) -> RegistryResult<Vec<PromptReplacement>> {
         let image_token_id = Self::image_token_id(metadata)?;
         let placeholder = self.placeholder_token(metadata)?;
-        // Every span position carries image_token_id; the roles live in
-        // `types`. All of them are embed positions (delimiters get the
-        // learned vectors from embed_multimodal, not the embed table).
+        // Every span position carries image_token_id (roles live in `types`) and is an embed
+        // position: delimiters get learned vectors from embed_multimodal, not the embed table.
         Ok(PromptReplacement::repeated_per_item(
             Modality::Image,
             &placeholder,
@@ -288,11 +270,8 @@ mod tests {
         }
     }
 
-    /// The family bounds its images by context, not by count: the spec
-    /// declares the modality without a limit of its own (the 128 it carried
-    /// was a declared default, never a count of the family's), so a
-    /// deployment knob or the engine's advertised limit is the only
-    /// router-side bound.
+    /// The spec declares images without a limit of its own: only a deployment knob or the
+    /// engine's advertised limit bounds the count router-side.
     #[test]
     fn deepseek_v41_declares_images_without_a_count_of_its_own() {
         let tokenizer = TestTokenizer::new(&[]);

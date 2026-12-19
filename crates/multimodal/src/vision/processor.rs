@@ -37,10 +37,8 @@ fn dim_for_ndim(
 }
 
 impl PreprocessedEncoderInputs {
-    /// Get the height of processed images.
-    ///
-    /// For 4D tensors `[B, C, H, W]`, returns `shape[2]`.
-    /// For 5D tensors `[B, N, C, H, W]` (Phi3-Vision), returns `shape[3]`.
+    /// Height of processed images: `shape[2]` for 4D `[B, C, H, W]`, `shape[3]` for 5D
+    /// `[B, N, C, H, W]` (Phi3-Vision).
     ///
     /// # Errors
     /// Returns `TransformError::InvalidShape` if encoder_input is not 4D or 5D.
@@ -48,10 +46,8 @@ impl PreprocessedEncoderInputs {
         dim_for_ndim(self.encoder_input.ndim(), 2, 3, self.encoder_input.shape())
     }
 
-    /// Get the width of processed images.
-    ///
-    /// For 4D tensors `[B, C, H, W]`, returns `shape[3]`.
-    /// For 5D tensors `[B, N, C, H, W]` (Phi3-Vision), returns `shape[4]`.
+    /// Width of processed images: `shape[3]` for 4D `[B, C, H, W]`, `shape[4]` for 5D
+    /// `[B, N, C, H, W]` (Phi3-Vision).
     ///
     /// # Errors
     /// Returns `TransformError::InvalidShape` if encoder_input is not 4D or 5D.
@@ -60,31 +56,26 @@ impl PreprocessedEncoderInputs {
     }
 }
 
-/// Request-scoped inputs to one image preprocessing call, beside the
-/// configuration the processor resolved at construction.
+/// Request-scoped inputs to one image preprocessing call, beside the processor's configuration.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VisionPreprocessingContext {
-    /// Context tokens left for the call's images: the engine's context length
-    /// less the prompt's text tokens. A processor that sizes images by it keeps
-    /// back its own reserve and shares the rest among the call's images, so a
-    /// caller that sets it preprocesses a request's images in one call.
-    /// `None` sizes each image as if it were alone.
+    /// Context tokens left for the call's images (the engine's context length less the prompt's
+    /// text tokens). A processor that sizes images by it keeps back its own reserve and shares
+    /// the rest among them, so a caller that sets it preprocesses a request's images in one
+    /// call. `None` sizes each image as if alone.
     pub token_budget: Option<usize>,
 }
 
 /// What a video preprocessor reads about one clip besides its frames.
 ///
-/// Both are set per request (by the media connector's sampling and the
-/// caller's `max_long_side_pixel`), not by the checkpoint, so they are
-/// arguments of each call rather than part of the configuration a processor
-/// resolves at construction.
+/// Both are set per request (by the media connector's sampling and the caller's
+/// `max_long_side_pixel`), not by the checkpoint, so they are arguments of each call.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VideoClipOptions {
-    /// The rate the clip's frames were sampled at, in frames per second, as
-    /// the double the request or the checkpoint named it.
+    /// Frames per second the clip was sampled at, as the double the request or checkpoint named.
     pub sample_fps: f64,
-    /// The long-side cap the caller asked for, when it named one; the frames
-    /// are already scaled except on native SGLang MiniMax, which applies Pillow here.
+    /// The long-side cap the caller named, if any; frames are already scaled except on native
+    /// SGLang MiniMax, which applies Pillow here.
     pub max_long_side_pixel: Option<u32>,
 }
 
@@ -166,14 +157,12 @@ pub(super) fn reserve_video_buffer(buffer: VideoBuffer) -> Result<(), TransformE
     Ok(())
 }
 
-/// Trait for model-specific vision preprocessors.
+/// Model-specific vision preprocessor (LLaVA, Qwen-VL, Phi3-Vision, ...).
 ///
-/// Each vision model (LLaVA, Qwen-VL, Phi3-Vision, etc.) implements this trait
-/// to provide the correct preprocessing pipeline. An instance is built by its
-/// model's spec ([`ModelProcessorSpec::vision_processor`](crate::ModelProcessorSpec::vision_processor))
-/// for one modality's preprocessor config and retains the parameters it
-/// resolved from it; request methods receive only the media and what is set
-/// per request.
+/// An instance is built by its model's spec
+/// ([`ModelProcessorSpec::vision_processor`](crate::ModelProcessorSpec::vision_processor))
+/// for one modality's preprocessor config and retains the parameters it resolved from it;
+/// request methods receive only the media and what is set per request.
 pub trait VisionPreProcessor: Send + Sync {
     /// Whether preprocessing individual images and concatenating their outputs
     /// is equivalent to preprocessing the whole batch, including metadata.
@@ -198,12 +187,11 @@ pub trait VisionPreProcessor: Send + Sync {
         false
     }
 
-    /// Whether this processor takes an image that carries an alpha channel as
-    /// decoded and composites or drops the channel itself, because its
-    /// reference is handed the image as stored by the serving engines'
-    /// loaders. A frame for such a processor is decoded under
-    /// [`TransparencyPolicy::KeepAlpha`](crate::TransparencyPolicy::KeepAlpha)
-    /// whatever the destination engine's own rule.
+    /// Whether this processor takes an alpha-carrying image as decoded and composites or drops
+    /// the channel itself, because its reference is handed the image as the serving engines'
+    /// loaders store it. Such a frame is decoded under
+    /// [`TransparencyPolicy::KeepAlpha`](crate::TransparencyPolicy::KeepAlpha) whatever the
+    /// destination engine's own rule.
     fn keeps_alpha(&self) -> bool {
         false
     }
@@ -214,28 +202,18 @@ pub trait VisionPreProcessor: Send + Sync {
     /// Default normalization std for this model family.
     fn default_std(&self) -> [f64; 3];
 
-    /// Preprocess a batch of images.
+    /// Preprocess a batch of images, borrowed one by one so a caller holding decoded images
+    /// behind shared handles passes references instead of copying them into one contiguous batch.
+    /// No implementation owns, consumes or mutates an input.
     ///
-    /// The batch is borrowed image by image, as
-    /// [`preprocess_video_rgb`](Self::preprocess_video_rgb) borrows a clip's
-    /// frames: a caller holding its decoded images behind shared handles
-    /// (the gateway's `ImageFrame` cells) passes their references instead of
-    /// copying every image into one contiguous batch. No implementation owns,
-    /// consumes or mutates an input, so the borrowed form costs them nothing.
-    ///
-    /// # Arguments
-    /// * `images` - Input images to preprocess
-    ///
-    /// # Returns
-    /// Preprocessed encoder inputs ready for the model, or an error.
+    /// Returns preprocessed encoder inputs ready for the model, or an error.
     fn preprocess(
         &self,
         images: &[&DynamicImage],
     ) -> Result<PreprocessedEncoderInputs, TransformError>;
 
-    /// [`preprocess`](Self::preprocess) under a request's context. A processor
-    /// whose output does not depend on the request keeps this default, which
-    /// ignores the context.
+    /// [`preprocess`](Self::preprocess) under a request's context. The default ignores the
+    /// context, for a processor whose output does not depend on the request.
     fn preprocess_with_context(
         &self,
         images: &[&DynamicImage],
@@ -244,13 +222,11 @@ pub trait VisionPreProcessor: Send + Sync {
         self.preprocess(images)
     }
 
-    /// Preprocess a batch of images straight into `dtype`, the wire's dtype,
-    /// when the processor can lay the patches out and normalize them in one
-    /// pass (an [`EncoderInput::Wire`](crate::encoder_inputs::EncoderInput::Wire)
-    /// result); `None` when it cannot, which leaves the caller
-    /// [`preprocess`](Self::preprocess) and the per-destination write. The
-    /// bytes a `Wire` carries are the bytes `preprocess` followed by a write
-    /// in `dtype` would produce.
+    /// Preprocess a batch straight into `dtype`, the wire's dtype, when the processor can lay out
+    /// the patches and normalize them in one pass (an
+    /// [`EncoderInput::Wire`](crate::encoder_inputs::EncoderInput::Wire) result). `None` leaves
+    /// the caller [`preprocess`](Self::preprocess) and the per-destination write. A `Wire`'s bytes
+    /// are the bytes `preprocess` followed by a write in `dtype` would produce.
     fn preprocess_wire(
         &self,
         _images: &[&DynamicImage],
@@ -261,9 +237,8 @@ pub trait VisionPreProcessor: Send + Sync {
 
     /// Preprocess one decoded video clip represented as sampled frames.
     ///
-    /// Implementations that support video should emit the same primary
-    /// `encoder_input` tensor shape used by the image path, plus video-specific
-    /// model metadata such as `video_grid_thw`.
+    /// Implementations that support video should emit the image path's primary `encoder_input`
+    /// tensor shape, plus video-specific model metadata such as `video_grid_thw`.
     fn preprocess_video(
         &self,
         _frames: &[DynamicImage],
@@ -275,11 +250,9 @@ pub trait VisionPreProcessor: Send + Sync {
         )))
     }
 
-    /// Preprocess one decoded video clip represented as borrowed RGB frame
-    /// buffers. Implementations can override this to avoid materializing
-    /// `DynamicImage` objects after media decode. The default refuses the
-    /// clip in the words of the default
-    /// [`preprocess_video`](Self::preprocess_video).
+    /// Preprocess one decoded clip given as borrowed RGB frame buffers; an override can avoid
+    /// materializing `DynamicImage` objects after media decode. The default refuses the clip in
+    /// the words of the default [`preprocess_video`](Self::preprocess_video).
     fn preprocess_video_rgb(
         &self,
         _frames: &[RgbFrameRef<'_>],
@@ -291,10 +264,9 @@ pub trait VisionPreProcessor: Send + Sync {
         )))
     }
 
-    /// [`preprocess_video_rgb`](Self::preprocess_video_rgb) for a clip whose
-    /// decoder reported how its frames were sampled from the source, for a
-    /// processor whose outputs carry the frames' source indices or times. The
-    /// default ignores `sampling`.
+    /// [`preprocess_video_rgb`](Self::preprocess_video_rgb) for a clip whose decoder reported how
+    /// its frames were sampled from the source, for a processor whose outputs carry the frames'
+    /// source indices or times. The default ignores `sampling`.
     fn preprocess_video_rgb_sampled(
         &self,
         frames: &[RgbFrameRef<'_>],
@@ -304,17 +276,10 @@ pub trait VisionPreProcessor: Send + Sync {
         self.preprocess_video_rgb(frames, clip)
     }
 
-    /// Calculate the number of vision tokens for a given image size.
-    ///
-    /// This is used to determine how many placeholder tokens to insert
-    /// in the text input before the image has been fully processed. A size
-    /// its resize rule refuses is the error the preprocessing reports for it,
-    /// never a count of zero or one taken from other settings; the arithmetic
-    /// itself cannot fail.
-    ///
-    /// # Arguments
-    /// * `width` - Image width after preprocessing
-    /// * `height` - Image height after preprocessing
+    /// Number of vision tokens for an image of `width` x `height` after preprocessing, used to
+    /// size the text input's placeholders before the image has been fully processed. A size
+    /// its resize rule refuses is the error the preprocessing reports for it, never a count of
+    /// zero or one taken from other settings; the arithmetic itself cannot fail.
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError>;
 
     /// Estimate the number of image tensor elements from the decoded dimensions.
@@ -324,12 +289,11 @@ pub trait VisionPreProcessor: Send + Sync {
         None
     }
 
-    /// Get the model family name for identification.
+    /// The model family name.
     fn model_name(&self) -> &'static str;
 
-    /// Get the expected image size after preprocessing.
-    ///
-    /// Some models have fixed sizes, others are dynamic.
+    /// The expected image size after preprocessing: some models have fixed sizes, others are
+    /// dynamic. The default is `None`.
     fn get_processed_size(&self) -> Option<(u32, u32)> {
         None
     }
