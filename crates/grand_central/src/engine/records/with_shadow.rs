@@ -141,9 +141,7 @@ fn decide_as<const APART: bool, const FOUND: bool>(
     // The closure takes its captures by value, as [`super::decide`]'s does:
     // a borrow of one would be the address of this body's own copy of it.
     with_buffers(move |buffers: &mut Buffers| {
-        if live.unread {
-            buffers.scratch.unread(true);
-        }
+        buffers.ready::<false>(live);
         if !APART
             && !FOUND
             && pool.len() >= DRAW_FROM
@@ -170,13 +168,7 @@ fn decide_as<const APART: bool, const FOUND: bool>(
                 );
             }
         }
-        let Buffers {
-            whole,
-            stands,
-            scratch,
-            ..
-        } = buffers;
-        let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
+        let (rows, pool_facts, scratch) = buffers.write_whole(pool, workers, live);
         if engine.turns_a_set() {
             pool.say_whole(rows, scratch);
         }

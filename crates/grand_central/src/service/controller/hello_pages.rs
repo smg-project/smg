@@ -5,12 +5,15 @@
 //!
 //! A gateway sends pages where its `Hello` counts a lease or a pin and the session speaks protocol
 //! 3 ([`Pages::counted`]). The session reads them until one says `last`, each whole ahead of any
-//! write ([`Pages::page`]): one that reads wrong ends the session by its field's path, and nothing
-//! is restored. Then [`release_unlisted`] releases, by its rules, dispatched sides the pages omit
-//! ([`release_held`] where the `Hello` states it holds nothing), [`Pages::follow_keys`] reads a
-//! worker this replica does not list by its key, [`restore`] lays the leases
-//! ([`MemoryStore::remember`] holds how a lease returns) and [`restore_pins`] hands the pins to
-//! [`SessionTable::restored`]. The `Welcome` counts what stands behind the restore.
+//! write ([`Pages::page`]): a page that reads wrong ends the session by its field's path, and
+//! nothing is restored. Then:
+//! - [`release_unlisted`] releases, by its rules, dispatched sides the pages omit
+//!   ([`release_held`] where the `Hello` states it holds nothing);
+//! - [`Pages::follow_keys`] reads a worker this replica does not list by its key;
+//! - [`restore`] lays the leases ([`MemoryStore::remember`] holds how a lease returns);
+//! - [`restore_pins`] hands the pins to [`SessionTable::restored`].
+//!
+//! The `Welcome` counts what stands behind the restore.
 //!
 //! A restored record is made of what the wire carries:
 //! - its pick is the one target the page names, at index 0; each side of a pair is made of its own
@@ -52,34 +55,32 @@ use crate::{
     },
 };
 
-/// The leases a `Hello` counts at most, and the pins: twice what a gateway's decide streams hold
-/// unanswered at once. No store bounds leases, so the session does: 6.5 MiB of them, 2 MiB of pins.
+/// The most leases, and pins, a `Hello` counts: twice what a gateway's decide streams hold
+/// unanswered at once. No store bounds leases, so the session does (leases 6.5 MiB, pins 2 MiB).
 pub(crate) const LEASES_MAX: u32 = 2 * decide::MAX_STREAMS * decide::WINDOW;
 
 // A link lists its leases up to the bound the two sides hold alike.
 const _: () = assert!(LEASES_MAX == HELLO_LEASES);
 
-/// The leases one step of a restore lays ([`Pages::steps`]) and the pins one step hands the session
-/// table ([`Pages::pin_steps`]): the session lets its thread go between two steps.
+/// Rows per step: leases laid ([`Pages::steps`]) or pins handed to the session table
+/// ([`Pages::pin_steps`]). The session lets its thread go between two steps.
 const STEP: usize = 512;
 
-/// One pin a page states that this build restores: a key that is not 0
-/// on a worker that is not 0, at a rank a worker's row can state.
-/// `model` is not read: a session's value holds its model already.
+/// One pin a page states that this build restores: a key and a worker that are not 0, at a rank a
+/// worker's row can state. `model` is not read: a session's value holds its model already.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Pinned {
     key: u64,
     worker: WorkerId,
-    /// The fingerprint of the worker's registration key, as the page
-    /// states it: 0 for none.
+    /// The fingerprint of the worker's registration key, as the page states it: 0 for none.
     worker_key: u64,
     idle_ms: u32,
     rank: u16,
 }
 
 impl Pinned {
-    /// The pin `said`, and `None` for one that names no key, no worker or
-    /// a rank past sixteen bits: it is read and not restored, and ends no session.
+    /// The pin `said`; `None` for one that names no key, no worker or a rank past sixteen bits:
+    /// it is read and not restored, and ends no session.
     fn of(said: &proto::Pin) -> Option<Self> {
         let rank = u16::try_from(said.dp_rank).ok()?;
         (said.key != 0 && said.worker_id != 0).then_some(Self {
@@ -98,21 +99,19 @@ impl Pinned {
 pub(crate) struct Asserted {
     /// The side as the wire carries it, booking the worker the page names.
     lease: Lease,
-    /// The fingerprint of that worker's registration key, as the page
-    /// states it: 0 for none.
+    /// The fingerprint of that worker's registration key, as the page states it: 0 for none.
     worker_key: u64,
     request: u64,
     /// The term the lease's id was minted under.
     term: u64,
     rank: u16,
     dispatched: bool,
-    /// A pair's decode side that stands chosen: its page says so, and
-    /// states no dispatch of it.
+    /// A pair's decode side that stands chosen: its page says so and states no dispatch of it.
     chosen: bool,
 }
 
-/// Where a side stands among the listed sides of one id: a single's lease
-/// or a pair's prefill, then the pair's decode.
+/// Where a side stands among the listed sides of one id: a single's lease or a pair's prefill,
+/// then the pair's decode.
 const fn place(side: Side) -> u8 {
     match side {
         Side::Single => 0,
@@ -124,24 +123,22 @@ const fn place(side: Side) -> u8 {
 /// What a gateway's pages say, kept until the last of them.
 #[derive(Debug)]
 pub(crate) struct Pages {
-    /// The leases and the pins the `Hello` counts: no page lists past
-    /// either.
+    /// The leases and the pins the `Hello` counts: no page lists past either.
     counted: (u32, u32),
     /// The leases and the pins the pages listed so far.
     listed: (u32, u32),
-    /// The listed sides this build restores; once the last page is read, by their ids (a pair's
-    /// prefill ahead of its decode), one of each side of a lease.
+    /// The listed sides this build restores; once the last page is read, by id (a pair's prefill
+    /// ahead of its decode), one of each side of a lease.
     sides: Vec<Asserted>,
-    /// The listed pins this build restores, one a key once the last page
-    /// is read: the one that idled the shortest time.
+    /// The listed pins this build restores; once the last page is read, one a key: the one that
+    /// idled the shortest time.
     pins: Vec<Pinned>,
     last: bool,
 }
 
 impl Pages {
-    /// The pages `hello` announces on a session of `protocol`. `None`
-    /// where the session takes none: one of an older protocol, and one
-    /// whose `Hello` counts neither a lease nor a pin.
+    /// The pages `hello` announces on a session of `protocol`. `None` where the session takes
+    /// none: one of an older protocol, or one whose `Hello` counts neither a lease nor a pin.
     ///
     /// # Errors
     ///
@@ -181,18 +178,16 @@ impl Pages {
         self.listed.1
     }
 
-    /// Reads one page whole. The page's vetoes are not read: a gateway's
-    /// vetoes ride its `Hello`. The last page joins the sides listed under
-    /// one id ([`joined`]).
+    /// Reads one page whole. The page's vetoes are not read: a gateway's vetoes ride its `Hello`.
+    /// The last page joins the sides listed under one id ([`joined`]).
     ///
     /// # Errors
     ///
-    /// The page lists past the `Hello`'s counts, lists nothing and is not
-    /// the last, or holds an assertion that reads wrong: nothing of it is
-    /// kept. So too where the sides the pages list under one id are no
-    /// lease's: the last page says so. Each such status is
-    /// `INVALID_ARGUMENT` in words that begin with the page's name
-    /// ([`PAGE_NAMED`]): a link tells a refusal of its pages by them.
+    /// The page lists past the `Hello`'s counts, lists nothing and is not the last, or holds an
+    /// assertion that reads wrong: nothing of it is kept. So too where the sides the pages list
+    /// under one id are no lease's: the last page says so. Each such status is `INVALID_ARGUMENT`
+    /// in words that begin with the page's name ([`PAGE_NAMED`]): a link tells a refusal of its
+    /// pages by them.
     pub(crate) fn page(&mut self, page: &proto::HelloPage) -> Result<(), Status> {
         let more = |held: u32, listed: usize| {
             held.saturating_add(u32::try_from(listed).unwrap_or(u32::MAX))
@@ -246,8 +241,7 @@ impl Pages {
         })
     }
 
-    /// Whether the pages list `side` of the lease `id`, and with no side
-    /// whether they list the lease at all.
+    /// Whether the pages list `side` of the lease `id`; with no side, the lease at all.
     fn lists(&self, id: LeaseId, side: Option<Side>) -> bool {
         let from = self
             .sides
@@ -257,14 +251,13 @@ impl Pages {
         listed.any(|listed| side.is_none_or(|side| listed.lease.side == side))
     }
 
-    /// Whether a page lists a side of a pair this build restores: its
-    /// gateway's build lists pairs.
+    /// Whether a page lists a side of a pair this build restores: its gateway's build lists pairs.
     fn lists_pairs(&self) -> bool {
         let pair = |listed: &Asserted| listed.lease.side != Side::Single;
         self.sides.iter().any(pair)
     }
 
-    /// The listed pins this build restores, a step of them at a time.
+    /// The listed pins this build restores, a step at a time.
     pub(crate) fn pin_steps(&self) -> impl Iterator<Item = &[Pinned]> {
         self.pins.chunks(STEP)
     }
@@ -273,13 +266,13 @@ impl Pages {
     /// key names, ahead of the restore: the id its page names becomes that member's. The member is
     /// the one whose registration key has the stated fingerprint, where one member's key has it and
     /// no second ([`MemoryStore::keyed`]). A side or a pin keeps its id where `store` lists it,
-    /// where its page states no key, and where its key names no member or two. A controller that
-    /// numbered its workers anew, or where a worker was registered again, lists the worker under
-    /// another id. A pin follows its key whatever the member's registration states now.
+    /// where its page states no key, and where its key names no member or two. (A controller that
+    /// numbered its workers anew, or a worker registered again, lists it under another id.) A pin
+    /// follows its key whatever the member's registration states now.
     ///
     /// A step of [`STEP`] rows a call, the sides and then the pins, from where `read` stands: the
-    /// answer is whether the step was whole, and the session lets its thread go between two calls.
-    /// The keys are walked once a hello, and only where a stated key is read.
+    /// answer is whether the step was whole. The keys are walked once a hello, and only where a
+    /// stated key is read.
     pub(crate) fn follow_keys(&mut self, store: &MemoryStore, read: &mut KeysRead) -> bool {
         let sides = self.sides.iter_mut();
         let sides = sides.map(|side| (&mut side.lease.booked, side.worker_key));
@@ -300,17 +293,15 @@ impl Pages {
     }
 }
 
-/// Where a hello's key pass stands between two steps
-/// ([`Pages::follow_keys`]): the rows it read, and the member under each
-/// key's fingerprint from the first stated key it read on.
+/// Where a hello's key pass stands between two steps ([`Pages::follow_keys`]): the rows read, and
+/// the member under each key's fingerprint, built at the first stated key read.
 #[derive(Debug, Default)]
 pub(crate) struct KeysRead {
     rows: usize,
     members: Option<FxHashMap<u64, Option<WorkerId>>>,
 }
 
-/// The member under the fingerprint of each key of `keyed`, and none under
-/// a fingerprint that the keys of two members share.
+/// The member under the fingerprint of each key of `keyed`; none under a shared fingerprint.
 fn by_key(keyed: Vec<(WorkerId, u64)>) -> FxHashMap<u64, Option<WorkerId>> {
     let mut members = FxHashMap::default();
     for (member, key) in keyed {
@@ -424,14 +415,12 @@ fn joined(sides: &[Asserted]) -> Result<(), Status> {
     Ok(())
 }
 
-/// What a restore dates a record by: the generation in force at it, and
-/// its instant on the decision clock.
+/// What a restore dates a record by: the generation in force at it, and its decision-clock instant.
 type Dated = (u64, u64);
 
 impl Asserted {
-    /// The record the store remembers of the lease for `gateway`, a
-    /// single's or a pair's prefill side: issued at `now`, which is
-    /// `issued_micros` on the decision clock, under `generation`, on the
+    /// The record the store remembers of the lease for `gateway`, a single's or a pair's prefill
+    /// side: issued at `now` (`issued_micros` on the decision clock), under `generation`, on the
     /// one target the page names.
     fn record(
         &self,
@@ -464,10 +453,9 @@ impl Asserted {
         }
     }
 
-    /// The record of a pair whose prefill ended at its gateway, made of
-    /// this decode side's assertion: the lease's id, kind, term and
-    /// request, dated as [`Self::record`] dates one. It names no prefill
-    /// worker and no session of that side, and stands completed: it books
+    /// The record of a pair whose prefill ended at its gateway, made of this decode side's
+    /// assertion: the lease's id, kind, term and request, dated as [`Self::record`] dates one. It
+    /// names no prefill worker and no session of that side, and stands completed: it books
     /// nothing, and no word of the lease is told under it.
     fn ended_prefill(&self, gateway: GatewayId, dated: Dated, now: Instant) -> LeaseRecord {
         let record = self.record(gateway, dated, now);
@@ -486,10 +474,9 @@ impl Asserted {
         }
     }
 
-    /// The decode side the store remembers of a pair's lease: on the one
-    /// decode the page names, chosen where the page says so and waiting
-    /// for its dispatch otherwise. It states no session verdict, as the
-    /// record does not.
+    /// The decode side the store remembers of a pair's lease: on the one decode the page names,
+    /// chosen where the page says so and waiting for its dispatch otherwise. It states no session
+    /// verdict, as the record does not.
     fn decode(&self) -> DecodeSide {
         let mut targets = Targets::new();
         targets.push(Target {
@@ -586,12 +573,11 @@ pub(crate) fn release_unlisted(
     }
 }
 
-/// Whether `hello`, on a session of `protocol`, states that its gateway
-/// holds nothing: it says that it states all the gateway holds
-/// (`Hello.resume`), and counts neither a lease nor a pin. A gateway says
-/// that word only where no request of it waits on a ticket either, and a
-/// `Hello` counts no ticket. A session of an older protocol counts none
-/// of either, so its `Hello` states no such thing, whatever word it says.
+/// Whether `hello`, on a session of `protocol`, states that its gateway holds nothing: it says it
+/// states all the gateway holds (`Hello.resume`), and counts neither a lease nor a pin. A gateway
+/// says that only where no request of it waits on a ticket either, and a `Hello` counts no ticket.
+/// A session of an older protocol counts none of either, so its `Hello` states no such thing,
+/// whatever it says.
 pub(crate) const fn holds_nothing(hello: &proto::Hello, protocol: u32) -> bool {
     protocol >= PAGED_FROM && hello.resume && hello.lease_count == 0 && hello.pin_count == 0
 }
@@ -671,10 +657,9 @@ pub(crate) fn restore(
     restored
 }
 
-/// The idle time and the sweep interval a restored pin ends by under
-/// `engine`'s document: those of the sessions rule whose idle time is the
-/// shortest, and no idle time where no rule states one. `None` where no
-/// binding has a sessions rule. A key's own rule is not known until a
+/// The idle time and the sweep interval a restored pin ends by under `engine`'s document: those
+/// of the sessions rule whose idle time is the shortest, and no idle time where no rule states
+/// one. `None` where no binding has a sessions rule. A key's own rule is not known until a
 /// decision reads it, so a key of a longer rule can be forgotten early.
 fn pins_end(engine: &Engine) -> Option<(Option<u64>, u64)> {
     let bindings = (0..).map_while(|at| engine.binding_at(at));

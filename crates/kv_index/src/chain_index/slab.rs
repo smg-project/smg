@@ -51,10 +51,15 @@ pub(super) struct Run {
     pub(super) partials: AtomicU32,
     pub(super) forwards: AtomicU32,
     /// Lock-free child inserts in progress on this run; a writer that replaces the child table
-    /// or hands it to a suffix waits for this to drain inside its version step.
-    pub(super) inflight: AtomicU32,
+    /// or hands it to a suffix waits for this to drain inside its version step. Sixteen bits:
+    /// a worker has one writer, so no more inserts are in progress than the index has workers,
+    /// and beside the two bytes of `meta` the header is 48 bytes with no padding.
+    pub(super) inflight: AtomicU16,
     pub(super) meta: Mutex<RunMeta>,
 }
+
+/// The ceiling of workers fits the count of inserts in progress on one run.
+const _: () = assert!(MAX_WORDS * 64 <= u16::MAX as usize);
 
 impl Run {
     pub(super) fn blank() -> Self {
@@ -69,7 +74,7 @@ impl Run {
             children: AtomicU32::new(NONE),
             partials: AtomicU32::new(NONE),
             forwards: AtomicU32::new(NONE),
-            inflight: AtomicU32::new(0),
+            inflight: AtomicU16::new(0),
             meta: Mutex::new(RunMeta::default()),
         }
     }
