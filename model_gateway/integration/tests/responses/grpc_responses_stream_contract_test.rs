@@ -1859,3 +1859,215 @@ async fn continuing_an_iterated_mcp_to_client_handoff_keeps_generations_separate
         }
     }
 }
+
+/// When a Responses MCP tool loop resolves a model on turn 1 and that canonical
+/// model is later removed and re-pointed as an alias of another model during
+/// the tool call, turn 2 must fail explicitly instead of following the alias
+/// index and sending turn 1's tokenizer IDs to the replacement model.
+#[tokio::test]
+async fn mcp_tool_loop_fails_explicitly_when_canonical_model_is_repointed() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Mutex,
+    };
+
+    use smg_grpc_client::tokenspeed_scheduler::tokenspeed_proto as ts;
+    use smg_test_harness::{
+        engine_answers::{TokenSpeedAnswers, TokenSpeedGenerateStream},
+        grpc_harness::{
+            grpc_router, grpc_router_config, grpc_test_context_with_tokenizer, grpc_worker,
+        },
+        mock_mcp_server::MockMCPServer,
+        scripted_tokenizer::ScriptedTokenizer,
+    };
+    use smg_worker::identity::basic::Worker;
+    use tonic::{transport::Server, Request, Response, Status};
+
+    struct SwapOnFirstGenerate {
+        inner: scripted_worker::ScriptedWorker,
+        swapped: AtomicBool,
+        swap: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    #[tonic::async_trait]
+    impl TokenSpeedAnswers for SwapOnFirstGenerate {
+        async fn generate(
+            &self,
+            request: Request<ts::GenerateRequest>,
+        ) -> Result<Response<TokenSpeedGenerateStream>, Status> {
+            if !self.swapped.swap(true, Ordering::SeqCst) {
+                if let Some(swap) = self.swap.lock().unwrap().take() {
+                    swap();
+                }
+            }
+            self.inner.generate(request).await
+        }
+    }
+
+    const PROD: &str = "mcp-repoint-prod";
+    const BACKUP: &str = "mcp-repoint-backup";
+    const TOOL_CALL: &str =
+        r#"<tool_call>{"name":"brave_web_search","arguments":{"query":"rust"}}</tool_call>"#;
+
+    for stream in [false, true] {
+        let mut mcp = MockMCPServer::start().await.unwrap();
+        let prod_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let prod_port = prod_listener.local_addr().unwrap().port();
+        let backup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup_port = backup_listener.local_addr().unwrap().port();
+
+        let backup_requests = Arc::new(Mutex::new(Vec::new()));
+        let backup_worker_srv = scripted_worker::ScriptedWorker {
+            output_tokens: 2,
+            finish_reasons: vec!["stop"],
+            generation: AtomicUsize::new(0),
+            requests: Arc::clone(&backup_requests),
+        };
+        #[expect(clippy::disallowed_methods, reason = "test server aborted on drop")]
+        let backup_task = tokio::spawn(backup_worker_srv.serve(backup_listener)).abort_handle();
+
+        let mut config = grpc_router_config()
+            .regular_mode(vec![])
+            .random_policy()
+            .build_unchecked();
+        config.tool_call_parser = Some("qwen3".into());
+        let tokenizer = ScriptedTokenizer::from_chunks(vec![TOOL_CALL.to_string()])
+            .with_final_answer(1, "Done.");
+        let context = grpc_test_context_with_tokenizer(config, PROD, Arc::new(tokenizer)).await;
+        let backup_tokenizer = ScriptedTokenizer::from_chunks(vec!["backup".to_string()]);
+        context
+            .tokenizer_registry
+            .load(BACKUP, BACKUP, "mock", || async move {
+                Ok(Arc::new(backup_tokenizer) as Arc<dyn Tokenizer>)
+            })
+            .await
+            .unwrap();
+
+        let prod_worker: Arc<dyn Worker> = Arc::new(
+            grpc_worker(
+                prod_port,
+                WorkerType::Regular,
+                RuntimeType::TokenSpeed,
+                ModelCard::new(PROD),
+            )
+            .build(),
+        );
+        let backup_worker: Arc<dyn Worker> = Arc::new(
+            grpc_worker(
+                backup_port,
+                WorkerType::Regular,
+                RuntimeType::TokenSpeed,
+                ModelCard::new(BACKUP).with_alias(PROD),
+            )
+            .build(),
+        );
+        let prod_url = prod_worker.url().to_string();
+        let registry = Arc::clone(&context.worker_registry);
+        let backup_for_swap = Arc::clone(&backup_worker);
+
+        let prod_srv = SwapOnFirstGenerate {
+            inner: scripted_worker::ScriptedWorker {
+                output_tokens: 1,
+                finish_reasons: vec!["stop"],
+                generation: AtomicUsize::new(0),
+                requests: Arc::new(Mutex::new(Vec::new())),
+            },
+            swapped: AtomicBool::new(false),
+            swap: Mutex::new(Some(Box::new(move || {
+                let _ = registry.remove_by_url(&prod_url);
+                registry.register(backup_for_swap).unwrap();
+            }))),
+        };
+        #[expect(clippy::disallowed_methods, reason = "test server aborted on drop")]
+        let prod_task = tokio::spawn(async move {
+            Server::builder()
+                .add_service(prod_srv.into_server())
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
+                    prod_listener,
+                ))
+                .await
+                .unwrap();
+        })
+        .abort_handle();
+
+        let router = grpc_router(&context, vec![prod_worker]).await;
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let body: ResponsesRequest = serde_json::from_value(json!({
+            "model": PROD,
+            "input": "Hello",
+            "stream": stream,
+            "store": true,
+            "tools": [{
+                "type": "mcp",
+                "server_label": "test-tools",
+                "server_url": mcp.url(),
+                "require_approval": "never"
+            }]
+        }))
+        .unwrap();
+
+        let response = router.route_responses(None, &tenant, body, PROD).await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+
+        prod_task.abort();
+        backup_task.abort();
+        mcp.stop().await;
+
+        assert_eq!(
+            mcp.call_count(),
+            1,
+            "turn 1 must execute the MCP tool call before turn 2 sees the swap (stream={stream}, body={text})"
+        );
+        assert_eq!(
+            backup_requests.lock().unwrap().len(),
+            0,
+            "backup worker must never receive prod's token IDs (stream={stream}, status={status}, body={text})"
+        );
+        if stream {
+            assert!(
+                !text.contains("tool_loop_error"),
+                "stream must emit response.failed instead of a bare tool_loop_error: {text}"
+            );
+            let events: Vec<Value> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|data| {
+                    serde_json::from_str(data).expect("every Responses SSE payload must be JSON")
+                })
+                .collect();
+            let failed_events: Vec<&Value> = events
+                .iter()
+                .filter(|event| event["type"] == "response.failed")
+                .collect();
+            assert_eq!(
+                failed_events.len(),
+                1,
+                "stream must emit exactly one response.failed terminal event: {text}"
+            );
+            assert_eq!(events.last().unwrap()["type"], "response.failed");
+            let wire = &failed_events[0]["response"];
+            assert_eq!(wire["status"], "failed", "{wire}");
+            assert_eq!(wire["error"]["code"], "model_not_found", "{wire}");
+            let stored = context
+                .response_storage
+                .get_response(&smg_data_connector::ResponseId::from(
+                    wire["id"].as_str().unwrap(),
+                ))
+                .await
+                .unwrap()
+                .expect("failed streamed response must be persisted when store=true");
+            assert_eq!(stored.raw_response["status"], "failed");
+            assert_eq!(stored.raw_response["error"]["code"], "model_not_found");
+        } else {
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "sync loop must fail with 404 when canonical model disappears: {text}"
+            );
+            let parsed: Value = serde_json::from_str(&text).expect("json error response");
+            assert_eq!(parsed["error"]["code"], "model_not_found", "{parsed}");
+        }
+    }
+}

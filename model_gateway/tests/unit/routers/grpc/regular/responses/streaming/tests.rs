@@ -2028,9 +2028,9 @@ async fn later_turn_reported_refusal_logs_at_debug_not_warn() {
 
     assert_eq!(status, http::StatusCode::OK, "{body}");
     assert!(
-        body.contains("tool_loop_error")
-            && body.contains("Pipeline execution failed with status 503 Service Unavailable"),
-        "expected terminal SSE error for refused second turn, got: {body}"
+        body.contains("event: response.failed")
+            && body.contains("\"code\":\"no_available_workers\""),
+        "expected terminal response.failed event for refused second turn, got: {body}"
     );
     let loop_warns: Vec<_> = lines
         .lines()
@@ -2053,7 +2053,8 @@ async fn later_turn_reported_refusal_logs_at_debug_not_warn() {
     .await;
     assert_eq!(status, http::StatusCode::OK);
     assert!(
-        body.contains("Pipeline execution failed with status 503 Service Unavailable"),
+        body.contains("event: response.failed")
+            && body.contains("\"code\":\"no_available_workers\""),
         "{body}"
     );
     all_lines.assert(|captured| {
@@ -2093,9 +2094,9 @@ async fn later_turn_unreported_error_keeps_warn_line() {
 
     assert_eq!(status, http::StatusCode::OK, "{body}");
     assert!(
-        body.contains("tool_loop_error")
-            && body.contains("Pipeline execution failed with status 500 Internal Server Error"),
-        "expected terminal SSE error for failed second turn, got: {body}"
+        body.contains("event: response.failed")
+            && body.contains("\"code\":\"tokenizer_not_found\""),
+        "expected terminal response.failed event for failed second turn, got: {body}"
     );
     assert!(
         lines.lines().iter().any(|(level, msg)| {
