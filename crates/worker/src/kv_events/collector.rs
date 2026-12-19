@@ -383,10 +383,12 @@ impl<H: KvEventHost> KvEventCollector<H> {
         load_sink: Option<Weak<dyn PushedLoadSink>>,
         key: &str,
     ) {
+        debug_assert!(handles.get(key).is_none(), "the slot has a task already");
         let Some((kind, worker, model_id)) = handles.wants(key) else {
             return;
         };
         let url = worker.url().to_string();
+        debug_assert_eq!(key, url, "the task finds its slot under its carrier's URL");
         // A loads-only stream feeds nothing of the host's: the host hears of
         // the model with its first events subscription.
         let ticket = match kind {
@@ -1941,6 +1943,10 @@ mod tests {
             handles.get(url).is_none(),
             "no reservation is left behind a task past its lift"
         );
+        assert!(
+            !handles.holds(url, &worker),
+            "the member left with its stream"
+        );
         assert_eq!(host.calls(), ["model_left m"]);
     }
 
@@ -2144,7 +2150,7 @@ mod tests {
     /// Each rank worker of a data-parallel engine has a slot and a stream of
     /// its own, whatever the stream is for: an engine of four ranks gets four
     /// subscribe calls.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_data_parallel_engine_gets_a_stream_for_each_rank_worker() {
         use crate::test_support::{Script, ScriptedEngine};
 
@@ -2163,8 +2169,9 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(4))
                 .await
                 .expect("every rank's task subscribes");
-            // The streams stay open: no task subscribes a second time.
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            // The streams stay open: no task subscribes a second time. The wait
+            // is past any reconnect delay, and costs no time on a paused clock.
+            tokio::time::sleep(Duration::from_secs(10)).await;
             assert_eq!(
                 engine.calls().len(),
                 4,
@@ -2177,6 +2184,10 @@ mod tests {
                     "{kind:?}: each rank has a slot of its own"
                 );
                 assert_eq!(removing, None);
+                assert!(
+                    !collector.task_ended(worker.url()).await,
+                    "{kind:?}: each rank's task still runs"
+                );
             }
             collector.stop().await;
         }
