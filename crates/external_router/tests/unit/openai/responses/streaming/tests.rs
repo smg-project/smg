@@ -64,8 +64,7 @@ async fn the_tool_call_limit_terminal_is_the_completed_terminal_with_the_non_str
         mcp_format_registry: None,
     };
     let mut state = ToolLoopState::new(Vec::new());
-    let created =
-        "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\
+    let created = "{\"type\":\"response.created\",\"sequence_number\":0,\
              \"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":1,\
              \"model\":\"m\",\"status\":\"in_progress\",\"output\":[]}}";
 
@@ -75,11 +74,10 @@ async fn the_tool_call_limit_terminal_is_the_completed_terminal_with_the_non_str
         let mut enc = SseEncoder::new();
         let mut sequence_number = 7;
         let mut handler = StreamingToolHandler::with_starting_index(0);
-        handler.accumulator.ingest_block(created);
+        let _ = handler.process_event(Some("response.created"), created);
         let preserved_id = handler.original_response_id().map(str::to_string);
         let mut final_response = handler
-            .accumulator
-            .into_final_response()
+            .into_final_response(true)
             .expect("the final response");
         shape_final_response(
             &mut final_response,

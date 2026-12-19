@@ -16,9 +16,8 @@ use super::{
 #[cfg(doc)]
 use super::{Charged, Limit};
 
-/// The shards of one limit's table: requests of different tenants seldom
-/// meet on one lock, and the upkeep's pass holds one shard's lock at a
-/// time.
+/// The shards of one limit's table: tenants seldom meet on one lock, and the upkeep's pass
+/// holds one shard's lock at a time.
 pub(super) const SHARDS: usize = 16;
 
 /// One shard of a limit's table, on cache lines of its own: a request
@@ -74,12 +73,11 @@ impl<const N: usize> Tenants<N> {
         &self.shards[Self::index(tenant)]
     }
 
-    /// Judges one request of `tenant` with `tokens` tokens at `now` under
-    /// its shard's lock, and counts the answer there. A tenant the table
-    /// does not hold takes a place first, and passes uncounted where the
-    /// table is full. Beside [`Answer::WouldRefuse`] stands the amount that
-    /// the request lacked ([`Judged::count`]), and beside each other answer
-    /// none: the caller tells it with the lock free again.
+    /// Judges one request of `tenant` with `tokens` tokens at `now` under its shard's lock,
+    /// and counts the answer there. A tenant the table does not hold takes a place first,
+    /// and passes uncounted where the table is full. The amount the request lacked
+    /// ([`Judged::count`]) stands beside [`Answer::WouldRefuse`] alone: the caller tells it
+    /// with the lock free again.
     pub(super) fn charge(
         &self,
         tenant: u64,
@@ -111,25 +109,22 @@ impl<const N: usize> Tenants<N> {
         }
     }
 
-    /// Takes a place for a new tenant's counter. `false` where the table
-    /// holds [`TENANTS`] already.
+    /// Takes a place for a new tenant's counter. `false` where the table holds [`TENANTS`]
+    /// already.
     fn takes_place(&self) -> bool {
         let place = |held: usize| (held < TENANTS).then_some(held + 1);
         self.held.try_update(Relaxed, Relaxed, place).is_ok()
     }
 
-    /// Looks at the request `ask` states under its tenant's shard's lock,
-    /// as a limit that enforces does ([`Limit::enforce`]), holds the lock
-    /// while the limits behind it answer (`rest`), and settles the request
-    /// there.
-    /// Returns what those limits answer with this limit's part in it
-    /// ([`Passed`]), and whether the request passed this limit uncounted
-    /// past the table's bound.
+    /// Looks at the request `ask` states under its tenant's shard's lock, as a limit that
+    /// enforces does ([`Limit::enforce`]), holds the lock while the limits behind it answer
+    /// (`rest`), and settles the request there. Returns what those limits answer with this
+    /// limit's part ([`Passed`]), and whether the request passed this limit uncounted past
+    /// the table's bound.
     ///
-    /// A tenant the table does not hold has its whole budget. It takes
-    /// its place only where it is charged, so a request that is refused
-    /// leaves no counter behind. Where the table is full it is not judged:
-    /// it passes uncounted, as under a limit that does not enforce.
+    /// A tenant the table does not hold has its whole budget. It takes its place only where
+    /// it is charged, so a refused request leaves no counter behind. Where the table is
+    /// full it is not judged: it passes uncounted, as under a limit that does not enforce.
     pub(super) fn enforce<W: Marks, S: Size>(
         &self,
         budget: &Budget,
@@ -178,19 +173,17 @@ impl<const N: usize> Tenants<N> {
         }
     }
 
-    /// Trues `tenant`'s counter up at `now` by what `end` states, under
-    /// its shard's lock ([`Counter::true_up`]), and counts the end's
-    /// tokens there by kind ([`tell`]). A tenant the table does not hold
-    /// has its whole budget: nothing is given back to it, and a debt takes
-    /// a place for its counter first. Where the table is full the debt is
+    /// Trues `tenant`'s counter up at `now` by what `end` states, under its shard's lock
+    /// ([`Counter::true_up`]), and counts the end's tokens there by kind ([`tell`]). A
+    /// tenant the table does not hold has its whole budget: nothing is given back to it,
+    /// and a debt takes a place for its counter first. Where the table is full the debt is
     /// dropped, as a new tenant's charge is there.
     ///
-    /// `again` says a word made again ([`Charged::again`]), which cannot
-    /// say whether the table counted its request. So a shard that has
-    /// passed a tenant uncounted gives such a word nothing back: the
-    /// tenant's counter there may be another request's, made since. The
-    /// rule also covers passes on the preceding leader. A debt is taken
-    /// as ever ([`TakingAlone`]).
+    /// `again` says a word made again ([`Charged::again`]), which cannot say whether the
+    /// table counted its request. So a shard that has passed a tenant uncounted gives such
+    /// a word nothing back: the tenant's counter there may be another request's, made
+    /// since. The rule also covers passes on the preceding leader. A debt is still taken
+    /// ([`TakingAlone`]).
     pub(super) fn true_up(
         &self,
         tenant: u64,
