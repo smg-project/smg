@@ -738,8 +738,8 @@ fn a_feeds_opening_releases_the_rank_rows_its_stream_reaches_no_longer() {
 /// An opening counts its feed behind its release, in the hold that begins its row. While the
 /// opening is held inside its release of rank 1's row (the case holds that row's lane), the record
 /// is the first address's feed's alone (a batch's learning and a stream's reset read it), so a
-/// release that unwinds leaves no feed counted; the case reads it where an unwind would leave it,
-/// as no clear unwinds. Behind the release the record is the second address's.
+/// release that unwinds leaves no feed counted; the case reads the record where an unwind would
+/// leave it, as no clear unwinds in a case. Behind the release the record is the second address's.
 #[test]
 fn an_opening_counts_no_feed_through_its_release_of_other_rows() {
     let f = Ranked::new();
