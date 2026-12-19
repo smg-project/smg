@@ -90,7 +90,9 @@ impl Drop for ListCell {
 
 impl ListCell {
     /// An empty cell carrying a pre-built routing summary for its list.
-    /// Reads no worker and takes no lock.
+    /// Reads no worker and takes no lock. The engine reads `summary` in place
+    /// of asking each worker of the list ([`PublishedList::with_summary`]), so
+    /// it must be the summary of that list's workers.
     #[must_use]
     pub fn with_summary(summary: Option<Arc<PoolRoutingSummary>>) -> Self {
         Self(
@@ -399,7 +401,9 @@ impl PublishedList {
     }
 
     /// `workers` published with a pre-built routing summary and default facts.
-    /// Reads no worker and takes no lock.
+    /// Reads no worker and takes no lock. The engine reads `summary` in place
+    /// of asking each worker whether its published state is available, so it
+    /// must be the summary of these workers. With `None` it asks the workers.
     #[must_use]
     pub fn with_summary(
         workers: Arc<[Arc<dyn Worker>]>,
@@ -442,7 +446,9 @@ impl PublishedList {
         Self::stating_with_summary(workers, facts, None)
     }
 
-    /// [`Self::stating`] with a pre-built routing summary for `workers`.
+    /// [`Self::stating`] with a pre-built routing summary for `workers`. The
+    /// engine reads `summary` in place of asking each worker, so it must be
+    /// the summary of these workers ([`Self::with_summary`]).
     ///
     /// # Panics
     ///

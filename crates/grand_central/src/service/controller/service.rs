@@ -64,7 +64,7 @@ use super::{
     decision_slots::{self, DecisionSlots, Reads},
     floor::Floors,
     gateways::{Gateways, Presence, Refused, SessionPlace},
-    hello_pages::{self, Asserted, KeysRead, Pages, Pinned},
+    hello_pages::{self, Asserted, KeysRead, Pages, Pinned, RestoreCounts},
     lifecycle::{self, OwnFailed},
     metrics::Metrics,
     policy::generations::{
@@ -205,6 +205,8 @@ impl<S: NamedService> NamedService for ByCall<S> {
 /// a call adds its state here.
 pub(crate) struct Shared {
     mismatches: Mismatches,
+    /// What the welcomed `Hello`s' pages listed and what stands restored of it.
+    pub(crate) restores: RestoreCounts,
     replica_flags: Vec<u8>,
     /// This controller's id.
     pub(crate) controller_id: String,
@@ -383,6 +385,7 @@ impl Shared {
         });
         Ok(Self {
             mismatches: Mismatches::default(),
+            restores: RestoreCounts::default(),
             replica_flags: Vec::new(),
             lead,
             controller_id,
@@ -437,7 +440,7 @@ impl Shared {
     }
 
     pub(super) fn metrics(&self) -> Metrics {
-        Metrics::observing(self.mismatches.clone())
+        Metrics::observing(self.mismatches.clone(), self.restores.clone())
     }
 
     pub(super) fn compare_gateway(&self, hello: &proto::Hello) -> (u64, Option<Mismatch>) {

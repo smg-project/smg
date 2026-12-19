@@ -230,7 +230,11 @@ impl InProcess {
         // `pool_members_with_fixed_facts` must ask once per worker in list order.
         let mut stated = lent.facts.unwrap_or_default().iter();
         let facts_of = |_: &Arc<dyn Worker>| stated.next().copied().unwrap_or_default();
-        self.pool_members_with_fixed_facts(spec, lent.workers, facts_of)
+        let mut members = self.pool_members_with_fixed_facts(spec, lent.workers, facts_of);
+        if let (Some(records), Some(summary)) = (members.records.get_mut(), lent.cell.summary()) {
+            records.set_summary(summary);
+        }
+        members
     }
 
     /// Like [`Loaded::members_of`] for a request maker estimating uncached tokens with only
