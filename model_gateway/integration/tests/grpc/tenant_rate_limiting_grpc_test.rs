@@ -8,7 +8,8 @@
 //! Generate, Completion, embeddings, classification and transcription each meet an impossible
 //! budget at the `RateLimitReserveStage`, which Chat and Messages run too. PD dispatch uses the
 //! same reservation and settlement rules but is not covered here: it needs separate prefill and
-//! decode workers. `src/routers/grpc/pipeline/tests/rate_limit_reserve.rs` drives the stage alone.
+//! decode workers. `model_gateway/src/routers/grpc/pipeline/tests/rate_limit_reserve.rs` drives
+//! the stage alone.
 
 use std::{
     collections::{HashMap, HashSet},
