@@ -570,9 +570,9 @@ fn a_charge_of_a_dropped_ticket_goes_when_its_gateway_gives_it_up_or_lets_go() {
     let theirs = held(tickets.admit(&under(1, SOUTH, 3), spec.pool(), &spec, now));
     assert!(tickets.lead_taken(&spec, led(3), now));
 
-    assert!(tickets.give_up_of(SOUTH, given_up, &spec, now));
+    assert!(tickets.give_up_of(SOUTH, given_up, TicketEnd::Client, &spec, now));
     assert!(tickets.own_for(given_up, NORTH, ADMISSION, MODEL, 1));
-    assert!(tickets.give_up_of(NORTH, given_up, &spec, now));
+    assert!(tickets.give_up_of(NORTH, given_up, TicketEnd::Client, &spec, now));
     assert!(!tickets.own_for(given_up, NORTH, ADMISSION, MODEL, 1));
 
     assert!(tickets.let_go(NORTH, &spec, now));
@@ -613,7 +613,7 @@ fn a_ticket_a_take_drops_ends_once_by_how_its_request_goes_on() {
     };
     let held_again_then_given_up: GoesOn = |tickets, spec, id, at| {
         held(asks_again(tickets, spec, id, at));
-        assert!(tickets.give_up_of(NORTH, id, spec, at));
+        assert!(tickets.give_up_of(NORTH, id, TicketEnd::Client, spec, at));
     };
     let held_again_then_swept: GoesOn = |tickets, spec, id, at| {
         held(asks_again(tickets, spec, id, at));
@@ -628,7 +628,10 @@ fn a_ticket_a_take_drops_ends_once_by_how_its_request_goes_on() {
         held(tickets.admit(&again, spec.pool(), spec, at));
     };
     let given_up: GoesOn = |tickets, spec, id, at| {
-        assert!(tickets.give_up_of(NORTH, id, spec, at));
+        assert!(tickets.give_up_of(NORTH, id, TicketEnd::Client, spec, at));
+    };
+    let given_up_as_expired: GoesOn = |tickets, spec, id, at| {
+        assert!(tickets.give_up_of(NORTH, id, TicketEnd::Waited, spec, at));
     };
     let let_go: GoesOn = |tickets, spec, _, at| {
         assert!(tickets.let_go(NORTH, spec, at));
@@ -638,7 +641,7 @@ fn a_ticket_a_take_drops_ends_once_by_how_its_request_goes_on() {
     };
     let nothing: GoesOn = |_, _, _, _| {};
     let later = Duration::from_millis(30);
-    let cases: [Case; 10] = [
+    let cases: [Case; 11] = [
         ("fits", fits, Some((TicketEnd::Turn, later))),
         (
             "full",
@@ -666,6 +669,11 @@ fn a_ticket_a_take_drops_ends_once_by_how_its_request_goes_on() {
             Some((TicketEnd::Client, later)),
         ),
         ("given up", given_up, Some((TicketEnd::Client, later))),
+        (
+            "given up as expired",
+            given_up_as_expired,
+            Some((TicketEnd::Waited, TERMS.queue_timeout)),
+        ),
         ("let go", let_go, Some((TicketEnd::Client, later))),
         (
             "swept",
@@ -774,7 +782,7 @@ fn a_dropped_ticket_whose_admission_a_later_spec_holds_no_more_ends_at_that_spec
                 "{answer:?}"
             );
         } else {
-            assert!(tickets.give_up_of(NORTH, id, &back, applied));
+            assert!(tickets.give_up_of(NORTH, id, TicketEnd::Client, &back, applied));
             assert!(by_name(&back).is_empty(), "its end was counted at the spec");
         }
     }

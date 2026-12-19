@@ -158,5 +158,5 @@ async fn a_kept_ticket_ends_at_its_longest_wait() {
     let ended = host.engine.turn(kept).await;
     assert!(matches!(ended, Turn::Waited { .. }), "{ended:?}");
     assert!(began.elapsed() < 2 * LEFT, "the wait of its first answer");
-    assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Abandoned));
+    assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Expired));
 }

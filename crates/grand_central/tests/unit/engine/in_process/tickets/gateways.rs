@@ -231,7 +231,7 @@ fn a_gateways_tickets_stay_where_a_call_is_lent_an_earlier_document() {
     assert_eq!(after.pool().booked.get(), 1, "the turn, booked in force");
 
     assert!(
-        !tickets.give_up_of(north, turned, &before, now),
+        !tickets.give_up_of(north, turned, TicketEnd::Client, &before, now),
         "not taken"
     );
     assert!(!tickets.let_go(north, &before, now), "not taken");
@@ -240,7 +240,8 @@ fn a_gateways_tickets_stay_where_a_call_is_lent_an_earlier_document() {
     assert_eq!(after.pool().booked.get(), 1, "the booking stands");
     assert_eq!(tickets.turned_of(north).take(), [turned], "and the list");
 
-    assert!(tickets.give_up_of(north, turned, &after, now), "taken");
+    let taken = tickets.give_up_of(north, turned, TicketEnd::Client, &after, now);
+    assert!(taken, "taken");
     assert!(tickets.waiter(turned).is_none(), "given up in force");
     let given_up = (-100, TicketEnd::Client, Duration::ZERO);
     assert_eq!(ended(after.pool()), [given_up], "counted as its host's");

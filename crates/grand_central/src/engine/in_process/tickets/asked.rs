@@ -720,8 +720,9 @@ impl InProcess {
     /// that ended by the clock ahead of the ticket's longest one ended
     /// for an ask ([`Self::asked_kept`]): it reads as a turn, and its
     /// waiter is told so. Where its longest wait passes it is given up by
-    /// name, and so it is where the wait is dropped: the guard of that
-    /// wait gives it up. The close gave it up already: it leaves the file
+    /// name as expired, the one reason its controller counts as `waited`.
+    /// Where the wait is dropped, the guard of that wait gives it up as
+    /// abandoned. The close gave it up already: it leaves the file
     /// where its host reads that end. A ticket the file minted itself
     /// waits by the same rule, and no word of it is said to a controller.
     pub(super) fn asked_turned(&self, id: u64, waiter: &Waiter, ended: Wait) -> Option<Turn> {
@@ -747,7 +748,7 @@ impl InProcess {
                     return Some(Turn::Now);
                 }
                 // One the file minted itself is counted as `waited` here.
-                self.asked_ended_as(id, Some(ReleaseReason::Abandoned), TicketEnd::Waited);
+                self.asked_ended_as(id, Some(ReleaseReason::Expired), TicketEnd::Waited);
                 Turn::Waited {
                     retry_after_secs: waiter.hint(),
                 }

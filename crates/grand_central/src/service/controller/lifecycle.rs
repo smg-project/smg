@@ -112,7 +112,8 @@ pub(crate) fn completed(
 /// A ticket holds no lease, so no file is handed it: the engine's file of
 /// tickets ends it here, at the word of the hand's gateway. A turn it held
 /// frees what it booked, and the tickets behind it move up. A ticket that
-/// another gateway holds stands. One on file no more is no error.
+/// another gateway holds stands. One on file no more is no error. The
+/// frame's reason says how the end is counted ([`ticket_given_up`]).
 ///
 /// # Errors
 ///
@@ -130,7 +131,7 @@ pub(crate) fn released(
         // No lease: the frame names a ticket.
         None => {
             if let Some(What::Ticket(ticket)) = frame.what {
-                ticket_given_up(store, hand.gateway(), ticket);
+                ticket_given_up(store, hand.gateway(), ticket, reason);
             }
         }
     }
@@ -141,9 +142,16 @@ pub(crate) fn released(
 /// `Released` names the ticket, or the answer that minted it did not
 /// leave. Such an answer tells its gateway no number, so nobody holds the
 /// ticket. It would keep its place to its turn, and that turn's booking
-/// to the dispatch deadline.
-pub(crate) fn ticket_given_up(store: &MemoryStore, gateway: GatewayId, ticket: u64) {
-    store.with_snapshot(|world| world.front().given_up_by(gateway, ticket));
+/// to the dispatch deadline. `reason` is the frame's, and abandoned for
+/// such an answer: an expired ticket is counted as `waited`, and any
+/// other as `client`.
+pub(crate) fn ticket_given_up(
+    store: &MemoryStore,
+    gateway: GatewayId,
+    ticket: u64,
+    reason: ReleaseReason,
+) {
+    store.with_snapshot(|world| world.front().given_up_by(gateway, ticket, reason));
 }
 
 /// Whether `lease` is a gateway's own id ([`LeaseId::OWN`]): one the

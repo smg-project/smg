@@ -967,7 +967,8 @@ impl LeaseHand {
     /// Gives up `ticket`, which an answer to the hand's gateway minted
     /// and which did not leave ([`lifecycle::ticket_given_up`]).
     pub(crate) fn unheard(&self, ticket: u64) {
-        lifecycle::ticket_given_up(&self.store, self.hand.gateway(), ticket);
+        let abandoned = ReleaseReason::Abandoned;
+        lifecycle::ticket_given_up(&self.store, self.hand.gateway(), ticket, abandoned);
     }
 
     /// Reads a step of the workers those pages name by their keys, where
