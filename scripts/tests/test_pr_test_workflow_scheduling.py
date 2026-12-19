@@ -26,16 +26,16 @@ NIGHTLY_BENCHMARK = ROOT / ".github" / "workflows" / "nightly-benchmark-amd.yml"
 NIGHTLY_PD = ROOT / ".github" / "workflows" / "nightly-pd.yml"
 SETUP_RUST_ACTION = ROOT / ".github" / "actions" / "setup-rust" / "action.yml"
 TOOLING_WORKFLOW = ROOT / ".github" / "workflows" / "ci-tooling-tests.yml"
-# The workflows whose hosted jobs take seconds, and which a pull request waits for.
-SHORT_CHECKS = (
-    "api-review-approval.yml",
-    "api-review-events.yml",
-    "fork-pr-policy.yml",
-    "labeler.yml",
-    "pr-naming-check.yml",
-    "pr-test-rust.yml",
-    "shared-amd-scheduling-check.yml",
-)
+# The jobs that take seconds and that a pull request waits for, by workflow.
+SHORT_CHECKS = {
+    "api-review-approval.yml": ("resolve", "review"),
+    "api-review-events.yml": ("event",),
+    "fork-pr-policy.yml": ("enforce", "refresh-api-review"),
+    "labeler.yml": ("labeler",),
+    "pr-naming-check.yml": ("branch-naming", "pr-validation"),
+    "pr-test-rust.yml": ("detect-changes", "finish", "summarize-benchmarks"),
+    "shared-amd-scheduling-check.yml": ("effective-configuration",),
+}
 
 
 @pytest.fixture(scope="module")
@@ -237,10 +237,13 @@ def test_a_change_of_any_guarded_workflow_or_action_runs_this_suite() -> None:
 
 
 @pytest.mark.parametrize("name", SHORT_CHECKS)
-def test_no_short_check_queues_behind_the_benchmarks(name: str) -> None:
-    """Hosted jobs queue per label, and the benchmarks hold `ubuntu-latest` for up to two hours."""
+def test_no_short_check_queues_behind_a_benchmark_workflow(name: str) -> None:
+    """Jobs queue per label, and the `benchmark-*` workflows hold theirs for up to two hours."""
     jobs = yaml.safe_load((WORKFLOW.parent / name).read_text())["jobs"]
-    assert "ubuntu-latest" not in [job.get("runs-on") for job in jobs.values()]
+    for job_name in SHORT_CHECKS[name]:
+        assert jobs[job_name]["runs-on"] == "ubuntu-24.04", job_name
+    for job_name, job in jobs.items():
+        assert "ubuntu-latest" not in str(job.get("runs-on")), job_name
 
 
 def test_the_rust_lint_and_test_jobs_build_without_the_rust_cache(workflow: dict) -> None:
