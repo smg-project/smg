@@ -245,7 +245,10 @@ pub(crate) fn assert_bucket_edges(body: &str, max_model_len: u32) {
 /// a log line. The process-wide subscriber is installed on the first call (a
 /// global subscriber is set once per process; the servicers install none of
 /// their own, that is the launcher's `init_tracing`), every event from then
-/// on lands in one buffer, and a test reads the lines that name its request.
+/// on lands in one buffer, and a test reads the lines that name its request:
+/// a key no other test logs. A port is not one (a later test can bind the
+/// port an earlier one freed); a test that reads by its endpoint takes
+/// [`thread_logs`].
 pub(crate) fn captured_logs() -> CapturedLogs {
     static LOGS: OnceLock<CapturedLogs> = OnceLock::new();
     LOGS.get_or_init(|| {
