@@ -90,6 +90,45 @@ fn predicted_overlap_matches_shared_prefixes_at_keyed_depths() {
     assert_eq!(&*found[0].0, "w2");
 }
 
+#[test]
+fn clear_predictions_drops_only_target_predictions_and_keeps_bookings() {
+    let acc = OptimisticAccounting::new(Duration::from_secs(5));
+    let prefix: Vec<u64> = (1..=4).collect();
+    acc.record_dispatch("w1", 120, &prefix);
+    acc.record_dispatch("w2", 80, &prefix);
+
+    acc.clear_predictions("w1");
+
+    assert_eq!(acc.pending_prefill_tokens("w1"), 120);
+    assert_eq!(acc.pending_prefill_tokens("w2"), 80);
+    let found = acc.predicted_overlaps(&prefix);
+    assert_eq!(found.len(), 1);
+    assert_eq!(&*found[0].0, "w2");
+}
+
+#[test]
+fn clear_predictions_at_capacity_keeps_replayed_oldest_hash() {
+    let acc = OptimisticAccounting::new(Duration::from_secs(3600));
+    acc.record_dispatch("w1", 0, &[1]);
+    for key in 2..=(MAX_PREDICTED_KEYS as u64) {
+        acc.record_dispatch("w2", 0, &[key]);
+    }
+
+    acc.clear_predictions("w1");
+    acc.record_dispatch("w1", 0, &[1]);
+
+    let found = acc.predicted_overlaps(&[1]);
+    assert_eq!(
+        found.len(),
+        1,
+        "replayed hash must survive capacity eviction after clear_predictions"
+    );
+    assert_eq!(&*found[0].0, "w1");
+    let state = acc.state.lock();
+    assert_eq!(state.predicted.len(), MAX_PREDICTED_KEYS);
+    assert_eq!(state.predicted_order.len(), state.predicted.len());
+}
+
 /// More live keys than the bound under one long TTL: the eviction walk
 /// must drop the oldest and return, not cycle a live head through the
 /// queue for ever under the lock.
