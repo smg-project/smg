@@ -64,6 +64,7 @@ pub struct WorkerId(String);
 #[cfg(test)]
 thread_local! {
     static WORKER_ID_EQ_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ACTIVE_ALIASES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl std::hash::Hash for WorkerId {
@@ -183,8 +184,8 @@ pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
     /// with the registry's active aliases and their self-hosted ownership.
     /// Return `None` (the default) when the fleet value needs no aliases;
     /// publication then skips collecting them and falls back to [`Self::of`].
-    /// Runs under the fleet publication guard: take no lock and call nothing
-    /// of the registry.
+    /// Runs under the fleet publication guard: take no blocking lock and call
+    /// nothing of the registry.
     fn of_fleet(
         members: &Arc<[Arc<dyn Worker>]>,
         aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
@@ -211,10 +212,14 @@ pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
 
     /// Build a fleet replacement for [`WorkerRegistry::publish_again`] over
     /// unchanged members and cards. Return `None` to fall back to [`Self::again`].
+    /// Runs under the fleet publication guard: take no blocking lock and call
+    /// nothing of the registry.
     ///
     /// The default calls [`Self::of_fleet`], so generations that do not override
     /// `of_fleet` keep [`Self::again`] without collecting aliases, while those
-    /// that do preserve their alias projection across `publish_again`.
+    /// that do preserve their alias projection across `publish_again` and build
+    /// the fleet value anew rather than through `again`. Override this as well
+    /// to keep what `again` keeps.
     fn again_fleet(&self, aliases: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self>
     where
         Self: Sized,
@@ -1093,6 +1098,8 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     fn active_aliases(&self, update: &FleetUpdate) -> Vec<PublishedModelAlias> {
+        #[cfg(test)]
+        ACTIVE_ALIASES_CALLS.with(|c| c.set(c.get() + 1));
         if self.model_alias_index.is_empty() && update.held_aliases.is_empty() {
             return Vec::new();
         }
@@ -2637,16 +2644,21 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     /// Publishes every model's snapshot again over the same list, with the
-    /// global one. Each value is built from the one it replaces by
-    /// [`Generation::again`], and what that builds anew is read again by
-    /// the next request; the default builds the whole value again
-    /// ([`Generation::of`]). No worker is written and no list changes.
+    /// global one. Each model's value is built from the one it replaces by
+    /// [`Generation::again`], and the global one by
+    /// [`Generation::again_fleet`], which falls back to `again`. What they
+    /// build anew is read again by the next request; the defaults build the
+    /// whole value again ([`Generation::of`], or [`Generation::of_fleet`]
+    /// for a fleet value that takes aliases). Such a fleet value keeps what
+    /// `again` keeps only where the host overrides `again_fleet` as well.
+    /// No worker is written and no list changes.
     ///
     /// For a host that changes what its values keep, with no membership
     /// change at hand. The cost is one [`Generation::again`] call for every
-    /// model a worker serves (plus the global snapshot), so a host calls it
-    /// at such a change of its own and at no request. The generation without
-    /// a member is built once with the registry and is not published again.
+    /// model a worker serves, plus the global snapshot (and one read of
+    /// every alias where `of_fleet` builds it), so a host calls it at such a
+    /// change of its own and at no request. The generation without a member
+    /// is built once with the registry and is not published again.
     ///
     /// Emits no events.
     pub fn publish_again(&self) {

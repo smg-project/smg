@@ -1714,8 +1714,10 @@ fn publish_again_preserves_fleet_aliases_without_bypassing_again_overrides() {
         canonical_id: Arc::from("m"),
         self_hosted: false,
     }];
+    let collections = || ACTIVE_ALIASES_CALLS.with(Cell::get);
 
     // Default `again_fleet` delegates to `of_fleet`, preserving aliases across `publish_again`.
+    let start = collections();
     let registry = WorkerRegistry::<FleetWithAliases>::new();
     registry.register(aliased_worker()).expect("external");
     let before = registry.global_generation();
@@ -1725,6 +1727,7 @@ fn publish_again_preserves_fleet_aliases_without_bypassing_again_overrides() {
     let after = registry.global_generation();
     assert!(!Arc::ptr_eq(&before, &after));
     assert_eq!(after.aliases, expected);
+    assert_eq!(collections() - start, 2, "one for each fleet build");
 
     // Generations that override `again` without `of_fleet` keep `again` and skip alias collection.
     #[derive(Debug)]
@@ -1753,19 +1756,14 @@ fn publish_again_preserves_fleet_aliases_without_bypassing_again_overrides() {
         }
     }
 
+    let start = collections();
     let again_only = WorkerRegistry::<AgainOnly>::new();
     again_only.register(aliased_worker()).expect("external");
     let g1 = again_only.global_generation();
-    assert!(AgainOnly::of_fleet(g1.members(), || {
-        panic!("default of_fleet must not collect aliases")
-    })
-    .is_none());
-    assert!(g1
-        .again_fleet(|| panic!("default again_fleet must not collect aliases"))
-        .is_none());
     again_only.publish_again();
     let g2 = again_only.global_generation();
     assert!(!Arc::ptr_eq(&g1, &g2) && Arc::ptr_eq(&g1.shared, &g2.shared));
+    assert_eq!(collections() - start, 0, "the host takes no aliases");
 
     // Overriding `again_fleet` preserves fleet state without re-collecting aliases.
     #[derive(Debug)]
@@ -1808,6 +1806,7 @@ fn publish_again_preserves_fleet_aliases_without_bypassing_again_overrides() {
         }
     }
 
+    let start = collections();
     let custom = WorkerRegistry::<CustomFleetAgain>::new();
     custom.register(aliased_worker()).expect("external");
     let c1 = custom.global_generation();
@@ -1816,4 +1815,5 @@ fn publish_again_preserves_fleet_aliases_without_bypassing_again_overrides() {
     let c2 = custom.global_generation();
     assert!(!Arc::ptr_eq(&c1, &c2) && Arc::ptr_eq(&c1.shared, &c2.shared));
     assert_eq!(c2.aliases, expected);
+    assert_eq!(collections() - start, 1, "one, at registration");
 }
