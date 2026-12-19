@@ -83,7 +83,7 @@ impl<S: tracing::Subscriber> Layer<S> for ResponseLines {
     }
 }
 
-/// The WARN and ERROR events visible at the default log level.
+/// Every WARN and ERROR event as (level, message).
 #[derive(Clone, Default)]
 pub(crate) struct LinesAtWarnOrAbove(Arc<Mutex<Vec<(Level, String)>>>);
 
