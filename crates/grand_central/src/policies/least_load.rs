@@ -25,6 +25,7 @@ use crate::{
     tracking::{
         dispatch_credit::{DispatchCredit, ReportedSends, SentSettings},
         lease::{EventKind, EventSet, Lease, Membership, Side},
+        rank_credit::SentCredit,
     },
 };
 
@@ -65,6 +66,19 @@ thread_local! {
 /// The rows that wait which a walk lists by their places ([`Walked`]): the
 /// stage costs those with no scan of the rows between them.
 const LISTED: usize = 32;
+
+/// Share of `mean_prefill_tokens` charged on `Role::Single` for each reported
+/// running request and, when a peer reports, each unreported in-flight request.
+///
+/// Aggregated workers mostly decode while running, whereas newly credited sends
+/// are full prefills. Trade-off: after a newer report releases a long prompt's
+/// credit, a request still mid-chunked-prefill also gets this share because
+/// `LoadRow` carries no in-progress prefill tokens.
+const SINGLE_RUNNING_SHARE: f32 = 0.25;
+
+/// Flat cap on active KV share (~32.3x weight, 4.85 s at default 0.15) so owed
+/// work orders saturated workers instead of the pole near 1.0.
+const KV_PRESSURE_CLAMP: f32 = 0.97;
 
 /// What the stage's walk says of the rows it was handed. The walk writes
 /// it in place: handed back by value, the list was copied out of the walk
@@ -157,45 +171,46 @@ impl LeastLoad {
         self.sent.credits().held_at(worker, dp_rank)
     }
 
-    /// A reporting candidate's dispatch credit as token-work: the since-report
-    /// tokens plus the host's in-flight requests no report or credit accounts
-    /// for, at the mean prefill. No division here.
-    fn credit_work(
-        &self,
-        report: &LoadRow,
-        in_flight: u32,
-        credit_tokens: u64,
-        credit_requests: u64,
-    ) -> f32 {
-        let reported = u64::from(report.running) + u64::from(report.queued);
-        let unaccounted = u64::from(in_flight).saturating_sub(reported + credit_requests);
-        unaccounted as f32 * self.mean_prefill_tokens as f32 + credit_tokens as f32
+    /// Share of `mean_prefill_tokens` charged for running and unreported in-flight work.
+    ///
+    /// Scoped to `Role::Single`; `Role::Decode` stays at `1.0` so reported
+    /// running decodes and unsized decode bookings remain symmetric.
+    #[inline(always)]
+    fn running_work_share(role: Role) -> f32 {
+        if role == Role::Single {
+            SINGLE_RUNNING_SHARE
+        } else {
+            1.0
+        }
     }
 
-    /// The token-work a reporting candidate owes once its credit work is
-    /// known: what waits, what runs and the credit work.
+    /// The token-work a reporting candidate owes from its report, host
+    /// in-flight count and since-report sends.
     #[inline(always)]
-    fn owed_work(&self, r: &LoadRow, credit_work: f32, decode_kv: u32) -> f32 {
-        let mean = self.mean_prefill_tokens as f32;
-        let queued = if r.waiting_uncached_tokens > 0 {
-            r.waiting_uncached_tokens as f32
+    fn owed_row(&self, r: &LoadRow, in_flight: u32, sent: SentCredit, running_mean: f32) -> f32 {
+        let reported = u64::from(r.running) + u64::from(r.queued);
+        let unaccounted = u64::from(in_flight).saturating_sub(reported + u64::from(sent.requests));
+        let mean_reqs = unaccounted + u64::from(sent.unsized_requests);
+        let (mean_reqs, exact_tokens) = if r.waiting_uncached_tokens > 0 {
+            (
+                mean_reqs,
+                sent.tokens + u64::from(r.waiting_uncached_tokens),
+            )
         } else {
-            r.queued as f32 * mean
+            (mean_reqs + u64::from(r.queued), sent.tokens)
         };
-        // A transfer may already occupy KV while its prompt is still queued.
-        let running = r.running as f32 * mean;
-        (queued + running).max(decode_kv as f32) + credit_work
+        exact_tokens as f32
+            + mean_reqs as f32 * self.mean_prefill_tokens as f32
+            + r.running as f32 * running_mean
     }
 
     /// The expected wait of a reporting candidate that owes `owed`
-    /// token-work ([`Self::owed_work`]): that work over the drain rate, plus
+    /// token-work ([`Self::owed_row`]): that work over the drain rate, plus
     /// the convex KV-pressure barrier over the running requests' share of
     /// the cache (a full but reclaimable prefix cache is no pressure).
     #[inline(always)]
     fn wait_of(&self, r: &LoadRow, owed: f32, drain: f32) -> f32 {
-        // Flat cap at 0.97 (~32.3x weight, 4.85 s at default 0.15) so owed work
-        // orders saturated workers instead of the pole near 1.0.
-        let k = r.active_kv().clamp(0.0, 0.97);
+        let k = r.active_kv().clamp(0.0, KV_PRESSURE_CLAMP);
         owed / drain + self.kv_pressure_weight * k / (1.0 - k)
     }
 
@@ -233,8 +248,13 @@ impl LeastLoad {
                 } else {
                     nominal
                 };
-                *slot =
-                    self.unreported_cost(facts.in_flight(c), rate, fleet_has_loads, peer_baseline);
+                *slot = self.unreported_cost(
+                    c.role,
+                    facts.in_flight(c),
+                    rate,
+                    fleet_has_loads,
+                    peer_baseline,
+                );
             }
         }
     }
@@ -244,13 +264,17 @@ impl LeastLoad {
     /// reports.
     fn unreported_cost(
         &self,
+        role: Role,
         in_flight: u32,
         nominal: f32,
         fleet_has_loads: bool,
         peer_baseline: f32,
     ) -> f32 {
         if fleet_has_loads {
-            peer_baseline + in_flight as f32 * self.mean_prefill_tokens as f32 / nominal
+            peer_baseline
+                + in_flight as f32
+                    * (self.mean_prefill_tokens as f32 * Self::running_work_share(role))
+                    / nominal
         } else {
             in_flight as f32
         }
@@ -313,39 +337,44 @@ impl LeastLoad {
         }
     }
 
-    /// Credit for sends since this report, read once even on a mixed fleet.
+    /// The token-work a reporting row owes: its report's queued and running
+    /// work plus the credit of the sends since that report.
     #[inline(always)]
-    fn credit_of(
+    fn owed_of(
         &self,
         facts: &RequestFacts<'_>,
         c: &Candidate,
         r: &LoadRow,
         sends: &impl ReportedSends,
     ) -> f32 {
-        let sent = sends.reported(c);
-        let tokens =
-            sent.tokens + u64::from(sent.unsized_requests) * u64::from(self.mean_prefill_tokens);
-        self.credit_work(r, facts.in_flight(c), tokens, u64::from(sent.requests))
+        let running_mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
+        self.owed_row(r, facts.in_flight(c), sends.reported(c), running_mean)
     }
 
-    /// Price the report with the floor chosen for its comparison.
+    /// Only KV beyond the reported queue and running estimate raises the
+    /// decode cost. Transfers can already be queued, and dispatch credit
+    /// belongs outside the floor.
     #[inline(always)]
-    fn owed_of(&self, c: &Candidate, r: &LoadRow, work: f32, kv: Option<&DecodeKv<'_>>) -> f32 {
-        let floor = match (c.role, c.decode_slot, kv) {
-            (Role::Decode, Some(slot), Some(view)) => {
-                let i = (slot.get() - 1) as usize;
-                view.pages
-                    .get(i / DECODE_PAGE)
-                    .map_or(0, |page| page[i % DECODE_PAGE])
-            }
-            _ => 0,
+    fn decode_extra(&self, c: &Candidate, r: &LoadRow, kv: Option<&DecodeKv<'_>>) -> f32 {
+        let (Role::Decode, Some(slot), Some(view)) = (c.role, c.decode_slot, kv) else {
+            return 0.0;
         };
-        self.owed_work(r, work, floor)
+        let i = (slot.get() - 1) as usize;
+        let Some(page) = view.pages.get(i / DECODE_PAGE) else {
+            return 0.0;
+        };
+        let mean = self.mean_prefill_tokens as f32;
+        let queued = if r.waiting_uncached_tokens > 0 {
+            r.waiting_uncached_tokens as f32
+        } else {
+            r.queued as f32 * mean
+        };
+        (page[i % DECODE_PAGE] as f32 - (queued + r.running as f32 * mean)).max(0.0)
     }
 
     /// Costs each reporting row: a decode row at `default_throughput`, any
     /// other at the rate it states; one stating none waits for the kept rows'
-    /// mean rate, its slot holding its owed work ([`Self::owed_work`]) and its
+    /// mean rate, its slot holding its owed work ([`Self::owed_row`]) and its
     /// place listed. Marks each row without a report; writes what it met into
     /// `walked`. `SUMS`: the rows are the kept rows; the walk sums their rates.
     /// Out of line so each pass's loop keeps its own register allocation away
@@ -365,6 +394,8 @@ impl LeastLoad {
         sends: &impl ReportedSends,
         walked: &mut Walked,
     ) {
+        let prefill_mean = self.mean_prefill_tokens as f32;
+        let single_mean = prefill_mean * SINGLE_RUNNING_SHARE;
         let mut kv = facts.decode_kv;
         // A reporting pair took the shortcut. A smaller whole comparison
         // here has at most one report, so it needs no alternative price.
@@ -375,8 +406,14 @@ impl LeastLoad {
             let c = &candidates[i as usize];
             *slot = match load(c) {
                 Some(report) => {
-                    let credit = self.credit_of(facts, c, report, sends);
-                    let owed = self.owed_of(c, report, credit, kv);
+                    let running_mean = if c.role == Role::Single {
+                        single_mean
+                    } else {
+                        prefill_mean
+                    };
+                    let base =
+                        self.owed_row(report, facts.in_flight(c), sends.reported(c), running_mean);
+                    let owed = base + self.decode_extra(c, report, kv);
                     if mixed && kv.is_some() && c.role == Role::Decode {
                         let waits = fallback.get_or_insert_with(|| {
                             let mut waits = COUNT_WAITS.take();
@@ -385,12 +422,9 @@ impl LeastLoad {
                         });
                         if c.decode_slot.is_none() {
                             kv = None;
-                        } else {
-                            let base = self.owed_work(report, credit, 0);
-                            if base < owed {
-                                let wait = self.wait_of(report, base, self.default_throughput);
-                                waits.push((at as u32, wait));
-                            }
+                        } else if base < owed {
+                            let wait = self.wait_of(report, base, self.default_throughput);
+                            waits.push((at as u32, wait));
                         }
                     }
                     // Decode and aggregated (`Single`) `gen_throughput` grows with
@@ -483,7 +517,7 @@ impl LeastLoad {
         let kv = facts
             .decode_kv
             .filter(|_| c0.decode_comparable() && c1.decode_comparable());
-        let owed = |c, r| self.owed_of(c, r, self.credit_of(facts, c, r, sends), kv);
+        let owed = |c, r| self.owed_of(facts, c, r, sends) + self.decode_extra(c, r, kv);
         Self::normalize_pair(
             self.wait_of(r0, owed(c0, r0), drain(c0, s0, s1)),
             self.wait_of(r1, owed(c1, r1), drain(c1, s1, s0)),

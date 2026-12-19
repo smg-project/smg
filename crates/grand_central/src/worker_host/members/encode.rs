@@ -1,7 +1,7 @@
 //! The columns an encode request's decision reads beside a generation's
 //! encoder list and its prefill list.
 
-use super::Members;
+use super::Cut;
 use crate::{engine::EncoderFacts, store::EncodeHandoff};
 
 /// What an encode request's decision reads beside a generation's encoders
@@ -64,8 +64,8 @@ impl EncodeColumns {
     }
 }
 
-impl Members {
-    /// The encode columns of the generation's encoder and prefill lists.
+impl Cut {
+    /// The encode columns of the cut's encoder and prefill lists.
     /// `derive` derives them where none stand. Asks that meet there wait
     /// for the one that derives, and read the same columns.
     pub(in crate::worker_host) fn encode_columns(
