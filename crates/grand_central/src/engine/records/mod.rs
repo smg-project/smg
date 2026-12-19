@@ -51,7 +51,7 @@ use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
     load::state::LoadSnapshot,
-    runtime::{published_word, WorkerRuntime},
+    runtime::{published_word, PoolRoutingSummary, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
 
@@ -985,6 +985,9 @@ pub struct PoolRecords {
     /// The claim to ask the list's workers ([`Self::ask`]): taken by one
     /// compare and exchange and never waited for, as the conversion's is.
     asking: Mutex<()>,
+    /// The summary of the list's published routing states, where its host
+    /// published the list with one: read in place of asking every worker.
+    summary: Option<Arc<PoolRoutingSummary>>,
     /// The process's word of published routing states under which the
     /// pass of a pick ahead of a whole decision last kept nobody of the
     /// list, shifted left by eight, and in the low eight bits how many
@@ -1179,9 +1182,20 @@ impl PoolRecords {
             serial: serial(),
             standing: AtomicU64::new(0),
             asking: Mutex::new(()),
+            summary: None,
             #[cfg(feature = "in-process")]
             lost: AtomicU64::new(0),
             no_draw_before: AtomicU64::new(0),
+        }
+    }
+
+    /// Has the list read `summary` in place of asking its workers: the one
+    /// its host built over the workers these records were made from. Kept
+    /// only where the list keeps its workers' states (`Self::states`): a
+    /// host's own type of worker says itself what it publishes.
+    pub(crate) fn set_summary(&mut self, summary: &Arc<PoolRoutingSummary>) {
+        if !self.states.is_empty() {
+            self.summary = Some(Arc::clone(summary));
         }
     }
 
@@ -1214,7 +1228,8 @@ impl PoolRecords {
     /// answer. The claim is never waited for: a decision that finds it
     /// taken is answered no, and reads its workers' objects as it always
     /// did. So is every decision over a list with a worker whose published
-    /// state is not available, or that publishes none.
+    /// state is not available, or that publishes none. A list with a
+    /// summary reads it in place of that question ([`Self::summed`]).
     #[inline]
     pub(crate) fn stands(&self, workers: &[Arc<dyn Worker>], word: u64) -> bool {
         let standing = self.standing.load(Ordering::Acquire);
@@ -1228,11 +1243,17 @@ impl PoolRecords {
     /// asked, and a list last asked under another word answers no. For
     /// the decision that writes one record of the list, a decode's asked
     /// again: a question a worker would cost it more than the one read
-    /// of its held prefill's object.
+    /// of its held prefill's object. A list with a summary reads it under
+    /// another word: that question asks no worker ([`Self::summed`]).
     #[inline]
     pub(crate) fn stood(&self, word: u64) -> bool {
         let standing = self.standing.load(Ordering::Acquire);
-        standing >> 1 == word && standing & 1 == 1
+        if standing >> 1 == word {
+            return standing & 1 == 1;
+        }
+        self.summary
+            .as_deref()
+            .is_some_and(|summary| self.summed(summary, word))
     }
 
     /// Asks every worker of the list whether its published state is
@@ -1244,10 +1265,30 @@ impl PoolRecords {
     #[cold]
     #[inline(never)]
     fn ask(&self, workers: &[Arc<dyn Worker>], word: u64) -> bool {
+        if let Some(summary) = &self.summary {
+            return self.summed(summary, word);
+        }
         let Some(_claim) = self.asking.try_lock() else {
             return false;
         };
         let available = workers.iter().all(|worker| worker.published_available());
+        self.standing
+            .store(word << 1 | u64::from(available), Ordering::Release);
+        available
+    }
+
+    /// [`Self::ask`] of a list with a summary: one read of it in place of
+    /// the question of every worker, with no claim taken. A write moves a
+    /// summary before the process's word, so an answer left under `word`
+    /// is never newer than it says. A summary in flight answers no and
+    /// leaves nothing: it can settle with no move of the word behind it.
+    #[cold]
+    #[inline(never)]
+    fn summed(&self, summary: &PoolRoutingSummary, word: u64) -> bool {
+        let Some(states) = summary.try_snapshot() else {
+            return false;
+        };
+        let available = states.all_available();
         self.standing
             .store(word << 1 | u64::from(available), Ordering::Release);
         available
