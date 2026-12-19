@@ -1,10 +1,5 @@
 //! The command line of `gateway-e2e` on Unix.
 
-#![expect(
-    clippy::print_stdout,
-    reason = "a command-line tool reports on its standard streams"
-)]
-
 use std::{
     env,
     io::{self, Write},
@@ -163,15 +158,10 @@ pub(crate) fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
-        Cmd::List(args) => {
-            for cell in load(&args.cells, &[])? {
-                println!("{}: {}", cell.name, cell.cell.shows.trim());
-            }
-            Ok(ExitCode::SUCCESS)
-        }
+        Cmd::List(args) => list(args, &mut io::stdout()),
         Cmd::Run(args) => run_cells(args),
         Cmd::Mutants(args) => run_mutants(args),
-        Cmd::Coverage(args) => coverage(args),
+        Cmd::Coverage(args) => coverage(args, &mut io::stdout()),
         Cmd::Documents {
             gateway_bin,
             controller_bin,
@@ -204,18 +194,26 @@ fn run(cli: Cli) -> Result<ExitCode> {
     }
 }
 
-fn coverage(args: CoverageCmd) -> Result<ExitCode> {
+fn list(args: CellsArgs, out: &mut impl Write) -> Result<ExitCode> {
+    let cells = load(&args.cells, &[])?;
+    let lines = cells
+        .iter()
+        .try_for_each(|cell| writeln!(out, "{}: {}", cell.name, cell.cell.shows.trim()));
+    ignore_broken_pipe(lines.and_then(|()| out.flush())).context("writing list")?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn coverage(args: CoverageCmd, out: &mut impl Write) -> Result<ExitCode> {
     let coverage = Coverage::read(&load(&args.cells.cells, &[])?)?;
-    if !args.check {
-        print!("{}", coverage.tables());
-        println!("{}", coverage.totals());
-        return Ok(ExitCode::SUCCESS);
-    }
-    let findings = coverage.findings();
-    for finding in &findings {
-        println!("{finding}");
-    }
-    println!("{}", coverage.totals());
+    let (findings, body) = if args.check {
+        let findings = coverage.findings();
+        let body = findings.iter().try_for_each(|line| writeln!(out, "{line}"));
+        (findings, body)
+    } else {
+        (Vec::new(), write!(out, "{}", coverage.tables()))
+    };
+    let report = body.and_then(|()| writeln!(out, "{}", coverage.totals()));
+    ignore_broken_pipe(report.and_then(|()| out.flush())).context("writing coverage")?;
     Ok(if findings.is_empty() {
         ExitCode::SUCCESS
     } else {

@@ -297,7 +297,7 @@ fn a_stock_scorer_that_orders_by_its_rows_holds_a_ruled_request() {
         ),
         ("least-requests", json!(["least-requests"]), false),
         ("fewest-sessions", json!(["fewest-sessions"]), false),
-        ("session-affinity", json!(["session-affinity"]), false),
+        ("session-affinity", json!(["session-affinity"]), true),
     ];
     for (name, score, holds) in scorers {
         assert_eq!(held(&scored(score)), holds.then_some(false), "{name}");
@@ -403,4 +403,140 @@ fn a_rule_is_asked_of_the_whole_list_ahead_under_a_scorer_that_orders_by_its_row
     };
     assert_eq!(engine.place(&request).err(), Some(shed));
     assert_eq!(*asked.borrow(), listed, "the list, and no decision");
+}
+
+/// Excluding the preferred pin through `admits` must leave failover's affinity credit intact.
+#[test]
+fn session_affinity_failover_keeps_credit_when_route_rule_excludes_preferred() {
+    use crate::{
+        document::spec::{Assignment, Recovery, RulePlaced},
+        engine::{
+            sticky_sessions::SessionRule,
+            view::{Identity, RequestFacts},
+            SessionVerdict,
+        },
+    };
+
+    let json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "profiles": {
+            "weighted": {
+                "filter": ["healthy", "not-tried"],
+                "score": [
+                    { "session-affinity": { "weight": 3.0 } },
+                    { "least-requests": { "weight": 1.0 } }
+                ],
+                "pick": "best"
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "weighted" }]
+    });
+    let document: PolicySpec = serde_json::from_value(json).expect("spec parses");
+    let engine = hosted(engine_of(&document));
+    let list = pool(3);
+    let id = |at: usize| worker_id(list[at].as_ref());
+    let (preferred, failover) = (id(0), id(1));
+
+    // Loads 2 / 1 / 0 so with weights 3:1, clearing failover's credit ranks A, C, B.
+    for _ in 0..2 {
+        list[0].increment_load();
+    }
+    list[1].increment_load();
+
+    let rule = SessionRule {
+        assignment: Assignment::Delegate,
+        inflight_cap: 0,
+        ttl_micros: None,
+        sweep_micros: 0,
+        recovery: Recovery::Latest,
+        rule_placed: RulePlaced::Told,
+        sides: Default::default(),
+    };
+    let session = RequestFacts {
+        model: MODEL,
+        phase: Phase::Single,
+        session_key: Identity::plain("talk-1"),
+        ..RequestFacts::default()
+    }
+    .session();
+    let table = engine.loaded().document.spec.engine().sessions();
+    let _ = table.claim(session, [WorkerId(0); 2], failover, 0, &rule);
+    table.dispatched(session, SessionVerdict::Claimed(failover), failover, 0);
+    table.respilled(session, preferred, 0);
+
+    let members = PublishedList::new(Arc::clone(&list));
+    let headers = [("x-session-id", "talk-1")];
+    let excludes_preferred = |worker: &dyn Worker| worker_id(worker) != preferred;
+    let request = PlaceRequest {
+        headers: &headers,
+        admits: Some(&excludes_preferred),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    let placed = engine.place(&request).expect("failover placed").id();
+    assert_eq!(
+        placed, failover,
+        "failover keeps affinity credit over idle C"
+    );
+}
+
+/// A healthy sticky hit under `session-affinity` alone asks `admits` once for the pinned worker.
+#[test]
+fn session_affinity_sticky_hit_checks_admits_once() {
+    use crate::tracking::lease::{Outcome, Side, TransportClass};
+
+    let json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "profiles": {
+            "affinity": {
+                "filter": ["healthy", "not-tried"],
+                "score": ["session-affinity"],
+                "pick": "best"
+            }
+        },
+        "sessions": { "sticky": {} },
+        "bindings": [{ "match": { "model": "*" }, "profile": "affinity", "sessions": "sticky" }]
+    });
+    let document: PolicySpec = serde_json::from_value(json).expect("spec parses");
+    let engine = hosted(engine_of(&document));
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let headers = [("x-session-id", "talk-1")];
+
+    let mut initial = engine
+        .place(&PlaceRequest {
+            headers: &headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        })
+        .expect("initial placement");
+    let pinned = initial.id();
+    initial.sent(Side::Single);
+    initial.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+
+    let asked = RefCell::new(Vec::new());
+    let admits = |worker: &dyn Worker| {
+        asked.borrow_mut().push(worker_id(worker));
+        true
+    };
+    let placed = engine
+        .place(&PlaceRequest {
+            headers: &headers,
+            admits: Some(&admits),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        })
+        .expect("sticky hit placed")
+        .id();
+    assert_eq!(placed, pinned);
+    assert_eq!(
+        *asked.borrow(),
+        vec![pinned],
+        "sticky hit should check admits once"
+    );
 }
