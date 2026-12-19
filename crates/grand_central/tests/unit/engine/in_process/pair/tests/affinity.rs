@@ -310,7 +310,7 @@ fn capped_host(prefills: usize, decodes: usize) -> Host {
     ruled_host(2, prefills, decodes)
 }
 
-/// Count names for `TALK` in prefill, decode order.
+/// Session-number count names for `TALK` in prefill, decode order.
 fn numbers() -> [String; 2] {
     let facts = RequestFacts {
         session_key: Identity::plain(TALK),
@@ -378,8 +378,8 @@ fn a_pairs_sides_read_their_keys_count_under_the_name_the_maker_states() {
     assert_eq!(decided(true, crossed), kept, "the other side's number");
 }
 
-/// On retry, `counted_on_decode` discounts this request from the same key's count on the
-/// original decode. Without that flag the count includes it when counted under that name.
+/// When the decode is asked again, `counted_on_decode` takes this request off the key's count
+/// on its first decode. Without that flag the count includes it when counted under that name.
 #[test]
 fn a_decode_asked_again_reads_its_keys_other_requests_on_its_first_decode() {
     /// The guard counts this request under the key text. Only the others use `name`.
@@ -524,7 +524,7 @@ fn a_pairs_decision_asks_where_a_key_is_counted_under_a_capped_rule_alone() {
     assert_eq!(asked(&Host::of(1, 1)), 0, "no rule");
 }
 
-/// For either side, the full column identifies repeat holders past the eight kept rows.
+/// For either side, the full column identifies a repeat however many workers hold the prompt.
 /// With the record held until thread exit, a pending write would count as left out.
 #[test]
 fn a_pick_of_a_ninth_decode_holder_leaves_nothing_out() {

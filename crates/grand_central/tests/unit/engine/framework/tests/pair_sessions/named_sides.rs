@@ -1,4 +1,5 @@
-//! The gateway applies sticky overrides per role. `sticky_for` leaves routing keys to
+//! The sides of a pair a sessions rule names, and what it does on a side it leaves out.
+//! The gateway applies sticky overrides per role: `sticky_for` leaves routing keys to
 //! policies that handle them directly, including `manual` and `consistent_hashing`.
 
 use super::*;
@@ -341,7 +342,7 @@ fn a_decode_side_left_out_under_a_picker_that_waits_for_the_rule_stops_a_debug_b
     should_panic(expected = "on a side the rule's sides leave out")
 )]
 fn a_side_left_out_under_a_picker_that_waits_for_the_rule_is_the_rules_with_no_debug_stop() {
-    // Exercise the non-debug case with
+    // No hosted job builds with debug assertions off, so this body runs only by hand, under
     // `--config profile.dev.package.smg-grand-central.debug-assertions=false`.
     for assignment in [Assignment::Delegate, Assignment::MinLoad] {
         for (sides, _) in ONE_SIDE {
