@@ -56,9 +56,9 @@ fn follows(standby: &MemoryStore, how: Follow) {
     }
 }
 
-/// A standby holds its leader's rows and their statuses, so its list counts
-/// as proven at once when it leads: wherever it came to follow a leader over
-/// a row, and only there, whatever its first lead held, opened or not.
+/// A standby holds its leader's rows and statuses, so its list is proven at once when it leads:
+/// wherever it followed a leader over a row and only there, whatever its first lead held (opened
+/// or not).
 #[test]
 fn a_followed_list_is_proven_at_the_take_whatever_an_earlier_lead_held() {
     const PROVEN: [bool; 3] = [false; 3];
