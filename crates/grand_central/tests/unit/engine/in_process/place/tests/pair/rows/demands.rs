@@ -318,7 +318,6 @@ fn a_fault_of_the_walk_at_the_hold_answers_the_call_and_is_counted_once() {
             workers: &lists.prefills,
             cell: &cell,
             facts: Some(&short),
-            summary: None,
         };
         let pair = PairLists {
             prefill,

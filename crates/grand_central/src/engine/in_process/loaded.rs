@@ -4,7 +4,7 @@
 use std::sync::atomic::Ordering;
 use std::{ops::Deref, sync::Arc};
 
-use smg_worker::{identity::basic::Worker, runtime::PoolRoutingSummary};
+use smg_worker::identity::basic::Worker;
 
 use super::{
     document::InForce,
@@ -153,7 +153,7 @@ impl Loaded<'_, '_> {
         let number = self.document.applied;
         let members = match lent.cell.first_under(number) {
             Some(members) => members,
-            None => self.found_or_made(lent.workers, lent.cell, lent.facts, lent.summary, number),
+            None => self.found_or_made(lent.workers, lent.cell, lent.facts, number),
         };
         debug_assert!(
             Arc::ptr_eq(members.workers(), lent.workers),
@@ -178,32 +178,22 @@ impl Loaded<'_, '_> {
         workers: &'a Arc<[Arc<dyn Worker>]>,
         cell: &'a ListCell,
         facts: Option<&'a [FixedFacts]>,
-        summary: Option<&'a Arc<PoolRoutingSummary>>,
         number: u64,
     ) -> &'a PoolMembers {
         let lent = LentList {
             workers,
             cell,
             facts,
-            summary,
         };
         let spec = &self.document.spec;
-        cell.found_or_made(
-            number,
-            self.document.thread_keeps_under,
-            workers,
-            |reused| self.object.made_of(spec, lent, reused),
-        )
+        cell.found_or_made(number, self.document.thread_keeps_under, workers, || {
+            self.object.made_of(spec, lent)
+        })
     }
 }
 
 impl InProcess {
-    fn made_of(
-        &self,
-        spec: &AppliedSpec,
-        lent: LentList<'_>,
-        reused_summary: Option<&Arc<PoolRoutingSummary>>,
-    ) -> PoolMembers {
+    fn made_of(&self, spec: &AppliedSpec, lent: LentList<'_>) -> PoolMembers {
         assert!(
             lent.facts
                 .is_none_or(|facts| facts.len() == lent.workers.len()),
@@ -215,15 +205,16 @@ impl InProcess {
             lent.facts.is_none_or(ids_stand),
             "a list's facts state an id for every worker or for none, and no id twice"
         );
-        let summary = reused_summary.or(lent.summary);
         debug_assert!(
-            summary.is_none_or(|summary| summary.len() == lent.workers.len()),
+            lent.cell
+                .summary()
+                .is_none_or(|summary| summary.len() == lent.workers.len()),
             "a list's summary must match its worker count"
         );
         // `pool_members_with_fixed_facts` must ask once per worker in list order.
         let mut stated = lent.facts.unwrap_or_default().iter();
         let facts_of = |_: &Arc<dyn Worker>| stated.next().copied().unwrap_or_default();
-        self.pool_members_with_fixed_facts(spec, lent.workers, summary.cloned(), facts_of)
+        self.pool_members_with_fixed_facts(spec, lent.workers, facts_of)
     }
 
     /// Like [`Loaded::members_of`] for a request maker estimating uncached tokens with only
@@ -238,7 +229,7 @@ impl InProcess {
         if number == 0 {
             return None;
         }
-        let make = |reused: Option<&Arc<PoolRoutingSummary>>| self.made_of(spec, lent, reused);
+        let make = || self.made_of(spec, lent);
         Some(
             lent.cell
                 .found_or_made(number, spec.held_base(), lent.workers, make),

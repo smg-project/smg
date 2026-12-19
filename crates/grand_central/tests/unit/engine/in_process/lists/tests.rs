@@ -86,7 +86,6 @@ impl Lists {
             workers: &self.all,
             cell: &self.all_cell,
             facts: Some(self.all_facts.get_or_init(facts)),
-            summary: None,
         }
     }
 
@@ -100,7 +99,6 @@ impl Lists {
             workers,
             cell: &self.decode_cell,
             facts: Some(facts),
-            summary: None,
         }
     }
 }
@@ -151,8 +149,9 @@ fn first_of(cell: &ListCell) -> Option<&PoolMembers> {
     cell.0.get().map(|made| &made.members)
 }
 
-/// Allow two words for engine values and, in follower builds, two more for worker places.
-const CELL_WORDS: usize = if cfg!(feature = "follower") { 4 } else { 2 };
+/// Allow two words for engine values, one for the pre-built routing summary, and, in follower
+/// builds, two more for worker places.
+const CELL_WORDS: usize = if cfg!(feature = "follower") { 5 } else { 3 };
 
 fn take_images(engine: &InProcess, members: &PoolMembers) -> Vec<bool> {
     let records = members.records(engine.standing_spec(), engine.clock());
@@ -261,7 +260,6 @@ fn the_facts_lent_with_a_list_are_in_its_records_by_place() {
         workers: &list,
         cell: &told_cell,
         facts: Some(&facts),
-        summary: None,
     };
     let silent = LentList {
         cell: &silent_cell,
@@ -295,7 +293,6 @@ fn a_cell_holds_a_value_for_each_engine_that_asks_its_list() {
         workers: &list,
         cell: &cell,
         facts: Some(&facts),
-        summary: None,
     };
     let (ones, twos) = (one.members_of(lent), two.members_of(lent));
     assert!(!ptr::eq(ones, twos), "a value for each engine");
@@ -318,7 +315,6 @@ fn engines_that_ask_an_empty_cell_at_once_each_get_one_value() {
         workers: &list,
         cell: &cell,
         facts: None,
-        summary: None,
     };
     let together = Barrier::new(6);
     let asked: Vec<&PoolMembers> = thread::scope(|scope| {
@@ -355,6 +351,7 @@ fn a_cell_of_many_values_falls_on_a_small_stack() {
         });
         cell = ListCell(
             OnceLock::from(made),
+            None,
             #[cfg(feature = "follower")]
             OnceLock::new(),
         );
@@ -383,7 +380,6 @@ fn facts_of_another_count_than_the_list_are_refused() {
         workers: &list,
         cell: &cell,
         facts: Some(facts),
-        summary: None,
     };
     for wrong in [&facts[..0], &facts[..2], &more[..]] {
         assert!(refused(&engine, lent(wrong)).contains("one fact a worker"));
@@ -405,7 +401,6 @@ fn a_cell_lent_with_another_list_is_refused() {
         workers: &list,
         cell: &cell,
         facts: None,
-        summary: None,
     };
     assert!(Arc::ptr_eq(engine.members_of(lent).workers(), &list));
     let wrong = LentList {
@@ -429,7 +424,6 @@ fn the_values_behind_the_first_fall_with_their_cell() {
             workers: &list,
             cell: &cell,
             facts: None,
-            summary: None,
         };
         assert!(Arc::ptr_eq(engine.members_of(lent).workers(), &list));
     }
@@ -549,7 +543,6 @@ fn refused_ids(wrong: &[Vec<FixedFacts>]) {
             workers: &list,
             cell: &cell,
             facts: Some(facts.as_slice()),
-            summary: None,
         };
         let said = refused(&engine, lent);
         assert!(said.contains("for every worker or for none"), "{said}");
@@ -607,7 +600,7 @@ fn a_cell_answers_a_workers_first_place_as_a_walk_does() {
             let twice = &list[count - 1];
             assert_eq!(cell.place_of(&list, twice), Some(0), "the first of two");
             assert_eq!(cell.place_of(&list, &outsider), None, "not of the list");
-            assert_eq!(cell.1.get().is_some(), count > WALKED, "{count} workers");
+            assert_eq!(cell.2.get().is_some(), count > WALKED, "{count} workers");
         }
     }
 }
@@ -664,7 +657,8 @@ fn published_list_summary_keeps_new_lock_free_and_cold_fill_takes_no_summary_loc
     let handle = thread::spawn(move || {
         let engine = engine();
         let plain = PublishedList::new(Arc::clone(&workers_for_thread));
-        assert!(plain.summary().is_none() && plain.lent().summary.is_none());
+        assert!(plain.summary().is_none() && plain.lent().summary().is_none());
+        assert_eq!(size_of::<LentList<'_>>(), 4 * size_of::<usize>());
 
         let with_sum = PublishedList::with_summary(
             Arc::clone(&workers_for_thread),
@@ -679,18 +673,21 @@ fn published_list_summary_keeps_new_lock_free_and_cold_fill_takes_no_summary_loc
         let lent_plain_sum = with_sum.lent();
         let lent_stated_sum = stated_sum.lent();
         assert!(Arc::ptr_eq(
-            lent_plain_sum.summary.expect("with_summary lends summary"),
+            lent_plain_sum
+                .summary()
+                .expect("with_summary lends summary"),
             &summary_for_thread,
         ));
         assert!(Arc::ptr_eq(
             lent_stated_sum
-                .summary
+                .summary()
                 .expect("stating_with_summary lends summary"),
             &summary_for_thread,
         ));
         let members = engine.members_of(lent_stated_sum);
+        assert!(Arc::ptr_eq(members.workers(), stated_sum.workers()));
         assert!(Arc::ptr_eq(
-            members.summary().expect("cold fill preserves lent summary"),
+            stated_sum.summary().expect("published list keeps summary"),
             &summary_for_thread,
         ));
         tx.send(()).expect("send completion");
@@ -717,8 +714,11 @@ fn repeated_spec_reloads_on_unchanged_list_reuse_one_summary_per_worker() {
     let engine = engine();
 
     let first = engine.members_of(list.lent());
+    assert!(Arc::ptr_eq(first.workers(), list.workers()));
     assert!(Arc::ptr_eq(
-        first.summary().expect("first generation holds summary"),
+        list.lent()
+            .summary()
+            .expect("first generation holds summary"),
         &summary,
     ));
 
@@ -728,19 +728,11 @@ fn repeated_spec_reloads_on_unchanged_list_reuse_one_summary_per_worker() {
         next.generation = gen;
         let applied = AppliedSpec::validate(&next).expect("validates");
         engine.apply(applied).expect("apply higher generation");
-        let lent = if gen % 2 == 0 {
-            list.lent()
-        } else {
-            // Even when a later reload omits summary on LentList, the cell reuses its head summary.
-            LentList {
-                summary: None,
-                ..list.lent()
-            }
-        };
+        let lent = list.lent();
         let members = engine.members_of(lent);
+        assert!(Arc::ptr_eq(members.workers(), list.workers()));
         assert!(Arc::ptr_eq(
-            members
-                .summary()
+            lent.summary()
                 .expect("reloaded generation reuses one summary"),
             &summary,
         ));
@@ -1082,7 +1074,6 @@ fn a_failed_fill_at_the_chain_bound_stays_silent_and_retry_warns_once() {
         workers: reused.workers(),
         cell: reused.lent().cell,
         facts: Some(&bad_facts),
-        summary: None,
     };
     let failed = logged(|| {
         for _ in 0..2 {

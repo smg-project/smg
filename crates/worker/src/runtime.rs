@@ -18,7 +18,7 @@ use std::{
 };
 
 use arc_swap::ArcSwapOption;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::Notify;
 
 /// Observer notified immediately after a worker's live in-flight load counter
@@ -291,14 +291,20 @@ impl PoolRoutingSummary {
         Arc::new(Self {
             len,
             counts: std::array::from_fn(|_| AtomicUsize::new(0)),
-            seq: AtomicU64::new(0),
+            // Hold one in-flight count until `finish_initial` commits synchronous
+            // counts, so deferred attaches cannot expose a partial snapshot early.
+            seq: AtomicU64::new(if len == 0 { 0 } else { EPOCH_STEP + 1 }),
         })
     }
 
-    fn add_initial(&self, initial: [usize; 4]) {
+    fn finish_initial(&self, initial: [usize; 4]) {
+        if self.len == 0 {
+            return;
+        }
         for (bucket, count) in initial.into_iter().enumerate().filter(|&(_, c)| c != 0) {
             self.counts[bucket].fetch_add(count, Ordering::AcqRel);
         }
+        self.seq.fetch_sub(1, Ordering::Release);
     }
 
     /// Attach to every runtime in `runtimes` (coalescing duplicates by weight), with no size cap.
@@ -306,9 +312,11 @@ impl PoolRoutingSummary {
         let summary = Self::new_empty(runtimes.len());
         let mut initial = [0usize; 4];
         for rt in runtimes {
-            initial[rt.attach_routing_summary(Arc::downgrade(&summary)) as usize] += 1;
+            if let Some(state) = rt.attach_routing_summary(&summary) {
+                initial[state as usize] += 1;
+            }
         }
-        summary.add_initial(initial);
+        summary.finish_initial(initial);
         summary
     }
 
@@ -326,9 +334,11 @@ impl PoolRoutingSummary {
         let mut initial = [0usize; 4];
         for worker in workers {
             let runtime = basic_of(worker)?.runtime.load();
-            initial[runtime.attach_routing_summary(Arc::downgrade(&summary)) as usize] += 1;
+            if let Some(state) = runtime.attach_routing_summary(&summary) {
+                initial[state as usize] += 1;
+            }
         }
-        summary.add_initial(initial);
+        summary.finish_initial(initial);
         Some(summary)
     }
 
@@ -483,6 +493,12 @@ impl RoutingSummaries {
             summary_hook(12);
         }
     }
+}
+
+#[derive(Debug)]
+struct PendingSummary {
+    observer: Weak<PoolRoutingSummary>,
+    next: Option<Arc<PendingSummary>>,
 }
 
 #[cfg(test)]
@@ -648,6 +664,7 @@ pub struct WorkerRuntime {
     /// series at 1, or a stale code over a fresh one.
     publish_lock: Mutex<()>,
     routing_summaries: Mutex<RoutingSummaries>,
+    pending_summaries: ArcSwapOption<PendingSummary>,
     /// Last successful contact and last token or completion, in
     /// [`super::health::liveness::now_ms`] milliseconds.
     last_contact_ms: AtomicU64,
@@ -1216,6 +1233,7 @@ impl WorkerRuntime {
             published_state: AtomicU8::new(0),
             publish_lock: Mutex::new(()),
             routing_summaries: Mutex::new(RoutingSummaries::default()),
+            pending_summaries: ArcSwapOption::empty(),
             last_contact_ms: AtomicU64::new(super::health::liveness::now_ms()),
             last_token_ms: AtomicU64::new(super::health::liveness::now_ms()),
             last_waiting_reqs: AtomicI64::new(0),
@@ -1334,46 +1352,114 @@ impl WorkerRuntime {
     /// Number of live [`PoolRoutingSummary`] observers currently attached to this runtime.
     #[cfg(any(test, feature = "test-util"))]
     pub fn live_routing_summary_count(&self) -> usize {
-        let summaries = self.routing_summaries.lock();
-        summaries
+        let mut summaries = self.routing_summaries.lock();
+        self.drain_pending(&mut summaries);
+        let count = summaries
             .inline
             .iter()
             .flatten()
             .chain(&summaries.overflow)
             .filter(|(w, _)| w.strong_count() > 0)
-            .count()
+            .count();
+        self.unlock_and_drain(summaries);
+        count
     }
 
     /// Number of live [`PoolRoutingSummary`] observers currently stored past the inline slots.
     #[cfg(any(test, feature = "test-util"))]
     pub fn routing_summary_overflow_len(&self) -> usize {
-        let summaries = self.routing_summaries.lock();
-        summaries
+        let mut summaries = self.routing_summaries.lock();
+        self.drain_pending(&mut summaries);
+        let count = summaries
             .overflow
             .iter()
             .filter(|(w, _)| w.strong_count() > 0)
-            .count()
+            .count();
+        self.unlock_and_drain(summaries);
+        count
     }
 
     /// Hold the `routing_summaries` mutex so a test can verify a path does not lock it.
     #[cfg(any(test, feature = "test-util"))]
     pub fn lock_routing_summaries_for_test(&self) -> impl Drop + '_ {
-        self.routing_summaries.lock()
+        struct Guard<'a>(&'a WorkerRuntime, Option<MutexGuard<'a, RoutingSummaries>>);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                if let Some(guard) = self.1.take() {
+                    self.0.unlock_and_drain(guard);
+                }
+            }
+        }
+        Guard(self, Some(self.routing_summaries.lock()))
     }
 
-    fn attach_routing_summary(&self, observer: Weak<PoolRoutingSummary>) -> PublishedRouting {
-        let mut summaries = self.routing_summaries.lock();
-        let replaced = summaries.push(observer);
-        let code = self.published_state.load(Ordering::Relaxed);
-        drop(summaries);
-        drop(replaced);
-        classify_published_state(code)
+    fn drain_pending(&self, summaries: &mut RoutingSummaries) {
+        if self.pending_summaries.load().is_none() {
+            return;
+        }
+        let Some(mut node) = self.pending_summaries.swap(None) else {
+            return;
+        };
+        let state = classify_published_state(self.published_state.load(Ordering::Relaxed));
+        loop {
+            if let Some(summary) = node.observer.upgrade() {
+                let _ = summaries.push(Arc::downgrade(&summary));
+                summary.counts[state as usize].fetch_add(1, Ordering::AcqRel);
+                summary.seq.fetch_sub(1, Ordering::Release);
+            }
+            let Some(next) = node.next.as_ref().cloned() else {
+                break;
+            };
+            node = next;
+        }
+    }
+
+    fn unlock_and_drain<'a>(&'a self, mut guard: MutexGuard<'a, RoutingSummaries>) {
+        loop {
+            self.drain_pending(&mut guard);
+            drop(guard);
+            fence(Ordering::SeqCst);
+            if self.pending_summaries.load().is_none() {
+                return;
+            }
+            let Some(next) = self.routing_summaries.try_lock() else {
+                return;
+            };
+            guard = next;
+        }
+    }
+
+    fn attach_routing_summary(
+        &self,
+        summary: &Arc<PoolRoutingSummary>,
+    ) -> Option<PublishedRouting> {
+        if let Some(mut guard) = self.routing_summaries.try_lock() {
+            let replaced = guard.push(Arc::downgrade(summary));
+            let code = self.published_state.load(Ordering::Relaxed);
+            self.unlock_and_drain(guard);
+            drop(replaced);
+            return Some(classify_published_state(code));
+        }
+        summary.seq.fetch_add(EPOCH_STEP + 1, Ordering::AcqRel);
+        let observer = Arc::downgrade(summary);
+        self.pending_summaries.rcu(|head| {
+            Some(Arc::new(PendingSummary {
+                observer: observer.clone(),
+                next: head.as_ref().cloned(),
+            }))
+        });
+        fence(Ordering::SeqCst);
+        if let Some(guard) = self.routing_summaries.try_lock() {
+            self.unlock_and_drain(guard);
+        }
+        None
     }
 
     fn update_published_state(&self, next: impl FnOnce(u8) -> Option<u8>) -> u8 {
         let mut summaries = self.routing_summaries.lock();
         let previous = self.published_state.load(Ordering::Relaxed);
         let Some(code) = next(previous) else {
+            self.unlock_and_drain(summaries);
             return previous;
         };
         let (before, after) = (
@@ -1387,6 +1473,7 @@ impl WorkerRuntime {
             summaries.notify(before, after, store);
         }
         PUBLISHED_WORD.0.fetch_add(1, Ordering::AcqRel);
+        self.unlock_and_drain(summaries);
         previous
     }
 
@@ -1410,7 +1497,7 @@ impl WorkerRuntime {
 
     /// The lock a publish of the `smg_worker_state` series holds from the
     /// read of the facts to its last gauge write.
-    pub fn publish_lock(&self) -> parking_lot::MutexGuard<'_, ()> {
+    pub fn publish_lock(&self) -> MutexGuard<'_, ()> {
         self.publish_lock.lock()
     }
 

@@ -52,6 +52,7 @@ pub struct ListCell(
     /// Boxed: a value is aligned to cache lines of its own for the word a
     /// pick writes, which would otherwise pad every list's cell.
     OnceLock<Box<Made>>,
+    Option<Arc<PoolRoutingSummary>>,
     #[cfg(feature = "follower")] OnceLock<Box<Places>>,
 );
 
@@ -86,6 +87,25 @@ impl Drop for ListCell {
 }
 
 impl ListCell {
+    /// An empty cell carrying a pre-built routing summary for its list.
+    /// Reads no worker and takes no lock.
+    #[must_use]
+    pub fn with_summary(summary: Option<Arc<PoolRoutingSummary>>) -> Self {
+        Self(
+            OnceLock::new(),
+            summary,
+            #[cfg(feature = "follower")]
+            OnceLock::new(),
+        )
+    }
+
+    /// The pre-built routing summary attached to this cell, if any.
+    #[inline]
+    #[must_use]
+    pub fn summary(&self) -> Option<&Arc<PoolRoutingSummary>> {
+        self.1.as_ref()
+    }
+
     /// The value the cell took first, where that value was made under the
     /// document `number`: one read of the cell and one compare, in the
     /// caller's own code.
@@ -108,10 +128,9 @@ impl ListCell {
         number: u64,
         base: u64,
         workers: &Arc<[Arc<dyn Worker>]>,
-        make: impl Fn(Option<&Arc<PoolRoutingSummary>>) -> PoolMembers,
+        make: impl Fn() -> PoolMembers,
     ) -> &'a PoolMembers {
         let mut cell = self;
-        let mut summary = None;
         let mut older = 0usize;
         let mut warned = false;
         loop {
@@ -122,7 +141,7 @@ impl ListCell {
                 Box::new(Made {
                     under: number,
                     warned: warn,
-                    members: make(summary),
+                    members: make(),
                     next: Self::default(),
                 })
             });
@@ -139,9 +158,6 @@ impl ListCell {
                 Arc::ptr_eq(made.members.workers(), workers),
                 "a cell is lent with the list it stands beside"
             );
-            if summary.is_none() {
-                summary = made.members.summary();
-            }
             warned |= made.warned;
             if made.under < base {
                 older += 1;
@@ -192,7 +208,7 @@ impl ListCell {
         workers: &Arc<[Arc<dyn Worker>]>,
         worker: &Arc<dyn Worker>,
     ) -> Option<usize> {
-        let places = self.1.get_or_init(|| Box::new(Places::of(workers)));
+        let places = self.2.get_or_init(|| Box::new(Places::of(workers)));
         debug_assert!(
             places.are_of(workers),
             "a cell is lent with the list it stands beside"
@@ -288,8 +304,6 @@ pub struct LentList<'a> {
     ///   their caller; the engine's entries answer `DecisionRefused::Faulted` and count it.
     /// - The engine's task holds and counts it ([`InProcess::upkeep_faults`]).
     pub facts: Option<&'a [FixedFacts]>,
-    /// O(1) routing-state summary for `workers`, built off the request path.
-    pub summary: Option<&'a Arc<PoolRoutingSummary>>,
 }
 
 impl<'a> LentList<'a> {
@@ -305,8 +319,14 @@ impl<'a> LentList<'a> {
             workers,
             cell,
             facts: None,
-            summary: None,
         }
+    }
+
+    /// The pre-built routing summary carried by this list's cell, if any.
+    #[inline]
+    #[must_use]
+    pub fn summary(&self) -> Option<&'a Arc<PoolRoutingSummary>> {
+        self.cell.summary()
     }
 }
 
@@ -365,7 +385,6 @@ pub const fn wire_number(runtime: RuntimeType, connection: ConnectionMode) -> u3
 pub struct PublishedList {
     workers: Arc<[Arc<dyn Worker>]>,
     facts: Option<Box<[FixedFacts]>>,
-    summary: Option<Arc<PoolRoutingSummary>>,
     cell: ListCell,
 }
 
@@ -393,8 +412,7 @@ impl PublishedList {
         Self {
             workers,
             facts: None,
-            summary,
-            cell: ListCell::default(),
+            cell: ListCell::with_summary(summary),
         }
     }
 
@@ -447,8 +465,7 @@ impl PublishedList {
         Self {
             workers,
             facts: Some(facts),
-            summary,
-            cell: ListCell::default(),
+            cell: ListCell::with_summary(summary),
         }
     }
 
@@ -461,7 +478,6 @@ impl PublishedList {
             workers: &self.workers,
             cell: &self.cell,
             facts: self.facts.as_deref(),
-            summary: self.summary.as_ref(),
         }
     }
 
@@ -476,7 +492,7 @@ impl PublishedList {
     #[inline]
     #[must_use]
     pub fn summary(&self) -> Option<&Arc<PoolRoutingSummary>> {
-        self.summary.as_ref()
+        self.cell.summary()
     }
 }
 
