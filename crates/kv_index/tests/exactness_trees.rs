@@ -1,39 +1,25 @@
-//! Exactness harness: the string tree and the token tree against a reference of what they hold.
+//! Reference exactness harness for `StringTree` and `TokenTree`.
 //!
-//! The reference keeps a tree the plainest way, as entries: a text, and the tenants that stand
-//! on it. An insert makes an entry of its text and of the point where its text leaves the
-//! entries, and puts its tenant on its text and on every entry above it. The token tree holds
-//! whole pages, so there both are at a page's edge: the text is cut to its whole pages, the
-//! point is rounded down to one, and the reference takes nothing of a text under one page. A
-//! match is the longest prefix the input shares with any entry, in whole pages in the token
-//! tree, and its holders are the tenants on the shortest entry that reaches so far; a match of
-//! nothing lists none. A tenant's size is summed over the entries it stands on past the empty
-//! text. Nothing in it is a node, a page key, a clock or a lock.
+//! The reference keeps flat entries (text -> tenants) with no nodes, page keys, clocks, or locks.
+//! `TokenTree` cuts inserts and matches to whole pages and ignores inserts under one page.
 //!
-//! Seeded sequences of the trees' public calls run against each tree, each sequence on a new
-//! tree: inserts, matches, the fused match and insert for a tenant given, for the tenant matched
-//! and for none, evictions by tenant and by size, tenants removed whole and inserted again, and
-//! the string tree's match of one tenant. The string tree's texts are built of characters of one
-//! to four bytes, the two of each width past one beginning with the same byte, and are cut at
-//! any character, the empty text among them. The token tree's are built of whole pages and of
-//! loose tokens and cut at any token, so that they can end off a page's edge and under one
-//! page; that tree runs at its default page and at a page of four. Every match's answer is
-//! compared with the reference's, and a selector passed to the fused walk must run with that
-//! answer; the entries and the sizes are compared before and after every eviction, after every
-//! removal, every 32 calls and at a sequence's end.
+//! Seeded sequences run on a fresh tree per seed: inserts, matches (plus `prefix_match_tenant` on
+//! `StringTree`), fused `match_and_insert` and `match_and_insert_with_hash` (given, matched, or no
+//! tenant), per-tenant and global evictions, and `remove_tenant_all` with reinsertion. String
+//! texts use 1- to 4-byte UTF-8 (two chars per multi-byte width sharing a first byte), cut at any
+//! char including empty; token texts mix whole pages and loose tokens at default page size and
+//! page size 4. Every match answer is held to the reference, and a selector passed to the fused
+//! walk must see that answer; entries and sizes are compared before and after every eviction,
+//! after every removal, every 32 calls, and at sequence end.
 //!
-//! Which entry an eviction takes follows the trees' clocks, which the reference does not keep.
-//! Of an eviction with something to take three things are held: the size falls, the tenant's or
-//! the tree's; the tree's own listing adds no entry and no tenant to one; and an eviction by
-//! tenant takes no other tenant off an entry. The reference then goes on from that listing. The
-//! size an eviction ends at against its budget, and which entries leave, are not held.
+//! Eviction choice follows the trees' clocks, which the reference does not keep. Above budget,
+//! three things are held: size falls, the tree's listing adds no entry or tenant, and per-tenant
+//! eviction removes no other tenant; the reference then continues from that listing. Ending size
+//! against `max_size` and which entries leave are not held.
 //!
-//! One test a tree: a tree's clock is one counter for the whole process, which a second test of
-//! the same tree, run beside the first, would advance between the first's calls.
-//! `KV_INDEX_TREE_CALLS` (default 1000 a seed) and `KV_INDEX_TREE_SEEDS` (default 3) scale a
-//! test, and `KV_INDEX_EXACTNESS_SEED` is the base its seeds are derived from. A check that
-//! fails inside a sequence names that sequence's seed, which is the base for the first sequence
-//! alone: to see it again, run the test again with the same variables.
+//! One test per tree: each tree's clock is process-wide, so parallel tests of one tree would
+//! shift timestamps. Env vars: `KV_INDEX_TREE_CALLS` (default 1000), `KV_INDEX_TREE_SEEDS`
+//! (default 3), `KV_INDEX_EXACTNESS_SEED` (base seed; rerun with the same vars to replay).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -45,21 +31,17 @@ use kv_index::{StringMatchResult, StringTree, TenantId, TokenMatchResult, TokenT
 mod common;
 use common::Rng;
 
-/// A text as the reference counts it, one unit a character of the string tree or a token of the
-/// token tree.
+/// Text units: UTF-8 scalar values (`StringTree`) or token IDs (`TokenTree`).
 type Text = Vec<u32>;
-/// Every entry of a tree: its text, and the tenants that stand on it.
 type Entries = BTreeMap<Text, BTreeSet<String>>;
 
-/// What the string tree counts for a tenant on a node past the root beside the node's
-/// characters (`StringTree::total_char_size`).
+/// Per-non-root-node weight charged by `StringTree::total_char_size`.
 const NODE_WEIGHT: usize = 1024;
-/// The most holders a match lists.
+/// Mirrors `MATCHED_TENANTS_CAP` (not re-exported).
 const HOLDERS_LISTED: usize = 8;
-/// More tenants than a match lists.
+/// Must exceed `HOLDERS_LISTED` to exercise the cap.
 const TENANTS: usize = 10;
-/// Characters of one to four bytes; the two of each width past one begin with the same byte, so
-/// the bytes of two texts can part inside a character.
+/// 1- to 4-byte UTF-8 chars; multi-byte pairs share a first byte to test mid-char divergence.
 const CHARACTERS: [char; 9] = ['a', 'b', ' ', 'é', 'è', '日', '時', '😀', '😁'];
 
 fn common_units(a: &[u32], b: &[u32]) -> usize {
@@ -76,15 +58,12 @@ fn string_of(text: &[u32]) -> String {
         .collect()
 }
 
-/// The reference of one tree.
 struct Reference {
-    /// A tree holds a text in whole units of this many: one for the string tree, a page for the
-    /// token tree.
+    /// Alignment unit: 1 for `StringTree`, `page_size` for `TokenTree`.
     unit: usize,
-    /// What an entry past the empty text counts for a tenant on it beside the units it adds to
-    /// the entry above.
+    /// Extra per-non-root-entry size weight (`NODE_WEIGHT` or 0).
     weight: usize,
-    /// The empty text is an entry from the start, and every insert puts its tenant on it.
+    /// Always contains the empty root entry.
     entries: Entries,
 }
 
@@ -97,7 +76,6 @@ impl Reference {
         }
     }
 
-    /// How far `text` runs along any entry, in whole units.
     fn reach(&self, text: &[u32]) -> usize {
         self.entries
             .keys()
@@ -106,7 +84,6 @@ impl Reference {
             .unwrap_or(0)
     }
 
-    /// The tenants on the shortest entry that starts with `prefix`; none where no entry does.
     fn tenants_at(&self, prefix: &[u32]) -> BTreeSet<String> {
         self.entries
             .iter()
@@ -116,8 +93,6 @@ impl Reference {
             .unwrap_or_default()
     }
 
-    /// The longest entry above `path`, one that `path` starts with and is longer than; the
-    /// empty text where there is none.
     fn above(&self, path: &[u32]) -> &[u32] {
         self.entries
             .keys()
@@ -126,16 +101,12 @@ impl Reference {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// A match: how far `text` runs along the entries, and the tenants on the shortest entry
-    /// that reaches so far, which is the empty text for a match of nothing.
     fn matched(&self, text: &[u32]) -> (usize, BTreeSet<String>) {
         let reach = self.reach(text);
         (reach, self.tenants_at(&text[..reach]))
     }
 
-    /// A tenant's own match: how far `text` runs along the entries that hold `tenant` on
-    /// themselves and on every entry above them, the empty text apart. It is not rounded to
-    /// whole units: the string tree alone is asked.
+    /// `StringTree::prefix_match_tenant`: needs `tenant` on the entry and all non-root ancestors.
     fn matched_of(&self, text: &[u32], tenant: &str) -> usize {
         self.entries
             .keys()
@@ -149,10 +120,7 @@ impl Reference {
             .unwrap_or(0)
     }
 
-    /// An insert: `tenant` stands on `text`, cut to whole units, and on every entry above it.
-    /// Where the end of the cut text, or the point where it leaves the entries, is no entry
-    /// yet, it becomes one, with the tenants of the shortest entry that passes through it, or
-    /// with none.
+    /// Adds `tenant` along aligned `text` prefixes, creating split and endpoint entries as needed.
     fn insert(&mut self, text: &[u32], tenant: &str) {
         let text = &text[..text.len() / self.unit * self.unit];
         for cut in [self.reach(text), text.len()] {
@@ -168,9 +136,6 @@ impl Reference {
         }
     }
 
-    /// A tenant removed whole: it leaves every entry, the empty text too. An entry it leaves
-    /// with no tenant and no entry below goes, and so does each entry above that is then in
-    /// that state; the empty text stays. Reports whether the tenant stood on any entry.
     fn remove_tenant(&mut self, tenant: &str) -> bool {
         let stood: Vec<Text> = self
             .entries
@@ -178,7 +143,7 @@ impl Reference {
             .filter_map(|(path, tenants)| tenants.remove(tenant).then(|| path.clone()))
             .collect();
         let removed = !stood.is_empty();
-        // The map's order reversed: an entry below is asked ahead of the one above it.
+        // Reverse order prunes children before parents.
         for mut path in stood.into_iter().rev() {
             while !path.is_empty()
                 && self.entries.get(&path).is_some_and(BTreeSet::is_empty)
@@ -194,8 +159,6 @@ impl Reference {
         removed
     }
 
-    /// The size of every tenant that holds something: for each entry it stands on past the
-    /// empty text, the units past the entry above and the weight.
     fn sizes(&self) -> BTreeMap<String, usize> {
         let mut sizes = BTreeMap::new();
         for (path, tenants) in self.entries.iter().filter(|(path, _)| !path.is_empty()) {
@@ -207,9 +170,7 @@ impl Reference {
         sizes
     }
 
-    /// After an eviction the reference takes what the tree lists, held to what an eviction may
-    /// do: it adds no entry and no tenant to one, and where it names its tenant (`of`), no
-    /// other leaves an entry.
+    /// Adopts post-eviction entries after asserting nothing was added and no other tenant left.
     fn take(&mut self, listed: Entries, of: Option<&str>, at: &str) {
         for (path, tenants) in &listed {
             assert!(
@@ -233,7 +194,6 @@ impl Reference {
     }
 }
 
-/// A match as either tree answers it.
 #[derive(Debug, PartialEq, Eq)]
 struct Answer {
     tenant: String,
@@ -272,7 +232,6 @@ impl From<&TokenMatchResult> for Answer {
     }
 }
 
-/// One tree, under the calls both trees have.
 enum Production {
     Text(StringTree),
     Tokens(TokenTree),
@@ -286,8 +245,7 @@ impl Production {
         }
     }
 
-    /// Whether the reference takes an insert of `text`. It takes none of a text under one page
-    /// of the token tree: the tree must hold nothing of it, and must not list its tenant for it.
+    /// `TokenTree` ignores inserts shorter than one page.
     fn holds(&self, text: &[u32]) -> bool {
         match self {
             Self::Text(_) => true,
@@ -316,7 +274,6 @@ impl Production {
         }
     }
 
-    /// The fused walk that asks `select` for the tenant to insert for, with no path hash.
     fn match_and_insert_with<'t>(
         &self,
         text: &[u32],
@@ -373,7 +330,6 @@ impl Production {
         }
     }
 
-    /// The size the tree keeps for every tenant that holds something.
     fn sizes(&self) -> BTreeMap<String, usize> {
         let sizes = match self {
             Self::Text(tree) => tree.get_tenant_char_count(),
@@ -382,14 +338,13 @@ impl Production {
         sizes.into_iter().filter(|(_, size)| *size > 0).collect()
     }
 
-    /// Every entry the tree lists, and the empty text, with no tenant unless the tree lists it.
-    /// The string tree's snapshot names each node by its edge, a node ahead of its children,
-    /// and keeps a node with no tenant; the token tree lists its entries that have a tenant.
+    /// Lists entries (always including root). `StringTree::snapshot` yields edges in preorder and
+    /// retains empty-tenant nodes; `TokenTree::iter_entries` yields only entries with a tenant.
     fn entries(&self) -> Entries {
         let mut entries = Entries::from([(Text::new(), BTreeSet::new())]);
         match self {
             Self::Text(tree) => {
-                // The paths that are still owed children.
+                // Preorder stack of (path, remaining_children).
                 let mut open: Vec<(String, u32)> = Vec::new();
                 for node in tree.snapshot().nodes {
                     let above = open.last().map_or("", |(path, _)| path.as_str());
@@ -415,9 +370,7 @@ impl Production {
         entries
     }
 
-    /// A few units to build a text of: a character or two; a page of six, which are three pairs
-    /// that part at their last token, or loose tokens, from one to a whole page of them: fewer
-    /// than a page shift what follows against the pages.
+    /// 1-2 chars, 3 page pairs parting at the last token, or loose tokens that shift alignment.
     fn piece(&self, rng: &mut Rng) -> Text {
         match self {
             Self::Text(_) => (0..rng.range(1, 2))
@@ -435,8 +388,6 @@ impl Production {
         }
     }
 
-    /// The five texts a run's texts start from: three to eight pieces, behind a part of the
-    /// stem before, from nothing of it to the whole; the first has no stem before it.
     fn stems(&self, rng: &mut Rng) -> Vec<Text> {
         let mut stems: Vec<Text> = Vec::new();
         for _ in 0..5 {
@@ -452,7 +403,6 @@ impl Production {
         stems
     }
 
-    /// A text: empty, or a stem, whole or cut anywhere, with up to three pieces behind it.
     fn text(&self, stems: &[Text], rng: &mut Rng) -> Text {
         if rng.chance(1, 24) {
             return Text::new();
@@ -471,8 +421,7 @@ impl Production {
     }
 }
 
-/// What the runs of a test met: a corpus that stops covering one of these fails its test,
-/// `texts_parting_inside_a_character` the string tree's alone.
+/// Corpus-coverage counters asserted at the end of `run_seeds`.
 #[derive(Default)]
 struct Met {
     matches_above_zero: usize,
@@ -484,8 +433,6 @@ struct Met {
     tenants_come_again: usize,
 }
 
-/// Holds one answer of a tree to the reference's match of `text`, as the reference stands
-/// ahead of the call.
 fn assert_answer(
     at: &str,
     production: &Production,
@@ -500,9 +447,8 @@ fn assert_answer(
         (matched, text.len()),
         "{at}: the units matched and the units of the input"
     );
-    // The tenant named is one of the holders. A match of nothing names one of the tenants on
-    // the empty text, but in the token tree none where the input has a page. Where there is
-    // none to name, the name is `empty`.
+    // On a 0-match, both trees name a root tenant unless TokenTree got >= 1 page;
+    // with no candidate, both return the synthetic "empty" sentinel.
     let named = match production {
         _ if matched > 0 => holders.clone(),
         Production::Tokens(tree) if text.len() >= tree.page_size() => BTreeSet::new(),
@@ -517,8 +463,6 @@ fn assert_answer(
             answer.tenant
         );
     }
-    // The holders listed are holders, each once, all of them up to the most a match lists. A
-    // match of nothing lists none.
     let holders = if matched > 0 {
         holders
     } else {
@@ -542,8 +486,7 @@ fn assert_answer(
         .filter(|_| !reference.entries.contains_key(&text[..matched]))
     {
         met.matches_ending_inside_an_entry += 1;
-        // Counted for the string tree: the input's next character and the entry's begin with
-        // the same byte, so the two texts' bytes part inside a character.
+        // Matching first bytes at the mismatch point means UTF-8 bytes part mid-character.
         let first_byte = |unit: &u32| string_of(&[*unit]).bytes().next();
         if matches!(production, Production::Text(_))
             && text.get(matched).map(first_byte) == Some(first_byte(&entry[matched]))
@@ -553,8 +496,6 @@ fn assert_answer(
     }
 }
 
-/// Holds what a tree lists and counts to the reference: every entry with its tenants, every
-/// tenant's size and the total.
 fn assert_state(at: &str, production: &Production, reference: &Reference) {
     let entries = production.entries();
     assert!(
@@ -603,7 +544,6 @@ fn assert_state(at: &str, production: &Production, reference: &Reference) {
     }
 }
 
-/// One seeded sequence of calls on one tree, every answer held to the reference.
 fn run(production: &Production, seed: u64, calls: usize, label: &str, met: &mut Met) {
     let mut rng = Rng::new(seed);
     let mut reference = production.reference();
@@ -618,7 +558,6 @@ fn run(production: &Production, seed: u64, calls: usize, label: &str, met: &mut 
         if op <= 87 {
             met.empty_texts += usize::from(text.is_empty());
         }
-        // The tenant this call inserts the text for, if it inserts.
         let inserted: Option<&str> = match op {
             0..=29 => {
                 let answer = production.match_and_insert(&text, tenant);
@@ -626,9 +565,6 @@ fn run(production: &Production, seed: u64, calls: usize, label: &str, met: &mut 
                 Some(tenant)
             }
             30..=51 => {
-                // A request goes to the tenant its match names, or nowhere where that is none of
-                // the run's tenants; one that matched nothing goes to `tenant`, or one time in
-                // four nowhere.
                 let nowhere = rng.chance(1, 4);
                 let mut seen: Option<Answer> = None;
                 let mut routed = None;
@@ -668,11 +604,8 @@ fn run(production: &Production, seed: u64, calls: usize, label: &str, met: &mut 
                 Some(tenant)
             }
             88..=95 => {
-                // The tree must equal the reference here, so that `take` below adopts only what
-                // this eviction changed.
+                // Sync check before eviction so `take` adopts only what this eviction changed.
                 assert_state(&at, production, &reference);
-                // An eviction, of one tenant or of the tree, to nothing, a quarter, a half or
-                // three quarters of its size, rounded down.
                 let of = rng.chance(1, 2).then_some(tenant);
                 let before = of.map_or_else(|| production.total(), |of| production.size_of(of));
                 let max_size = before * rng.below(4) / 4;
@@ -681,9 +614,6 @@ fn run(production: &Production, seed: u64, calls: usize, label: &str, met: &mut 
                     None => production.evict_to(max_size),
                 }
                 let after = of.map_or_else(|| production.total(), |of| production.size_of(of));
-                // An eviction with a size above its budget must lower that size; any other must
-                // leave it, and the state check below holds the tree to the reference as it
-                // stood.
                 assert!(
                     if before > max_size {
                         after < before
@@ -730,7 +660,6 @@ fn env_or(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// Every seed of a test: `run` it on a new tree, then hold the corpus to what it must cover.
 fn run_seeds(label: &str, tree: impl Fn() -> Production, inside_a_character: bool) {
     let calls = env_or("KV_INDEX_TREE_CALLS", 1000) as usize;
     let seeds = env_or("KV_INDEX_TREE_SEEDS", 3);
@@ -740,7 +669,6 @@ fn run_seeds(label: &str, tree: impl Fn() -> Production, inside_a_character: boo
         let seed = base.wrapping_add(seed.wrapping_mul(0x9e37));
         run(&tree(), seed, calls, label, &mut met);
     }
-    // Reached only once every check of every sequence held.
     let thin = |what: &str| {
         format!(
             "{label}: every check held, but the corpus made no {what} (base seed {base}, \
@@ -776,7 +704,6 @@ fn the_string_tree_answers_as_the_reference_at_every_call() {
     run_seeds("string tree", || Production::Text(StringTree::new()), true);
 }
 
-/// At the default page and at a page of four.
 #[test]
 fn the_token_tree_answers_as_the_reference_at_every_call() {
     run_seeds("token tree", || Production::Tokens(TokenTree::new()), false);
