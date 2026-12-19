@@ -554,7 +554,7 @@ pub fn build_model_card(
     labels: &HashMap<String, String>,
     model_aliases: &HashMap<String, String>,
 ) -> ModelCard {
-    let name = Endpoint::redacted_str(&config.url);
+    let name = config.redacted_url();
     let mut card = card_from_labels(config.models.find(model_id), model_id, labels, Some(&name));
 
     // Keep the card's own aliases and attach each new alias once. The map

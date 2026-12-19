@@ -1605,8 +1605,12 @@ fn a_registration_warns_of_a_skipped_context_window_label_and_a_label_update_doe
     assert!(logs_contain(
         "worker=http://***@worker:8080 label=context_length value=abc bytes=3"
     ));
-    let (followed, changed) = model_card_for_labels(&card, &labels, &labels);
-    assert_eq!((followed.context_length, changed), (Some(4096), Vec::new()));
+    let now = labels_of(&[("context_length", "abc"), ("max_model_len", "8192")]);
+    let (followed, changed) = model_card_for_labels(&card, &labels, &now);
+    assert_eq!(
+        (followed.context_length, changed),
+        (Some(8192), vec!["context_length"])
+    );
     logs_assert(|lines: &[&str]| {
         let logged = lines
             .iter()
@@ -1619,6 +1623,60 @@ fn a_registration_warns_of_a_skipped_context_window_label_and_a_label_update_doe
         }
     });
     assert!(!logs_contain("secret"));
+}
+
+/// No URL door holds a controller's row, so the warning names its worker by
+/// the spec's own mask. With no rank base stated, the userinfo runs to the
+/// last `@`: a token before a host of digits is masked, and a rank's host too.
+#[tracing_test::traced_test]
+#[test]
+fn a_skipped_context_window_label_names_its_worker_by_the_specs_own_mask() {
+    let labels = labels_of(&[("context_length", "abc"), ("max_model_len", "4096")]);
+    for url in ["http://token@2130706433", "grpc://engine:9000@1"] {
+        build_model_card("m", &WorkerSpec::new(url), &labels, &HashMap::new());
+    }
+    assert!(!logs_contain("token"));
+    assert!(logs_contain(
+        "worker=http://***@2130706433 label=context_length"
+    ));
+    assert!(logs_contain("worker=grpc://***@1 label=context_length"));
+}
+
+fn registered_card(window_by_hand: Option<u32>, labels: &HashMap<String, String>) -> ModelCard {
+    let mut spec = WorkerSpec::new("http://worker:8080");
+    if let Some(window) = window_by_hand {
+        let own = ModelCard::new("m").with_context_length(window);
+        spec.models = WorkerModels::Single(Box::new(own));
+    }
+    build_model_card("m", &spec, labels, &HashMap::new())
+}
+
+/// A label update takes a window for the labels' own where it equals the
+/// count they gave before: registration builds the same card from a window
+/// set by hand and from that count (#13445).
+#[test]
+fn a_context_window_set_by_hand_to_its_first_labels_count_follows_a_label_update() {
+    let before = labels_of(&[("context_length", "4096")]);
+    let now = labels_of(&[("context_length", "8192")]);
+    let card = registered_card(Some(4096), &before);
+    let (followed, _) = model_card_for_labels(&card, &before, &now);
+    assert_eq!(followed.context_length, Some(8192));
+    assert_eq!(card, registered_card(None, &before));
+}
+
+/// The same behind a label with no count. A window set by hand to another
+/// count stands.
+#[test]
+fn a_context_window_set_by_hand_to_a_later_labels_count_follows_a_label_update() {
+    let before = labels_of(&[("context_length", "abc"), ("max_model_len", "4096")]);
+    let now = labels_of(&[("context_length", "abc"), ("max_model_len", "8192")]);
+    let card = registered_card(Some(4096), &before);
+    let (followed, _) = model_card_for_labels(&card, &before, &now);
+    assert_eq!(followed.context_length, Some(8192));
+    assert_eq!(card, registered_card(None, &before));
+    let apart = registered_card(Some(2048), &before);
+    let (stands, changed) = model_card_for_labels(&apart, &before, &now);
+    assert_eq!((stands.context_length, changed), (Some(2048), Vec::new()));
 }
 
 #[tokio::test]
