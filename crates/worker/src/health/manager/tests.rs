@@ -3335,6 +3335,119 @@ async fn test_flush_cache_all_no_workers() {
 }
 
 #[tokio::test]
+async fn test_flush_cache_all_redacts_credentialed_urls() {
+    let ok_base = spawn_admin_stub(StatusCode::OK).await;
+    let fail_base = spawn_admin_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+    let ok_addr = ok_base.strip_prefix("http://").unwrap();
+    let fail_addr = fail_base.strip_prefix("http://").unwrap();
+    let ok_url = format!("http://user:oksecret@{ok_addr}?token=qok");
+    let fail_url = format!("http://admin:failsecret@{fail_addr}?token=qfail");
+
+    let registry = WorkerRegistry::new();
+    registry.register(make_worker(&ok_url, 1, 1)).unwrap();
+    registry.register(make_worker(&fail_url, 1, 1)).unwrap();
+
+    let result = WorkerManager::flush_cache_all(&registry).await;
+    assert_eq!(result.successful, vec![format!("http://***@{ok_addr}")]);
+    assert_eq!(result.failed.len(), 1);
+    assert_eq!(result.failed[0].0, format!("http://***@{fail_addr}"));
+
+    let (result, raw_keys) = WorkerManager::flush_cache_all_with_keys(&registry).await;
+    assert_eq!(result.successful, vec![format!("http://***@{ok_addr}")]);
+    assert_eq!(result.failed.len(), 1);
+    assert_eq!(result.failed[0].0, format!("http://***@{fail_addr}"));
+    assert_eq!(raw_keys, vec![ok_url]);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stubs and concurrent flush task live for the duration of the test"
+)]
+async fn test_flush_cache_all_drops_completed_worker_before_slow_peer_finishes() {
+    use tokio::sync::watch;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let (fast_done_tx, mut fast_done_rx) = watch::channel(false);
+    let (slow_started_tx, mut slow_started_rx) = watch::channel(false);
+    let (release_slow_tx, release_slow_rx) = watch::channel(false);
+
+    let fast_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fast_url = format!("http://{}", fast_listener.local_addr().unwrap());
+    let fast_url_for_stub = fast_url.clone();
+    let registry_for_stub = Arc::clone(&registry);
+    let fast_app = axum::Router::new().route(
+        "/flush_cache",
+        axum::routing::post(move || {
+            let registry = Arc::clone(&registry_for_stub);
+            let url = fast_url_for_stub.clone();
+            let done_tx = fast_done_tx.clone();
+            async move {
+                assert!(registry.remove_by_url(&url).is_some());
+                let _ = done_tx.send(true);
+                StatusCode::OK
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        axum::serve(fast_listener, fast_app).await.unwrap();
+    });
+
+    let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_url = format!("http://{}", slow_listener.local_addr().unwrap());
+    let slow_app = axum::Router::new().route(
+        "/flush_cache",
+        axum::routing::post(move || {
+            let started_tx = slow_started_tx.clone();
+            let mut release_rx = release_slow_rx.clone();
+            async move {
+                let _ = started_tx.send(true);
+                let _ = release_rx.wait_for(|&go| go).await;
+                StatusCode::OK
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        axum::serve(slow_listener, slow_app).await.unwrap();
+    });
+
+    let fast_worker = make_worker(&fast_url, 1, 1);
+    let fast_weak = Arc::downgrade(&fast_worker);
+    registry.register(fast_worker).unwrap();
+    registry.register(make_worker(&slow_url, 1, 1)).unwrap();
+
+    let registry_for_flush = Arc::clone(&registry);
+    let flush_task =
+        tokio::spawn(
+            async move { WorkerManager::flush_cache_all_with_keys(&registry_for_flush).await },
+        );
+
+    fast_done_rx.wait_for(|&done| done).await.unwrap();
+    slow_started_rx.wait_for(|&started| started).await.unwrap();
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while fast_weak.strong_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let strong_count_while_slow_in_flight = fast_weak.strong_count();
+
+    let _ = release_slow_tx.send(true);
+    let (result, mut raw_keys) = flush_task.await.unwrap();
+
+    assert_eq!(
+        strong_count_while_slow_in_flight, 0,
+        "completed worker Arc must drop before slow peer finishes"
+    );
+    raw_keys.sort();
+    let mut expected = vec![fast_url, slow_url];
+    expected.sort();
+    assert_eq!(raw_keys, expected);
+    assert!(result.failed.is_empty());
+}
+
+#[tokio::test]
 async fn test_profile_all_targets_single_worker_via_url_filter() {
     let url_a = spawn_admin_stub(StatusCode::OK).await;
     let url_b = spawn_admin_stub(StatusCode::OK).await;
