@@ -171,7 +171,7 @@ fn deepest(index: &dyn CacheIndex, hashes: &[u64], within: u64, cap: usize) -> V
 
 /// A worker's stored chain is named under its number, as deep as it holds the request, within
 /// the numbers and cap a table asks; a gateway's index answers by the same lookup
-/// (`kv_index/index_backend.rs`).
+/// (`model_gateway/src/policies/kv_index/index_backend.rs`).
 #[test]
 fn a_stored_chain_is_named_under_its_workers_number_within_the_cap() {
     let bed = Bed::new();
@@ -198,7 +198,7 @@ fn a_stored_chain_is_named_under_its_workers_number_within_the_cap() {
 /// gateway's own (`KvEventMonitor::index`); the same lending says its first block once stored.
 /// In an index that holds a block, a row whose lane heard no batch has its number and no
 /// block: the holder's statement makes its place, as a gateway's stream task does
-/// (`event_monitor/index_sink.rs`).
+/// (`model_gateway/src/policies/kv_index/event_monitor/index_sink.rs`).
 #[test]
 fn a_row_with_a_place_and_no_batch_has_its_number_and_no_block() {
     let bed = Bed::new();

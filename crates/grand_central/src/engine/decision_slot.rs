@@ -50,7 +50,7 @@ impl DecisionSlot {
 
     /// Enter before deciding or applying a lease event. Keep the guard for exactly the turn.
     /// Guards may drop in any order. The newest live guard names the thread, even when renewed
-    /// by assignment. Dropping the last guard clears the name.
+    /// by assignment. Dropping the only remaining guard clears the name.
     ///
     /// Once the thread's guard list is destroyed, a thread-local destructor can still enter a
     /// slot. Dropping any guard then clears the name because older guards are no longer known.

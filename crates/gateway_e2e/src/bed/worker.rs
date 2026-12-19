@@ -44,7 +44,6 @@ pub struct Worker {
     pub(super) place: WorkerPlace,
     /// Whether the worker is currently listed on the gateways.
     pub(super) listed: bool,
-    /// Whether the worker's process is running.
     pub(super) alive: bool,
     /// Generation requests counted before earlier stops of this worker.
     pub(super) prior_received: u64,
@@ -55,7 +54,6 @@ pub struct Worker {
 }
 
 impl Worker {
-    /// Whether the worker is currently listed on the gateways.
     pub(crate) fn is_listed(&self) -> bool {
         self.listed
     }
@@ -120,7 +118,8 @@ impl Bed {
         Ok(())
     }
 
-    /// Waits by `deadline` until `worker`'s admin API lists its listener and its HTTP health route answers.
+    /// Waits by `deadline` until `worker`'s admin API lists its listener and its HTTP health
+    /// route answers.
     pub(super) async fn wait_worker(&mut self, worker: &Worker, deadline: Instant) -> Result<()> {
         let client = self.client.clone();
         // A mock worker lists a listener only once it has bound the worker's port.

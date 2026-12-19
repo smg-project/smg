@@ -52,8 +52,8 @@ impl GatewayWorker {
 
     /// The handle of the worker Grand Central placed a realtime session on. The session's load
     /// guard is made here from the engine's answer ([`Placed::guard`]), so the engine hears the
-    /// dispatch now; the handle keeps the guard, and the count the session owes for the external
-    /// router's send, to its own end ([`PlacedWorker`]).
+    /// dispatch now; the handle keeps the guard to its own end ([`PlacedWorker`]), and the count
+    /// the session owes until the external router's send takes it.
     pub(crate) fn placed(placed: &Placed, headers: Option<&HeaderMap>) -> Arc<dyn ExternalWorker> {
         let guard = placed.guard(extract_routing_key(headers));
         Arc::new(PlacedWorker {
@@ -282,7 +282,7 @@ impl ExternalRouterAdapter {
     /// gateway's own HTTP routers do: reserved once before dispatch, resolved once on the router's
     /// answer (`tenant_rate_limit`). A denied request never reaches the provider router, so its
     /// request and refusal are counted here. The reservation is keyed by the canonical name of
-    /// `model_id` (an alias resolved through the registry); the count carries the route's name.
+    /// `model_id` (an alias resolved through the registry); the count carries the requested name.
     async fn route_reserved<T, F, Fut>(
         &self,
         tenant_meta: &TenantRequestMeta,
@@ -305,7 +305,7 @@ impl ExternalRouterAdapter {
         // Resolve once, here, so the reservation is keyed by the canonical model ID, as on the
         // regular and the disaggregated routers: the limiter's per-model rules match that name,
         // and an alias (configured, or a provider's discovered variant) is registered against
-        // the served one. The provider router and a refusal's count get the route's own name.
+        // the served one. The provider router and a refusal's count get the requested name.
         let requested_model = model_id;
         let canonical_model = self.worker_registry.resolve_model_alias(model_id);
         let model_id = canonical_model.as_deref().unwrap_or(model_id);

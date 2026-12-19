@@ -1,9 +1,8 @@
-//! The parts of a request every engine client reads alike: the constraint a
-//! chat request's `response_format` asks for, and a plain generate request's sampling
-//! parameters with the shared defaults applied, and the one structured constraint
-//! a completion or plain request names. Each client places the values in its own
-//! proto; what differs between engines (the constraint variant, how a disabled
-//! `top_k` is spelled, which fields its proto has) stays in the client.
+//! The parts of a request every engine client reads alike: the constraint a chat request's
+//! `response_format` asks for, a plain generate request's sampling parameters with the shared
+//! defaults applied, and the one structured constraint a completion or plain request names. Each
+//! client places the values in its own proto; what differs between engines (the constraint
+//! variant, how a disabled `top_k` is spelled, which fields its proto has) stays in the client.
 
 use std::collections::HashMap;
 
@@ -14,11 +13,10 @@ use openai_protocol::{
     sampling_params::SamplingParams as GenerateSamplingParams,
 };
 
-/// The constraint a chat request's `response_format` puts on the output, with
-/// its text: a JSON schema (`{"type":"object"}` for `json_object`, the given
-/// schema for `json_schema`), or a structural tag (the object as it arrived,
-/// `type` included, which is what the engines' own servers hand their grammar
-/// compiler); nothing for `text` or none.
+/// The constraint a chat request's `response_format` puts on the output, with its text: a JSON
+/// schema (`{"type":"object"}` for `json_object`, the given schema for `json_schema`), or a
+/// structural tag (the object as it arrived, `type` included, which is what the engines' own
+/// servers hand their grammar compiler); nothing for `text` or none.
 pub fn response_format_constraint(
     request: &ChatCompletionRequest,
 ) -> Result<Option<(ConstraintKind, String)>, String> {
@@ -40,13 +38,11 @@ pub fn response_format_constraint(
         .map_err(|e| format!("Failed to serialize the response_format constraint: {e}"))
 }
 
-/// Which of a chat body's own format fields request building set aside: the
-/// tool constraint it hands the builder answers them (a table's tag stands in
-/// for a JSON `response_format`; the whole turn's grammar for the `regex` and
-/// the `ebnf` as well), so the engine's request carries that constraint alone
-/// and no client weighs the two against each other. A field set aside reads as
-/// absent, which is what each engine's precedence between the body's format
-/// and a tool constraint sees.
+/// Which of a chat body's own format fields request building set aside: the tool constraint it
+/// hands the builder answers them (a table's tag stands in for a JSON `response_format`; the
+/// whole turn's grammar for the `regex` and the `ebnf` as well), so the engine's request carries
+/// that constraint alone and no client weighs the two. A field set aside reads as absent, which
+/// is what each engine's precedence between the body's format and a tool constraint sees.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FormatSetAside {
     /// The constraint answers the `response_format`.
@@ -55,11 +51,10 @@ pub struct FormatSetAside {
     pub grammar: bool,
 }
 
-/// What constrains the output beside the body's own format fields: the tool
-/// constraint request building shaped for the worker (its kind and its text),
-/// if any, and which of the body's own format fields it answers. A Messages
-/// body names no format of its own, so its builders read the tool constraint
-/// alone.
+/// What constrains the output beside the body's own format fields: the tool constraint request
+/// building shaped for the worker (its kind and its text), if any, and which of the body's own
+/// format fields it answers. A Messages body names no format of its own, so its builders read
+/// the tool constraint alone.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OutputConstraint {
     pub tool: Option<(String, String)>,
@@ -76,10 +71,9 @@ impl OutputConstraint {
     }
 }
 
-/// A chat body's own format constraints as the engine's request reads them:
-/// the constraint its `response_format` asks for
-/// ([`response_format_constraint`]), its `ebnf` and its `regex`, each absent
-/// when set aside.
+/// A chat body's own format constraints as the engine's request reads them: the constraint its
+/// `response_format` asks for ([`response_format_constraint`]), its `ebnf` and its `regex`, each
+/// absent when set aside.
 pub struct BodyFormat<'a> {
     pub format: Option<(ConstraintKind, String)>,
     pub ebnf: Option<&'a str>,
@@ -125,8 +119,8 @@ pub fn logit_bias_by_token_text(bias: Option<&HashMap<String, f32>>) -> HashMap<
     bias.map_or_else(HashMap::new, HashMap::clone)
 }
 
-/// The kind of structured constraint a request names: a JSON schema, a regex,
-/// an EBNF grammar or a structural tag. Each client spells it in its own proto.
+/// The kind of structured constraint a request names: a JSON schema, a regex, an EBNF grammar
+/// or a structural tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstraintKind {
     JsonSchema,
@@ -179,11 +173,10 @@ pub fn plain_constraint(
     )
 }
 
-/// A plain generate request's sampling parameters as every engine client reads
-/// them: the shared defaults applied, the stop sequences flattened. Fields an
-/// engine's proto keeps optional stay optional here, so an absent value is still
-/// absent on the wire; `top_k` stays as given because each engine spells
-/// "disabled" its own way.
+/// A plain generate request's sampling parameters as every engine client reads them: the shared
+/// defaults applied, the stop sequences flattened. Fields an engine's proto keeps optional stay
+/// optional here, so an absent value is still absent on the wire; `top_k` stays as given because
+/// each engine spells "disabled" its own way.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlainSampling {
     pub temperature: f32,
@@ -255,9 +248,8 @@ impl Default for PlainSampling {
     }
 }
 
-/// An OpenAI-compatible `seed` (any int64) on a wire whose seed is an unsigned 64-bit word:
-/// the same bits, so every seed is a seed and distinct seeds stay distinct; a negative one
-/// lands in the upper half of the word.
+/// An OpenAI-compatible `seed` (any int64) on a wire whose seed is an unsigned 64-bit word: the
+/// same bits, so distinct seeds stay distinct; a negative one lands in the upper half.
 pub fn seed_bits(seed: i64) -> u64 {
     seed as u64
 }
@@ -276,10 +268,10 @@ pub fn legacy_seed_i32(seed: i64) -> i32 {
     i32::try_from(seed).unwrap_or_else(|_| seed_folded_i32(seed_bits(seed)))
 }
 
-/// A seed on a wire whose signed 32-bit field feeds an engine that seeds an unsigned word: the
-/// legacy form ([`legacy_seed_i32`]) with its sign bit cleared, so a seed that fits and is not
-/// negative stays itself and every other seed lands on a non-negative value (31 bits of identity)
-/// where a negative word would be refused by the engine.
+/// A seed on a wire whose signed 32-bit field feeds an engine that seeds an unsigned word and
+/// refuses a negative one: the legacy form ([`legacy_seed_i32`]) with its sign bit cleared, so a
+/// seed that fits and is not negative stays itself and every other seed lands on a non-negative
+/// value (31 bits of identity).
 pub fn non_negative_seed_i32(seed: i64) -> i32 {
     legacy_seed_i32(seed) & i32::MAX
 }
@@ -302,9 +294,9 @@ pub fn seeded_folded_i32(seed: u64) -> i32 {
 
 /// A seed word for the wire whose engine reads `-1` as "no seed": `-1` alone becomes the word's
 /// minimum, which the fold also reaches (the one shared value a 32-bit field costs); every other
-/// word is itself. The engine's in-repo servicers hand it the word's unsigned form, so a seed they
-/// derive per choice is never `-1` either; this rule covers the request seed for a servicer older
-/// than the gateway.
+/// word is itself. The engine's in-repo servicers hand it the word's unsigned form, so a seed
+/// they derive per choice is never `-1` either; this covers the request seed for a servicer
+/// older than the gateway.
 fn seeded_word(seed: i32) -> i32 {
     if seed == -1 {
         i32::MIN
@@ -563,7 +555,6 @@ mod seed_tests {
         for seed in [-1, i64::from(u32::MAX), i64::MIN, i64::MAX] {
             assert_ne!(seeded_i32(seed), -1, "{seed}");
         }
-        // The rule on a bare word: `-1` alone moves to the minimum, every other word stays.
         assert_eq!(seeded_word((-2i32).wrapping_add(1)), i32::MIN);
         assert_eq!(seeded_word(-2), -2);
         assert_eq!(seeded_word(i32::MAX.wrapping_add(1)), i32::MIN);

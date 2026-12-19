@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Instant};
 
 use super::*;
 
@@ -498,7 +498,7 @@ fn added_at_sequence_stamps_strictly_increase_at_microsecond_resolution() {
 fn added_at_sequence_follows_the_clock_once_it_has_moved() {
     let mut stamps = AddedAtSequence::new();
     let first = stamps.next_added_at();
-    std::thread::sleep(std::time::Duration::from_millis(2));
+    std::thread::sleep(Duration::from_millis(2));
     let second = stamps.next_added_at();
     assert!(second - first >= chrono::TimeDelta::milliseconds(1));
 }
@@ -763,4 +763,81 @@ async fn the_default_scoped_walk_keeps_what_the_in_memory_walk_keeps() {
         walked.responses.len(),
         "no record is read beyond those kept"
     );
+}
+
+/// A start-up connect that never returns (a store that accepts and never
+/// answers behind a driver that connects synchronously) is a verdict at
+/// the bound; a connect that fails is a verdict at once; no bound is no
+/// bound. The bound ends the wait, not the connect's thread, which runs
+/// on, outside the runtime.
+#[tokio::test]
+async fn a_blocking_start_up_connect_that_never_returns_is_refused_at_the_bound() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let returned = Arc::new(AtomicBool::new(false));
+    let flag = returned.clone();
+    let started = Instant::now();
+    let verdict = contact_blocking(Some(Duration::from_secs(1)), move || {
+        std::thread::sleep(Duration::from_secs(3));
+        flag.store(true, Ordering::SeqCst);
+        Ok::<(), String>(())
+    })
+    .await;
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(verdict, Err(StoreContactError::NoAnswer)),
+        "{verdict:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(3),
+        "verdict after {elapsed:?}; the bound is 1 s"
+    );
+    assert!(
+        !returned.load(Ordering::SeqCst),
+        "the connect's thread is still running when the verdict is given"
+    );
+
+    let failed = contact_blocking(Some(Duration::from_secs(1)), || {
+        Err::<(), String>("refused".into())
+    })
+    .await;
+    assert!(
+        matches!(failed, Err(StoreContactError::Failed(ref cause)) if cause == "refused"),
+        "{failed:?}"
+    );
+    let unbounded = contact_blocking(None, || Ok::<u8, String>(7)).await;
+    assert!(matches!(unbounded, Ok(7)), "{unbounded:?}");
+}
+
+/// The connect the bound gave up on runs on a thread of its own, not in
+/// the runtime's blocking pool: a runtime that shuts down after the
+/// verdict does not wait for it, so the start-up error reaches the
+/// operator and the process exits. A connect in the blocking pool holds
+/// the runtime's drop for as long as the driver blocks, which is what this
+/// test refuses: the runtime of its own, the verdict at the bound, then
+/// the drop, all within a few seconds while the connect sleeps on.
+#[test]
+fn a_start_up_connect_the_bound_gave_up_on_does_not_hold_the_runtime_s_shutdown() {
+    use std::sync::mpsc;
+
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a runtime of the test's own");
+        let verdict = runtime.block_on(contact_blocking(Some(Duration::from_secs(1)), || {
+            std::thread::sleep(Duration::from_secs(30));
+            Ok::<(), String>(())
+        }));
+        assert!(
+            matches!(verdict, Err(StoreContactError::NoAnswer)),
+            "{verdict:?}"
+        );
+        drop(runtime);
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the runtime shut down while the connect's thread still ran");
 }
