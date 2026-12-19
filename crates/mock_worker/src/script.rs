@@ -1363,6 +1363,20 @@ impl Store {
         worker == ALL || self.workers.contains(worker)
     }
 
+    fn registered(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.workers.iter().cloned().collect();
+        names.sort();
+        names
+    }
+
+    fn info_bytes(&self, call: &str) -> Option<Bytes> {
+        self.info.get(call).map(|info| info.bytes.clone())
+    }
+
+    fn info_fetch(&self, call: &str) -> Option<Result<Bytes, tonic::Status>> {
+        self.info.get(call).map(Info::fetch)
+    }
+
     /// Keep `prompt`, the prompt's key of a recorded line ([`asked_prompt`]),
     /// once however many lines the prompt has.
     fn keep_prompt(&mut self, prompt: &str) {
@@ -1517,7 +1531,7 @@ pub(crate) fn recorded_info(call: &str) -> Option<Bytes> {
     if !active() {
         return None;
     }
-    store().info.get(call).map(|info| info.bytes.clone())
+    store().info_bytes(call)
 }
 
 /// The tokenizer fetch a recorded engine answered the call `call` with, as
@@ -1529,7 +1543,7 @@ pub(crate) fn recorded_fetch(call: &str) -> Option<Result<Bytes, tonic::Status>>
     if !active() {
         return None;
     }
-    store().info.get(call).map(Info::fetch)
+    store().info_fetch(call)
 }
 
 /// Why a request with `prompt_ids` that asks `ask` beyond them and found
@@ -1582,9 +1596,7 @@ pub(crate) fn knows(worker: &str) -> bool {
 /// The workers that started in this process, by name, sorted: every listener on every wire,
 /// canned or realistic.
 pub fn registered() -> Vec<String> {
-    let mut names: Vec<String> = store().workers.iter().cloned().collect();
-    names.sort();
-    names
+    store().registered()
 }
 
 type LoadedTokenizer = Result<Arc<dyn Tokenizer>, String>;

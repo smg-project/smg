@@ -46,7 +46,7 @@ pub(super) struct Loads {
     feed: Mutex<(u64, Option<LoadReceiver>)>,
     /// Only [`InProcess::run`] writes this, under every spec.
     newest: ArcSwapOption<LoadSnapshot>,
-    /// Flips once on the first channel handover, even if the initial snapshot is empty.
+    /// Flips once when the task first reads a channel, even if that snapshot is empty.
     has_loads: AtomicBool,
 }
 
@@ -69,6 +69,16 @@ impl Loads {
     #[inline]
     pub(super) fn newest_if(&self, reads: bool) -> Option<Guard<Option<Arc<LoadSnapshot>>>> {
         (reads && self.has_loads.load(Ordering::Acquire)).then(|| self.newest.load())
+    }
+
+    /// Owned, so the task holds no guard while stages hear it.
+    fn kept(&self) -> Option<Arc<LoadSnapshot>> {
+        self.newest.load_full()
+    }
+
+    fn hand_over(&self, loads: LoadReceiver) {
+        let mut feed = self.feed.lock();
+        *feed = (feed.0 + 1, Some(loads));
     }
 
     /// A spec change requires a fresh handover even if the channel is unchanged.
@@ -132,8 +142,7 @@ impl InProcess {
     /// The task keeps the snapshot even under a spec that ignores it, so a new spec
     /// can use it from its first decision.
     pub fn set_loads(&self, loads: LoadReceiver) {
-        let mut feed = self.loads.feed.lock();
-        *feed = (feed.0 + 1, Some(loads));
+        self.loads.hand_over(loads);
     }
 
     /// Spawn once at startup on a runtime with timers enabled, for the engine's lifetime.
@@ -262,7 +271,7 @@ impl InProcess {
             (*taken, *feed) = handed;
             self.keep_loads(members, told, feed.as_mut());
         } else if again && self.uses_loads() {
-            if let Some(newest) = self.loads.newest.load_full() {
+            if let Some(newest) = self.loads.kept() {
                 self.tell_loads(members, told, &newest);
             }
         }

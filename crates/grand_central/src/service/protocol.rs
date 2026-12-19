@@ -28,6 +28,7 @@ pub const PROTOCOL_FLOOR: u32 = PROTOCOL_VERSION - 1;
 
 /// Bounds each wait for the peer: an answer a loaded leader can give, a wait a blocking caller can
 /// afford. It covers the dial and each whole call; endpoint time-outs end at response headers.
+/// A controller's listener waits as long for the answer to each of its pings ([`KEEPALIVE`]).
 pub const ANSWER_WAIT: Duration = Duration::from_secs(5);
 
 /// How often each side pings its peer: a channel a client dials, and each connection a

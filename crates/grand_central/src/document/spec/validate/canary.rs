@@ -1,5 +1,6 @@
 //! The checks of a binding's canary and of its shadow: the canary's profiles by side, its one
-//! form and what the build lacks for it, and the shadow's profiles by position.
+//! form and what the build lacks for it, and the shadow's profiles by position. [`canary_by`]
+//! builds the engine's form of a checked canary: which requests the canary decides.
 
 use std::collections::{BTreeMap, BTreeSet};
 

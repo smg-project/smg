@@ -1686,8 +1686,9 @@ pub(crate) struct AskedSingle<'k>(Box<Asked<'k, ModelWorkerSnapshot>>);
 /// Asks the controller this gateway is under for a single request's worker:
 /// the request is made over the pool's list of `snapshot` and its frame
 /// written, and the wait that is answered holds nothing of the request
-/// ([`InProcess::place_asked_overriding`]). The frame states the profile
-/// the request names, where it names one ([`named_profile`]).
+/// ([`InProcess::place_asked_with_cancel`]). The frame states the profile
+/// the request names, where it names one ([`named_profile`]). The ask's
+/// round trip is timed as a pair's is ([`Asking::ask_pair`]).
 /// `REALTIME` is the request's one demand more ([`with_single_request`]):
 /// the frame of a realtime session's set-up states it.
 ///
@@ -1716,17 +1717,32 @@ fn single_ask<'k, const REALTIME: bool>(
     // A single request's ask lends the lender of no worker too, the one a
     // model's first requests are lent: the ask reads places and no worker.
     let ring: Option<&dyn LentRing> = if keyed { Some(&Unfilled) } else { None };
+    let since = Instant::now();
     let asks = |request: &mut PlaceRequest<'_>| {
         apply_demands(request, asking.demands);
-        let wait = controller_wait(asking.wait);
-        engine.place_asked_overriding(&under.link, &under.objects, request, named, wait)
+        engine.place_asked_with_cancel(
+            &under.link,
+            &under.objects,
+            request,
+            named,
+            controller_wait(asking.wait),
+            Some((since, |start| {
+                Metrics::record_controller_ask("single", false, start.elapsed());
+            })),
+        )
     };
     // The ask's frame states the issued id, and its answer is no placed
     // one yet: nothing is put on it here.
     let ask = with_single_request::<REALTIME, _>(
         engine, model_id, snapshot, pool, ring, wire, inputs, stated, asks, no_id,
     );
-    Box::pin(async move { AskedSingle(Box::new(ask.await)) })
+    Box::pin(async move {
+        let asked = ask.await;
+        if let Some(heard) = asked.heard() {
+            Metrics::record_controller_ask("single", heard, since.elapsed());
+        }
+        AskedSingle(Box::new(asked))
+    })
 }
 
 /// [`OwnPlacer::select_single_of`] by the classic policies, out of line: a
