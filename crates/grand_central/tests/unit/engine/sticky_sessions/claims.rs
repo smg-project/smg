@@ -5,10 +5,9 @@
 
 use super::*;
 
-/// A retry's claim survives the commit of an older request on the owner:
-/// only the claiming decision settles its claim, so the retries after it
-/// read the claim as the pin of record instead of claiming elsewhere, and
-/// the claim is confirmed when its own commit lands.
+/// An older request's commit on the owner does not settle a retry's claim: a commit on the
+/// claimed worker confirms it, here the retry's own, and the retries after it read it as the pin
+/// of record.
 #[test]
 fn an_older_requests_commit_on_the_owner_keeps_a_retrys_claim() {
     let table = SessionTable::new(RULE.sweep_micros);
@@ -32,8 +31,6 @@ fn an_older_requests_commit_on_the_owner_keeps_a_retrys_claim() {
         Some([WorkerId(1), WorkerId(2)]),
         "the older request's commit on the owner leaves the claim standing"
     );
-    // The next retry reads B as the pin of record; the claiming retry's
-    // own commit confirms it.
     assert_eq!(
         table.lookup(s(1), 20, &ORIGINAL),
         [WorkerId(1), WorkerId(2)]
@@ -94,11 +91,8 @@ fn the_first_claim_is_made_for_a_fresh_key_and_for_a_key_whose_pins_are_down() {
     assert_eq!(table.len(), 2);
 }
 
-/// Another request's respill turns the pins behind a decision's read:
-/// the claim is not taken and no pin came in. The answer is the
-/// caller's own worker with the pins the key held, and nothing is
-/// recorded. Another decision that reads the same pins gets its own
-/// worker: the answer is no pin to follow.
+/// Another request's respill turns the pins behind a decision's read: no claim is taken, nothing is
+/// recorded, and the answer is the caller's own worker with the pins the key held.
 #[test]
 fn a_claim_that_finds_no_new_pin_names_the_callers_own_worker() {
     let table = SessionTable::new(RULE.sweep_micros);
@@ -118,13 +112,13 @@ fn a_claim_that_finds_no_new_pin_names_the_callers_own_worker() {
         Claim::standing(&held, &seen, WorkerId(8)),
         Some(WorkerId(8))
     );
+    // Another decision that reads the same pins: no pin to follow.
     assert_eq!(Claim::standing(&seen, &seen, WorkerId(8)), None);
 }
 
-/// The owner is down, the decision claims B, the commit refuses B and
-/// dispatches the alternate C: the claim is withdrawn and the owner keeps
-/// its slot (B served nothing); a dispatch to the claimed worker confirms
-/// the claim instead, and the normal rule follows after it.
+/// The owner is down, the decision claims B, the commit refuses B and dispatches the alternate C:
+/// the claim is withdrawn, the owner keeps its slot (B served nothing). A dispatch to B confirms
+/// it.
 #[test]
 fn a_claim_whose_commit_landed_elsewhere_is_withdrawn_before_the_pins_move() {
     let table = SessionTable::new(RULE.sweep_micros);
@@ -172,9 +166,8 @@ fn a_claim_whose_commit_landed_elsewhere_is_withdrawn_before_the_pins_move() {
 
 #[test]
 fn a_pin_another_request_already_used_survives_the_claimants_commit_elsewhere() {
-    // X claims A for a fresh key; Y finds A pinned and commits there; A
-    // goes unroutable and X's own commit lands on B. A was served, so it
-    // stays: [A, B], and the recovered A keeps the key.
+    // X claims A for a fresh key; Y finds A pinned and commits there; A goes unroutable and X's own
+    // commit lands on B. A was served, so it stays: [A, B], and the recovered A keeps the key.
     let table = SessionTable::new(RULE.sweep_micros);
     let seen = table.lookup(s(1), 0, &ORIGINAL);
     assert_eq!(
@@ -192,8 +185,7 @@ fn a_pin_another_request_already_used_survives_the_claimants_commit_elsewhere() 
         table.lookup(s(1), 10, &ORIGINAL),
         [WorkerId(1), WorkerId(2)]
     );
-    // Under the latest-first recovery the alternate leads and A stays the
-    // failover instead of vanishing.
+    // Under the latest-first recovery the alternate leads and A stays the failover.
     let table = SessionTable::new(RULE.sweep_micros);
     let seen = table.lookup(s(2), 0, &RULE);
     assert_eq!(
@@ -207,9 +199,8 @@ fn a_pin_another_request_already_used_survives_the_claimants_commit_elsewhere() 
 
 #[test]
 fn a_commit_elsewhere_by_another_request_leaves_the_claim_unconfirmed() {
-    // The owner is pinned; a retry claims C; an older request commits on
-    // the owner (not on C): the claim stands unconfirmed, so the retry's
-    // own commit on D still withdraws C.
+    // The owner is pinned; a retry claims C; an older request commits on the owner, not on C: the
+    // claim stays unconfirmed, so the retry's own commit on D still withdraws C.
     let table = SessionTable::new(RULE.sweep_micros);
     table.lookup(s(1), 10, &ORIGINAL);
     table.dispatched(s(1), SessionVerdict::Pinned, WorkerId(1), 0);
@@ -227,12 +218,9 @@ fn a_commit_elsewhere_by_another_request_leaves_the_claim_unconfirmed() {
     );
 }
 
-/// A decision that does not go to the worker it claimed moves the
-/// claim while it stands unconfirmed: the worker claimed leaves the
-/// pins, and the worker the request goes to is the claim in its place,
-/// by the key's recovery. With no worker to go to, the claim is
-/// withdrawn alone and the key is claimed afresh. A claim a dispatch
-/// confirmed stands, and a worker that is a pin already takes no claim.
+/// A decision that goes to another worker than it claimed moves the claim while it is unconfirmed:
+/// the claimed worker leaves the pins and the worker the request goes to takes its place by the
+/// key's recovery.
 #[test]
 fn a_claim_moves_to_the_worker_its_decision_goes_to_while_it_is_unconfirmed() {
     let (id, pinned) = (WorkerId, SessionVerdict::Pinned);
@@ -253,12 +241,10 @@ fn a_claim_moves_to_the_worker_its_decision_goes_to_while_it_is_unconfirmed() {
         let moved_to = SessionVerdict::Claimed(id(3));
         assert_eq!(table.move_claim(s(1), id(2), id(3), 0), moved_to);
         assert_eq!(table.pins(s(1)), Some(moved.map(id)));
-        // The worker it moved to is the claim: the decision's commit
-        // elsewhere withdraws that one.
+        // The worker it moved to is the claim: the decision's commit elsewhere withdraws that one.
         table.dispatched(s(1), SessionVerdict::Claimed(id(3)), id(4), 0);
         assert_eq!(table.pins(s(1)), Some(committed.map(id)));
-        // No worker to go to: the claim is withdrawn alone, and the
-        // key's next decision claims afresh.
+        // No worker to go to: the claim is withdrawn alone, and the next decision claims afresh.
         let seen = table.lookup(s(2), 10, rule);
         assert_eq!(table.claim(s(2), seen, id(2), 0, rule), Claim::Made(id(2)));
         assert_eq!(table.move_claim(s(2), id(2), id(0), 0), pinned);
@@ -272,9 +258,8 @@ fn a_claim_moves_to_the_worker_its_decision_goes_to_while_it_is_unconfirmed() {
         assert_eq!(table.move_claim(s(3), id(1), id(2), 0), pinned);
         assert_eq!(table.len(), 2);
     }
-    // Another request's commit made 3 a pin behind the claim on 2: the
-    // claim leaves, and 3 stands as the pin it is, marked no claim. A
-    // claimant's commit elsewhere then withdraws nothing.
+    // Another request's commit made 3 a pin behind the claim on 2: the claim leaves, 3 stands as a
+    // pin with no claim, and a claimant's commit elsewhere withdraws nothing.
     let table = SessionTable::new(RULE.sweep_micros);
     let seen = table.lookup(s(1), 10, &RULE);
     assert_eq!(table.claim(s(1), seen, id(2), 0, &RULE), Claim::Made(id(2)));
@@ -299,16 +284,9 @@ fn a_claim_moves_to_the_worker_its_decision_goes_to_while_it_is_unconfirmed() {
     assert_eq!(table.pins(s(1)), Some([id(3), id(4)]));
 }
 
-/// A claim is known by its worker and by the instant its lease is
-/// issued under. A decision's claim goes, and a later decision claims
-/// the same worker. A word of the older lease then reaches no claim: its
-/// refusal told late and its dispatch elsewhere told late both leave the
-/// newer claim. The newer lease's own refusal takes that claim back.
-///
-/// The later decision comes inside the key's life, at 20, or behind its
-/// idle time, at 1,200. Inside one life the older lease's dispatch pins
-/// the worker it landed on. Behind the idle time it is an older life's
-/// and pins nothing.
+/// A claim is known by its worker and the instant its lease was issued under: a late refusal or
+/// dispatch of an older lease leaves a newer claim on the same worker; the newer lease's own
+/// refusal takes it back.
 #[test]
 fn a_word_of_an_older_lease_leaves_a_newer_claim_on_the_same_worker() {
     let (id, pinned) = (WorkerId, SessionVerdict::Pinned);
@@ -317,8 +295,7 @@ fn a_word_of_an_older_lease_leaves_a_newer_claim_on_the_same_worker() {
         .flat_map(|rule| [(rule, 20), (rule, 1_200)])
     {
         let table = SessionTable::new(RULE.sweep_micros);
-        // The older decision claims 2 at 10. Its commit refuses every
-        // target, and the claim goes.
+        // The older decision claims 2 at 10; its commit refuses every target and the claim goes.
         let seen = table.lookup(s(1), 10, rule);
         assert_eq!(table.claim(s(1), seen, id(2), 10, rule), Claim::Made(id(2)));
         assert_eq!(table.move_claim(s(1), id(2), id(0), 10), pinned);
@@ -331,9 +308,9 @@ fn a_word_of_an_older_lease_leaves_a_newer_claim_on_the_same_worker() {
         // The older lease's refusal, told late: the newer claim stands.
         assert_eq!(table.move_claim(s(1), id(2), id(0), 10), pinned);
         assert_eq!(table.pins(s(1)), Some([id(2), id(0)]));
-        // The older lease's dispatch elsewhere, told late, withdraws
-        // nothing. In the life it read, its worker joins the pins by the
-        // key's recovery. In a later life it pins nothing.
+        // The older lease's dispatch elsewhere, told late, withdraws nothing. At 20, inside the
+        // life it read, its worker joins the pins by the key's recovery; at 1,200, behind the idle
+        // time, it is an older life's and pins nothing.
         table.dispatched(s(1), SessionVerdict::Claimed(id(2)), id(3), 10);
         let (joined, left) = match (later, rule.recovery) {
             (20, Recovery::Latest) => ([id(3), id(2)], [id(3), id(0)]),
@@ -346,9 +323,8 @@ fn a_word_of_an_older_lease_leaves_a_newer_claim_on_the_same_worker() {
     }
 }
 
-/// A word that states no instant reaches a claim by its worker alone:
-/// a lease whose host dates none is told so. A claim whose decision
-/// stated no instant is left by a word dated otherwise.
+/// A word that states no instant (a lease whose host dates none) reaches a claim by its worker
+/// alone. A claim whose decision stated no instant is left by a word dated otherwise.
 #[test]
 fn a_word_that_states_no_instant_reaches_a_claim_by_its_worker() {
     let (id, pinned) = (WorkerId, SessionVerdict::Pinned);
@@ -378,9 +354,8 @@ fn a_word_that_states_no_instant_reaches_a_claim_by_its_worker() {
     assert_eq!(table.pins(s(2)), Some([id(0); 2]));
 }
 
-/// A claim its decision moves keeps the instant of that decision's
-/// lease: another lease's refusal leaves the moved claim, and its own
-/// takes it back.
+/// A claim its decision moves keeps the instant of that decision's lease: another lease's refusal
+/// leaves the moved claim, and its own lease's refusal takes it back.
 #[test]
 fn a_moved_claim_keeps_the_instant_of_its_decisions_lease() {
     let (id, pinned) = (WorkerId, SessionVerdict::Pinned);
@@ -399,11 +374,8 @@ fn a_moved_claim_keeps_the_instant_of_its_decisions_lease() {
     assert_eq!(table.pins(s(1)), Some([id(0); 2]), "its own");
 }
 
-/// A withdrawn claim leaves no mark for its lease's next word. A commit
-/// every target refused withdraws its decision's claim. Another decision
-/// is served elsewhere, and a third meets that pin at its cap and moves
-/// to the worker the claim was on. The refusal told again finds no claim
-/// of record, and the move's pin stands.
+/// A withdrawn claim leaves no mark for its lease's next word: the refusal told again finds no
+/// claim of record, and the pin another decision's move put on the claim's worker stands.
 #[test]
 fn a_withdrawn_claims_lease_told_again_moves_nothing() {
     let (id, pinned) = (WorkerId, SessionVerdict::Pinned);
@@ -424,11 +396,8 @@ fn a_withdrawn_claims_lease_told_again_moves_nothing() {
     assert_eq!(table.pins(s(1)), Some([id(2), id(3)]), "the move's pin");
 }
 
-/// The claim's date is the low 32 bits of its lease's instant, so the
-/// map's slot keeps its 72 bytes: eight for the key and 64 for its entry,
-/// whose fields take 61. Two claims of one key on one worker a whole 2^32
-/// microseconds apart read as one: the older lease's word reaches the
-/// newer claim, the answer by the worker alone.
+/// The claim's date is the low 32 bits of its lease's instant: the map's slot keeps its 72 bytes (8
+/// key, 64 entry, fields 61). Two claims on one key and worker 2^32 microseconds apart read as one.
 #[test]
 fn a_claims_date_is_32_bits_and_the_maps_slot_keeps_its_size() {
     assert_eq!(size_of::<(u64, Entry)>(), 72);
@@ -450,12 +419,8 @@ fn a_claims_date_is_32_bits_and_the_maps_slot_keeps_its_size() {
     assert_eq!(table.pins(s(1)), Some([id(0); 2]));
 }
 
-/// A decode call claims at its own instant, under the lease its pair's
-/// first decision issued. The claim is dated again by that lease, and
-/// the lease's refusal then takes it back. A claim on another worker
-/// keeps its date. So does a claim another decision made in between:
-/// the call's second write leaves it, and the lease's refusal with it.
-/// A lease that states no instant dates nothing.
+/// A decode call's claim is dated again by its pair's lease, and that lease's refusal then takes it
+/// back. A claim on another worker, and a lease that states no instant, change no date.
 #[test]
 fn a_decode_calls_claim_takes_the_date_of_its_pairs_lease() {
     let (id, pinned) = (WorkerId, SessionVerdict::Pinned);
@@ -505,17 +470,10 @@ fn a_decode_calls_claim_takes_the_date_of_its_pairs_lease() {
     assert_eq!(table.len(), 1);
 }
 
-/// A key that started over between a decision and its dispatch keeps its
-/// new life's pins alone, under either recovery. The dispatch is dated
-/// before the decision that began the new life. It pins nothing, whatever
-/// its verdict and wherever it landed. It confirms no claim of the new
-/// life: that claim's own decision still takes it back.
-///
-/// A gateway's sticky map pins where it selects a worker, and a send
-/// writes nothing there (`ManualPolicy::select_by_routing_id` and
-/// `ManualPolicy::pin_front`, `model_gateway/src/policies/manual.rs:269-368`).
-/// A send that comes late leaves a key's new entry as its own selections
-/// made it.
+/// A key that started over between a decision and its dispatch keeps its new life's pins alone: the
+/// dispatch, dated before the new life began, pins nothing and confirms no claim of the new life.
+/// The gateway's sticky map pins where it selects a worker and a send writes nothing there
+/// (`select_by_routing_id`, `pin_front` in `model_gateway/src/policies/manual.rs:269-368`).
 #[test]
 fn a_dispatch_of_an_older_life_writes_nothing_into_the_keys_new_one() {
     let id = WorkerId;
@@ -534,8 +492,7 @@ fn a_dispatch_of_an_older_life_writes_nothing_into_the_keys_new_one() {
                 table.claim(s(7), seen, id(1), 10, &rule),
                 Claim::Made(id(1))
             );
-            // Its idle time runs out. A decision of 5,000 starts the key
-            // over and claims worker 2.
+            // Its idle time runs out. A decision of 5,000 starts the key over and claims worker 2.
             let seen = table.lookup(s(7), 5_000, &rule);
             assert_eq!(seen, [id(0); 2], "the key started over");
             assert_eq!(
@@ -557,12 +514,9 @@ fn a_dispatch_of_an_older_life_writes_nothing_into_the_keys_new_one() {
     }
 }
 
-/// The decision that begins a key's life tells its dispatch under the
-/// instant the life began at, and that word is written. A word dated one
-/// microsecond before it is an older life's. A word that states no
-/// instant is written in any life, as a host that dates no lease tells it.
-///
-/// A gateway's sticky map pins a new key where its first selection picks
+/// A dispatch dated at the instant its key's life began is written; one a microsecond older is an
+/// older life's. A word with no instant is written in any life, as a host that dates no lease
+/// tells it. The gateway's sticky map pins a new key where its first selection picks
 /// (`model_gateway/src/policies/manual.rs:355-366`).
 #[test]
 fn a_dispatch_dated_at_its_lifes_first_instant_is_written() {
@@ -592,14 +546,9 @@ fn a_dispatch_dated_at_its_lifes_first_instant_is_written() {
     assert_eq!(table.pins(s(8)), Some([id(0); 2]), "a whole instant");
 }
 
-/// A decision reads its clock ahead of its read of the table, so one of
-/// an older instant can read a life that a later one began. It tells its
-/// words under its own instant, and they are written: by the read that
-/// renews a key, and by the read of a pin it follows. A word older than
-/// every reader of the life is still an older life's.
-///
-/// A gateway's sticky map writes each selection's pin where it selects,
-/// in the order its selections reach the map
+/// A decision reads its clock ahead of the table, so one of an older instant can read a life a
+/// later one began: its words are written, but a word older than every reader of the life is not.
+/// The gateway's sticky map writes each selection's pin in the order selections reach it
 /// (`model_gateway/src/policies/manual.rs:322-368`).
 #[test]
 fn an_older_readers_dispatch_is_written_into_the_life_it_read() {
@@ -631,17 +580,10 @@ fn an_older_readers_dispatch_is_written_into_the_life_it_read() {
     assert_eq!(table.pins(s(7)), Some([id(5), id(4)]), "the older life");
 }
 
-/// A decode call reads its key at its own instant and tells its words
-/// under its pair's lease, which is dated at the pair's first decision.
-/// The key's life takes the lease's date as a reader's, so the call's
-/// dispatch is written. It is written where the call began the life and
-/// claimed. It is written too where the call followed a pin of a life
-/// another request began. A lease that states no instant lowers nothing,
-/// a newer lease raises nothing, and a call with no key writes nothing.
-///
-/// A gateway's sticky map pins a decode where the decode's selection
-/// picks it, at that selection's time
-/// (`model_gateway/src/policies/manual.rs:322-368`).
+/// A decode call's dispatch is written under its pair's lease date, which the key's life takes as
+/// a reader's: where the call began the life and claimed, and where it followed a pin another
+/// request began. The gateway's sticky map pins a decode where its selection picks it, at that
+/// selection's time (`model_gateway/src/policies/manual.rs:322-368`).
 #[test]
 fn a_decode_calls_dispatch_is_written_under_its_pairs_lease() {
     let id = WorkerId;
@@ -687,20 +629,10 @@ fn a_decode_calls_dispatch_is_written_under_its_pairs_lease() {
     assert_eq!(table.len(), 1);
 }
 
-/// A decision reads its key and claims in two calls, and the key can
-/// start over between them. Another decision, whose clock stands a whole
-/// idle time ahead, reads the key first. The claim call reads the new
-/// life's pins and answers by them, so that life takes the calling
-/// decision's instant as a reader's. Its dispatch is then written.
-///
-/// On another worker the dispatch takes its claim back and pins that
-/// worker. On a claim of the new life that the call followed, it
-/// confirms that claim. A word dated before the call's instant is still
-/// an older life's.
-///
-/// A gateway's sticky map reads and pins a key in one step where it
-/// selects (`model_gateway/src/policies/manual.rs:322-368`). A selection
-/// that reaches a new entry is that entry's own.
+/// A claim call reads the life it finds when the key started over between the decision's read and
+/// its claim: that life takes the decision's instant as a reader's, so its dispatch is written.
+/// The gateway's sticky map reads and pins a key in one step where it selects, and a selection
+/// that reaches a new entry is that entry's own (`model_gateway/src/policies/manual.rs:322-368`).
 #[test]
 fn a_claim_call_reads_the_life_it_finds_and_its_dispatch_is_written() {
     let id = WorkerId;
@@ -715,6 +647,7 @@ fn a_claim_call_reads_the_life_it_finds_and_its_dispatch_is_written() {
             table.claim(s(7), seen, id(1), 10, &rule),
             Claim::Made(id(1))
         );
+        // A word dated before the call's instant is still an older life's.
         table.dispatched(s(7), SessionVerdict::Pinned, id(4), 9);
         assert_eq!(table.pins(s(7)), Some([id(1), id(0)]), "one before");
         // The decision's send lands on another worker.
@@ -749,18 +682,11 @@ fn a_claim_call_reads_the_life_it_finds_and_its_dispatch_is_written() {
     }
 }
 
-/// A decision that met its key's pin at the cap moves the pin where it
-/// is decided, and the key can start over between its read and that
-/// move. The move reads no pin: it would front its worker over pins its
-/// decision never read. So a move dated before every reader of the key's
-/// life writes nothing, and neither does the dispatch behind it.
-///
-/// A mover that read the life moves the pin, at the date the life began
-/// at too. So does one that states no instant.
-///
-/// A gateway's sticky map moves a pin where it selects the worker, in
-/// the entry as that selection reads it (`ManualPolicy::pin_front`,
-/// `model_gateway/src/policies/manual.rs:269-300`).
+/// A move at the cap reads no pin and would front its worker over pins its decision never read, so
+/// one dated before every reader of the key's life writes nothing, nor does the dispatch behind it.
+/// A mover that read the life (also at the date it began) or states no instant moves the pin.
+/// The gateway's sticky map moves a pin where it selects the worker, in the entry as that selection
+/// reads it (`ManualPolicy::pin_front`, `model_gateway/src/policies/manual.rs:269-300`).
 #[test]
 fn a_move_at_the_cap_writes_nothing_into_a_life_its_decision_did_not_read() {
     let id = WorkerId;
@@ -789,24 +715,12 @@ fn a_move_at_the_cap_writes_nothing_into_a_life_its_decision_did_not_read() {
     }
 }
 
-/// An entry a claim makes again, behind a sweep of its key, is one no
-/// read began: it has no reader's date. So the dispatch of a request
-/// that read the key's entry before is written there, though it is dated
-/// before the claim.
-///
-/// Three requests read an empty key. The first claims worker 1, and the
-/// key's end sweeps its entry. The second claims worker 1 on the entry
-/// its claim makes. The first's dispatch confirms that claim: the key was
-/// served there. The second's commit is refused then and takes back
-/// nothing, and the third follows worker 1.
-///
-/// A gateway's sticky map answers so where it assigns the worker itself
-/// and the third request may take the worker. A selection that comes
-/// behind follows an entry made since its miss, by the first of the
-/// entry's workers the request may take
-/// (`ManualPolicy::select_by_routing_id` in
-/// `model_gateway/src/policies/manual.rs`). A refused send takes no pin
-/// back there.
+/// An entry a claim makes again after a sweep of its key has no reader's date, so the dispatch of a
+/// request that read the key's earlier entry is written there though dated before the claim.
+/// The gateway's sticky map answers so where it assigns the worker itself and the third request
+/// may take it: a later selection follows an entry made since its miss, by the first of its
+/// workers the request may take, and a refused send takes no pin back there
+/// (`ManualPolicy::select_by_routing_id` in `model_gateway/src/policies/manual.rs`).
 #[test]
 fn an_entry_a_claim_makes_again_takes_an_older_requests_dispatch() {
     let id = WorkerId;
@@ -838,21 +752,11 @@ fn an_entry_a_claim_makes_again_takes_an_older_requests_dispatch() {
     assert_eq!(table.claim(s(7), third, id(2), 1_020, &RULE), followed);
 }
 
-/// A move at the cap is written into an entry a claim made again, though
-/// its decision read a pin the key holds no more. That entry has no
-/// reader's date, so the move is no older life's there.
-///
-/// The key was served on worker 1, and a decision reads that pin at its
-/// cap. The key's end sweeps it, two requests read it empty, and its end
-/// sweeps it again. The first of the two claims worker 2 on the entry its
-/// claim makes. The move onto worker 3 comes then: it fronts worker 3,
-/// and the second request follows it.
-///
-/// A gateway's sticky map moves a pin where the capped request's
-/// selection picks another worker under the cap, and tests no date of
-/// that write (`ManualPolicy::pin_front`, called by `select_sticky` in
-/// `model_gateway/src/policies/registry.rs`). A move that reaches the
-/// map behind a new entry fronts its worker there.
+/// A move at the cap is written into an entry a claim made again, though its decision read a pin
+/// the key no longer holds: that entry has no reader's date, so the move is no older life's there.
+/// The gateway's sticky map tests no date of that write: a move behind a new entry fronts its
+/// worker (`ManualPolicy::pin_front`, called by `select_sticky` in
+/// `model_gateway/src/policies/registry.rs`).
 #[test]
 fn an_entry_a_claim_makes_again_takes_an_older_move_at_the_cap() {
     let id = WorkerId;
@@ -877,14 +781,10 @@ fn an_entry_a_claim_makes_again_takes_an_older_move_at_the_cap() {
     assert_eq!(table.claim(s(7), second, id(9), 3_200, &RULE), followed);
 }
 
-/// An entry a claim makes takes its end from the rule of the claim's
-/// decision, at that decision's instant. A decision reads the key's pin
-/// until then. A pass ahead of that end leaves the entry, and a read
-/// renews it. Under a rule without a TTL the entry has no end.
-///
-/// A gateway's sticky map keeps the entry its selection wrote for a
-/// whole idle time, counted from the entry's last use (the node's
-/// `last_access` in `model_gateway/src/policies/manual.rs`).
+/// An entry a claim makes ends by the rule of the claim's decision, counted from that decision's
+/// instant: a read renews it, a pass ahead of the end leaves it, and a rule without a TTL sets
+/// none. The gateway's sticky map keeps the entry its selection wrote for a whole idle time from
+/// the entry's last use (the node's `last_access` in `model_gateway/src/policies/manual.rs`).
 #[test]
 fn an_entry_a_claim_makes_holds_its_pin_to_the_end_its_rule_gives() {
     let id = WorkerId;
@@ -898,6 +798,7 @@ fn an_entry_a_claim_makes_holds_its_pin_to_the_end_its_rule_gives() {
     );
     let ends = |at| Some((pinned, SessionExpiry::At(at)));
     assert_eq!(table.held(s(7)), ends(2_100));
+    // A decision reads the key's pin until that end.
     assert_eq!(table.pins_at(s(7), 2_099), pinned);
     assert_eq!(table.pins_at(s(7), 2_100), none, "its end");
     // A pass ahead of that end leaves the entry, and a read renews it.
@@ -923,14 +824,8 @@ fn an_entry_a_claim_makes_holds_its_pin_to_the_end_its_rule_gives() {
     assert_eq!(table.held(s(9)), ends(1_000));
 }
 
-/// A claim call that takes no claim makes its key's entry too, where the
-/// key left the table under the call's decision. The dispatch behind it
-/// writes the worker there, and the key's next read follows that pin.
-///
-/// The key was served on worker 9, and a decision reads that pin, which
-/// no row holds. The worker is forgotten and the key leaves with its
-/// last pin. The decision's claim call reads pins that are gone and
-/// names its own pick. Its request is sent to worker 2.
+/// A claim call that takes no claim still makes its key's entry where the key left the table under
+/// its decision; the dispatch behind it pins the worker there, and the next read follows that pin.
 #[test]
 fn a_claim_call_that_takes_no_claim_makes_an_entry_its_dispatch_pins() {
     let id = WorkerId;
@@ -951,13 +846,10 @@ fn a_claim_call_that_takes_no_claim_makes_an_entry_its_dispatch_pins() {
     assert_eq!(table.lookup(s(7), 1_200, &RULE), [id(2), id(0)]);
 }
 
-/// A decode call's date is written into the life the call read, and into
-/// no other. Where the key started over behind the call's read, the new
-/// life keeps its date, and the call's dispatch is an older life's
-/// there. A call that read the new life dates it.
-///
-/// A gateway's sticky map pins a decode where that role's selection
-/// picks it, in the entry that selection reads
+/// A decode call's date is written into the life the call read and no other: where the key started
+/// over behind its read, the new life keeps its date and the call's dispatch is an older life's
+/// there; a call that read the new life dates it. The gateway's sticky map pins a decode where
+/// that role's selection picks it, in the entry that selection reads
 /// (`model_gateway/src/policies/manual.rs:322-368`).
 #[test]
 fn a_decode_calls_date_is_written_into_no_life_the_call_did_not_read() {
@@ -981,23 +873,8 @@ fn a_decode_calls_date_is_written_into_no_life_the_call_did_not_read() {
     assert_eq!(table.pins(s(7)), Some([id(3), id(2)]), "its life");
 }
 
-/// A decode call that claims another worker than its pair's first decision
-/// claimed takes the key with it at its dispatch: the lease's dispatch on
-/// the call's worker withdraws the first claim, which no request was sent
-/// on. Until then the key holds both. A first decision that claimed
-/// nothing leaves its worker a pin, and so does another request sent
-/// there ahead of the call's dispatch. The lease's dispatch on the first
-/// claim's worker, behind a call taken back, withdraws the call's claim,
-/// where another request sent there at the lease's instant withdraws
-/// none, and the lease's refusal takes the call's claim back alone. A
-/// decode sent on another target of the call's pick, and a pin moved
-/// between the call's dating and the lease's dispatch, read as any claim
-/// and pin do. A dispatch on the call's worker that the table takes for
-/// the key's life reads as the lease's own where it states no instant, or
-/// where its instant and the date of the call's claim are one in the low
-/// 32 bits the claim keeps: another request sent there so withdraws the
-/// first claim as the lease's own dispatch does, and one of another date
-/// leaves it a pin.
+/// A decode call claiming another worker than its pair's first decision did takes the key with it:
+/// the lease's dispatch on the call's worker withdraws the first claim unless a request went there.
 #[test]
 fn a_decode_calls_dispatch_takes_the_keys_pin_with_it_from_its_leases_first_claim() {
     let (id, claimed) = (WorkerId, SessionVerdict::Claimed);
@@ -1080,6 +957,7 @@ fn a_decode_calls_dispatch_takes_the_keys_pin_with_it_from_its_leases_first_clai
     table.respilled(s(1), id(4), 0);
     table.dispatched(s(1), claimed(id(3)), id(3), 10);
     assert_eq!(table.pins(s(1)), Some([id(4), id(3)]), "behind a move");
+    // The lease's refusal takes the call's claim back alone.
     let table = called(id(2));
     assert_eq!(
         table.move_claim(s(1), id(3), id(0), 10),
@@ -1109,11 +987,9 @@ fn a_decode_calls_dispatch_takes_the_keys_pin_with_it_from_its_leases_first_clai
     );
 }
 
-/// A move at the cap onto the worker that leads a key's pins writes no pin,
-/// and it ends the tie of a decode call's claim and its lease's first claim
-/// all the same, under either recovery: the lease's dispatch behind it takes
-/// back neither pin, on the call's worker or on the first one. So does a
-/// move that comes between the call's claim and its dating.
+/// A move at the cap onto the leading worker writes no pin yet ends the tie of a decode call's
+/// claim and its lease's first claim, under either recovery: the lease's dispatch takes back
+/// neither pin.
 #[test]
 fn a_move_onto_the_leading_worker_keeps_both_pins_behind_the_leases_dispatch() {
     let (id, claimed) = (WorkerId, SessionVerdict::Claimed);
@@ -1154,14 +1030,8 @@ fn a_move_onto_the_leading_worker_keeps_both_pins_behind_the_leases_dispatch() {
     }
 }
 
-/// A request that followed the pin of a lease's first claim and is sent
-/// there behind that lease's dispatch on its decode call's worker puts the
-/// pin back where it stood, under either recovery: the key was served on
-/// both workers. A dispatch on a third worker between the two moves the
-/// pins by the rule, and the request sent on the first worker then joins
-/// them as any worker does. A respill on the call's worker between the two
-/// fronts it over the pin, at its decision as at its dispatch. The pin
-/// follows its worker's rename, and a forgotten worker's is not put back.
+/// A request that followed the lease's first-claim pin and is sent there after the lease's dispatch
+/// on the call's worker puts the pin back (the key was served on both), under either recovery.
 #[test]
 fn a_decode_calls_dispatch_leaves_the_pin_of_a_request_that_followed_the_first_claim() {
     let (id, claimed) = (WorkerId, SessionVerdict::Claimed);
@@ -1232,14 +1102,8 @@ fn a_decode_calls_dispatch_leaves_the_pin_of_a_request_that_followed_the_first_c
     }
 }
 
-/// The tie of a decode call's claim to its lease's first claim under a
-/// lease that states no instant, across a rename and behind a forgotten
-/// worker. A lease with no instant is known by its worker alone: its
-/// dispatch on the call's worker withdraws the first claim, and its
-/// dispatch on the first claim's worker withdraws nothing. A rename
-/// between the call's dating and the lease's dispatch keeps the tie under
-/// the id that stands. A first worker the table forgot leaves the call's
-/// worker alone, and the lease's dispatch there withdraws nothing more.
+/// Under a lease that states no instant the tie is known by its worker alone; a rename keeps it
+/// under the id that stands, and a forgotten first worker leaves the call's worker alone.
 #[test]
 fn a_decode_calls_tie_to_its_leases_first_claim_reads_no_instant_a_rename_and_a_forget() {
     let (id, claimed) = (WorkerId, SessionVerdict::Claimed);
@@ -1297,13 +1161,9 @@ fn a_decode_calls_tie_to_its_leases_first_claim_reads_no_instant_a_rename_and_a_
     assert_eq!(table.pins(s(1)), Some([id(3), id(0)]), "nothing more");
 }
 
-/// The id a tied dispatch asks by, in one order of calls. A pair's lease
-/// of 10 claims worker 2 by its first decision and worker 3 by its decode
-/// call. Worker 2 is registered again as 5, the call is taken back, and
-/// the lease's first decode is dispatched on the id 2. The tie is asked
-/// by that id, which the lease's own word names, and the pins are read by
-/// the id that stands. So the call's claim is withdrawn with its mark,
-/// and the key holds worker 5 alone.
+/// The tie is asked by the id the lease's word names (2), the pins by the id that stands (5): after
+/// the rename and the call taken back, a dispatch on 2 withdraws the call's claim and the key
+/// holds 5 alone.
 #[test]
 fn a_tied_dispatch_on_the_id_a_worker_had_withdraws_the_calls_claim() {
     let (id, claimed) = (WorkerId, SessionVerdict::Claimed);
@@ -1332,14 +1192,9 @@ fn a_tied_dispatch_on_the_id_a_worker_had_withdraws_the_calls_claim() {
     assert_eq!(table.pins(s(1)), Some([id(5), id(0)]), "nothing moved");
 }
 
-/// A decode call's dispatch takes the key's pin with it from the first
-/// claim of its own lease alone. A key that idled out behind that first
-/// claim starts over, and a later decision's claim on the same worker is
-/// no claim of the lease: the call's claim stands behind it, and the
-/// lease's dispatch on the call's worker leaves both. A shard states the
-/// claim its newest claim over a standing one replaced, so a second key
-/// of the shard that writes such a claim between the call's claim and its
-/// dating leaves the call's two claims as any pin and claim: both stand.
+/// A decode call's dispatch takes the key's pin with it only from its own lease's first claim:
+/// after the key idled out and a later decision claimed the same worker, the lease's dispatch
+/// leaves both.
 #[test]
 fn a_decode_calls_dispatch_leaves_a_claim_that_is_not_its_leases_first() {
     let (id, claimed) = (WorkerId, SessionVerdict::Claimed);
@@ -1365,9 +1220,9 @@ fn a_decode_calls_dispatch_leaves_a_claim_that_is_not_its_leases_first() {
     table.told_under(s(1), Some(id(3)), 5_040, 10, id(2));
     table.dispatched(s(1), claimed(id(3)), id(3), 10);
     assert_eq!(table.pins(s(1)), Some([id(3), id(2)]), "a later claim");
-    // The call's claim replaces its lease's first, and a second key of
-    // the shard (the two keys share their upper half) replaces a claim of
-    // its own ahead of the call's dating.
+    // The call's claim replaces its lease's first, and a second key of the shard (the two keys
+    // share their upper half) replaces a claim of its own ahead of the call's dating: both claims
+    // stand.
     let table = SessionTable::new(RULE.sweep_micros);
     let seen = table.lookup(s(1), 10, &RULE);
     assert_eq!(
@@ -1394,12 +1249,9 @@ fn a_decode_calls_dispatch_leaves_a_claim_that_is_not_its_leases_first() {
     assert_eq!(table.pins(s(1)), Some([id(3), id(2)]), "the word taken");
 }
 
-/// Pins that moved with no rename said are read as written, and
-/// their first newcomer is the pin to follow, where the decision's
-/// own pick is the second: two other requests committed, the later
-/// one on the worker the decision picked. A worker that is a pin
-/// already answers the decision's own pick only where the pins stand
-/// as the decision read them.
+/// Pins that moved with no rename said are read as written, and their first newcomer is the pin to
+/// follow though the decision's own pick is second. A pin answers the pick only where pins stand
+/// as read.
 #[test]
 fn a_claim_on_pins_that_moved_follows_their_first_newcomer_past_its_own_pick() {
     for rule in [RULE, ORIGINAL] {
@@ -1425,16 +1277,11 @@ fn a_claim_on_pins_that_moved_follows_their_first_newcomer_past_its_own_pick() {
     }
 }
 
-/// A decision that claims a worker it read as a pin of the key, on
-/// pins that stand as it read them, makes no claim: the table writes
-/// nothing, marks nothing and answers the decision's own pick, as for
-/// a worker pinned under another id. The decision's commit on that
-/// pick then leaves the pins as read, as a failover taken does, and
-/// its commit elsewhere moves them as a pin's alternate does. The
-/// keyed decision answers a pin it read ahead of its claim, and this
-/// is the table's answer to a caller that does not. The gateway's
-/// sticky map writes nothing where a key's request lands on a
-/// candidate it holds
+/// A claim of a worker the decision read as a pin, on pins that stand as read, writes and marks
+/// nothing and answers the decision's own pick. The commit on that pick then leaves the pins; a
+/// commit elsewhere moves them as a pin's alternate does. The keyed decision answers a pin it read
+/// ahead of its claim; this is the table's answer to a caller that does not. The gateway's sticky
+/// map writes nothing where a key's request lands on a candidate it holds
 /// (`model_gateway/src/policies/registry.rs:794-797`).
 #[test]
 fn a_claim_of_a_pin_its_decision_read_is_no_claim() {
@@ -1467,15 +1314,12 @@ fn a_claim_of_a_pin_its_decision_read_is_no_claim() {
     }
 }
 
-/// A key that holds one pin keeps it where the decision that read it
-/// claims it and is sent elsewhere. The table marks no claim, so the
-/// commit withdraws nothing, even one that names a claim: the worker
-/// the key was served on stands behind the newcomer by the key's
-/// recovery. A marked pin would go with that commit and the key would
-/// forget its worker. The gateway's sticky map pins a new worker first
-/// and keeps the one before it as its second candidate
-/// (`model_gateway/src/policies/manual.rs:269-274`), and under its own
-/// assignments the new worker joins behind (`manual.rs:125-130`).
+/// A key with one pin keeps it where the decision that read it claims it and is sent elsewhere: no
+/// claim is marked, so the commit withdraws nothing, even one that names a claim, and the served
+/// worker stands behind the newcomer by the key's recovery (a marked pin would go with the commit
+/// and the key would forget its worker). The gateway's sticky map pins a new worker first and
+/// keeps the old one as its second candidate (`model_gateway/src/policies/manual.rs:269-274`);
+/// under its own assignments the new one joins behind (`manual.rs:125-130`).
 #[test]
 fn a_claim_of_a_keys_one_pin_leaves_it_behind_a_commit_elsewhere() {
     for rule in [RULE, ORIGINAL] {
@@ -1497,13 +1341,8 @@ fn a_claim_of_a_keys_one_pin_leaves_it_behind_a_commit_elsewhere() {
     }
 }
 
-/// A key that holds a pin and no claim stands settled: the read for a
-/// follow with no lease answers its pins with nothing written, a dispatch
-/// on its pin writes nothing, and the renewal behind the read touches the
-/// key as the following read of a request made touches it. A key whose
-/// claim no dispatch confirmed reads as no pins there. The read asks no
-/// instant: a key past its end reads its pins yet, and the renewal refuses
-/// it. A renewal that finds other pins than its read saw writes nothing.
+/// A key that holds a pin and no claim is settled: a follow with no lease reads its pins and writes
+/// nothing, and its renewal touches the key as the following read of a request made does.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_settled_keys_pins_are_read_and_renewed_for_a_follow_with_no_lease() {

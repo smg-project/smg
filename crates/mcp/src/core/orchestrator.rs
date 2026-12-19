@@ -2558,9 +2558,9 @@ pub struct McpRequestContext<'a> {
     /// A session sets it from its binding; `None` calls a configured server.
     pub pool_key: Option<PoolKey>,
     /// Dynamic tools added for this request only.
-    dynamic_tools: DashMap<QualifiedToolName, ToolEntry>,
+    dynamic_tools: RwLock<HashMap<QualifiedToolName, ToolEntry>>,
     /// Dynamic server clients for this request.
-    dynamic_clients: DashMap<String, Arc<McpClientWithHandler>>,
+    dynamic_clients: RwLock<HashMap<String, Arc<McpClientWithHandler>>>,
 }
 
 impl<'a> McpRequestContext<'a> {
@@ -2578,8 +2578,8 @@ impl<'a> McpRequestContext<'a> {
             approval_mode,
             forwarded_headers,
             pool_key: None,
-            dynamic_tools: DashMap::new(),
-            dynamic_clients: DashMap::new(),
+            dynamic_tools: RwLock::new(HashMap::new()),
+            dynamic_clients: RwLock::new(HashMap::new()),
         }
     }
 
@@ -2606,16 +2606,19 @@ impl<'a> McpRequestContext<'a> {
             .await?;
         let client = Arc::new(client);
 
-        // Load tools
-        for entry in tools_of(client.as_ref(), &config.name, ToolCategory::Dynamic)
+        let entries = tools_of(client.as_ref(), &config.name, ToolCategory::Dynamic)
             .await
-            .unwrap_or_default()
-        {
-            self.dynamic_tools
-                .insert(entry.qualified_name.clone(), entry);
+            .unwrap_or_default();
+        if !entries.is_empty() {
+            let mut tools = self.dynamic_tools.write();
+            for entry in entries {
+                tools.insert(entry.qualified_name.clone(), entry);
+            }
         }
 
-        self.dynamic_clients.insert(config.name.clone(), client);
+        self.dynamic_clients
+            .write()
+            .insert(config.name.clone(), client);
         Ok(())
     }
 
@@ -2624,44 +2627,33 @@ impl<'a> McpRequestContext<'a> {
         let mut tools = self.orchestrator.list_tools(Some(&self.tenant_ctx));
 
         // Add dynamic tools
-        for entry in &self.dynamic_tools {
-            tools.push(entry.value().clone());
-        }
+        tools.extend(self.dynamic_tools.read().values().cloned());
 
         tools
     }
 
     /// Get server keys for dynamic clients.
     pub fn dynamic_server_keys(&self) -> Vec<String> {
-        self.dynamic_clients
-            .iter()
-            .map(|e| e.key().clone())
-            .collect()
+        self.dynamic_clients.read().keys().cloned().collect()
     }
 }
 
 impl<'a> Drop for McpRequestContext<'a> {
     fn drop(&mut self) {
-        // Cleanup dynamic clients
-        if !self.dynamic_clients.is_empty() {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                // Collect keys first, then remove to get exclusive ownership of Arc
-                let keys: Vec<_> = self
-                    .dynamic_clients
-                    .iter()
-                    .map(|e| e.key().clone())
-                    .collect();
-                for key in keys {
-                    if let Some((_, client)) = self.dynamic_clients.remove(&key) {
-                        if let Some(client) = Arc::into_inner(client) {
-                            handle.spawn(async move {
-                                if let Err(e) = client.cancel().await {
-                                    warn!("Error closing dynamic client: {}", e);
-                                }
-                            });
-                        }
+        let clients = self.dynamic_clients.get_mut();
+        if clients.is_empty() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        for (_, client) in clients.drain() {
+            if let Some(client) = Arc::into_inner(client) {
+                handle.spawn(async move {
+                    if let Err(e) = client.cancel().await {
+                        warn!("Error closing dynamic client: {}", e);
                     }
-                }
+                });
             }
         }
     }
