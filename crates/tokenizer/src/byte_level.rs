@@ -1,21 +1,17 @@
 //! Incremental detokenization for byte-level BPE vocabularies.
 //!
-//! The `tokenizers` `ByteLevel` decoder maps every token string back to the
-//! bytes it stands for, concatenates them, and runs `String::from_utf8_lossy`
-//! over the result; a tiktoken rank is such a byte string to begin with. That
-//! makes decoding compositional: a token's bytes never depend on its
-//! neighbours. So instead of the generic incremental algorithm, which decodes
-//! the retained window twice per generated token and diffs the two strings,
-//! we precompute each id's bytes once per tokenizer and, per token, append
-//! them to a small pending buffer and emit its lossy decode once that decode
-//! no longer ends in U+FFFD.
+//! The `tokenizers` `ByteLevel` decoder maps each token string back to bytes, concatenates them and
+//! runs `String::from_utf8_lossy` over the result; a tiktoken rank is such a byte string already.
+//! So a token's bytes never depend on its neighbours. Instead of the generic incremental algorithm
+//! (decode the retained window twice per token and diff), this module precomputes each id's bytes
+//! once per tokenizer, appends them per token to a small pending buffer, and emits its lossy decode
+//! once that decode no longer ends in U+FFFD.
 //!
-//! That is the rule `tokenizers`' `DecodeStream` applies to its window, and
-//! the window's already-emitted prefix always consists of complete
-//! sequences, so the lossy decode of the pending bytes alone is the text the
-//! reference would emit at each step. The pending buffer holds at most the
-//! bytes since the last emission, normally one partial character; the
-//! stream's end emits its complete prefix and drops an incomplete suffix.
+//! That is the rule `tokenizers`' `DecodeStream` applies to its window. The window's emitted prefix
+//! is always complete sequences, so the lossy decode of the pending bytes alone is the text the
+//! reference emits at each step. The pending buffer holds at most the bytes since the last emission
+//! (normally one partial character); the stream's end emits its complete prefix and drops an
+//! incomplete suffix.
 
 use std::{
     borrow::Cow,
@@ -59,15 +55,12 @@ static CHAR_BYTES: LazyLock<[Option<u8>; ALPHABET_END]> = LazyLock::new(|| {
 
 /// Per-id classification in the low byte of [`Entry`].
 ///
-/// Ordered so the hot stream step tests whole-text eligibility, skip policy,
-/// and empty pending state with one unsigned range compare
-/// (`entry.flag().wrapping_sub(TEXT) < fast_limit`, where `fast_limit` is `0`
-/// while bytes are withheld, `1` when skipping special tokens, and `2` when
-/// keeping them), and so the inline skip/absent check (`flag >= SPECIAL_TEXT`)
-/// handles packed and overflow special tokens identically without touching the
-/// fast road. Entries whose length exceeds 24 bits or whose store offset passes
-/// `u32::MAX` take one of the `OVERFLOW_*` flags and store their `(start, end)`
-/// span in [`ByteLevelTable::overflow`], routing through `step_withheld`.
+/// Ordered so the hot stream step tests text eligibility, skip policy and empty pending with one
+/// range compare, `entry.flag().wrapping_sub(TEXT) < fast_limit` (`fast_limit` is `0` while bytes
+/// are withheld, `1` when skipping special tokens, `2` when keeping them), and so the inline
+/// `flag >= SPECIAL_TEXT` skip/absent check treats packed and overflow specials alike.
+/// Entries longer than 24 bits or stored past `u32::MAX` take an `OVERFLOW_*` flag with their
+/// `(start, end)` span in [`ByteLevelTable::overflow`], and route through `step_withheld`.
 const OVERFLOW_BYTES: u8 = 0;
 const OVERFLOW_TEXT: u8 = 1;
 const BYTES: u8 = 2;
@@ -177,9 +170,8 @@ impl Entry {
     }
 }
 
-/// The bytes of one token as the table holds them: text when the token is
-/// whole on its own (valid UTF-8 that does not end in the replacement
-/// character), bytes otherwise.
+/// A token's bytes as the table holds them: text when whole on its own (valid UTF-8 not ending
+/// in the replacement character), bytes otherwise.
 #[cfg(test)]
 #[derive(Clone, Copy)]
 enum Piece<'a> {
@@ -197,17 +189,13 @@ impl Piece<'_> {
     }
 }
 
-/// Per-tokenizer table of the bytes each id decodes to.
+/// Per-tokenizer table of the bytes each id decodes to, built once at load time.
 ///
-/// Built once at load time: by [`ByteLevelTable::build`] for a `tokenizers`
-/// vocabulary whose decoder is exactly `ByteLevel`, through
-/// [`ByteLevelTableBuilder`] for a tiktoken vocabulary, whose ranks are byte
-/// strings already. Tokens that are whole on their own (valid UTF-8 not ending
-/// in U+FFFD) live in the text store so a step emits each as `&str` without
-/// validation; the others live in the byte store. Each id occupies one 8-byte
-/// packed [`Entry`] plus its token bytes (an oversized id whose length exceeds
-/// 24 bits or whose store end passes `u32::MAX` also takes a 16-byte
-/// `(usize, usize)` slot in `overflow`).
+/// Built by [`ByteLevelTable::build`] for a `tokenizers` vocabulary whose decoder is exactly
+/// `ByteLevel`, or through [`ByteLevelTableBuilder`] for a tiktoken vocabulary (its ranks are byte
+/// strings). Tokens whole on their own live in the text store, so a step emits each as `&str`
+/// without validation; the others live in the byte store. Each id takes one 8-byte [`Entry`] plus
+/// its token bytes; an oversized id also takes a 16-byte `(usize, usize)` slot in `overflow`.
 #[derive(Default)]
 pub(crate) struct ByteLevelTable {
     /// `entries[id]` packs the flag and store span for token `id` into 8 bytes,
@@ -215,16 +203,14 @@ pub(crate) struct ByteLevelTable {
     entries: Vec<Entry>,
     text: String,
     bytes: Vec<u8>,
-    /// Full `(start, end)` spans for entries whose length exceeds 24 bits or
-    /// whose store end passes `u32::MAX`; empty (0 bytes allocated) for all
-    /// ordinary vocabularies.
+    /// Full `(start, end)` spans for entries longer than 24 bits or ending past `u32::MAX`; empty
+    /// (0 bytes allocated) for ordinary vocabularies.
     overflow: Box<[(usize, usize)]>,
-    /// Partition offset inside `bytes`: every packed non-special `BYTES` span
-    /// with `start < incomplete_end` is a valid UTF-8 prefix shorter than
-    /// [`REREAD_PREFIX`] followed by an incomplete trailing character (zero
-    /// invalid bytes, non-empty). [`ByteLevelTableBuilder::finish`] prepends
-    /// these pieces to `bytes` and shifts every other byte span to start at
-    /// or above `incomplete_end`, so no flag value changes.
+    /// Partition offset inside `bytes`: every packed non-special `BYTES` span with `start <
+    /// incomplete_end` is a valid UTF-8 prefix shorter than [`REREAD_PREFIX`] followed by an
+    /// incomplete trailing character (zero invalid bytes, non-empty).
+    /// [`ByteLevelTableBuilder::finish`] puts these first and shifts every other byte span to start
+    /// at or above it, so no flag changes.
     incomplete_end: usize,
     /// Valid UTF-8 prefixes of pieces below `incomplete_end`, space-padded to
     /// match `bytes` offsets.
@@ -256,16 +242,14 @@ pub(crate) struct ByteLevelTableBuilder {
     text: String,
     bytes: Vec<u8>,
     overflow: Vec<(usize, usize)>,
-    /// Partitioned staging buffer for packed non-special incomplete byte pieces
-    /// (prepended ahead of `bytes` in [`Self::finish`], setting
-    /// `ByteLevelTable::incomplete_end`).
+    /// Staging buffer for packed non-special incomplete byte pieces; [`Self::finish`] prepends it
+    /// to `bytes`, setting `ByteLevelTable::incomplete_end`.
     incomplete_bytes: Vec<u8>,
     /// Space-padded valid UTF-8 prefixes aligned with `incomplete_bytes`
     /// (moved into `ByteLevelTable::incomplete_text` in [`Self::finish`]).
     incomplete_text: String,
-    /// Entry indices of packed non-incomplete byte pieces (`BYTES` /
-    /// `SPECIAL_BYTES`) placed in `bytes` whose offsets shift by
-    /// `incomplete_bytes.len()` in [`Self::finish`].
+    /// Entry indices of packed non-incomplete `BYTES` / `SPECIAL_BYTES` pieces in `bytes`, whose
+    /// offsets [`Self::finish`] shifts by `incomplete_bytes.len()`.
     other_byte_ids: Vec<u32>,
     /// Indices into `overflow` whose spans refer to `bytes` (not `text`) and
     /// shift by `incomplete_bytes.len()` in [`Self::finish`].
@@ -294,9 +278,8 @@ impl ByteLevelTableBuilder {
         }
     }
 
-    /// Test constructor with configurable inline packing limits so the store
-    /// offset bound (`u32::MAX`) and entry length bound (`MAX_ENTRY_LEN`) can
-    /// be exercised end to end without allocating 4 GiB.
+    /// Test constructor with configurable inline packing limits, to exercise the `u32::MAX` store
+    /// offset and `MAX_ENTRY_LEN` bounds without allocating 4 GiB.
     #[cfg(test)]
     fn with_limits(ids: usize, max_end: usize, max_len: usize) -> Self {
         Self {
@@ -306,10 +289,9 @@ impl ByteLevelTableBuilder {
         }
     }
 
-    /// Records a non-settled or invalid byte piece on the cold path. When
-    /// `incomplete_prefix` is `Some(len)` (non-special, `error_len().is_none()`,
-    /// and `len < REREAD_PREFIX`), routes packed pieces into `incomplete_bytes`
-    /// and writes `&bytes[..len]` with space padding into `incomplete_text` so
+    /// Records a non-settled or invalid byte piece on the cold path. With `incomplete_prefix` =
+    /// `Some(len)` (non-special, `error_len().is_none()`, `len < REREAD_PREFIX`), packed pieces go
+    /// to `incomplete_bytes` and `&bytes[..len]` space-padded into `incomplete_text`, so
     /// [`Self::finish`] places them below `incomplete_end`.
     #[cold]
     #[inline(never)]
@@ -376,9 +358,8 @@ impl ByteLevelTableBuilder {
         self.entries.push(entry);
     }
 
-    /// The next id decodes to `bytes`; `special` marks a token that
-    /// `skip_special_tokens` strips. A token that is whole on its own goes to
-    /// the text store, classified here once rather than on every step.
+    /// The next id decodes to `bytes`; `special` marks a token that `skip_special_tokens` strips.
+    /// Whole tokens go to the text store, classified once here rather than on every step.
     pub(crate) fn push(&mut self, bytes: &[u8], special: bool) {
         let text = match std::str::from_utf8(bytes) {
             Ok(text) => text,
@@ -535,9 +516,9 @@ impl ByteLevelTable {
         Some(table.finish())
     }
 
-    /// Decode a complete HF sequence using the same bytes as incremental decode.
-    /// Unknown IDs are dropped, as in tokenizers; bytes that are not whole on
-    /// their own are converted per run, so characters may span token boundaries.
+    /// Decode a complete HF sequence using the same bytes as incremental decode. Unknown IDs are
+    /// dropped, as in tokenizers; bytes not whole on their own are converted per run, so characters
+    /// may span token boundaries.
     pub(crate) fn decode(&self, ids: &[TokenIdType], skip_special_tokens: bool) -> String {
         self.concat(ids, skip_special_tokens, false)
             .unwrap_or_default()
@@ -547,26 +528,17 @@ impl ByteLevelTable {
     /// Bytes the decode copies at once for a short token.
     const WINDOW: usize = 16;
 
-    /// The ids of one streamed chunk: few enough that the exact sizing pass
-    /// of [`Self::decode_capacity`] reads the entries the concatenation reads
-    /// right after, from cache.
-    /// Measured on the crate's decode bench over the four pinned vocabularies
-    /// with sliding windows of 1 to 64 ids (the sweep in #5556's Numbers
-    /// table): the exact sizing wins or ties at every length up to
-    /// eight, 19 to 23 percent at one id and 2 to 5 percent at eight, and loses
-    /// from sixteen on by 9 percent and more, so eight is the last length at
-    /// which it pays on every vocabulary.
+    /// Last chunk length (ids) for which the exact sizing pass of [`Self::decode_capacity`] pays:
+    /// it reads entries the concatenation reads next, from cache. Decode bench, four pinned
+    /// vocabularies, windows of 1 to 64 ids: exact sizing wins or ties up to eight (19 to 23
+    /// percent at one id, 2 to 5 at eight) and loses by 9 percent and more from sixteen.
     const CHUNK_IDS: usize = 8;
 
-    /// The buffer [`Self::decode`] starts with for `ids`. A chunk's worth of
-    /// ids is sized from the pieces themselves: the table knows every id's
-    /// length, and a guess of four bytes an id made the one-token decode of
-    /// a stream's chunk grow its buffer on most words (a word with its
-    /// leading space is longer than four bytes), a second allocator call per
-    /// streamed event. A longer decode keeps the four-byte estimate and its
-    /// amortized regrows: a pass over its entries is a second walk of the
-    /// table, one to three nanoseconds an id on the crate's decode bench,
-    /// more than the regrows it would save.
+    /// The buffer [`Self::decode`] starts with for `ids`. A chunk's worth of ids is sized from the
+    /// pieces (the table knows each id's length): a four-bytes-an-id guess made the one-token
+    /// decode of a streamed chunk regrow on most words, a second allocator call per event. A longer
+    /// decode keeps the four-byte estimate: the sizing pass is a second walk of the table, one to
+    /// three ns an id on the decode bench, more than the regrows it saves.
     fn decode_capacity(&self, ids: &[TokenIdType], skip_special_tokens: bool) -> usize {
         if ids.len() <= Self::CHUNK_IDS {
             self.decoded_len(ids, skip_special_tokens)
@@ -575,11 +547,10 @@ impl ByteLevelTable {
         }
     }
 
-    /// The length of the bytes [`Self::decode`] concatenates for `ids`: the
-    /// spans of the known ids, less the special ones when they are skipped.
-    /// Out of line: inlined (twice) it doubled the body every decode shares,
-    /// and a long decode, which never takes this pass, paid about seventy
-    /// instructions more per call for the larger frame.
+    /// The length of the bytes [`Self::decode`] concatenates for `ids`: the spans of the known ids,
+    /// less the special ones when skipped. Out of line: inlined (twice) it doubled the body every
+    /// decode shares, and a long decode, which never takes this pass, paid about seventy more
+    /// instructions per call.
     #[inline(never)]
     fn decoded_len(&self, ids: &[TokenIdType], skip_special_tokens: bool) -> usize {
         ids.iter()
@@ -589,12 +560,10 @@ impl ByteLevelTable {
             .sum()
     }
 
-    /// [`Self::decode`] for a vocabulary that does not drop unknown ids:
-    /// `None` at the first id without an entry, before anything is rendered,
-    /// so the caller decodes the whole sequence its own way (the tiktoken
-    /// backend's crate decode, with its unknown-id error and its lossy
-    /// fallback); otherwise the same text, with whether a conversion was
-    /// lossy, for the caller's log.
+    /// [`Self::decode`] for a vocabulary that does not drop unknown ids: `None` at the first id
+    /// without an entry, before anything is rendered, so the caller decodes the whole sequence its
+    /// own way (the tiktoken backend's crate decode, with its unknown-id error and lossy fallback);
+    /// otherwise the same text, with whether a conversion was lossy, for the caller's log.
     pub(crate) fn decode_known(
         &self,
         ids: &[TokenIdType],
@@ -603,12 +572,11 @@ impl ByteLevelTable {
         self.concat(ids, skip_special_tokens, true)
     }
 
-    /// The text of `ids` and whether a conversion was lossy; `None` at an id
-    /// the vocabulary lacks when `known` is set (dropped otherwise). A token
-    /// that is whole on its own is appended as text, so nothing validates it
-    /// again. The others wait in a run that is converted when a whole token
-    /// or the end closes it: a whole token neither ends nor continues a
-    /// character, so the runs convert as the whole sequence would.
+    /// The text of `ids` and whether a conversion was lossy; `None` at an id the vocabulary lacks
+    /// when `known` is set (dropped otherwise). Whole tokens are appended as text, never
+    /// revalidated. The others wait in a run converted when a whole token or the end closes it: a
+    /// whole token neither ends nor continues a character, so the runs convert as the whole
+    /// sequence would.
     #[inline(always)]
     fn concat(&self, ids: &[TokenIdType], skip: bool, known: bool) -> Option<(String, bool)> {
         let mut text = String::with_capacity(self.decode_capacity(ids, skip));
@@ -640,9 +608,8 @@ impl ByteLevelTable {
             if !run.is_empty() {
                 lossy |= close_run(&mut run, &mut text);
             }
-            // A short token goes as one fixed window with the length cut
-            // back, where the buffer has the room: a copy call for a few
-            // bytes costs more than the bytes.
+            // A short token goes as one fixed window with the length cut back, where the buffer has
+            // the room: a copy call for a few bytes costs more than the bytes.
             let room = text.capacity() - text.len() >= Self::WINDOW;
             match self.text.get(span.start..span.start + Self::WINDOW) {
                 Some(window) if room && span.len() <= Self::WINDOW => {
@@ -678,7 +645,6 @@ impl ByteLevelTable {
         start..end
     }
 
-    /// Appends an oversized entry inside [`Self::concat`].
     #[cold]
     #[inline(never)]
     fn push_overflow(&self, entry: Entry, run: &mut Vec<u8>, text: &mut String, lossy: &mut bool) {
@@ -712,10 +678,9 @@ impl ByteLevelTable {
         entry.flag() == BYTES && entry.start() < self.incomplete_end
     }
 
-    /// The raw bytes of a present [`Entry`], packed or `OVERFLOW_*`, from
-    /// whichever store its flag names, without the UTF-8 boundary checks of
-    /// slicing `text`. Never [`Entry::ABSENT`]: its flag passes the overflow
-    /// test below, and `overflow_index()` would read `overflow[0]`.
+    /// The raw bytes of a present [`Entry`], packed or `OVERFLOW_*`, from whichever store its flag
+    /// names, without the UTF-8 boundary checks of slicing `text`. Never [`Entry::ABSENT`]: its
+    /// flag passes the overflow test below and `overflow_index()` would read `overflow[0]`.
     #[inline]
     fn bytes_at(&self, entry: Entry) -> &[u8] {
         debug_assert!(!entry.is_absent(), "bytes_at expects a present entry");
@@ -730,10 +695,9 @@ impl ByteLevelTable {
         &store[entry.span()]
     }
 
-    /// The bytes of `id` from whichever store holds them, and whether it is
-    /// special. The sizing pass of a chunk's decode ([`Self::decoded_len`])
-    /// reads every id through this: one 8-byte entry load and one slice of the
-    /// store the flag picks, without the text slice's boundary checks.
+    /// The bytes of `id` from whichever store holds them, and whether it is special. The sizing
+    /// pass ([`Self::decoded_len`]) reads every id through this: one entry load and one slice of
+    /// the store the flag picks, without the text slice's boundary checks.
     #[inline]
     pub(crate) fn token_bytes(&self, id: TokenIdType) -> Option<(&[u8], bool)> {
         let entry = self.locate(id)?;
@@ -781,16 +745,14 @@ impl TextStore for ByteLevelTable {
     }
 }
 
-/// The ids of a [`TextStore`] by their bytes, the store holding every id's
-/// bytes: one array of 32-bit slots, open-addressed, a slot the id and, in
-/// the bits the ids leave free, bits of the hash of its bytes, so that a
-/// probe reads the store only where those bits agree. Six bytes an id, where
-/// a map by text holds every text a second time.
+/// The ids of a [`TextStore`] by their bytes, the store holding every id's bytes: one array of
+/// 32-bit open-addressed slots, each the id plus, in the bits the ids leave free, bits of the hash
+/// of its bytes, so a probe reads the store only where they agree. Six bytes an id, where a map by
+/// text holds every text a second time.
 pub(crate) struct TextIndex {
     slots: Box<[u32]>,
-    /// Bits of a slot the id takes: enough for the count of ids itself, so
-    /// that the id of all ones is never one of them and [`Self::EMPTY`] is
-    /// no slot's value.
+    /// Bits of a slot the id takes: enough for the count of ids, so the all-ones id is never one
+    /// of them and [`Self::EMPTY`] is no slot's value.
     id_bits: u32,
 }
 
@@ -919,18 +881,15 @@ pub(crate) enum UnknownId {
     Reject,
 }
 
-/// Largest token position recorded in [`Withheld`]'s seven-byte `seed_fed`
-/// (`2^56 - 1`: 256 PiB of `u32` ids, past every 64-bit hardware user virtual
-/// address space so no in-memory `Sequence` seed can ever reach it).
+/// Largest token position recorded in [`Withheld`]'s seven-byte `seed_fed` (`2^56 - 1`), past
+/// every 64-bit hardware user address space, so no in-memory `Sequence` seed can reach it.
 const MAX_SEED_FED: u64 = (1u64 << 56) - 1;
 
-/// Shortest valid UTF-8 prefix that the first withheld token marks checked.
-/// A shorter valid prefix followed by a split character stays unchecked so the
-/// completing token settles in one `from_utf8` pass ([`Settled::Valid`])
-/// without running `String::from_utf8_lossy`. Any later withheld token, or a
-/// valid prefix of at least this length, advances `checked`, so a withheld run
-/// re-reads at most `REREAD_PREFIX - 1` bytes once and chained splits stay
-/// linear.
+/// Shortest valid UTF-8 prefix that the first withheld token marks checked. A shorter prefix
+/// before a split character stays unchecked so the completing token settles in one `from_utf8`
+/// pass ([`Settled::Valid`]). Any later withheld token, or a valid prefix of at least this length,
+/// advances `checked`, so a run re-reads at most `REREAD_PREFIX - 1` bytes once and chained splits
+/// stay linear.
 const REREAD_PREFIX: usize = 32;
 
 /// The bytes a stream withholds, with how far they were read.
@@ -944,19 +903,16 @@ struct Withheld {
     /// Whether the text of the `checked` bytes ends in U+FFFD, written in
     /// the bytes or standing for an invalid sequence.
     ends_replaced: bool,
-    /// High three little-endian bytes of the 56-bit `fed` count recorded when
-    /// `seed` left bytes withheld (`[0; 3]` for every stream up to `u32::MAX`).
-    /// Sits in `Withheld`'s tail padding (`0x21..0x23`) so `Default::default`
-    /// zeroes `ends_replaced`, `seed_fed_hi`, and `seed_fed_lo` together in
-    /// one 8-byte store and [`ByteLevelIncremental`] stays 64 bytes with
-    /// unchanged step offsets.
+    /// High three little-endian bytes of the 56-bit `fed` count recorded when `seed` left bytes
+    /// withheld (`[0; 3]` for every stream up to `u32::MAX`). Sits in `Withheld`'s tail padding
+    /// (`0x21..0x23`) so `Default::default` zeroes `ends_replaced`, `seed_fed_hi` and `seed_fed_lo`
+    /// in one 8-byte store and [`ByteLevelIncremental`] stays 64 bytes with unchanged step offsets.
     seed_fed_hi: [u8; 3],
-    /// Low 32 bits of the 56-bit `fed` count recorded when `seed` left bytes
-    /// withheld (`0` when none; `seed` rejects and resets if bytes stay
-    /// withheld past [`MAX_SEED_FED`]). While `fed` still equals the full
-    /// 56-bit count, `finish_into` resets and releases nothing; rejected steps
-    /// put `fed` back on the cold error road so only an accepted `step` /
-    /// `step_into` ends suppression.
+    /// Low 32 bits of the 56-bit `fed` count recorded when `seed` left bytes withheld (`0` when
+    /// none; `seed` rejects and resets if bytes stay withheld past [`MAX_SEED_FED`]). While `fed`
+    /// still equals the full count, `finish_into` resets and releases nothing; rejected steps put
+    /// `fed` back on the cold error road, so only an accepted `step` / `step_into` ends
+    /// suppression.
     seed_fed_lo: u32,
 }
 
@@ -972,13 +928,12 @@ enum Settled<'a> {
 }
 
 impl Withheld {
-    /// Checks whether the lossy text of the bytes is [`settled`], reading only
-    /// the bytes behind `checked`. `had_pending` reports whether `bytes` was
-    /// already non-empty before the current token was appended; it is queried
-    /// only when an incomplete trailing sequence follows a short valid prefix.
-    /// When `checked` started at zero and the whole buffer validates as UTF-8
-    /// on the first pass, returns [`Settled::Valid`] borrowing the validated
-    /// `&str` so the caller skips `from_utf8_lossy`.
+    /// Checks whether the lossy text of the bytes is [`settled`], reading only the bytes behind
+    /// `checked`. `had_pending` reports whether `bytes` was non-empty before the current token was
+    /// appended; it is queried only when an incomplete trailing sequence follows a short valid
+    /// prefix. When `checked` started at zero and the whole buffer validates as UTF-8 on the first
+    /// pass, returns [`Settled::Valid`] borrowing the validated `&str`, so the caller skips
+    /// `from_utf8_lossy`.
     #[inline(always)]
     fn settled_str(&mut self, had_pending: impl FnOnce() -> bool) -> Settled<'_> {
         let rest = &self.bytes[self.checked..];
@@ -1003,13 +958,12 @@ impl Withheld {
             Err(error) => {
                 let valid = error.valid_up_to();
                 let Some(invalid) = error.error_len() else {
-                    // The start of a character whose other bytes have not come:
-                    // it renders as U+FFFD until they do. On the first withheld
-                    // token keep `checked` at 0 for valid prefixes shorter than
-                    // `REREAD_PREFIX` so the completing token validates the
-                    // whole slice once and takes `Settled::Valid`; any later
-                    // withheld token advances `checked` so chained splits do
-                    // not re-validate completed characters.
+                    // The start of a character whose other bytes have not come: it renders as
+                    // U+FFFD until they do. On the first withheld token keep `checked` at 0 for
+                    // valid prefixes shorter than `REREAD_PREFIX`, so the completing token
+                    // validates the whole slice once and takes `Settled::Valid`; any later withheld
+                    // token advances `checked`, so chained splits do not re-validate completed
+                    // characters.
                     #[cfg(test)]
                     count_validated(rest.len());
                     if valid != 0 && (valid >= REREAD_PREFIX || had_pending()) {
@@ -1040,10 +994,10 @@ impl Withheld {
         }
     }
 
-    /// Scans the tail behind `checked` after an invalid sequence already made
-    /// [`Settled::Valid`] unreachable, advancing `checked` past any valid
-    /// prefix ahead of an incomplete trailing character. Returns `true` when
-    /// the buffered bytes settle (`Settled::Lossy`), `false` when still pending.
+    /// Scans the tail behind `checked` after an invalid sequence made [`Settled::Valid`]
+    /// unreachable, advancing `checked` past any valid prefix ahead of an incomplete trailing
+    /// character. Returns `true` when the buffered bytes settle (`Settled::Lossy`), `false` when
+    /// still pending.
     #[cold]
     #[inline(always)]
     fn settle_after_invalid(
@@ -1108,9 +1062,9 @@ impl Withheld {
             | (u64::from(self.seed_fed_hi[2]) << 48)
     }
 
-    /// Clears `ends_replaced` and all seven `seed_fed` bytes together so the
-    /// compiler emits one 8-byte zero store on `0x20..0x27` when `bytes` is
-    /// empty (where `ends_replaced` is already `false`).
+    /// Clears `ends_replaced` and all seven `seed_fed` bytes together, so the compiler emits one
+    /// 8-byte zero store on `0x20..0x27` when `bytes` is empty (where `ends_replaced` is already
+    /// `false`).
     #[inline(always)]
     fn clear_empty_seed_fed(&mut self) {
         debug_assert!(self.bytes.is_empty() && !self.ends_replaced);
@@ -1129,9 +1083,9 @@ pub(crate) struct ByteLevelIncremental {
     fast_limit: u8,
     skip_special_tokens: bool,
     unknown: UnknownId,
-    /// Accepted tokens fed so far: places the once-per-stream invalid-UTF-8
-    /// report and distinguishes a post-seed step from an immediate `finish_into`
-    /// (`self.fed as u64 == self.pending.seed_fed()`).
+    /// Accepted tokens fed so far: places the once-per-stream invalid-UTF-8 report and tells a
+    /// post-seed step from an immediate `finish_into` (`self.fed as u64 ==
+    /// self.pending.seed_fed()`).
     fed: usize,
     /// Whether this stream's invalid bytes were reported already.
     reported: bool,
@@ -1189,9 +1143,8 @@ impl ByteLevelIncremental {
 
 #[cfg(test)]
 thread_local! {
-    /// The bytes the streams of this thread handed to UTF-8 validation: the
-    /// decode work a unit test counts, with the harness running each test on
-    /// a thread of its own.
+    /// The bytes the streams of this thread handed to UTF-8 validation: the decode work a unit test
+    /// counts (the harness runs each test on a thread of its own).
     static VALIDATED_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -1207,27 +1160,22 @@ pub(crate) fn validated_bytes() -> u64 {
     VALIDATED_BYTES.with(std::cell::Cell::get)
 }
 
-/// Whether `text` is something the reference emits: non-empty and not ending
-/// in U+FFFD. `DecodeStream` keeps its whole window back while the window's
-/// lossy decode ends in the replacement character, whether that character
-/// stands for an incomplete sequence, an invalid byte, or is literally in the
-/// text; the pending bytes here are exactly that window minus its emitted
-/// prefix, so the same test on them gives the same piece at the same token.
+/// Whether `text` is something the reference emits: non-empty and not ending in U+FFFD.
+/// `DecodeStream` keeps its whole window back while the window's lossy decode ends in the
+/// replacement character, whether it stands for an incomplete sequence, an invalid byte or is
+/// literally in the text; the pending bytes are that window minus its emitted prefix, so the same
+/// test on them gives the same piece at the same token.
 #[inline]
 fn settled(text: &str) -> bool {
     !text.is_empty() && !text.ends_with(char::REPLACEMENT_CHARACTER)
 }
 
-/// Where a character the input's end cut short begins in `bytes`: the index
-/// of a trailing sequence that is the valid start of a character and nothing
-/// more (`Utf8Error::error_len` is `None` there), or `bytes.len()` when the
-/// input ends on a complete character or on an invalid sequence. The bytes
-/// before it render as `String::from_utf8_lossy` renders them, a complete
-/// character as it is and an invalid sequence (a stray byte the model wrote)
-/// as the replacement character; the bytes from it on are the start of a
-/// character the model never finished, which a byte-level stream drops at
-/// its end and which a ByteFallback vocabulary's window counts to keep off
-/// its end.
+/// Where a character the input's end cut short begins in `bytes`: the index of a trailing
+/// sequence that is the valid start of a character and nothing more (`Utf8Error::error_len` is
+/// `None` there), or `bytes.len()` when the input ends on a complete character or on an invalid
+/// sequence. Bytes before it render as `String::from_utf8_lossy` renders them; from it on is a
+/// character the model never finished, which a byte-level stream drops at its end and which a
+/// ByteFallback vocabulary's window counts to keep off its end.
 pub(crate) fn cut_start(bytes: &[u8]) -> usize {
     let mut index = 0;
     while index < bytes.len() {
@@ -1342,9 +1290,9 @@ fn emit_deferred_fixed<const N: usize>(
 }
 
 impl ByteLevelIncremental {
-    /// Undoes the speculative `fed` increment on the cold reject road and
-    /// formats the error for an absent id under [`UnknownId::Reject`], keeping
-    /// immediate-finish suppression intact when no token was accepted.
+    /// Undoes the speculative `fed` increment on the cold reject road and formats the error for an
+    /// absent id under [`UnknownId::Reject`], keeping immediate-finish suppression intact when no
+    /// token was accepted.
     #[cold]
     #[inline(never)]
     fn reject_unknown<T>(&mut self, token_id: TokenIdType) -> Result<T> {
@@ -1767,12 +1715,10 @@ impl ByteLevelIncremental {
     }
 }
 
-/// Adds `bytes` to the withheld run and, where its text settles, appends it
-/// straight into `out` and clears the run: `true` when settled text was
-/// appended, `false` while the run stays withheld. `fed` counts the tokens
-/// with this one; `had_pending` reports whether bytes were already withheld
-/// before this token (`fast_limit == 0`), read lazily only when `settled_str`
-/// asks.
+/// Adds `bytes` to the withheld run and, where its text settles, appends it straight into `out`
+/// and clears the run: `true` when settled text was appended, `false` while the run stays withheld.
+/// `fed` counts the tokens with this one; `had_pending` reports whether bytes were already withheld
+/// before this token (`fast_limit == 0`), read lazily only when `settled_str` asks.
 #[inline(always)]
 fn withhold_into(
     pending: &mut Withheld,
@@ -2001,14 +1947,8 @@ pub(crate) mod tests {
     pub(crate) const SPECIAL: &str = "<|im_end|>";
     const ADDED: &str = "<tool>";
 
-    /// The walk the decode tables take gives every id the token and the
-    /// special flag that `id_to_token` and `is_special_token` give it, with
-    /// the read's listing and without it: an added token first, then the
-    /// model's token; among the added tokens one that is text, a special
-    /// one on a model token's id, a special one of more than 127 bytes, and
-    /// a special one added again as text, which the added vocabulary still
-    /// calls special. The table built from the listing is the table built
-    /// from the model.
+    /// The decode-table walk gives every id the token and special flag of `id_to_token` and
+    /// `is_special_token`, with the read's listing and without it; both build the same table.
     #[test]
     fn the_decode_walk_agrees_with_the_decode_lookups_with_and_without_the_listing() {
         use crate::word_cache::{decode_entries, Listing};
@@ -2084,11 +2024,9 @@ pub(crate) mod tests {
         chars.into_iter().map(|(_, c)| c).collect()
     }
 
-    /// A byte-level BPE with the 256 byte tokens plus a few merges: "hello",
-    /// "Ġworld" (space + word), "Ã©" (the two bytes of 'é'), the first two
-    /// bytes of a 4-byte emoji, "Ġà" (a space plus the lead byte of a 3-byte
-    /// character) and "ï¿½" (the three bytes of a literal U+FFFD), so
-    /// characters get split across tokens in every way the fixtures show.
+    /// A byte-level BPE with the 256 byte tokens plus a few merges: "hello", "Ġworld", "Ã©" (the
+    /// bytes of 'é'), the first two bytes of a 4-byte emoji, "Ġà" (a space plus a 3-byte lead) and
+    /// "ï¿½" (a literal U+FFFD), so characters split across tokens in every way the fixtures show.
     pub(crate) fn byte_level_tokenizer() -> HfTokenizer {
         byte_level_tokenizer_with(&[])
     }
@@ -2213,9 +2151,8 @@ pub(crate) mod tests {
         for bytes in kept {
             assert_eq!(cut_start(bytes), bytes.len(), "{bytes:02X?}");
         }
-        // The start of a character and nothing more is the cut, whatever
-        // precedes it: text, a stray byte, a complete character, a literal
-        // U+FFFD.
+        // The start of a character and nothing more is the cut, whatever precedes it (text, a stray
+        // byte, a complete character, a literal U+FFFD).
         let cut: [(&[u8], usize); 8] = [
             (&[0xC3], 0),
             (&[0x41, 0xC3], 1),
@@ -2284,11 +2221,8 @@ pub(crate) mod tests {
         assert!(dec.pending().is_empty());
     }
 
-    /// The index answers every byte string of its table with the lowest id
-    /// that holds it and no other string, at every count of ids from none
-    /// on (the powers of two among them): every fifth id is absent, an odd
-    /// id repeats the bytes of the even id below it, and every other pair's
-    /// bytes are not UTF-8. Some probe goes round the end of the slots.
+    /// Every table byte string maps to the lowest id holding it and no other string maps to an id,
+    /// at every id count from none up; some probe wraps the slots.
     #[test]
     fn the_text_index_answers_every_byte_string_with_its_lowest_id() {
         let mut wrapped = false;
@@ -2338,9 +2272,8 @@ pub(crate) mod tests {
         assert!(ByteLevelTable::build(&none).is_none());
     }
 
-    /// The single-road reference of one byte-level step, through `table.entry`
-    /// alone and without `step_withheld` or `withhold_into`, which the test
-    /// below holds both `step_into` and `step` to.
+    /// The single-road reference of one byte-level step, through `table.entry` alone, without
+    /// `step_withheld` or `withhold_into`; the test below holds `step_into` and `step` to it.
     fn reference_step(
         dec: &mut ByteLevelIncremental,
         token_id: TokenIdType,
@@ -2384,18 +2317,8 @@ pub(crate) mod tests {
         Ok(Some(text))
     }
 
-    /// `step_into`, `step` and the single-road reference agree on every id of
-    /// the table (the last id and past it among them), after each prefix that
-    /// decides between a whole token from the table and the withheld run:
-    /// nothing, a three-byte lead withheld, a two-byte lead withheld (which a
-    /// continuation byte settles as valid text), a special token (skipped or
-    /// not), a whole token, and a lead withheld after an invalid byte. The
-    /// text, whether any was appended, `out` on an error, and every field of
-    /// the state after the step are the same, and every outcome of the
-    /// reference occurs in the sweep. A text token with nothing withheld
-    /// reaches no UTF-8 validation on either road: that is what tells the
-    /// token taken whole from the withheld run, which gives the same text
-    /// and state.
+    /// `step_into`, `step` and the reference agree on text, appended-or-not, `out` on error and
+    /// state, for every id (and past the last) after each prefix.
     #[test]
     fn step_into_takes_the_token_whole_exactly_where_the_piece_is_it() {
         let tokenizer = byte_level_tokenizer();
@@ -2512,9 +2435,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Settling invalid UTF-8 sets `reported` on the first invalid run and
-    /// leaves it set across later invalid runs (through both `step_into` and
-    /// `step`), while valid text and unsettled bytes leave it clear.
+    /// Settling invalid UTF-8 sets `reported` on the first invalid run and keeps it set across
+    /// later ones (through `step_into` and `step`); valid text and unsettled bytes leave it clear.
     #[test]
     fn invalid_utf8_sets_reported_flag_once_per_stream() {
         let tokenizer = byte_level_tokenizer();
@@ -2602,10 +2524,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Every bit field of [`Entry`] round-trips at its exact boundary, and an
-    /// entry past the 24-bit length limit or the 32-bit store-offset limit
-    /// spills its `(start, end)` span into [`ByteLevelTable::overflow`] without
-    /// declining the table or truncating any byte.
+    /// Every [`Entry`] bit field round-trips at its boundary; an entry past the 24-bit length or
+    /// 32-bit offset limit spills its span to [`ByteLevelTable::overflow`], declining no table.
     #[test]
     fn packed_entry_round_trips_at_limits_and_spills_past_them() {
         for flag in [BYTES, TEXT, SPECIAL_TEXT, SPECIAL_BYTES] {
@@ -2696,11 +2616,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Streams over a vocabulary containing packed tokens, length-overflow
-    /// entries, and store-offset-overflow entries (text, bytes, and skipped /
-    /// kept specials) produce the same text, booleans, full decode, and
-    /// `TextIndex` lookups across `step_into`, owned `step`, `Sequence`, and
-    /// `StopSequenceDecoder` as an all-packed table.
+    /// Packed, length-overflow and offset-overflow entries (text, bytes, kept and skipped specials)
+    /// give the same text, booleans, full decode and `TextIndex` lookups as an all-packed table.
     #[test]
     fn oversized_entries_decode_and_stream_identically_to_packed_entries() {
         use std::any::Any;
@@ -2750,7 +2667,6 @@ pub(crate) mod tests {
             }
         }
 
-        // Vocabulary items: packed and oversized text, bytes, specials, plus a hole.
         let items: [Option<(&[u8], bool)>; 10] = [
             Some((b"hi", false)),                                       // 0: packed TEXT
             Some((&[0xC3], false)),           // 1: packed BYTES (lead of 'é')
@@ -2791,7 +2707,7 @@ pub(crate) mod tests {
             );
         }
 
-        // 1. Check `token_bytes` and `TextIndex` on every id.
+        // `token_bytes` and `TextIndex` on every id.
         let (idx_over, _) = TextIndex::build(&*over);
         for (id, item) in items.iter().enumerate() {
             let id = id as u32;
@@ -2801,7 +2717,7 @@ pub(crate) mod tests {
             }
         }
 
-        // 2. Check full decode and all four streaming APIs (kept & skipped specials).
+        // Full decode and all four streaming APIs (kept and skipped specials).
         let streams: &[&[u32]] = &[
             &[0, 5, 6, 9, 0],
             &[5, 1, 6, 2, 9],
@@ -2882,10 +2798,9 @@ pub(crate) mod tests {
                     assert_eq!(st_o, "\u{00E9}BYTE");
                 }
 
-                // 3. Seed both tables at every split `k` so every `OVERFLOW_*`
-                // branch of `seed_entry` (text with nothing pending, text while
-                // bytes are withheld, and overflow byte pieces) is exercised
-                // against the packed table.
+                // Seed both tables at every split `k`, so every `OVERFLOW_*` branch of `seed_entry`
+                // (text with nothing pending, text while bytes are withheld, overflow byte pieces)
+                // runs against the packed table.
                 for k in 0..=ids.len() {
                     let (seed_ids, tail_ids) = ids.split_at(k);
                     let mut d_o =
@@ -2921,7 +2836,6 @@ pub(crate) mod tests {
                     );
                     assert_eq!(o_out, p_out);
 
-                    // Immediate finish right after seeding releases nothing.
                     let mut imm_o =
                         ByteLevelIncremental::new(Arc::clone(&over), skip, UnknownId::Drop);
                     imm_o.seed(seed_ids).unwrap();
@@ -2959,9 +2873,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Reusing a decoder after `finish_into` restores `fast_limit` so whole
-    /// tokens take the fast road again and produce the same bytes as a fresh
-    /// stream.
+    /// Reusing a decoder after `finish_into` restores `fast_limit`, so whole tokens take the fast
+    /// road again and give the same bytes as a fresh stream.
     #[test]
     fn finish_into_restores_fast_road_for_reuse() {
         let tokenizer = byte_level_tokenizer();
@@ -3092,11 +3005,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// The sizing pass of a short decode applies the filter of both
-    /// concatenations it sizes (unknown ids dropped, specials dropped when
-    /// skipped), so the buffer is exactly the text: a drift between the pass
-    /// and either loop shows up here as a regrow, which the decoded bytes
-    /// alone never show.
+    /// A short decode's sizing pass applies both concatenations' filters (unknown ids and skipped
+    /// specials dropped): drift shows as a regrow, which the decoded bytes alone never show.
     #[test]
     fn short_decode_is_sized_from_its_pieces() {
         let tokenizer = byte_level_tokenizer();
@@ -3218,10 +3128,8 @@ pub(crate) mod tests {
         assert!(!out.contains(char::REPLACEMENT_CHARACTER));
     }
 
-    /// The three piece-timing shapes the reference fixtures exercise, each
-    /// checked against tokenizers' own step algorithm: settled text ahead of
-    /// a partial character in the same token, a literal U+FFFD token, and an
-    /// invalid byte ahead of text.
+    /// The reference fixtures' three piece-timing shapes match tokenizers' step algorithm: settled
+    /// text ahead of a partial character, a literal U+FFFD token, an invalid byte ahead of text.
     #[test]
     fn withholds_exactly_what_the_reference_withholds() {
         let tokenizer = byte_level_tokenizer();
@@ -3325,12 +3233,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A run that stays withheld (U+FFFD tokens of one to four characters,
-    /// or bytes that form no character) costs each token about its own
-    /// bytes, through the decoder itself, a sequence and the stop decoder:
-    /// the bytes handed to UTF-8 validation stay within four times the
-    /// bytes of the tokens, where every token had the whole run read again,
-    /// and above zero, so each of the three is shown to count its work here.
+    /// A withheld run costs each token about its own bytes, not a re-read of the run: validated
+    /// bytes stay within 4x the tokens' and above 0, on decoder, sequence and stop decoder.
     #[test]
     fn a_withheld_run_costs_each_token_its_own_bytes() {
         use crate::{sequence::Sequence, StopSequenceConfig, StopSequenceDecoder};
@@ -3417,11 +3321,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Streams made mostly of what keeps text withheld (U+FFFD tokens of one
-    /// to four characters, lead, continuation and invalid bytes) with
-    /// ordinary tokens between: the same piece at the same token as the
-    /// reference stream, the bytes it withholds, the full decode, and the
-    /// end of the stream.
+    /// Streams mostly of tokens that keep text withheld (U+FFFD runs, lead, continuation, invalid
+    /// bytes) match the reference: pieces, withheld bytes, full decode and stream end.
     #[test]
     fn withheld_runs_match_the_reference_step_for_step() {
         let tokenizer = replacement_runs_tokenizer();
@@ -3521,12 +3422,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Inline skipped-special and absent-id checks on both `step_into` and
-    /// `step`: a skipped special emits nothing and leaves withheld bytes
-    /// intact (so the following continuation byte still completes the split
-    /// character); an absent id (both a sparse table hole and an id past the
-    /// table) is dropped under `UnknownId::Drop` without disturbing withheld
-    /// bytes and returns `Err` under `UnknownId::Reject`.
+    /// A skipped special or an absent id (hole or past the table) leaves withheld bytes intact on
+    /// both APIs: the special emits nothing; the id is dropped under `Drop`, `Err` under `Reject`.
     #[test]
     fn inline_skip_and_absent_paths_preserve_withheld_and_reject_unknown() {
         let mut b = ByteLevelTableBuilder::with_capacity(6);
@@ -3595,13 +3492,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Direct `ByteLevelIncremental::seed` on a HuggingFace byte-level
-    /// vocabulary suppresses seed-held bytes on an immediate `finish_into`,
-    /// leaves the decoder clean afterward, clears the guard on a slow `step`
-    /// or `step_into` so a subsequent withheld tail still flushes, and keeps
-    /// `main`'s pre-existing continuation behavior (`" é"` on `seed([space+0xC3])` then
-    /// `step(0xA9)` across direct decoder, `Sequence`, and window `decode_step`
-    /// — kept as `main`'s behavior, not endorsed).
+    /// `seed` on a HuggingFace byte-level vocabulary: an immediate `finish_into` releases nothing
+    /// and leaves the decoder clean; a slow `step` clears that guard; `main`'s `" é"` stays.
     #[test]
     fn seeded_byte_level_incremental_suppresses_immediate_finish_and_keeps_mains_continuation() {
         use crate::{huggingface::HuggingFaceTokenizer, sequence::Sequence, traits::Tokenizer};
@@ -3612,7 +3504,6 @@ pub(crate) mod tests {
         let smg: Arc<dyn Tokenizer> = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf));
 
         for skip in [false, true] {
-            // Immediate finish after seed releases nothing and leaves decoder clean.
             let mut dec = smg.sequence_decoder(skip).expect("incremental");
             dec.seed(&[space_lead]).expect("seed");
             let mut out = String::new();
@@ -3662,7 +3553,6 @@ pub(crate) mod tests {
             assert!(dec.finish_into(&mut tail).expect("tail after step"));
             assert_eq!(tail, " \u{FFFD}");
 
-            // `step_into` clears the guard as `step` does.
             let mut dec = smg.sequence_decoder(skip).expect("incremental");
             dec.seed(&[space_lead]).expect("seed");
             let mut tail = String::new();
@@ -3672,9 +3562,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// When `ByteLevelIncremental::seed` rejects an unknown id mid-seed, it
-    /// resets the decoder so `finish_into` emits no pending prompt bytes and
-    /// subsequent steps run as a fresh stream.
+    /// When `seed` rejects an unknown id mid-seed it resets the decoder: `finish_into` emits no
+    /// pending prompt bytes and later steps run as a fresh stream.
     #[test]
     fn failed_seed_resets_byte_level_incremental_for_finish_and_reuse() {
         let mut b = ByteLevelTableBuilder::with_capacity(4);
@@ -3703,9 +3592,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A rejected step (`UnknownId::Reject`, both out-of-range and in-range
-    /// `ABSENT`) after `seed` does not count as a stepped token, so an
-    /// immediate `finish_into` still suppresses seed-held bytes and resets.
+    /// A rejected step (`UnknownId::Reject`, out of range or in-range `ABSENT`) after `seed` is not
+    /// a stepped token: an immediate `finish_into` still suppresses seed-held bytes and resets.
     #[test]
     fn rejected_step_after_seed_keeps_immediate_finish_suppressed() {
         let mut b = ByteLevelTableBuilder::with_capacity(4);
@@ -3796,12 +3684,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Direct `ByteLevelIncremental::seed` leaves the exact same `pending`
-    /// bytes, `checked`, `ends_replaced`, `fast_limit`, `fed`, `reported`,
-    /// and follow-on stream output as stepping every seed id and discarding
-    /// its text across multi-byte UTF-8 splits, incomplete pieces back to
-    /// back, invalid bytes straddling the seed end, skipped specials, and
-    /// dropped unknowns.
+    /// `seed` leaves the same state (`pending`, `checked`, `ends_replaced`, `fast_limit`, `fed`,
+    /// `reported`) and follow-on output as stepping each seed id and discarding its text.
     #[test]
     fn direct_byte_level_seed_matches_stepping_on_utf8_and_invalid_boundaries() {
         let mut b = ByteLevelTableBuilder::with_capacity(10);
@@ -3891,7 +3775,6 @@ pub(crate) mod tests {
                     "finish skip={skip} seed={seed:?}"
                 );
 
-                // Immediate finish right after seed releases nothing.
                 let mut imm = ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Drop);
                 imm.seed(seed).expect("imm seed");
                 let mut imm_out = String::new();
@@ -3995,10 +3878,8 @@ pub(crate) mod tests {
         assert_eq!(overflow.step(2).expect("fresh step after reset"), "a");
     }
 
-    /// A seed whose token count crosses `2^32` while leaving an incomplete
-    /// UTF-8 lead byte withheld must stay on the incremental decoder rather
-    /// than rejecting and making `Sequence` fall back to generic window decode
-    /// (which would replay `"a"` before `"\u{00E9}"`).
+    /// A seed crossing `2^32` tokens with an incomplete lead withheld stays on the incremental
+    /// decoder, so `Sequence` does not fall back to window decode (which replays `"a"` first).
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn sequence_seed_past_u32_max_stays_incremental_without_replaying_prompt() {
@@ -4078,13 +3959,8 @@ pub(crate) mod tests {
         assert_eq!(imm.finish().expect("immediate finish"), "");
     }
 
-    /// A valid split UTF-8 character (alone or behind a short valid prefix
-    /// under [`REREAD_PREFIX`]) validates its settled bytes once (skipping
-    /// `from_utf8_lossy`), while a valid prefix of at least [`REREAD_PREFIX`]
-    /// bytes takes the checked-prefix [`Settled::Lossy`] road, invalid
-    /// sequences (lone continuation, overlong, surrogate, 40-byte run, literal
-    /// U+FFFD) emit exact replacement text, and `finish_into` drops a
-    /// truncated tail and clears `pending`.
+    /// A valid split character, alone or after a prefix under [`REREAD_PREFIX`], validates once
+    /// ([`Settled::Valid`]); longer prefixes take [`Settled::Lossy`]; invalid runs emit exact text.
     #[test]
     fn split_utf8_validates_once_and_invalid_and_finish_paths_hold() {
         let mut prefix_31 = vec![b'a'; REREAD_PREFIX - 1];
@@ -4111,9 +3987,8 @@ pub(crate) mod tests {
         b.push(&prefix_32, false); // 15: 32-byte valid prefix + lead (== REREAD_PREFIX)
         let table = b.finish();
 
-        // 1. Valid 2-, 3-, and 4-byte split runs — alone or behind a valid
-        //    prefix shorter than `REREAD_PREFIX` — keep `checked == 0` and
-        //    validate the settled bytes once through `Settled::Valid`.
+        // Valid 2-, 3- and 4-byte split runs, alone or behind a valid prefix shorter than
+        // `REREAD_PREFIX`, keep `checked == 0` and validate once through `Settled::Valid`.
         let want_31 = format!("{}\u{00E9}", "a".repeat(REREAD_PREFIX - 1));
         for &(ids, want, settled_len) in &[
             (&[1u32, 2][..], "\u{00E9}", 0u64),
@@ -4141,10 +4016,9 @@ pub(crate) mod tests {
             assert!(!dec.finish_into(&mut out).expect("clean finish"));
         }
 
-        // 2. A valid prefix of `REREAD_PREFIX` bytes advances `checked` on the
-        //    first withheld token and settles through the checked-prefix
-        //    `Settled::Lossy` road; invalid runs (lone continuation, overlong,
-        //    surrogate, 40-byte run, literal U+FFFD) emit the exact lossy text.
+        // A valid prefix of `REREAD_PREFIX` bytes advances `checked` on the first withheld token
+        // and settles through `Settled::Lossy`; invalid runs (lone continuation, overlong,
+        // surrogate, 40-byte run, literal U+FFFD) emit the exact lossy text.
         {
             let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
             let mut out = String::new();
@@ -4189,7 +4063,7 @@ pub(crate) mod tests {
             assert!(dec.pending().is_empty());
         }
 
-        // 3. `finish_into` flushes invalid bytes, drops truncated tail, and clears `pending`.
+        // `finish_into` flushes invalid bytes, drops the truncated tail and clears `pending`.
         let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
         let mut out = String::new();
         assert!(!dec.step_into(12, &mut out).expect("invalid"));
@@ -4204,10 +4078,8 @@ pub(crate) mod tests {
         assert_eq!(out, "\u{FFFD}a");
     }
 
-    /// Chained multi-token UTF-8 splits (2-, 3-, and 4-byte characters split at
-    /// every position for 8 to 512 characters) and `[0xA9, b' ', 0xC3]` prefix
-    /// cycles advance `checked` on every subsequent withheld token so total
-    /// validation work stays linear within `4 *` input bytes.
+    /// Chained multi-token UTF-8 splits (2-, 3- and 4-byte characters at every position, 8 to 512
+    /// characters) and `[0xA9, b' ', 0xC3]` cycles keep validation work within `4 *` input bytes.
     #[test]
     fn chained_split_utf8_and_prefix_cycles_stay_linear() {
         let run_tokens = |tokens: &[&[u8]], want: &str| -> u64 {
@@ -4340,11 +4212,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// An invalid byte followed by a short valid prefix (`< REREAD_PREFIX`) and
-    /// an incomplete UTF-8 lead byte in the very first withheld token already
-    /// leaves `checked > 0`, so `Settled::Valid` is unreachable and `checked`
-    /// must advance past the valid prefix immediately instead of re-validating
-    /// it on the completing step.
+    /// An invalid byte, a short valid prefix (`< REREAD_PREFIX`) and an incomplete lead in the
+    /// first withheld token leave `checked > 0`, so `checked` advances past the prefix at once.
     #[test]
     fn invalid_byte_before_split_prefix_advances_checked_on_first_token() {
         let mut cases: Vec<(&str, Vec<u8>, usize, String)> = Vec::new();
@@ -4402,16 +4271,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Every packed non-special `BYTES` entry sits below `incomplete_end`
-    /// (`table.is_incomplete(entry)`) if and only if `std::str::from_utf8`
-    /// reports an incomplete trailing character (`error_len().is_none()`) after
-    /// a valid prefix shorter than [`REREAD_PREFIX`]. Invalid sequences,
-    /// literal U+FFFD, empty pieces, special entries, overflow entries, and
-    /// prefixes of `>= REREAD_PREFIX` bytes never sit below `incomplete_end`.
-    /// Stepping or seeding an incomplete entry when `pending` is empty
-    /// validates 0 bytes, while a second incomplete token, `finish_into`,
-    /// shift-to-overflow in `finish`, and rejected post-seed steps match the
-    /// full validation path.
+    /// A packed non-special `BYTES` entry is below `incomplete_end` iff `from_utf8` reports an
+    /// incomplete trailing character after a valid prefix under [`REREAD_PREFIX`]; it validates 0.
     #[test]
     fn incomplete_partition_matches_from_utf8_and_skips_first_token_validation() {
         let mut p31 = vec![b'a'; REREAD_PREFIX - 1];
@@ -4421,7 +4282,6 @@ pub(crate) mod tests {
         let mut fffd_lead = "\u{FFFD}".as_bytes().to_vec();
         fffd_lead.push(0xC3);
 
-        // Cover every single byte 0x00..=0xFF plus multi-byte boundary cases.
         let mut cases: Vec<(Vec<u8>, bool)> = (0u8..=255).map(|byte| (vec![byte], false)).collect();
         cases.extend([
             (vec![], false),                         // empty: Ok("") -> BYTES
@@ -4465,7 +4325,6 @@ pub(crate) mod tests {
                 "token_bytes round-trip at idx={idx}"
             );
             if expect_incomplete {
-                // Token 1 via `step_into` validates 0 bytes and leaves pending state exact.
                 let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
                 let mut out = String::new();
                 let before = validated_bytes();
@@ -4478,7 +4337,6 @@ pub(crate) mod tests {
                 assert_eq!(dec.checked_bytes(), 0);
                 assert_eq!(dec.fast_limit, 0);
 
-                // Token 1 via `seed` also validates 0 bytes and suppresses immediate finish.
                 let mut seeded =
                     ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Reject);
                 let before_s = validated_bytes();
@@ -4487,7 +4345,6 @@ pub(crate) mod tests {
                 assert_eq!(seeded.pending(), raw.as_slice());
                 assert_eq!(seeded.pending.bytes.capacity(), 0);
                 assert_eq!(seeded.fast_limit, 0);
-                // Rejected step after seeding an incomplete token keeps suppression intact.
                 assert!(seeded.step_into(u32::MAX, &mut out).is_err());
                 out.clear();
                 assert!(!seeded.finish_into(&mut out).expect("suppressed finish"));
@@ -4539,19 +4396,16 @@ pub(crate) mod tests {
         assert!(dec.step_into(plain_a, &mut out).expect("settle"));
         assert_eq!(out, "\u{FFFD}\u{FFFD}a");
 
-        // Invalid token (`0x80`) still takes BYTES and emits U+FFFD.
         out.clear();
         assert!(!dec.step_into(invalid_80, &mut out).expect("invalid"));
         assert!(dec.step_into(plain_a, &mut out).expect("settle invalid"));
         assert_eq!(out, "\u{FFFD}a");
 
-        // Unseeded `finish_into` right after `"\u{FFFD}" + [0xC3]` flushes `"\u{FFFD}"`.
         out.clear();
         assert!(!dec.step_into(fffd_lead_id, &mut out).expect("fffd+lead"));
         assert!(dec.finish_into(&mut out).expect("finish fffd+lead"));
         assert_eq!(out, "\u{FFFD}");
 
-        // `skip_special_tokens` true vs false with a special token between an incomplete token and cont.
         for skip in [true, false] {
             let mut d = ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Drop);
             let mut s = String::new();
@@ -4568,11 +4422,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// The seed road's bound is exact at both edges of the packed region: a
-    /// one-byte incomplete piece stored last below `incomplete_end` seeds
-    /// without a UTF-8 check, and the first byte piece stored at
-    /// `incomplete_end` is checked on seeding exactly as the same bytes stored
-    /// further up.
+    /// The seed road's bound is exact at both edges: a one-byte incomplete piece stored last below
+    /// `incomplete_end` seeds unchecked; the first byte piece at the bound is checked as elsewhere.
     #[test]
     fn seed_takes_exactly_the_pieces_below_incomplete_end_as_incomplete() {
         // ids: 0 = two-byte incomplete, 1 = one-byte incomplete (last below the
@@ -4619,14 +4470,8 @@ pub(crate) mod tests {
         assert_eq!(at_bound, seeded(3), "the first piece at incomplete_end");
     }
 
-    /// The split `step_withheld` roads preserve both validation invariants:
-    /// a first incomplete `BYTES` token validates 0 bytes, invalid continuation
-    /// runs (1, 2, 8, 40, 400 of lead, continuation, and alternating bytes)
-    /// validate each byte once plus one lossy completion pass,
-    /// `step_first_other` handles `SPECIAL_BYTES` and `OVERFLOW_*` first
-    /// tokens, the continuation road takes `SPECIAL_BYTES` and `OVERFLOW_TEXT`
-    /// after withheld bytes, and a first `BYTES` token that settles on its own
-    /// leaves the fast road open.
+    /// The split `step_withheld` roads keep two validation invariants: a first incomplete `BYTES`
+    /// token validates 0 bytes; invalid continuation runs, each byte once plus one lossy pass.
     #[test]
     fn step_withheld_first_other_and_continuation_validate_exact_bytes() {
         let mut b = ByteLevelTableBuilder::with_limits(10, 1024, 4);
@@ -4657,9 +4502,9 @@ pub(crate) mod tests {
         assert_eq!(validated_bytes() - before, 0);
         dec.reset();
 
-        // 2. Invalid continuation runs (lead, cont, alt) of lengths 1, 2, 8, 40, 400:
-        //    each 1-byte invalid token validates 1 byte, completing "a" validates 1 byte
-        //    plus one `from_utf8_lossy` pass over `n + 1` bytes -> `2 * (n + 1)`.
+        // Invalid continuation runs (lead, cont, alt) of 1, 2, 8, 40, 400: each 1-byte invalid
+        // token validates 1 byte and completing "a" one `from_utf8_lossy` pass over `n + 1` bytes:
+        // `2 * (n + 1)`.
         for kind in 0..3 {
             for &n in &[1usize, 2, 8, 40, 400] {
                 dec.reset();
@@ -4744,7 +4589,6 @@ pub(crate) mod tests {
         let spec_bytes = add(&[0xFF], true);
         let ov_text = add(b"overflow_text_12345", false);
         let ov_spec_text = add(b"<OVERFLOW_SPEC_12>", true);
-        // 2-byte, 3-byte, 4-byte leads and prefixed incomplete tokens
         let c2 = add(&[0xC2], false);
         let c3 = add(&[0xC3], false);
         let p_c3 = add(&[b'p', 0xC3], false);
@@ -4767,7 +4611,6 @@ pub(crate) mod tests {
         let f4_90_80 = add(&[0xF4, 0x90, 0x80], false);
         let c0 = add(&[0xC0], false);
         let e0_80 = add(&[0xE0, 0x80], false);
-        // Continuation pieces (1, 2, 3 bytes, with and without suffixes)
         let b80 = add(&[0x80], false);
         let b8f = add(&[0x8F], false);
         let b98 = add(&[0x98], false);
@@ -4797,7 +4640,6 @@ pub(crate) mod tests {
         let b90 = add(&[0x90], false);
         let ba0 = add(&[0xA0], false);
         let b9f_98 = add(&[0x9F, 0x98], false);
-        // Reserve one absent hole id
         let absent_id = next;
         b.push_absent();
         let table = b.finish();
@@ -4807,7 +4649,6 @@ pub(crate) mod tests {
             assert!(!table.is_incomplete(table.entries[inv_id as usize]));
         }
 
-        // 1. All six 2-token split topologies + valid suffix + zero extra validation.
         let split2: &[(&[u32], &str, u64)] = &[
             (&[c3, ba9], "\u{00E9}", 0),         // [1, 1]
             (&[p_c3, ba9], "p\u{00E9}", 0),      // prefix + [1, 1]
@@ -4893,7 +4734,6 @@ pub(crate) mod tests {
             assert!(dec.finish_into(&mut out).expect("fin invalid pair"));
             assert_eq!(out, "\u{FFFD}\u{FFFD}");
         }
-        // Valid intermediate multi-token prefix clears cleanly on `finish_into` and `reset`.
         {
             let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
             let mut out = String::new();
@@ -4944,7 +4784,6 @@ pub(crate) mod tests {
             dec.finish_into(&mut out).expect("fin");
             assert_eq!(out, want, "invalid/FFFD seq={seq:?}");
         }
-        // Literal U+FFFD alone or at suffix end must stay withheld until settled or finished.
         for &(t1, t2, want_fin) in &[
             (ef_bf, bbd, "\u{FFFD}"),
             (ef, bbf_bd, "\u{FFFD}"),
@@ -4979,7 +4818,6 @@ pub(crate) mod tests {
             assert!(dec.step_into(plain_a, &mut out).expect("next plain"));
             assert_eq!(out, "a");
         }
-        // Seeded deferred span suppresses immediate `finish_into`.
         {
             let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Reject);
             dec.seed(&[p_c3]).expect("seed");
@@ -5007,7 +4845,6 @@ pub(crate) mod tests {
                 assert_eq!(out, "\u{FFFD}<S>");
             }
         }
-        // Special bytes and overflow special text while deferred.
         for (tok, skip, exp) in [
             (spec_bytes, true, "\u{00E9}"),
             (spec_bytes, false, "\u{FFFD}\u{FFFD}a"),
@@ -5026,7 +4863,6 @@ pub(crate) mod tests {
             }
             assert_eq!(out, exp);
         }
-        // Unknown ids (absent hole and OOB) preserve deferred span under Drop and Reject.
         for (policy, expect_err) in [(UnknownId::Drop, false), (UnknownId::Reject, true)] {
             for unk in [absent_id, u32::MAX] {
                 let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, policy);
@@ -5053,7 +4889,6 @@ pub(crate) mod tests {
             }
             assert_eq!(out, want);
         }
-        // `reset` while deferred clears the span so the next stream starts clean.
         {
             let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
             let mut out = String::new();
@@ -5067,7 +4902,6 @@ pub(crate) mod tests {
             assert!(dec.step_into(plain_a, &mut out).expect("plain after reset"));
             assert_eq!(out, "a");
         }
-        // Plain ASCII stays on the fast road with 0 deferred state and 0 validation.
         {
             let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
             let mut out = String::new();
@@ -5080,8 +4914,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Asserts leaf start and direct character write are taken (zero pending
-    /// allocation, zero extra validation) across cuts, prefixes, duplicates, and reuse.
+    /// Leaf start and direct character write are taken (zero pending allocation, zero extra
+    /// validation) across cuts, prefixes, duplicates and reuse.
     #[test]
     fn leaf_start_and_direct_char_emit_take_fast_paths_and_preserve_capacity() {
         let mut b = ByteLevelTableBuilder::with_capacity(64);
@@ -5090,7 +4924,6 @@ pub(crate) mod tests {
             b.push(bytes, special);
             id
         };
-        // 2-, 3-, and 4-byte splits: bare, 1-byte ASCII prefix, multi-byte prefix, and rest.
         let lead2 = add(&[0xC3], false); // U+00E9 first half
         let cont2 = add(&[0xA9], false);
         let lead3 = add(&[0xE4, 0xB8], false); // '中' (E4 B8 AD)
@@ -5143,25 +4976,21 @@ pub(crate) mod tests {
                 let mut out1 = String::new();
                 let v0 = validated_bytes();
                 assert!(!dec.step_into(t1, &mut out1).expect("t1"));
-                // Fast-path assertion 1: Token 1 took the leaf start (no pending alloc/validation).
                 assert_ne!(dec.deferred_len, 0, "leaf start must defer t1={t1}");
                 assert_eq!(dec.fast_limit, 0);
                 assert_eq!(dec.pending.bytes.capacity(), 0);
                 assert_eq!(validated_bytes() - v0, 0);
                 assert!(out1.is_empty());
 
-                // Skipped special between the two halves preserves leaf deferred state.
                 if skip {
                     assert!(!dec.step_into(sp_skip, &mut out1).expect("sp"));
                     assert_ne!(dec.deferred_len, 0);
                     assert_eq!(dec.pending.bytes.capacity(), 0);
                 }
 
-                // Fresh output buffer on Token 2 (SSE chunk shape).
                 let mut out2 = String::new();
                 let v1 = validated_bytes();
                 assert!(dec.step_into(t2, &mut out2).expect("t2"));
-                // Fast-path assertion 2: Token 2 took direct write (no pending materialization).
                 assert_eq!(out2, want);
                 assert_eq!(dec.deferred_len, 0);
                 assert_eq!(dec.fast_limit, active_limit(skip));
@@ -5203,7 +5032,6 @@ pub(crate) mod tests {
             assert_eq!(out.capacity(), expected_p1_cap, "p1_lead4 reserve(1 + 4)");
         }
 
-        // Pair interrupted by finish, then stream reused: subsequent pair still takes fast path.
         let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
         let mut out = String::new();
         assert!(!dec.step_into(p1_lead3, &mut out).expect("defer"));
@@ -5240,7 +5068,6 @@ pub(crate) mod tests {
         let sp_plain = add(b"<S>", true);
         let sp_cont = add(&[0xAD], true);
 
-        // Lone continuations & lone leads.
         let cont80 = add(&[0x80], false);
         let cont_a0 = add(&[0xA0], false);
         let cont_bf = add(&[0xBF], false);
@@ -5252,7 +5079,6 @@ pub(crate) mod tests {
         let lead_f0 = add(&[0xF0], false);
         let lead_f4 = add(&[0xF4], false);
 
-        // Overlong, surrogate, >U+10FFFF, and U+FFFD halves.
         let ov_e0_80 = add(&[0xE0, 0x80], false);
         let ov_80_af = add(&[0x80, 0xAF], false);
         let sur_ed_a0 = add(&[0xED, 0xA0], false);
@@ -5267,7 +5093,6 @@ pub(crate) mod tests {
         let af_byte = add(&[0xAF], false);
         let f5_ff: Vec<u32> = (0xF5u8..=0xFF).map(|byte| add(&[byte], false)).collect();
 
-        // Every 2-, 3-, and 4-byte boundary character split at every possible cut.
         let mut all_cut_streams: Vec<Vec<u32>> = Vec::new();
         for ch in [
             '\u{0080}',
@@ -5287,7 +5112,6 @@ pub(crate) mod tests {
             let mut buf = [0u8; 4];
             let bytes = ch.encode_utf8(&mut buf).as_bytes();
             let len = bytes.len();
-            // Two-token splits at every cut (and prefixed + rest variants).
             for cut in 1..len {
                 let id1 = add(&bytes[..cut], false);
                 let id2 = add(&bytes[cut..], false);
@@ -5327,14 +5151,12 @@ pub(crate) mod tests {
             }
         }
 
-        // Duplicate token ids for the same bytes, plus end-char-and-start-another.
         let dup_lead = add(&[0xE4, 0xB8], false);
         let dup_lead2 = add(&[0xE4, 0xB8], false);
         let dup_cont = add(&[0xAD], false);
         let end_and_start = add(&[0xE4, 0xB8, 0xAD, 0xE6, 0x96], false);
         let cont_87 = add(&[0x87], false);
 
-        // Adversarial sequences: overlongs, surrogates, >U+10FFFF, 0xF5..=0xFF, U+FFFD, specials.
         let mut streams = all_cut_streams;
         streams.extend([
             vec![cont80, ascii_a],
