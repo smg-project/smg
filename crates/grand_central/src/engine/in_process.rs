@@ -365,8 +365,6 @@ fn singles_read_holders(spec: &AppliedSpec) -> bool {
 #[derive(Debug)]
 pub(crate) struct PoolMembers {
     workers: Arc<[Arc<dyn Worker>]>,
-    /// Pre-built O(1) routing-state summary carried from the host's snapshot.
-    summary: Option<Arc<smg_worker::runtime::PoolRoutingSummary>>,
     /// [`InProcess::pick`] and draws for whole single decisions share one rotation.
     rotation: OwnWord,
     /// Shared draw history for route rules. See [`Self::ruled_draw_word`].
@@ -445,11 +443,6 @@ impl PoolMembers {
         &self.workers
     }
 
-    #[must_use]
-    pub(crate) fn summary(&self) -> Option<&Arc<smg_worker::runtime::PoolRoutingSummary>> {
-        self.summary.as_ref()
-    }
-
     /// History belongs to the list across rules. It changes cost alone. Both paths place among the
     /// rule's workers. Requests don't wait for updates, so two may draw when one was due.
     /// Zero bypasses [`Self::ruled_draw_behind`] and a successful draw leaves it untouched.
@@ -518,8 +511,7 @@ impl PoolMembers {
     #[must_use]
     pub fn records(&self, spec: &AppliedSpec, clock: &DecisionClock) -> &PoolRecords {
         self.records.get_or_init(|| {
-            let sum = self.summary.clone();
-            PoolRecords::with_summary(&self.workers, spec, clock, sum, |_| FixedFacts::default())
+            PoolRecords::with_fixed_facts(&self.workers, spec, clock, |_| FixedFacts::default())
         })
     }
 
@@ -1455,7 +1447,6 @@ impl InProcess {
         let epoch = self.epochs.fetch_add(1, Ordering::Relaxed) + 1;
         PoolMembers {
             workers: Arc::clone(pool),
-            summary: None,
             // Vary the starting turn so membership churn doesn't favor the first worker.
             rotation: OwnWord(AtomicU64::new(mixed(epoch) >> 32)),
             ruled_draws: OwnWord(AtomicU64::new(0)),
@@ -1490,10 +1481,8 @@ impl InProcess {
         summary: Option<Arc<smg_worker::runtime::PoolRoutingSummary>>,
         facts_of: impl FnMut(&Arc<dyn Worker>) -> FixedFacts,
     ) -> PoolMembers {
-        let sum = summary.clone();
-        let records = PoolRecords::with_summary(pool, spec, &self.clock, sum, facts_of);
+        let records = PoolRecords::with_summary(pool, spec, &self.clock, summary, facts_of);
         PoolMembers {
-            summary,
             records: OnceLock::from(records),
             ..self.pool_members(pool)
         }

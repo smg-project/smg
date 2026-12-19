@@ -23,7 +23,7 @@ pub struct Members {
     #[cfg(feature = "in-process")]
     by_role: OnceLock<Arc<Cut>>,
     #[cfg(feature = "in-process")]
-    cells: [ListCell; 4],
+    cells: OnceLock<[ListCell; 4]>,
 }
 
 impl Generation for Members {
@@ -33,7 +33,7 @@ impl Generation for Members {
             #[cfg(feature = "in-process")]
             by_role: OnceLock::new(),
             #[cfg(feature = "in-process")]
-            cells: Default::default(),
+            cells: OnceLock::new(),
         }
     }
 
@@ -47,7 +47,7 @@ impl Generation for Members {
                 .cloned()
                 .map_or_else(OnceLock::new, OnceLock::from),
             #[cfg(feature = "in-process")]
-            cells: Default::default(),
+            cells: OnceLock::new(),
         }
     }
 
@@ -104,11 +104,15 @@ impl Members {
 
     #[inline]
     fn lent_from<'a>(&'a self, cut: &'a Cut, at: usize) -> LentList<'a> {
+        let cells = self.cells.get_or_init(|| {
+            cut.summaries
+                .each_ref()
+                .map(|summary| ListCell::with_summary(summary.clone()))
+        });
         LentList {
             workers: &cut.workers[at],
-            cell: &self.cells[at],
+            cell: &cells[at],
             facts: Some(&cut.facts[at]),
-            summary: cut.summaries[at].as_ref(),
         }
     }
 

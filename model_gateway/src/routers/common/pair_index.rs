@@ -179,14 +179,7 @@ impl PdPairIndex {
     fn published(&self) -> &Published {
         let (prefill, decode) = self.wire.pools();
         let list = |kind: RoutingPool, pool: &Workers| {
-            let gen_pool = self.generation.pool(kind);
-            let same_pool = Arc::ptr_eq(gen_pool, pool)
-                || (gen_pool.len() == pool.len()
-                    && gen_pool
-                        .iter()
-                        .zip(pool.iter())
-                        .all(|(a, b)| Arc::ptr_eq(a, b)));
-            let summary = same_pool
+            let summary = Arc::ptr_eq(self.generation.pool(kind), pool)
                 .then(|| self.generation.pool_summary(kind).cloned())
                 .flatten();
             PublishedList::stating_with_summary(Arc::clone(pool), stated_facts(pool), summary)
@@ -545,30 +538,32 @@ mod tests {
         let empty = PdPairIndex::empty(PdWire::Http);
         let ([prefills, decodes], _) = empty.lent();
         assert!(prefills.workers.is_empty() && decodes.workers.is_empty());
-        assert!(prefills.summary.is_none() && decodes.summary.is_none());
+        assert!(prefills.summary().is_none() && decodes.summary().is_none());
         assert_eq!(numbers(prefills), numbers(decodes));
         assert!(numbers(prefills).is_empty());
     }
 
     #[test]
     fn pair_index_lends_generation_pool_summaries() {
+        use smg_worker::registry::Generation;
+
         let (prefill, decode) = three_runtimes();
-        let index = PdPairIndex::build(
-            Arc::clone(&prefill),
-            Arc::clone(&decode),
+        let members: Workers = prefill.iter().chain(decode.iter()).cloned().collect();
+        let index = PdPairIndex::of(
+            Arc::new(RoutingSnapshot::of(members)),
             PdWire::Grpc,
             PdPairingMode::Off,
         );
         let ([prefills, decodes], _) = index.lent();
         assert!(Arc::ptr_eq(
-            prefills.summary.expect("prefill summary"),
+            prefills.summary().expect("prefill summary"),
             index
                 .generation()
                 .pool_summary(RoutingPool::GrpcPrefill)
                 .expect("generation prefill summary"),
         ));
         assert!(Arc::ptr_eq(
-            decodes.summary.expect("decode summary"),
+            decodes.summary().expect("decode summary"),
             index
                 .generation()
                 .pool_summary(RoutingPool::GrpcDecode)

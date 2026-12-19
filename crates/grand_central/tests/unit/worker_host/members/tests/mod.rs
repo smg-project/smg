@@ -480,7 +480,7 @@ fn cut_builds_pool_summary_once_and_reuses_it_across_republish() {
     let first = replica.generation();
     let first_lent = replica.objects.lent(&first, Role::Single);
     let first_summary = first_lent
-        .summary
+        .summary()
         .expect("single list carries pre-built summary");
     assert_eq!(first_summary.len(), 2);
 
@@ -488,7 +488,7 @@ fn cut_builds_pool_summary_once_and_reuses_it_across_republish() {
     let again = replica.generation();
     let again_lent = replica.objects.lent(&again, Role::Single);
     let again_summary = again_lent
-        .summary
+        .summary()
         .expect("republished generation reuses summary");
     assert!(Arc::ptr_eq(first_summary, again_summary));
     for worker in first_lent.workers.iter() {

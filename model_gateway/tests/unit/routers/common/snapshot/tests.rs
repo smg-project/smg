@@ -1020,9 +1020,18 @@ impl smg_grand_central::engine::PairAdmission for OpenPairAdmission {
 }
 
 fn ready_grpc_worker(url: &str, model: &str, worker_type: WorkerType) -> Arc<dyn Worker> {
+    ready_grpc_worker_models(url, &[model], worker_type)
+}
+
+fn ready_grpc_worker_models(
+    url: &str,
+    models: &[&str],
+    worker_type: WorkerType,
+) -> Arc<dyn Worker> {
+    let cards: Vec<ModelCard> = models.iter().map(|&m| ModelCard::new(m)).collect();
     let worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new(url)
-            .model(ModelCard::new(model))
+            .models(cards)
             .worker_type(worker_type)
             .connection_mode(ConnectionMode::Grpc)
             .runtime_type(RuntimeType::Sglang)
@@ -1089,7 +1098,7 @@ fn cold_list_on_request_path_takes_no_routing_summaries_lock_and_builds_no_summa
 
         let reg_lent = snap_t.lent(RoutingPool::GrpcPipelineRegular);
         let reg_sum = reg_lent
-            .summary
+            .summary()
             .expect("cold regular list must carry snapshot summary");
         assert!(Arc::ptr_eq(
             reg_sum,
@@ -1104,10 +1113,10 @@ fn cold_list_on_request_path_takes_no_routing_summaries_lock_and_builds_no_summa
 
         let ([prefill_lent, decode_lent], classes) = pairs_t.lent();
         let prefill_sum = prefill_lent
-            .summary
+            .summary()
             .expect("cold prefill list must carry snapshot summary");
         let decode_sum = decode_lent
-            .summary
+            .summary()
             .expect("cold decode list must carry snapshot summary");
         assert!(Arc::ptr_eq(
             prefill_sum,
@@ -1162,7 +1171,16 @@ fn repeated_spec_reloads_on_unchanged_snapshot_keep_one_summary_per_worker() {
     let registry = WorkerRegistry::new();
     let workers = [
         ready_grpc_worker("grpc://r-1:8000", "llama-3", WorkerType::Regular),
-        ready_grpc_worker("grpc://r-2:8000", "llama-3", WorkerType::Regular),
+        ready_grpc_worker_models(
+            "grpc://r-2:8000",
+            &["llama-3", "llama-3-chat"],
+            WorkerType::Regular,
+        ),
+        ready_grpc_worker_models(
+            "grpc://r-4:8000",
+            &["m1", "m2", "m3", "m4"],
+            WorkerType::Regular,
+        ),
         ready_grpc_worker("grpc://p-1:8000", "llama-3", WorkerType::Prefill),
         ready_grpc_worker("grpc://d-1:8000", "llama-3", WorkerType::Decode),
     ];
@@ -1171,7 +1189,6 @@ fn repeated_spec_reloads_on_unchanged_snapshot_keep_one_summary_per_worker() {
     }
 
     let snapshot = registry.get_routing_snapshot("llama-3");
-    let pairs = snapshot.pd_pairs(PdWire::Grpc, PdPairingMode::Off);
     let runtimes: Vec<_> = workers
         .iter()
         .map(|w| w.runtime_state().expect("basic worker runtime"))
@@ -1180,14 +1197,24 @@ fn repeated_spec_reloads_on_unchanged_snapshot_keep_one_summary_per_worker() {
         .iter()
         .map(|rt| rt.live_routing_summary_count())
         .collect();
-    // Each worker serves one model plus the global snapshot => 2 summaries, well under 4 inline slots.
-    assert_eq!(steady_counts, vec![2, 2, 2, 2]);
+    // Steady state is `models served + 1` (each indexed model generation plus the fleet generation).
+    assert_eq!(steady_counts, vec![2, 3, 5, 2, 2]);
+    let steady_overflow: Vec<_> = runtimes
+        .iter()
+        .map(|rt| rt.routing_summary_overflow_len())
+        .collect();
+    assert_eq!(steady_overflow, vec![0, 0, 1, 0, 0]);
 
     let reg_summary = Arc::clone(
         snapshot
             .lent(RoutingPool::GrpcPipelineRegular)
-            .summary
+            .summary()
             .expect("snapshot carries regular pool summary"),
+    );
+    let prefill_summary = Arc::clone(
+        snapshot.pd_pairs(PdWire::Grpc, PdPairingMode::Off).lent().0[0]
+            .summary()
+            .expect("pair index carries prefill summary"),
     );
 
     let first_single = AppliedSpec::validate(&PolicySpec::preset("round_robin").expect("preset"))
@@ -1199,7 +1226,8 @@ fn repeated_spec_reloads_on_unchanged_snapshot_keep_one_summary_per_worker() {
     let single_engine: &'static InProcess = Box::leak(Box::new(InProcess::new(first_single)));
     let pair_engine: &'static InProcess = Box::leak(Box::new(InProcess::new(first_pair)));
 
-    // Trigger 9 ListCell generations (initial + 8 spec reloads) on the unchanged snapshot.
+    // Exercise both unchanged-snapshot ListCell reloads and production `publish_again()` reloads.
+    let mut prev_cell = std::ptr::null();
     for gen in 1..=9u64 {
         if gen > 1 {
             let mut next_single = PolicySpec::preset("round_robin").expect("preset");
@@ -1213,16 +1241,33 @@ fn repeated_spec_reloads_on_unchanged_snapshot_keep_one_summary_per_worker() {
             pair_engine
                 .apply(AppliedSpec::validate(&next_pair).expect("validates"))
                 .expect("apply pair reload");
+            registry.publish_again();
         }
-        let reg_lent = snapshot.lent(RoutingPool::GrpcPipelineRegular);
+        let current = registry.get_routing_snapshot("llama-3");
+        let reg_lent = current.lent(RoutingPool::GrpcPipelineRegular);
+        let cell_ptr: *const _ = reg_lent.cell;
+        if gen > 1 {
+            assert_ne!(
+                cell_ptr, prev_cell,
+                "publish_again must install a fresh ListCell"
+            );
+        }
+        prev_cell = cell_ptr;
         assert!(Arc::ptr_eq(
-            reg_lent.summary.expect("summary kept across reload"),
+            reg_lent.summary().expect("summary kept across reload"),
             &reg_summary,
         ));
         let single_req = PlaceRequest::of("llama-3", WorkerLists::Single(reg_lent));
         assert!(single_engine.place(&single_req).is_ok());
 
-        let ([prefill_lent, decode_lent], classes) = pairs.lent();
+        let current_pairs = current.pd_pairs(PdWire::Grpc, PdPairingMode::Off);
+        let ([prefill_lent, decode_lent], classes) = current_pairs.lent();
+        assert!(Arc::ptr_eq(
+            prefill_lent
+                .summary()
+                .expect("prefill summary kept across reload"),
+            &prefill_summary,
+        ));
         let pair_req = PlaceRequest::of(
             "llama-3",
             WorkerLists::Pair(PairLists::of(
@@ -1235,16 +1280,18 @@ fn repeated_spec_reloads_on_unchanged_snapshot_keep_one_summary_per_worker() {
         assert!(pair_engine.place(&pair_req).is_ok());
     }
 
-    for (rt, expected) in runtimes.iter().zip(steady_counts) {
+    for ((rt, expected), expected_overflow) in
+        runtimes.iter().zip(steady_counts).zip(steady_overflow)
+    {
         assert_eq!(
             rt.live_routing_summary_count(),
             expected,
-            "spec reloads must not attach additional summaries per worker"
+            "spec reloads and publish_again must not attach additional summaries per worker"
         );
         assert_eq!(
             rt.routing_summary_overflow_len(),
-            0,
-            "spec reloads must not overflow inline routing summary slots"
+            expected_overflow,
+            "spec reloads and publish_again must not increase routing summary overflow"
         );
     }
 }
@@ -1259,7 +1306,7 @@ fn snapshot_pool_summaries_stay_correct_across_membership_changes() {
     let snap1 = registry.get_routing_snapshot("llama-3");
     let sum1 = snap1
         .lent(RoutingPool::GrpcPipelineRegular)
-        .summary
+        .summary()
         .expect("snap1 summary");
     assert_eq!(sum1.len(), 1);
     assert!(sum1.all_available());
@@ -1268,7 +1315,7 @@ fn snapshot_pool_summaries_stay_correct_across_membership_changes() {
     let snap2 = registry.get_routing_snapshot("llama-3");
     let sum2 = snap2
         .lent(RoutingPool::GrpcPipelineRegular)
-        .summary
+        .summary()
         .expect("snap2 summary");
     assert!(!Arc::ptr_eq(sum1, sum2));
     assert_eq!(sum2.len(), 2);
@@ -1287,7 +1334,7 @@ fn snapshot_pool_summaries_stay_correct_across_membership_changes() {
     let snap3 = registry.get_routing_snapshot("llama-3");
     let sum3 = snap3
         .lent(RoutingPool::GrpcPipelineRegular)
-        .summary
+        .summary()
         .expect("snap3 summary");
     assert_eq!(sum3.len(), 1);
     assert!(sum3.all_available());
@@ -1296,6 +1343,6 @@ fn snapshot_pool_summaries_stay_correct_across_membership_changes() {
     let snap4 = registry.get_routing_snapshot("llama-3");
     assert!(snap4
         .lent(RoutingPool::GrpcPipelineRegular)
-        .summary
+        .summary()
         .is_none());
 }

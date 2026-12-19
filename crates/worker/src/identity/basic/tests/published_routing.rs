@@ -1146,3 +1146,194 @@ fn all_available_in_rejects_post_load_writer_race() {
         "all_available_in triple accepted impossible state"
     );
 }
+
+#[test]
+fn snapshot_attachment_does_not_block_behind_routing_state_update() {
+    use std::sync::mpsc;
+
+    use crate::{
+        model_card::ModelCard,
+        registry::{RoutingPool, RoutingSnapshot, WorkerRegistry},
+    };
+
+    let make = |url: &str| -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m1"))
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let w1 = make("grpc://nb-1:8000");
+    let w2 = make("grpc://nb-2:8000");
+    registry.register(Arc::clone(&w1)).expect("register w1");
+
+    let entered = Arc::new(Signal::default());
+    let release = Arc::new(Signal::default());
+    let (model_sum, dup_sum) = thread::scope(|scope| {
+        let _release_on_drop = FireOnDrop(Arc::clone(&release));
+        let w1_writer = Arc::clone(&w1);
+        let entered_w = Arc::clone(&entered);
+        let release_w = Arc::clone(&release);
+        let mut fired = false;
+        let writer = scope.spawn(move || {
+            let _entered_on_drop = FireOnDrop(Arc::clone(&entered_w));
+            let _hook = set_hook(move |point| {
+                if point == HOOK_MID_COUNT_MOVE && !fired {
+                    fired = true;
+                    entered_w.fire();
+                    release_w.wait();
+                }
+            });
+            assert!(w1_writer.set_overloaded(true));
+        });
+
+        entered.wait();
+
+        let (tx, rx) = mpsc::channel();
+        let reg_ref = &registry;
+        let w1_reg = Arc::clone(&w1);
+        let w2_reg = Arc::clone(&w2);
+        let registrar = scope.spawn(move || {
+            reg_ref
+                .register(Arc::clone(&w2_reg))
+                .expect("register w2 while w1 notify holds routing_summaries");
+            let gen = reg_ref.generation("m1");
+            let model_sum = Arc::clone(
+                gen.pool_summary(RoutingPool::GrpcPipelineRegular)
+                    .expect("model summary"),
+            );
+            let dup_sum = PoolRoutingSummary::from_workers(&[
+                Arc::clone(&w1_reg),
+                Arc::clone(&w2_reg),
+                w1_reg,
+            ])
+            .expect("dup summary");
+            let _ = tx.send((model_sum, dup_sum));
+        });
+
+        let result = rx.recv_timeout(Duration::from_secs(1));
+        if let Ok((ref model_sum, ref dup_sum)) = result {
+            assert!(
+                model_sum.try_snapshot().is_none(),
+                "summary with deferred attach must stay in-flight until writer releases"
+            );
+            assert!(
+                dup_sum.try_snapshot().is_none(),
+                "duplicate summary with deferred attach must stay in-flight until writer releases"
+            );
+        }
+        release.fire();
+        writer.join().expect("writer finished");
+        registrar.join().expect("registrar finished");
+        result.expect("snapshot registration must not block behind routing-state update")
+    });
+
+    let snap = model_sum.try_snapshot().expect("quiescent model summary");
+    assert_eq!(snap.count(PublishedRouting::Available), 1);
+    assert_eq!(snap.count(PublishedRouting::Overloaded), 1);
+
+    let dup_snap = dup_sum.try_snapshot().expect("quiescent dup summary");
+    assert_eq!(dup_snap.count(PublishedRouting::Available), 1);
+    assert_eq!(dup_snap.count(PublishedRouting::Overloaded), 2);
+
+    assert!(w1.set_overloaded(false));
+    assert!(model_sum.all_available());
+    assert!(dup_sum.all_available());
+}
+
+#[test]
+fn concurrent_nonblocking_attach_and_state_updates_converge_without_torn_counts() {
+    use crate::{
+        model_card::ModelCard,
+        registry::{Generation, RoutingPool, RoutingSnapshot},
+    };
+
+    let make = |url: &str| -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m"))
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+    let w1 = make("grpc://stress-1:8000");
+    let w2 = make("grpc://stress-2:8000");
+    let members: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w1), Arc::clone(&w2)]);
+    let dup_slice = [Arc::clone(&w1), Arc::clone(&w2), Arc::clone(&w1)];
+
+    let stop = AtomicBool::new(false);
+    let kept: Mutex<Vec<(Arc<PoolRoutingSummary>, Arc<PoolRoutingSummary>)>> =
+        Mutex::new(Vec::new());
+    thread::scope(|scope| {
+        let _stop = StopOnDrop(&stop);
+        let w1_ref = &w1;
+        let stop_ref = &stop;
+        scope.spawn(move || {
+            let _stop_w = StopOnDrop(stop_ref);
+            for _ in 0..3_000 {
+                if stop_ref.load(Ordering::Relaxed) {
+                    break;
+                }
+                let _ = w1_ref.set_overloaded(true);
+                let _ = w1_ref.set_overloaded(false);
+            }
+        });
+        for _ in 0..2 {
+            let members = Arc::clone(&members);
+            let dup = dup_slice.clone();
+            let kept = &kept;
+            scope.spawn(move || {
+                let mut local = Vec::new();
+                while !stop_ref.load(Ordering::Acquire) {
+                    let snap = RoutingSnapshot::of(Arc::clone(&members));
+                    let s1 = Arc::clone(
+                        snap.pool_summary(RoutingPool::GrpcPipelineRegular)
+                            .expect("summary"),
+                    );
+                    let s2 = PoolRoutingSummary::from_workers(&dup).expect("dup");
+                    if let Some(p) = s1.try_snapshot() {
+                        let avail = p.count(PublishedRouting::Available);
+                        let over = p.count(PublishedRouting::Overloaded);
+                        assert!(
+                            (avail == 2 && over == 0) || (avail == 1 && over == 1),
+                            "torn pool summary: avail={avail} over={over}"
+                        );
+                    }
+                    if let Some(p) = s2.try_snapshot() {
+                        let avail = p.count(PublishedRouting::Available);
+                        let over = p.count(PublishedRouting::Overloaded);
+                        assert!(
+                            (avail == 3 && over == 0) || (avail == 1 && over == 2),
+                            "torn dup summary: avail={avail} over={over}"
+                        );
+                    }
+                    if local.len() < 32 {
+                        local.push((s1, s2));
+                    }
+                }
+                kept.lock().expect("kept").extend(local);
+            });
+        }
+    });
+
+    let _ = w1.set_overloaded(false);
+    for (s1, s2) in kept.into_inner().expect("kept") {
+        let p1 = s1.try_snapshot().expect("settled s1");
+        assert_eq!(p1.count(PublishedRouting::Available), 2);
+        assert_eq!(p1.count(PublishedRouting::Overloaded), 0);
+        let p2 = s2.try_snapshot().expect("settled s2");
+        assert_eq!(p2.count(PublishedRouting::Available), 3);
+        assert_eq!(p2.count(PublishedRouting::Overloaded), 0);
+    }
+}

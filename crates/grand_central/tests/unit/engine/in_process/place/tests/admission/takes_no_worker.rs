@@ -141,7 +141,6 @@ fn a_rule_that_takes_no_worker_reads_its_lists_records_for_a_demand_alone() {
                 workers: &list,
                 cell: &cell,
                 facts: Some(&short),
-                summary: None,
             };
             let engine = fresh();
             let asked = Cell::new(0);
