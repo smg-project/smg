@@ -17,6 +17,9 @@ script:
       metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: worker_load, role: prefill }, is: 2 }
   - until:
       metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: worker_load, role: decode }, is: 2 }
+  # p2 has one request after the primes: its count of 1 in `received` leaves none for the burst.
+  - until:
+      metric: { name: smg_worker_requests_total, labels: { worker: "${p2}" }, is: 1 }
   - state_load: { worker: p2, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
   - state_load: { worker: d2, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
   # The engine reads the reports after the gateway shows them: 8 of 16 on each side.

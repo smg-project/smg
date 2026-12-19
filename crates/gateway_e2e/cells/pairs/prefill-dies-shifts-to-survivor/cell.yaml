@@ -25,6 +25,9 @@ workers:
 
 script:
   - send: { as: before, count: 4 }
+  # p2 has two requests before it dies: its count of 4 in `received` leaves two for `after`.
+  - until:
+      metric: { name: smg_worker_requests_total, labels: { worker: "${p2}" }, is: 2 }
   - kill: p2
   - until:
       metric: { name: smg_worker_health, labels: { worker: "${p2}" }, is: 0 }
