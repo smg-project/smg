@@ -36,10 +36,12 @@ fn sent(position: u32, indexed: u32, sent: u32, waiting: u32) -> Held {
 }
 
 /// Under an accounting time a placement not yet reported may be deeper than every holder a
-/// sample's cap names, so the stage weighs every holder, row by row. A time of zero or none does
-/// not, and a time alone reads no load.
+/// sample's cap names, so the stage says it weighs every holder. A time of zero or none does not.
 #[test]
 fn a_stage_under_an_accounting_time_says_that_it_weighs_every_holder() {
+    // The classic policy reads its sample beside the holders under its accounting. The stage still
+    // answers row by row: its profile keeps its sample and is named each holder. A time alone reads
+    // no load.
     assert!(accounted(Some(200), None).weighs_every_holder());
     assert!(accounted(Some(200), None).row_wise());
     assert!(accounted(Some(200), Some(0.5)).row_wise());
@@ -51,11 +53,12 @@ fn a_stage_under_an_accounting_time_says_that_it_weighs_every_holder() {
 
 /// Under an accounting time a recorded depth past the index's takes no decay, as in the classic
 /// policy (`resolve_selection`, `model_gateway/src/policies/cache_aware.rs`).
-/// The floor is the least backlog among workers the index holds a block for, as that policy
-/// decays its index's candidates before it reads a prediction. The request is sixteen blocks:
-/// 256 tokens of backlog are one request's size.
 #[test]
 fn a_recorded_depth_past_the_indexs_takes_no_decay_under_an_accounting_time() {
+    // The depth is a placement the engines have not reported, and that policy stands a prediction
+    // deeper than its index's view in for both scores. The floor is the least backlog among workers
+    // the index holds a block for, as that policy decays its index's candidates before it reads a
+    // prediction. The request is sixteen blocks: 256 tokens of backlog are one request's size.
     let request = facts(16);
     let timed = accounted(Some(200), Some(0.5));
     let untimed = accounted(None, Some(0.5));

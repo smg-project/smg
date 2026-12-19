@@ -265,11 +265,12 @@ fn a_stage_under_a_decay_declares_the_loads_it_reads() {
     assert!(!tempered(1.0, None).needs().loads);
 }
 
-/// A stage that decays weighs every holder, as `Gather::All` does in
-/// `model_gateway/src/policies/cache_aware.rs`; a sample's cap names only the deepest holders.
-/// With no decay, or a decay of zero, it does not.
+/// A stage that decays says it weighs every holder, as the classic policy decays each holder
+/// where a decay and a snapshot stand (`Gather::All`, `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_stage_that_decays_says_that_it_weighs_every_holder() {
+    // A sample's cap names only the deepest holders; under the word the stage's profile is named
+    // each one. With no decay, or a decay of zero, the stage says no such word.
     assert!(decayed(0.5, None, None).weighs_every_holder());
     assert!(decayed(f32::from_bits(1), None, None).weighs_every_holder());
     assert!(!decayed(0.0, None, None).weighs_every_holder());
@@ -372,7 +373,8 @@ fn proportional_decayed_runner_ups_stay_strictly_inside_open_unit_half_interval(
     assert_eq!(scored[2], 0.5);
 
     // 2. Rounding near 1.0: two 8-block holders, backlogs [0, 1], decay 1e-6. The raw f64 score
-    //    1 - 1.95e-9 rounds to 1.0 in f32 without clamping; the runner-up must stay below 1.0.
+    //    1 - 1.95e-9 rounds to 1.0 in f32 without clamping; the runner-up must stay below 1.0 so
+    //    it never ties the leader.
     let near_one = [
         waiting(0, 0, 8, 0),
         waiting(1, 0, 8, 1),

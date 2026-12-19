@@ -612,7 +612,8 @@ async fn a_watch_its_standby_ended_gives_its_seat_back() {
 }
 
 /// A watch under a term reads no sync. A leader follows nobody and its lag holds no frame: asked,
-/// it would refuse as a standby that is not synced. Its watch is cut, told its tail and parked.
+/// it would refuse as a standby that is not synced. Its watch is cut, told its tail and parked all
+/// the same.
 #[tokio::test]
 async fn a_watch_under_a_term_reads_no_sync() {
     let leader = leader();

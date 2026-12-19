@@ -186,7 +186,6 @@ fn a_predicted_placement_counts_only_above_the_threshold_and_the_index_at_any_de
 
 /// A sent prefix's share is its matched tokens over the whole prompt's tokens, above the
 /// threshold, as in `select_worker_with_tokens` (`model_gateway/src/policies/cache_aware.rs`).
-/// A prompt ending inside a block exceeds its whole blocks; at the threshold itself it fails.
 #[test]
 fn a_sent_prefix_counts_by_its_share_of_the_whole_prompt() {
     static HASHES: [u64; 64] = [0; 64];
@@ -301,9 +300,9 @@ fn decided_past_the_sample(engine: &Engine, pool: &[Candidate], tokens: u32, see
 fn behind_a_draw_a_sent_prefix_counts_by_its_share_of_the_whole_prompt() {
     let engine = built_in();
     // A pool of more than twice the built-in spec's sample is decided over the rows drawn and the
-    // rows its host named. 16 of 54 tokens is under 0.3 of the prompt and a third of its three
-    // whole blocks. The classic policy divides the same two counts, and under its threshold it
-    // selects with no holder named.
+    // rows its host named. 16 of 54 tokens are under 0.3 of the prompt, though a third of its
+    // three whole blocks. The classic policy divides the same two counts, and under its
+    // threshold it selects with no holder named.
     // Sixty-four rows. Row 7 was sent the prefix and is the one busy row: it takes a request it
     // holds, and an idle row takes any other.
     let pool: Vec<Candidate> = (0..64)
@@ -401,15 +400,16 @@ fn in_tree(holders: &[AffinityHolder], matched: u32, of: u32) -> AffinityRows<'_
 }
 
 /// Rows a borrowed tree's match named score by the match's own share (its size over the
-/// request's, nothing rounded to a block), as in the classic policy's `select_matched_candidate`.
+/// request's, nothing rounded to a block), as in the classic policy's `select_worker_with_tokens`.
 #[test]
 fn rows_a_trees_match_named_are_scored_by_the_matchs_share() {
     // Where the share is over the threshold every row named is a holder, though its whole blocks
     // would not clear, or are none. At the threshold, or with nobody named, nobody is. The same
     // rows with no tree's match are read by their whole blocks. Behind a draw the scores are the
     // same, and a source that reads the index alone follows no tree. The classic policy follows
-    // a tree's match where its share is over `cache_threshold` and makes every tenant a candidate
-    // (`select_worker_with_tokens`, `model_gateway/src/policies/cache_aware.rs`).
+    // a tree's match where its share is over `cache_threshold` and makes every tenant of it a
+    // candidate (`select_worker_with_tokens` and `select_matched_candidate` in
+    // `model_gateway/src/policies/cache_aware.rs`).
     let stage = affinity(None);
     let pool = rows(&[candidate(0, 0, 0), candidate(1, 0, 0), candidate(2, 0, 0)]);
     // One whole block of the request's sixteen, and no whole block.
@@ -510,10 +510,12 @@ fn a_trees_match_is_priced_in_whole_blocks_and_said_in_its_own_unit() {
 }
 
 /// A head a placement map holds is priced by its whole count; a tree's match of as many tokens by
-/// its whole blocks ([`TreeMatch::counted`]). The classic policy's `held_prefix_margin` prices a
-/// hash index's holder by its boundary's tokens (`model_gateway/src/policies/cache_aware.rs`).
+/// its whole blocks ([`TreeMatch::counted`]).
 #[test]
 fn a_counted_head_is_priced_by_its_tokens() {
+    // The classic policy prices a hash index's holder by its boundary's tokens:
+    // `select_worker_hash` hands `select_final_from_affinity` the boundary, and
+    // `held_prefix_margin` divides it (`model_gateway/src/policies/cache_aware.rs`).
     // Forty-seven tokens at eight a request are six requests' worth; their two whole blocks are
     // four. A holder seven requests over three idle workers stands under the first margin and over
     // the second: it keeps the request as a map's holder, and spills it as a tree's. A head is in
@@ -644,9 +646,10 @@ fn a_later_pass_of_a_stage_writes_over_its_own_word() {
 }
 
 /// The margin's bit is the difference of two scores: the stage that prices the held prefix puts
-/// the row in front, the same gate with no price behind. Asked a second time it says no margin.
+/// the row in front, the same gate with no price behind.
 #[test]
 fn the_margin_held_is_the_price_alone_keeping_a_row_in_front() {
+    // The word is one decision's: asked a second time it says no margin.
     // Random pools, holders, loads and orders, on a column, on named rows and behind a draw with
     // the engine's mean, a decode phase among them.
     let gate = |prefix_margin_tokens| {
