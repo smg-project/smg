@@ -2069,38 +2069,42 @@ impl WorkerManager {
     }
 
     /// Fan an admin operation out to workers in parallel, collecting
-    /// successful worker URLs and per-worker failure messages.
+    /// successful worker keys and per-worker failure messages.
     ///
-    /// The connection-mode dispatch (HTTP endpoint vs gRPC RPC) lives in
-    /// the [`Worker`] admin methods, so the fan-out is uniform.
-    async fn admin_fan_out<F, Fut>(
+    /// `name` runs before `op` takes ownership of each worker so the `Arc`
+    /// drops as soon as its own future completes. The connection-mode dispatch
+    /// (HTTP endpoint vs gRPC RPC) lives in the [`Worker`] admin methods, so
+    /// the fan-out is uniform.
+    async fn admin_fan_out<K, N, F, Fut>(
         workers: Vec<Arc<dyn Worker>>,
+        name: N,
         op: F,
-    ) -> (Vec<String>, Vec<(String, String)>)
+    ) -> (Vec<K>, Vec<(K, String)>)
     where
+        N: Fn(&dyn Worker) -> K,
         F: Fn(Arc<dyn Worker>) -> Fut,
         Fut: Future<Output = WorkerResult<()>>,
     {
         let futures: Vec<_> = workers
             .into_iter()
             .map(|worker| {
-                let url = worker.url().to_string();
+                let key = name(worker.as_ref());
                 let fut = op(worker);
-                async move { (url, fut.await) }
+                async move { (key, fut.await) }
             })
             .collect();
 
-        let results: Vec<(String, WorkerResult<()>)> = stream::iter(futures)
+        let results: Vec<(K, WorkerResult<()>)> = stream::iter(futures)
             .buffer_unordered(MAX_CONCURRENT)
             .collect()
             .await;
 
         let mut successful = Vec::new();
         let mut failed = Vec::new();
-        for (url, result) in results {
+        for (key, result) in results {
             match result {
-                Ok(()) => successful.push(url),
-                Err(e) => failed.push((url, e.to_string())),
+                Ok(()) => successful.push(key),
+                Err(e) => failed.push((key, e.to_string())),
             }
         }
         (successful, failed)
@@ -2119,9 +2123,21 @@ impl WorkerManager {
         }
     }
 
+    /// Flush caches on all capable workers. The outcome names each worker by
+    /// its `redacted_url()`, a display string and not a registry key; a caller
+    /// that looks workers up or clears per-worker state by URL takes the raw
+    /// URLs from [`Self::flush_cache_all_with_keys`].
     pub async fn flush_cache_all<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
     ) -> FlushCacheResult {
+        Self::flush_cache_all_with_keys(worker_registry).await.0
+    }
+
+    /// Flush caches on all capable workers, returning the redacted outcome
+    /// alongside the raw URLs of workers that succeeded for cache-key cleanup.
+    pub async fn flush_cache_all_with_keys<G: Generation>(
+        worker_registry: &WorkerRegistry<G>,
+    ) -> (FlushCacheResult, Vec<String>) {
         let all_workers = worker_registry.get_all();
         let total_workers = all_workers.len();
         let http_workers = all_workers
@@ -2157,7 +2173,7 @@ impl WorkerManager {
                 "No workers available for cache flush".to_string()
             };
             info!("{}", message);
-            return FlushCacheResult {
+            let result = FlushCacheResult {
                 successful: vec![],
                 failed: vec![],
                 total_workers,
@@ -2166,6 +2182,7 @@ impl WorkerManager {
                 zmq_workers: zmq_skipped,
                 message,
             };
+            return (result, Vec::new());
         }
 
         info!(
@@ -2176,8 +2193,18 @@ impl WorkerManager {
             zmq_skipped
         );
 
-        let (successful, failed) =
-            Self::admin_fan_out(workers, |w| async move { w.flush_cache().await }).await;
+        let (ok_pairs, failed_pairs) = Self::admin_fan_out(
+            workers,
+            |w| (w.redacted_url().to_string(), w.url().to_string()),
+            |w| async move { w.flush_cache().await },
+        )
+        .await;
+        let (successful, successful_keys): (Vec<String>, Vec<String>) =
+            ok_pairs.into_iter().unzip();
+        let failed: Vec<(String, String)> = failed_pairs
+            .into_iter()
+            .map(|((redacted, _raw), err)| (redacted, err))
+            .collect();
 
         let mut message = if failed.is_empty() {
             format!(
@@ -2199,7 +2226,7 @@ impl WorkerManager {
 
         info!("{}", message);
 
-        FlushCacheResult {
+        let result = FlushCacheResult {
             successful,
             failed,
             total_workers,
@@ -2207,7 +2234,8 @@ impl WorkerManager {
             grpc_workers,
             zmq_workers: zmq_skipped,
             message,
-        }
+        };
+        (result, successful_keys)
     }
 
     /// Start a profiling run on all workers, or on the single worker
@@ -2270,7 +2298,7 @@ impl WorkerManager {
 
         info!("{} profiling on {} workers", verb.doing, total_workers);
 
-        let (successful, failed) = Self::admin_fan_out(workers, op).await;
+        let (successful, failed) = Self::admin_fan_out(workers, |w| w.url().to_string(), op).await;
 
         let message = if failed.is_empty() {
             format!(
