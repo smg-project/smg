@@ -88,6 +88,12 @@ pub(crate) struct RequestInput {
     pub headers: Option<HeaderMap>,
     /// Canonical model ID used after aliases are resolved at request entry.
     pub model_id: String,
+    /// True when the caller already resolved `model_id` once (gRPC Chat /
+    /// Responses): `new_inner` skips alias re-resolution, and
+    /// `resolve_tokenizer` rejects unserved canonical models even on a
+    /// tokenizer cache hit. Worker selection and tokenizer-miss checks read
+    /// `model_index` only for every request.
+    pub model_resolved: bool,
     /// Captured at construction so it survives the request drop at build.
     pub streaming: bool,
     pub tenant_request_meta: Option<TenantRequestMeta>,
@@ -870,6 +876,21 @@ impl ExecutionPlan {
         }
     }
 
+    /// The body's size in tokens: every prompt's ids, where
+    /// `routing_token_ids` reads a batch's first alone, and zero for a prompt
+    /// that went as text. A regular retry states it under a limit of tokens,
+    /// as the first attempt states `PreparationOutput::total_input_token_count`.
+    pub(crate) fn total_input_token_count(&self) -> usize {
+        match self {
+            Self::Single(request) => request.token_ids().len(),
+            Self::PrefillDecode(request) | Self::EncodePrefillDecode { request } => {
+                request.token_ids().len()
+            }
+            Self::Batch { requests, .. } => requests.iter().map(|r| r.token_ids().len()).sum(),
+            Self::EmbedBatch { requests, .. } => requests.iter().map(|r| r.token_ids().len()).sum(),
+        }
+    }
+
     /// Every generate request in the plan, for per-attempt re-stamping.
     pub(crate) fn generate_requests_mut(
         &mut self,
@@ -1366,16 +1387,29 @@ impl RequestContext {
     /// not the alias the client sent. That matches how the OpenAI API answers
     /// with the model it actually ran.
     fn new(
+        request_type: RequestType,
+        headers: Option<HeaderMap>,
+        model_id: String,
+        components: Arc<SharedComponents>,
+    ) -> Self {
+        Self::new_inner(request_type, headers, model_id, components, false)
+    }
+
+    fn new_inner(
         mut request_type: RequestType,
         headers: Option<HeaderMap>,
         mut model_id: String,
         components: Arc<SharedComponents>,
+        model_resolved: bool,
     ) -> Self {
-        if let Some(canonical_model_id) = components.worker_registry.resolve_model_alias(&model_id)
-        {
-            model_id.clear();
-            model_id.push_str(&canonical_model_id);
-            request_type.set_model(&model_id);
+        if !model_resolved {
+            if let Some(canonical_model_id) =
+                components.worker_registry.resolve_model_alias(&model_id)
+            {
+                model_id.clear();
+                model_id.push_str(&canonical_model_id);
+                request_type.set_model(&model_id);
+            }
         }
         let streaming = match &request_type {
             RequestType::Chat(req) => req.stream,
@@ -1395,6 +1429,7 @@ impl RequestContext {
                 request_type,
                 headers,
                 model_id,
+                model_resolved,
                 streaming,
                 tenant_request_meta: None,
                 rate_limit_cell: None,
@@ -1424,6 +1459,7 @@ impl RequestContext {
             request_type,
             headers,
             model_id,
+            model_resolved: _,
             streaming,
             tenant_request_meta,
             rate_limit_cell,
@@ -1509,6 +1545,7 @@ impl RequestContext {
     }
 
     /// Create context for chat completion request
+    #[cfg(test)]
     pub fn for_chat(
         request: Arc<ChatCompletionRequest>,
         headers: Option<HeaderMap>,
@@ -1516,6 +1553,23 @@ impl RequestContext {
         components: Arc<SharedComponents>,
     ) -> Self {
         Self::new(RequestType::Chat(request), headers, model_id, components)
+    }
+
+    /// Create context for a chat request whose `model_id` was already resolved
+    /// once by the caller.
+    pub(crate) fn for_resolved_chat(
+        request: Arc<ChatCompletionRequest>,
+        headers: Option<HeaderMap>,
+        model_id: String,
+        components: Arc<SharedComponents>,
+    ) -> Self {
+        Self::new_inner(
+            RequestType::Chat(request),
+            headers,
+            model_id,
+            components,
+            true,
+        )
     }
 
     /// Create context for an audio transcription request.

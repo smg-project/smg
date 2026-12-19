@@ -3,7 +3,7 @@
 //! This module provides a unified abstraction for routing policies that work
 //! across both regular and prefill-decode (PD) routing modes.
 
-use std::{any::TypeId, fmt::Debug, sync::Arc};
+use std::{any::TypeId, cell::Cell, fmt::Debug, sync::Arc};
 
 use openai_protocol::UNKNOWN_MODEL_ID;
 use rand::RngExt as _;
@@ -449,6 +449,26 @@ impl Default for BucketConfig {
     }
 }
 
+thread_local! {
+    static PRE_ADMITTED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn is_pre_admitted() -> bool {
+    PRE_ADMITTED.with(Cell::get)
+}
+
+/// Run a synchronous policy call over already-admitted candidates without re-reading vetoes.
+pub(crate) fn with_pre_admitted<T>(select: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PRE_ADMITTED.with(|flag| flag.set(self.0));
+        }
+    }
+    let _reset = Reset(PRE_ADMITTED.with(|flag| flag.replace(true)));
+    select()
+}
+
 /// Helper function to filter routable workers and return their indices: one
 /// [`SelectWorkerInfo::admits`] read per worker of the pool and one list, for the
 /// policies that need the whole eligible set (a rotation, an argmin).
@@ -456,6 +476,9 @@ pub(crate) fn get_healthy_worker_indices(
     workers: &[Arc<dyn Worker>],
     info: &SelectWorkerInfo,
 ) -> Vec<usize> {
+    if is_pre_admitted() {
+        return (0..workers.len()).collect();
+    }
     workers
         .iter()
         .enumerate()
@@ -490,6 +513,10 @@ pub(crate) fn draw_eligible(
         return None;
     }
     let mut rng = rand::rng();
+    if is_pre_admitted() {
+        let idx = rng.random_range(0..workers.len() - usize::from(taken.is_some()));
+        return Some(idx + usize::from(taken.is_some_and(|t| idx >= t)));
+    }
     (0..ELIGIBLE_DRAWS).find_map(|_| {
         let idx = rng.random_range(0..workers.len());
         (taken != Some(idx) && info.admits(workers[idx].routing_state())).then_some(idx)

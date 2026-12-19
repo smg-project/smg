@@ -59,7 +59,7 @@ pub(crate) enum SpecState {
 }
 
 /// The spec part of the digest of a peer whose generation or log position is `applied`.
-#[cfg(any(feature = "follower", feature = "controller"))]
+#[cfg(feature = "controller")]
 pub(crate) fn spec_once_applied(applied: u64, spec: Option<Digest>) -> SpecState {
     if applied == 0 {
         SpecState::Unapplied
