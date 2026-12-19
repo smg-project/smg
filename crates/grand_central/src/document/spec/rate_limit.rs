@@ -15,7 +15,7 @@ pub(super) struct RateLimitAmount;
 /// One entry of a rate limit's `tenants`: a named tenant's own amounts for
 /// a minute, each as the limit's amount of that name, from 1 to 4294967295.
 /// The limit's amount stands where the entry states none.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("minProperties" = 1))]
 #[non_exhaustive]
@@ -51,6 +51,26 @@ impl TenantRateLimit {
             self.cached_tokens_per_minute,
             self.input_tokens_per_minute,
         ]
+    }
+}
+
+impl<'de> Deserialize<'de> for TenantRateLimit {
+    // By hand, from a map alone: a derived reader would take a list of amounts by position too.
+    fn deserialize<D: Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
+        let mut entry = Self::default();
+        for (name, amount) in super::keyed_once::<_, Option<u32>>(reader)? {
+            let place = match name.as_str() {
+                "requests_per_minute" => &mut entry.requests_per_minute,
+                "tokens_per_minute" => &mut entry.tokens_per_minute,
+                "uncached_tokens_per_minute" => &mut entry.uncached_tokens_per_minute,
+                "cached_tokens_per_minute" => &mut entry.cached_tokens_per_minute,
+                "output_tokens_per_minute" => &mut entry.output_tokens_per_minute,
+                "input_tokens_per_minute" => &mut entry.input_tokens_per_minute,
+                _ => return Err(D::Error::custom(format_args!("unknown field `{name}`"))),
+            };
+            *place = amount;
+        }
+        Ok(entry)
     }
 }
 

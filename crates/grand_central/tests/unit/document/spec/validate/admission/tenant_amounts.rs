@@ -4,7 +4,7 @@
 use serde_json::json;
 
 use super::*;
-use crate::document::TenantSpec;
+use crate::document::{TenantRateLimit, TenantSpec};
 
 /// The path of the map under the one rate limit that [`naming`] writes.
 const OF_LIMIT: &str = "admissions.held.rate_limits[0].tenants";
@@ -92,8 +92,125 @@ fn an_entry_takes_the_six_amounts_alone_where_the_document_is_read() {
         r#"{ "a": { "requests_per_minute": 4294967296 } }"#,
         r#"{ "a": { "requests_per_minute": 1.5 } }"#,
         r#"{ "a": 300 }"#,
+        r#"{ "a": [300] }"#,
     ] {
         assert!(read(entries).is_err(), "{entries}");
+    }
+}
+
+/// An entry reads from a map alone, in JSON and in YAML. A list in its place, which a reader by
+/// position takes as the entry's first amounts, is refused whatever it holds.
+#[test]
+fn an_entry_reads_from_a_map_alone_in_json_and_in_yaml() {
+    const NO_LIST: &str = "invalid type: sequence, expected a map";
+    let json = |entry: &str| serde_json::from_str::<TenantRateLimit>(entry);
+    let yaml = |entry: &str| serde_yaml::from_str::<TenantRateLimit>(entry);
+    let six_hundred = TenantRateLimit {
+        requests_per_minute: Some(600),
+        ..TenantRateLimit::default()
+    };
+    let map = r#"{ "requests_per_minute": 600 }"#;
+    assert_eq!(json(map).ok(), Some(six_hundred));
+    assert_eq!(yaml("requests_per_minute: 600").ok(), Some(six_hundred));
+    let lists = [
+        "[600]",
+        "[]",
+        "[null, 600]",
+        "[600, null, null, null, null, null]",
+    ];
+    for list in lists {
+        let refused = json(list).map_err(|refused| refused.to_string().contains(NO_LIST));
+        assert_eq!(refused, Err(true), "{list} in JSON");
+    }
+    for list in lists.into_iter().chain(["- 600\n"]) {
+        let refused = yaml(list).map_err(|refused| refused.to_string().contains(NO_LIST));
+        assert_eq!(refused, Err(true), "{list:?} in YAML");
+    }
+    // A key that is no amount is refused by its name, and a value that is no amount as one.
+    let told = |entry: &str| json(entry).expect_err("refused").to_string();
+    let unknown = told(r#"{ "burst_s": 10 }"#);
+    assert!(unknown.starts_with("unknown field `burst_s`"), "{unknown}");
+    let no_number = told(r#"{ "tokens_per_minute": "9" }"#);
+    assert!(no_number.contains("expected u32"), "{no_number}");
+    assert!(yaml("tokens_per_minute: .nan").is_err(), "not finite");
+    let twice = told(r#"{ "tokens_per_minute": 1, "tokens_per_minute": 2 }"#);
+    let once = "the key `tokens_per_minute` is written twice";
+    assert!(twice.starts_with(once), "{twice}");
+}
+
+/// A document that writes an entry as a list is refused at the entry where it is read, in YAML
+/// and in JSON: a list read by position would raise a listed tenant's amounts.
+#[cfg(feature = "operator")]
+mod as_a_list {
+    use super::*;
+    use crate::document::operator::{Format, SpecRejected};
+
+    const YAML: &str = r#"apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  held:
+    rate_limits:
+      - requests_per_minute: 60
+        mode: enforce
+        tenants:
+          "auth:vip": ENTRY
+tenants:
+  "auth:vip": {}
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: held
+"#;
+    const JSON: &str = r#"{
+  "apiVersion": "smg.policy/v1",
+  "profiles": { "default": { "pick": "round-robin" } },
+  "admissions": { "held": { "rate_limits": [
+    { "requests_per_minute": 60, "mode": "enforce", "tenants": { "auth:vip": ENTRY } }
+  ] } },
+  "tenants": { "auth:vip": {} },
+  "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "held" }]
+}"#;
+    const LISTS: [&str; 3] = ["[600]", "[]", "[600, null, null, null, null, null]"];
+
+    /// The entry of `auth:vip` as `document` reads it with `written` in the entry's place, or the
+    /// path and the words of the document's refusal.
+    fn entry(
+        format: Format,
+        document: &str,
+        written: &str,
+    ) -> Result<TenantRateLimit, (String, String)> {
+        match format.read(document.replace("ENTRY", written).as_bytes()) {
+            Ok(spec) => Ok(spec.admissions["held"].rate_limits[0].tenants["auth:vip"]),
+            Err(SpecRejected::Unparsed { path, message, .. }) => Err((path, message)),
+            Err(other) => panic!("{other}"),
+        }
+    }
+
+    /// A map of amounts reads, and each of `lists` in its place is refused at the entry.
+    fn refused_each(format: Format, document: &str, lists: &[&str]) {
+        let map = entry(format, document, r#"{ "requests_per_minute": 600 }"#);
+        assert_eq!(map.map(|entry| entry.requests_per_minute), Ok(Some(600)));
+        let no_list = (
+            "admissions.held.rate_limits[0].tenants.auth:vip".to_owned(),
+            "invalid type: sequence, expected a map".to_owned(),
+        );
+        for list in lists {
+            let read = entry(format, document, list);
+            assert_eq!(read, Err(no_list.clone()), "{list:?}");
+        }
+    }
+
+    #[test]
+    fn a_yaml_document_is_refused() {
+        let block = "\n            - 600";
+        refused_each(Format::Yaml, YAML, &[LISTS[0], LISTS[1], LISTS[2], block]);
+    }
+
+    #[test]
+    fn a_json_document_is_refused() {
+        refused_each(Format::Json, JSON, &LISTS);
     }
 }
 
@@ -240,7 +357,10 @@ mod judged {
     use super::*;
     use crate::engine::{
         decision::LimitAmount,
-        framework::limits::{judge, judge_estimated, Held, Limit, NoRoom},
+        framework::limits::{
+            judge, judge_estimated, judge_marking, look_ahead, true_up, Charged, EndCounts, Held,
+            Limit, NoRoom,
+        },
         view::fingerprint,
         Engine,
     };
@@ -426,6 +546,117 @@ mod judged {
             counts.would_refuse[0], 4,
             "two past its five, and two past the two"
         );
+    }
+
+    /// A limit that only counts looks at a request that another limit refused by its tenant's
+    /// budget: it counts the request as one it would refuse where the tenant's own amount has
+    /// no room, and not where the limit's amount alone has none.
+    #[test]
+    fn a_limit_that_only_counts_looks_at_a_refused_request_by_its_tenants_budget() {
+        let enforced = json!({ "shared": true, "requests_per_minute": 5, "mode": "enforce" });
+        let counted = json!({
+            "requests_per_minute": 2,
+            "tenants": {
+                "team-a": { "requests_per_minute": 3 },
+                "team-b": { "requests_per_minute": 1 }
+            }
+        });
+        let admission = json!({ "rate_limits": [enforced, counted] });
+        let document = listed_under(admission, &["team-a", "team-b"]);
+        let engine = document.validate_in(&stating(), &[]);
+        let engine = engine.expect("valid limits");
+        // The five of the first limit: two of `team-a`, one of `team-b` and two of `team-c`.
+        assert_eq!(passed(&engine, "team-a", 2, MINUTE), 2);
+        assert_eq!(passed(&engine, "team-b", 1, MINUTE), 1);
+        assert_eq!(passed(&engine, "team-c", 2, MINUTE), 2);
+        let would_refuse = |id: &str| {
+            let refused = lacked(&engine, id, 0, MINUTE);
+            assert_eq!(refused, Some(LimitAmount::Requests), "{id}");
+            limits(&engine)[1].read().would_refuse[0]
+        };
+        assert_eq!(would_refuse("team-a"), 0, "two of its own three");
+        assert_eq!(would_refuse("team-b"), 1, "one of its own one");
+        assert_eq!(would_refuse("team-c"), 2, "two of the limit's two");
+    }
+
+    /// A good end trues a named tenant's counter up by the tenant's own budget, where the limit
+    /// itself states no tokens: what the tenant spent of its tokens stays spent from its charge
+    /// to its end, and the end's tokens can leave it in debt.
+    #[test]
+    fn a_named_tenants_end_trues_its_own_budget_up() {
+        let limit = json!({
+            "requests_per_minute": 600,
+            "mode": "enforce",
+            "tenants": { "team-a": { "tokens_per_minute": 120 } }
+        });
+        let engine = engine(limit, &["team-a"]);
+        let limits = limits(&engine);
+        let tenant = fingerprint(b"team-a");
+        let charge = |tokens: u32, now: u64| judge_marking(limits, tenant, tokens, now, |_| ());
+        let word = charge(60, MINUTE).expect("sixty of its 120");
+        // A second later the answer states 70 tokens: 60 less the second's 2, and 70, are 128.
+        let end = EndCounts {
+            tokens_in: 60,
+            tokens_out: 70,
+            tokens_cached: 0,
+        };
+        let ended = MINUTE + SECOND;
+        let charged = Charged::first(limits, 0, word, tenant, 60);
+        true_up(limits, false, charged, end, || ended);
+        let out_of_tokens = NoRoom {
+            retry_after_secs: 5,
+            amount: Some(LimitAmount::Tokens),
+        };
+        assert_eq!(charge(1, ended), Err(out_of_tokens), "eight over its 120");
+        assert!(charge(1, ended + 4 * SECOND).is_err(), "120 stand spent");
+        assert_eq!(charge(1, ended + 5 * SECOND), Ok(1), "118 stand spent");
+    }
+
+    /// The look ahead of the estimate reads a named tenant's own budget: it refuses a request
+    /// that the tenant's own amount keeps out, and not one that the limit's amount alone would.
+    /// So it does beside a second limit, where it first asks whether a limit can refuse.
+    #[test]
+    fn a_named_tenant_is_refused_ahead_of_the_estimate_by_its_own_budget() {
+        let named = json!({
+            "requests_per_minute": 3,
+            "cached_tokens_per_minute": 1000,
+            "mode": "enforce",
+            "tenants": {
+                "team-a": { "requests_per_minute": 5 },
+                "team-b": { "requests_per_minute": 1 }
+            }
+        });
+        let beside = json!({ "shared": true, "requests_per_minute": 1000 });
+        for rate_limits in [json!([named.clone()]), json!([named, beside])] {
+            let admission = json!({ "rate_limits": rate_limits });
+            let document = listed_under(admission, &["team-a", "team-b"]);
+            let engine = document.validate_in(&stating(), &[]);
+            let engine = engine.expect("valid limits");
+            let limits = limits(&engine);
+            // What the look ahead answers the tenant `id` once it has spent `spent` requests.
+            let ahead = |id: &str, spent: usize| {
+                let tenant = fingerprint(id.as_bytes());
+                for _ in 0..spent {
+                    let charged = judge_estimated(limits, tenant, Held::of(10, 4), MINUTE, |_| ());
+                    assert!(charged.is_ok(), "{id}");
+                }
+                look_ahead(limits, tenant, 10, MINUTE)
+            };
+            let out_of_requests = |secs: u16| {
+                Some(NoRoom {
+                    retry_after_secs: secs,
+                    amount: Some(LimitAmount::Requests),
+                })
+            };
+            let of = limits.len();
+            assert_eq!(ahead("team-a", 3), None, "three of its five, of {of}");
+            assert_eq!(ahead("team-b", 1), out_of_requests(60), "its one, of {of}");
+            assert_eq!(
+                ahead("team-c", 3),
+                out_of_requests(20),
+                "the three, of {of}"
+            );
+        }
     }
 
     /// The sweep drops a counter once its tenant's own amounts have filled it again: a named

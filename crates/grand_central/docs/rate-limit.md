@@ -1092,6 +1092,7 @@ The others:
 21. A tenant's own amount.
     Recommended: by a binding that names another admission, and no list of tenants in a limit.
     The cost: a tenant with its own amount takes no part in the others' hold or their limit by admission.
+    [The target design](design-target-spec.md) took the other road, a limit's `tenants`: step 18 of the build order built it.
 
 22. Two admissions that only limit over one model.
     Recommended: allowed.

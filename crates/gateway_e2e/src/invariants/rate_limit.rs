@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use super::{bound_admissions, counted, CHAT};
 use crate::{
+    bed::HOST,
     cell::{request_id_headers, Cell, Kill, Loaded, SendStep, Step},
     metrics::{self, Sample},
     receipts::{is_acceptable_inbound_id, REQUEST_ID_HEADER},
@@ -95,7 +96,7 @@ impl Share {
 struct PolicyRateLimit {
     admission: String,
     index: usize,
-    rpm: u64,
+    rpm: Option<u64>,
     tenant_rpm: BTreeMap<String, u64>,
     burst_s: u64,
     shared: bool,
@@ -105,8 +106,8 @@ struct PolicyRateLimit {
 }
 
 impl PolicyRateLimit {
-    fn rpm_of(&self, tenant: &str) -> u64 {
-        self.tenant_rpm.get(tenant).copied().unwrap_or(self.rpm)
+    fn rpm_of(&self, tenant: &str) -> Option<u64> {
+        self.tenant_rpm.get(tenant).copied().or(self.rpm)
     }
 
     /// Matches `Admission::succeed` and `Limit::succeed` in `crates/grand_central`.
@@ -770,9 +771,7 @@ fn policy_rate_limits(spec: &Value) -> Vec<PolicyRateLimit> {
             if limit["mode"].as_str() != Some("enforce") {
                 continue;
             }
-            let Some(rpm) = limit["requests_per_minute"].as_u64().filter(|&r| r > 0) else {
-                continue;
-            };
+            let rpm = limit["requests_per_minute"].as_u64().filter(|&r| r > 0);
             let shared = limit["shared"]
                 .as_bool()
                 .unwrap_or_else(|| limit["by"].as_str() == Some("admission"));
@@ -795,6 +794,7 @@ fn policy_rate_limits(spec: &Value) -> Vec<PolicyRateLimit> {
             });
         }
     }
+    out.retain(|limit| limit.rpm.is_some() || !limit.tenant_rpm.is_empty());
     out
 }
 
@@ -1104,8 +1104,10 @@ fn check_policy_windows(
     findings: &mut Vec<String>,
 ) {
     let bound = |rpm: u64| move |dt: f64| max_admitted(rpm, deciding_share, limit.burst_s, dt);
+    // Requests that no number bounds have no window to exceed.
+    let worst = |spans: &[Span], rpm: Option<u64>| worst_window(spans, bound(rpm?));
     if limit.shared {
-        if let Some(excess) = worst_window(&routed.all, bound(limit.rpm)) {
+        if let Some(excess) = worst(&routed.all, limit.rpm) {
             findings.push(format!(
                 "{prefix}rate limit: admission `{}` rate_limit `{}` routed {} requests in {:.3} s, \
                  above the window limit of {}",
@@ -1122,7 +1124,7 @@ fn check_policy_windows(
         return;
     }
     for (tenant, intervals) in &routed.by_tenant {
-        if let Some(excess) = worst_window(intervals, bound(limit.rpm_of(tenant))) {
+        if let Some(excess) = worst(intervals, limit.rpm_of(tenant)) {
             findings.push(format!(
                 "{prefix}rate limit: admission `{}` rate_limit `{}` routed {} requests for tenant \
                  `{tenant}` in {:.3} s, above the window limit of {}",
@@ -1173,10 +1175,9 @@ fn check_passed_bound(
     findings: &mut Vec<String>,
 ) {
     // No tenant's bucket holds more than the largest that the limit or one of its entries states.
-    let most = limit
-        .tenant_rpm
-        .values()
-        .fold(limit.rpm, |most, rpm| most.max(*rpm));
+    // A limit that states none leaves a tenant it does not name with no bound, and so their sum.
+    let Some(own) = limit.rpm else { return };
+    let most = limit.tenant_rpm.values().copied().fold(own, u64::max);
     let per_bucket = max_admitted(most, share, limit.burst_s, window.as_secs_f64());
     let allowed = if limit.shared {
         per_bucket
@@ -1362,7 +1363,7 @@ fn request_tenant(
     fill: &dyn Fn(&str, u32) -> String,
 ) -> String {
     let Some(header) = cfg.header else {
-        return "ip".to_string();
+        return format!("ip:{HOST}");
     };
     let first_id = cfg.request_id_headers.iter().find_map(|name| {
         effective_header(send, step_index, name, via, number, &cfg.sent_ids, fill)
@@ -1385,8 +1386,8 @@ fn request_tenant(
                 let trimmed = header_value.to_str().ok()?.trim();
                 (!trimmed.is_empty()).then(|| format!("header:{trimmed}"))
             })
-            .unwrap_or_else(|| "ip".to_string()),
-        None => "ip".to_string(),
+            .unwrap_or_else(|| format!("ip:{HOST}")),
+        None => format!("ip:{HOST}"),
     }
 }
 

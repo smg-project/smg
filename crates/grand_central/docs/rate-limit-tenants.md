@@ -115,6 +115,7 @@ Every other tenant has the limit's two amounts.
 - The spec lists each such tenant under its top-level `tenants`, and `"*"` is no entry under a limit.
 - A limit names 65,536 tenants at the most, and a limit with `shared: true` names none.
 - A changed amount applies at once, and the tenant keeps what it spent.
+  A tenant whose entry is lowered or taken out then waits for the smaller refill: at 2 requests a minute, 900 spent take about 7.5 hours to pay.
 - An entry that states the limit's first kind of token starts every counter of the limit full: [a counter's life](rate-limit.md#a-counters-life) says why.
   The limit then counts by kind for every tenant, at 130 bytes a tenant in place of 66.
 - The limit's series count a named tenant with the others: no row names it.
