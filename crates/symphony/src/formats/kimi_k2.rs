@@ -10,73 +10,40 @@
 //! Let me check.<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>{"city": "Paris"}<|tool_call_end|><|tool_calls_section_end|>
 //! ```
 //!
-//! One table reads the line, and the prompt's replay decides where the output starts: Kimi K2
-//! Instruct (and Instruct-0905) write no thought; K2 Thinking writes its own `<think>`; K2.5, K2.6
-//! and K2.7-Code have the prompt open the thought (`<think>`), or close it at once
-//! (`<think></think>`) when the request turns thinking off. A call is given as data
-//! ([`CallSyntax::Shaped`]): its header after `<|tool_call_begin|>` is the id, `functions.`
-//! (which the gateway's older parser lets a model leave out), the name, `:`, the index and
-//! `<|tool_call_argument_begin|>`, with the whitespace the vendor's reader allows around the id;
-//! an id the header does not match opens no call. The call carries the id as the model wrote it
-//! ([`CallId::Header`]): the line's templates render a turn's ids back into the prompt
-//! (`<|tool_call_begin|>ID…` and `## Return of ID`), so a call keeps the id the model will see
-//! again and a tool result pairs with it; the gateway numbers no K2 call. The arguments are one JSON value, closed by
-//! `<|tool_call_end|>` right after it, so a closing marker inside a string argument ends the call
-//! there, as the engine reads every table (bellwether #16), and the block's close ends a call
-//! still open with what arrived; a second `<|tool_call_begin|>` inside an open call is the
-//! call's text, since a shaped call's opener may open none and the engine cannot send it back
-//! into a state that holds calls. Every marker is one token of the vocabulary. bellwether records
-//! the six groups' hand-written sets with the vendor's tokenizer class in its sandbox: the render
-//! set whole, and of the parse sets the content and reasoning cases, since the templates write a
-//! call's id and arguments and never its name (a served model puts the name inside the id, and the
-//! hand-written cases carry no id), so a renamed call renders the same and the recorder refuses
-//! every call case as lossy. The corpus harness replays what is recorded from the fixture pin,
-//! five to ten cases per group, each as the reference says but the listed reasoning probe; the
-//! call shapes stand on the tests below, which hold a hand-picked set of the turns the six
-//! templates render for the shapes a tool-calling conversation takes (an answer, a call, two
-//! calls, content before a call, a thought and a call, the turn after a tool result, a call with
-//! thinking off, arguments that nest and hold text outside ASCII, a brace inside a string value),
-//! read whole and at every cut, and on the id contract. The gateway's older `kimik2` parser reads
-//! the same spelling, with the `kimi_thinking` and `kimi_k25` thought parsers; one departure from
-//! `kimi_thinking`, which read everything before `</think>` as the thought whether or not `<think>`
-//! came first: this table starts K2 Thinking in content, so an output that closes a thought it
-//! never opened is content as written, the marker included (a thought's opener comes first, from
-//! the model on K2 Thinking and from the prompt on K2.5, K2.6 and K2.7-Code, and K2 Instruct
-//! writes none; the tests pin it).
-//!
-//! The structural tag of a forced or required call is written from the table's layout
-//! (`layout`, [`Format::grammar_for`]), which spells a call as the templates render one: the
-//! block's opener, `<|tool_call_begin|>functions.NAME:`, the call's number as a run of digits
-//! (the model counts its calls; no request knows the count ahead), `<|tool_call_argument_begin|>`,
-//! the tool's schema as the one JSON value, `<|tool_call_end|>`, and the block's close; from the
-//! turn's own state or after the thought's close, which the templates follow with nothing. Where
-//! the engine starts its grammar after its reasoning parser has seen `</think>`, the tag is the
-//! block at once there, so a thinking model keeps its thought and the forced call follows it in
-//! the model's own syntax, which the table reads back (the tests below hold the recorded forced
-//! answers of a live cell in that shape, whole and at every cut). Without the tag such a request
-//! goes under a JSON-schema constraint, which makes the model write the bare arguments after the
-//! thought: this table reads them as content (pinned below too), and its variant for a forced
-//! call reads them as the call ([`Format::with_forced_call`](crate::Format::with_forced_call)).
-//!
-//! [`kimi()`] is this table with a second pair of markers for the thought, `◁think▷` and
-//! `◁/think▷`: the pair of the gateway's older `kimi` reasoning parser, which the older parsers
-//! paired with this line's calls. A thought `◁think▷` opens is a state of its own, which
-//! `◁/think▷` alone leaves: all between the two is the thought, a `</think>` and the markers of
-//! a call among it, as the older parser read it. A `◁think▷` the prompt writes opens no thought:
-//! the marker is a turn anchor of the table, as the turn's opener is, so the output starts in the
-//! content behind the last one, whatever the prompt holds before it, as the older parser, which
-//! read no prompt, had it. No prompt leaves that state open, then, and the structural tags, which
-//! close a thought the prompt left open with `</think>`, never meet it. Two limits come with the
-//! anchor: a thought between `<think>` and `</think>` that the prompt left open and that quotes
-//! `◁think▷` is read from the content, its `</think>` shown there; and a prompt without the
-//! line's opener is replayed from behind its last `◁think▷`, and not at all where it holds
-//! none. A call's id is minted ([`CallId::Minted`]), not the header's: the older parsers left the
-//! ids of this name to the gateway, which numbers them by the conversation for a model it knows
-//! as Kimi by its name, and still does. No group of the registry reads with it: an operator names
-//! it. Two departures from the older `kimi` parser: text before `◁think▷` is content when the
-//! output is read whole, as the older parser's streamed reading had it (its whole reading put
-//! that text in the thought); and a thought between `<think>` and `</think>` is read as a
-//! thought, where the older parser left it in the content with its markers.
+//! One table reads the line, and the prompt's replay decides where the output starts: K2 Instruct
+//! (and Instruct-0905) write no thought; K2 Thinking writes its own `<think>`; K2.5, K2.6 and
+//! K2.7-Code have the prompt open the thought (`<think>`), or close it at once (`<think></think>`)
+//! when thinking is off.
+//! - A call is data ([`CallSyntax::Shaped`], see `call_shape`). It carries the id as the model
+//!   wrote it ([`CallId::Header`]): the templates render ids back into the prompt
+//!   (`<|tool_call_begin|>ID…`, `## Return of ID`), so a call keeps the id the model will see again
+//!   and a tool result pairs with it; the gateway numbers no K2 call.
+//! - The arguments are one JSON value, closed by `<|tool_call_end|>` right after it. A closing
+//!   marker inside a string argument ends the call there, as the engine reads every table; the
+//!   block's close ends a call still open with what arrived. A second `<|tool_call_begin|>` inside
+//!   an open call is the call's text: a shaped call's opener may open none, and the engine cannot
+//!   send it back into a state that holds calls. Every marker is one token of the vocabulary.
+//! - bellwether records the six groups' hand-written sets: the render set whole, and of the parse
+//!   sets the content and reasoning cases. The templates write a call's id and arguments, never its
+//!   name (a served model puts the name inside the id; the hand-written cases carry no id), so a
+//!   renamed call renders the same and the recorder refuses every call case as lossy. The tests
+//!   below cover the call shapes and the id contract.
+//! - Departure from the gateway's older `kimi_thinking` parser, which read everything before
+//!   `</think>` as the thought whether or not `<think>` came first: this table starts K2 Thinking
+//!   in content, so an output that closes a thought it never opened is content as written, the
+//!   marker included. A thought's opener comes first: from the model on K2 Thinking, from the
+//!   prompt on K2.5, K2.6 and K2.7-Code; K2 Instruct writes none. The tests pin it.
+//! - The structural tag of a forced or required call is written from the table's layout (`layout`,
+//!   [`Format::grammar_for`]); it opens from the turn's own state or after the thought's close,
+//!   which the templates follow with nothing. Where the engine starts its grammar after its
+//!   reasoning parser has seen `</think>`, the tag is the block at once, so a thinking model keeps
+//!   its thought and the forced call follows it in the model's own syntax, which the table reads
+//!   back (the tests hold the recorded forced answers of a live cell, whole and at every cut).
+//!   Without the tag such a request goes under a JSON-schema constraint, which makes the model
+//!   write the bare arguments after the thought: this table reads them as content (pinned too), and
+//!   its variant for a forced call reads them as the call
+//!   ([`Format::with_forced_call`](crate::Format::with_forced_call)).
+//! - [`kimi()`] is this table with the thought markers of the gateway's older `kimi` parser.
 //!
 //! Notes on this table, and on what it leaves open: `docs/tables.md`.
 
@@ -91,14 +58,28 @@ use crate::{
 /// The most bytes a call's id holds undecided, the matcher's own default.
 const HOLD_CAP_BYTES: u32 = 8192;
 
-/// The Kimi K2 table.
 pub fn kimi_k2() -> Format {
     table("kimi_k2").opens_turn("<|im_assistant|>assistant<|im_middle|>")
 }
 
-/// The Kimi table: [`kimi_k2()`]'s rows, and the thought between `◁think▷` and `◁/think▷` in a
-/// state of its own, which no other marker leaves; a `◁think▷` the prompt writes opens none (the
-/// marker is a turn anchor, as the turn's opener is); a call's id is minted.
+/// The Kimi table: [`kimi_k2()`]'s rows with the thought markers of the gateway's older `kimi`
+/// reasoning parser, `◁think▷` and `◁/think▷`; a call's id is minted ([`CallId::Minted`]), not the
+/// header's: the older parsers left ids of this name to the gateway, which numbers them by the
+/// conversation for a model it knows as Kimi by its name. No registry group reads with it: an
+/// operator names it.
+/// - A thought `◁think▷` opens is a state of its own that `◁/think▷` alone leaves: all between, a
+///   `</think>` and a call's markers included, is the thought.
+/// - A `◁think▷` the prompt writes opens no thought: it is a turn anchor, as the turn's opener is,
+///   so the output starts in the content behind the last one, whatever the prompt holds before it,
+///   as the older parser, which read no prompt, had it. No prompt leaves that state open, so the
+///   structural tags, which close a prompt-opened thought with `</think>`, never meet it.
+/// - Limits: a thought between `<think>` and `</think>` that the prompt left open and that quotes
+///   `◁think▷` is read from the content, its `</think>` shown there; a prompt without the line's
+///   opener is replayed from behind its last `◁think▷`, and not at all where it holds none.
+/// - Departures from the older parser: text before `◁think▷` is content when the output is read
+///   whole, as its streamed reading had it (its whole reading put that text in the thought); and a
+///   thought between `<think>` and `</think>` is read as a thought, where the older parser left it
+///   in the content with its markers.
 pub fn kimi() -> Format {
     table("kimi")
         .terminal("unicode_think_open", "◁think▷")
@@ -137,13 +118,12 @@ fn table(name: &str) -> Format {
         .with_layout(layout())
 }
 
-/// How the line's templates write a turn where the table's rows leave the text open, as the
-/// module documentation renders one: a call's id as `functions.NAME:N` (the tool's name after
-/// `functions.`, the call's number after the colon) and `<|tool_call_argument_begin|>`, the
-/// arguments one JSON value the call's close follows at once, nothing of the template's between
-/// two calls or after the last (the block's markers are the table's own), and the thought closed
-/// by `</think>` with nothing after it before the content or the block. The structural tags are
-/// written from it; parsing does not read it.
+/// How the line's templates write a turn where the table's rows leave the text open: a call's id as
+/// `functions.NAME:N` (the number a run of digits: the model counts its calls, no request knows the
+/// count ahead) and `<|tool_call_argument_begin|>`, the arguments one JSON value the call's close
+/// follows at once, nothing of the template's between two calls or after the last (the block's
+/// markers are the table's own), and the thought closed by `</think>` with nothing after it before
+/// the content or the block. The structural tags are written from it; parsing does not read it.
 fn layout() -> Layout {
     let piece = |text: &str| Segment::Lit(text.into());
     Layout {
@@ -179,8 +159,8 @@ fn layout() -> Layout {
     }
 }
 
-/// A run of whitespace, as long as it is: the `\s*` the vendor's reader allows on either side
-/// of the id.
+/// A run of whitespace of any length: the `\s*` the vendor's reader allows on either side of the
+/// id.
 fn spaces() -> Atom {
     Atom::Run {
         class: Class::new(
@@ -194,10 +174,10 @@ fn spaces() -> Atom {
     }
 }
 
-/// A call as the id spells it after `<|tool_call_begin|>`: `functions.`, which the gateway's
-/// older parser also reads without, the tool's name (letters, digits, `_`, `-` and `.`), `:`,
-/// the call's index, and `<|tool_call_argument_begin|>`; then one JSON value, which
-/// `<|tool_call_end|>` closes with nothing between.
+/// A call's header after `<|tool_call_begin|>`: `functions.` (the gateway's older parser also reads
+/// it without), the tool's name (letters, digits, `_`, `-` and `.`), `:`, the call's index and
+/// `<|tool_call_argument_begin|>`; then one JSON value, which `<|tool_call_end|>` closes with
+/// nothing between. An id the header does not match opens no call.
 fn call_shape() -> CallShape {
     CallShape {
         header: Pattern(
@@ -452,7 +432,6 @@ mod tests {
         let events = run(PROMPT, &["Plan.</think>It is sunny."]);
         assert_eq!(reasoning(&events), "");
         assert_eq!(content(&events), "Plan.</think>It is sunny.");
-        // K2 Instruct: no thought at all.
         let events = run(PROMPT, &["It is sunny."]);
         assert_eq!(reasoning(&events), "");
         assert_eq!(content(&events), "It is sunny.");
@@ -491,11 +470,8 @@ mod tests {
         }
     }
 
-    /// The shapes the templates render that the turns above do not hold, each read whole and at
-    /// every cut: a call with thinking off (the prompt closed the thought), the thought and a
-    /// call after a tool result where the prompt opens the thought, arguments that nest and hold
-    /// text outside ASCII (a cut falls between its characters, never inside one), and a brace
-    /// inside a string value, which closes nothing.
+    /// Shapes the turns above lack, whole and at every cut: thinking off, a thought and call after
+    /// a tool result, nested non-ASCII arguments (no cut in a character), a brace in a string.
     #[test]
     fn every_cut_reads_the_same_shape() {
         let shapes: [(&str, &str, &str, u32); 4] = [
@@ -691,8 +667,8 @@ mod tests {
 
     #[test]
     fn a_closing_marker_inside_a_string_argument_ends_the_call_there() {
-        // The engine's rule for every table (bellwether #16): a terminal inside a string in a
-        // call's arguments is a terminal; the marker is one token the model cannot write as text.
+        // The engine's rule for every table: a terminal inside a string in a call's arguments is a
+        // terminal; the marker is one token the model cannot write as text.
         let output = concat!(
             "<|tool_calls_section_begin|>",
             "<|tool_call_begin|>functions.save_note:0<|tool_call_argument_begin|>",
@@ -779,8 +755,7 @@ mod tests {
         }
     }
 
-    /// One call to `tool` as the tag writes it: the call's opener and the id up to the number,
-    /// the number as digits, the arguments' opener, the tool's schema, the call's close.
+    /// One call to `tool` as the tag writes it, the number as digits.
     fn written_call(tool: &Tool) -> Value {
         value!({"type": "sequence", "elements": [
             {"type": "const_string", "value": format!("<|tool_call_begin|>functions.{}:", tool.function.name)},

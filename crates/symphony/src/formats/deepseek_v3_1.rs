@@ -9,15 +9,15 @@
 //! Let me check.<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>{"city": "Paris"}<｜tool▁call▁end｜><｜tool▁calls▁end｜>
 //! ```
 //!
-//! The templates of DeepSeek V3.1 and V3.1-Terminus write this spelling (the gateway's older
-//! `deepseek31` parser's); DeepSeek V3's puts `function<｜tool▁sep｜>` before the name and a
-//! `json` code fence around the arguments ([`deepseek_v3`]), and V3.2 and V4 write DSML, each with
-//! a table of its own ([`deepseek_v3_2`], [`deepseek_v4`]). DeepSeek-V3.2-Exp's template writes
-//! this spelling too, but the engine renders that checkpoint through the V3.2 encoder, so its
-//! group reads with [`deepseek_v3_2`]. Recorded as `deepseek-v3.1`, whose parse sets hold content
-//! alone: the template takes a call's arguments as a string, so the recorder, whose corpus holds
-//! them as an object, refused every call case; the calls stand on the turns the template renders,
-//! held in the tests below.
+//! The templates of V3.1 and V3.1-Terminus write this spelling (the gateway's older `deepseek31`
+//! parser's). Others: DeepSeek V3 puts `function<｜tool▁sep｜>` before the name and a `json` fence
+//! around the arguments ([`deepseek_v3`]); V3.2 and V4 write DSML, each with its own table
+//! ([`deepseek_v3_2`], [`deepseek_v4`]). The V3.2-Exp template writes this spelling too, but the
+//! engine renders that checkpoint through the V3.2 encoder, so its group reads with
+//! [`deepseek_v3_2`]. Recorded as `deepseek-v3.1`, whose parse sets hold content alone: the
+//! template takes a call's arguments as a string, so the recorder, whose corpus holds them as an
+//! object, refused every call case. The calls stand on the turns the template renders, held in the
+//! tests below.
 //!
 //! Notes on this table, and on what it leaves open: `docs/tables.md`.
 //!
@@ -30,13 +30,11 @@ use crate::format::{CallSyntax, Emits, Format};
 /// The marker between a call's name and its arguments.
 pub const SEP: &str = "<｜tool▁sep｜>";
 
-/// What the template writes between two calls of the block: nothing. The syntax and the layout
-/// both say it: the block holds its calls with the syntax's between them, and the tag of a
-/// required turn that may hold several calls reads the layout's to take the block and no free
-/// text, so the two read this one text.
+/// The template writes nothing between two calls. The syntax joins the block's calls with this, and
+/// the tag of a required turn that may hold several calls reads it to take no free text.
 const BETWEEN_CALLS: &str = "";
 
-/// The DeepSeek V3.1 table.
+/// /// The DeepSeek V3.1 table.
 pub fn deepseek_v3_1() -> Format {
     Format::new("deepseek_v3.1")
         .terminal("think_open", "<think>")
@@ -124,8 +122,7 @@ mod tests {
     }
 
     /// A turn as the checkpoint's chat template renders it (`chat_template` of
-    /// `deepseek-ai/DeepSeek-V3.1`, the arguments given as the strings the template concatenates):
-    /// the prompt's tail, the turn, and the message the template rendered.
+    /// `deepseek-ai/DeepSeek-V3.1`, arguments given as the strings the template concatenates).
     struct RenderedTurn {
         tail: &'static str,
         output: &'static str,
@@ -134,11 +131,9 @@ mod tests {
         calls: &'static [(&'static str, &'static str)],
     }
 
-    /// The turns the template renders for the shapes a tool-calling conversation takes: one call,
-    /// three calls in one block, a call after content, a call with no arguments, nested and
-    /// non-ASCII values, and content alone, in chat mode; and, in thinking mode, the same turns
-    /// after the thought the model writes before `</think>` (the template renders no thought back
-    /// into the history, so the thought's bytes are this test's).
+    /// Turns the template renders for one call, three in one block, a call after content, no
+    /// arguments, nested and non-ASCII values, and content alone; in thinking mode the same after a
+    /// thought of this test's (the template renders no thought back into the history).
     const RENDERED_TURNS: &[RenderedTurn] = &[
         RenderedTurn {
             tail: CHAT,
@@ -305,11 +300,8 @@ mod tests {
         )));
     }
 
-    /// Prose between two calls of the block, where the template writes nothing: the chat
-    /// message's content and the stream's deltas are the model's words with the spaces between
-    /// them, whole, at every cut and one character at a time alike; both calls are read, and the
-    /// space after the first call's end and the one before the next call's opener are the
-    /// template's.
+    /// Prose between two calls (the template writes none) reaches the client whole at every cut;
+    /// both calls are read, and the spaces around the prose are the template's.
     #[test]
     fn prose_between_two_calls_reaches_the_client_as_the_model_wrote_it() {
         let output = concat!(
@@ -362,9 +354,9 @@ mod tests {
 
     #[test]
     fn content_and_a_thought_without_calls_keep_the_other_families_markers_as_text() {
-        // The two probes: the fenced `<tool_call>` block is no marker of this table, so it stays
-        // content; `</think>` is, so a thought that quotes it ends there (the engine's rule for a
-        // marker inside a channel, bellwether #16).
+        // The fenced `<tool_call>` block is no marker of this table, so it stays content;
+        // `</think>` is, so a thought that quotes it ends there (the engine's rule for a marker
+        // inside a channel).
         let fence =
             "The syntax is:\n\n```\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": \
                      {\"city\": \"Paris\"}}\n</tool_call>\n```\n\nThat is all.";
@@ -385,8 +377,8 @@ mod tests {
 
     #[test]
     fn a_block_inside_the_thought_ends_it_and_is_the_calls() {
-        // The template closes the thought before the block; a model that opens the block inside
-        // its thought still gets its call read, as the V4 table reads it.
+        // A model that opens the block inside its thought still gets its call read, as the V4 table
+        // reads it, though the template closes the thought before the block.
         let events = run(
             THINKING,
             &["Calling now<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>{\"city\": \"Paris\"}<｜tool▁call▁end｜><｜tool▁calls▁end｜>"],
@@ -447,8 +439,8 @@ mod tests {
         assert!(format.reasoning_open("<｜User｜>Hi<｜Assistant｜><think>"));
         assert!(!format.reasoning_open("<｜User｜>Hi<｜Assistant｜></think>"));
         // After a tool result the prompt ends in `<｜tool▁output▁end｜>` with no new opener: the
-        // replay walks the previous turn's calls block from its `<｜Assistant｜>` and leaves the
-        // output in content, where the template puts it.
+        // replay walks the previous turn's block from its `<｜Assistant｜>`; the output stays
+        // content, as in the template.
         let prompt = "<｜User｜>Weather in Paris?<｜Assistant｜></think><｜tool▁calls▁begin｜>\
                       <｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>{\"city\": \"Paris\"}\
                       <｜tool▁call▁end｜><｜tool▁calls▁end｜><｜end▁of▁sentence｜>\
@@ -477,14 +469,12 @@ mod tests {
         assert_eq!(format.turn_opener(), Some("<｜Assistant｜>"));
     }
 
-    /// The arguments of the named case and of the required case of a forced set a live cell ran
-    /// against the engine, as the model wrote them under the gateway's older constraint (the
-    /// thoughts are this test's: that cell ran in chat mode).
+    /// Arguments of the named and the required case of a forced set, as the model wrote them in a
+    /// live cell under the gateway's older constraint (chat mode, so the thoughts are this test's).
     const FORCED_NAMED_ARGUMENTS: &str = "{\"location\": \"London\", \"days\": 3, \"details\": [\"high_low_temperature\", \"humidity\", \"precipitation\"]}";
     const FORCED_NAMED_THOUGHT: &str = "The user wants a three-day forecast for London with the high and low temperature, the humidity and the precipitation. I call the function with those details.";
     const FORCED_REQUIRED_ARGUMENTS: &str = "{\"number\": 5, \"sort_by\": \"popularity\"}";
-    /// The required case's answer under the older path: the list of calls the older constraint
-    /// asks for.
+    /// The required case's answer under the older constraint: a list of calls.
     const FORCED_REQUIRED_LIST: &str = "[{\"name\": \"metropolitan_museum_get_top_artworks\", \"parameters\": {\"number\": 5, \"sort_by\": \"popularity\"}}]";
 
     /// The tools of the two forced cases, with the schemas their calls were recorded under.
@@ -530,8 +520,8 @@ mod tests {
             .map(|grammar| grammar.payload())
     }
 
-    /// One call as the tag writes it: the call's opener, the tool's name and the separator, the
-    /// arguments the tool's schema accepts, and the call's close.
+    /// One call as the tag writes it: opener, name, separator, arguments the tool's schema accepts,
+    /// close.
     fn written_call(tool: &Tool) -> Value {
         value!({"type": "sequence", "elements": [
             {"type": "const_string", "value": format!("<｜tool▁call▁begin｜>{}<｜tool▁sep｜>", tool.function.name)},
@@ -565,8 +555,8 @@ mod tests {
         }
     }
 
-    /// What the table says of `output` after the prompt's `tail`: the same whole, at every
-    /// two-way cut and character by character, every byte accounted for and none malformed.
+    /// What the table says of `output` after `tail`: the same whole, at every two-way cut and char
+    /// by char, every byte accounted for, none malformed.
     fn the_same_at_every_cut(tail: &str, output: &str) -> Said {
         let events = run(tail, &[output]);
         assert_eq!(bytes(&events), output);
@@ -594,12 +584,10 @@ mod tests {
 
     #[test]
     fn a_forced_call_is_the_block_holding_the_name_the_separator_and_the_tools_schema() {
-        // A named function on a prompt with the thought closed (chat mode), for an engine that
-        // starts the grammar after its reasoning parser has seen the thought's close: the block
-        // at once, entered from the turn's own state or right after `</think>`, holding the one
-        // call as the template writes it (the call's opener, the tool's name, `<｜tool▁sep｜>`,
-        // the arguments the tool's schema accepts, the call's close), closed by the block's close,
-        // and nothing after it.
+        // A named function with the thought closed (chat mode), for an engine that starts the
+        // grammar after its reasoning parser has seen the thought's close: the block at once,
+        // entered from the turn's own state or right after `</think>`, holding the one call as the
+        // template writes it, closed by the block's close, and nothing after it.
         let got = payload(
             &[forecast()],
             forced(false, true, GrammarStart::AfterReasoning),
@@ -818,9 +806,9 @@ mod tests {
         );
     }
 
-    /// An argument string may spell the table's markers: inside one of the object's strings the
-    /// call's end, the calls' end and the next call's opener are that string's text, whole and
-    /// cut inside the marker, and the call ends at its own end behind the object's close.
+    /// Markers spelled inside an argument string (the call's end, the calls' end, the next call's
+    /// opener) are that string's text, whole or cut; the call ends at its own end behind the
+    /// object's close.
     #[test]
     fn a_marker_inside_an_argument_string_is_that_strings_text() {
         for marker in [
