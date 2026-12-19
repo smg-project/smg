@@ -25,9 +25,10 @@ use std::{
 
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion, Throughput};
 use kv_index::{
+    churn::{Churn, ChurnConfig, FreeOrder, Rng},
     compute_content_hash, compute_request_content_hashes, request_prefix_hashes, ChainBlockMap,
-    ChainIndex, ContentHash, GroupKind, SequenceHash, ShardedChainIndex, StoredBlock, TokenTree,
-    Tree, WorkerGroups,
+    ChainIndex, ContentHash, GroupKind, ReferenceIndexer, SequenceHash, ShardedChainIndex,
+    StoredBlock, TokenTree, Tree, WorkerGroups,
 };
 
 const TENANTS: usize = 64;
@@ -589,12 +590,147 @@ fn bench_chain_index_lookup(c: &mut Criterion) {
     group.finish();
 }
 
+/// One lookup as the gateway makes it: every holder scored into a map, which is dropped here.
+/// Out of line, as the listed one is.
+#[inline(never)]
+fn lookup_matches(index: &ShardedChainIndex, request: &[ContentHash]) -> usize {
+    index.find_matches(request, false).scores.len()
+}
+
+/// The holders one lookup of `request` finds, once they equal the reference indexer's, which
+/// received the index's events.
+fn holders_checked(
+    index: &ShardedChainIndex,
+    reference: &ReferenceIndexer,
+    request: &[ContentHash],
+) -> usize {
+    let mut found: Vec<(u32, u32)> = index
+        .find_matches(request, false)
+        .scores
+        .into_iter()
+        .collect();
+    found.sort_unstable();
+    let expected: Vec<(u32, u32)> = reference.find_matches(request).into_iter().collect();
+    assert_eq!(found, expected, "the index answers the reference indexer");
+    found.len()
+}
+
+/// Requests of the churn generator that fill the fleet. Caches full to the last block take
+/// over two million; a count runs the fill under callgrind, a quarter of a minute for these
+/// on a free core, so it stops here.
+const FLEET_REQUESTS: usize = 25_000;
+/// Blocks the workers hold after the fill, of the 1,048,576 their caches take. The generator
+/// is seeded, so another figure is another fleet. A change to what `kv_index::churn` draws can
+/// move it, and so can an arena cap that refuses a store; none does in this fill. No test runs
+/// the fill: such a change passes the tests and is first seen here, by the set-up's assert.
+const FLEET_BLOCKS_HELD: usize = 372_534;
+/// Requests the fleet row looks up in turn. The harness doubles the batches of its warm-up,
+/// which a count reads, so one of as many iterations or more holds whole rounds of the list.
+/// A default run sizes its timed batches from the warm-up's time instead: each holds whole
+/// rounds and fewer than `FLEET_LIST` lookups more.
+const FLEET_LIST: usize = 64;
+/// The churn bench's seed.
+const FLEET_SEED: u64 = 20_261_006;
+
+/// A one-shard index of 1,024 worker slots after the churn generator ran `FLEET_REQUESTS`
+/// requests over 128 workers that keep 8,192 blocks each (the churn bench's chain pool, decode
+/// tails and seed), and `FLEET_LIST` requests drawn as the generator draws them: a prefix of a
+/// chain of its pool. The generator sends a chain to the worker that holds it, so each request
+/// has one holder. Checked here: the blocks held, and each listed lookup against the reference
+/// indexer, which received the same events.
+fn churned_fleet() -> (ShardedChainIndex, Vec<Vec<ContentHash>>) {
+    let index = ShardedChainIndex::new(1, 1024);
+    let mut reference = ReferenceIndexer::new();
+    let mut churn = Churn::new(
+        ChurnConfig {
+            workers: 128,
+            chains: 4000,
+            min_chain_len: 16,
+            max_chain_len: 256,
+            share: 0.7,
+            cache_blocks: 8192,
+            free_order: FreeOrder::TailFirst,
+            decode_blocks: 4,
+            decode_probability: 1.0,
+            restart_every: 0,
+            refill_requests: 0,
+            seed: FLEET_SEED,
+        },
+        &index,
+    );
+    for _ in 0..FLEET_REQUESTS {
+        churn.step(&index, Some(&mut reference));
+    }
+    assert_eq!(
+        index.current_size(),
+        FLEET_BLOCKS_HELD,
+        "blocks the fleet holds"
+    );
+    let chains = &churn.pool.chains;
+    let mut rng = Rng::new(FLEET_SEED + 1);
+    let requests: Vec<Vec<ContentHash>> = (0..FLEET_LIST)
+        .map(|_| {
+            let chain = &chains[rng.below(chains.len())];
+            chain.contents[..1 + rng.below(chain.contents.len())].to_vec()
+        })
+        .collect();
+    let holders: usize = requests
+        .iter()
+        .map(|request| holders_checked(&index, &reference, request))
+        .sum();
+    assert_eq!(holders, FLEET_LIST, "one holder a listed request");
+    (index, requests)
+}
+
+/// The lookup the gateway makes for a request whose model's index holds a block: `find_matches`
+/// on a one-shard index of 1,024 worker slots. Two shapes: the 88-block chain twenty workers
+/// hold whole of `chain_index_lookup`, and a fleet of 128 workers after churn, where one worker
+/// holds a request's head. The fleet is built on its row's first call, so a run that leaves the
+/// row out does not pay for it.
+fn bench_find_matches(c: &mut Criterion) {
+    let mut group = c.benchmark_group("find_matches");
+    group.throughput(Throughput::Elements(1));
+
+    let index = ShardedChainIndex::new(1, 1024);
+    let mut reference = ReferenceIndexer::new();
+    let blocks = chain_blocks(1, 88);
+    for w in 0..20 {
+        let worker = index.intern_worker(&tenant(w)).expect("worker id");
+        let mut map = ChainBlockMap::default();
+        index
+            .apply_stored(worker, &blocks, None, &mut map)
+            .expect("store");
+        reference
+            .apply_stored(worker, &blocks, None)
+            .expect("reference store");
+    }
+    let request: Vec<ContentHash> = blocks.iter().map(|block| block.content_hash).collect();
+    assert_eq!(index.current_size(), 20 * 88, "blocks the twenty hold");
+    assert_eq!(holders_checked(&index, &reference, &request), 20);
+    group.bench_function("88_blocks/20_holders", |b| {
+        b.iter(|| lookup_matches(&index, &request));
+    });
+
+    let mut fleet = None;
+    let mut next = 0usize;
+    group.bench_function("fleet_128_workers/1_holder", |b| {
+        let (index, requests) = &*fleet.get_or_insert_with(churned_fleet);
+        b.iter(|| {
+            let request = &requests[next % FLEET_LIST];
+            next += 1;
+            lookup_matches(index, request)
+        });
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_token_tree,
     bench_string_tree,
     bench_event_path,
     bench_chain_index_store,
-    bench_chain_index_lookup
+    bench_chain_index_lookup,
+    bench_find_matches
 );
 criterion_main!(benches);
