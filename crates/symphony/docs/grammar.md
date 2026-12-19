@@ -43,6 +43,10 @@ thought and its close where the engine applies the
 grammar from the first token, and a newline or nothing where the engine runs a reasoning parser and
 applies the grammar only after the model's own close; a prefix the thought's close ended would be
 owed a second time there, and the model would fill the gap with a fabricated observation and answer.
+Where the prompt opened no thought and the thinking switch alone holds it open, as the Qwen3
+hybrid and GLM 4.5 templates do, that first-token text starts with the thought's opener
+(`Format::grammar_opening_the_thought`, `Format::answer_grammar_opening_the_thought`). The reader
+starts outside the thought, and only the opener puts the text in it.
 Before a call the request owes (`tool_choice` `required`, a named function), the text cannot write
 the thought's close: the close follows the text, once or not at all, and the calls follow at once.
 Where the calls sit in a block with a way in that writes that close first, the way in gives it up
