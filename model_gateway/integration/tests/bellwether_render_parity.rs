@@ -77,6 +77,18 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
          as the engines' tool chat templates do (smg-project/smg#3946)",
     ),
     (
+        "deepseek-v3.1/render/native-empty-tool-calls-list-is-a-plain-turn",
+        "the checkpoint's template never reads the request's tools and the reference is \
+         its own render; the gateway writes the family's tools block into the system prompt \
+         as the engines' tool chat templates do (smg-project/smg#3946)",
+    ),
+    (
+        "deepseek-v3.1/render/native-null-tool-calls-is-a-plain-turn",
+        "the checkpoint's template never reads the request's tools and the reference is \
+         its own render; the gateway writes the family's tools block into the system prompt \
+         as the engines' tool chat templates do (smg-project/smg#3946)",
+    ),
+    (
         "deepseek-v3.1/render/swebench-*",
         "the checkpoint's template never reads the request's tools and the reference is \
          its own render; the gateway writes the family's tools block into the system prompt \
@@ -325,6 +337,41 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
          alone (crates/protocols/src/chat.rs), so the template renders the thought empty",
     ),
     (
+        "lfm2.5-2.6b-base/render/native-continue-final-message-cut-behind-the-calls",
+        "under `continue_final_message` the gateway ends the prompt at the final message's \
+         content and drops its tool calls, which the reference writes (smg-project/smg#13180)",
+    ),
+    (
+        "lfm2.5-2.6b-base/render/native-preserve-thinking-keeps-every-thought",
+        "under `preserve_thinking` the gateway drops a message's `thinking` on this base \
+         checkpoint, which the reference writes as a thought (smg-project/smg#13180)",
+    ),
+    (
+        "lfm2.5-2.6b-base/render/native-thinking-written-behind-the-last-user-turn-alone",
+        "under `preserve_thinking` the gateway drops a message's `thinking` on this base \
+         checkpoint, which the reference writes as a thought (smg-project/smg#13180)",
+    ),
+    (
+        "lfm2.5-230m-base/render/native-continue-final-message-cut-behind-the-calls",
+        "under `continue_final_message` the gateway ends the prompt at the final message's \
+         content and drops its tool calls, which the reference writes (smg-project/smg#13180)",
+    ),
+    (
+        "lfm2.5-230m-base/render/native-preserve-thinking-keeps-every-thought",
+        "under `preserve_thinking` the gateway drops a message's `thinking` on this base \
+         checkpoint, which the reference writes as a thought (smg-project/smg#13180)",
+    ),
+    (
+        "lfm2.5-230m-base/render/native-thinking-written-behind-the-last-user-turn-alone",
+        "under `preserve_thinking` the gateway drops a message's `thinking` on this base \
+         checkpoint, which the reference writes as a thought (smg-project/smg#13180)",
+    ),
+    (
+        "lfm2.5-230m/render/native-continue-final-message-cut-behind-the-calls",
+        "under `continue_final_message` the gateway ends the prompt at the final message's \
+         content and drops its tool calls, which the reference writes (smg-project/smg#13180)",
+    ),
+    (
         "llama-xlam-2-8b-fc-r/render/hermes-func-calling-*",
         "the gateway parses tool-call arguments into objects before rendering and this \
          template writes them as the API's string, so a call in the history renders \
@@ -335,6 +382,11 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
         "the gateway parses tool-call arguments into objects before rendering and this \
          template writes them as the API's string, so a call in the history renders \
          differently (smg-project/smg#2783)",
+    ),
+    (
+        "llama-xlam-2-8b-fc-r/render/native-empty-call-list-with-no-content",
+        "an assistant turn with an empty `tool_calls` list renders as `[]` in the gateway and \
+         as nothing in the reference (smg-project/smg#13180)",
     ),
     (
         "longcat-2.5/render/native-observation-of-named-results",
@@ -429,6 +481,11 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
         "the request continues a final user message; the gateway continues a final \
          assistant message alone (`continues_final_assistant`, crates/protocols/src/chat.rs), \
          so it renders the user turn closed, where the reference leaves it open",
+    ),
+    (
+        "xlam-2-1b-fc-r/render/native-empty-call-list-with-no-content",
+        "an assistant turn with an empty `tool_calls` list renders as `[]` in the gateway and \
+         as nothing in the reference (smg-project/smg#13180)",
     ),
 ];
 /// List tokenizer load failures with their cause and tracking reference. An unlisted failure
