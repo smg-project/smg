@@ -495,6 +495,7 @@ impl<'r, 'a> Made<'r, 'a> {
             return false;
         }
         let (engine, request) = (spec.engine(), self.request);
+        // Keep this binding lookup in step with `Self::sources`.
         let at = engine
             .binding_position(request.model, request.phase())
             .or_else(|| {
@@ -530,6 +531,7 @@ impl<'r, 'a> Made<'r, 'a> {
             return None;
         }
         let (engine, request) = (spec.engine(), self.request);
+        // Keep this binding lookup in step with `Self::states_pin_key`.
         match engine.binding_position(request.model, request.phase()) {
             Some(at) => spec.key_sources_at(at),
             None if engine.matches_requests() => self.sources_by_request(spec),
