@@ -460,9 +460,17 @@ fn shared_prefix_count(a: &str, b: &str) -> usize {
 #[inline(always)]
 fn shared_prefix_len(a: &str, b: &str) -> (usize, usize) {
     let a_bytes = a.as_bytes();
-    let b_bytes = b.as_bytes();
-    let common_byte_len = common_byte_prefix(a_bytes, b_bytes);
-    if a_bytes[..common_byte_len].is_ascii() {
+    let common_byte_len = common_byte_prefix(a_bytes, b.as_bytes());
+    counted_prefix(a, &a_bytes[..common_byte_len])
+}
+
+/// `shared`, the first bytes of `a` and the ones it shares with another
+/// string from the start, as (chars, bytes). Inlined like
+/// [`shared_prefix_len`], whose scan it is.
+#[inline(always)]
+fn counted_prefix(a: &str, shared: &[u8]) -> (usize, usize) {
+    let common_byte_len = shared.len();
+    if shared.is_ascii() {
         return (common_byte_len, common_byte_len);
     }
     // The byte position may sit inside a character: back it to that
@@ -471,6 +479,29 @@ fn shared_prefix_len(a: &str, b: &str) -> (usize, usize) {
     // position, so their character boundaries coincide there.
     let bytes = a.floor_char_boundary(common_byte_len);
     (a[..bytes].chars().count(), bytes)
+}
+
+/// The bytes of `input` that `text` shares from the start, where they are
+/// not all of `text`: `input` ends inside `text` or departs from it. `None`
+/// where `input` runs through the whole of `text`. The length is the count
+/// [`common_byte_prefix`] gives, by the same compare of one slice; the two
+/// lengths are compared first, so that each outcome has its own branch and
+/// no caller tells a whole match from a count afterwards. Inlined like
+/// [`shared_prefix_len`].
+#[inline(always)]
+fn partial_shared_prefix<'a>(input: &'a [u8], text: &[u8]) -> Option<&'a [u8]> {
+    match input.split_at_checked(text.len()) {
+        Some((head, _)) if head == text => None,
+        Some((head, _)) => Some(&head[..first_differing_byte(head, text)]),
+        None => {
+            let text_head = &text[..input.len()];
+            if input == text_head {
+                Some(input)
+            } else {
+                Some(&input[..first_differing_byte(input, text_head)])
+            }
+        }
+    }
 }
 
 /// The bytes `a` and `b` share from the start. The span of the shorter run is
@@ -1181,26 +1212,34 @@ impl Tree {
                 std::hint::spin_loop();
                 continue;
             }
-            let matched_node_text_count = matched_text_guard.char_count();
-            let (shared_count, shared_bytes) =
-                shared_prefix_len(remaining, matched_text_guard.as_str());
-            drop(matched_text_guard);
-
-            if shared_count == matched_node_text_count {
-                // Full match -> continue. Record for ancestor re-attach.
-                matched_chars += shared_count;
-                consumed_chars += shared_count;
-                remaining = &remaining[shared_bytes..];
-                path.push(matched_node);
-                keys.push(first_char);
-                current = Some(path.len() - 1);
-            } else {
-                // Partial match: match stops, resolving on this child node.
-                matched_chars += shared_count;
-                partial = Some(matched_node);
-                // `current` stays the parent — the splice re-probes it and
-                // splits the partial child exactly like `insert_text`.
-                break;
+            let matched_node_text = matched_text_guard.as_str().as_bytes();
+            match partial_shared_prefix(remaining.as_bytes(), matched_node_text) {
+                None => {
+                    // Full match -> continue. Record for ancestor re-attach.
+                    // The node's cached count is the shared count: the
+                    // bytes the compare just read are not read a second
+                    // time to count them.
+                    let matched_node_text_count = matched_text_guard.char_count();
+                    let matched_node_text_len = matched_node_text.len();
+                    drop(matched_text_guard);
+                    matched_chars += matched_node_text_count;
+                    consumed_chars += matched_node_text_count;
+                    remaining = &remaining[matched_node_text_len..];
+                    path.push(matched_node);
+                    keys.push(first_char);
+                    current = Some(path.len() - 1);
+                }
+                Some(shared) => {
+                    // Partial match: match stops, resolving on this child
+                    // node. Only a prefix that ends inside the text is
+                    // scanned, and in the input, which needs no lock.
+                    drop(matched_text_guard);
+                    matched_chars += counted_prefix(remaining, shared).0;
+                    partial = Some(matched_node);
+                    // `current` stays the parent — the splice re-probes it and
+                    // splits the partial child exactly like `insert_text`.
+                    break;
+                }
             }
         }
         let input_char_count = consumed_chars + remaining.chars().count();
