@@ -263,6 +263,7 @@ EXAMPLE = "".join(f"/// let x{i} = {i};\n" for i in range(21))
 SIX = [f"// b {i}\n" for i in range(6)]
 NEW_SIX = [f"// n {i}\n" for i in range(6)]
 TWELVE = [f"// t {i}\n" for i in range(12)]
+FOURTEEN = [f"// f {i}\n" for i in range(14)]
 STARRED = [f" * line {i}\n" for i in range(14)]
 REWORDED = [line.replace("Line", "Row") for line in DOC]
 THIRTEEN = block("///", 13).splitlines(keepends=True)
@@ -275,8 +276,9 @@ def joined(*parts: list[str] | str) -> str:
 
 
 # Each row: the files before, the files after, and the blocks reported as (path, line, length,
-# was). A block is compared with what it takes of the old blocks of its kind it keeps counted
-# lines of: an old block whole if it keeps most of that block, else the lines it keeps; else 0.
+# was), `was` being the length of the old block it continues, 0 for none. Of the new blocks that
+# keep counted lines of an old block, the one holding most of them by their words continues it;
+# any other may hold only the lines it keeps.
 BLOCK_RULE = {
     "left alone": ({"src/a.rs": joined(DOC, FN)}, {"src/a.rs": joined(DOC, FN, "fn b() {}\n")}, []),
     "shortened": ({"src/a.rs": joined(DOC, FN)}, {"src/a.rs": joined(DOC[:7], DOC[9:], FN)}, []),
@@ -293,17 +295,37 @@ BLOCK_RULE = {
     "split in two, each half made as long as the old block": (
         {"src/a.rs": joined(TWELVE, FN)},
         {"src/a.rs": joined(TWELVE[:6], NEW_SIX, "fn m() {}\n", TWELVE[6:], SIX, FN)},
-        [("src/a.rs", 14, 12, 6)],
+        [("src/a.rs", 14, 12, 0)],
     ),
     "split in two, the second half made longer": (
         {"src/a.rs": joined(TWELVE, FN)},
         {"src/a.rs": joined(TWELVE[:6], "fn m() {}\n", TWELVE[6:], "// more\n", FN)},
-        [("src/a.rs", 8, 7, 6)],
+        [("src/a.rs", 8, 7, 0)],
+    ),
+    "split in two, the second half's last line reworded": (
+        {"src/a.rs": joined(FOURTEEN, FN)},
+        {"src/a.rs": joined(FOURTEEN[:7], "fn m() {}\n", FOURTEEN[7:13], "// reworded\n", FN)},
+        [("src/a.rs", 9, 7, 0)],
     ),
     "new above an old block, its first line the old one's": (
         {"src/a.rs": joined(SIX, FN)},
         {"src/a.rs": joined(SIX[:1], NEW_SIX[1:], "fn new() {}\n", SIX, FN)},
-        [("src/a.rs", 1, 6, 1)],
+        [("src/a.rs", 1, 6, 0)],
+    ),
+    "a copy of its first lines put above it": (
+        {"src/a.rs": joined(SIX, FN)},
+        {"src/a.rs": joined(SIX[:4], "fn new() {}\n", SIX, FN)},
+        [],
+    ),
+    "a copy of its first lines put above it, its last line reworded": (
+        {"src/a.rs": joined(SIX, FN)},
+        {"src/a.rs": joined(SIX[:4], "fn new() {}\n", SIX[:5], "// reworded\n", FN)},
+        [],
+    ),
+    "a copy of its first lines put above it, made longer by a line": (
+        {"src/a.rs": joined(SIX, FN)},
+        {"src/a.rs": joined(SIX[:4], "fn new() {}\n", SIX, "// more\n", FN)},
+        [("src/a.rs", 6, 7, 6)],
     ),
     "new": ({}, {"src/b.rs": joined(SIX, FN)}, [("src/b.rs", 1, 6, 0)]),
     "rewritten whole and shortened": (
