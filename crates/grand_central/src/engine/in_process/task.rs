@@ -173,6 +173,7 @@ impl InProcess {
     ///   the affected stage or, for conversion, to all stages.
     /// - After a fill panic the task continues with the next list. An unfilled list falls
     ///   back to first use, including lists a panic prevented the program from supplying.
+    /// - A worker read that panics as a sweep or a list's join restores a registration counts once.
     #[must_use]
     pub fn upkeep_faults(&self) -> u64 {
         self.held.upkeep.load(Ordering::Relaxed)

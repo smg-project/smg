@@ -1268,6 +1268,42 @@ fn a_pool_between_two_lists_of_its_host_keeps_its_workers_owing() {
     );
 }
 
+/// A whole pass holds the panic of a read that restores a registration. It counts with the
+/// upkeep's faults where it is held: at a sweep, and at the first request of another list.
+#[test]
+fn a_restoring_read_that_panics_counts_an_upkeep_fault_where_it_is_held() {
+    use crate::engine::{
+        decision_engine::DecisionEngine, framework::admission::tests::interleaved::at_the_url,
+    };
+
+    let engine = hosted(&beside_a_load_limit_of_sends(1));
+    let (standing, replaced) = (pool(1), pool(1));
+    let first = PublishedList::new(Arc::clone(&standing));
+    drop(engine.place(&request(-100, 0, WorkerLists::Single(first.lent()))));
+    let second = PublishedList::new(Arc::clone(&replaced));
+    drop(engine.place(&request(-100, 0, WorkerLists::Single(second.lent()))));
+    // The key holds the dropped list's object: each whole pass restores the standing one.
+    drop((second, replaced));
+    at_the_url(|| panic!("the sweep's restoring read"));
+    engine.upkeep(Instant::now());
+    assert_eq!(engine.upkeep_faults(), 1, "the sweep counts the read");
+
+    // The joining list's own read passes, and the restoring read behind it panics.
+    let other: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker(&url(1), MODEL)]);
+    let third = PublishedList::new(Arc::clone(&other));
+    at_the_url(|| at_the_url(|| panic!("the join's restoring read")));
+    let placed = engine.place(&request(-100, 0, WorkerLists::Single(third.lent())));
+    assert!(placed.is_ok(), "the joining list's request is placed");
+    assert_eq!(engine.upkeep_faults(), 2, "the join counts the read");
+    assert_eq!(engine.faults(), 0, "no decision panicked");
+    engine.upkeep(Instant::now());
+    assert_eq!(
+        engine.upkeep_faults(),
+        2,
+        "a sweep that restores counts none"
+    );
+}
+
 /// These cases stay within the report age limit.
 fn beside_a_load_limit_of_reports() -> PolicySpec {
     let load_limits = json!({ "single": [{ "limit": 10, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });

@@ -27,6 +27,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{hash_map::Entry, BTreeSet},
     fmt, hint,
+    panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
             fence, AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
@@ -44,12 +45,12 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::Worker,
     load::state::{LoadCursor, LoadSnapshot},
-    runtime::{LoadObserverGuard, WorkerLoadObserver},
+    runtime::{LoadObserverGuard, WorkerLoadObserver, WorkerRuntime},
 };
 
 use super::{
     limits::{self, Limit, SLACK},
-    Engine, ADMISSIONS, PUTS_OUT,
+    release, Engine, ADMISSIONS, PUTS_OUT,
 };
 use crate::{
     document::spec::{RateLimitBy, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
@@ -1560,6 +1561,19 @@ fn object(worker: &Arc<dyn Worker>) -> *const () {
     Arc::as_ptr(worker).cast()
 }
 
+/// A worker's own read can panic, so a membership change reads before it changes anything.
+fn runtime_state_of(worker: &dyn Worker) -> Option<Arc<WorkerRuntime>> {
+    #[cfg(test)]
+    tests::run_the_runtime_state_step();
+    worker.runtime_state()
+}
+
+fn url_of(worker: &dyn Worker) -> &str {
+    #[cfg(test)]
+    tests::run_the_url_step();
+    worker.url()
+}
+
 #[derive(Debug)]
 struct Held {
     worker: Arc<dyn Worker>,
@@ -1806,24 +1820,54 @@ impl Held {
     }
 
     /// Keep pool memberships but discard the previous registration's report.
-    fn stand_as(&mut self, worker: &Arc<dyn Worker>, key: Key, wake: Option<&InFlightWake>) {
-        let old = std::mem::replace(self, Self::of(worker));
+    /// Returns `Some(runtime)` when resolved, or `None` when skipped.
+    fn stand_as(
+        &mut self,
+        worker: &Arc<dyn Worker>,
+        key: Key,
+        wake: Option<&InFlightWake>,
+        also_reads_in_flight: bool,
+    ) -> Option<Option<Arc<WorkerRuntime>>> {
+        let replacement = Self::of(worker);
+        let reads_if = also_reads_in_flight
+            || self
+                .of
+                .iter()
+                .any(|m| m.pool == 0 && m.load_limits.reads_in_flight());
+        let runtime = reads_if.then(|| runtime_state_of(&**worker));
+        let old = std::mem::replace(self, replacement);
         for member in old.of {
             member.since.gone();
-            self.join(&member.load_limits, member.pool, key, wake);
+            self.join(
+                &member.load_limits,
+                member.pool,
+                key,
+                wake,
+                runtime.as_ref(),
+            );
         }
+        runtime
     }
 
+    /// Join `(load_limits, pool)`; `resolved` skips `runtime_state` when `Some`.
     fn join(
         &mut self,
         load_limits: &Arc<LoadLimits>,
         pool: usize,
         (id, first): Key,
         wake: Option<&InFlightWake>,
+        resolved: Option<&Option<Arc<WorkerRuntime>>>,
     ) {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
         if !self.of.iter().any(stands) {
+            let reads_if = pool == 0 && load_limits.reads_in_flight();
+            let runtime = reads_if
+                .then(|| match resolved {
+                    Some(runtime) => runtime.clone(),
+                    None => runtime_state_of(&*self.worker),
+                })
+                .flatten();
             let load = Arc::new(WorkerLoad {
                 on: Tally::default(),
                 sent: Tally::default(),
@@ -1839,9 +1883,6 @@ impl Held {
                 rejudge: AtomicBool::new(false),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
-            load_limits.size_on(pool, (id, first), Some(&load));
-            let reads_if = pool == 0 && load_limits.reads_in_flight();
-            let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
             let unobservable = reads_if && runtime.is_none();
             let since = Arc::new(Since {
                 load_limits: Arc::clone(load_limits),
@@ -1859,6 +1900,7 @@ impl Held {
                 });
                 runtime.register_load_observer(obs)
             });
+            load_limits.size_on(pool, (id, first), Some(&since.load));
             if unobservable {
                 load_limits.unobservable_joined();
             }
@@ -1956,6 +1998,8 @@ struct Kept {
     last_cursor: LoadCursor,
     known: Vec<Known>,
     workers: FxHashMap<Key, Held>,
+    /// Holds each key of `workers` once, under the address that its registration gave. An
+    /// entry moves or leaves with its key's binding and is found by key, not by asking a worker.
     by_url: FxHashMap<Box<str>, FxHashSet<Key>>,
     expiries: BTreeSet<(u64, Key)>,
     share_changed: bool,
@@ -1995,32 +2039,29 @@ fn index_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key: K
     }
 }
 
-fn unindex_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key: Key) {
-    if let Some(keys) = by_url.get_mut(url) {
-        keys.remove(&key);
-        if keys.is_empty() {
-            by_url.remove(url);
-        }
-    }
-}
-
 fn rebind_held(
     held: &mut Held,
     worker: &Arc<dyn Worker>,
     key: Key,
     wake: Option<&InFlightWake>,
+    also_reads_in_flight: bool,
     by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>,
     expiries: &mut BTreeSet<(u64, Key)>,
-) {
+) -> Option<Option<Arc<WorkerRuntime>>> {
     let old_valid = held.valid_through;
-    let new_url = worker.url();
-    if held.worker.url() != new_url {
-        unindex_url(by_url, held.worker.url(), key);
+    let new_url = url_of(&**worker);
+    let stays = by_url.get(new_url).is_some_and(|keys| keys.contains(&key));
+    let runtime = held.stand_as(worker, key, wake, also_reads_in_flight);
+    if !stays {
+        by_url.retain(|_, keys| {
+            keys.remove(&key);
+            !keys.is_empty()
+        });
         index_url(by_url, new_url, key);
     }
-    held.stand_as(worker, key, wake);
     held.valid_through = 0;
     update_expiry(expiries, key, old_valid, 0);
+    runtime
 }
 
 enum Update<'a> {
@@ -2551,7 +2592,7 @@ impl Admitted {
         loads: Option<&LoadSnapshot>,
         clock: &DecisionClock,
         now: Instant,
-    ) -> bool {
+    ) -> (bool, u64) {
         let mut kept = self.kept.lock();
         let Kept {
             known,
@@ -2564,7 +2605,7 @@ impl Admitted {
             .iter_mut()
             .find(|known| Arc::ptr_eq(&known.load_limits, load_limits))
         else {
-            return false;
+            return (false, 0);
         };
         let ranks = workers
             .iter()
@@ -2575,24 +2616,29 @@ impl Admitted {
         let members: Vec<_> = listed.filter(|((place, _), _)| of_the_cut(place)).collect();
         let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
         let wake = self.in_flight_wake.get();
+        let needs_runtime = pool == 0 && load_limits.reads_in_flight();
         for ((_, key), worker) in members {
-            let held = match held.entry(key) {
+            match held.entry(key) {
                 Entry::Occupied(entry) => {
                     let held = entry.into_mut();
-                    if !held.holds(worker) {
-                        // The last list asked wins, even an older registration. While unready it
-                        // does not count. After its list drops, a whole pass can restore the current
-                        // object. A sweep reads no report, so a later snapshot must supply it.
-                        rebind_held(held, worker, key, wake, by_url, expiries);
-                    }
-                    held
+                    // The last list asked wins, even an older registration. While unready it
+                    // does not count. After its list drops, a whole pass can restore the current
+                    // object. A sweep reads no report, so a later snapshot must supply it.
+                    let runtime = (!held.holds(worker))
+                        .then(|| {
+                            rebind_held(held, worker, key, wake, needs_runtime, by_url, expiries)
+                        })
+                        .flatten();
+                    held.join(load_limits, pool, key, wake, runtime.as_ref());
                 }
                 Entry::Vacant(entry) => {
-                    index_url(by_url, worker.url(), key);
-                    entry.insert(Held::of(worker))
+                    let url = url_of(&**worker);
+                    let mut next = Held::of(worker);
+                    next.join(load_limits, pool, key, wake, None);
+                    index_url(by_url, url, key);
+                    entry.insert(next);
                 }
-            };
-            held.join(load_limits, pool, key, wake);
+            }
         }
         // From the new generation on, placements whose lists include these IDs owe sends.
         self.list(keys.iter().map(|(_, (id, _))| *id));
@@ -2646,14 +2692,16 @@ impl Admitted {
     /// Once a second, refresh health, report age and list membership. Sweep ended eviction
     /// entries after restating, even for lists nobody visits. Outside the restate lock,
     /// drop refilled rate counters and report once why a request passed uncounted.
-    pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) {
-        {
+    /// Answers how many restoring reads panicked, for upkeep to count.
+    pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> u64 {
+        let faults = {
             let mut kept = self.kept.lock();
-            let _ = self.restated(&mut kept, Update::Sweep, clock, now);
+            let (_, faults) = self.restated(&mut kept, Update::Sweep, clock, now);
             for known in &kept.known {
                 known.load_limits.sweep_put_out();
             }
-        }
+            faults
+        };
         let now_micros = clock.micros(now);
         for limited in &self.limited {
             for (place, limit) in limited.limits.iter().enumerate() {
@@ -2661,6 +2709,7 @@ impl Admitted {
                 limit.say(&limited.name, place);
             }
         }
+        faults
     }
 
     /// Set during validation when an automatic share gets the whole amount because the
@@ -2758,13 +2807,14 @@ impl Admitted {
     /// A whole pass settles membership first. Other passes apply updates and expiries.
     /// Returns whether any worker reopened for waiting tickets (including deferred
     /// guard-release rechecks drained during restate).
+    /// Also returns how many keys a whole pass could not restore because a worker read panicked.
     fn restated(
         &self,
         kept: &mut Kept,
         update: Update<'_>,
         clock: &DecisionClock,
         now: Instant,
-    ) -> bool {
+    ) -> (bool, u64) {
         let now_micros = clock.micros(now);
         let Kept {
             latest,
@@ -2783,6 +2833,7 @@ impl Admitted {
             Update::Refresh => (false, None, None, false),
             Update::Sweep => (true, None, None, true),
         };
+        let mut faults = 0;
         if whole {
             let mut standing = FxHashSet::default();
             for (at, known) in known.iter_mut().enumerate() {
@@ -2820,6 +2871,9 @@ impl Admitted {
                     at.is_some_and(|at| standing.contains(&(at, member.pool, *key)))
                 };
                 let leave = held.leaving(stands);
+                for member in leave {
+                    member.since.gone();
+                }
                 if !named.contains(&held.object()) {
                     // A surviving list may name another registration at this address.
                     let stands = alive.iter().find_map(|(list, keys)| {
@@ -2827,29 +2881,30 @@ impl Admitted {
                         list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
-                        rebind_held(
-                            held,
-                            stands,
-                            *key,
-                            self.in_flight_wake.get(),
-                            by_url,
-                            expiries,
-                        );
-                        if published.is_none() {
-                            *last_cursor = LoadCursor::default();
+                        let wake = self.in_flight_wake.get();
+                        let rebind =
+                            || rebind_held(held, stands, *key, wake, false, by_url, expiries);
+                        // A read that panics changed nothing: the pass goes on without this key.
+                        match catch_unwind(AssertUnwindSafe(rebind)) {
+                            Ok(_) if published.is_none() => *last_cursor = LoadCursor::default(),
+                            Ok(_) => {}
+                            Err(payload) => {
+                                release(payload);
+                                faults += 1;
+                            }
                         }
                     }
                 }
-                for member in leave {
-                    member.since.gone();
-                }
             }
+            let bound = workers.len();
             workers.retain(|_, held| held.in_a_pool());
-            if is_sweep {
-                by_url.retain(|url, keys| {
-                    keys.retain(|key| workers.get(key).is_some_and(|h| h.worker.url() == &**url));
+            if workers.len() != bound {
+                by_url.retain(|_, keys| {
+                    keys.retain(|key| workers.contains_key(key));
                     !keys.is_empty()
                 });
+            }
+            if is_sweep {
                 expiries
                     .retain(|&(at, key)| workers.get(&key).is_some_and(|h| h.valid_through == at));
             }
@@ -2958,7 +3013,7 @@ impl Admitted {
         }
         self.latched(known);
         self.valid_through.store(through, Release);
-        reopened | self.takes_owed()
+        (reopened | self.takes_owed(), faults)
     }
 
     fn restate_expired(
@@ -3677,4 +3732,4 @@ pub struct AdmissionLoadLimitUse<'a> {
 
 #[cfg(test)]
 #[path = "../../../tests/unit/engine/framework/admission/tests.rs"]
-mod tests;
+pub(crate) mod tests;
