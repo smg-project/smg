@@ -3,7 +3,7 @@ use std::{
     time::Duration,
 };
 
-use super::*;
+use super::{stage_plan::StagePlan, *};
 use crate::{
     document::spec::{self, PolicySpec, Recovery, RulePlaced},
     engine::{
@@ -49,6 +49,7 @@ mod sheds;
 #[path = "pair/side_traces.rs"]
 mod side_traces;
 mod stage_cost;
+mod stage_plan;
 
 impl Binding {
     /// What an engine's entry answers for the binding ([`Entry::takes`]),

@@ -409,11 +409,11 @@ No change took the lines out, and the gateway's integration is on main.
 *Needed for:* rule 6 (section 1), for the documents whose stages read load reports.
 
 A worker's load call can fail while the worker goes on serving.
-The worker crate's load monitor drops the worker's report at that poll.
+At that poll the worker's report is no longer live, and classic's reads skip it.
 Classic then scores the worker as one with no report: `least_load` starts it from the score of its best reporting peer.
 So a worker that had stated a full queue can be drawn again at the first failed call.
 
-The monitor keeps such a report beside its entries where the report states a running or waiting request.
+The worker's entry stays, and where its report states a running or waiting request, that report stays eligible for scoring.
 The kept report ends when the worker's load call answers again, when a load record of the worker arrives on its event stream, and when the worker leaves or is no longer ready.
 It ends no later than the first poll that finds its sample 30 seconds old: at the default poll of 10 seconds, about 40 seconds after the sample.
 One read gives it, `LoadSnapshot::report_or_kept`, and the engine's rows and signal cells take that read.
@@ -426,7 +426,7 @@ Classic scores it as a worker with no report.
 | Option | Cost |
 |---|---|
 | (a) The engine alone reads the kept report. | Classic's answers do not move. With the option on, a worker whose load call fails while it serves is charged its last report for up to about 40 seconds at the default poll, and can be under-used that long. In that window the engine differs from classic, by this decision. |
-| (b) Classic's reads take the kept report too. | The two agree. Classic's answers change for every policy that reads a report, and each of those reads pays a second look-up where a worker has no entry. |
+| (b) Classic's reads take the kept report too. | The two agree. Classic's answers change for every policy that reads a report. |
 | (c) No stage reads it. | The two agree, and classic's answers do not move. A worker that stated a full queue is scored from its peers at the first failed load call, and can be drawn again. |
 
 **Recommendation: (a).**
@@ -648,7 +648,7 @@ Where classic decides by events over more than 32 workers with its gate off, it 
 | Option | Cost |
 |---|---|
 | (a) The engine reads the drawn workers and the named ones. | Over more than 32 workers the engine's pick can differ from classic's, by this decision. A decision made from a draw scores at most 48 workers, however long the list. How far the two picks differ in load on a real fleet is not measured. |
-| (b) The engine reads every worker, as classic's tree decision does. | The two read the same workers. A decision then reads one record for each worker, 512 at 512 workers, and that cost is not measured. |
+| (b) The engine reads every worker, as classic's tree decision does. | The two read the same workers. A decision then reads one record for each worker, 512 at 512 workers; the full-pass cells of [`grand-central-perf`](../../grand_central_perf/README.md) measure that cost. |
 
 **Decided: (a).**
 The engine's draw stays.

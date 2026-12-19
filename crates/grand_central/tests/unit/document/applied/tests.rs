@@ -857,6 +857,73 @@ fn a_profile_whose_picker_says_another_word_of_its_turns_is_built_new() {
     assert!(same(&third, &next), "the same word again: kept");
 }
 
+/// The engine caches `Filter::soft` in `StagePlan` at build time. A profile whose filter
+/// changes softness across a reload must be built anew rather than reused.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_profile_whose_filter_changes_softness_is_built_new() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    use crate::engine::{PoolFacts, Role, Scratch, WorkerId};
+
+    #[derive(Debug)]
+    struct FlipSoft(bool);
+    impl Filter for FlipSoft {
+        fn name(&self) -> &'static str {
+            "flip-soft"
+        }
+
+        fn soft(&self) -> bool {
+            self.0
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            false
+        }
+    }
+
+    let soft = Arc::new(AtomicBool::new(false));
+    let read = Arc::clone(&soft);
+    let mut own = StageRegistry::builtin();
+    own.filter("flip-soft", move || Box::new(FlipSoft(read.load(Relaxed))))
+        .expect("a free name");
+    let document = doc(
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"filter":["flip-soft"],"pick":"best"}},"bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
+    );
+    let validated = || AppliedSpec::validate_in(&document, &own, &[]).expect("a valid document");
+    let same = |next: &AppliedSpec, standing: &AppliedSpec| {
+        let (new, old) = (next.engine(), standing.engine());
+        Arc::ptr_eq(&new.profiles()[0], &old.profiles()[0])
+    };
+    let standing = validated();
+    let mut again = validated();
+    again.keep_from(&standing);
+    assert!(same(&again, &standing), "same softness: kept");
+    soft.store(true, Relaxed);
+    let mut next = validated();
+    next.keep_from(&standing);
+    assert!(!same(&next, &standing), "changed softness: built anew");
+    let facts = RequestFacts {
+        model: "m",
+        ..RequestFacts::default()
+    };
+    let pool = [Candidate::ready(0, WorkerId(1), Role::Single)];
+    let decision = next.engine().decide(
+        &facts,
+        &PoolFacts::default(),
+        &pool,
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    assert!(
+        decision.pick().is_some(),
+        "reloaded soft filter steps aside"
+    );
+    let mut third = validated();
+    third.keep_from(&next);
+    assert!(same(&third, &next), "same softness again: kept");
+}
+
 /// A reused scorer must agree on `reads_request` with the engine's build-time fast path check.
 #[cfg(feature = "in-process")]
 #[test]
