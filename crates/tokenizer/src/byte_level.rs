@@ -59,8 +59,8 @@ static CHAR_BYTES: LazyLock<[Option<u8>; ALPHABET_END]> = LazyLock::new(|| {
 /// range compare, `entry.flag().wrapping_sub(TEXT) < fast_limit` (`fast_limit` is `0` while bytes
 /// are withheld, `1` when skipping special tokens, `2` when keeping them), and so the inline
 /// `flag >= SPECIAL_TEXT` skip/absent check treats packed and overflow specials alike.
-/// Entries longer than 24 bits or stored past `u32::MAX` take an `OVERFLOW_*` flag with their
-/// `(start, end)` span in [`ByteLevelTable::overflow`], and route through `step_withheld`.
+/// Entries over [`MAX_ENTRY_LEN`] bytes or ending past `u32::MAX` take an `OVERFLOW_*` flag with
+/// their `(start, end)` span in [`ByteLevelTable::overflow`], and route through `step_withheld`.
 const OVERFLOW_BYTES: u8 = 0;
 const OVERFLOW_TEXT: u8 = 1;
 const BYTES: u8 = 2;
@@ -203,8 +203,8 @@ pub(crate) struct ByteLevelTable {
     entries: Vec<Entry>,
     text: String,
     bytes: Vec<u8>,
-    /// Full `(start, end)` spans for entries longer than 24 bits or ending past `u32::MAX`; empty
-    /// (0 bytes allocated) for ordinary vocabularies.
+    /// Full `(start, end)` spans for entries over [`MAX_ENTRY_LEN`] bytes or ending past
+    /// `u32::MAX`; empty (0 bytes allocated) for ordinary vocabularies.
     overflow: Box<[(usize, usize)]>,
     /// Partition offset inside `bytes`: every packed non-special `BYTES` span with `start <
     /// incomplete_end` is a valid UTF-8 prefix shorter than [`REREAD_PREFIX`] followed by an
@@ -881,8 +881,9 @@ pub(crate) enum UnknownId {
     Reject,
 }
 
-/// Largest token position recorded in [`Withheld`]'s seven-byte `seed_fed` (`2^56 - 1`), past
-/// every 64-bit hardware user address space, so no in-memory `Sequence` seed can reach it.
+/// Largest token position recorded in [`Withheld`]'s seven-byte `seed_fed` (`2^56 - 1`: 256 PiB
+/// of `u32` ids), past every 64-bit hardware user address space, so no in-memory `Sequence` seed
+/// can reach it.
 const MAX_SEED_FED: u64 = (1u64 << 56) - 1;
 
 /// Shortest valid UTF-8 prefix that the first withheld token marks checked. A shorter prefix
@@ -3493,7 +3494,8 @@ pub(crate) mod tests {
     }
 
     /// `seed` on a HuggingFace byte-level vocabulary: an immediate `finish_into` releases nothing
-    /// and leaves the decoder clean; a slow `step` clears that guard; `main`'s `" é"` stays.
+    /// and leaves the decoder clean; a slow step clears that guard. `main`'s `" é"` after
+    /// `seed([space+0xC3])` then `step(0xA9)` stays, kept as `main`'s behavior, not endorsed.
     #[test]
     fn seeded_byte_level_incremental_suppresses_immediate_finish_and_keeps_mains_continuation() {
         use crate::{huggingface::HuggingFaceTokenizer, sequence::Sequence, traits::Tokenizer};
@@ -4272,7 +4274,8 @@ pub(crate) mod tests {
     }
 
     /// A packed non-special `BYTES` entry is below `incomplete_end` iff `from_utf8` reports an
-    /// incomplete trailing character after a valid prefix under [`REREAD_PREFIX`]; it validates 0.
+    /// incomplete trailing character after a valid prefix under [`REREAD_PREFIX`]; stepped or
+    /// seeded as the first token, such an entry validates 0 bytes.
     #[test]
     fn incomplete_partition_matches_from_utf8_and_skips_first_token_validation() {
         let mut p31 = vec![b'a'; REREAD_PREFIX - 1];
@@ -4502,9 +4505,9 @@ pub(crate) mod tests {
         assert_eq!(validated_bytes() - before, 0);
         dec.reset();
 
-        // Invalid continuation runs (lead, cont, alt) of 1, 2, 8, 40, 400: each 1-byte invalid
-        // token validates 1 byte and completing "a" one `from_utf8_lossy` pass over `n + 1` bytes:
-        // `2 * (n + 1)`.
+        // 2. Invalid continuation runs (lead, cont, alt) of 1, 2, 8, 40, 400: each 1-byte invalid
+        // token validates 1 byte, and completing "a" validates 1 byte plus one `from_utf8_lossy`
+        // pass over `n + 1` bytes: `2 * (n + 1)`.
         for kind in 0..3 {
             for &n in &[1usize, 2, 8, 40, 400] {
                 dec.reset();
@@ -4649,6 +4652,7 @@ pub(crate) mod tests {
             assert!(!table.is_incomplete(table.entries[inv_id as usize]));
         }
 
+        // 1. All six 2-token split topologies + valid suffix + zero extra validation.
         let split2: &[(&[u32], &str, u64)] = &[
             (&[c3, ba9], "\u{00E9}", 0),         // [1, 1]
             (&[p_c3, ba9], "p\u{00E9}", 0),      // prefix + [1, 1]
