@@ -1,39 +1,28 @@
 //! Kimi-K3 XTML chat-template renderer.
 //!
-//! Ported from the upstream Python reference `encoding_k3.py::build_chat_segments`
-//! (entry point). Unlike the Kimi-K2.5 encoder, Kimi-K3 ships **no Jinja chat
-//! template**: its prompt is rendered entirely in Python into XTML using the
-//! `<|open|>` / `<|close|>` / `<|sep|>` / `<|end_of_msg|>` control tokens. This
-//! module reproduces that rendering so SMG's gRPC path can build the prompt
-//! itself, dispatched via `Renderer::KimiK3Xtml`.
+//! Ported from the upstream Python reference `encoding_k3.py::build_chat_segments`. Unlike
+//! Kimi-K2.5, Kimi-K3 ships **no Jinja chat template**: Python renders its prompt into XTML with
+//! the `<|open|>` / `<|close|>` / `<|sep|>` / `<|end_of_msg|>` control tokens. This module does
+//! the same so SMG's gRPC path can build the prompt itself, via `Renderer::KimiK3Xtml`.
 //!
 //! # Segments
 //!
-//! The reference emits `EncodeSegment { text, allow_special }` and the
-//! tokenizer (`tokenization_kimi.py::_encode_chat_segments`) encodes each
-//! segment on its own: the structural markers `<|open|>`, `<|close|>`,
-//! `<|sep|>`, `<|end_of_msg|>` and media anchors with special tokens allowed,
-//! everything else — tag names, attribute pieces, message text of every role,
-//! reasoning, tool arguments, internal system messages — as ordinary BPE. A
-//! marker string inside message text therefore never becomes a control id,
-//! and attribute pieces (`" role"`, `="`, value, `"`) are separate BPE units.
-//! `render_kimi_k3_xtml_prompt` reproduces that segmentation piece by piece
-//! for the tiktoken backend, which encodes it and hands the caller a deferred
-//! encode; [`apply_kimi_k3_xtml_with_effort_default`] is that prompt joined
-//! flat (without the prefill), and [`apply_kimi_k3_xtml`] the bare
-//! `build_chat_segments` rendering with no served effort default. The segment
-//! type stays private to this crate.
+//! The reference emits `EncodeSegment { text, allow_special }`, and the tokenizer
+//! (`tokenization_kimi.py::_encode_chat_segments`) encodes each segment on its own. Structural
+//! markers and media anchors allow special tokens; everything else (tag names, attribute pieces,
+//! message text of every role, reasoning, tool arguments, internal system messages) is ordinary
+//! BPE. So a marker string inside message text never becomes a control id, and attribute pieces
+//! (`" role"`, `="`, value, `"`) are separate BPE units. `render_kimi_k3_xtml_prompt` reproduces
+//! this for the tiktoken backend, which encodes it and hands the caller a deferred encode.
+//! [`apply_kimi_k3_xtml_with_effort_default`] is that prompt joined flat (without the prefill);
+//! [`apply_kimi_k3_xtml`] is the bare `build_chat_segments` rendering, no served effort default.
 //!
 //! # Image prompts are not built here
 //!
-//! The reference splices a per-image `<|media_begin|>image {w}x{h}…` block in
-//! afterwards (`kimi_k3_processor.py::update_raw_text`). This renderer runs
-//! before any media is fetched, so those dimensions do not exist yet: the
-//! gateway passes content parts through (OpenAI format), each image part
-//! becomes one `<|media_pad|>` control anchor at its authored position, and
-//! prompt expansion replaces it — see `llm_multimodal::registry::kimi_k3`. A
-//! literal anchor spelled inside message text stays text, as the checkpoint's
-//! own encoder keeps it.
+//! The reference splices a per-image `<|media_begin|>image {w}x{h}…` block in afterwards
+//! (`kimi_k3_processor.py::update_raw_text`). This renderer runs before any media is fetched, so
+//! those dimensions do not exist yet: each image part becomes one `<|media_pad|>` anchor at its
+//! authored position and prompt expansion replaces it (`llm_multimodal::registry::kimi_k3`).
 
 use std::{cell::Cell, collections::HashMap};
 
@@ -54,48 +43,42 @@ use crate::{
 
 /// What this renderer answers around a render (see [`RendererProfile`]).
 pub(crate) const PROFILE: RendererProfile = RendererProfile {
-    // Content parts are rendered positionally, so the gateway passes them
-    // through in the request's order (a parts-format renderer: the
-    // multimodal spec's `MediaPartOrder` is not consulted).
+    // Parts are rendered positionally, so the gateway passes them through in request order
+    // (`MediaPartOrder` of the multimodal spec is not consulted).
     content_format: Some(ChatTemplateContentFormat::OpenAI),
-    // No Jinja template; the native renderer defaults thinking ON (the
-    // reference's `build_chat_segments(thinking=True)`).
+    // No Jinja template; the native renderer defaults thinking ON, as the reference's
+    // `build_chat_segments(thinking=True)` does.
     thinking_toggle: ThinkingToggle::DefaultOn,
     thinking_key_name: Some(ThinkingKeyName::Thinking),
-    // The levels the encoder renders as a `thinking-effort` directive;
-    // `"none"` switches thinking off (the engine's own server maps the kwarg
-    // the same way before rendering), so the reasoning parser is armed from
-    // the kwarg like the prompt is.
+    // The levels the encoder renders as a `thinking-effort` directive; `"none"` switches thinking
+    // off (the engine's own server maps the kwarg the same way before rendering).
     native_effort_values: &["low", "high", "max"],
     native_effort_off_values: &[],
-    // The generation-prompt tail opens `<think>` when thinking is on (the
-    // default), so completions start mid-reasoning.
+    // The generation-prompt tail opens `<think>` when thinking is on (the default), so
+    // completions start mid-reasoning.
     think_in_prefill: true,
-    // The encoder parses `arguments` itself; the gateway forwards them as
-    // written. The engine's own server rewrites `enable_thinking` into the
-    // encoder's `thinking` before rendering, so the renderer and the parser
-    // read the alias. `build_chat_segments` declares every tool it is given
-    // and renders the `tool_choice` kwarg of `none` as an internal system
-    // message that forbids the call, as the served entry point does with the
-    // tools and the choice it is given.
+    // The encoder parses `arguments` itself, so the gateway forwards them as written. The engine's
+    // server rewrites `enable_thinking` into `thinking`, so renderer and parser read the alias.
     capabilities: RendererCapabilities {
         raw_tool_call_arguments: true,
         enable_thinking_alias: true,
+        // `build_chat_segments` declares every tool it is given and renders the `tool_choice`
+        // kwarg `none` as an internal system message forbidding the call, as the served entry
+        // point does with the tools and the choice it is given.
         ..RendererProfile::NO_CAPABILITIES
     },
-    // The encoder resolves the mode by its own rule; the parser is armed
-    // from the same answer the prompt was rendered with.
+    // The encoder resolves the mode by its own rule; the parser is armed from the same answer
+    // the prompt was rendered with.
     thinking_mode: Some(resolve_thinking),
 };
 
-/// Kimi-K3.1's profile: the K3 one with `medium` among the native efforts.
 pub(crate) const K31_PROFILE: RendererProfile = RendererProfile {
     native_effort_values: &["low", "medium", "high", "max"],
     ..PROFILE
 };
 
-/// The checkpoint whose `encoding_k3.py` the renderer follows. Kimi-K3.1's
-/// encoder is Kimi-K3's with `medium` among the `thinking_effort` values.
+/// The checkpoint whose `encoding_k3.py` the renderer follows. Kimi-K3.1's encoder is Kimi-K3's
+/// with `medium` among the `thinking_effort` values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KimiXtml {
     K3,
@@ -131,27 +114,18 @@ pub(crate) struct RenderedXtml {
     pub(crate) pending: std::ops::Range<usize>,
 }
 
-/// The effort the reference applies when a request names none.
-///
-/// `build_chat_segments` injects no directive; the served entry point above it
-/// (`tokenization_kimi.apply_chat_template`, which the serving engine calls) first runs
-/// `kwargs.setdefault("thinking_effort", "max")`.
+/// The effort the served entry point (`tokenization_kimi.apply_chat_template`) applies via
+/// `kwargs.setdefault("thinking_effort", "max")`; `build_chat_segments` itself injects none.
 pub const DEFAULT_THINKING_EFFORT: &str = "max";
 
-/// Render a Kimi-K3 chat prompt to an XTML `String`, exactly as the Python
-/// `build_chat_segments` does — emitting no `thinking-effort` directive when
-/// the request names none. Callers standing in for the served entry point want
-/// [`apply_kimi_k3_xtml_with_effort_default`].
+/// Render a Kimi-K3 chat prompt to an XTML `String`, as the Python `build_chat_segments` does:
+/// no `thinking-effort` directive when the request names none. Callers standing in for the
+/// served entry point want [`apply_kimi_k3_xtml_with_effort_default`].
 ///
-/// `params.tools` (when non-empty) produces the leading `tool-declare` system
-/// message. `params.add_generation_prompt` appends the assistant generation
-/// prompt tail. Thinking mode is resolved from `template_kwargs["thinking"]`,
-/// then the engine's `enable_thinking` alias and a `reasoning_effort` of `"none"` in
-/// the kwargs (the rewrites the engine's own server applies before rendering),
-/// then `params.thinking`, defaulting to `true` to match the Python
-/// `build_chat_segments(thinking=True)` default; it selects `think` vs
-/// `response` for both the generation-prompt tail and (per-turn) any prior
-/// assistant reasoning.
+/// `params.tools` (when non-empty) produces the leading `tool-declare` system message.
+/// `params.add_generation_prompt` appends the assistant generation prompt tail. Thinking mode
+/// comes from [`resolve_thinking`]; it selects `think` vs `response` for both the
+/// generation-prompt tail and (per-turn) any prior assistant reasoning.
 pub fn apply_kimi_k3_xtml(messages: &[Value], params: &ChatTemplateParams) -> Result<String> {
     Ok(join_segments(
         &render_xtml(KimiXtml::K3, messages, params, None)?.segments,
@@ -171,15 +145,11 @@ pub fn apply_kimi_k3_xtml_with_effort_default(
     ))
 }
 
-/// The served prompt as segments: [`apply_kimi_k3_xtml_with_effort_default`]
-/// plus the caller's `continue_final_message` prefill, appended as one control
-/// piece so marker strings in the prefill keep their control ids. That is
-/// what the flat encode of `rendered + prefill` produced before segments
-/// existed and what the serving engine's prefix append does: the rendering always ends in
-/// a control piece (`<|sep|>` after the generation prompt), so no BPE merge
-/// crosses the seam and the prefill's ids equal the flat encode of the same
-/// prefill byte for byte. A prefill of ordinary text encodes the same either
-/// way.
+/// The served prompt as segments: [`apply_kimi_k3_xtml_with_effort_default`] plus the caller's
+/// `continue_final_message` prefill, appended as one control piece so marker strings in it keep
+/// their control ids, as the serving engine's prefix append does. The rendering always ends in a
+/// control piece (`<|sep|>` after the generation prompt), so no BPE merge crosses the seam and
+/// the prefill's ids equal its flat encode; ordinary text encodes the same either way.
 pub(crate) fn render_kimi_k3_xtml_prompt(
     model: KimiXtml,
     messages: &[Value],
@@ -193,16 +163,13 @@ pub(crate) fn render_kimi_k3_xtml_prompt(
     Ok(out)
 }
 
-/// The thinking mode the renderer renders, resolved as the engine's own
-/// server resolves it before calling the checkpoint's `apply_chat_template`
-/// (the engine's K3 renderer rewrites the kwargs first): an explicit `thinking`
-/// kwarg wins, then the engine's `enable_thinking` alias, then a `reasoning_effort`
-/// of `"none"` in the kwargs, then the request-level toggle the gateway
-/// derived; absent all of them, the encoder's `build_chat_segments(thinking=True)`
-/// default. Any other effort word leaves the mode alone (it only picks the
-/// `thinking-effort` directive). The gateway arms its reasoning parser from
-/// this answer too (`Tokenizer::native_thinking_mode`), so the prompt and the
-/// parser never disagree.
+/// The thinking mode, resolved as the engine's own server does before calling the checkpoint's
+/// `apply_chat_template` (its K3 renderer rewrites the kwargs first): an explicit `thinking`
+/// kwarg wins, then the engine's `enable_thinking` alias, then a `reasoning_effort` of `"none"`
+/// in the kwargs, then the request-level toggle the gateway derived; absent all of them, the
+/// encoder's `build_chat_segments(thinking=True)` default. Any other effort word leaves the mode
+/// alone (it only picks the `thinking-effort` directive). The gateway arms its reasoning parser
+/// from this answer too (`Tokenizer::native_thinking_mode`), so prompt and parser never disagree.
 pub fn resolve_thinking(
     template_kwargs: Option<&HashMap<String, Value>>,
     thinking: Option<bool>,
@@ -225,9 +192,8 @@ pub fn resolve_thinking(
         .unwrap_or(true)
 }
 
-/// The role rewrite [`render_xtml`] runs before it writes the prompt, for
-/// the order the prompt holds the request messages in (see
-/// [`crate::chat_template::rendered_message_order`]).
+/// The role rewrite [`render_xtml`] runs before it writes the prompt, for the order the prompt
+/// holds the request messages in (see [`crate::chat_template::rendered_message_order`]).
 pub(crate) const SYSTEM_REWRITES: SystemRewrites = SystemRewrites {
     root: false,
     developer: true,
@@ -239,19 +205,17 @@ fn render_xtml(
     params: &ChatTemplateParams,
     default_effort: Option<&str>,
 ) -> Result<RenderedXtml> {
-    // The engine's renderer rewrites a `developer` message as a `system` one
-    // (and merges the system messages when one is not first) before the
-    // vendor encoding sees the conversation, whose loop has no branch for the
-    // role and would skip it; the same rule here.
+    // The engine's renderer rewrites a `developer` message as a `system` one (and merges the
+    // system messages when one is not first) before the vendor encoding sees the conversation;
+    // its loop has no branch for the role and would skip it. The same rule here.
     let developer = developer_messages_as_system(messages);
     let messages = developer.as_deref().unwrap_or(messages);
-    // Re-sort tool results by tool_call_id, then normalize each message
-    // (coerce tool-call arguments) — both side-effect free, mirroring the
-    // Python entry point. Tool schemas are written with sorted keys.
+    // Re-sort tool results by tool_call_id, then normalize each message (coerce tool-call
+    // arguments); both are side-effect free, as in the Python entry point.
     let reordered = normalize_xtml_tool_result_messages(messages);
     let normalized: Vec<Value> = reordered.iter().map(normalize_message).collect();
 
-    // Top-level tools declaration, written with sorted keys by `push_tool_declare`.
+    // Top-level tools declaration; `push_tool_declare` writes tool schemas with sorted keys.
     let tools: Option<&[Value]> = params.tools.filter(|t| !t.is_empty());
 
     let thinking = resolve_thinking(params.template_kwargs, params.thinking);
@@ -262,9 +226,8 @@ fn render_xtml(
         push_tool_declare(&mut out, tools, false)?;
     }
 
-    // Effort directive (`thinking-effort` internal system message). Only emitted
-    // while thinking is on, mirroring the Python reference (both the validation
-    // and the emit are gated on `thinking`).
+    // `thinking-effort` internal system message, only while thinking is on: the Python reference
+    // gates both the validation and the emit on `thinking`.
     if thinking {
         push_effort_directive(
             &mut out,
@@ -274,8 +237,8 @@ fn render_xtml(
         )?;
     }
 
-    // Tracks the most recent assistant `tool_calls` so tool messages can resolve
-    // a missing name by position, mirroring the Python module-local state.
+    // The most recent assistant `tool_calls`, so tool messages can resolve a missing name by
+    // position (the Python module-local state).
     let mut cursor = ToolCallCursor::default();
 
     for message in &normalized {
@@ -292,15 +255,13 @@ fn render_xtml(
                 cursor.start_turn(obj);
                 push_assistant_message(&mut out, obj, thinking)?;
             }
-            // Unknown roles produce no output, matching the Python loop's lack
-            // of a matching branch.
+            // Unknown roles produce no output, as the Python loop has no matching branch.
             _ => {}
         }
     }
 
-    // Post-loop `tool_choice` / `response_format` internal system messages,
-    // emitted after the conversation and before the generation-prompt tail to
-    // mirror `build_chat_segments`.
+    // Post-loop `tool_choice` / `response_format` internal system messages, after the
+    // conversation and before the generation-prompt tail, as in `build_chat_segments`.
     push_tool_choice(&mut out, params.template_kwargs);
 
     if let Some(response_format) = params
@@ -322,21 +283,17 @@ fn render_xtml(
     })
 }
 
-/// The `thinking-effort` directive of a request, when it names an effort or
-/// the entry point has a default (the caller emits it only while thinking is
-/// on).
-///
-/// Precedence:
-///   1. An explicit `thinking_effort` (via `chat_template_kwargs`) wins and is
-///      validated strictly — a provided-but-unsupported value is a hard error,
-///      matching the reference `assert thinking_effort in _VALID_THINKING_EFFORTS`.
-///   2. Otherwise the OpenAI-standard top-level `reasoning_effort` level is
-///      used, but only when it names one of the checkpoint's `efforts`.
-///      `minimal`/`none` already switch thinking off upstream and K3 has no
-///      `medium`, so such values emit no directive rather than erroring on an
+/// The `thinking-effort` directive of a request (the caller emits it only while thinking is on),
+/// by precedence:
+///   1. An explicit `thinking_effort` (via `chat_template_kwargs`) wins and is validated
+///      strictly: a provided-but-unsupported value is a hard error, as in the reference
+///      `assert thinking_effort in _VALID_THINKING_EFFORTS`.
+///   2. Otherwise the OpenAI-standard top-level `reasoning_effort`, but only when it names one
+///      of the checkpoint's `efforts`. `minimal`/`none` already switch thinking off upstream and
+///      K3 has no `medium`, so such values emit no directive rather than erroring on an
 ///      otherwise-valid OpenAI field.
-///   3. Absent both, `default_effort` — `None` for the bare port, `Some("max")`
-///      for the served entry point. See [`DEFAULT_THINKING_EFFORT`].
+///   3. Otherwise `default_effort`: `None` for the bare port, `Some("max")` for the served entry
+///      point (see [`DEFAULT_THINKING_EFFORT`]).
 ///
 /// `preserve_thinking` is not read by the reference renderer and is ignored.
 fn push_effort_directive(
@@ -371,8 +328,6 @@ fn push_effort_directive(
     Ok(())
 }
 
-/// A `message` tag's attributes: the role and, when the message carries a
-/// non-empty `name`, the name.
 fn message_attrs(role: &str, obj: &Map<String, Value>) -> Vec<(&'static str, String)> {
     let mut attrs = vec![("role", role.to_string())];
     if let Some(name) = nonempty_name(obj) {
@@ -381,8 +336,6 @@ fn message_attrs(role: &str, obj: &Map<String, Value>) -> Vec<(&'static str, Str
     attrs
 }
 
-/// A whole `message` element: the open tag with `attrs`, the content, the
-/// close tag and the end-of-message marker.
 fn push_message(out: &mut Vec<PromptSegment>, attrs: &[(&str, String)], content: Option<&Value>) {
     push_open_tag(out, "message", attrs);
     push_content(out, content);
@@ -390,13 +343,10 @@ fn push_message(out: &mut Vec<PromptSegment>, attrs: &[(&str, String)], content:
     push_end_of_msg(out);
 }
 
-/// A user message: a `message` element with its role and name.
 fn push_user_message(out: &mut Vec<PromptSegment>, obj: &Map<String, Value>) {
     push_message(out, &message_attrs("user", obj), obj.get("content"));
 }
 
-/// A system message: a dynamic tool declaration when it carries tools, a
-/// `message` element with its role and name otherwise.
 fn push_system_message(out: &mut Vec<PromptSegment>, obj: &Map<String, Value>) -> Result<()> {
     if let Some(tools) = obj
         .get("tools")
@@ -420,8 +370,6 @@ struct ToolCallCursor<'a> {
 }
 
 impl<'a> ToolCallCursor<'a> {
-    /// An assistant turn: its tool calls are the current ones, the result
-    /// count starts over.
     fn start_turn(&mut self, assistant: &'a Map<String, Value>) {
         self.current_tool_calls = assistant.get("tool_calls").and_then(Value::as_array);
         self.tool_index = 0;
@@ -433,8 +381,6 @@ impl<'a> ToolCallCursor<'a> {
         self.tool_index
     }
 
-    /// The name of the call the result at `index` answers, by position, when
-    /// the current turn made that many calls and the call names a function.
     fn name_by_position(&self, index: usize) -> Option<String> {
         let tcs = self.current_tool_calls?;
         if index <= tcs.len() {
@@ -450,9 +396,7 @@ impl<'a> ToolCallCursor<'a> {
     }
 }
 
-/// A tool message: a `message` element with the tool's name (its own `tool`
-/// or `name`, else the call it answers by position) and its index among the
-/// turn's results.
+/// A tool message; its name is its own `tool` or `name`, else the call it answers by position.
 fn push_tool_message(
     out: &mut Vec<PromptSegment>,
     obj: &Map<String, Value>,
@@ -483,8 +427,6 @@ fn push_tool_message(
     Ok(())
 }
 
-/// An assistant message: a `message` element with its role and name whose
-/// body is the turn's channels ([`render_assistant_segments`]).
 fn push_assistant_message(
     out: &mut Vec<PromptSegment>,
     obj: &Map<String, Value>,
@@ -497,8 +439,6 @@ fn push_assistant_message(
     Ok(())
 }
 
-/// The `tool-choice` internal system message a `required` or `none` tool
-/// choice in the kwargs asks for.
 fn push_tool_choice(
     out: &mut Vec<PromptSegment>,
     template_kwargs: Option<&HashMap<String, Value>>,
@@ -523,9 +463,8 @@ fn push_tool_choice(
     }
 }
 
-/// The generation-prompt tail: the assistant message opened and the channel
-/// the turn starts in (`think` or `response`) opened; the span of that
-/// opener is what the reference bills as pending.
+/// The generation-prompt tail: the assistant message and its starting channel (`think` or
+/// `response`) opened. The span of that opener is what the reference bills as pending.
 fn push_generation_prompt(out: &mut Vec<PromptSegment>, thinking: bool) -> std::ops::Range<usize> {
     push_open_tag(out, "message", &[("role", "assistant".to_string())]);
     let start = out.len();
@@ -533,9 +472,7 @@ fn push_generation_prompt(out: &mut Vec<PromptSegment>, thinking: bool) -> std::
     start..out.len()
 }
 
-// ---------------------------------------------------------------------------
 // Rendering helpers (one segment per reference `_control` / `_text` call)
-// ---------------------------------------------------------------------------
 
 fn push_control(out: &mut Vec<PromptSegment>, text: &str) {
     if !text.is_empty() {
@@ -549,10 +486,9 @@ fn push_text(out: &mut Vec<PromptSegment>, text: &str) {
     }
 }
 
-/// Message text (`_append_text` in the reference): ordinary BPE, special
-/// spellings included. A `<|media_pad|>` typed in a message stays text, as
-/// the checkpoint's own encoder keeps it; the anchors the media pipeline
-/// expands come from image parts only (`push_content`).
+/// Message text (`_append_text` in the reference): ordinary BPE, special spellings included, so a
+/// `<|media_pad|>` typed in a message stays text, as in the checkpoint's own encoder. Media
+/// anchors come from image parts only (`push_content`).
 fn push_message_text(out: &mut Vec<PromptSegment>, text: &str) {
     push_text(out, text);
 }
@@ -603,10 +539,8 @@ fn push_internal_system_message(out: &mut Vec<PromptSegment>, message_type: &str
     push_end_of_msg(out);
 }
 
-/// Render `content` (string, or an OpenAI content-part array) into `out`.
-///
-/// Parts render positionally with no separator, as the reference does; each
-/// image part becomes one `<|media_pad|>` anchor for prompt expansion.
+/// Parts render positionally with no separator, as the reference does; each image part becomes
+/// one `<|media_pad|>` anchor for prompt expansion.
 fn push_content(out: &mut Vec<PromptSegment>, content: Option<&Value>) {
     match content {
         Some(Value::String(s)) => push_message_text(out, s),
@@ -660,13 +594,10 @@ fn push_tool_declare(out: &mut Vec<PromptSegment>, tools: &[Value], dynamic: boo
     Ok(())
 }
 
-/// Emit the `thinking-effort` internal system message.
-///
-/// Mirrors the Python reference `_internal_system_message("thinking-effort", …)`:
-/// a `role="system" type="thinking-effort"` message whose (stripped) body states
-/// the requested effort. `effort` is pre-validated to the checkpoint's efforts;
-/// the body text reproduces the reference verbatim (including its mention of
-/// `medium`, which only Kimi-K3.1's validation set accepts).
+/// The `thinking-effort` internal system message, as the reference's
+/// `_internal_system_message("thinking-effort", …)`. `effort` must already be validated to the
+/// checkpoint's efforts. The body reproduces the reference verbatim, including its mention of
+/// `medium`, which only Kimi-K3.1's validation set accepts.
 fn push_thinking_effort(out: &mut Vec<PromptSegment>, effort: &str) {
     let body = format!(
         concat!(
@@ -680,11 +611,9 @@ fn push_thinking_effort(out: &mut Vec<PromptSegment>, effort: &str) {
     push_internal_system_message(out, "thinking-effort", &body);
 }
 
-/// Emit the `response-format` internal system message for `json_object` /
-/// `json_schema`, mirroring the Python reference. The schema is resolved from an
-/// explicit `response_schema` template kwarg, falling back to
-/// `response_format.json_schema.schema`; it is compacted with sorted keys so
-/// the output is stable and byte-identical to the reference renderer.
+/// The `response-format` internal system message for `json_object` / `json_schema`. The schema
+/// is the `response_schema` template kwarg, else `response_format.json_schema.schema`, compacted
+/// with sorted keys so the output is byte-identical to the reference renderer.
 fn push_response_format(
     out: &mut Vec<PromptSegment>,
     response_format: &Value,
@@ -736,13 +665,12 @@ fn render_assistant_segments(
     msg: &Map<String, Value>,
     thinking: bool,
 ) -> Result<()> {
-    // The `<think>` channel is structural: in thinking mode every assistant
-    // message carries the open/close tags even when there is no reasoning content
-    // to fill in. In non-thinking mode the channel is dropped entirely. Mirrors
-    // the Python `_render_assistant_segments(..., thinking)`.
+    // The `<think>` channel is structural: in thinking mode every assistant message carries the
+    // open/close tags even without reasoning content; in non-thinking mode the channel is
+    // dropped. As in the Python `_render_assistant_segments(..., thinking)`.
     if thinking {
-        // `reasoning_content or reasoning` — Python truthiness picks the first
-        // non-falsy value, falling back to `reasoning` otherwise.
+        // `reasoning_content or reasoning`: Python truthiness takes the first non-falsy value,
+        // else `reasoning`.
         let reasoning = msg
             .get("reasoning_content")
             .filter(|v| is_truthy(v))
@@ -803,9 +731,8 @@ fn render_assistant_segments(
     Ok(())
 }
 
-/// `tool_call.get("function", tool_call)`: use the `function` object when
-/// present, otherwise treat the tool-call object itself as the function shape
-/// (arguments are attached at the top level in that case).
+/// `tool_call.get("function", tool_call)`: the `function` object when present, otherwise the
+/// tool-call object itself (its arguments are then at the top level).
 fn function_or_self(tool_call: &Value) -> &Value {
     match tool_call.get("function") {
         Some(f) if f.is_object() => f,
@@ -820,9 +747,7 @@ fn nonempty_name(obj: &Map<String, Value>) -> Option<String> {
         .map(str::to_string)
 }
 
-// ---------------------------------------------------------------------------
 // XTML value typing
-// ---------------------------------------------------------------------------
 
 fn xtml_type(value: &Value) -> String {
     match value {
@@ -836,10 +761,9 @@ fn xtml_type(value: &Value) -> String {
     .to_string()
 }
 
-/// `_xtml_value`: strings pass through verbatim; everything else is written as
-/// the reference's `json.dumps(value, ensure_ascii=False)` writes it, so an
-/// object or array value has `", "` and `": "` between its items and keeps the
-/// key order of the call.
+/// `_xtml_value`: strings verbatim; everything else as the reference's
+/// `json.dumps(value, ensure_ascii=False)` writes it, so an object or array has `", "` and
+/// `": "` between its items and keeps the key order of the call.
 fn xtml_value(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -877,18 +801,14 @@ fn scalar_str(value: &Value) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
 // JSON helpers
-// ---------------------------------------------------------------------------
 
-/// Compact JSON with `serde_json`'s `(",", ":")` separators and no non-ASCII
-/// escaping — matching `json.dumps(..., ensure_ascii=False, separators=(",", ":"))`.
-/// Callers wrap the value in [`SortedKeys`] so object keys serialize in sorted
-/// order despite the crate's `preserve_order` feature. serde_json spells a
-/// float as Python's `repr` does but a nonzero one from 1e-9 up to 1e-4
-/// (`0.00001` and `1e-6` where Python writes `1e-05` and `1e-06`): where the
-/// view met one, `spelled_apart` reads true and the value is written again by
-/// the shared Python writer.
+/// Compact JSON with `(",", ":")` separators and no non-ASCII escaping, as
+/// `json.dumps(..., ensure_ascii=False, separators=(",", ":"))`. Callers wrap the value in
+/// [`SortedKeys`] so keys sort despite the crate's `preserve_order` feature. serde_json spells a
+/// float as Python's `repr` does except a nonzero one from 1e-9 up to 1e-4 (`1e-6` where Python
+/// writes `1e-06`): where the view met one, `spelled_apart` reads true and the shared Python
+/// writer writes the value again.
 fn json_compact(value: &impl Serialize, spelled_apart: &Cell<bool>) -> Result<String> {
     let text = serde_json::to_string(value)?;
     if spelled_apart.get() {
@@ -902,13 +822,10 @@ fn empty_object() -> Value {
     Value::Object(Map::new())
 }
 
-/// A value that serializes with the keys of every object in ascending order
-/// (array order is kept), read in place rather than copied into a sorted value.
-/// `spelled_apart` turns true at a float serde_json spells apart from Python's
-/// `repr`: nonzero, from 1e-9 up to 1e-4.
-///
-/// Required because the crate enables `serde_json`'s `preserve_order` feature,
-/// so serialization would otherwise keep the caller's insertion order.
+/// A value that serializes with the keys of every object in ascending order (array order is
+/// kept), read in place rather than copied into a sorted value. Required because the crate
+/// enables `serde_json`'s `preserve_order` feature, which would otherwise keep insertion order.
+/// `spelled_apart` turns true at a nonzero float from 1e-9 up to 1e-4 (see [`json_compact`]).
 struct SortedKeys<'a> {
     value: &'a Value,
     spelled_apart: &'a Cell<bool>,
@@ -954,16 +871,12 @@ impl Serialize for SortedKeys<'_> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Message normalization (side-effect free — inputs are never mutated)
-// ---------------------------------------------------------------------------
+// Message normalization (side-effect free: inputs are never mutated)
 
-/// Coerce a tool call's `arguments` into `(object, optional_raw_json_block)`.
-///
-/// Mirrors Python's `normalize_tool_arguments`, but is infallible: malformed
-/// argument types that the Python reference would `raise` on instead degrade to
-/// empty arguments (or, for unparsable strings, a raw JSON block), so a single
-/// bad tool call cannot abort the whole render.
+/// Coerce a tool call's `arguments` into `(object, optional_raw_json_block)`, as Python's
+/// `normalize_tool_arguments` does but infallibly: argument types Python would `raise` on degrade
+/// to empty arguments (or, for unparsable strings, a raw JSON block), so one bad tool call
+/// cannot abort the whole render.
 fn normalize_tool_arguments(arguments: Option<&Value>) -> (Value, Option<String>) {
     match arguments {
         None | Some(Value::Null) => (empty_object(), None),
@@ -1083,14 +996,11 @@ fn lookup_index<'a>(
     index.iter().find(|(k, _, _)| k == key)
 }
 
-/// Re-sort each run of consecutive `tool` messages into the most recent
-/// assistant `tool_calls` order, matching by `tool_call_id == tool_calls[].id`.
-///
-/// A fully-matched run is sorted by the matched 1-based position (stable on
-/// original offset) and each matched message's `tool`/`name` is rewritten to the
-/// authoritative call name. A run that cannot be fully matched is left
-/// untouched. Side-effect free: matched messages are shallow-copied; every other
-/// message is cloned through unchanged. Re-running is idempotent.
+/// Re-sort each run of consecutive `tool` messages into the most recent assistant `tool_calls`
+/// order, matching `tool_call_id == tool_calls[].id`. A fully-matched run is sorted by the
+/// matched 1-based position (stable on original offset) and each matched message's `tool`/`name`
+/// is rewritten to the authoritative call name; a run not fully matched is left untouched.
+/// Side-effect free (matched messages are shallow-copied) and idempotent.
 fn normalize_xtml_tool_result_messages(messages: &[Value]) -> Vec<Value> {
     let mut output: Vec<Value> = Vec::with_capacity(messages.len());
     let mut current_index: Vec<(String, usize, Option<String>)> = Vec::new();
@@ -1205,9 +1115,8 @@ mod tests {
         }
     }
 
-    /// The rule the prompt is rendered with, which the parser is armed from:
-    /// `none` is the only effort word that switches thinking off, so a typed
-    /// `disabled` beats an on word and a kwargs `minimal` keeps the default.
+    /// `none` is the only effort word that switches thinking off, so a typed `disabled` beats an
+    /// on word and a kwargs `minimal` keeps the default.
     #[test]
     fn thinking_is_resolved_by_the_renderer_s_own_rule() {
         let kw = |pairs: &[(&str, Value)]| -> HashMap<String, Value> {
@@ -1455,10 +1364,8 @@ mod tests {
         assert_eq!(&segments[..expected.len()], &expected[..]);
     }
 
-    /// A `<|media_pad|>` spelling typed in message text stays text, as the
-    /// checkpoint's own encoder keeps it (it scans message text for no
-    /// marker and encodes it with special tokens disallowed); the anchor
-    /// segment the media pipeline expands comes from an image part only.
+    /// A `<|media_pad|>` typed in message text stays text, as in the checkpoint's own encoder
+    /// (no marker scan, special tokens disallowed); only an image part yields the media anchor.
     #[test]
     fn media_anchor_spellings_in_message_text_stay_text() {
         let messages = vec![json!({"role": "user", "content": "see <|media_pad|> here"})];
@@ -1602,12 +1509,8 @@ mod tests {
         );
     }
 
-    /// The reference `build_chat_segments` lists recorded in
-    /// `tests/fixtures/kimi_k3/k3_render_fixtures.json`, compared piece by
-    /// piece (text and `allow_special`), so the split is checked without a
-    /// checkpoint. Kimi-K3.1's `encoding_k3.py` records the same lists for
-    /// these cases; `k31_render_fixtures.json` holds the `medium` effort only
-    /// K3.1 takes.
+    /// Piece-by-piece (text, `allow_special`) match with the reference lists in
+    /// `tests/fixtures/kimi_k3/`: `k3_render_fixtures.json` and `k31_render_fixtures.json`.
     #[test]
     fn segments_match_reference_fixture_lists() {
         let read = |name: &str| -> Value {
@@ -1836,9 +1739,7 @@ mod tests {
     }
 
     // --- Thinking toggles the engine's own server honours before rendering ----
-    // The engine's K3 renderer rewrites the kwargs before `apply_chat_template`:
-    // `enable_thinking` becomes `thinking` and a `reasoning_effort` of `"none"`
-    // switches thinking off; an explicit `thinking` kwarg outranks both.
+    // Precedence is documented on `resolve_thinking`.
 
     #[test]
     fn enable_thinking_alias_switches_the_channel_off_like_thinking() {
@@ -2296,8 +2197,8 @@ mod tests {
         );
     }
 
-    /// The engine's renderer hands the encoder a `developer` message as a
-    /// `system` one; the XTML loop has no branch for the role and dropped it.
+    /// The engine's renderer hands the encoder a `developer` message as a `system` one; the XTML
+    /// loop has no branch for the role and would drop it.
     #[test]
     fn developer_message_is_the_system_message_as_the_engine_hands_it() {
         let developer = vec![
