@@ -138,6 +138,12 @@ enum Subscribe {
         Arc<Mutex<Vec<common::SubscribeKvEventsRequest>>>,
         Vec<Result<KvEventBatch, Status>>,
     ),
+    /// Notes each request and answers with a stream that yields the items,
+    /// then stays open.
+    StreamOpen(
+        Arc<Mutex<Vec<common::SubscribeKvEventsRequest>>>,
+        Vec<Result<KvEventBatch, Status>>,
+    ),
 }
 
 struct TestScheduler(Subscribe);
@@ -216,6 +222,13 @@ impl TokenSpeedScheduler for TestScheduler {
                 } else {
                     std::future::pending().await
                 }
+            }
+            Subscribe::StreamOpen(seen, script) => {
+                seen.lock().unwrap().push(request.into_inner());
+                use futures::StreamExt as _;
+                Ok(Response::new(Box::pin(
+                    futures::stream::iter(script.clone()).chain(futures::stream::pending()),
+                )))
             }
         }
     }
@@ -652,5 +665,99 @@ async fn a_removed_workers_blocks_leave_the_index_off_the_runtime() {
     monitor.on_worker_removed(worker.url()).await;
 
     assert_eq!(indexer.current_size(), 0);
+    server.abort();
+}
+
+/// When a model's chain KV index has exhausted its worker capacity, an added
+/// worker records `intern_failed` and still falls back to a `loads_only` stream
+/// so pushed load reports reach `WorkerMonitor`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_exhausted_kv_index_falls_back_to_a_loads_only_stream() {
+    use smg_worker::test_support::{LoadReaders, WorkerMonitor, WorkerRegistry};
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let load_batch = KvEventBatch {
+        dp_rank: Some(0),
+        load: Some(common::EngineLoad {
+            running_requests: 7,
+            load_only: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let (addr, server) = serve(Subscribe::StreamOpen(
+        Arc::clone(&seen),
+        vec![Ok(load_batch)],
+    ))
+    .await;
+
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(format!("grpc://{addr}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new("full-model"))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register(Arc::clone(&worker))
+        .expect("worker registers");
+    let worker_monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        60,
+        false,
+        false,
+    ));
+    let mut loads = worker_monitor.subscribe();
+
+    let monitor = KvEventMonitor::new();
+    monitor.set_load_sink(&worker_monitor);
+    monitor.set_worker_registry(&registry);
+
+    let full_index = Arc::new(KvIndex::chain());
+    for i in 0..1024 {
+        full_index
+            .intern_worker(&format!("grpc://filled:{i}"))
+            .expect("within chain index worker cap");
+    }
+    assert!(
+        full_index.intern_worker("grpc://probe:0").is_err(),
+        "index is at capacity"
+    );
+    monitor
+        .indexers
+        .insert("full-model".to_string(), Arc::clone(&full_index));
+
+    monitor
+        .on_worker_added(&worker, SubscriptionKind::Events)
+        .await;
+
+    let worker_url = worker.url().to_string();
+    let snapshot = tokio::time::timeout(
+        Duration::from_secs(2),
+        loads.wait_for(|snapshot| snapshot.get(&worker_url).is_some()),
+    )
+    .await
+    .expect("loads-only fallback pushes a load report when the index is full")
+    .expect("watch channel stays open")
+    .clone();
+    let report = snapshot.get(&worker_url).expect("worker report present");
+    assert_eq!(report.loads.len(), 1);
+    assert_eq!(report.loads[0].num_running_reqs, 7);
+    assert!(
+        full_index.worker_id(&worker_url).is_none(),
+        "overflow worker is not interned"
+    );
+    let requests = seen.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "one loads-only stream opened");
+    assert!(requests[0].loads_only, "{requests:?}");
+
+    monitor.on_worker_removed(&worker_url).await;
     server.abort();
 }

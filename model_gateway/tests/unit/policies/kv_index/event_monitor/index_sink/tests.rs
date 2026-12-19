@@ -268,6 +268,73 @@ fn a_registrations_block_size_is_provisional() {
     assert_eq!(sink.block_size("m"), Some(16));
 }
 
+/// Discarding a degraded row zeroes `smg_kv_event_degraded_ranks` so a reopened feed
+/// receiving healthy sequential batches does not retain the stale count.
+#[test]
+fn removing_a_degraded_row_resets_degraded_ranks_before_reopen() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let degraded_gauge = || {
+        handle
+            .render()
+            .lines()
+            .find(|line| {
+                line.starts_with("smg_kv_event_degraded_ranks{")
+                    && line.contains("worker=\"grpc://w1:9000\"")
+            })
+            .and_then(|line| line.rsplit(' ').next())
+            .and_then(|value| value.parse::<f64>().ok())
+    };
+
+    metrics::with_local_recorder(&recorder, || {
+        Metrics::init_kv_event_series("grpc://w1:9000");
+        let (index, sink, _row, id) = opened(None);
+        assert_eq!(
+            admit(&sink, id, &stored(1, 1_000, Some(0))),
+            BatchOutcome::Applied
+        );
+        // Skipping seq 2 starts gap recovery; failing to replay seq 2 after reconnect degrades rank 0.
+        assert_eq!(
+            admit(&sink, id, &stored(3, 2_000, Some(0))),
+            BatchOutcome::Gap {
+                expected: 2,
+                received: 3,
+            }
+        );
+        sink.reconnected(id);
+        assert_eq!(
+            admit(&sink, id, &stored(3, 2_000, Some(0))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(degraded_gauge(), Some(1.0), "rank 0 degraded on old row");
+
+        // Relay failure discards the old row, then reopen opens a fresh row without re-running
+        // `init_kv_event_series`. Healthy sequential batches do not republish degraded_ranks.
+        sink.removed(id);
+        let reopened = sink
+            .open(
+                Arc::clone(&index),
+                "m",
+                "grpc://w1:9000",
+                "grpc://w1:9000",
+                None,
+                false,
+            )
+            .expect("the index interns the worker again");
+        assert_eq!(
+            admit(&sink, reopened.id, &stored(1, 3_000, Some(0))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            degraded_gauge(),
+            Some(0.0),
+            "reopened healthy row must not retain stale degraded_ranks from the discarded row"
+        );
+    });
+}
+
 /// One engine row indexes all four attached DP ranks with zero `other_rank` drops,
 /// guards resyncs, isolates member removals, and flags late-joining ranks for resync.
 #[test]

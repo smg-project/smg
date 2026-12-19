@@ -208,8 +208,37 @@ async fn a_relay_that_gave_up_has_nothing_to_wait_for() {
         })
         .err()
         .expect("a down relay refuses");
-    assert_eq!(refused.code(), tonic::Code::Internal);
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
     assert!(refused.message().contains("is down"), "{refused}");
+}
+
+/// A relay whose dial fails permanently returns `FAILED_PRECONDITION` both to
+/// subscribers already open when the dial fails and to later subscribers.
+#[tokio::test]
+async fn a_latched_relay_failure_returns_failed_precondition_and_stops_open_streams() {
+    let relay = relay_dialling("bogus://nowhere");
+    let request = common::SubscribeKvEventsRequest {
+        start_sequence_number: 0,
+        load_records_before_first_batch: false,
+        loads_only: false,
+    };
+    let mut open = relay
+        .subscribe(request)
+        .expect("subscribe before dial finishes");
+    let mid_stream = timeout(MOCK_DEADLINE, open.next())
+        .await
+        .expect("open stream terminates when dial fails")
+        .expect("stream yields status")
+        .expect_err("failed relay ends stream with error");
+    assert_eq!(mid_stream.code(), tonic::Code::FailedPrecondition);
+    assert!(mid_stream.message().contains("is down"), "{mid_stream}");
+
+    let later = relay
+        .subscribe(request)
+        .err()
+        .expect("a latched failed relay refuses later subscribers");
+    assert_eq!(later.code(), tonic::Code::FailedPrecondition);
+    assert!(later.message().contains("is down"), "{later}");
 }
 
 #[test]
