@@ -66,18 +66,36 @@ fn a_digest_holds_across_the_form_and_the_line_and_moves_with_any_other_field() 
 
     let canonical = serde_json::to_string(&PolicySpec {
         generation: 0,
-        ..numbered
+        ..numbered.clone()
     })
     .expect("serializes");
     assert!(
         canonical.starts_with(r#"{"apiVersion":"smg.policy/v1","generation":0,"#),
         "{canonical}"
     );
-    let hex: String = Sha256::digest(canonical.as_bytes())
+    let expected = canonical.replacen(
+        r#""generation":0,"#,
+        r#""generation":0,"view":{"headers":[],"boundaries":[],"max_block_hashes":4096},"#,
+        1,
+    );
+    let hex: String = Sha256::digest(expected.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
     assert_eq!(digest.to_string(), format!("sha256:{hex}"));
+
+    // The v1 baseline view (`max_block_hashes: 256` with all other fields default)
+    // omits `"view"` in canonical form, preserving its pre-upgrade digest.
+    let mut v1_baseline = numbered;
+    v1_baseline.view.max_block_hashes = 256;
+    let baseline_hex: String = Sha256::digest(canonical.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(
+        v1_baseline.digest().expect("a digest").to_string(),
+        format!("sha256:{baseline_hex}")
+    );
 }
 
 /// The digest's "any", over the type's fields: a change to each field

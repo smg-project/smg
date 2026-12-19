@@ -1,0 +1,31 @@
+shows: Under a pd-pair binding with round-robin on both sides, requests rotate through both prefill and decode workers in turn and leave two receipts each.
+
+workers:
+  - name: p1
+    role: prefill
+  - name: p2
+    role: prefill
+  - name: d1
+    role: decode
+  - name: d2
+    role: decode
+
+script:
+  - send: { as: burst, count: 6 }
+
+expect:
+  - answers:
+      of: burst
+      status: 200
+      worker: { d1: 3, d2: 3 }
+      in_turn: true
+      attempts: 2
+  - received: { p1: 3, p2: 3, d1: 3, d2: 3 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: prefill_rr }
+      is: 6
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: decode_rr }
+      is: 6

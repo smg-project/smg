@@ -204,7 +204,6 @@ fn oversized_unterminated_frames_switch_to_passthrough() {
     for _ in 0..17 {
         forwarded.extend_from_slice(r.feed(bytes(&fragment)).as_ref());
     }
-    // The pending payload came out first, then every raw byte.
     let text = String::from_utf8_lossy(&forwarded);
     assert!(text.starts_with("data: "), "pending payload flushed first");
     assert!(text.ends_with(&"q".repeat(64 * 1024)));
@@ -251,10 +250,9 @@ fn choice_level_metadata_is_forwarded_once() {
     assert!(sizes.iter().all(|&s| s >= 5), "sizes: {sizes:?}");
 }
 
-/// A stream under `include_usage` writes `usage: null` on every chunk
-/// before the usage-only one: the slices synthesized from such chunks
-/// carry the placeholder after their choices, an opening keeps it, and
-/// no slice invents one for a stream without it.
+/// A stream under `include_usage` writes `usage: null` on every chunk before the usage-only
+/// one: synthesized slices carry it after their choices, an opening keeps it, and no slice
+/// invents one for a stream without it.
 #[test]
 fn the_usage_placeholder_rides_every_synthesized_slice() {
     let text = "data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"abcdefghij\"},\"finish_reason\":null}],\"usage\":null}\n\n";
@@ -382,10 +380,8 @@ fn role_and_content_in_one_event_put_the_role_first() {
 
 #[test]
 fn prompt_text_goes_out_once_with_its_events_own_keys() {
-    // The first event carries the rendered prompt the request asked
-    // back, a role, text and a usage snapshot (the event does not finish):
-    // it leaves as an opening event and its text under the envelope, the
-    // snapshot riding the text, and the prompt rides the opening alone.
+    // An unfinished first event with prompt, role, text and usage snapshot leaves as an
+    // opening event plus its text: the prompt rides the opening alone, the snapshot the text.
     let first = "data: {\"id\":\"x\",\"prompt_text\":\"user: hi\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hi there\"}}],\"usage\":{\"total_tokens\":5}}\n\n";
     let evs = events(&run(&[first]));
     assert_eq!(evs.len(), 2, "{evs:?}");
@@ -400,8 +396,7 @@ fn prompt_text_goes_out_once_with_its_events_own_keys() {
     );
     assert_eq!(evs[1]["usage"]["total_tokens"], Value::from(5), "{evs:?}");
 
-    // The same event finishing as well opens and closes: it leaves as an
-    // opening event, its text under the envelope and a closing event, and
+    // The same event also finishing leaves as an opening event, its text and a closing event;
     // the prompt rides the opening alone.
     let finishing = "data: {\"id\":\"x\",\"prompt_text\":\"user: hi\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hi there\"},\"finish_reason\":\"stop\"}],\"usage\":{\"total_tokens\":5}}\n\n";
     let evs = events(&run(&[finishing]));
@@ -414,16 +409,14 @@ fn prompt_text_goes_out_once_with_its_events_own_keys() {
     assert_eq!(evs[2]["choices"][0]["finish_reason"], Value::from("stop"));
     assert_eq!(evs[2]["usage"]["total_tokens"], Value::from(5), "{evs:?}");
 
-    // A content event that brings the prompt behind the role, with no
-    // finish and no usage, would leave as synthesized text alone: an
-    // event of its own carries the key once, and the text is whole.
+    // A plain content event (no finish, no usage) bringing the prompt behind the role: an event
+    // of its own carries the key once, ahead of the text, which stays whole.
     let role =
         "data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n";
     let content = "data: {\"id\":\"x\",\"prompt_text\":\"user: hi\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n";
     let evs = events(&run(&[role, content]));
     let prompts: Vec<&Value> = evs.iter().filter_map(|e| e.get("prompt_text")).collect();
     assert_eq!(prompts, [&Value::from("user: hi")], "{evs:?}");
-    // The key's event leaves ahead of the event's text.
     let key_at = evs.iter().position(|e| e.get("prompt_text").is_some());
     let text_at = evs.iter().position(|e| {
         e["choices"][0]["delta"]["content"]
@@ -437,9 +430,8 @@ fn prompt_text_goes_out_once_with_its_events_own_keys() {
         .collect();
     assert_eq!(text, "hello");
 
-    // A content event that brings the prompt behind the role and closes
-    // the choice goes out after its own text: the closing event carries
-    // the key once, behind the event's text, and the text is whole.
+    // A content event that brings the prompt behind the role and closes the choice: the closing
+    // event carries the key once, behind the text, which stays whole.
     let closing = "data: {\"id\":\"x\",\"prompt_text\":\"user: hi\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n";
     let evs = events(&run(&[role, closing]));
     assert_eq!(evs.len(), 3, "{evs:?}");
@@ -809,10 +801,8 @@ fn identity_position(evs: &[Value], index: u64) -> usize {
         .expect("the call's identity")
 }
 
-/// A parallel tool-call stream: a call's value text in engine-sized
-/// deltas, a pause, its closer on a delta of its own, then the next call
-/// opens. The closer must ride with text of its own call, not leave
-/// alone when the next call's identity flushes the buffers.
+/// A closer arriving alone after a pause must ride with text of its own call, not leave alone
+/// when the next parallel call's identity flushes the buffers.
 #[test]
 fn a_closer_arriving_alone_rides_with_its_call_when_the_next_call_opens() {
     let call_0 = format!("{{\"path\":\"{}\"}}", "v".repeat(231));
@@ -841,7 +831,6 @@ fn a_closer_arriving_alone_rides_with_its_call_when_the_next_call_opens() {
     );
     assert_eq!(pieces.concat(), call_0);
     assert_eq!(argument_pieces_of(&evs, 1).concat(), call_1);
-    // Call 0 is complete before call 1 opens.
     let last_of_0 = evs
         .iter()
         .rposition(|e| {
@@ -852,9 +841,8 @@ fn a_closer_arriving_alone_rides_with_its_call_when_the_next_call_opens() {
     assert!(last_of_0 < identity_position(&evs, 1));
 }
 
-/// An idle flush of a call's arguments keeps a tail for the closer, and
-/// the tail alone is not worth an idle flush; the end of the stream
-/// releases it with whatever followed.
+/// An idle flush of a call's arguments keeps a tail for the closer; the tail alone is not worth
+/// an idle flush, and the end of the stream releases the tail with whatever followed.
 #[test]
 fn an_idle_flush_keeps_a_tail_of_a_calls_arguments_for_its_closer() {
     let mut r = SseRechunker::new(policy());
@@ -874,9 +862,8 @@ fn an_idle_flush_keeps_a_tail_of_a_calls_arguments_for_its_closer() {
     assert_eq!(argument_pieces(&events(&all)), vec![tail]);
 }
 
-/// Content is not held back: a reader is waiting for it. Its slices are
-/// what they were before tool-call arguments kept a tail, the same shape
-/// included.
+/// Content is not held back, since a reader is waiting for it, unlike tool-call arguments,
+/// which keep a tail.
 #[test]
 fn content_before_a_tool_call_is_not_held_back() {
     let mut r = SseRechunker::new(policy());
@@ -931,9 +918,8 @@ fn done_passthrough_after_flush() {
     assert_eq!(r.feed(bytes(b"trailing")).as_ref(), b"trailing");
 }
 
-/// Under idle timing a timed flush waits for silence while something worth
-/// an event is held and never releases a remainder under the tail, which
-/// waits for more text or the end.
+/// Under idle timing a timed flush waits for silence while something worth an event is held,
+/// and never releases a remainder under the tail, which waits for more text or the end.
 #[test]
 fn an_idle_flush_waits_on_silence_and_never_releases_a_tiny_remainder() {
     let mut r = SseRechunker::new(policy());
@@ -951,9 +937,8 @@ fn an_idle_flush_waits_on_silence_and_never_releases_a_tiny_remainder() {
     assert_eq!(r.flush_wait(), None);
 }
 
-/// A deadline flush of a call's arguments keeps a tail for the closer,
-/// and the tail alone waits for no deadline, nor does less than a tail
-/// beyond it; the end of the stream releases it with whatever followed.
+/// A deadline flush of a call's arguments keeps a tail for the closer; the tail alone, or less
+/// than a tail beyond it, waits for no deadline; the end releases it with whatever followed.
 #[test]
 fn a_deadline_flush_keeps_a_tail_of_a_calls_arguments_for_its_closer() {
     let mut r = SseRechunker::new(deadline_policy());
@@ -1078,9 +1063,8 @@ async fn stream_adapter_measures_the_idle_flush_from_the_last_chunk() {
     // Under the emit threshold and inside the window: held.
     tx.send(Ok(chunk("abcde"))).await.unwrap();
     assert!(tokio::time::timeout(window / 5, out.next()).await.is_err());
-    // A second delta late in the window starts a new one: nothing leaves
-    // until a whole window has passed since that delta, not since the
-    // stream began.
+    // A second delta late in the window starts a new one: nothing leaves until a whole window
+    // has passed since that delta, not since the stream began.
     tokio::time::sleep(window * 3 / 5).await;
     tx.send(Ok(chunk("fghij"))).await.unwrap();
     assert!(
@@ -1139,9 +1123,8 @@ fn reasoning_event(text: &str) -> String {
     )
 }
 
-/// Text under the emit threshold leaves when its deadline passes, `after`
-/// from the moment the first of it was held, not from the last chunk: a
-/// steady trickle of tokens does not keep it waiting.
+/// Text under the emit threshold leaves `after` from when the first of it was held, not from
+/// the last chunk: a steady trickle of tokens does not keep it waiting.
 #[tokio::test(start_paused = true)]
 async fn stream_adapter_flushes_held_text_at_its_deadline_whatever_arrives_meanwhile() {
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(8);
@@ -1159,8 +1142,7 @@ async fn stream_adapter_flushes_held_text_at_its_deadline_whatever_arrives_meanw
     assert_eq!(contents(&[frame]), vec!["ababab"]);
     assert_eq!(start.elapsed(), AFTER);
 
-    // A chunk every 100 ms resets nothing: the text held since the first
-    // leaves at the same deadline, with what arrived in the meantime.
+    // A chunk every 100 ms resets nothing: held text and what joined it leave at the same deadline.
     let start = tokio::time::Instant::now();
     let feeder = feed_every(
         tx,
@@ -1174,9 +1156,8 @@ async fn stream_adapter_flushes_held_text_at_its_deadline_whatever_arrives_meanw
     assert!(out.next().await.is_none());
 }
 
-/// A remainder shorter than the tail waits past the first deadline for
-/// text to join it, and leaves alone at the second; text that joins it
-/// once the first has passed leaves with it at once.
+/// A remainder shorter than the tail waits past the first deadline for text to join it, else
+/// leaves alone at the second; text that joins after the first deadline leaves with it at once.
 #[tokio::test(start_paused = true)]
 async fn stream_adapter_releases_a_tiny_remainder_at_its_own_later_deadline() {
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(8);
@@ -1209,14 +1190,8 @@ async fn stream_adapter_releases_a_tiny_remainder_at_its_own_later_deadline() {
     assert!(out.next().await.is_none());
 }
 
-/// Pacing by time: a token stream is cut into slices of the target once a
-/// tail beyond it is held, and what is held when the deadline passes
-/// leaves then. Four characters every 30 ms: the seventh chunk (180 ms)
-/// crosses the threshold and the slice of twenty leaves at once, the eight
-/// left wait and leave at 200 ms from the first chunk, and the chunk after
-/// starts a buffer of its own. Every slice of the stream is between the
-/// tail and the target; the end releases the last buffer in two, never a
-/// tail under five.
+/// Pacing by time, four characters every 30 ms: a slice of the target leaves once a tail beyond
+/// it is held, what is held leaves at the deadline, and the next chunk starts a buffer of its own.
 #[tokio::test(start_paused = true)]
 async fn stream_adapter_cuts_at_the_target_and_flushes_the_rest_at_the_deadline() {
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(64);
@@ -1239,6 +1214,8 @@ async fn stream_adapter_cuts_at_the_target_and_flushes_the_rest_at_the_deadline(
     }
     feeder.await.unwrap();
     let sizes: Vec<usize> = contents(&rest).iter().map(|c| c.chars().count()).collect();
+    // Every slice is between the tail and the target; the end releases the last buffer in two,
+    // never a tail under five.
     assert_eq!(sizes, vec![20, 8, 19, 5], "the rest of the stream");
 }
 
@@ -1272,14 +1249,10 @@ async fn argument_timeline(
     timed
 }
 
-/// A tool call's arguments paced by time, four characters every 30 ms
-/// behind the call's identity: a slice of the target leaves at the cut;
-/// what is held beyond the kept tail leaves 200 ms after the arguments
-/// first held a tail beyond it; the tail then waits for no deadline, and
-/// the arguments after it wait from their own start, so the stream keeps
-/// its cadence instead of a packet per chunk from a deadline long past;
-/// the end releases the tail with what joined it. Every slice is between
-/// the tail and the target.
+/// Arguments paced by time, four characters every 30 ms: what is held beyond the kept tail leaves
+/// 200 ms after the arguments first held a tail beyond it; the tail waits for no deadline, and
+/// arguments after the tail wait from their own start, so the stream keeps its cadence instead
+/// of a packet per chunk from a deadline long past.
 #[tokio::test(start_paused = true)]
 async fn stream_adapter_times_a_calls_arguments_from_the_tail_beyond_the_kept_one() {
     let every = Duration::from_millis(30);
@@ -1296,11 +1269,8 @@ async fn stream_adapter_times_a_calls_arguments_from_the_tail_beyond_the_kept_on
     );
 }
 
-/// A cut that leaves a call's arguments only the tail they keep ends their
-/// wait, in the chunk that brought the cut as in the next: the arguments
-/// beyond it wait from their own start whether they arrive in the cut's
-/// chunk or one of their own at the same moment. Under MiniMax's sizes a
-/// cut emits all but the kept tail.
+/// A cut that leaves a call's arguments only the kept tail ends their wait: the arguments beyond
+/// it wait from their own start, in the cut's chunk or in one of their own at the same moment.
 #[tokio::test(start_paused = true)]
 async fn stream_adapter_times_a_calls_arguments_the_same_however_chunks_group_them() {
     let first = arguments_event(&"a".repeat(10));
@@ -1317,9 +1287,8 @@ async fn stream_adapter_times_a_calls_arguments_the_same_however_chunks_group_th
         (Bytes::from(cut), Duration::ZERO),
         (Bytes::from(beyond), end),
     ];
-    // The cut at 100 ms emits 85 of the 90 held; the 10 beyond the kept 5
-    // leave `AFTER` from 100 ms, not from the first arguments at 0 ms; the
-    // end releases the kept 5.
+    // Under MiniMax's sizes the cut at 100 ms emits all but the kept tail, 85 of the 90 held;
+    // the 10 beyond it leave `AFTER` from 100 ms, not from 0 ms; the end releases the kept 5.
     let expected = vec![(85, 100), (10, 100 + AFTER.as_millis()), (5, 1100)];
     assert_eq!(
         argument_timeline(deadline_policy(), joined).await,
@@ -1333,10 +1302,8 @@ async fn stream_adapter_times_a_calls_arguments_the_same_however_chunks_group_th
     );
 }
 
-/// Text held in the chunk that flushed another field's waits from its
-/// own start: a reasoning remainder held 400 ms leaves when content
-/// arrives, and the content leaves `after` once its own hold began (once a
-/// tail of it is held), not `after` from the reasoning's, long past.
+/// Text held in the chunk that flushed another field waits from its own start: content leaves
+/// `after` its hold began (once a tail of it is held), not `after` the reasoning's, held 400 ms.
 #[tokio::test(start_paused = true)]
 async fn stream_adapter_times_text_held_after_a_flush_from_its_own_start() {
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(8);
@@ -1384,9 +1351,8 @@ async fn stream_adapter_delivers_the_tail_before_an_upstream_error() {
 
 #[tokio::test(start_paused = true)]
 async fn stream_adapter_ends_cleanly_when_the_veto_lands_on_the_tail() {
-    // The upstream errors with text still held; the observer vetoes the
-    // tail's slice, so the policy's error frame is the last thing the
-    // client sees and the upstream's error is not yielded after it.
+    // The upstream errors with text held and the observer vetoes the tail's slice: the policy's
+    // error frame is the last thing the client sees; the upstream's error is not yielded after it.
     let upstream = stream::iter(vec![Ok(chunk("ab")), Err(io::Error::other("boom"))]);
     let mut out = Box::pin(rechunk_stream(
         policy(),
@@ -1673,14 +1639,11 @@ fn snapshots(evs: &[Value]) -> Vec<u64> {
         .collect()
 }
 
-/// Under continuous usage (`stream_options.continuous_usage_stats`) every
-/// token delta carries a cumulative usage snapshot. It rides the slices:
-/// 100 two-character deltas leave as the three slices the policy cuts,
-/// each carrying the latest snapshot after its choices. Read as a
-/// barrier, every such delta left as a two-character event and an
-/// empty-delta usage event: 200 events, every slice the tiny delta the
-/// contract forbids. The observer sees the slices as it does without
-/// usage: their text, nothing of the usage.
+/// Under continuous usage (`stream_options.continuous_usage_stats`) every token delta carries a
+/// cumulative usage snapshot, which rides the slices: 100 two-character deltas leave as the three
+/// slices the policy cuts, each with the latest snapshot after its choices, not as the 200 events
+/// (a tiny delta and an empty-delta usage event each) a snapshot read as a barrier would make.
+/// The observer sees the slices' text, nothing of the usage.
 #[test]
 fn a_usage_snapshot_on_every_token_makes_no_event_per_token() {
     let frames: Vec<String> = (1..=100).map(|i| content_with_usage("ab", i)).collect();
@@ -1703,12 +1666,10 @@ fn a_usage_snapshot_on_every_token_makes_no_event_per_token() {
     assert_eq!(watcher.seen(), expected);
 }
 
-/// A cut carries the latest snapshot, and the snapshot rides whole (the
-/// prompt tokens and their details with it); nothing is summed or
-/// derived: 90 characters in three deltas with snapshots of 11, 25 and
-/// 45 tokens leave as one slice (the policy cuts up to 160 once 80 are
-/// held) carrying 45, and a fourth delta of 10 with 49 leaves at the end
-/// carrying 49.
+/// A cut carries the latest snapshot whole (prompt tokens and details with it); nothing is summed
+/// or derived: 90 characters in three deltas with snapshots of 11, 25 and 45 tokens leave as one
+/// slice (the policy cuts up to 160 once 80 are held) carrying 45, and a fourth delta of 10 with
+/// 49 leaves at the end carrying 49.
 #[test]
 fn a_slice_carries_the_latest_cumulative_snapshot_whole() {
     let mut r = SseRechunker::new(policy());
@@ -1735,10 +1696,9 @@ fn a_slice_carries_the_latest_cumulative_snapshot_whole() {
     }
 }
 
-/// A delta the policy splits repeats its snapshot on every slice: 200
-/// characters with one snapshot of 50 leave as a slice of 160 and one of
-/// 40, both carrying 50. The snapshot is the engine's count for the
-/// whole delta; a slice's share of it is not derived.
+/// A delta the policy splits repeats its snapshot on every slice: 200 characters with one
+/// snapshot of 50 leave as slices of 160 and 40, both carrying 50 (the engine's count for the
+/// whole delta; a slice's share is not derived).
 #[test]
 fn a_split_delta_repeats_its_snapshot_on_every_slice() {
     let all = run(&[&content_with_usage(&"x".repeat(200), 50)]);
@@ -1747,13 +1707,11 @@ fn a_split_delta_repeats_its_snapshot_on_every_slice() {
     assert_eq!(snapshots(&evs), vec![50, 50]);
 }
 
-/// Text held with one snapshot that leaves because of a later event
-/// carrying text and a finish (the one arm where the event's snapshot
-/// is remembered before the held text leaves, so the merged text is not
-/// split) carries that later snapshot, and so does the finish frame.
-/// Where the finish opens something too (a role with it), the opener,
-/// its text and the closing frame all carry it: a snapshot ends nothing,
-/// so no chunk of a stream under continuous usage goes without one.
+/// Text held with one snapshot that leaves because of a later event carrying text and a finish
+/// (the one arm that remembers the event's snapshot before the held text leaves, so merged text
+/// is not split) carries that later snapshot, and so does the finish frame. Where the finish
+/// opens something too (a role with it), the opener, its text and the closing frame all carry it:
+/// a snapshot ends nothing, so no chunk of a stream under continuous usage goes without one.
 #[test]
 fn text_merged_with_a_finishing_delta_carries_the_finishing_snapshot() {
     let last = format!(
@@ -1797,10 +1755,9 @@ fn text_merged_with_a_finishing_delta_carries_the_finishing_snapshot() {
     assert_eq!(snapshots(&evs), vec![7, 9, 9, 9]);
 }
 
-/// A snapshot on an empty delta (a token that decoded to no text, a
-/// consumed parser marker) updates what the held text will carry and
-/// neither flushes it nor makes an event; the role that opens the stream
-/// goes out as it came, its own snapshot with it.
+/// A snapshot on an empty delta (a token that decoded to no text, a consumed parser marker)
+/// updates what the held text will carry and neither flushes it nor makes an event; the role
+/// that opens the stream goes out as it came, its own snapshot with it.
 #[test]
 fn an_intermediate_snapshot_on_an_empty_delta_updates_it_without_flushing() {
     for field in ["content", "reasoning_content"] {
@@ -1868,10 +1825,9 @@ fn a_snapshot_with_nothing_to_ride_on_is_forwarded_and_the_final_frame_stays_a_b
     assert!(String::from_utf8_lossy(&all).ends_with(&terminal));
 }
 
-/// `usage: null` is not a snapshot: a stream of such deltas is sliced
-/// as one without usage, its slices keep the placeholder and carry no
-/// usage object, and a null after a snapshot leaves the snapshot
-/// standing.
+/// `usage: null` is not a snapshot: a stream of such deltas is sliced as one without usage, its
+/// slices keep the placeholder and carry no usage object, and a null after a snapshot leaves
+/// the snapshot standing.
 #[test]
 fn a_null_usage_is_not_a_snapshot() {
     let with_null = |text: &str| {
@@ -1955,11 +1911,10 @@ fn tool_argument_slices_and_structural_frames_carry_their_snapshots() {
     );
 }
 
-/// An event forwarded whole for its choice metadata (logprobs) brings a
-/// snapshot the slices after it carry: the text held before it leaves
-/// with the snapshot it was held with, and a later `usage: null` chunk
-/// keeps the newer one standing, so the usage the client reads never
-/// goes back (1, 2, 2, not 1, 2, 1).
+/// An event forwarded whole for its choice metadata (logprobs) brings a snapshot the slices after
+/// it carry: text held before it leaves with the snapshot it was held with, and a later
+/// `usage: null` chunk keeps the newer one standing, so the client's usage never goes back
+/// (1, 2, 2, not 1, 2, 1).
 #[test]
 fn a_snapshot_on_a_forwarded_metadata_event_is_carried_on() {
     let with_logprobs = format!(
@@ -2063,11 +2018,10 @@ fn assert_one_frame_is_cut_in_place(frame: &str) {
     }
 }
 
-/// One large delta is cut where it lies. A cut that moves the waiting tail
-/// to the front of the buffer costs one delta of N bytes about
-/// N * N / (2 * slice) moved bytes inside a single feed, which never yields
-/// to the runtime. The text is two bytes a character, so the places step by
-/// bytes.
+/// One large delta is cut where it lies: moving the waiting tail to the buffer's front on each
+/// cut would cost about N * N / (2 * slice) moved bytes for a delta of N bytes inside a single
+/// feed, which never yields to the runtime. The text is two bytes a character, so places step
+/// by bytes.
 #[test]
 fn the_slices_of_one_large_delta_are_cut_in_place() {
     assert_one_frame_is_cut_in_place(&content_event(&"é".repeat(16_000)));

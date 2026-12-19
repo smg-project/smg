@@ -354,7 +354,7 @@ impl WorkerSelectionStage {
         pin: Option<WireConstraint>,
         rooms_on: impl Fn(RuntimeType) -> usize,
     ) -> Option<(usize, usize)> {
-        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+        let snapshot = self.canonical_snapshot(model_id);
         let mode = self.policy_registry.pd_pairing_mode();
         if !snapshot.pd_pairs(PdWire::Http, mode).prefill.is_empty()
             || !snapshot.pool(RoutingPool::GrpcPipelineRegular).is_empty()
@@ -982,9 +982,10 @@ impl WorkerSelectionStage {
                     });
                     let mut answer = match &decider {
                         placement::Decider::Controller(asking) => {
-                            let ask = asking.ask(
-                                &self.worker_registry,
+                            let snapshot = self.canonical_snapshot(inputs.model_id);
+                            let ask = asking.ask_of(
                                 inputs.model_id,
+                                &snapshot,
                                 RoutingPool::GrpcPipelineRegular,
                                 inputs.wire,
                                 &inputs.placement(None),
@@ -1053,9 +1054,10 @@ impl WorkerSelectionStage {
                             let placement::Decider::Controller(asking) = &decider else {
                                 return Ok((hold, accepted, None));
                             };
-                            let ask = asking.ask(
-                                &self.worker_registry,
+                            let snapshot = self.canonical_snapshot(inputs.model_id);
+                            let ask = asking.ask_of(
                                 inputs.model_id,
+                                &snapshot,
                                 RoutingPool::GrpcPipelineRegular,
                                 inputs.wire,
                                 &PlacementInputs {
@@ -1089,8 +1091,7 @@ impl WorkerSelectionStage {
                     Err(miss) => {
                         let scope = scope_of_meta(ctx.input.tenant_request_meta.as_ref());
                         if let Some(pool) = scope {
-                            let snapshot =
-                                self.worker_registry.get_routing_snapshot(inputs.model_id);
+                            let snapshot = self.canonical_snapshot(inputs.model_id);
                             let counts = snapshot.routing().inference_pool(pool.key());
                             if counts.is_none_or(|counts| counts.grpc() == 0) {
                                 return Err(pool_unavailable(format!(
@@ -1451,9 +1452,10 @@ impl WorkerSelectionStage {
                             asked_again: false,
                             missed: None,
                         };
-                        let ask = asking.ask(
-                            &self.worker_registry,
+                        let snapshot = self.canonical_snapshot(model_id);
+                        let ask = asking.ask_of(
                             model_id,
+                            &snapshot,
                             RoutingPool::GrpcPipelineRegular,
                             wire,
                             &asked,
@@ -1499,7 +1501,7 @@ impl WorkerSelectionStage {
                     }
                     Err(miss) => {
                         if let Some(pool) = scope {
-                            let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+                            let snapshot = self.canonical_snapshot(model_id);
                             let counts = snapshot.routing().inference_pool(pool.key());
                             if counts.is_none_or(|counts| counts.grpc() == 0) {
                                 return Err(pool_unavailable(format!(
@@ -1765,7 +1767,7 @@ impl WorkerSelectionStage {
         // asked behind that read.
         let read: OnceLock<Arc<PdPairIndex>> = OnceLock::new();
         let pairs = || {
-            let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+            let snapshot = self.canonical_snapshot(model_id);
             let mode = self.policy_registry.pd_pairing_mode();
             Arc::clone(read.get_or_init(|| snapshot.pd_pairs(PdWire::Grpc, mode)))
         };
@@ -2045,7 +2047,7 @@ impl WorkerSelectionStage {
         stated: placement::Stated,
         demands: impl FnOnce(&PdPairIndex) -> Demands,
     ) -> Option<placement::AskPair<'k>> {
-        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+        let snapshot = self.canonical_snapshot(model_id);
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
         asking.require(demands(&pairs));
         asking.ask_pair(
@@ -2206,7 +2208,7 @@ impl WorkerSelectionStage {
         demand: EpdDemands,
         stated: EncodeStated,
     ) -> Option<placement::AskPair<'k>> {
-        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+        let snapshot = self.canonical_snapshot(model_id);
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
         let mut kept = EncodeKeys::default();
         let encode = Self::encode_ask(&snapshot, encode_item_hashes, demand, stated, &mut kept);
@@ -2949,6 +2951,11 @@ fn ensure_selection_meets_partition(
 }
 
 impl WorkerSelectionStage {
+    fn canonical_snapshot(&self, model_id: &str) -> Arc<ModelWorkerSnapshot> {
+        self.worker_registry
+            .get_canonical_routing_snapshot(model_id)
+    }
+
     /// The regular pool's workers on `wire` that take `media`, as the wire
     /// reads it, healthy or not.
     fn capable_regular(
@@ -2958,9 +2965,8 @@ impl WorkerSelectionStage {
         media: MediaDemands,
         scope: Option<&InferencePoolScope>,
     ) -> Vec<Arc<dyn Worker>> {
-        placement::candidates(
-            &self.worker_registry,
-            model_id,
+        placement::Candidates::of(
+            &self.canonical_snapshot(model_id),
             RoutingPool::GrpcPipelineRegular,
             wire,
         )
@@ -3074,6 +3080,7 @@ impl WorkerSelectionStage {
         if media.any() {
             return self.media_failure_scoped(model_id, roles, wire, media, scope);
         }
+        let snapshot = self.canonical_snapshot(model_id);
         let mut unavailable = false;
         let mut missing: Vec<&'static str> = Vec::new();
         for role in roles {
@@ -3084,13 +3091,9 @@ impl WorkerSelectionStage {
                 // (`context_selection_failure`): this verdict is of a pool
                 // nobody capable is in.
                 WorkerType::Regular => {
+                    let drawn =
+                        placement::Candidates::of(&snapshot, role_pool(WorkerType::Regular), wire);
                     if let Some(pool) = scope {
-                        let drawn = placement::candidates(
-                            &self.worker_registry,
-                            model_id,
-                            role_pool(WorkerType::Regular),
-                            wire,
-                        );
                         let scoped: Vec<Arc<dyn Worker>> = drawn
                             .as_slice()
                             .iter()
@@ -3103,12 +3106,10 @@ impl WorkerSelectionStage {
                             self.worker_registry.overload_shed_enabled(),
                         )
                     } else {
-                        placement::single_failure(
-                            &self.worker_registry,
+                        placement::failure_from(
+                            drawn.as_slice(),
                             model_id,
-                            role_pool(WorkerType::Regular),
-                            wire,
-                            placement::SingleMiss::UNSAID,
+                            self.worker_registry.overload_shed_enabled(),
                         )
                     }
                 }
@@ -3170,10 +3171,10 @@ impl WorkerSelectionStage {
         media: MediaDemands,
         scope: Option<&InferencePoolScope>,
     ) -> Response {
+        let snapshot = self.canonical_snapshot(model_id);
         let mut unavailable = false;
         for role in roles {
-            let candidates =
-                placement::candidates(&self.worker_registry, model_id, role_pool(*role), wire);
+            let candidates = placement::Candidates::of(&snapshot, role_pool(*role), wire);
             let scoped_candidates: Option<Vec<Arc<dyn Worker>>> = scope.map(|pool| {
                 candidates
                     .as_slice()
@@ -3393,6 +3394,7 @@ impl WorkerSelectionStage {
             function,
             mode,
             pools,
+            canonical: true,
         }
     }
 
@@ -3511,12 +3513,8 @@ impl WorkerSelectionStage {
                     WorkerRole::Decode => Some(role_pool(WorkerType::Prefill)),
                     WorkerRole::Single => None,
                 };
-                let partner_registered = partner.is_some_and(|pool| {
-                    !self
-                        .worker_registry
-                        .get_routing_pool(model_id, pool)
-                        .is_empty()
-                });
+                let partner_registered = partner
+                    .is_some_and(|pool| !self.canonical_snapshot(model_id).pool(pool).is_empty());
                 if partner_registered {
                     Self::role_missing(model_id, &[role])
                 } else {
@@ -3531,7 +3529,7 @@ impl WorkerSelectionStage {
     /// served over gRPC, or TokenSpeed's direct ZMQ, whose wire is the gRPC
     /// pipeline's (see `RoutingPool::GrpcPrefill`), so a retry pins the
     /// runtime alone;
-    /// the regular role is judged by [`placement::single_failure`] instead.
+    /// the regular role is judged by [`placement::failure_from`] instead.
     /// Failure path only.
     fn disaggregated_role_verdict(
         &self,
@@ -3540,8 +3538,8 @@ impl WorkerSelectionStage {
         wire: Option<WireConstraint>,
     ) -> PlacementFailure {
         let candidates: Vec<Arc<dyn Worker>> = self
-            .worker_registry
-            .get_routing_pool(model_id, pool)
+            .canonical_snapshot(model_id)
+            .pool(pool)
             .iter()
             .filter(|w| wire.is_none_or(|c| w.metadata().spec.runtime_type == c.runtime))
             .cloned()
@@ -3613,7 +3611,7 @@ impl WorkerSelectionStage {
         answer: Option<placement::AskedSingle<'_>>,
         hold: Option<&placement::RequestHold>,
     ) -> Result<Placed, placement::SingleMiss> {
-        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+        let snapshot = self.canonical_snapshot(model_id);
         // What the pool's windows leave of the demand narrows the candidates.
         // The demand as the request states it keeps the budget Grand
         // Central is told.
@@ -3801,7 +3799,7 @@ impl WorkerSelectionStage {
         media: MediaDemands,
     ) -> Response {
         if media.media_refs && failure.role != WorkerRole::Single {
-            let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+            let snapshot = self.canonical_snapshot(model_id);
             let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
             let pool = match failure.role {
                 WorkerRole::Prefill => &pairs.prefill_pool,
@@ -3958,7 +3956,7 @@ impl WorkerSelectionStage {
         // the global snapshot). A pair shares a runtime, the rendezvous
         // being runtime-specific: the index keeps known runtimes apart,
         // and a retry pins both sides to the retained plan's runtime.
-        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+        let snapshot = self.canonical_snapshot(model_id);
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
         let (prefill_pool, decode_pool) = PdWire::Grpc.pools();
         // What the pools' windows leave of the demand narrows the pairs. The
@@ -4198,7 +4196,7 @@ impl WorkerSelectionStage {
         stated: impl FnOnce() -> EncodeStated,
         answer: Option<placement::AskedPair<'_>>,
     ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
-        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+        let snapshot = self.canonical_snapshot(model_id);
         self.encode_selection_over(
             snapshot,
             model_id,
@@ -6877,20 +6875,52 @@ mod tests {
                     assert_eq!(placed.url(), URL);
                     placed
                 };
-                let placed = first_controller_pick(counted, &turn).await;
+                // The turn the controller's answer places times one answered
+                // single ask; a late answer leaves that turn to the gateway.
+                let timed_turn = || async {
+                    let [answered, unanswered] = asks_timed(counted, "single");
+                    let pick = turn().await;
+                    if counted_for_the_controller(counted) {
+                        let after = asks_timed(counted, "single");
+                        assert_eq!(after, [answered + 1, unanswered], "one single ask");
+                    }
+                    pick
+                };
+                let placed = first_controller_pick(counted, &timed_turn).await;
                 placed.take_count().count();
                 drop(placed);
                 assert_eq!(placed_without_controller(&app, &[]), 0);
 
                 stop.send(()).expect("the controller still serves");
                 until("the session's end", || !link(&app).stands()).await;
+                let before = asks_timed(counted, "single");
                 let placed = turn().await;
                 assert!(!placed.tells_end());
                 placed.take_count().count();
                 assert_eq!(placed_without_controller(&app, &[]), 1);
+                assert_eq!(asks_timed(counted, "single"), before, "no ask leaves");
             };
             let (served, ()) = tokio::join!(served, gateway);
             served.expect("the controller stops clean");
+        }
+
+        #[test]
+        fn one_cancelled_single_ask_records_one_unanswered_round_trip() {
+            counted_alone(|counted| {
+                over_two_wires(move |app, stage| async move {
+                    let asking = asking(&stage);
+                    let ask = || {
+                        let inputs = PlacementInputs::default();
+                        let pool = RoutingPool::GrpcPipelineRegular;
+                        let stated = placement::Stated::nothing();
+                        asking.ask(&app.worker_registry, MODEL, pool, None, &inputs, stated)
+                    };
+                    drop(ask());
+                    assert_eq!(asks_timed(&counted, "single"), [0, 0], "never polled");
+                    assert!(ask().now_or_never().is_none(), "waiting for the answer");
+                    assert_eq!(asks_timed(&counted, "single"), [0, 1]);
+                })
+            });
         }
 
         /// The stage's ask states the request's caller, as its selection
@@ -21084,6 +21114,73 @@ mod tests {
             errors.load(Ordering::Relaxed),
             0,
             "a refusal is not an error of the gateway"
+        );
+    }
+
+    #[test]
+    fn refusal_line_describes_canonical_pool_not_repointed_alias() {
+        use std::fmt::Write as _;
+
+        use tracing_subscriber::Layer;
+
+        struct WarnLines(Arc<Mutex<Vec<String>>>);
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                let _ = write!(self.0, " {}={value:?}", field.name());
+            }
+        }
+        impl<S: tracing::Subscriber> Layer<S> for WarnLines {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    let mut fields = Fields(String::new());
+                    event.record(&mut fields);
+                    self.0.lock().push(fields.0);
+                }
+            }
+        }
+
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let _subscriber = test_subscriber(WarnLines(Arc::clone(&lines)));
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let backup = BasicWorkerBuilder::new("grpc://127.0.0.1:30099")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("backup").with_alias("prod"))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build();
+        registry.register(Arc::new(backup)).unwrap();
+
+        let stage = regular_stage(Arc::clone(&registry));
+        let throttle = KeyedLogThrottle::new(
+            placement::REFUSAL_LINES_PER_SECOND,
+            Duration::from_secs(60),
+            placement::REFUSAL_LOG_MODELS,
+        );
+        let reported = stage.report_refusal_with(
+            &throttle,
+            "WorkerSelectionStage::execute",
+            None,
+            "prod",
+            error::model_not_found("prod"),
+        );
+        assert_eq!(reported.status(), StatusCode::NOT_FOUND);
+        let recorded = lines.lock();
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        assert!(
+            recorded[0].contains("workers=0")
+                && recorded[0].contains("available=0")
+                && recorded[0].contains("regular 0/0 available (0 healthy)"),
+            "canonical refusal line must not report the alias target's pool: {:?}",
+            recorded[0]
         );
     }
 

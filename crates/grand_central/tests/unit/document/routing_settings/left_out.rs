@@ -51,12 +51,12 @@ fn ring_of(tokens: usize) -> PolicySettings {
     ring
 }
 
-/// A prefix ring of 4,112 tokens: 257 blocks of the default size, one more
+/// A prefix ring of 65,552 tokens: 4,097 blocks of the default size, one more
 /// than a request carries, so the controller's check refuses its profile.
 /// A ring of fewer tokens than one block is no such ring: the settings
 /// name its size.
 fn uncarried() -> PolicySettings {
-    ring_of(4112)
+    ring_of(65_552)
 }
 
 /// The field the check refuses a main ring by.

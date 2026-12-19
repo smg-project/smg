@@ -649,7 +649,14 @@ fn large_pool_above_batch_ceiling_matches_reference() {
         let mut scores = vec![0.875f32; size];
         let stage_len = size.max(size.min(STAGE_BATCH_MAX_ROWS) * STAGE_BATCH);
         let mut stage = vec![0.625f32; stage_len];
-        let got_band = combine(built, &facts, &candidates, &kept, &mut scores, &mut stage);
+        let got_band = combine(
+            engine.planned_at(0),
+            &facts,
+            &candidates,
+            &kept,
+            &mut scores,
+            &mut stage,
+        );
         assert_eq!(
             got_band.0.to_bits(),
             expected_band.0.to_bits(),
