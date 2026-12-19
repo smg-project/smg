@@ -21,8 +21,8 @@
 //! JSON Lines starts with `meta` (host, available decoders, pool, vector kernels and allocator).
 //! Each successful class gets a `row` with stage medians and p90 over all threads' iterations,
 //! wall time, throughput, process CPU time per item, bytes, shape, grid and digests (see `Facts`).
-//! A failed class gets an `error` row and the run continues. The final stderr line on completion
-//! is `BASELINE_DONE classes=<n> ok=<n> err=<n>`.
+//! A failed class gets a `row` with an `error` field instead of timings, and the run continues.
+//! The final stderr line on completion is `BASELINE_DONE classes=<n> ok=<n> err=<n>`.
 
 #![expect(
     clippy::print_stdout,

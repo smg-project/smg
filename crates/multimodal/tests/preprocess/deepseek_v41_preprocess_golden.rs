@@ -105,8 +105,11 @@ impl Tokenizer for NoVocabulary {
 }
 
 /// The 1214 checkpoint's processor differs from the golden's reference only in
-/// how `prepare_vl_inputs` tokenizes the prompt, and its config is the same
-/// file, so the processor the registry picks for it reproduces the golden.
+/// how `prepare_vl_inputs` tokenizes the prompt; no pin records the file compared.
+/// The registry builds the processor from the preprocessor config alone, not `config.json`.
+/// `PreProcessorConfig::default()` is what the gateway hands the registry only while the
+/// checkpoint ships no `image_preprocessing.json`, `preprocessor_config.json` or
+/// `processor_config.json`.
 #[test]
 fn the_processor_picked_for_v41_flash_1214_matches_the_reference_fingerprints() {
     let config = json!({

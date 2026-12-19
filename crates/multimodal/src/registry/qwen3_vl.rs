@@ -288,9 +288,9 @@ impl ModelProcessorSpec for Qwen3VLVisionSpec {
     /// images and `SMG_VIDEO_MAX_COUNT` for video.
     ///
     /// Before the fetch, the limit the model's workers advertise caps the router's own in the
-    /// gateway's limit resolution, which also reads `SMG_AUDIO_MAX_COUNT`. At or after the
-    /// fetch: `multimodal_max_inflight_bytes`, the engine's advertised encoder budget and the
-    /// context length. A number of the spec's own would be a declared default, not a bound.
+    /// gateway's limit resolution. At or after the fetch: `multimodal_max_inflight_bytes`, the
+    /// engine's advertised encoder budget and the context length. A number of the spec's own
+    /// would be a declared default, not a bound.
     fn modality_limits(
         &self,
         metadata: &ModelMetadata,

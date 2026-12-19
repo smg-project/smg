@@ -153,7 +153,8 @@ fn a_png_entrys_declared_length_does_not_cut_it() {
 }
 
 /// Anything but an icon whose chosen entry is a PNG inside the file is left to the crate's
-/// decoder: another container, a cut directory, an entry past the end, a bitmap entry.
+/// decoder: another container, a cut directory, an entry past the end, a bitmap entry, a bitmap
+/// chosen over a smaller PNG entry.
 #[test]
 fn only_a_png_entry_within_the_file_is_taken() {
     assert!(ico_png_entry(&PNG_SIGNATURE).is_none());
