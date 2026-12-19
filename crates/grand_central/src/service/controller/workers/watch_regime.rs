@@ -2,9 +2,9 @@
 //! across all roles. [`read`] counts workers that pass the decision's test before the overload
 //! veto ([`routable_ignoring_overload`](crate::engine::view::Health::routable_ignoring_overload)).
 //!
-//! The regime counts vetoes without reading queue lengths or running windows.
-//! When the veto excludes every usable worker in a decision's pool, the decision
-//! sheds or lifts the veto.
+//! The regime word counts vetoes without reading queue lengths or running windows, so it
+//! turns where decisions do: when the veto excludes every usable worker in a decision's
+//! pool, the decision sheds or lifts the veto.
 //!
 //! A stream buffers at most one tick's frames. The first tick is immediate. Slow readers
 //! skip missed ticks. The transport releases the principal's seat when it drops the
