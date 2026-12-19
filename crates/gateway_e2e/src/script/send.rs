@@ -3,6 +3,7 @@
 
 use std::{
     collections::BTreeMap,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -15,9 +16,15 @@ use tokio::{
 };
 
 use super::{
-    beside_open, fill, held_so_far, open::held_open, page_beside, Answer, Seen, CHAT, POLL,
+    beside_open, fill, held_so_far, open::held_open, page_beside, Answer, OpenEnded, Seen, CHAT,
+    POLL,
 };
-use crate::{bed::Bed, cell::SendStep, http};
+use crate::{
+    bed::Bed,
+    cell::SendStep,
+    http,
+    receipts::{Receipts, REQUEST_ID_HEADER},
+};
 
 /// The model every mock worker serves.
 pub(crate) const MODEL: &str = "mock-model";
@@ -33,6 +40,17 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 /// worker counts a request when the request arrives.
 const COUNT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Mutable script state updated while running a `send` step.
+pub(super) struct State<'a, 'b> {
+    pub(super) started: Instant,
+    pub(super) open: &'b mut JoinSet<Result<()>>,
+    pub(super) open_ended: &'b OpenEnded,
+    pub(super) own: &'b mut BTreeMap<&'a str, u64>,
+    pub(super) held: &'b mut Option<(f64, u64)>,
+    pub(super) seen: &'b mut Seen,
+    pub(super) id_headers: &'b [String],
+}
+
 /// Sends a step's requests: read whole into `seen`, or left open in `open`
 /// until the workers have counted them. A held send waits for no count: it
 /// leaves in `held` the count of requests held before it, and how many it sends.
@@ -40,12 +58,8 @@ pub(super) async fn run<'a>(
     send: &'a SendStep,
     bed: &mut Bed,
     client: &Client,
-    open: &mut JoinSet<Result<()>>,
-    own: &mut BTreeMap<&'a str, u64>,
-    held: &mut Option<(f64, u64)>,
-    seen: &mut Seen,
+    state: &mut State<'a, '_>,
 ) -> Result<()> {
-    let requests = requests(send, bed, client)?;
     // What the workers this send's requests go to have counted
     // so far: the worker a send names, or all of them together.
     // A read send to the gateway is held against no count, and
@@ -58,12 +72,39 @@ pub(super) async fn run<'a>(
     let sent = u64::from(send.count);
     if send.held {
         let via = send.via.as_ref().and_then(Option::as_deref);
-        let page = page_beside(open, client, bed, via).await?;
-        *held = Some((held_so_far(&page), sent));
+        let page = page_beside(state.open, client, bed, via).await?;
+        *state.held = Some((held_so_far(&page), sent));
     }
+    let requests = requests(
+        send,
+        state.id_headers,
+        bed,
+        client,
+        &mut state.seen.receipts,
+    )?;
     if send.open {
-        for (number, request) in requests.into_iter().enumerate() {
-            open.spawn(held_open(send.name.clone(), number, request));
+        state
+            .open_ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(send.name.clone(), vec![None; send.count as usize]);
+        let started = state.started;
+        for (number, (_, request)) in requests.into_iter().enumerate() {
+            let name = send.name.clone();
+            let ended = Arc::clone(state.open_ended);
+            state.open.spawn(async move {
+                held_open(name.clone(), number, request).await?;
+                let at = started.elapsed();
+                if let Some(slot) = ended
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get_mut(&name)
+                    .and_then(|slots| slots.get_mut(number))
+                {
+                    *slot = Some(at);
+                }
+                Ok(())
+            });
         }
         // The requests are on their way: each is counted when it
         // arrives, and the step ends when all are. So nothing of
@@ -76,18 +117,25 @@ pub(super) async fn run<'a>(
         // step waits for the count of held requests to rise by
         // their number.
         if !send.held {
-            until_counted(bed, client, open, to, before + sent, sent).await?;
+            until_counted(bed, client, state.open, to, before + sent, sent).await?;
         }
     } else {
         let mut answers = if send.at_once.together() {
-            together(requests).await
+            together(requests, state.started).await
         } else {
-            in_turn(requests).await
+            in_turn(requests, state.started).await
         };
-        for answer in &mut answers {
+        for (number, answer) in answers.iter_mut().enumerate() {
+            if send.to.is_none() && answer.came() {
+                if let Some(echoed) = answer.headers.get(REQUEST_ID_HEADER) {
+                    if let Ok(number) = u32::try_from(number) {
+                        state.seen.receipts.rebind(&send.name, number, echoed);
+                    }
+                }
+            }
             answer.worker = served_by(answer, send, bed);
         }
-        seen.answers.insert(send.name.clone(), answers);
+        state.seen.answers.insert(send.name.clone(), answers);
     }
     if let Some(worker) = to {
         // The script's own share of that worker's count: what
@@ -99,7 +147,7 @@ pub(super) async fn run<'a>(
         // the cell.
         let now = counted(bed, client, to).await?;
         let rise = own_rise(worker, before, now, sent)?;
-        *own.entry(worker).or_default() += rise;
+        *state.own.entry(worker).or_default() += rise;
     }
     Ok(())
 }
@@ -179,11 +227,24 @@ fn own_rise(worker: &str, before: u64, now: u64, sent: u64) -> Result<u64> {
     })
 }
 
-/// The requests of one send, ready to leave.
-fn requests(send: &SendStep, bed: &Bed, client: &Client) -> Result<Vec<RequestBuilder>> {
-    let target = match &send.to {
-        Some(worker) => bed.worker(worker)?.url.as_str(),
-        None => bed.gateway(send.via.clone().flatten().as_deref())?,
+/// The requests of one send, each paired with its request ID, ready to leave.
+fn requests(
+    send: &SendStep,
+    id_headers: &[String],
+    bed: &Bed,
+    client: &Client,
+    receipts: &mut Receipts,
+) -> Result<Vec<(String, RequestBuilder)>> {
+    let (target, via) = match &send.to {
+        Some(worker) => (bed.worker(worker)?.url.as_str(), None),
+        None => {
+            let requested = send.via.as_ref().and_then(Option::as_deref);
+            let url = bed.gateway(requested)?;
+            let name = requested
+                .map(str::to_string)
+                .or_else(|| bed.gateway_names().into_iter().next());
+            (url, name)
+        }
     };
     let url = format!("{target}{}", send.path.as_deref().unwrap_or(CHAT));
     // A send that names its own content type sends that one alone: the
@@ -192,23 +253,93 @@ fn requests(send: &SendStep, bed: &Bed, client: &Client) -> Result<Vec<RequestBu
         .headers
         .keys()
         .any(|name| name.eq_ignore_ascii_case(CONTENT_TYPE.as_str()));
+    let explicit_id = send
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(REQUEST_ID_HEADER))
+        .map(|(_, value)| value.as_str());
+    let selected_id = send
+        .to
+        .is_none()
+        .then(|| crate::cell::selected_request_id_header(send, id_headers))
+        .flatten();
     let requests = (0..send.count)
         .map(|number| {
-            let body = match &send.body {
-                Some(body) => filled(body, number, bed),
-                None => chat(send.prompt_tokens),
+            let body = request_body(send, number, &|text, n| fill(text, Some(n), bed));
+            let rid = body.get("rid").and_then(Value::as_str);
+            let filled_id = explicit_id.map(|value| fill(value, Some(number), bed));
+            let id = receipts.issue(
+                &send.name,
+                number,
+                send.to.as_deref(),
+                send.open,
+                filled_id.as_deref(),
+                rid,
+            );
+            if let Some(via) = via.as_deref() {
+                receipts.set_via(&send.name, number, Some(via));
+            }
+            let selected = match selected_id {
+                Some(crate::cell::SelectedRequestId::Known { name, value })
+                    if !name.eq_ignore_ascii_case(REQUEST_ID_HEADER) =>
+                {
+                    Some(fill(value, Some(number), bed))
+                }
+                Some(crate::cell::SelectedRequestId::Transport(name)) => {
+                    transport_header_value(name, &url, &body)
+                }
+                _ => None,
             };
+            if let Some(selected) = selected {
+                if crate::receipts::is_acceptable_inbound_id(&selected) {
+                    receipts.rebind(&send.name, number, &selected);
+                }
+            }
             let request = if typed {
                 client.post(&url).body(body.to_string())
             } else {
                 http::with_json(client.post(&url), &body)
             };
-            send.headers.iter().fold(request, |request, (name, value)| {
+            let request = send.headers.iter().fold(request, |request, (name, value)| {
                 request.header(name, fill(value, Some(number), bed))
-            })
+            });
+            let request = if filled_id.is_none() {
+                request.header(REQUEST_ID_HEADER, &id)
+            } else {
+                request
+            };
+            (id, request)
         })
         .collect();
     Ok(requests)
+}
+
+/// The HTTP/1.1 transport header value reqwest writes on the wire for `name`.
+fn transport_header_value(name: &str, url: &str, body: &Value) -> Option<String> {
+    if name.eq_ignore_ascii_case("content-length") {
+        return Some(body.to_string().len().to_string());
+    }
+    if name.eq_ignore_ascii_case("host") {
+        let parsed = reqwest::Url::parse(url).ok()?;
+        let host = parsed.host_str()?;
+        return Some(match parsed.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        });
+    }
+    None
+}
+
+/// The JSON body of request `number` of `send`, ready to serialize.
+pub(crate) fn request_body(
+    send: &SendStep,
+    number: u32,
+    fill: &dyn Fn(&str, u32) -> String,
+) -> Value {
+    match &send.body {
+        Some(body) => filled_with(body, number, fill),
+        None => chat(send.prompt_tokens),
+    }
 }
 
 /// The chat the harness writes for a send that states no body: a prompt of
@@ -226,13 +357,21 @@ fn chat(prompt_tokens: Option<u32>) -> Value {
 }
 
 /// A body with the placeholders of its texts filled.
+#[cfg(test)]
 fn filled(body: &Value, number: u32, bed: &Bed) -> Value {
+    filled_with(body, number, &|text, n| fill(text, Some(n), bed))
+}
+
+fn filled_with(body: &Value, number: u32, fill: &dyn Fn(&str, u32) -> String) -> Value {
     match body {
-        Value::String(text) => Value::String(fill(text, Some(number), bed)),
-        Value::Array(items) => items.iter().map(|item| filled(item, number, bed)).collect(),
+        Value::String(text) => Value::String(fill(text, number)),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| filled_with(item, number, fill))
+            .collect(),
         Value::Object(fields) => fields
             .iter()
-            .map(|(key, item)| (key.clone(), filled(item, number, bed)))
+            .map(|(key, item)| (key.clone(), filled_with(item, number, fill)))
             .collect(),
         Value::Null | Value::Bool(_) | Value::Number(_) => body.clone(),
     }
@@ -240,20 +379,20 @@ fn filled(body: &Value, number: u32, bed: &Bed) -> Value {
 
 /// Sends the requests one after another, each when the one before it was
 /// answered.
-async fn in_turn(requests: Vec<RequestBuilder>) -> Vec<Answer> {
+async fn in_turn(requests: Vec<(String, RequestBuilder)>, started: Instant) -> Vec<Answer> {
     let mut answers = Vec::with_capacity(requests.len());
-    for request in requests {
-        answers.push(answer(request).await);
+    for (id, request) in requests {
+        answers.push(answer(id, request, started).await);
     }
     answers
 }
 
 /// Sends the requests together. The answers stand in the requests' order.
-async fn together(requests: Vec<RequestBuilder>) -> Vec<Answer> {
+async fn together(requests: Vec<(String, RequestBuilder)>, started: Instant) -> Vec<Answer> {
     let mut answers = vec![Answer::none("the request was not sent".to_string()); requests.len()];
     let mut sent = JoinSet::new();
-    for (index, request) in requests.into_iter().enumerate() {
-        sent.spawn(async move { (index, answer(request).await) });
+    for (index, (id, request)) in requests.into_iter().enumerate() {
+        sent.spawn(async move { (index, answer(id, request, started).await) });
     }
     while let Some(joined) = sent.join_next().await {
         if let Ok((index, answer)) = joined {
@@ -266,8 +405,9 @@ async fn together(requests: Vec<RequestBuilder>) -> Vec<Answer> {
 }
 
 /// Sends one request and reads its answer to the end.
-async fn answer(request: RequestBuilder) -> Answer {
+async fn answer(id: String, request: RequestBuilder, started: Instant) -> Answer {
     let start = Instant::now();
+    let sent_at = start.saturating_duration_since(started);
     let read = async {
         let response = request.timeout(ANSWER_TIMEOUT).send().await?;
         let status = response.status().as_u16();
@@ -284,14 +424,22 @@ async fn answer(request: RequestBuilder) -> Answer {
     };
     let mut answer = match read.await {
         Ok((status, headers, body)) => Answer {
+            id,
             status,
             headers,
             body,
             ..Answer::default()
         },
-        Err(error) => Answer::none(format!("{:#}", anyhow::Error::from(error))),
+        Err(error) => Answer {
+            id,
+            ..Answer::none(format!("{:#}", anyhow::Error::from(error)))
+        },
     };
-    answer.took_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let now = Instant::now();
+    answer.took_ms =
+        u64::try_from(now.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX);
+    answer.sent_at = sent_at;
+    answer.ended_at = now.saturating_duration_since(started);
     answer
 }
 

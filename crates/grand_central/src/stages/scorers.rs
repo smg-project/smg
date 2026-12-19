@@ -12,7 +12,7 @@ use crate::{
     engine::{
         decision::{Decision, Overlap, Target},
         framework::{DecisionScope, ScoreFront, ScoreSpread, Scorer, TieBand},
-        view::{Candidate, LoadReportCutoff, LoadRow, PoolFacts, RequestFacts, WorkerId},
+        view::{Candidate, LoadReportCutoff, LoadRow, Phase, PoolFacts, RequestFacts, WorkerId},
         warm_up::WarmUpRule,
     },
     load::signals::{SignalSums, SignalTerm},
@@ -173,6 +173,10 @@ impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {
         self.stage.orders_by_its_rows()
     }
 
+    fn orders_by_its_rows_at(&self, phase: Phase) -> bool {
+        self.stage.orders_by_its_rows_at(phase)
+    }
+
     fn owns(&self) -> bool {
         self.stage.owns()
     }
@@ -262,6 +266,17 @@ pub(crate) fn normalize_costs(out: &mut [f32]) -> f32 {
         span
     } else {
         0.0
+    }
+}
+
+/// The tie band for a normalized cost span: a microsecond of expected wait on
+/// the normalized scale, or [`TieBand::NORMALIZED`] when the span is zero.
+#[inline(always)]
+pub(crate) fn band_of(span: f32) -> TieBand {
+    if span > 0.0 {
+        TieBand((TIE_EPSILON_SECS / span).min(1.0))
+    } else {
+        TieBand::NORMALIZED
     }
 }
 
@@ -671,12 +686,7 @@ impl ReadsLoad for ResidentWork {
         }
         // The least-load scorer's band, on a score in tokens: equal work is
         // a tie, drawn by the picker.
-        let span = normalize_costs(out);
-        if span > 0.0 {
-            TieBand((TIE_EPSILON_SECS / span).min(1.0))
-        } else {
-            TieBand::NORMALIZED
-        }
+        band_of(normalize_costs(out))
     }
 }
 

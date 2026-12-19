@@ -433,6 +433,21 @@ pub(crate) fn push_drawn(candidates: &[Candidate], kept: &[u32], out: &mut Targe
     }
 }
 
+/// Draw up to `MAX_TARGETS` distinct row indices by [`draw_rank`], matching [`push_alike`] seed for seed.
+pub(crate) fn draw_four_alike(
+    rows: usize,
+    kept: &mut Vec<u32>,
+    draw: &mut Draw,
+    mut visit: impl FnMut(usize),
+) {
+    let (mut ranks, mut order) = ([usize::MAX; MAX_TARGETS], [0usize; MAX_TARGETS]);
+    for slot in 0..MAX_TARGETS.min(rows) {
+        let row = draw_rank(draw, rows, slot, &mut ranks, &mut order);
+        visit(row);
+        kept.push(row as u32);
+    }
+}
+
 /// `kept` must be nonempty. Start at `turn` modulo its length and wrap in kept order.
 pub(crate) fn push_turn(candidates: &[Candidate], kept: &[u32], turn: usize, out: &mut Targets) {
     for k in 0..MAX_TARGETS.min(kept.len()) {
@@ -471,25 +486,31 @@ pub(crate) fn draw_kept(
 /// For an unordered pool, draw uniformly among workers passing `keep`. As for an unseeded
 /// request, [`fresh_seed`] keeps draw state local to the thread and can vary across runs.
 /// After [`DRAW_BOUND`] failed draws, the caller can run a pass and use [`draw_among`].
+#[inline(always)]
+pub(crate) fn draw_alone_by(rows: usize, mut keep: impl FnMut(usize) -> bool) -> Option<usize> {
+    if rows == 0 {
+        return None;
+    }
+    let mut draw = Draw::new(fresh_seed());
+    let first = draw.below(rows);
+    if keep(first) {
+        return Some(first);
+    }
+    drawn_again(draw, rows, keep)
+}
+
+/// Trait-object entry for [`draw_alone_by`].
 #[inline]
 pub(crate) fn draw_alone(
     pool: &PoolWord<'_>,
     keep: &mut dyn FnMut(usize) -> bool,
 ) -> Option<usize> {
-    if pool.rows == 0 {
-        return None;
-    }
-    let mut draw = Draw::new(fresh_seed());
-    let first = draw.below(pool.rows);
-    if keep(first) {
-        return Some(first);
-    }
-    drawn_again(draw, pool.rows, keep)
+    draw_alone_by(pool.rows, keep)
 }
 
-/// Continue [`draw_alone`]'s stream after its first refusal, counting that draw toward the bound.
+/// Continue [`draw_alone_by`]'s stream after its first refusal, counting that draw toward the bound.
 #[inline(never)]
-fn drawn_again(mut draw: Draw, rows: usize, keep: &mut dyn FnMut(usize) -> bool) -> Option<usize> {
+fn drawn_again(mut draw: Draw, rows: usize, mut keep: impl FnMut(usize) -> bool) -> Option<usize> {
     (1..DRAW_BOUND)
         .map(|_| draw.below(rows))
         .find(|&at| keep(at))
@@ -534,6 +555,38 @@ impl Picker for Best {
         true
     }
 
+    fn draw_first(
+        &self,
+        _: &RequestFacts<'_>,
+        _: &PoolFacts<'_>,
+        candidates: &[Candidate],
+        keep: &mut dyn FnMut(&Candidate) -> bool,
+        kept: &mut Vec<u32>,
+        draw: &mut Draw,
+    ) -> bool {
+        let (mut ranks, mut order) = ([usize::MAX; MAX_TARGETS], [0usize; MAX_TARGETS]);
+        for slot in 0..MAX_TARGETS.min(candidates.len()) {
+            let row = draw_rank(draw, candidates.len(), slot, &mut ranks, &mut order);
+            if !keep(&candidates[row]) {
+                return false;
+            }
+            kept.push(row as u32);
+        }
+        !kept.is_empty()
+    }
+
+    fn order_drawn(
+        &self,
+        _: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        _: &[f32],
+        _: TieBand,
+        out: &mut Targets,
+    ) {
+        push_drawn(candidates, kept, out);
+    }
+
     fn pick(
         &self,
         facts: &RequestFacts<'_>,
@@ -553,12 +606,12 @@ impl Picker for Best {
 }
 
 /// Ranks a sample by combined score with [`Best`]. Sampling requires at least 16 rows
-/// and more than twice the sample size. The engine checks that the host named the request's
-/// holders and the pool's warming rows ([`AffinityRows`](crate::engine::AffinityRows)).
-/// Draw uniformly with replacement until `sample` distinct rows pass the filters or
-/// `2 * sample` draws are spent. Repeats and refusals each cost a draw. Named rows that
-/// pass join a nonempty sample ([`Picker::joined_by_named`]). An empty sample or ineligible
-/// pool gets a full pass with `Best`.
+/// and more than twice the sample size. When a stage reads affinity, the engine checks
+/// that the host named holders and warming rows ([`AffinityRows`](crate::engine::AffinityRows));
+/// otherwise every request draws. Draw uniformly with replacement until `sample` distinct
+/// rows pass the filters or `2 * sample` draws are spent. Repeats and refusals each cost a
+/// draw. Named rows that pass join a nonempty sample ([`Picker::joined_by_named`]). An
+/// empty sample or ineligible pool gets a full pass with `Best`.
 #[derive(Debug)]
 pub struct SampledBest {
     sample: u32,
@@ -609,7 +662,11 @@ impl Picker for SampledBest {
         band: TieBand,
         out: &mut Targets,
     ) {
-        push_ranked::<true>(Draw::new(facts.seed), candidates, kept, scores, band, out);
+        let draw = Draw::new(facts.seed);
+        if alike(scores, band) {
+            return push_alike(draw, candidates, kept, scores.len(), out);
+        }
+        push_ranked::<true>(draw, candidates, kept, scores, band, out);
     }
 
     fn draws_first(&self) -> bool {
@@ -617,6 +674,10 @@ impl Picker for SampledBest {
     }
 
     fn joined_by_named(&self) -> bool {
+        true
+    }
+
+    fn draws_without_named(&self) -> bool {
         true
     }
 

@@ -253,7 +253,7 @@ allocator: whole 8 MiB chunks, kept once taken), `smg_kv_index_slab_bytes`, `smg
 child table or hash array would outgrow an arena chunk, or the arena or the run slab is at its
 end);
 `smg_kv_event_batches_total{disposition}`, `smg_kv_event_gaps_total{outcome}`,
-`smg_kv_event_resyncs_total{reason}`, `smg_kv_event_lag_seconds`, `smg_kv_event_degraded_ranks`,
+`smg_kv_event_resyncs_total{reason}`, `smg_kv_event_lag_seconds` (omitting relay snapshot chunks), `smg_kv_event_degraded_ranks`,
 `smg_kv_event_subscriptions_total`; `smg_worker_stalled{reason}`,
 `smg_worker_stall_transitions_total`, `smg_worker_overload_fallback_total`,
 `smg_policy_inflight_reconciled_total{policy}`, `smg_cache_aware_policy_branch_total{selection,branch}`
@@ -311,7 +311,9 @@ capture on, and they are independent of each other. A request header asks for it
     as a classic one: a pair's side is under that side's policy, and an entry whose profile the
     engine does not name, as one with no worker, is under the policy the settings name. Under a
     supplied policy document `policy` is the profile's own name, and empty where the engine names
-    none: the settings name nothing that runs there.
+    none: the settings name nothing that runs there. Custom profile names beyond 1,024 distinct
+    names per process or longer than 256 bytes collapse to `other`, sharing that label with a
+    profile literally named `other`.
   - The last entry is not always the response's `x-smg-routed-worker-id`. Under a document that
     picks a pair's decode behind its prefill, that decode may be decided again after the record is
     written: the record holds the prefill's entry alone. A decode the engine booked with its

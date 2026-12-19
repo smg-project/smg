@@ -40,7 +40,10 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
                     ports: (0, 0),
                 },
                 listed: true,
+                alive: true,
                 prior_received: 0,
+                prior_received_at_replace: 0,
+                prior_receipts: Vec::new(),
             })
             .collect(),
         later: Vec::new(),
@@ -50,6 +53,8 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
         specs: BTreeMap::new(),
         client: http::client().unwrap(),
         ports: HANDED.pick(0).unwrap(),
+        cleanup_errors: None,
+        before_reap: None,
     }
 }
 
@@ -129,12 +134,15 @@ pub(crate) fn serving(answer: impl Fn(usize) -> Value + Send + 'static) -> Strin
     writing(move |number| json_answer(&answer(number)))
 }
 
-/// A server on loopback port `port` that answers every request with status
-/// 200 and `body`.
-fn serving_on(port: u16, body: Value) -> String {
-    writing_on(TcpListener::bind((HOST, port)).unwrap(), move |_| {
-        json_answer(&body)
-    })
+/// A mock worker's admin API for `listener` reporting `requests` received on
+/// `/admin/ops/all` and an empty page on `/admin/received`.
+pub(crate) fn idle_admin(listener: &str, requests: u64) -> String {
+    let body = json!({
+        "workers": [{ "worker": listener, "requests": requests }],
+        "records": [],
+        "next": 0,
+    });
+    serving(move |_| body.clone())
 }
 
 /// An answer of status 200 with the JSON `body`.
@@ -152,6 +160,17 @@ fn json_answer(body: &Value) -> String {
 /// than follows it, a request gets an answer that is cut.
 pub(crate) fn hanging_up(answer: &'static str) -> String {
     writing(move |_| answer.to_string())
+}
+
+#[tokio::test]
+async fn idle_admin_answers_received_and_receipts() {
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let admin = idle_admin("http:7001", 3);
+    with_admin(&mut bed, "a", &admin, "http:7001");
+    let client = http::client().unwrap();
+    let worker = bed.worker("a").unwrap();
+    assert_eq!(bed.received(&client, worker).await.unwrap(), 3);
+    assert!(bed.receipts(&client, worker).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -838,6 +857,11 @@ fn port_after(words: &str, flag: &str) -> u16 {
 /// bind fails, and the bed starts again on new ports.
 #[tokio::test]
 async fn a_bed_whose_port_was_taken_before_its_worker_bound_it_starts_on_its_second_try() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
     use tokio::sync::mpsc;
 
     let root = tempfile::tempdir().unwrap();
@@ -846,8 +870,47 @@ async fn a_bed_whose_port_was_taken_before_its_worker_bound_it_starts_on_its_sec
         "apiVersion: smg.policy/v1\n",
     );
     let dir = root.path().join("run");
-    // Each program sends its words to a pipe and lives on: the test plays its
-    // part on the ports those words name.
+    // Every port for both tries is bound up front so no other process can take one.
+    let g1 = TcpListener::bind((HOST, 0)).unwrap();
+    let gm1 = TcpListener::bind((HOST, 0)).unwrap();
+    let taken = TcpListener::bind((HOST, 0)).unwrap();
+    let taken_port = taken.local_addr().unwrap().port();
+    let wa1 = port_of(&hanging_up(""));
+    let w2 = port_of(&serving(|_| json!({})));
+    let ops = json!({ "workers": [{ "worker": format!("http:{w2}") }] });
+    let worker_ready = Arc::new(AtomicBool::new(false));
+    let ready = Arc::clone(&worker_ready);
+    let wa2 = port_of(&writing(move |_| {
+        if ready.load(Ordering::Acquire) {
+            json_answer(&ops)
+        } else {
+            String::new()
+        }
+    }));
+    let url = format!("http://{HOST}:{w2}");
+    let list = json!({ "workers": [{ "url": url, "is_healthy": true }] });
+    let gateway_ready = Arc::new(AtomicBool::new(false));
+    let ready = Arc::clone(&gateway_ready);
+    let g2 = port_of(&writing(move |_| {
+        if ready.load(Ordering::Acquire) {
+            json_answer(&list)
+        } else {
+            String::new()
+        }
+    }));
+    let gm2 = TcpListener::bind((HOST, 0)).unwrap();
+    let source = ports::preset([
+        g1.local_addr().unwrap().port(),
+        gm1.local_addr().unwrap().port(),
+        taken_port,
+        wa1,
+        g2,
+        gm2.local_addr().unwrap().port(),
+        w2,
+        wa2,
+    ]);
+    // Each program sends its words to a pipe and lives on: the test checks the
+    // ports those words name, then lets the matching pre-bound server answer.
     let started = root.path().join("started");
     let made = std::process::Command::new("mkfifo").arg(&started).status();
     assert!(made.unwrap().success());
@@ -872,8 +935,7 @@ async fn a_bed_whose_port_was_taken_before_its_worker_bound_it_starts_on_its_sec
     let log = dir.join("worker-only.log");
     let play = async {
         let first = words.recv().await.unwrap();
-        let taken_port = port_after(&first, "--http-base-port");
-        let taken = TcpListener::bind((HOST, taken_port)).unwrap();
+        assert_eq!(port_after(&first, "--http-base-port"), taken_port);
         let refused = TcpListener::bind((HOST, taken_port)).unwrap_err();
         let mut worker_log = fs::OpenOptions::new().append(true).open(&log).unwrap();
         writeln!(
@@ -882,31 +944,29 @@ async fn a_bed_whose_port_was_taken_before_its_worker_bound_it_starts_on_its_sec
         )
         .unwrap();
         let second = words.recv().await.unwrap();
-        let port = port_after(&second, "--http-base-port");
-        let ops = json!({ "workers": [{ "worker": format!("http:{port}") }] });
-        serving_on(port_after(&second, "--admin-port"), ops);
-        serving_on(port, json!({}));
+        assert_eq!(port_after(&second, "--http-base-port"), w2);
+        assert_eq!(port_after(&second, "--admin-port"), wa2);
+        worker_ready.store(true, Ordering::Release);
         let gateway = words.recv().await.unwrap();
-        let url = format!("http://{HOST}:{port}");
-        let list = json!({ "workers": [{ "url": url, "is_healthy": true }] });
-        serving_on(port_after(&gateway, "--port"), list);
-        (taken, url)
+        assert_eq!(port_after(&gateway, "--port"), g2);
+        gateway_ready.store(true, Ordering::Release);
     };
     let client = http::client().unwrap();
-    let start = Bed::start(&only, &programs, &dir, &client);
+    let start = Bed::start_from(&only, &programs, &dir, &client, &source);
     tokio::pin!(start);
-    let (taken, url) = tokio::select! {
+    tokio::select! {
         biased;
-        played = play => played,
+        () = play => {}
         ended = &mut start => match ended {
             Ok(_) => panic!("the bed came up on its first try"),
             Err(error) => panic!("{error:#}"),
         },
-    };
+    }
     let bed = start.await.unwrap();
     assert_eq!(bed.workers[0].url, url);
     assert_ne!(url, format!("http://{}", taken.local_addr().unwrap()));
     bed.stop().await;
+    drop((g1, gm1, gm2, taken));
     reader.join().unwrap();
 }
 
@@ -1381,18 +1441,26 @@ fn listing(port: u16) -> String {
     ok(&format!(r#"{{"workers":[{{"worker":"http:{port}"}}]}}"#))
 }
 
+/// A test server's port that answers `answer` once `marker` exists, and hangs
+/// up before.
+fn answering_once(marker: PathBuf, answer: String) -> u16 {
+    port_of(&writing(move |_| {
+        if marker.exists() {
+            answer.clone()
+        } else {
+            String::new()
+        }
+    }))
+}
+
 /// A bed in `root` whose worker `c` starts later as a stand-in that does
 /// `does`, and the ports kept for it. A test server on each answers as the
 /// worker and its admin API once the stand-in has written `stand-in.up`,
 /// and hangs up before.
 fn bed_with_a_later_worker(root: &Path, does: &str) -> (Bed, (u16, u16)) {
-    let server = |answer: String| {
-        let up = root.join("stand-in.up");
-        let answer = move |_| up.exists().then(|| answer.clone());
-        port_of(&writing(move |number| answer(number).unwrap_or_default()))
-    };
-    let worker = server(ok(""));
-    let ports = (worker, server(listing(worker)));
+    let up = root.join("stand-in.up");
+    let worker = answering_once(up.clone(), ok(""));
+    let ports = (worker, answering_once(up, listing(worker)));
     let mut bed = bed_of(&[]);
     bed.gateways.clear();
     bed.dir = root.to_path_buf();
@@ -1443,6 +1511,14 @@ async fn a_later_start_that_fails_leaves_its_bed_as_it_was_and_a_taken_port_move
     for (does, expected) in cases {
         let root = tempfile::tempdir().unwrap();
         let (mut bed, kept) = bed_with_a_later_worker(root.path(), does);
+        let retry_ports: Vec<u16> = if expected.moved {
+            (0..2 * (START_TRIES as usize - 1))
+                .map(|_| port_of(&hanging_up("")))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        bed.ports = ports::preset(retry_ports).pick(0).unwrap();
         let ended = match bed.start_later("c").await {
             Ok(()) => "up".to_string(),
             Err(failed) => format!("{failed:#}").lines().take(1).collect(),
@@ -1477,34 +1553,27 @@ async fn a_later_worker_whose_start_failed_starts_when_told_again() {
 }
 
 /// The stand-in finds a port taken at its first start. At its second it writes
-/// its ports into a pipe, and servers of the test's own then answer on them.
+/// its new ports and marks itself up, and pre-bound servers answer on them.
 #[tokio::test]
 async fn a_later_worker_that_found_a_port_taken_comes_up_on_new_ports() {
     let root = tempfile::tempdir().unwrap();
-    let pipe = root.path().join("stand-in.ports");
-    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
-    assert!(made.unwrap().success());
-    thread::spawn(move || {
-        let ports = fs::read_to_string(pipe).unwrap();
-        let mut ports = ports.split_whitespace().map(|port| port.parse().unwrap());
-        let (worker, admin): (u16, u16) = (ports.next().unwrap(), ports.next().unwrap());
-        for (port, answer) in [(worker, ok("")), (admin, listing(worker))] {
-            let listener = TcpListener::bind((HOST, port)).unwrap();
-            thread::spawn(move || {
-                for stream in listener.incoming() {
-                    let mut stream = stream.unwrap();
-                    let _ = stream.read(&mut [0_u8; 4096]);
-                    let _ = stream.write_all(answer.as_bytes());
-                }
-            });
-        }
-    });
-    let does = "[ -e \"$0.again\" ] && { echo \"$4 $8\" > \"$0.ports\"; exec sleep 60; }\n\
+    let retry_up = root.path().join("stand-in.retry-up");
+    let next_worker = answering_once(retry_up.clone(), ok(""));
+    let next_admin = answering_once(retry_up, listing(next_worker));
+    let does =
+        "[ -e \"$0.again\" ] && { echo \"$4 $8\" > \"$0.ports\"; : > \"$0.retry-up\"; exec sleep 60; }\n\
                 : > \"$0.again\"; echo 'bind failed: Address already in use'; exec sleep 60";
     let (mut bed, kept) = bed_with_a_later_worker(root.path(), does);
+    bed.ports = ports::preset([next_worker, next_admin]).pick(0).unwrap();
     bed.start_later("c").await.unwrap();
     assert_eq!(started(&bed), ["worker-c"]);
+    assert_eq!(
+        bed.worker("c").unwrap().url,
+        format!("http://{HOST}:{next_worker}")
+    );
     assert_ne!(port_of(&bed.worker("c").unwrap().url), kept.0);
+    let reported = fs::read_to_string(root.path().join("stand-in.ports")).unwrap();
+    assert_eq!(reported.trim(), format!("{next_worker} {next_admin}"));
     let tries = fs::read_to_string(root.path().join("stand-in.tries")).unwrap();
     assert_eq!(tries.lines().count(), 2);
     bed.stop().await;
@@ -1582,36 +1651,402 @@ async fn a_worker_is_up_once_its_admin_api_lists_its_listener() {
 }
 
 #[tokio::test]
-async fn stop_program_handles_exited_child_and_keeps_child_tracked_on_error() {
-    #[expect(
-        unsafe_code,
-        reason = "reaping the test's own child to force ECHILD from waitpid"
-    )]
-    fn reap_externally(pid: u32) {
-        use std::io::{Error, ErrorKind};
+async fn each_program_writes_its_pid_file_and_removes_it_on_stop_or_drop() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
 
-        let pid = libc::pid_t::try_from(pid).unwrap();
-        let mut status = 0;
-        loop {
-            // SAFETY: `pid` is the test's own child spawned above.
-            let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
-            if waited == pid {
-                return;
-            }
-            let err = Error::last_os_error();
-            assert_eq!(err.kind(), ErrorKind::Interrupted, "{err}");
-        }
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("run");
+    own_run_folder(&dir).unwrap();
+    let kept = root.path().join("kept.txt");
+    fs::write(&kept, "kept").unwrap();
+    symlink(&kept, dir.join("worker-a.pid")).unwrap();
+
+    // `spawn` writes an owner-only pid file without following links; `stop` removes it.
+    let mut bed = bed_of(&[]);
+    let mut sleeper = Command::new("sleep");
+    sleeper.arg("30");
+    bed.spawn("worker-a".to_string(), sleeper, &dir)
+        .await
+        .unwrap();
+    let pid_file = dir.join("worker-a.pid");
+    let pid = bed.programs[0].child.id().unwrap();
+    assert!(!pid_file.is_symlink());
+    assert_eq!(fs::read_to_string(&kept).unwrap(), "kept");
+    assert_eq!(fs::read_to_string(&pid_file).unwrap(), format!("{pid}\n"));
+    let mode = fs::metadata(&pid_file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0);
+    bed.stop().await;
+    assert!(!pid_file.exists());
+
+    // Dropping a bed kills, reaps, and removes the pid file.
+    let mut bed = bed_of(&[]);
+    let mut sleeper = Command::new("sleep");
+    sleeper.arg("30");
+    bed.spawn("worker-a".to_string(), sleeper, &dir)
+        .await
+        .unwrap();
+    assert!(pid_file.is_file());
+    drop(bed);
+    assert!(!pid_file.exists());
+
+    // A start removes stale pid files left behind by an earlier killed run.
+    let only = cell_in(
+        &root.path().join("cells/only"),
+        "apiVersion: smg.policy/v1\n",
+    );
+    fs::write(dir.join("gateway.pid"), format!("{}\n", i32::MAX)).unwrap();
+    let client = http::client().unwrap();
+    let Err(_) = Bed::start(&only, &stand_ins(), &dir, &client).await else {
+        panic!("a stand-in worker came up");
+    };
+    assert!(!dir.join("gateway.pid").exists());
+}
+
+#[tokio::test]
+async fn reaping_an_exited_program_in_all_alive_or_standing_removes_its_pid_file() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("run");
+    own_run_folder(&dir).unwrap();
+    let pid_file = dir.join("worker-a.pid");
+
+    let mut bed = bed_of(&[]);
+    bed.spawn("worker-a".to_string(), Command::new("true"), &dir)
+        .await
+        .unwrap();
+    assert!(pid_file.is_file());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while bed.all_alive().is_ok() {
+        assert!(Instant::now() < deadline, "exited program was not reaped");
+        sleep(Duration::from_millis(5)).await;
     }
+    assert!(
+        !pid_file.exists(),
+        "all_alive left pid file behind after reaping"
+    );
+    drop(bed);
 
+    let mut bed = bed_of(&[]);
+    bed.spawn("worker-a".to_string(), Command::new("true"), &dir)
+        .await
+        .unwrap();
+    assert!(pid_file.is_file());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while bed.standing().is_ok() {
+        assert!(Instant::now() < deadline, "exited program was not reaped");
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        !pid_file.exists(),
+        "standing left pid file behind after reaping"
+    );
+    drop(bed);
+}
+
+#[tokio::test]
+async fn reusing_a_run_folder_refuses_live_pid_files() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("run");
+    own_run_folder(&dir).unwrap();
+    let live_pid = std::process::id();
+    let pid_file = dir.join("gateway.pid");
+    fs::write(&pid_file, format!("{live_pid}\n")).unwrap();
+
+    let only = cell_in(
+        &root.path().join("cells/only"),
+        "apiVersion: smg.policy/v1\n",
+    );
+    let client = http::client().unwrap();
+    let error = format!(
+        "{:#}",
+        Bed::start(&only, &stand_ins(), &dir, &client)
+            .await
+            .err()
+            .expect("Bed::start should refuse a live pid file")
+    );
+    assert!(
+        error.contains(&live_pid.to_string()),
+        "expected live pid in error, got: {error}"
+    );
+    assert_eq!(
+        fs::read_to_string(&pid_file).unwrap(),
+        format!("{live_pid}\n"),
+        "Bed::start removed or overwrote live pid file"
+    );
+
+    let mut bed = bed_of(&[]);
+    let spawn_err = format!(
+        "{:#}",
+        bed.spawn("gateway".to_string(), Command::new("true"), &dir)
+            .await
+            .unwrap_err()
+    );
+    assert!(
+        spawn_err.contains(&live_pid.to_string()),
+        "expected live pid in spawn error, got: {spawn_err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&pid_file).unwrap(),
+        format!("{live_pid}\n"),
+        "spawn removed or overwrote live pid file"
+    );
+
+    // An unparsable pid file is also refused rather than treated as stale.
+    fs::write(&pid_file, "not-a-pid\n").unwrap();
+    let corrupt_err = format!("{:#}", own_run_folder(&dir).unwrap_err());
+    assert!(
+        corrupt_err.contains("valid process id"),
+        "expected invalid pid error, got: {corrupt_err}"
+    );
+    assert_eq!(fs::read_to_string(&pid_file).unwrap(), "not-a-pid\n");
+}
+
+#[tokio::test]
+async fn clear_pid_preserves_replacement_folder_and_file() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("run");
+    own_run_folder(&dir).unwrap();
+
+    // Moving the run folder and replacing it must not delete the replacement's pid file.
+    let mut bed = bed_of(&[]);
+    let mut sleeper = Command::new("sleep");
+    sleeper.arg("30");
+    bed.spawn("worker-a".to_string(), sleeper, &dir)
+        .await
+        .unwrap();
+    let moved = root.path().join("run-old");
+    fs::rename(&dir, &moved).unwrap();
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("worker-a.pid"), "12345\n").unwrap();
+    drop(bed);
+    assert_eq!(
+        fs::read_to_string(dir.join("worker-a.pid")).unwrap(),
+        "12345\n",
+        "teardown removed replacement folder's pid file"
+    );
+    assert!(
+        !moved.join("worker-a.pid").exists(),
+        "teardown left stale pid file in original moved folder"
+    );
+
+    // Replacing the pid file in place must leave the replacement file intact.
+    let in_place = root.path().join("run-in-place");
+    own_run_folder(&in_place).unwrap();
+    let mut bed = bed_of(&[]);
+    let mut sleeper = Command::new("sleep");
+    sleeper.arg("30");
+    bed.spawn("worker-a".to_string(), sleeper, &in_place)
+        .await
+        .unwrap();
+    fs::remove_file(in_place.join("worker-a.pid")).unwrap();
+    fs::write(in_place.join("worker-a.pid"), "54321\n").unwrap();
+    drop(bed);
+    assert_eq!(
+        fs::read_to_string(in_place.join("worker-a.pid")).unwrap(),
+        "54321\n",
+        "teardown removed in-place replacement pid file"
+    );
+
+    // A genuine removal error (unwritable directory) must be surfaced.
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if fs::metadata(&in_place).unwrap().uid() != 0 {
+        let locked = root.path().join("run-locked");
+        own_run_folder(&locked).unwrap();
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let mut bed = bed_of(&[]);
+        bed.cleanup_errors = Some(Arc::clone(&errors));
+        let mut sleeper = Command::new("sleep");
+        sleeper.arg("30");
+        bed.spawn("worker-a".to_string(), sleeper, &locked)
+            .await
+            .unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+        drop(bed);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        let recorded = errors.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "expected one removal error: {recorded:?}"
+        );
+        assert!(
+            recorded[0].contains("worker-a.pid"),
+            "removal error did not name pid file: {}",
+            recorded[0]
+        );
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "tests reap one child externally with waitpid to trigger ECHILD in Program::reap"
+)]
+fn reap_externally(pid: u32) {
+    let pid = i32::try_from(pid).unwrap();
+    let mut status = 0;
+    loop {
+        // SAFETY: waitpid writes to a valid stack integer for an owned child pid.
+        let rc = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        if rc == pid {
+            return;
+        }
+        let err = io::Error::last_os_error();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted, "{err}");
+    }
+}
+
+#[tokio::test]
+async fn reap_reports_timeout_and_wait_error_while_continuing_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("run");
+    own_run_folder(&dir).unwrap();
+
+    // Expired deadline: reports program name and PID and retains the pid file.
+    let mut bed = bed_of(&[]);
+    let mut sleeper = Command::new("sleep");
+    sleeper.arg("30");
+    bed.spawn("worker-a".to_string(), sleeper, &dir)
+        .await
+        .unwrap();
+    let pid = bed.programs[0].pid.unwrap();
+    let timeout_err = format!(
+        "{:#}",
+        bed.programs[0]
+            .reap(Instant::now())
+            .expect_err("reap should fail when deadline has expired")
+    );
+    assert!(
+        timeout_err.contains("worker-a") && timeout_err.contains(&pid.to_string()),
+        "timeout error missing name or pid: {timeout_err}"
+    );
+    assert!(
+        dir.join("worker-a.pid").is_file(),
+        "timed-out reap removed pid file"
+    );
+    drop(bed);
+    assert!(!dir.join("worker-a.pid").exists());
+
+    // `try_wait` error (ECHILD): reports name and PID, keeps its pid file,
+    // and still kills and reaps subsequent programs in the bed.
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let mut bed = bed_of(&[]);
+    bed.cleanup_errors = Some(Arc::clone(&errors));
+    bed.spawn("worker-a".to_string(), Command::new("true"), &dir)
+        .await
+        .unwrap();
+    let a_pid = bed.programs[0].pid.unwrap();
+    let mut sleeper = Command::new("sleep");
+    sleeper.arg("30");
+    bed.spawn("worker-b".to_string(), sleeper, &dir)
+        .await
+        .unwrap();
+    reap_externally(a_pid);
+    drop(bed);
+
+    let recorded = errors.lock().unwrap();
+    assert_eq!(recorded.len(), 1, "expected one reap error: {recorded:?}");
+    assert!(
+        recorded[0].contains("worker-a") && recorded[0].contains(&a_pid.to_string()),
+        "wait error missing name or pid: {}",
+        recorded[0]
+    );
+    assert!(
+        dir.join("worker-a.pid").is_file(),
+        "failed reap removed unresolved pid file"
+    );
+    assert!(
+        !dir.join("worker-b.pid").exists(),
+        "cleanup did not continue to reap worker-b"
+    );
+}
+
+#[tokio::test]
+async fn failed_pid_publish_keeps_child_registered_in_bed_for_drop_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("run");
+    own_run_folder(&dir).unwrap();
+
+    // A 240-byte name fits `<name>.log` (244 bytes) but makes the atomic
+    // `.partial` file name in `PublishedFile::publish` exceed NAME_MAX (255).
+    let long_name = "w".repeat(240);
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let mut bed = bed_of(&[]);
+    bed.cleanup_errors = Some(Arc::clone(&errors));
+    let err = bed
+        .spawn(long_name.clone(), Command::new("true"), &dir)
+        .await
+        .expect_err("oversized partial pid filename should fail publish");
+    assert!(
+        format!("{err:#}").contains(&long_name),
+        "unexpected error: {err:#}"
+    );
+    assert_eq!(
+        bed.programs.len(),
+        1,
+        "child must stay registered in Bed when pid publication fails"
+    );
+    let pid = bed.programs[0].pid.unwrap();
+    reap_externally(pid);
+    drop(bed);
+
+    let recorded = errors.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1, "expected one reap error: {recorded:?}");
+    assert!(
+        recorded[0].contains(&long_name) && recorded[0].contains(&pid.to_string()),
+        "reap error missing program name or pid: {}",
+        recorded[0]
+    );
+
+    // Without an external reap, dropping the bed kills and reaps the child cleanly.
+    let sleeper_name = "s".repeat(240);
+    let clean_errors = Arc::new(Mutex::new(Vec::new()));
+    let mut bed = bed_of(&[]);
+    bed.cleanup_errors = Some(Arc::clone(&clean_errors));
+    let mut sleeper = Command::new("sleep");
+    sleeper.arg("30");
+    bed.spawn(sleeper_name, sleeper, &dir)
+        .await
+        .expect_err("oversized partial pid filename should fail publish");
+    assert_eq!(bed.programs.len(), 1);
+    drop(bed);
+    assert!(
+        clean_errors.lock().unwrap().is_empty(),
+        "unexpected cleanup errors: {:?}",
+        clean_errors.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn standalone_program_spawn_writes_no_pid_file() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("run");
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut sleeper = Command::new("sleep");
+    sleeper.arg("30");
+    let program = Program::spawn("worker-a".to_string(), sleeper, &dir)
+        .await
+        .unwrap();
+    assert!(
+        !dir.join("worker-a.pid").exists(),
+        "standalone Program::spawn should not publish a pid file"
+    );
+    program.stop().await;
+}
+
+#[tokio::test]
+async fn stop_program_handles_exited_child_and_keeps_child_tracked_on_error() {
     let root = tempfile::tempdir().unwrap();
     let mut bed = bed_of(&[]);
 
     // An already-exited child is removed without error.
     let mut done = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+    let done_pid = done.id();
     done.wait().await.unwrap();
     bed.programs.push(Program {
         name: "worker-done".to_string(),
         log: root.path().join("worker-done.log"),
+        pid: done_pid,
+        pid_file: None,
         child: done,
     });
     bed.stop_program("worker-done").await.unwrap();
@@ -1623,6 +2058,8 @@ async fn stop_program_handles_exited_child_and_keeps_child_tracked_on_error() {
     bed.programs.push(Program {
         name: "worker-gone".to_string(),
         log: root.path().join("worker-gone.log"),
+        pid: Some(pid),
+        pid_file: None,
         child: gone,
     });
     reap_externally(pid);

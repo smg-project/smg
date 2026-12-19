@@ -753,10 +753,10 @@ fn stall_reason_of(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>) -> O
 /// probe reads (a ZMQ worker outright: its handshake is its health read);
 /// any other demotion is the health checker's to lift, at its success
 /// threshold. A reachable transport is not health: an engine whose
-/// `/health` answers 503 while it drains, or a servicer whose health is held
-/// through a warm-up, still relays KV batches and answers `GetLoads`, and a
-/// worker promoted on one of those takes requests its engine is not ready
-/// for.
+/// `/health` answers 503 while it drains still relays KV batches on open
+/// streams and answers `GetLoads` (as older servicers also do while held
+/// through a warm-up), and a worker promoted on one of those takes requests
+/// its engine is not ready for.
 pub fn on_contact(worker: &Arc<dyn Worker>) {
     let state = worker.runtime_state();
     let state = state.as_deref();
@@ -1265,7 +1265,7 @@ mod tests {
     use crate::{
         health::circuit_breaker::CircuitBreakerConfig,
         registry::event::{WorkerConnected, WorkerSignal},
-        test_support::BasicWorkerBuilder,
+        test_support::{no_health_check, BasicWorkerBuilder},
     };
 
     fn worker() -> Arc<dyn Worker> {
@@ -2150,7 +2150,7 @@ mod tests {
                 .circuit_breaker_config(CircuitBreakerConfig::default())
                 .build(),
         );
-        for _ in 0..8 {
+        for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
             w.record_circuit_breaker_outcome(false);
         }
         assert!(
@@ -2168,6 +2168,32 @@ mod tests {
         assert!(
             w.circuit_breaker_can_execute(),
             "back in routing at once, breaker closed"
+        );
+    }
+
+    #[test]
+    fn clearing_an_unreachable_veto_publishes_available_after_closing_the_breaker() {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig::default())
+                .build(),
+        );
+        for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
+            w.record_circuit_breaker_outcome(false);
+        }
+        assert!(!w.published_available());
+        set(
+            &w,
+            w.runtime_state().as_deref(),
+            Some(StallReason::Unreachable),
+            "test",
+        );
+        on_contact(&w);
+        assert!(w.stall_reason().is_none());
+        assert!(
+            w.published_available(),
+            "resetting the breaker republishes smg_worker_state without waiting for a routing read"
         );
     }
 

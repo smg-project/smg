@@ -1,31 +1,25 @@
 //! Recycling pools for the large per-image vision buffers.
 //!
-//! The preprocess pipeline allocates tens of MB per image (the [C, H, W] f32
-//! tensor and the batched patch buffer are each large).
-//! Freshly-allocated buffers of this size bypass the allocator's reuse paths
-//! (glibc caps non-main-arena chunks at 64 MB and mmaps anything larger or
-//! colder), so every image pays tens of thousands of minor page faults; the
-//! fault path serializes process-wide and caps the data plane's effective
-//! parallelism. Recycling keeps the pages mapped and hot.
+//! The preprocess pipeline allocates tens of MB per image (the [C, H, W] f32 tensor and the
+//! batched patch buffer are each large). Freshly allocated buffers of this size bypass the
+//! allocator's reuse paths (glibc caps non-main-arena chunks at 64 MB and mmaps anything larger or
+//! colder), so every image pays tens of thousands of minor page faults; the fault path serializes
+//! process-wide and caps the data plane's effective parallelism. Recycling keeps the pages mapped
+//! and hot.
 //!
-//! A lock-free thread-local pool serves same-thread take/give (preprocess
-//! internals run on blocking-pool threads). The pool is capped to bound
-//! residency, in buffers and in the bytes of each: buffers beyond the cap are
-//! dropped, and one above [`THREAD_BUFFER_BOUND`] goes to the shelf below.
-//! A thread keeps buffers only
-//! once it has taken from the pool: a tensor's consuming write may run on a
-//! thread that never preprocesses (a runtime worker), and a pool there would
-//! hold the storage for the life of the thread without ever handing it out.
-//!
-//! A give on such a thread lays a buffer of [`SHELF_FLOOR`] bytes or more on
-//! one shelf the process shares, and a take that its own thread's pool does
-//! not serve reads the shelf before it allocates: so a tensor preprocessed on
-//! one thread and sent from another goes round, where each request allocated
-//! one and freed it. The shelf keeps at most [`SHELF_BOUND`] bytes, beside
-//! what the buffer pool keeps, and is emptied by the same call
-//! ([`trim_if_quiet`](crate::buffer_pool::trim_if_quiet)): a buffer no take
-//! needed for a whole period is freed. A shorter buffer never reaches the
-//! shelf's lock: its give on such a thread is a plain drop.
+//! - Thread pool: lock-free and thread-local, serves same-thread take/give (preprocess internals
+//!   run on blocking-pool threads). Capped in buffers and in the bytes of each: buffers beyond the
+//!   cap are dropped, and one above [`THREAD_BUFFER_BOUND`] goes to the shelf below.
+//! - A thread keeps buffers only once it has taken from the pool: a tensor's consuming write may
+//!   run on a thread that never preprocesses (a runtime worker), and a pool there would hold the
+//!   storage for the life of the thread without ever handing it out.
+//! - Shelf: a give on such a thread lays a buffer of [`SHELF_FLOOR`] bytes or more on one shelf
+//!   the process shares, and a take that its own thread's pool does not serve reads the shelf
+//!   before it allocates, so a tensor preprocessed on one thread and sent from another goes
+//!   round. The shelf keeps at most [`SHELF_BOUND`] bytes, beside what the buffer pool keeps, and
+//!   is emptied by the same call ([`trim_if_quiet`](crate::buffer_pool::trim_if_quiet)): a buffer
+//!   no take needed for a whole period is freed. A shorter buffer never reaches the shelf's lock:
+//!   its give on such a thread is a plain drop.
 
 use std::{
     cell::RefCell,
@@ -36,15 +30,12 @@ use std::{
 
 use crate::buffer_pool;
 
-/// Max recycled buffers kept per thread per class; excess is dropped. The
-/// vision path holds at most a couple of live tensors per request, so a small
-/// cap captures same-thread reuse.
+/// Max recycled buffers kept per thread per class; excess is dropped. The vision path holds at
+/// most a couple of live tensors per request, so a small cap captures same-thread reuse.
 const MAX_THREAD_POOLED: usize = 2;
 
-/// The largest buffer a thread keeps for itself, in bytes of capacity: a
-/// larger one goes to the shelf, which keeps it within [`SHELF_BOUND`] and
-/// frees it when no take needs it for a period. With [`MAX_THREAD_POOLED`]
-/// it bounds what a thread keeps for its life.
+/// The largest buffer a thread keeps for itself, in bytes of capacity; a larger one goes to the
+/// shelf. With [`MAX_THREAD_POOLED`] it bounds what a thread keeps for its life.
 const THREAD_BUFFER_BOUND: usize = 64 << 20;
 
 /// The shortest buffer the shelf keeps or hands out, in bytes: below it a
@@ -99,7 +90,6 @@ impl<T> Shelf<T> {
         self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The bytes a buffer of `cap` elements holds.
     const fn bytes(cap: usize) -> usize {
         cap.saturating_mul(size_of::<T>())
     }
@@ -129,9 +119,8 @@ impl<T> Shelf<T> {
         Some(buffer)
     }
 
-    /// `buffer` for a later take of any thread: kept where it holds
-    /// [`SHELF_FLOOR`] bytes or more and the bound has room, freed as
-    /// before otherwise, after the lock is released.
+    /// `buffer` for a later take of any thread: kept where it holds [`SHELF_FLOOR`] bytes or more
+    /// and the bound has room, dropped otherwise, after the lock is released.
     fn give(&self, buffer: Vec<T>) {
         let bytes = Self::bytes(buffer.capacity());
         if bytes < SHELF_FLOOR {
@@ -238,17 +227,14 @@ macro_rules! pool_impl {
             v
         }
 
-        /// Return a buffer for reuse by a later take. Kept by this thread
-        /// only where it has taken from the pool (one of its producers); on
-        /// any other thread nothing would ever take it there, so the buffer
-        /// goes to the process's shelf for the takes of the threads that
-        /// do, or is dropped where the shelf keeps no buffer of its size or
-        /// has no room. A buffer of more than [`THREAD_BUFFER_BOUND`] bytes
-        /// takes the same road on a producer. A full pool gives up its
-        /// smallest buffer for a larger one. A give that runs while the
-        /// thread's locals are being
-        /// destroyed, behind the pool's own slot (a buffer dropped by another
-        /// local's destructor), drops the buffer.
+        /// Return a buffer for reuse by a later take. This thread keeps it only where it has taken
+        /// from the pool (one of its producers); on any other thread nothing would ever take it
+        /// there, so it goes to the process's shelf for the takes of the threads that do, or is
+        /// dropped where the shelf keeps no buffer of its size or has no room. A buffer of more
+        /// than [`THREAD_BUFFER_BOUND`] bytes takes the same road on a producer. A full pool gives
+        /// up its smallest buffer for a larger one. A give that runs while the thread's locals are
+        /// being destroyed, behind the pool's own slot (a buffer dropped by another local's
+        /// destructor), drops the buffer.
         pub fn $give(v: Vec<$ty>) {
             if v.capacity() == 0 {
                 return;
@@ -326,6 +312,24 @@ pub(crate) fn try_take_f32_cap(cap: usize) -> Result<Vec<f32>, TryReserveError> 
     Ok(v)
 }
 
+/// Takes a `Vec<f32>` of at least `cap` capacity from [`F32_SHELF`] without
+/// touching `F32_LOCAL`, or reserves fresh storage. Returned elements up to
+/// `len` may hold stale values: whole-write callers truncate/resize and append
+/// callers clear.
+pub(crate) fn try_take_f32_from_shelf(cap: usize) -> Result<Vec<f32>, TryReserveError> {
+    try_take_f32_from(&F32_SHELF, cap)
+}
+
+/// Takes a `Vec<f32>` of at least `cap` capacity from `shelf` without touching
+/// `F32_LOCAL`, or reserves fresh storage without zero-filling reused elements.
+fn try_take_f32_from(shelf: &Shelf<f32>, cap: usize) -> Result<Vec<f32>, TryReserveError> {
+    let mut v = shelf.take(cap).unwrap_or_default();
+    if v.capacity() < cap {
+        v.try_reserve_exact(cap - v.len())?;
+    }
+    Ok(v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,8 +361,7 @@ mod tests {
             assert_eq!(held_f32(), 1, "a buffer of the bound is kept");
             give_f32(Vec::with_capacity(floats + 1));
             assert_eq!(held_f32(), 1, "a buffer above the bound is not");
-            // The shelf took it: take it back, so the shelf is left as this
-            // test found it.
+            // The shelf took it: take it back, so the shelf is left as this test found it.
             drop(take_f32_cap(floats + 1));
         })
         .join()
@@ -445,9 +448,8 @@ mod tests {
         .unwrap();
     }
 
-    /// A buffer another local's destructor drops reaches the give behind the
-    /// destruction of this thread's pool: it is dropped. `LocalKey::with`
-    /// panics there, and a panic in a destructor of a local ends the process.
+    /// A buffer another local's destructor gives behind the pool's destruction is dropped:
+    /// `LocalKey::with` panics there, and a panic in a local's destructor ends the process.
     #[test]
     fn a_give_behind_the_thread_s_pool_is_a_plain_drop() {
         struct GivesAtExit(RefCell<Vec<f32>>);
@@ -555,5 +557,82 @@ mod tests {
         assert_eq!(shelf.trim_if_quiet(), 2 * MIB, "the one set aside is freed");
         assert_eq!(shelf.held(), 0, "the shelf at rest is empty");
         assert_eq!(shelf.trim_if_quiet(), 0);
+    }
+    /// Pins local-shelf reuse without zero-fill and exact capacity on a miss.
+    #[test]
+    fn shelf_take_reuses_dirty_buffer_without_zero_fill() {
+        let shelf = Shelf::<f32>::new();
+        let len = (SHELF_FLOOR / size_of::<f32>()) + 32_771;
+        let fresh = try_take_f32_from(&shelf, len).unwrap();
+        assert!(fresh.is_empty() && fresh.capacity() >= len);
+
+        let dirty = vec![f32::NAN; len];
+        let dirty_ptr = dirty.as_ptr() as usize;
+        shelf.give(dirty);
+
+        let reused = try_take_f32_from(&shelf, len).unwrap();
+        assert_eq!(
+            reused.as_ptr() as usize,
+            dirty_ptr,
+            "must reuse shelf buffer"
+        );
+        assert_eq!(reused.len(), len);
+        assert!(
+            reused[0].is_nan(),
+            "shelf take must not zero-fill dirty storage"
+        );
+
+        // Returning to the shelf feeds a shorter take without zero-fill.
+        shelf.give(reused);
+        let short_len = len - 16_000;
+        let shorter = try_take_f32_from(&shelf, short_len).unwrap();
+        assert_eq!(shorter.as_ptr() as usize, dirty_ptr);
+        assert!(shorter.len() >= short_len && shorter[0].is_nan());
+    }
+
+    /// Pins that `try_take_f32_from_shelf` never initializes `F32_LOCAL`.
+    #[test]
+    fn shelf_take_leaves_thread_pool_uninitialized() {
+        std::thread::spawn(|| {
+            let small = try_take_f32_from_shelf(16).unwrap();
+            assert!(small.capacity() >= 16);
+            assert!(
+                F32_LOCAL.with(|p| p.borrow().is_none()),
+                "below-floor shelf take must not initialize F32_LOCAL"
+            );
+            let large = try_take_f32_from_shelf(floats(1)).unwrap();
+            assert!(large.capacity() >= floats(1));
+            assert!(
+                F32_LOCAL.with(|p| p.borrow().is_none()),
+                "above-floor shelf take must not initialize F32_LOCAL"
+            );
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Pins that a shelf take below [`SHELF_FLOOR`] never acquires the shelf lock.
+    #[test]
+    fn shelf_take_below_floor_never_locks_shelf() {
+        use std::{
+            sync::{mpsc, Arc},
+            time::Duration,
+        };
+
+        let shelf = Arc::new(Shelf::<f32>::new());
+        let held = shelf.kept();
+        let (tx, rx) = mpsc::channel();
+        let shelf_t = Arc::clone(&shelf);
+        let jh = std::thread::spawn(move || {
+            let v = try_take_f32_from(&shelf_t, 16).unwrap();
+            assert!(v.capacity() >= 16);
+            assert!(F32_LOCAL.with(|p| p.borrow().is_none()));
+            let _ = tx.send(());
+        });
+        // Long bound avoids scheduling flakes while the guard still catches locking.
+        let finished = rx.recv_timeout(Duration::from_secs(10)).is_ok();
+        drop(held);
+        jh.join().unwrap();
+        assert!(finished, "take below SHELF_FLOOR must not lock Shelf");
     }
 }

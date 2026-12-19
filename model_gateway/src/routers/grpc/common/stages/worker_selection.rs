@@ -839,6 +839,27 @@ impl<'a> SelectionInputs<'a> {
     }
 }
 
+/// What a request states to Grand Central of its caller (`meta`), for the
+/// first selection and a regular retry alike. Where the route charges the
+/// tenant rate limiter (`charged`: it handed the request a cell) and the
+/// request names a caller, the body's size is stated too: `tokens`, which
+/// `Callers::states_sized` evaluates only under a spec that limits tokens.
+#[inline]
+fn state_caller(
+    policies: &PolicyRegistry,
+    meta: Option<&crate::middleware::TenantRequestMeta>,
+    charged: bool,
+    tokens: impl FnOnce() -> usize,
+) -> placement::Stated {
+    let stated = placement::Stated::nothing();
+    let callers = policies.callers();
+    if !charged || meta.is_none() {
+        return callers.states(stated, meta);
+    }
+    let size = || u32::try_from(tokens()).unwrap_or(u32::MAX);
+    callers.states_sized(stated, meta, size)
+}
+
 impl WorkerSelectionStage {
     /// The selection behind [`Self::execute`]; a refusal it returns
     /// is reported there by [`Self::report_refusal`]. The request's inputs are
@@ -915,14 +936,12 @@ impl WorkerSelectionStage {
         // by this one call.
         let (policies, input) = (&self.policy_registry, &ctx.input);
         let caller = move || {
-            let meta = &input.tenant_request_meta;
-            let stated = placement::Stated::nothing();
-            let callers = policies.callers();
-            if input.rate_limit_cell.is_none() || meta.is_none() {
-                return callers.states(stated, meta.as_ref());
-            }
-            let size = || u32::try_from(prep.total_input_token_count()).unwrap_or(u32::MAX);
-            callers.states_sized(stated, meta.as_ref(), size)
+            state_caller(
+                policies,
+                input.tenant_request_meta.as_ref(),
+                input.rate_limit_cell.is_some(),
+                || prep.total_input_token_count(),
+            )
         };
         let (workers, prefill_guard) = match self.mode {
             WorkerSelectionMode::Regular => {
@@ -1396,12 +1415,17 @@ impl WorkerSelectionStage {
             WorkerSelectionMode::Regular => {
                 // The request's caller, stated to Grand Central again off
                 // the meta the build kept, under the spec in force at this
-                // attempt. The placement makes this call only where the
+                // attempt. As on the first attempt, a chargeable regular retry
+                // also states the retained plan's token count when the spec
+                // limits tokens. The placement makes this call only where the
                 // engine decides.
-                let (policies, caller) = (&self.policy_registry, ctx.caller.as_ref());
+                let (policies, caller, charged) = (
+                    &self.policy_registry,
+                    ctx.caller.as_ref(),
+                    ctx.rate_limit_cell.is_some(),
+                );
                 let restated = move || {
-                    let stated = placement::Stated::nothing();
-                    policies.callers().states(stated, caller)
+                    state_caller(policies, caller, charged, || plan.total_input_token_count())
                 };
                 // The registry's engine is read once, as at a first
                 // attempt. A gateway that started none is under no
@@ -3309,13 +3333,14 @@ impl WorkerSelectionStage {
     }
 
     /// The line and marker of a refusal the stage answers on its own: a
-    /// `no_available_workers` 503 or a `model_not_found` 404, reported once
-    /// per refusal through [`placement::report_refusal`] with the stage's
-    /// mode and the pools it draws from, under the model's allowance. Called
-    /// at the stage's entry points and by the pipeline for a refusal another
-    /// stage answered unreported (the preparation stage's 404 for a model
-    /// nobody serves). Every other response, and a refusal already marked,
-    /// passes through unchanged.
+    /// `no_available_workers` 503, a `worker_overload_protection_shed` 503, or
+    /// a `model_not_found` 404, reported once per refusal through
+    /// [`placement::report_refusal`] with the stage's mode and the pools it
+    /// draws from, under the model's allowance. Called at the stage's entry
+    /// points and by the pipeline for a refusal another stage answered
+    /// unreported (the preparation stage's 404 for a model nobody serves, or a
+    /// PD decode-admission / retry shed). Every other response, and a refusal
+    /// already marked, passes through unchanged.
     pub(crate) fn report_refusal(
         &self,
         function: &'static str,
@@ -12285,6 +12310,7 @@ mod tests {
         let prefills = snapshot.pool(RoutingPool::GrpcPrefill);
         assert_eq!((encoders.len(), prefills.len()), (12, 12));
         assert!(!columns.pushes);
+        assert!(columns.prepared_input);
         let mut handed = 0;
         for (encoder, of) in encoders.iter().zip(&columns.facts) {
             assert_eq!(of.handoff, store::EncodeHandoff::PreparedInput);
@@ -14569,6 +14595,7 @@ mod tests {
         assert_eq!(columns.facts.len(), 5);
         assert_eq!(columns.prefill_classes.len(), 5);
         assert!(columns.pushes);
+        assert!(columns.prepared_input);
         // Whether an encoder's form, as the engine's facts state it, is a push.
         let pushes = |form: store::EncodeHandoff| form == store::EncodeHandoff::Push;
 
@@ -14608,6 +14635,7 @@ mod tests {
         assert!(hinted.facts.iter().all(|of| *of == Default::default()));
         assert_eq!(hinted.prefill_classes[..], [0; 5]);
         assert!(!hinted.pushes);
+        assert!(!hinted.prepared_input);
         let hinted_again = snapshot.encode_columns(true, false, asked_once);
         assert!(std::ptr::eq(hinted, hinted_again));
 
@@ -14636,6 +14664,7 @@ mod tests {
         assert_eq!(sglang_detailed.class, 0);
         assert_eq!(detailed.prefill_classes[..], [0; 5]);
         assert!(!detailed.pushes);
+        assert!(detailed.prepared_input);
         let detailed_again = snapshot.encode_columns(false, true, asked_once);
         assert!(std::ptr::eq(detailed, detailed_again));
 
@@ -14652,6 +14681,7 @@ mod tests {
             .all(|of| *of == Default::default()));
         assert_eq!(hinted_and_detailed.prefill_classes[..], [0; 5]);
         assert!(!hinted_and_detailed.pushes);
+        assert!(!hinted_and_detailed.prepared_input);
         let hinted_and_detailed_again = snapshot.encode_columns(true, true, asked_once);
         assert!(std::ptr::eq(hinted_and_detailed, hinted_and_detailed_again));
     }

@@ -22,22 +22,31 @@ pub struct SpecChange {
 
 impl SpecChange {
     pub(super) fn check(&self) -> Result<()> {
-        let path = Path::new(&self.file);
-        ensure!(
-            path.file_name() == Some(OsStr::new(&self.file)) && !self.file.contains('\0'),
-            "`spec.file` must be a plain file name, got `{}`",
-            self.file
-        );
-        ensure!(
-            self.file != CELL_FILE,
-            "`spec.file` cannot name `{CELL_FILE}`"
-        );
-        Ok(())
+        check_plain_file(&self.file, "`spec.file`")
     }
 }
 
-/// Reads every file named by a `spec` step of `cell` from `dir`, refusing any
-/// step that repeats the spec in force.
+fn check_plain_file(file: &str, field: &str) -> Result<()> {
+    let path = Path::new(file);
+    ensure!(
+        path.file_name() == Some(OsStr::new(file)) && !file.contains('\0'),
+        "{field} must be a plain file name, got `{file}`"
+    );
+    ensure!(file != CELL_FILE, "{field} cannot name `{CELL_FILE}`");
+    Ok(())
+}
+
+pub(super) fn check_not_under_file(file: &str) -> Result<()> {
+    check_plain_file(file, "`not_under.file`")?;
+    ensure!(
+        file != SPEC_FILE,
+        "`not_under.file` cannot name `{SPEC_FILE}`"
+    );
+    Ok(())
+}
+
+/// Reads every file named by a `spec` step or `not_under` entry of `cell` from
+/// `dir`, refusing any entry that repeats the spec in force.
 pub(super) fn read_specs(
     dir: &Path,
     cell: &Cell,
@@ -60,12 +69,17 @@ pub(super) fn read_specs(
         };
         specs.insert(change.file.clone(), bytes);
     }
+    for file in cell.not_under_files() {
+        let bytes = files::read_document(&dir.join(file))
+            .with_context(|| format!("the `{file}` of the cell {name}"))?;
+        specs.insert(file.to_owned(), bytes);
+    }
     check_loaded(cell, spec_text, &specs).with_context(|| format!("the cell {name}"))?;
     Ok(specs)
 }
 
-/// Checks that every `spec` step's file is in `specs` and differs from the spec
-/// in force at that point in the script.
+/// Checks that every `spec` step and `not_under` file is in `specs` and
+/// differs from the spec in force.
 pub(super) fn check_loaded(
     cell: &Cell,
     spec_text: &[u8],
@@ -93,6 +107,19 @@ pub(super) fn check_loaded(
         if !change.refused {
             in_force = bytes.as_slice();
         }
+    }
+    for (index, file) in cell.not_under_files().enumerate() {
+        let at = || format!("entry {} of `not_under`", index + 1);
+        let bytes = specs
+            .get(file)
+            .with_context(|| format!("{}: the cell loaded no spec file `{file}`", at()))?;
+        read_spec(bytes).with_context(|| format!("{}: `{file}` is not a valid YAML spec", at()))?;
+        ensure!(
+            !same_spec(bytes, spec_text),
+            "{}: `{file}` matches `{SPEC_FILE}`: a neighbouring spec must differ from the \
+             cell's own spec",
+            at()
+        );
     }
     Ok(())
 }

@@ -3451,6 +3451,78 @@ async fn loads_only_streams_each_ranks_record_without_a_relay() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
+/// When the KV event relay latches a permanent dial failure, events
+/// subscriptions fail with `FAILED_PRECONDITION` while `loads_only` keeps
+/// streaming rank load records.
+#[tokio::test]
+async fn loads_only_streams_records_when_the_kv_relay_has_latched_failed() {
+    let mut model = model_info();
+    model.kv_events_endpoint = "bogus://nowhere".to_string();
+    model.kv_events_topic = "kv".to_string();
+    let mut h = harness(model, None).await;
+
+    let status = match tokio::time::timeout(
+        Duration::from_secs(5),
+        h.client
+            .subscribe_kv_events(common::SubscribeKvEventsRequest {
+                loads_only: false,
+                ..Default::default()
+            }),
+    )
+    .await
+    .expect("events call resolves")
+    {
+        Err(status) => status,
+        Ok(response) => {
+            let mut stream = response.into_inner();
+            tokio::time::timeout(Duration::from_secs(5), stream.message())
+                .await
+                .expect("stream ends when relay dial fails")
+                .expect_err("failed relay terminates open events stream")
+        }
+    };
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    assert!(status.message().contains("is down"), "{status}");
+
+    // Once the first attempt latched the failure (eager or lazy start),
+    // subsequent events subscriptions are refused immediately.
+    let latched = tokio::time::timeout(
+        Duration::from_secs(5),
+        h.client
+            .subscribe_kv_events(common::SubscribeKvEventsRequest {
+                loads_only: false,
+                ..Default::default()
+            }),
+    )
+    .await
+    .expect("latched events call resolves")
+    .map(|_| ())
+    .expect_err("latched relay immediately refuses events subscription");
+    assert_eq!(latched.code(), Code::FailedPrecondition);
+    assert!(latched.message().contains("is down"), "{latched}");
+
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(5),
+        h.client
+            .subscribe_kv_events(common::SubscribeKvEventsRequest {
+                loads_only: true,
+                ..Default::default()
+            }),
+    )
+    .await
+    .expect("loads_only call resolves")
+    .expect("loads_only still serves when relay is latched failed")
+    .into_inner();
+    let batch = tokio::time::timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("load record arrives")
+        .expect("stream stays open")
+        .expect("a batch");
+    assert!(batch.events.is_empty());
+    assert!(batch.load.as_ref().is_some_and(|load| load.load_only));
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
 /// The record the relay reads for a rank is the entry `GetLoads` lists for
 /// it, reported or not yet (the zero-filled entry with the servicer's own
 /// figures), rank 0 for a publisher that names no rank, and nothing for a
@@ -7379,9 +7451,7 @@ async fn tcp_servicer_refuses_ephemeral_port_zero_fallback_when_handshake_omits_
     })
     .expect("tcp servicer starts");
 
-    // Before handshake completes, a TCP servicer's KV relay is Pending:
-    // full SubscribeKvEvents returns retryable UNAVAILABLE (never permanent
-    // UNIMPLEMENTED), while loads_only still streams immediately.
+    // Before handshake, both SubscribeKvEvents modes return retryable UNAVAILABLE.
     assert!(
         !server.kv_relay_subscribed(),
         "pending TCP KV relay must not report subscribed before handshake"
@@ -7392,13 +7462,14 @@ async fn tcp_servicer_refuses_ephemeral_port_zero_fallback_when_handshake_omits_
         .await
         .expect_err("early SubscribeKvEvents before TCP handshake must be UNAVAILABLE");
     assert_eq!(early.code(), Code::Unavailable);
-    let _loads_only = client
+    let early_loads = client
         .subscribe_kv_events(common::SubscribeKvEventsRequest {
             loads_only: true,
             ..Default::default()
         })
         .await
-        .expect("loads_only succeeds even while KV relay is Pending");
+        .expect_err("early loads_only before TCP handshake must be UNAVAILABLE");
+    assert_eq!(early_loads.code(), Code::Unavailable);
 
     let _engine = connect_to_frontend(
         &tcp_addr,

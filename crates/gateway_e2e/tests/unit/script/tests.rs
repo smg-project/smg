@@ -3,7 +3,7 @@ use std::sync::mpsc;
 use serde_json::json;
 
 use super::*;
-use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+use crate::bed::tests::{bed_of, gateway_of, idle_admin, metrics_of, serving, with_admin, writing};
 
 pub(super) fn bed() -> Bed {
     bed_of(&[
@@ -133,7 +133,7 @@ async fn a_stated_load_goes_to_the_workers_admin_api_and_a_refusal_fails_it() {
     let mut bed = bed();
     let load = json!({ "num_waiting_reqs": 8 });
     let client = http::client().unwrap();
-    with_admin(&mut bed, "busy", &serving(|_| json!({})), "http:7002");
+    with_admin(&mut bed, "busy", &idle_admin("http:7002", 0), "http:7002");
     let busy = bed.worker("busy").unwrap().clone();
     bed.state_load(&client, &busy, &load).await.unwrap();
     let refusing = writing(|_| {
@@ -210,5 +210,170 @@ expect:
         reads.load(Ordering::SeqCst) >= 7,
         "{} reads",
         reads.load(Ordering::SeqCst)
+    );
+}
+
+#[tokio::test]
+async fn failing_receipt_collection_queries_each_worker_once() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let mut bed = bed_of(&[
+        ("a", "http://127.0.0.1:7001"),
+        ("b", "http://127.0.0.1:7002"),
+    ]);
+    let hits_a = Arc::new(AtomicUsize::new(0));
+    let hits_b = Arc::new(AtomicUsize::new(0));
+    let count_a = Arc::clone(&hits_a);
+    let count_b = Arc::clone(&hits_b);
+    let admin_a = writing(move |read| {
+        count_a.fetch_add(1, Ordering::SeqCst);
+        let body = if read == 0 {
+            json!({ "workers": [{ "worker": "http:7001", "requests": 1 }] })
+        } else {
+            json!({
+                "records": [{
+                    "seq": 1, "arrived_unix_ns": 100, "worker": "http:7001",
+                    "role": null, "request_id": "", "x_request_id": "e2e-1-one"
+                }],
+                "next": 1
+            })
+        }
+        .to_string();
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let admin_b = writing(move |read| {
+        count_b.fetch_add(1, Ordering::SeqCst);
+        if read == 0 {
+            let body = json!({ "workers": [{ "worker": "http:7002", "requests": 0 }] }).to_string();
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        } else {
+            "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                .to_string()
+        }
+    });
+    with_admin(&mut bed, "a", &admin_a, "http:7001");
+    with_admin(&mut bed, "b", &admin_b, "http:7002");
+    *gateway_of(&mut bed) = serving(|_| json!({ "ok": true }));
+    *metrics_of(&mut bed) = format!(
+        "{}/metrics",
+        writing(|_| "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into())
+    );
+    let cell = crate::cell::parse(
+        "
+shows: Receipt failure does not re-query workers.
+workers: [{ name: a }, { name: b }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+",
+    )
+    .unwrap();
+    let client = http::client().unwrap();
+    let (seen, ran) = run_to_end(&cell, &mut bed, &client).await;
+    assert!(ran.is_err());
+    assert_eq!(seen.receipts.workers_of("e2e-1-one"), ["a"]);
+    // One call each for `/admin/ops/all` in `finish_seen`, and one call each for `/admin/received`.
+    assert_eq!(hits_a.load(Ordering::SeqCst), 2);
+    assert_eq!(hits_b.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn generated_id_skips_later_sends_explicit_x_request_id() {
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let admin = idle_admin("http:7001", 2);
+    with_admin(&mut bed, "a", &admin, "http:7001");
+    *gateway_of(&mut bed) = serving(|_| json!({ "ok": true }));
+    *metrics_of(&mut bed) = format!(
+        "{}/metrics",
+        writing(|_| "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into())
+    );
+    let cell = crate::cell::parse(
+        "
+shows: Later send explicitly uses the first generated id name.
+workers: [{ name: a }]
+script:
+  - send: { as: first }
+  - send: { as: second, headers: { x-request-id: e2e-1-first } }
+expect:
+  - answers: { of: first, status: 200 }
+  - answers: { of: second, status: 200 }
+",
+    )
+    .unwrap();
+    let client = http::client().unwrap();
+    let (seen, ran) = run_to_end(&cell, &mut bed, &client).await;
+    ran.unwrap();
+    let first_id = &seen.answers["first"][0].id;
+    let second_id = &seen.answers["second"][0].id;
+    assert_eq!(second_id, "e2e-1-first");
+    assert_ne!(first_id, second_id);
+}
+
+#[tokio::test]
+async fn step_error_attaches_receipt_collection_failure_as_context() {
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let failing_admin = writing(|_| {
+        "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            .to_string()
+    });
+    with_admin(&mut bed, "a", &failing_admin, "http:7001");
+    *gateway_of(&mut bed) = serving(|_| json!({ "ok": true }));
+    *metrics_of(&mut bed) = format!(
+        "{}/metrics",
+        writing(|_| "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into())
+    );
+    let cell = crate::cell::parse(
+        "
+shows: Script error preserves receipt collection error.
+workers: [{ name: a }]
+script:
+  - until: { metric: { name: smg_policy_admission_held, is: 99 }, within_ms: 50 }
+expect:
+  - received: { a: 0 }
+",
+    )
+    .unwrap();
+    let client = http::client().unwrap();
+    let (_, ran) = run_to_end(&cell, &mut bed, &client).await;
+    let err = format!("{:#}", ran.unwrap_err());
+    assert!(err.contains("step 1"), "{err}");
+    assert!(
+        err.contains("receipts") && err.contains("500"),
+        "missing receipt collection error: {err}"
+    );
+}
+
+#[test]
+fn seen_serializes_marks_and_open_ended_in_milliseconds() {
+    let empty = serde_json::to_value(Seen::default()).unwrap();
+    assert!(empty.get("marks_ms").is_none(), "{empty}");
+    assert!(empty.get("open_ended_ms").is_none(), "{empty}");
+
+    let seen = Seen {
+        marks: BTreeMap::from([("start".to_string(), Duration::from_millis(250))]),
+        open_ended: BTreeMap::from([
+            (
+                "ahead".to_string(),
+                vec![Some(Duration::from_millis(6000)), None],
+            ),
+            ("held".to_string(), vec![None]),
+        ]),
+        ..Seen::default()
+    };
+    let serialized = serde_json::to_value(&seen).unwrap();
+    assert_eq!(serialized["marks_ms"], json!({ "start": 250 }));
+    assert_eq!(
+        serialized["open_ended_ms"],
+        json!({ "ahead": [6000, null], "held": [null] })
     );
 }

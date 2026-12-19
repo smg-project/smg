@@ -29,7 +29,7 @@ pub use super::deepseek_v32::ThinkingMode;
 // own doc comments.
 use super::{
     deepseek_common::{
-        after_last_user, at_or_after_last_user, drop_thinking_messages, has_tools,
+        after_last_user, at_or_after_last_user, drop_thinking_messages_keeping, has_tools,
         merge_tool_messages, push_arguments_dsml, push_tools_and_response_format,
         render_system_message, render_v4_tools_template, sort_tool_results_by_call_order,
         task_sp_token, text, to_json, tool_schemas, tools_from_openai_format, DsmlTags,
@@ -42,8 +42,8 @@ use super::{
 // every `use` in this block; the version's own constants follow the imports).
 use super::{
     deepseek_common::{
-        mark_grounding_tokens, ASSISTANT, BOS, DSML, EOS, LATEST_REMINDER, THINKING_END,
-        THINKING_START, USER,
+        mark_grounding_tokens, PromptScratchHold, ASSISTANT, BOS, DSML, EOS, LATEST_REMINDER,
+        THINKING_END, THINKING_START, USER,
     },
     marks::{self, control},
 };
@@ -329,7 +329,7 @@ fn blocks_text(blocks: &[Value]) -> String {
 /// becomes a text block holding the placeholder and one without is refused,
 /// a tool result's list content is walked the same way, and a text block may
 /// not carry the placeholder; any other block stays as it is, for
-/// `render_content_block` to mark.
+/// `push_content_block` to mark.
 fn process_content_blocks(role: &str, blocks: &[Value]) -> Result<Vec<Value>, DsEncodingError> {
     blocks
         .iter()
@@ -430,6 +430,23 @@ fn find_last_turn_index(messages: &[Value]) -> Option<usize> {
     })
 }
 
+/// Whether a processed message holds an image: its content, or one of its
+/// content blocks, carries the image token the image pass wrote for it. The
+/// thinking drop keeps such a message (a developer turn before the last user
+/// turn), since the gateway plans every image a request carries: dropped,
+/// the image would leave the prompt one anchor short of the plan.
+fn holds_image(message: &Value) -> bool {
+    text(message, "content").contains(IMAGE)
+        || message
+            .get("content_blocks")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|block| text(block, "text").contains(IMAGE))
+            })
+}
+
 fn holds_tool_results_alone(message: &Value) -> bool {
     message
         .get("content_blocks")
@@ -446,6 +463,7 @@ fn holds_tool_results_alone(message: &Value) -> bool {
 /// reference's order, then the transition to the next turn.
 #[expect(clippy::too_many_arguments)]
 fn render_message<'m>(
+    prompt: &mut String,
     index: usize,
     messages: &'m [Value],
     carried_tools: Option<&Option<Vec<&'m Value>>>,
@@ -454,16 +472,16 @@ fn render_message<'m>(
     last_user_idx: Option<usize>,
     reasoning_effort: Option<ReasoningEffort>,
     effort_table: EffortTable,
-) -> Result<String, DsEncodingError> {
+) -> Result<(), DsEncodingError> {
     let mut turn = Turn::read(index, messages)?;
     if let Some(tools) = carried_tools {
         turn.tools.clone_from(tools);
     }
-    let mut prompt = render_prefix(&turn, thinking_mode, reasoning_effort, effort_table);
+    push_prefix(prompt, &turn, thinking_mode, reasoning_effort, effort_table);
     match turn.role {
-        "system" => render_system(&turn, &mut prompt),
-        "developer" => render_developer(&turn, &mut prompt)?,
-        "user" => render_user(&turn, &mut prompt),
+        "system" => render_system(&turn, prompt),
+        "developer" => render_developer(&turn, prompt)?,
+        "user" => render_user(&turn, prompt),
         "latest_reminder" => {
             prompt.push_str(LATEST_REMINDER);
             prompt.push_str(turn.content);
@@ -475,7 +493,7 @@ fn render_message<'m>(
             thinking_mode,
             drop_thinking,
             last_user_idx,
-            &mut prompt,
+            prompt,
         ),
         other => return Err(DsEncodingError::UnknownRole(other.to_string())),
     }
@@ -485,28 +503,26 @@ fn render_message<'m>(
         thinking_mode,
         drop_thinking,
         last_user_idx,
-        &mut prompt,
-    )?;
-    Ok(prompt)
+        prompt,
+    )
 }
 
-/// The system token when the conversation opens with a reasoning-effort
-/// prompt or a system message, then the reasoning-effort prompt (index 0,
-/// thinking mode only).
-fn render_prefix(
+/// Writes the system token when the conversation opens with a
+/// reasoning-effort prompt or a system message, then the reasoning-effort
+/// prompt (index 0, thinking mode only).
+fn push_prefix(
+    prompt: &mut String,
     turn: &Turn<'_>,
     thinking_mode: ThinkingMode,
     reasoning_effort: Option<ReasoningEffort>,
     effort_table: EffortTable,
-) -> String {
+) {
     let reasoning_effort_prompt =
         render_reasoning_effort(turn.index, thinking_mode, reasoning_effort, effort_table);
-    let mut prompt = String::new();
     if turn.index == 0 && (!reasoning_effort_prompt.is_empty() || turn.role == "system") {
         prompt.push_str(SYSTEM);
     }
     prompt.push_str(&reasoning_effort_prompt);
-    prompt
 }
 
 /// A system turn: a mid-conversation one carries its own system token; the
@@ -543,23 +559,32 @@ fn render_user(turn: &Turn<'_>, prompt: &mut String) {
         .filter(|blocks| !blocks.is_empty());
     match blocks {
         Some(blocks) => {
-            let parts: Vec<String> = blocks.iter().map(render_content_block).collect();
-            prompt.push_str(&parts.join("\n\n"));
+            for (index, block) in blocks.iter().enumerate() {
+                if index > 0 {
+                    prompt.push_str("\n\n");
+                }
+                push_content_block(prompt, block);
+            }
         }
         None => prompt.push_str(turn.content),
     }
 }
 
-/// One content block: its text, a tool result in its tags, or an
-/// `[Unsupported ...]` marker, as the reference renders them.
-fn render_content_block(block: &Value) -> String {
+/// Appends one content block to `prompt`: its text, a tool result in its
+/// tags, or an `[Unsupported ...]` marker, as the reference renders them.
+fn push_content_block(prompt: &mut String, block: &Value) {
     match text(block, "type") {
-        "text" => text(block, "text").to_string(),
-        "tool_result" => format!(
-            "<tool_result>{}</tool_result>",
-            tool_result_text(block.get("content"))
-        ),
-        other => format!("[Unsupported {other}]"),
+        "text" => prompt.push_str(text(block, "text")),
+        "tool_result" => {
+            prompt.push_str("<tool_result>");
+            prompt.push_str(&tool_result_text(block.get("content")));
+            prompt.push_str("</tool_result>");
+        }
+        other => {
+            prompt.push_str("[Unsupported ");
+            prompt.push_str(other);
+            prompt.push(']');
+        }
     }
 }
 
@@ -722,7 +747,7 @@ pub fn encode_messages(
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<String, DsEncodingError> {
-    render_messages(messages.to_vec(), None, thinking_mode, params)
+    render_messages(messages.to_vec(), None, None, thinking_mode, params)
         .map(|marked| marks::strip(&marked).into_owned())
 }
 
@@ -737,44 +762,66 @@ pub fn encode_messages(
 pub(crate) fn render_messages(
     mut messages: Vec<Value>,
     request_tools: Option<&[Value]>,
+    request_response_format: Option<Value>,
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
-) -> Result<String, DsEncodingError> {
+) -> Result<PromptScratchHold, DsEncodingError> {
     // The request's tools ride on the first system message, or on an empty
     // system message put ahead of the conversation when none stands (the
     // engine's rule); they are read where they lie, never copied into it.
     // The carrier keeps its rank among the system turns: no step below drops
     // or moves a system turn while tools are defined, and a turn that reads
     // as a system turn only once its marks (in a key or a value) are stripped
-    // stands ahead of it.
+    // stands ahead of it. The request's response format goes on the same
+    // message, as the message's own `response_format`, which the turn writes
+    // after the tools (DeepSeek's API writes it there); without tools it goes
+    // on a system message at the very start, an empty one put first when the
+    // conversation does not open with one (DeepSeek's API's rule). System
+    // turns survive the thinking drop, so it stays with them.
     let request_tools = request_tools.filter(|tools| !tools.is_empty());
+    let request_response_format = request_response_format.filter(truthy);
     let mut carrier_rank = 0;
-    if request_tools.is_some() {
-        match messages.iter().position(|m| text(m, "role") == "system") {
-            Some(index) => {
-                carrier_rank = marks::without_marks(&messages[..index])
-                    .iter()
-                    .filter(|m| text(m, "role") == "system")
-                    .count();
-            }
-            None => messages.insert(0, json!({ "role": "system", "content": "" })),
+    let carrier_index = if request_tools.is_some() {
+        Some(
+            match messages.iter().position(|m| text(m, "role") == "system") {
+                Some(index) => {
+                    carrier_rank = marks::without_marks(&messages[..index])
+                        .iter()
+                        .filter(|m| text(m, "role") == "system")
+                        .count();
+                    index
+                }
+                None => {
+                    messages.insert(0, json!({ "role": "system", "content": "" }));
+                    0
+                }
+            },
+        )
+    } else if request_response_format.is_some() {
+        if messages.first().is_none_or(|m| text(m, "role") != "system") {
+            messages.insert(0, json!({ "role": "system", "content": "" }));
         }
+        Some(0)
+    } else {
+        None
+    };
+    if let (Some(format), Some(carrier)) = (
+        request_response_format,
+        carrier_index.and_then(|index| messages[index].as_object_mut()),
+    ) {
+        carrier.insert("response_format".into(), format);
     }
     let request_tools = request_tools.map(marks::without_marks);
     // The engine's renderer hands the conversation to this encoder with a
     // `developer` message as written (its developer-to-system rewrite belongs
     // to its template path, which this encoder never takes), so the vendor
     // encoding's own rules apply: dropped before the last user-like turn with
-    // the thinking, a user turn otherwise.
+    // the thinking (unless it holds an image, see `holds_image`), a user turn
+    // otherwise.
     let messages = marks::into_without_marks(messages);
     let normalized = process_image_messages(messages)?;
     let merged = merge_tool_messages(normalized, IncomingBlocks::Kept);
     let mut full_messages = sort_tool_results_by_call_order(merged);
-    let mut prompt = if params.add_default_bos_token {
-        BOS.to_string()
-    } else {
-        String::new()
-    };
     // Thinking is never dropped from a conversation that defines tools.
     let mut effective_drop_thinking = params.drop_thinking;
     if request_tools.is_some() || full_messages.iter().any(has_tools) {
@@ -782,7 +829,13 @@ pub(crate) fn render_messages(
     }
     if thinking_mode == ThinkingMode::Thinking && effective_drop_thinking {
         let last_user_idx = find_last_turn_index(&full_messages);
-        full_messages = drop_thinking_messages(full_messages, last_user_idx, KEPT_ROLES);
+        full_messages =
+            drop_thinking_messages_keeping(full_messages, last_user_idx, KEPT_ROLES, holds_image);
+    }
+    let mut scratch = PromptScratchHold::take();
+    let prompt = scratch.buf();
+    if params.add_default_bos_token {
+        prompt.push_str(BOS);
     }
     let carrier = request_tools.as_ref().and_then(|_| {
         full_messages
@@ -798,7 +851,8 @@ pub(crate) fn render_messages(
         .filter(|tools| !tools.is_empty());
     let last_user_idx = find_last_turn_index(&full_messages);
     for idx in 0..full_messages.len() {
-        prompt.push_str(&render_message(
+        render_message(
+            prompt,
             idx,
             &full_messages,
             (carrier == Some(idx)).then_some(&carried_tools),
@@ -807,9 +861,9 @@ pub(crate) fn render_messages(
             last_user_idx,
             params.reasoning_effort,
             params.effort_table,
-        )?);
+        )?;
     }
-    Ok(prompt)
+    Ok(scratch)
 }
 
 // ---------------------------------------------------------------------------
@@ -832,6 +886,35 @@ mod tests {
             reasoning_effort: effort,
             effort_table: EffortTable::Rescaled,
         }
+    }
+
+    /// With thinking on and no tools, a developer turn before the last user
+    /// turn is dropped with the thinking, unless it holds an image: the
+    /// gateway plans every image a request carries, so the turn stays and its
+    /// image keeps its one anchor in the prompt.
+    #[test]
+    fn the_thinking_drop_keeps_a_turn_that_holds_an_image() {
+        let render = |developer: Value| {
+            let messages = [
+                json!({ "role": "developer", "content": developer }),
+                user("q"),
+            ];
+            encode_messages(&messages, ThinkingMode::Thinking, &params(None)).unwrap()
+        };
+
+        let text_only = render(json!("Be brief."));
+        assert!(!text_only.contains("Be brief."), "{text_only}");
+
+        let with_image = render(json!([
+            { "type": "text", "text": "Describe it." },
+            { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }
+        ]));
+        assert_eq!(
+            with_image.matches(IMAGE_PLACEHOLDER).count(),
+            1,
+            "{with_image}"
+        );
+        assert!(with_image.contains("Describe it."), "{with_image}");
     }
 
     #[test]
@@ -1287,7 +1370,9 @@ mod tests {
     #[test]
     fn bare_tool_role_reaching_render_message_errors() {
         let msgs = [json!({"role": "tool", "content": "x"})];
+        let mut prompt = String::new();
         let err = render_message(
+            &mut prompt,
             0,
             &msgs,
             None,
@@ -1621,7 +1706,9 @@ mod tests {
     }
 
     fn render(messages: Vec<Value>, tools: Option<&[Value]>) -> String {
-        render_messages(messages, tools, ThinkingMode::Chat, &params(None)).unwrap()
+        render_messages(messages, tools, None, ThinkingMode::Chat, &params(None))
+            .unwrap()
+            .to_owned()
     }
 
     fn weather_tools() -> Vec<Value> {

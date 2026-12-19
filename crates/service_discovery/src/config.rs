@@ -8,11 +8,11 @@ use serde::{de, Deserialize, Deserializer, Serialize};
 /// Why a provider refuses its settings.
 #[derive(Debug, thiserror::Error)]
 pub enum DiscoveryConfigError {
-    /// The settings break a rule no one field carries: `reason` says which.
+    /// A rule no one field carries is broken: `reason` says which.
     #[error("Validation failed: {reason}")]
     ValidationFailed { reason: String },
 
-    /// One field's value is refused: `field` names it, `value` shows it, `reason` says why.
+    /// One field's value is refused.
     #[error("Invalid value for field '{field}': {value} - {reason}")]
     InvalidValue {
         field: String,
@@ -21,7 +21,6 @@ pub enum DiscoveryConfigError {
     },
 }
 
-/// What resolving a provider's settings answers.
 pub type DiscoveryConfigResult<T> = Result<T, DiscoveryConfigError>;
 
 /// Worker discovery: the one provider that finds this host's workers, and its settings.
@@ -36,8 +35,7 @@ pub type DiscoveryConfigResult<T> = Result<T, DiscoveryConfigError>;
 ///   port: 8000
 /// ```
 ///
-/// A host's `discovery` field also reads the untagged flat Kubernetes object; see
-/// [`deserialize_discovery`].
+/// [`deserialize_discovery`] also reads the untagged flat Kubernetes object.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "provider", rename_all = "snake_case")]
 #[expect(
@@ -79,8 +77,8 @@ impl From<ConsulDiscoveryConfig> for DiscoveryConfig {
 ///
 /// The flat object has no `provider` tag and carries an `enabled` flag; a missing tag means
 /// Kubernetes, the only provider that object could describe. `enabled: false` becomes `None`
-/// here because canonical output has no `enabled` to carry the `false`: a disabled config read
-/// and written back must stay disabled.
+/// because canonical output has no `enabled`: a disabled config read and written back must
+/// stay disabled.
 ///
 /// Fields are read only after the object is buffered to find its tag, so a YAML scalar keeps
 /// its YAML type: a label value that looks like a number or boolean must be quoted
@@ -196,9 +194,8 @@ impl Default for KubernetesDiscoveryConfig {
     }
 }
 
-/// Default periodic-pass interval in seconds, the same for every provider: Slurm polls on it;
-/// the others apply changes as they happen and retry on it. [`KubernetesDiscoveryConfig`] keeps
-/// its own default, 120, for programmatic and serialized configuration.
+/// Default periodic-pass interval in seconds, for every provider: Slurm polls on it; the others
+/// apply changes as they happen and retry on it. [`KubernetesDiscoveryConfig`]'s `Default` is 120.
 pub const DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS: u64 = 30;
 
 fn default_discovery_check_interval_secs() -> u64 {
@@ -220,8 +217,8 @@ pub struct FileDiscoveryConfig {
 /// Slurm worker discovery: one worker on every node of each running job whose name maps to a type.
 ///
 /// Every `check_interval_secs`, `squeue` lists the running jobs with a mapped name, scoped to
-/// `user` (by default the user the host runs as) and, when given, `account` and `partition`;
-/// `scontrol` resolves each job's nodes, and every node serves one inference server on `port`.
+/// `user` and, when given, `account` and `partition`; `scontrol` resolves each job's nodes, and
+/// every node serves one inference server on `port`.
 ///
 /// `job_names` map to regular workers, the other lists to the disaggregated-routing pools. A
 /// name maps to one type only.
@@ -240,8 +237,7 @@ pub struct SlurmDiscoveryConfig {
     /// The bootstrap port of the encode and prefill workers.
     #[serde(default)]
     pub bootstrap_port: Option<u16>,
-    /// The user whose jobs are discovered; by default, the user `squeue`
-    /// runs as.
+    /// The user whose jobs are discovered; by default, the user `squeue` runs as.
     #[serde(default)]
     pub user: Option<String>,
     #[serde(default)]
@@ -252,10 +248,10 @@ pub struct SlurmDiscoveryConfig {
     pub check_interval_secs: u64,
 }
 
-/// Consul worker discovery: the instances of one Consul service whose health
-/// checks all pass, each configured by its `smg_*` service metadata.
+/// Consul worker discovery: the instances of one Consul service whose health checks all pass,
+/// each configured by its `smg_*` service metadata.
 ///
-/// Consul is read with blocking queries, so a change applies as Consul reports it; every
+/// Read with blocking queries, so a change applies as Consul reports it; every
 /// `check_interval_secs` the last good list is reconciled again. `address` is Consul's HTTP API
 /// (default `CONSUL_HTTP_ADDR` or `127.0.0.1:8500`); `datacenter` defaults to the agent's own.
 /// The ACL token and TLS settings come from Consul's own environment variables, never from this

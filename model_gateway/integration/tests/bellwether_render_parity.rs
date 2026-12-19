@@ -77,6 +77,18 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
          as the engines' tool chat templates do (smg-project/smg#3946)",
     ),
     (
+        "deepseek-v3.1/render/native-empty-tool-calls-list-is-a-plain-turn",
+        "the checkpoint's template never reads the request's tools and the reference is \
+         its own render; the gateway writes the family's tools block into the system prompt \
+         as the engines' tool chat templates do (smg-project/smg#3946)",
+    ),
+    (
+        "deepseek-v3.1/render/native-null-tool-calls-is-a-plain-turn",
+        "the checkpoint's template never reads the request's tools and the reference is \
+         its own render; the gateway writes the family's tools block into the system prompt \
+         as the engines' tool chat templates do (smg-project/smg#3946)",
+    ),
+    (
         "deepseek-v3.1/render/swebench-*",
         "the checkpoint's template never reads the request's tools and the reference is \
          its own render; the gateway writes the family's tools block into the system prompt \
@@ -325,6 +337,41 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
          alone (crates/protocols/src/chat.rs), so the template renders the thought empty",
     ),
     (
+        "lfm2.5-2.6b-base/render/native-continue-final-message-cut-behind-the-calls",
+        "under `continue_final_message` the gateway ends the prompt at the final message's \
+         content and drops its tool calls, which the reference writes (smg-project/smg#13180)",
+    ),
+    (
+        "lfm2.5-2.6b-base/render/native-preserve-thinking-keeps-every-thought",
+        "under `preserve_thinking` the gateway drops a message's `thinking` on this base \
+         checkpoint, which the reference writes as a thought (smg-project/smg#13180)",
+    ),
+    (
+        "lfm2.5-2.6b-base/render/native-thinking-written-behind-the-last-user-turn-alone",
+        "under `preserve_thinking` the gateway drops a message's `thinking` on this base \
+         checkpoint, which the reference writes as a thought (smg-project/smg#13180)",
+    ),
+    (
+        "lfm2.5-230m-base/render/native-continue-final-message-cut-behind-the-calls",
+        "under `continue_final_message` the gateway ends the prompt at the final message's \
+         content and drops its tool calls, which the reference writes (smg-project/smg#13180)",
+    ),
+    (
+        "lfm2.5-230m-base/render/native-preserve-thinking-keeps-every-thought",
+        "under `preserve_thinking` the gateway drops a message's `thinking` on this base \
+         checkpoint, which the reference writes as a thought (smg-project/smg#13180)",
+    ),
+    (
+        "lfm2.5-230m-base/render/native-thinking-written-behind-the-last-user-turn-alone",
+        "under `preserve_thinking` the gateway drops a message's `thinking` on this base \
+         checkpoint, which the reference writes as a thought (smg-project/smg#13180)",
+    ),
+    (
+        "lfm2.5-230m/render/native-continue-final-message-cut-behind-the-calls",
+        "under `continue_final_message` the gateway ends the prompt at the final message's \
+         content and drops its tool calls, which the reference writes (smg-project/smg#13180)",
+    ),
+    (
         "llama-xlam-2-8b-fc-r/render/hermes-func-calling-*",
         "the gateway parses tool-call arguments into objects before rendering and this \
          template writes them as the API's string, so a call in the history renders \
@@ -335,6 +382,11 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
         "the gateway parses tool-call arguments into objects before rendering and this \
          template writes them as the API's string, so a call in the history renders \
          differently (smg-project/smg#2783)",
+    ),
+    (
+        "llama-xlam-2-8b-fc-r/render/native-empty-call-list-with-no-content",
+        "an assistant turn with an empty `tool_calls` list renders as `[]` in the gateway and \
+         as nothing in the reference (smg-project/smg#13180)",
     ),
     (
         "longcat-2.5/render/native-observation-of-named-results",
@@ -429,6 +481,11 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
         "the request continues a final user message; the gateway continues a final \
          assistant message alone (`continues_final_assistant`, crates/protocols/src/chat.rs), \
          so it renders the user turn closed, where the reference leaves it open",
+    ),
+    (
+        "xlam-2-1b-fc-r/render/native-empty-call-list-with-no-content",
+        "an assistant turn with an empty `tool_calls` list renders as `[]` in the gateway and \
+         as nothing in the reference (smg-project/smg#13180)",
     ),
 ];
 /// List tokenizer load failures with their cause and tracking reference. An unlisted failure
@@ -1348,7 +1405,7 @@ impl Drop for StopOnPanic<'_> {
 }
 
 /// Match `ValidatedJson` for the manifest model. Ignore unknown keys and normalize before
-/// validation for provider rewrites, deprecated fields and the `tool_choice` default.
+/// validation for deprecated fields, provider rewrites and the `tool_choice` default.
 /// Count a request the gateway would reject with HTTP 400 as a difference.
 /// `process_chat_messages` handles argument parsing for renderers that do not take raw arguments.
 fn render(tok: &dyn Tokenizer, model: &str, request: &Value) -> Result<Rendered, String> {
@@ -1575,8 +1632,10 @@ fn recorded_with(provenance: &Value) -> String {
 }
 
 /// Keep this list and order identical to the tokenizer harness's because both share the cache.
-/// Use the first complete vocabulary, including both files for the paired format.
-const VOCABULARIES: [&[&str]; 3] = [
+/// Use the first complete vocabulary, including both files for the paired format. `tekken.json`
+/// comes first, as the loader prefers it to a `tokenizer.json` beside it.
+const VOCABULARIES: [&[&str]; 4] = [
+    &["tekken.json"],
     &["tokenizer.json"],
     &["tiktoken.model"],
     &["vocab.json", "merges.txt"],
@@ -1584,7 +1643,8 @@ const VOCABULARIES: [&[&str]; 3] = [
 
 /// Prefer a Hugging Face snapshot at the pinned revision. Otherwise cache downloads under
 /// `.tokenizer_cache/bellwether/<slug>/<revision>/`. A checkpoint may ship a chat template
-/// separately from `tokenizer_config.json`. Renderer detection uses `config.json` when present.
+/// separately from `tokenizer_config.json`, or a self-contained `tekken.json` with no
+/// `tokenizer_config.json`. Renderer detection uses `config.json` when present.
 fn tokenizer_dir(model: &str, revision: &str, slug: &str) -> Result<PathBuf, String> {
     if let Some(snapshot) = hf_cache_snapshot(model, revision) {
         return Ok(snapshot);
@@ -1592,7 +1652,7 @@ fn tokenizer_dir(model: &str, revision: &str, slug: &str) -> Result<PathBuf, Str
     let dir = PathBuf::from(CACHE_DIR).join(slug).join(revision);
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let client = smg::server::blocking_http_client();
-    download(
+    let has_config = download(
         &client,
         HUB,
         model,
@@ -1601,7 +1661,24 @@ fn tokenizer_dir(model: &str, revision: &str, slug: &str) -> Result<PathBuf, Str
         "tokenizer_config.json",
         100,
     )?
-    .ok_or_else(|| format!("{model} at {revision} serves no tokenizer_config.json"))?;
+    .is_some();
+    if !has_config {
+        download(&client, HUB, model, revision, &dir, "tekken.json", 100_000)?.ok_or_else(
+            || {
+                format!(
+                    "{model} at {revision} serves neither tokenizer_config.json nor tekken.json"
+                )
+            },
+        )?;
+        for (file, min_bytes) in [
+            ("chat_template.jinja", 1),
+            ("chat_template.json", 1),
+            ("config.json", 50),
+        ] {
+            download(&client, HUB, model, revision, &dir, file, min_bytes)?;
+        }
+        return Ok(dir);
+    }
     for (file, min_bytes) in [
         ("chat_template.jinja", 1),
         ("chat_template.json", 1),
@@ -1691,7 +1768,9 @@ fn hf_cache_snapshot(model: &str, revision: &str) -> Option<PathBuf> {
     snapshot_under(&hub, model, revision)
 }
 
-/// A usable snapshot needs `tokenizer_config.json` and one complete vocabulary.
+/// A usable snapshot needs `tokenizer_config.json` and one complete vocabulary. One that holds only
+/// `tekken.json` is not taken: a Mistral loader's cache holds it without `tokenizer_config.json`
+/// even for a checkpoint that serves one, so the download asks the Hub instead.
 fn snapshot_under(hub: &Path, model: &str, revision: &str) -> Option<PathBuf> {
     let dir = hub
         .join(format!("models--{}", model.replace('/', "--")))
@@ -1994,6 +2073,7 @@ fn a_cache_snapshot_with_any_whole_vocabulary_is_the_tokenizer_dir() {
             "org/pair",
             &["tokenizer_config.json", "vocab.json", "merges.txt"],
         ),
+        snapshot("org/tekken", &["tekken.json"]),
         snapshot("org/half-pair", &["tokenizer_config.json", "vocab.json"]),
         snapshot("org/no-config", &["vocab.json", "merges.txt"]),
     ]
@@ -2007,6 +2087,7 @@ fn a_cache_snapshot_with_any_whole_vocabulary_is_the_tokenizer_dir() {
         ("org/json", true),
         ("org/tiktoken", true),
         ("org/pair", true),
+        ("org/tekken", false),
         ("org/half-pair", false),
         ("org/no-config", false),
         ("org/absent", false),

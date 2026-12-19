@@ -673,7 +673,7 @@ impl From<proto::SchedulerLoad> for openai_protocol::worker::SchedulerLoadSnapsh
             num_used_tokens: load.num_used_tokens,
             max_total_num_tokens: load.max_total_num_tokens,
             token_usage: load.token_usage,
-            active_token_usage: None,
+            active_token_usage: load.active_token_usage,
             num_resident_tokens: None,
             estimated_running_prefill_tokens: None,
             estimated_prefill_token_rate: None,
@@ -728,6 +728,7 @@ impl From<proto::GetLoadsResponse> for openai_protocol::worker::WorkerLoadRespon
             aggregate,
             sampled_at: None,
             dp_rank_count_unverified: !resp.dp_rank_count_verified,
+            source: openai_protocol::worker::LoadReportSource::Poll,
         }
     }
 }

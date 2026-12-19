@@ -74,8 +74,8 @@ pub(crate) enum ConversionError {
     UnsupportedToolOutput(String),
     #[error("Request must contain at least one message")]
     NoMessages,
-    /// A tool result no call before it issued (see
-    /// `ProviderProfile::unanswerable_tool_result`).
+    /// A tool result no call before it issued, or for a call already answered
+    /// (see `ProviderProfile::unanswerable_tool_result`).
     #[error("No tool call found for function call output with call_id '{0}'")]
     UnansweredToolResult(String),
 }
@@ -268,8 +268,8 @@ fn chat_request_over(
         req.model.clone()
     };
 
-    // A tool result no call of the assistant turn right before it issued,
-    // under an unknown id or with no call before it at all, is a malformed
+    // A tool result no call of the assistant turn right before it issued
+    // (unknown id, already answered, or no prior call) is a malformed
     // history under the contracts that say so (the public API's words for
     // it), answered as a bad request, not sent to the engine as a turn the
     // model never asked for. The history loader keeps a stored turn with its
@@ -538,9 +538,10 @@ fn custom_tool_output_text(output: &CustomToolCallOutputContent) -> String {
 /// render the tools under `none` as the engine's own server does for every
 /// API (`utils::request_as_rendered`), so the same request renders a different
 /// prompt here: a known divergence, kept until this API's rule is decided on
-/// its own. Under the loop the list is present even when both are empty, as
-/// the loop has always sent one; the plain conversion carries none when there
-/// are no tools.
+/// its own. A DeepSeek prompt lists no tool under `none` on every path, the
+/// MCP tools included (`ProviderProfile::prompt_tools`). Under the loop the
+/// list is present even when both are empty, as the loop has always sent one;
+/// the plain conversion carries none when there are no tools.
 fn chat_tools(
     req: &ResponsesRequest,
     mcp_chat_tools: Option<&[Tool]>,

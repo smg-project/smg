@@ -9,6 +9,8 @@
 
 use std::sync::atomic::AtomicU64;
 
+use rustc_hash::FxHashMap;
+
 use super::demands::DemandFacts;
 use crate::{load::signals, policies::consistent_hashing::LentRing};
 
@@ -194,8 +196,24 @@ pub enum SignalSource {
     Scrape,
     /// A gateway relaying a host-local worker's reports.
     Relay,
-    /// The poll a servicer falls back to when its stream stops.
+    /// A polled load answer: an engine's native load route, gRPC or ZMQ
+    /// `GetLoads`, or a host's `LoadSource` (and for a streaming worker, the
+    /// fallback poll when its stream goes quiet).
     Poll,
+}
+
+/// The signal source of a worker load report.
+#[cfg(any(feature = "in-process", feature = "worker-host"))]
+impl From<smg_worker::worker::LoadReportSource> for SignalSource {
+    fn from(source: smg_worker::worker::LoadReportSource) -> Self {
+        use smg_worker::worker::LoadReportSource;
+        match source {
+            LoadReportSource::None => Self::None,
+            LoadReportSource::Events => Self::Events,
+            LoadReportSource::Scrape => Self::Scrape,
+            LoadReportSource::Poll => Self::Poll,
+        }
+    }
 }
 
 /// The pool's overload regime, as the host reads it per decision.
@@ -348,6 +366,8 @@ pub struct LoadRow {
     pub running: u32,
     /// Requests queued on the engine.
     pub queued: u32,
+    /// Whether these queue values cover every serving rank (host-only).
+    pub(crate) queue_complete: bool,
     /// Token-work of the queue, when the engine reports it (`0` when it
     /// reports a depth alone).
     pub waiting_uncached_tokens: u32,
@@ -378,6 +398,19 @@ pub struct LoadRow {
 }
 
 impl LoadRow {
+    /// Backend queue work only where the report covers the worker, not where a partial
+    /// report merely happened to contain an idle rank.
+    pub(crate) fn complete_queue_tokens(&self) -> Option<u32> {
+        self.queue_complete.then_some(self.waiting_uncached_tokens)
+    }
+
+    pub(crate) fn queue_idle(&self) -> bool {
+        self.queue_complete
+            && self.running == 0
+            && self.queued == 0
+            && self.waiting_uncached_tokens == 0
+    }
+
     /// KV-cache usage as a ratio, `0.0` to `1.0`.
     pub fn kv_usage(&self) -> f32 {
         f32::from(self.kv_usage_permille) / 1000.0
@@ -593,6 +626,8 @@ pub struct AffinityRows<'a> {
     /// leaves `None`, which reads as the mean of the rows a stage is
     /// handed, and a debug build asserts that it did.
     pub mean_in_flight: Option<f32>,
+    /// Whether the same draw contained a verified idle peer before named rows joined.
+    pub(crate) drawn_idle_peer: bool,
     /// The match the holders were named from, where a tree or a placement
     /// map a host lends named them ([`TreeMatch`]): every holder holds
     /// that match. `None` from any other naming, whose holders say what
@@ -1991,6 +2026,10 @@ pub struct PoolFacts<'a> {
     /// such a picker finds its rotation by the pool's name, with
     /// [`Self::reach`] in it. In-process only.
     pub word: Option<&'a AtomicU64>,
+    /// Id-to-row index borrowed from the list's prebuilt map. When present with
+    /// length equal to the candidates slice handed beside it, `map[&id] == i`
+    /// iff `candidates[i].id == id`; `None` when duplicate ids exist.
+    pub(crate) places: Option<&'a FxHashMap<WorkerId, u32>>,
 }
 
 #[cfg(test)]

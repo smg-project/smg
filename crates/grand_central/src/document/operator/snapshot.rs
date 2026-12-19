@@ -121,10 +121,31 @@ fn page<'a, T>(
 
 /// Copy a shared row only to change an address, provider key or timestamp.
 fn redacted(mut row: Cow<'_, WorkerRow>, now: Instant) -> Cow<'_, WorkerRow> {
-    if let Some(key) = without_userinfo(&row.facts.key) {
+    let (key, engine) = match rank_suffix(&row.facts) {
+        Some(suffix) => match split(&row.facts.engine) {
+            Some(Address {
+                userinfo: false, ..
+            }) => (None, None),
+            Some(Address {
+                scheme,
+                userinfo: true,
+                host,
+                tail,
+            }) => (
+                Some(format!("{scheme}{host}{tail}{suffix}")),
+                Some(format!("{scheme}{host}{tail}")),
+            ),
+            None => (Some(UNPARSABLE.to_owned()), Some(UNPARSABLE.to_owned())),
+        },
+        None => (
+            without_userinfo(&row.facts.key),
+            without_userinfo(&row.facts.engine),
+        ),
+    };
+    if let Some(key) = key {
         row.to_mut().facts.key = key;
     }
-    if let Some(engine) = without_userinfo(&row.facts.engine) {
+    if let Some(engine) = engine {
         row.to_mut().facts.engine = engine;
     }
     let maker = match &row.maker {
@@ -140,6 +161,17 @@ fn redacted(mut row: Cow<'_, WorkerRow>, now: Instant) -> Cow<'_, WorkerRow> {
         row.to_mut().admitted_at = now;
     }
     row
+}
+
+/// Trailing `@<rank>` suffix when `facts.key` extends `facts.engine`, matching
+/// `WorkerSpec::url_is_ranked` so userinfo before an all-digit host is never split as a rank.
+fn rank_suffix(facts: &WorkerFacts) -> Option<&str> {
+    if facts.engine.is_empty() {
+        return None;
+    }
+    let suffix = facts.key.strip_prefix(&facts.engine)?;
+    let rank = suffix.strip_prefix('@')?;
+    (!rank.is_empty() && rank.bytes().all(|digit| digit.is_ascii_digit())).then_some(suffix)
 }
 
 /// The redacted key stays nonempty and within [`Registrant::provider`]'s limit,

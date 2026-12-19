@@ -1955,3 +1955,35 @@ async fn a_monitor_its_own_polls_would_keep_is_stopped_at_the_leads_end() {
     );
     assert!(replica.stopped().await, "the task ends at the stop");
 }
+
+#[tokio::test(start_paused = true)]
+async fn pushed_records_forwards_stream_connected_to_clear_verification() {
+    let mut replica = Replica::new();
+    replica.register(facts(A));
+    replica.role.send_replace(Some(1));
+    assert!(comes(|| replica.polls() == 1).await);
+
+    let worker = replica
+        .workers
+        .holder()
+        .registry()
+        .get_by_url(A)
+        .expect("worker");
+    let width2 = EngineLoad {
+        running_requests: 1,
+        dp_rank_count: Some(2),
+        ..Default::default()
+    };
+    let now = time::Instant::now().into_std();
+    Arc::clone(&replica.pushed).push_load(&worker, 2, &width2, now);
+    replica.pushed.stream_connected(&worker);
+    Arc::clone(&replica.pushed).push_load(&worker, 0, &width2, now);
+    replica.pushed.monitor.flush_pushed_for_test();
+
+    let loads = replica.loads.borrow().clone();
+    let (report, _) = loads.report(A).expect("pushed report");
+    assert_eq!(report.loads.len(), 2);
+    assert!(report.dp_rank_count_unverified);
+    assert_eq!(report.verified_dp_rank_count(), None);
+    assert!(replica.stopped().await);
+}

@@ -23,7 +23,10 @@ use smg_grand_central::{
 };
 use smg_worker::{
     connection::engine::EngineConnection,
-    health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+    health::{
+        circuit_breaker::{CircuitBreakerConfig, CircuitState},
+        resilience::ResolvedResilience,
+    },
     identity::{
         basic::{BasicWorker, WorkerMetadata, WorkerType},
         error::WorkerResult,
@@ -2014,10 +2017,11 @@ fn a_veto_that_lifts_between_the_two_reads_is_no_refusal() {
                 MODEL,
                 &alone,
                 None,
-                PlacementInputs::default()
+                PlacementInputs::default(),
+                false,
             )
             .err(),
-            Some(Miss::NobodyAvailable),
+            Some(Miss::AvailableNow),
             "one pass alone, under {}",
             policies.get_policy_or_default(MODEL).name()
         );
@@ -2030,7 +2034,7 @@ fn a_veto_that_lifts_between_the_two_reads_is_no_refusal() {
             None,
             PlacementInputs::default(),
         );
-        if selected.is_none() {
+        if selected.is_err() {
             refused.push(policies.get_policy_or_default(MODEL).name());
         }
     }
@@ -2610,13 +2614,13 @@ fn an_explicit_target_indexes_the_available_workers() {
             positions: None,
         });
         assert_eq!(
-            select_pass(&registry, &policies, MODEL, drawn, whole, inputs).err(),
-            Some(Miss::Declined),
+            select_pass(&registry, &policies, MODEL, drawn, whole, inputs, false).err(),
+            Some(Miss::TargetDeclined),
             "{veto}: one pass declines a target past the available workers"
         );
         let one_pass = asked.swap(0, Ordering::Relaxed);
         let selected = select_among(&registry, &policies, MODEL, drawn, whole, inputs);
-        assert!(selected.is_none(), "{veto}: index 2 names nobody");
+        assert!(selected.is_err(), "{veto}: index 2 names nobody");
         assert_eq!(
             asked.load(Ordering::Relaxed),
             one_pass,
@@ -3048,6 +3052,153 @@ fn an_unbound_plans_refusal_is_written_under_its_own_sentence_and_allowance() {
     let unbound = no_plan_bound(model, "pair");
     report_refusal(&registry, site, None, model, unbound);
     assert_eq!(count(), before + 1, "an allowance of its own");
+}
+
+/// An overload shed is reported through the same refusal throttle as other
+/// gateway refusals: marked with `ReportedRefusal`, written at WARN with its
+/// reason and pool state, throttled per model under an allowance of its own.
+#[test]
+fn an_overload_shed_is_marked_and_throttled_under_its_own_allowance() {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let _subscriber = test_subscriber(EventLines(tracing::Level::WARN, Arc::clone(&lines)));
+    let registry = WorkerRegistry::new();
+    for model in ["shed-1", "shed-2"] {
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(format!("http://{model}:8080"))
+                .model(ModelCard::new(model))
+                .worker_type(WorkerType::Regular)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        registry.register(Arc::clone(&worker)).unwrap();
+        registry.set_worker_overloaded(&worker, true);
+    }
+    let site = RefusalSite {
+        function: "Router::route_typed_request",
+        mode: "Regular",
+        pools: &[("regular", RoutingPool::HttpRegular)],
+    };
+    let throttle = KeyedLogThrottle::new(1, Duration::from_secs(60), REFUSAL_LOG_MODELS);
+    let refuse = |model: &str| {
+        let shed = overload::selection_shed(model);
+        report_refusal_under(&throttle, &registry, site, Some("req-shed"), model, shed)
+    };
+    let count = || lines.lock().unwrap().len();
+
+    let refused = refuse("shed-1");
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&refused),
+        overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
+    );
+    assert!(refused.extensions().get::<ReportedRefusal>().is_some());
+    assert_eq!(count(), 1);
+    let line = lines.lock().unwrap()[0].clone();
+    for expected in [
+        "message=Overload protection shed request for model",
+        "function=\"Router::route_typed_request\"",
+        "request_id=\"req-shed\"",
+        "model_id=\"shed-1\"",
+        "reason=\"All workers for model 'shed-1' are overloaded\"",
+        "workers=1",
+        "pool=regular 1",
+        "suppressed=0",
+    ] {
+        assert!(line.contains(expected), "{expected} missing from {line:?}");
+    }
+    assert!(
+        !line.contains("available=") && !line.contains("overloaded="),
+        "overload shed must log only pool-scoped O(1) counts: {line:?}"
+    );
+    refuse("shed-1");
+    assert_eq!(count(), 1, "the model's second shed is counted");
+    refuse("shed-2");
+    assert_eq!(count(), 2, "another model's first shed line is its own");
+
+    let model = "shed-1";
+    for _ in 0..=REFUSAL_LINES_PER_SECOND {
+        report_refusal(&registry, site, None, model, no_available_workers("down"));
+    }
+    let before = count();
+    report_refusal(
+        &registry,
+        site,
+        None,
+        model,
+        overload::selection_shed(model),
+    );
+    assert_eq!(count(), before + 1, "an allowance of its own");
+}
+
+#[test]
+fn overload_shed_omits_mismatched_overloaded_field_for_wildcard_and_mixed_transports() {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let _subscriber = test_subscriber(EventLines(tracing::Level::WARN, Arc::clone(&lines)));
+    let registry = WorkerRegistry::new();
+    let http_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://mixed-http:8080")
+            .model(ModelCard::new("mixed-m"))
+            .worker_type(WorkerType::Regular)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let grpc_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://mixed-grpc:50051")
+            .model(ModelCard::new("mixed-m"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    for w in [&http_worker, &grpc_worker] {
+        registry.register(Arc::clone(w)).unwrap();
+        registry.set_worker_overloaded(w, true);
+    }
+    let site = RefusalSite {
+        function: "Router::route_typed_request",
+        mode: "Regular",
+        pools: &[("regular", RoutingPool::HttpRegular)],
+    };
+    let throttle = KeyedLogThrottle::new(10, Duration::from_secs(60), REFUSAL_LOG_MODELS);
+
+    report_refusal_under(
+        &throttle,
+        &registry,
+        site,
+        None,
+        "mixed-m",
+        overload::selection_shed("mixed-m"),
+    );
+    report_refusal_under(
+        &throttle,
+        &registry,
+        site,
+        None,
+        openai_protocol::UNKNOWN_MODEL_ID,
+        overload::selection_shed(openai_protocol::UNKNOWN_MODEL_ID),
+    );
+
+    let captured = lines.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    for line in captured.iter() {
+        assert!(
+            line.contains("workers=1") && line.contains("pool=regular 1"),
+            "expected HTTP-pool worker count in {line:?}"
+        );
+        assert!(
+            !line.contains("overloaded="),
+            "must not emit cross-transport or zero wildcard overloaded count: {line:?}"
+        );
+    }
 }
 
 /// A `no_available_workers` 503 for a name with no workers on any role
@@ -3908,7 +4059,7 @@ fn a_session_key_still_leaves_an_owner_vetoed_for_another_reason() {
         match veto {
             "not ready" => owner.set_status(WorkerStatus::NotReady),
             "circuit open" => {
-                for _ in 0..5 {
+                for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
                     owner.record_circuit_breaker_outcome(false);
                 }
                 assert!(!owner.circuit_breaker_can_execute());
@@ -9481,4 +9632,82 @@ fn a_wire_pinned_retry_reads_the_snapshots_list() {
         ["grpc://a:1", "grpc://c:1"],
         "the pool's part on the wire"
     );
+}
+
+/// `with_pair_request` forwards `EncodeColumns::prepared_input` into `EncodeLists::prepared_input`.
+#[test]
+fn with_pair_request_forwards_the_snapshots_prepared_input_bit() {
+    use smg_grand_central::{
+        engine::WorkerLists,
+        store::{EncodeHandoff, EncodeOffer},
+    };
+
+    for prepared in [false, true] {
+        let registry = WorkerRegistry::new();
+        let encoder = BasicWorkerBuilder::new("grpc://e:1")
+            .worker_type(WorkerType::Encode)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .model(ModelCard::new(MODEL))
+            .build();
+        registry.register(Arc::new(encoder)).unwrap();
+        registry
+            .register(Arc::new(pd_worker(
+                "grpc://p:1",
+                WorkerType::Prefill,
+                Some("NixlConnector"),
+            )))
+            .unwrap();
+        registry
+            .register(Arc::new(pd_worker(
+                "grpc://d:1",
+                WorkerType::Decode,
+                Some("NixlConnector"),
+            )))
+            .unwrap();
+        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let mut document =
+            PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").unwrap();
+        document.generation = 1;
+        engine_on(&policies, AppliedSpec::validate(&document).unwrap());
+        let engine = policies.engine().expect("the engine is on");
+        let snap = registry.get_routing_snapshot(MODEL);
+        let pairs = pairs_of(&registry, &policies);
+        let columns = snap.encode_columns(false, false, |_| {
+            let mut of = EncodeOffer::default();
+            of.handoff = if prepared {
+                EncodeHandoff::PreparedInput
+            } else {
+                EncodeHandoff::Rendezvous
+            };
+            of
+        });
+        let encode = EncodeAsk {
+            generation: &snap,
+            columns,
+            items: EncodeItems::default(),
+            media: MediaCounts::default(),
+            references: References::None,
+            kept: None,
+        };
+        let seen = with_pair_request(
+            engine,
+            &registry,
+            &policies,
+            MODEL,
+            &pairs,
+            None,
+            None,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing(),
+            Some(encode),
+            |request| match request.lists {
+                WorkerLists::Encode(lists) => lists.prepared_input,
+                _ => panic!("expected encode lists"),
+            },
+            no_id,
+        );
+        assert_eq!(seen, prepared, "prepared={prepared}");
+    }
 }

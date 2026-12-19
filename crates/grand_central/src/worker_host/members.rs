@@ -2,30 +2,26 @@
 
 use std::sync::Arc;
 #[cfg(feature = "in-process")]
-use std::{array, mem, sync::OnceLock};
+use std::sync::OnceLock;
 
 use smg_worker::{identity::basic::Worker, registry::Generation};
 
 #[cfg(feature = "in-process")]
 use super::reach::{ListReach, Reach};
 #[cfg(feature = "in-process")]
-use crate::engine::{FixedFacts, LentList, PublishedList, Role};
+use crate::engine::{FixedFacts, LentList, ListCell, Role};
 
 /// The registry constructs a generation under its guard. Read no member and take no lock
 /// there. With `in-process`, defer cutting role lists, facts and reach until first use.
 /// Each list keeps its own cell for the generation's lifetime. Membership changes publish
-/// a new generation with empty cells.
+/// a new generation with empty cells; [`Generation::again`] shares an initialized cut.
 #[derive(Debug)]
 pub struct Members {
     members: Arc<[Arc<dyn Worker>]>,
-    /// One set of prefill and decode pair classes per pairing mode.
     #[cfg(feature = "in-process")]
-    pairs: pairs::PairSets,
-    /// Derived on first use for decisions over the encoder and prefill lists.
+    by_role: OnceLock<Arc<Cut>>,
     #[cfg(feature = "in-process")]
-    encode: OnceLock<EncodeColumns>,
-    #[cfg(feature = "in-process")]
-    by_role: OnceLock<Cut>,
+    cells: [ListCell; 4],
 }
 
 impl Generation for Members {
@@ -33,11 +29,23 @@ impl Generation for Members {
         Self {
             members,
             #[cfg(feature = "in-process")]
-            pairs: pairs::PairSets::default(),
-            #[cfg(feature = "in-process")]
-            encode: OnceLock::new(),
-            #[cfg(feature = "in-process")]
             by_role: OnceLock::new(),
+            #[cfg(feature = "in-process")]
+            cells: Default::default(),
+        }
+    }
+
+    fn again(&self) -> Self {
+        Self {
+            members: Arc::clone(&self.members),
+            #[cfg(feature = "in-process")]
+            by_role: self
+                .by_role
+                .get()
+                .cloned()
+                .map_or_else(OnceLock::new, OnceLock::from),
+            #[cfg(feature = "in-process")]
+            cells: Default::default(),
         }
     }
 
@@ -54,15 +62,21 @@ pub(super) struct Stated {
     pub(super) reach: Reach,
 }
 
+/// Membership-derived projections shared across policy-only republishes.
 /// Workers, facts and reach must align at each position within a role.
 #[cfg(feature = "in-process")]
 #[derive(Debug)]
-struct Cut {
-    lists: [PublishedList; 4],
+pub(super) struct Cut {
+    workers: [Arc<[Arc<dyn Worker>]>; 4],
+    facts: [Box<[FixedFacts]>; 4],
     reach: [ListReach; 4],
     /// Indirection keeps the cell at two words while weak references retain the allocation.
     /// The host can keep the ring for reuse past this generation.
     ring: OnceLock<Arc<MembersRing>>,
+    /// One set of prefill and decode pair classes per pairing mode.
+    pairs: pairs::PairSets,
+    /// Derived on first use for decisions over the encoder and prefill lists.
+    encode: OnceLock<Box<EncodeColumns>>,
 }
 
 #[cfg(feature = "in-process")]
@@ -77,6 +91,23 @@ const fn place(role: Role) -> usize {
 
 #[cfg(feature = "in-process")]
 impl Members {
+    #[inline]
+    pub(super) fn cut_or_init(
+        &self,
+        state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
+    ) -> &Cut {
+        self.by_role.get_or_init(|| self.cut(&state(&self.members)))
+    }
+
+    #[inline]
+    fn lent_from<'a>(&'a self, cut: &'a Cut, at: usize) -> LentList<'a> {
+        LentList {
+            workers: &cut.workers[at],
+            cell: &self.cells[at],
+            facts: Some(&cut.facts[at]),
+        }
+    }
+
     /// The first call to `lent`, [`Self::reach`] or [`Self::ring`] cuts all roles in one pass.
     /// `state` must supply one answer per member in registry order. `None` excludes that member.
     /// Concurrent calls wait for initialization. Later calls skip `state`.
@@ -85,8 +116,7 @@ impl Members {
         role: Role,
         state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
     ) -> LentList<'_> {
-        let cut = || self.cut(&state(&self.members));
-        self.by_role.get_or_init(cut).lists[place(role)].lent()
+        self.lent_from(self.cut_or_init(state), place(role))
     }
 
     /// One entry per worker in [`Self::lent`] order. The same `state` contract applies.
@@ -95,8 +125,7 @@ impl Members {
         role: Role,
         state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
     ) -> &ListReach {
-        let cut = || self.cut(&state(&self.members));
-        &self.by_role.get_or_init(cut).reach[place(role)]
+        &self.cut_or_init(state).reach[place(role)]
     }
 
     /// Build the shared ring only on first use. A generation with no request positions needs
@@ -107,17 +136,16 @@ impl Members {
         state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
         before: impl FnOnce() -> Option<Arc<MembersRing>>,
     ) -> &Arc<MembersRing> {
-        let cut = || self.cut(&state(&self.members));
-        let cut = self.by_role.get_or_init(cut);
+        let cut = self.cut_or_init(state);
         let laid = || {
-            let lists = cut.lists.iter().map(PublishedList::lent);
+            let lists = (0..4).map(|at| self.lent_from(cut, at));
             Arc::new(MembersRing::over(lists, before().as_deref()))
         };
         cut.ring.get_or_init(laid)
     }
 
     /// Check the count in every build. A short zip would silently omit workers.
-    fn cut(&self, stated: &[Option<Stated>]) -> Cut {
+    fn cut(&self, stated: &[Option<Stated>]) -> Arc<Cut> {
         assert_eq!(stated.len(), self.members.len(), "one answer a member");
         let mut workers: [Vec<Arc<dyn Worker>>; 4] = Default::default();
         let mut facts: [Vec<FixedFacts>; 4] = Default::default();
@@ -131,14 +159,14 @@ impl Members {
             facts[at].push(stated.facts);
             reach[at].push(stated.reach);
         }
-        Cut {
-            lists: array::from_fn(|at| {
-                let (workers, facts) = (mem::take(&mut workers[at]), mem::take(&mut facts[at]));
-                PublishedList::stating(workers.into(), facts.into())
-            }),
+        Arc::new(Cut {
+            workers: workers.map(Into::into),
+            facts: facts.map(Into::into),
             reach: reach.map(ListReach::new),
             ring: OnceLock::new(),
-        }
+            pairs: pairs::PairSets::default(),
+            encode: OnceLock::new(),
+        })
     }
 }
 

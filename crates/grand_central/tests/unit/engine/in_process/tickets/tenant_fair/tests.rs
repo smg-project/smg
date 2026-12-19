@@ -214,42 +214,23 @@ fn the_rings_hold_a_ticket_once() {
     assert_eq!(reached(&rings, BAND), [3]);
 }
 
-/// The rings keep the tickets that still wait, in every band, and drop the
-/// others wherever they stand in a line. No tenant moves by it: a tenant
-/// keeps its place with a ticket left, and leaves the ring with none.
+/// A batched leave drops interleaved tickets across bands and tenants, keeps
+/// surviving tickets in order, preserves surviving ring places, and drops
+/// emptied lines.
 #[test]
-fn the_rings_keep_the_tickets_that_wait() {
-    let mut rings = rings_of(&[(1, A), (2, A), (3, A), (4, B), (5, C)]);
-    rings.file(LOWER, 6, B);
+fn rings_leave_all_drops_interleaved_tickets_and_keeps_surviving_places() {
+    let mut rings = rings_of(&[(1, A), (2, B), (3, A), (4, A), (5, A), (6, C)]);
     rings.file(LOWER, 7, B);
-    // The tickets 1, 2, 4 and 6 wait no more: a line's front, the one
-    // behind it, a tenant's only ticket, and a front of the lower band.
-    rings.keep(|band, id| matches!((band, id), (BAND, 3 | 5) | (LOWER, 7)));
-    assert_eq!(rings.len(), 3);
-    assert_eq!(
-        ring(&rings, BAND),
-        [(A, 3), (C, 5)],
-        "the second tenant left"
-    );
-    assert_eq!(ring(&rings, LOWER), [(B, 7)]);
-    // The same number under another band is another ticket.
-    rings.keep(|band, id| (band, id) != (BAND, 7));
-    assert_eq!(rings.len(), 3);
-}
-
-/// Rings that dropped every ticket hold nothing, in any band, and take a
-/// tenant again: its place is over 0 still, so a read from the front finds
-/// its line.
-#[test]
-fn rings_that_dropped_every_ticket_take_a_tenant_again() {
-    let mut rings = rings_of(&[(1, A), (2, A), (3, B)]);
-    rings.file(LOWER, 4, B);
-    rings.keep(|_, _| false);
-    assert!(rings.is_empty());
-    assert!(rings.lines.is_empty() && rings.places.is_empty());
-    assert!(reached(&rings, LOWER).is_empty());
-    rings.file(BAND, 5, B);
-    assert_eq!(ring(&rings, BAND), [(B, 5)]);
+    rings.file(LOWER, 8, B);
+    // Unsorted order, unknown ticket, front + middle of A, all of B in BAND, front of B in LOWER.
+    rings.leave_all(&[(BAND, 4), (BAND, 1), (BAND, 2), (BAND, 99), (LOWER, 7)]);
+    assert_eq!(rings.len(), 4);
+    assert_eq!(ring(&rings, BAND), [(A, 3), (C, 6)], "B left, A kept place");
+    assert_eq!(held_by(&rings, BAND, A), 2);
+    assert_eq!(held_by(&rings, BAND, B), 0);
+    assert_eq!(ring(&rings, LOWER), [(B, 8)]);
+    turn(&mut rings, BAND, 3, A);
+    assert_eq!(ring(&rings, BAND), [(C, 6), (A, 5)]);
 }
 
 /// A tenant of two rings that a push joins takes the lower of its two
@@ -360,8 +341,8 @@ fn a_push_keeps_each_ticket_once_and_each_tenant_within_a_round() {
             let at = draw.below(waiting.len());
             let band = held(waiting[at].0);
             if id % 5 == 0 {
-                // A turn by arrival tells the rings nothing: its line goes stale.
-                waiting.remove(at);
+                let (_, gone, _) = waiting.remove(at);
+                rings.leave(band, gone);
                 by_arrival += 1;
             } else if let Some(&(tenant, first)) =
                 ring(&rings, band).first().filter(|_| id % 3 == 0)
@@ -370,12 +351,6 @@ fn a_push_keeps_each_ticket_once_and_each_tenant_within_a_round() {
                 waiting.retain(|&(_, id, _)| id != first);
             }
         }
-        // The push drops the stale tickets ahead of its moves ([`Order::keep_lined`]).
-        rings.keep(|band, id| {
-            waiting
-                .iter()
-                .any(|&(stated, at, _)| at == id && held(stated) == band)
-        });
         let stood: Vec<Vec<u64>> = before.iter().map(|&top| tenants_of(&rings, top)).collect();
         for at in (1..waiting.len()).rev() {
             waiting.swap(at, draw.below(at + 1));

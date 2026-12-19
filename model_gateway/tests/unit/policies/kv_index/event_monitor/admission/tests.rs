@@ -207,6 +207,55 @@ fn a_relay_snapshot_sets_the_worker_gauge_and_counts_its_blocks() {
     });
 }
 
+#[test]
+fn a_relay_snapshot_does_not_observe_event_lag() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    const STAMPED_AT: f64 = 1_700_000_000.0;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let series = |name: &str, labels: &[&str]| -> Option<f64> {
+        handle
+            .render()
+            .lines()
+            .find(|line| line.starts_with(name) && labels.iter().all(|label| line.contains(label)))
+            .and_then(|line| line.rsplit(' ').next())
+            .and_then(|value| value.parse().ok())
+    };
+    let worker = "worker=\"grpc://w1:9000\"";
+    metrics::with_local_recorder(&recorder, || {
+        let mut sim = Sim::new();
+        let mut chunks = snapshot_chunks(
+            5,
+            None,
+            &[
+                vec![stored(None, &[1, 2, 3])],
+                vec![stored(Some(3), &[4, 5])],
+            ],
+            5,
+        );
+        for chunk in &mut chunks {
+            chunk.timestamp = STAMPED_AT;
+            assert_eq!(sim.feed(chunk), BatchOutcome::Applied);
+        }
+        assert_eq!(
+            series("smg_kv_event_lag_seconds_count{", &[worker]),
+            None,
+            "snapshot chunks must not observe smg_kv_event_lag_seconds"
+        );
+
+        let mut live = batch(6, None, vec![stored(Some(5), &[6, 7])]);
+        live.timestamp = STAMPED_AT;
+        assert_eq!(sim.feed(&live), BatchOutcome::Applied);
+        assert_eq!(
+            series("smg_kv_event_lag_seconds_count{", &[worker]),
+            Some(1.0),
+            "only live batches should observe smg_kv_event_lag_seconds"
+        );
+    });
+}
+
 /// The reference sees only what the subscriber should apply.
 struct Sim {
     indexer: KvIndex,
@@ -1534,4 +1583,300 @@ fn a_tail_entry_beside_a_full_block_under_a_wider_record_is_not_parent_less() {
     sim.deliver(&batch(5, None, vec![removed(&[14, 902])]));
     assert_eq!(sim.indexer.worker_block_count(sim.worker), 13);
     sim.assert_matches_reference();
+}
+
+/// On a shared engine row, one rank's restart clears only that rank's blocks while an
+/// unranked batch routes strictly to rank 0.
+#[test]
+fn a_shared_stream_isolates_rank_restarts_and_routes_unranked_to_rank_zero() {
+    use super::RankTarget;
+
+    let mut sim = Sim::new();
+    sim.state.rank = Some(0);
+    let rank1_url = "grpc://w1:9000@1";
+    let rank1_id = sim.indexer.intern_worker(rank1_url).unwrap();
+    sim.state.targets = Some(HashMap::from([
+        (
+            0,
+            RankTarget {
+                worker_id: sim.worker,
+                worker_url: "grpc://w1:9000".to_string(),
+                index: WorkerIndexState::default(),
+            },
+        ),
+        (
+            1,
+            RankTarget {
+                worker_id: rank1_id,
+                worker_url: rank1_url.to_string(),
+                index: WorkerIndexState::default(),
+            },
+        ),
+    ]));
+
+    assert_eq!(
+        sim.feed(&batch(1, Some(0), vec![stored(None, &[1, 2])])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        sim.feed(&batch(1, Some(1), vec![stored(None, &[101, 102])])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        sim.feed(&batch(2, Some(1), vec![stored(Some(102), &[103])])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sim.indexer.worker_block_count(sim.worker), 2);
+    assert_eq!(sim.indexer.worker_block_count(rank1_id), 3);
+
+    // Rank 1 restarts at seq 1 after reconnect: rank 1 clears to 1 block, rank 0 keeps 2.
+    sim.state.reconnected();
+    assert_eq!(
+        sim.feed(&batch(1, Some(1), vec![stored(None, &[201])])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sim.indexer.worker_block_count(sim.worker), 2);
+    assert_eq!(sim.indexer.worker_block_count(rank1_id), 1);
+
+    // Unranked batch routes strictly to rank 0 and leaves rank 1 untouched.
+    assert_eq!(
+        sim.feed(&batch(2, None, vec![stored(None, &[301])])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sim.indexer.worker_block_count(sim.worker), 3);
+    assert_eq!(sim.indexer.worker_block_count(rank1_id), 1);
+}
+
+/// On a single-target pinned row, an own-rank restart resets sibling cursors so a
+/// subsequent unranked batch at seq 1 is applied rather than triggering a second clear.
+#[test]
+fn a_pinned_single_target_restart_resets_sibling_cursors_so_unranked_store_does_not_re_clear() {
+    let mut sim = Sim::new();
+    sim.state.rank = Some(1);
+
+    assert_eq!(
+        sim.feed(&batch(5, None, vec![stored(None, &[1])])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        sim.feed(&batch(5, Some(1), vec![stored(None, &[2])])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sim.indexer.worker_block_count(sim.worker), 2);
+
+    // Rank 1 restarts at seq 1: clears old blocks, stores block 10, and resets cursor 0.
+    assert_eq!(
+        sim.feed(&batch(1, Some(1), vec![stored(None, &[10])])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sim.state.ranks[&0].cursor(), Cursor::Initial);
+    assert_eq!(sim.indexer.worker_block_count(sim.worker), 1);
+
+    // Unranked store at seq 1 sees cursor 0 at Initial and keeps block 10 beside block 20.
+    assert_eq!(
+        sim.feed(&batch(1, None, vec![stored(None, &[20])])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sim.indexer.worker_block_count(sim.worker), 2);
+}
+
+/// On a shared engine row, a sibling rank's stale, replay-request, snapshot-resync,
+/// and reset metrics are recorded under the sibling's worker URL.
+#[test]
+fn a_shared_stream_records_sibling_stale_replay_and_resync_metrics_on_sibling_url() {
+    use super::RankTarget;
+
+    let counters = GapCounters::new();
+    metrics::with_local_recorder(&counters.recorder, || {
+        let mut sim = Sim::new();
+        sim.state.rank = Some(0);
+        let rank1_url = "grpc://w1:9000@1";
+        let rank1_label = format!("worker=\"{rank1_url}\"");
+        let rank1_id = sim.indexer.intern_worker(rank1_url).unwrap();
+        sim.state.targets = Some(HashMap::from([
+            (
+                0,
+                RankTarget {
+                    worker_id: sim.worker,
+                    worker_url: "grpc://w1:9000".to_string(),
+                    index: WorkerIndexState::default(),
+                },
+            ),
+            (
+                1,
+                RankTarget {
+                    worker_id: rank1_id,
+                    worker_url: rank1_url.to_string(),
+                    index: WorkerIndexState::default(),
+                },
+            ),
+        ]));
+
+        assert_eq!(
+            sim.feed(&batch(1, Some(1), vec![stored(None, &[101])])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(1, Some(1), vec![stored(None, &[101])])),
+            BatchOutcome::Skipped
+        );
+        assert_eq!(
+            sim.feed(&batch(5, Some(1), vec![stored(None, &[105])])),
+            BatchOutcome::Gap {
+                expected: 2,
+                received: 5
+            }
+        );
+
+        KvEventMonitor::reset_worker(
+            &sim.indexer,
+            sim.worker,
+            &mut sim.state,
+            "grpc://w1:9000",
+            ResyncReason::DataLoss,
+        );
+
+        let chunk0 = KvEventBatch {
+            snapshot: Some(KvSnapshotChunk {
+                index: 0,
+                count: 1,
+                blocks: 1,
+                ..Default::default()
+            }),
+            ..batch(10, Some(0), vec![stored(None, &[201])])
+        };
+        assert_eq!(sim.feed(&chunk0), BatchOutcome::Applied);
+
+        assert_eq!(
+            series_value(
+                &counters.handle,
+                "smg_kv_event_batches_total",
+                &[&rank1_label, "disposition=\"stale\""],
+            ),
+            Some(1.0),
+            "stale batch recorded under sibling URL"
+        );
+        assert_eq!(
+            series_value(
+                &counters.handle,
+                "smg_kv_event_gaps_total",
+                &[&rank1_label, "outcome=\"replay_requested\""],
+            ),
+            Some(1.0),
+            "replay_requested recorded under sibling URL"
+        );
+        assert_eq!(
+            series_value(
+                &counters.handle,
+                "smg_kv_event_missed_batches_total",
+                &[&rank1_label],
+            ),
+            Some(3.0),
+            "pending gap missed batches attributed to sibling URL"
+        );
+        assert_eq!(
+            series_value(
+                &counters.handle,
+                "smg_kv_event_resyncs_total",
+                &[&rank1_label, "reason=\"data_loss\""],
+            ),
+            Some(1.0),
+            "reset_worker resync recorded under sibling URL"
+        );
+        assert_eq!(
+            series_value(
+                &counters.handle,
+                "smg_kv_event_resyncs_total",
+                &[&rank1_label, "reason=\"snapshot\""],
+            ),
+            Some(1.0),
+            "snapshot resync recorded under sibling URL"
+        );
+    });
+}
+
+/// A pinned standalone worker indexes unranked batches on rank 0's cursor; a gap on
+/// an unranked batch that goes unrecovered must still mark its degraded-rank gauge.
+#[test]
+fn a_lost_unranked_gap_marks_a_pinned_workers_degraded_gauge() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let gauge = || {
+        series_value(
+            &handle,
+            "smg_kv_event_degraded_ranks",
+            &["worker=\"grpc://w1:9000\""],
+        )
+    };
+    metrics::with_local_recorder(&recorder, || {
+        Metrics::init_kv_event_series("grpc://w1:9000");
+        let mut sim = Sim::new();
+        sim.state.rank = Some(1);
+        assert_eq!(
+            sim.feed(&batch(1, Some(0), vec![stored(None, &[1])])),
+            BatchOutcome::Skipped
+        );
+        assert_eq!(
+            sim.feed(&batch(4, None, vec![removed(&[1])])),
+            BatchOutcome::Gap {
+                expected: 2,
+                received: 4
+            }
+        );
+        sim.state.reconnected();
+        assert_eq!(
+            sim.feed(&batch(5, Some(0), vec![stored(None, &[2])])),
+            BatchOutcome::Skipped
+        );
+        assert_eq!(sim.state.degraded_ranks(), 1);
+        assert_eq!(gauge(), Some(1.0));
+    });
+}
+
+/// An in-band clear on a pinned standalone worker's own rank leaves rank 0's degraded
+/// cursor untouched, so the degraded-rank gauge must not dip to zero.
+#[test]
+fn an_in_band_ranked_clear_keeps_a_pinned_workers_degraded_gauge_steady() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let gauge = || {
+        series_value(
+            &handle,
+            "smg_kv_event_degraded_ranks",
+            &["worker=\"grpc://w1:9000\""],
+        )
+    };
+    metrics::with_local_recorder(&recorder, || {
+        Metrics::init_kv_event_series("grpc://w1:9000");
+        let mut sim = Sim::new();
+        sim.state.rank = Some(1);
+        assert_eq!(
+            sim.feed(&batch(1, None, vec![stored(None, &[1])])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch(4, None, vec![stored(None, &[2])])),
+            BatchOutcome::Gap {
+                expected: 2,
+                received: 4
+            }
+        );
+        assert_eq!(
+            sim.feed(&batch(4, None, vec![stored(None, &[2])])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(sim.state.degraded_ranks(), 1);
+        assert_eq!(gauge(), Some(1.0));
+
+        assert_eq!(
+            sim.feed(&batch(1, Some(1), vec![kv_cache_cleared()])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(sim.state.degraded_ranks(), 1);
+        assert_eq!(gauge(), Some(1.0));
+    });
 }

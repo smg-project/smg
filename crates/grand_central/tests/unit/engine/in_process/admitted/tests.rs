@@ -1425,18 +1425,36 @@ fn a_stage_that_a_pushed_document_brings_reads_no_send_that_owed_none() {
     assert_eq!(held, vec![0; held.len()], "the report states both sends");
 }
 
-/// `sent_ttl_ms` requires a stage in that profile to read the count. When only load limits
-/// read it, a worker report bounds the gap for unowed sends.
+/// A profile bound to an admission load limit that reads sends may set `sent_ttl_ms` and
+/// `sent_report_delay_ms` even when no stage in that profile reads the count; an unadmitted
+/// sibling profile with no send-reading stage is still refused.
 #[test]
-fn a_spec_whose_counts_serve_its_load_limits_alone_writes_no_time_limit_of_a_send() {
+fn a_spec_whose_counts_serve_its_load_limits_alone_accepts_sent_settings_on_bound_profiles_only() {
     let mut document = beside_a_load_limit_of_sends(1);
     for profile in document.profiles.values_mut() {
         profile.sent_ttl_ms = Some(1_000);
+        profile.sent_report_delay_ms = Some(50);
     }
     let catalog = StageRegistry::builtin();
+    let built = AppliedSpec::validate_in(&document, &catalog, &[])
+        .expect("bound load limit reads sent.requests");
+    assert!(built.engine().sends_serve_load_limits());
+    assert_eq!(built.engine().sent_credits[0].settings.ttl_ms, Some(1_000));
+    assert_eq!(
+        built.engine().sent_credits[0].settings.report_delay_ms,
+        Some(50)
+    );
+
+    // Give the unadmitted `plain` binding its own profile with `sent_ttl_ms`: refused.
+    let mut plain_profile = document.profiles["round_robin"].clone();
+    plain_profile.sent_report_delay_ms = None;
+    document
+        .profiles
+        .insert("plain_only".to_owned(), plain_profile);
+    document.bindings[0].profile = Some("plain_only".into());
     let refused = AppliedSpec::validate_in(&document, &catalog, &[]).err();
-    let why = format!("{:?}", refused.expect("no stage reads the count"));
-    assert!(why.contains("sent_ttl_ms"), "{why}");
+    let why = format!("{:?}", refused.expect("unadmitted profile has no reader"));
+    assert!(why.contains("profiles.plain_only.sent_ttl_ms"), "{why}");
 }
 
 /// The plain pick can bypass request construction. The admitted model needs a decision,
@@ -1635,6 +1653,116 @@ fn a_send_owed_under_no_lease_is_in_a_load_limit_of_the_tokens_left_to_prefill()
         [(600.0, 8192.0, 2)],
         "a dispatch too"
     );
+}
+
+/// Every lifecycle end of an unleased counts send reports send and end once in order.
+#[test]
+fn an_unleased_counts_send_reports_send_and_end_once_through_every_end() {
+    use ended::swept;
+
+    use crate::tracking::lease::{Outcome, TransportClass};
+
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
+    let document = beside_a_plain_model(admitting(stock("round_robin"), 1, load_limits));
+    let engine = hosted(&document);
+    assert!(engine.loaded().document.first_ask.owes_sends_unadmitted);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let lists = || WorkerLists::Single(members.lent());
+    let ok = || Outcome::reported(200, TransportClass::Ok);
+
+    // One leased send names the pool and stays standing so double-ends show up.
+    let mut standing = engine.place(&request(-100, 0, lists())).expect("leased");
+    standing.sent(Side::Single);
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)]);
+
+    let place = || {
+        let asked = PlaceRequest::of("plain", lists());
+        let placement = engine.place(&asked).expect("unleased placement");
+        assert!(!placement.leased() && placement.owes_events());
+        placement
+    };
+
+    // 1. Dropped unsent: zero sends, zero ends.
+    drop(place());
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)], "dropped unsent");
+
+    // 2. Sent then ended: one send, one end; repeated calls and drop say nothing.
+    let mut sent_ended = place();
+    sent_ended.sent(Side::Single);
+    sent_ended.sent(Side::Single);
+    assert_eq!(load_limits_of(engine), [(2.0, 200.0, 2)], "sent once");
+    assert!(sent_ended.owes_events());
+    sent_ended.ended(Side::Single, ok());
+    assert!(!sent_ended.owes_events());
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)], "ended once");
+    sent_ended.ended(Side::Single, ok());
+    drop(sent_ended);
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)], "no second end");
+
+    // 3. Sent then dropped without an explicit end: one send, one end at drop.
+    let mut sent_dropped = place();
+    sent_dropped.sent(Side::Single);
+    assert_eq!(load_limits_of(engine), [(2.0, 200.0, 2)], "sent");
+    drop(sent_dropped);
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)], "ended at drop");
+
+    // 4. Ended unsent: send is counted first, then ended once.
+    let mut ended_unsent = place();
+    ended_unsent.ended(Side::Single, ok());
+    assert!(!ended_unsent.owes_events());
+    assert_eq!(
+        load_limits_of(engine),
+        [(2.0, 200.0, 2)],
+        "send counted before end"
+    );
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)], "ended once");
+    drop(ended_unsent);
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)], "drop adds none");
+
+    // 5. Split into sides: unsent side leaves nothing; sent side counts and ends once.
+    let (unsent_side, decode) = place().kept().sides();
+    assert!(decode.is_none());
+    drop(unsent_side);
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)], "unsent side");
+
+    let (mut sent_side, decode) = place().kept().sides();
+    assert!(decode.is_none());
+    sent_side.sent();
+    sent_side.sent();
+    assert_eq!(load_limits_of(engine), [(2.0, 200.0, 2)], "side sent once");
+    drop(sent_side);
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)], "side ended once");
+
+    // 6. Concurrent placements and cross-thread drop reuse rooms with no stale state.
+    let mut pair = [place(), place()];
+    pair[0].sent(Side::Single);
+    pair[1].sent(Side::Single);
+    assert_eq!(load_limits_of(engine), [(3.0, 200.0, 2)], "two in flight");
+    let [first, second] = pair;
+    let first = first.kept();
+    let second = second.kept();
+    std::thread::spawn(move || drop(first))
+        .join()
+        .expect("worker joined");
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(2.0, 200.0, 2)], "one left");
+    drop(second);
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)], "both ended");
+
+    drop(standing);
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)]);
 }
 
 /// Pass both sent placements to `then`, leased first. The host's string tree records the

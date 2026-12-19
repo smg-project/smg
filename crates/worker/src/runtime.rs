@@ -10,8 +10,8 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fmt,
     sync::{
-        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering},
-        Arc, Weak,
+        atomic::{fence, AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering},
+        Arc, OnceLock, Weak,
     },
     time::{Duration, Instant},
 };
@@ -54,7 +54,14 @@ type LoadObserverEntry = (u64, Arc<dyn WorkerLoadObserver>);
 // The trait is named only by the doc links of this module.
 #[cfg(doc)]
 use crate::identity::basic::Worker;
-use crate::{identity::basic::WorkerRoutingKeyLoad, worker::WorkerStatus};
+use crate::{
+    identity::basic::WorkerRoutingKeyLoad,
+    kv_events::{
+        port::ResyncReason,
+        stats::{KvBatchDisposition, KvEventStats, KvEventTotals, KvGapOutcome},
+    },
+    worker::WorkerStatus,
+};
 
 /// Why the liveness tracker vetoes a worker (see the `liveness` module).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,12 +140,17 @@ pub(super) const ROUTING_STATE_SERIES: [(&str, &str); 9] = [
     ("excluded", "circuit_open"),
 ];
 
-/// The published-state code of the `circuit_open` series (its index plus
-/// one): the one series a read of the breaker can end, when the breaker's
-/// timeout moves it from open to half-open.
-pub(super) const CIRCUIT_OPEN_CODE: u8 = 9;
+/// Set alongside a series code when the circuit breaker is open so tripping an
+/// overloaded worker's breaker moves [`published_word`] and `breaker_allows`
+/// checks both `circuit_open` and overloaded+open with one bitmask test.
+pub(super) const BREAKER_OPEN_BIT: u8 = 0x40;
+
+const CIRCUIT_OPEN_SERIES: u8 = 9;
+
+#[cfg(test)]
+pub(super) const CIRCUIT_OPEN_CODE: u8 = CIRCUIT_OPEN_SERIES | BREAKER_OPEN_BIT;
 const _: () = assert!(matches!(
-    ROUTING_STATE_SERIES[CIRCUIT_OPEN_CODE as usize - 1]
+    ROUTING_STATE_SERIES[CIRCUIT_OPEN_SERIES as usize - 1]
         .1
         .as_bytes(),
     b"circuit_open"
@@ -156,6 +168,25 @@ const _: () = assert!(matches!(
     b"available"
 ));
 
+const PENDING_CODE: u8 = 2;
+const DRAINING_CODE: u8 = 5;
+const OVERLOADED_CODE: u8 = 6;
+const _: () = {
+    let s = ROUTING_STATE_SERIES;
+    assert!(matches!(
+        s[PENDING_CODE as usize - 1].1.as_bytes(),
+        b"pending"
+    ));
+    assert!(matches!(
+        s[DRAINING_CODE as usize - 1].1.as_bytes(),
+        b"draining"
+    ));
+    assert!(matches!(
+        s[OVERLOADED_CODE as usize - 1].1.as_bytes(),
+        b"overloaded"
+    ));
+};
+
 /// The bit an instance the registry retired sets on the published code when
 /// a fact it still writes moves (a trip of the breaker it may share with its
 /// replacement, a stall or an overload on the shared runtime). It can assert
@@ -164,7 +195,271 @@ const _: () = assert!(matches!(
 /// first read by an instance the registry holds publishes again from the
 /// facts, which clears the bit.
 pub(super) const STALE_BIT: u8 = 0x80;
-const _: () = assert!(STALE_BIT as usize > ROUTING_STATE_SERIES.len());
+pub(super) const SERIES_MASK: u8 = !(STALE_BIT | BREAKER_OPEN_BIT);
+const _: () = assert!(
+    BREAKER_OPEN_BIT as usize > ROUTING_STATE_SERIES.len()
+        && STALE_BIT as usize > ROUTING_STATE_SERIES.len()
+        && BREAKER_OPEN_BIT & STALE_BIT == 0
+);
+
+/// Summary of a worker's published routing state for O(1) pool checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[repr(u8)]
+pub enum PublishedRouting {
+    /// Ready with no overload, stall, or open circuit breaker.
+    Available = 0,
+    /// Ready and overloaded, with the circuit breaker permitting execution.
+    Overloaded = 1,
+    /// Not ready, or ready and overloaded with an open circuit breaker.
+    Unavailable = 2,
+    /// Unpublished, stale, stalled-only, or breaker-open without overload.
+    Other = 3,
+}
+
+#[inline]
+const fn classify_published_state(code: u8) -> PublishedRouting {
+    match code {
+        AVAILABLE_CODE => PublishedRouting::Available,
+        OVERLOADED_CODE => PublishedRouting::Overloaded,
+        c if c & STALE_BIT != 0 => PublishedRouting::Other,
+        c if matches!(c & SERIES_MASK, PENDING_CODE..=DRAINING_CODE)
+            || c == (OVERLOADED_CODE | BREAKER_OPEN_BIT) =>
+        {
+            PublishedRouting::Unavailable
+        }
+        _ => PublishedRouting::Other,
+    }
+}
+
+/// Coherent snapshot of one pool's published routing-state counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PoolRoutingSnapshot {
+    len: usize,
+    counts: [usize; 4],
+}
+
+impl PoolRoutingSnapshot {
+    /// Number of pool members in `state` at the snapshot instant.
+    #[inline]
+    pub const fn count(self, state: PublishedRouting) -> usize {
+        self.counts[state as usize]
+    }
+
+    /// Whether every member is [`PublishedRouting::Available`] (true if empty).
+    #[inline]
+    pub const fn all_available(self) -> bool {
+        self.count(PublishedRouting::Available) == self.len
+    }
+
+    /// Whether at least one member is [`PublishedRouting::Available`].
+    #[inline]
+    pub const fn any_available(self) -> bool {
+        self.count(PublishedRouting::Available) > 0
+    }
+
+    /// Whether at least one member is [`PublishedRouting::Overloaded`] with no
+    /// `Available` or `Other` members. `Unavailable` members (non-ready workers
+    /// and overloaded workers with an open breaker) are allowed because health
+    /// and breaker filters exclude them before overload checks.
+    #[inline]
+    pub const fn all_overloaded(self) -> bool {
+        self.count(PublishedRouting::Overloaded) > 0
+            && self.count(PublishedRouting::Available) == 0
+            && self.count(PublishedRouting::Other) == 0
+    }
+}
+
+/// Low 20 bits of `seq` count in-flight writers; high 44 bits hold the epoch.
+const IN_FLIGHT_BITS: u32 = 20;
+const IN_FLIGHT_MASK: u64 = (1u64 << IN_FLIGHT_BITS) - 1;
+const EPOCH_STEP: u64 = 1u64 << IN_FLIGHT_BITS;
+
+/// Per-pool O(1) routing-state summary updated by worker publish transitions.
+///
+/// Writers run three passes across all live summaries attached to a runtime:
+/// (1) add `EPOCH_STEP + 1` to `seq`, `fence(Release)`, and store `published_state`;
+/// (2) decrement `counts[before]` before incrementing `counts[after]` by coalesced weight;
+/// (3) decrement `seq` by `1` (`Release`).
+#[derive(Debug)]
+pub struct PoolRoutingSummary {
+    len: usize,
+    counts: [AtomicUsize; 4],
+    seq: AtomicU64,
+}
+
+impl PoolRoutingSummary {
+    /// Attach to every runtime in `runtimes` (coalescing duplicates by weight), with no size cap.
+    pub fn from_runtimes(runtimes: &[Arc<WorkerRuntime>]) -> Arc<Self> {
+        let summary = Arc::new(Self {
+            len: runtimes.len(),
+            counts: std::array::from_fn(|_| AtomicUsize::new(0)),
+            seq: AtomicU64::new(0),
+        });
+        let mut initial = [0usize; 4];
+        for rt in runtimes {
+            initial[rt.attach_routing_summary(Arc::downgrade(&summary)) as usize] += 1;
+        }
+        for (bucket, count) in initial.into_iter().enumerate().filter(|&(_, c)| c != 0) {
+            summary.counts[bucket].fetch_add(count, Ordering::AcqRel);
+        }
+        summary
+    }
+
+    /// Whether every member is [`PublishedRouting::Available`] in one coherent,
+    /// non-blocking snapshot; returns `false` if a writer is in flight or raced.
+    #[inline]
+    pub fn all_available(&self) -> bool {
+        self.try_snapshot()
+            .is_some_and(PoolRoutingSnapshot::all_available)
+    }
+
+    /// Non-blocking coherent read across `N` summaries (no retry loop).
+    ///
+    /// Loads each pool's `seq` (`Acquire`, rejecting `in_flight != 0`) and counts
+    /// before `fence(Acquire)`, then re-checks every pool's `seq` (`Relaxed`).
+    /// Paired with the writer's three-pass protocol, accepted snapshots come from
+    /// one common quiescent instant across all `N` pools.
+    #[inline]
+    fn read_coherent<const N: usize>(pools: [&Self; N]) -> Option<[PoolRoutingSnapshot; N]> {
+        let mut seqs = [0u64; N];
+        let mut snaps = [PoolRoutingSnapshot::default(); N];
+        for i in 0..N {
+            let seq = pools[i].seq.load(Ordering::Acquire);
+            if seq & IN_FLIGHT_MASK != 0 {
+                return None;
+            }
+            seqs[i] = seq;
+            snaps[i] = PoolRoutingSnapshot {
+                len: pools[i].len,
+                counts: pools[i]
+                    .counts
+                    .each_ref()
+                    .map(|c| c.load(Ordering::Relaxed)),
+            };
+            summary_hook(i as u8);
+        }
+        fence(Ordering::Acquire);
+        (0..N)
+            .all(|i| pools[i].seq.load(Ordering::Relaxed) == seqs[i])
+            .then_some(snaps)
+    }
+
+    /// Non-blocking snapshot of all four counts; `None` if a writer is in flight or raced.
+    #[inline]
+    pub fn try_snapshot(&self) -> Option<PoolRoutingSnapshot> {
+        Self::read_coherent([self]).map(|[s]| s)
+    }
+
+    /// Non-blocking coherent snapshot of two pools without touching [`published_word`].
+    #[inline]
+    pub fn coherent_pair(
+        first: &Self,
+        second: &Self,
+    ) -> Option<(PoolRoutingSnapshot, PoolRoutingSnapshot)> {
+        Self::read_coherent([first, second]).map(|[a, b]| (a, b))
+    }
+
+    /// Non-blocking coherent snapshot of three pools without touching [`published_word`].
+    #[inline]
+    pub fn coherent_triple(
+        first: &Self,
+        second: &Self,
+        third: &Self,
+    ) -> Option<(
+        PoolRoutingSnapshot,
+        PoolRoutingSnapshot,
+        PoolRoutingSnapshot,
+    )> {
+        Self::read_coherent([first, second, third]).map(|[a, b, c]| (a, b, c))
+    }
+}
+
+#[derive(Debug, Default)]
+struct RoutingSummaries {
+    inline: [Option<(Weak<PoolRoutingSummary>, usize)>; 4],
+    overflow: Vec<(Weak<PoolRoutingSummary>, usize)>,
+}
+
+impl RoutingSummaries {
+    fn push(&mut self, observer: Weak<PoolRoutingSummary>) -> Option<Weak<PoolRoutingSummary>> {
+        for (weak, weight) in self.inline.iter_mut().flatten().chain(&mut self.overflow) {
+            if weak.ptr_eq(&observer) {
+                *weight += 1;
+                return Some(observer);
+            }
+        }
+        for slot in &mut self.inline {
+            if slot.as_ref().is_none_or(|(w, _)| w.strong_count() == 0) {
+                return slot.replace((observer, 1)).map(|(old, _)| old);
+            }
+        }
+        self.overflow.retain(|(w, _)| w.strong_count() > 0);
+        self.overflow.push((observer, 1));
+        None
+    }
+
+    fn notify(
+        &mut self,
+        before: PublishedRouting,
+        after: PublishedRouting,
+        publish: impl FnOnce(),
+    ) {
+        let mut inline = [const { None }; 4];
+        let mut n = 0;
+        for slot in &mut self.inline {
+            if let Some((w, wt)) = slot.as_ref() {
+                if let Some(s) = w.upgrade() {
+                    inline[n] = Some((s, *wt));
+                    n += 1;
+                } else {
+                    *slot = None;
+                }
+            }
+        }
+        let mut overflow = Vec::new();
+        self.overflow.retain(|(w, wt)| {
+            w.upgrade().is_some_and(|s| {
+                overflow.push((s, *wt));
+                true
+            })
+        });
+        if n == 0 && overflow.is_empty() {
+            return publish();
+        }
+        let live = || inline[..n].iter().flatten().chain(&overflow);
+        for (s, _) in live() {
+            s.seq.fetch_add(EPOCH_STEP + 1, Ordering::Relaxed);
+        }
+        fence(Ordering::Release);
+        publish();
+        summary_hook(9);
+        for (s, w) in live() {
+            s.counts[before as usize].fetch_sub(*w, Ordering::Relaxed);
+            summary_hook(10);
+            s.counts[after as usize].fetch_add(*w, Ordering::Release);
+            summary_hook(11);
+        }
+        for (s, _) in live() {
+            s.seq.fetch_sub(1, Ordering::Release);
+            summary_hook(12);
+        }
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static SUMMARY_HOOK: std::cell::Cell<Option<fn(u8)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[inline(always)]
+fn summary_hook(_point: u8) {
+    #[cfg(test)]
+    if let Some(f) = SUMMARY_HOOK.get() {
+        f(_point);
+    }
+}
 
 /// The process's count of moves of a published code, alone on its cache
 /// lines: every routing decision may load it, and a write beside it would
@@ -306,12 +601,15 @@ pub struct WorkerRuntime {
     /// series table's index plus one; 0 = none yet), so the series the
     /// worker leaves is set to zero when the next is set to one. Shared
     /// with a same-URL replacement like the facts the series summarises.
+    /// Carries `BREAKER_OPEN_BIT` when the breaker is open and `STALE_BIT`
+    /// when a retired instance marked it (`SERIES_MASK` isolates the series).
     published_state: AtomicU8,
     /// Serializes the publishes of the `smg_worker_state` series, from the
     /// read of the facts to the last gauge write: two publishes racing on
     /// different codes would otherwise interleave their writes and leave two
     /// series at 1, or a stale code over a fresh one.
     publish_lock: Mutex<()>,
+    routing_summaries: Mutex<RoutingSummaries>,
     /// Last successful contact and last token or completion, in
     /// [`super::health::liveness::now_ms`] milliseconds.
     last_contact_ms: AtomicU64,
@@ -365,6 +663,7 @@ pub struct WorkerRuntime {
     load_observers: ArcSwapOption<Box<[LoadObserverEntry]>>,
     /// Serializes observer registration and unregistration and mints entry ids.
     load_observers_write: Mutex<u64>,
+    kv_events: OnceLock<Box<KvEventStats>>,
 }
 
 /// Prefill rate assumed for a worker that has not shown one yet: slow enough
@@ -743,6 +1042,19 @@ impl PrefillBook {
     }
 }
 
+/// Outcome of trying to claim PD admission rooms immediately or join the queue.
+#[derive(Debug)]
+#[must_use = "a queued place goes back through `pd_dequeue`"]
+pub enum PdTry {
+    /// Rooms were claimed without entering the queue.
+    Claimed,
+    /// Rooms were not claimed immediately; the caller owns `place` until `pd_dequeue`.
+    Queued {
+        place: u64,
+        wake: Option<Arc<Notify>>,
+    },
+}
+
 /// The PD admission gate's queue on one worker (see [`Worker::pd_enqueue`]):
 /// the places outstanding, oldest first, each with the rooms it needs and
 /// the notifier its wait sleeps on, and the next place number to hand out. A
@@ -752,6 +1064,9 @@ impl PrefillBook {
 struct PdQueue {
     next: u64,
     waiting: VecDeque<PdPlace>,
+    /// The fewest rooms any place in `waiting` needs, `None` only while
+    /// `waiting` is empty. Maintained by [`Self::push`] and [`Self::remove`].
+    min_rooms: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -762,6 +1077,41 @@ struct PdPlace {
 }
 
 impl PdQueue {
+    fn push(&mut self, rooms: usize) -> (u64, Arc<Notify>) {
+        let place = self.next;
+        self.next += 1;
+        let wake = Arc::new(Notify::new());
+        self.waiting.push_back(PdPlace {
+            place,
+            rooms,
+            wake: Arc::clone(&wake),
+        });
+        self.min_rooms = Some(self.min_rooms.map_or(rooms, |min| min.min(rooms)));
+        (place, wake)
+    }
+
+    fn remove(&mut self, place: u64) -> Option<(usize, Vec<Arc<Notify>>)> {
+        let mut fewest_ahead: Option<usize> = None;
+        let mut found = None;
+        for (idx, waiting) in self.waiting.iter().enumerate() {
+            if waiting.place == place {
+                let could_claim = fewest_ahead.is_none_or(|fewest| waiting.rooms < fewest);
+                found = Some((idx, could_claim));
+                break;
+            }
+            fewest_ahead = Some(fewest_ahead.map_or(waiting.rooms, |min| min.min(waiting.rooms)));
+        }
+        let (at, could_claim) = found?;
+        let rooms = self.waiting.remove(at).map_or(0, |gone| gone.rooms);
+        if could_claim {
+            let (wakes, min_rooms) = self.claimable_wakes_and_min();
+            self.min_rooms = min_rooms;
+            Some((rooms, wakes))
+        } else {
+            Some((rooms, Vec::new()))
+        }
+    }
+
     /// Whether `place` may claim: no older place needs as few rooms as it
     /// does, or fewer. Requests of a size are served in arrival order, and a
     /// request that needs more rooms than the ones behind it never idles the
@@ -769,30 +1119,35 @@ impl PdQueue {
     /// claims when its rooms are free together, as it did before the queue
     /// existed. A place that is not queued may not claim.
     fn may_claim(&self, place: u64) -> bool {
-        let mut fewest_ahead = usize::MAX;
+        let mut fewest_ahead: Option<usize> = None;
         for waiting in &self.waiting {
             if waiting.place == place {
-                return waiting.rooms < fewest_ahead;
+                return fewest_ahead.is_none_or(|fewest| waiting.rooms < fewest);
             }
-            fewest_ahead = fewest_ahead.min(waiting.rooms);
+            fewest_ahead = Some(fewest_ahead.map_or(waiting.rooms, |min| min.min(waiting.rooms)));
         }
         false
+    }
+
+    fn may_claim_newcomer(&self, rooms: usize) -> bool {
+        self.min_rooms.is_none_or(|min| rooms < min)
     }
 
     /// The notifiers of the places that may claim now (see
     /// [`Self::may_claim`]): the front, and behind it each place that needs
     /// fewer rooms than every place ahead of it. Woken when rooms are
     /// released and when one of them leaves; the others have nothing to try.
-    fn claimable_wakes(&self) -> Vec<Arc<Notify>> {
-        let mut fewest_ahead = usize::MAX;
+    /// Also returns the minimum `rooms` across the queue (`None` when empty).
+    fn claimable_wakes_and_min(&self) -> (Vec<Arc<Notify>>, Option<usize>) {
+        let mut fewest_ahead: Option<usize> = None;
         let mut wakes = Vec::new();
         for waiting in &self.waiting {
-            if waiting.rooms < fewest_ahead {
+            if fewest_ahead.is_none_or(|fewest| waiting.rooms < fewest) {
                 wakes.push(Arc::clone(&waiting.wake));
-                fewest_ahead = waiting.rooms;
+                fewest_ahead = Some(waiting.rooms);
             }
         }
-        wakes
+        (wakes, fewest_ahead)
     }
 }
 
@@ -822,6 +1177,7 @@ impl WorkerRuntime {
             liveness_signalled: AtomicBool::new(false),
             published_state: AtomicU8::new(0),
             publish_lock: Mutex::new(()),
+            routing_summaries: Mutex::new(RoutingSummaries::default()),
             last_contact_ms: AtomicU64::new(super::health::liveness::now_ms()),
             last_token_ms: AtomicU64::new(super::health::liveness::now_ms()),
             last_waiting_reqs: AtomicI64::new(0),
@@ -841,6 +1197,7 @@ impl WorkerRuntime {
             has_load_observers: AtomicBool::new(false),
             load_observers: ArcSwapOption::empty(),
             load_observers_write: Mutex::new(0),
+            kv_events: OnceLock::new(),
         }
     }
 
@@ -925,33 +1282,62 @@ impl WorkerRuntime {
 
     /// The code of the `smg_worker_state` series published last (0 when
     /// none was), with the stale bit (`STALE_BIT`) set when a retired
-    /// instance marked it.
+    /// instance marked it and `BREAKER_OPEN_BIT` when the breaker is open.
     pub fn published_state(&self) -> u8 {
         self.published_state.load(Ordering::Acquire)
     }
 
+    /// Classify the last published routing state for O(1) pool-level checks.
+    #[inline]
+    pub fn published_routing(&self) -> PublishedRouting {
+        classify_published_state(self.published_state())
+    }
+
+    fn attach_routing_summary(&self, observer: Weak<PoolRoutingSummary>) -> PublishedRouting {
+        let mut summaries = self.routing_summaries.lock();
+        let replaced = summaries.push(observer);
+        let code = self.published_state.load(Ordering::Relaxed);
+        drop(summaries);
+        drop(replaced);
+        classify_published_state(code)
+    }
+
+    fn update_published_state(&self, next: impl FnOnce(u8) -> Option<u8>) -> u8 {
+        let mut summaries = self.routing_summaries.lock();
+        let previous = self.published_state.load(Ordering::Relaxed);
+        let Some(code) = next(previous) else {
+            return previous;
+        };
+        let (before, after) = (
+            classify_published_state(previous),
+            classify_published_state(code),
+        );
+        let store = || self.published_state.store(code, Ordering::Release);
+        if before == after {
+            store();
+        } else {
+            summaries.notify(before, after, store);
+        }
+        PUBLISHED_WORD.0.fetch_add(1, Ordering::AcqRel);
+        previous
+    }
+
     /// Mark the published code stale (the `STALE_BIT`). Called under
     /// [`Self::publish_lock`], so it lands before or after a whole publish.
-    /// A mark that changes the code moves the process's word
-    /// ([`published_word`]).
+    /// A mark that changes the code updates attached summaries and moves the
+    /// process's word ([`published_word`]).
     pub fn mark_published_stale(&self) {
-        let previous = self.published_state.fetch_or(STALE_BIT, Ordering::AcqRel);
-        if previous & STALE_BIT == 0 {
-            PUBLISHED_WORD.0.fetch_add(1, Ordering::AcqRel);
-        }
+        self.update_published_state(|prev| (prev & STALE_BIT == 0).then_some(prev | STALE_BIT));
     }
 
     /// Remember `code` as the published `smg_worker_state` series; the code
     /// published before it comes back (0 when none was). Called under
     /// [`Self::publish_lock`]. A code that differs from the one before it
-    /// moves the process's word ([`published_word`]), after the code is
-    /// written: a reader that finds the word unmoved has missed no code.
+    /// updates attached summaries and moves the process's word
+    /// ([`published_word`]), after the code is written: a reader that finds
+    /// the word unmoved has missed no code.
     pub fn swap_published_state(&self, code: u8) -> u8 {
-        let previous = self.published_state.swap(code, Ordering::AcqRel);
-        if previous != code {
-            PUBLISHED_WORD.0.fetch_add(1, Ordering::AcqRel);
-        }
-        previous
+        self.update_published_state(|prev| (prev != code).then_some(code))
     }
 
     /// The lock a publish of the `smg_worker_state` series holds from the
@@ -1013,6 +1399,48 @@ impl WorkerRuntime {
 
     pub fn pushes_load_records(&self) -> bool {
         self.pushed_loads.load(Ordering::Relaxed)
+    }
+
+    fn kv_stats(&self) -> &KvEventStats {
+        self.kv_events.get_or_init(Box::default)
+    }
+
+    pub fn init_kv_event_stats(&self, events: bool) {
+        self.kv_stats().init(events);
+    }
+
+    pub fn clear_kv_event_subscription(&self) {
+        if let Some(stats) = self.kv_events.get() {
+            stats.clear_subscription();
+        }
+    }
+
+    pub fn set_kv_events_unavailable(&self, unavailable: bool) {
+        self.kv_stats().set_unavailable(unavailable);
+    }
+
+    pub fn record_kv_event_batch(&self, disposition: KvBatchDisposition) {
+        self.kv_stats().record_batch(disposition);
+    }
+
+    pub fn record_kv_event_resync(&self, reason: ResyncReason) {
+        self.kv_stats().record_resync(reason);
+    }
+
+    pub fn record_kv_event_gap(&self, outcome: KvGapOutcome, missed: u64) {
+        self.kv_stats().record_gap(outcome, missed);
+    }
+
+    pub fn record_kv_event_missed_batches(&self, missed: u64) {
+        self.kv_stats().record_missed_batches(missed);
+    }
+
+    pub fn record_kv_event_stream_error(&self, code: tonic::Code) {
+        self.kv_stats().record_stream_error(code);
+    }
+
+    pub fn kv_event_totals(&self) -> Option<KvEventTotals> {
+        self.kv_events.get().map(|stats| stats.totals())
     }
 
     pub fn note_engine_stall(&self, stalled: bool) {
@@ -1490,25 +1918,45 @@ impl WorkerRuntime {
     /// do. One wakeup per such place, not one per waiter: `notify_one` keeps
     /// a permit for a wait that is between tries, so none is lost.
     fn wake_claimable(&self) {
-        let wakes = self.pd_queue.lock().claimable_wakes();
+        let wakes = self.pd_queue.lock().claimable_wakes_and_min().0;
         for wake in wakes {
             wake.notify_one();
+        }
+    }
+
+    fn enqueue_locked(&self, queue: &mut PdQueue, rooms: usize) -> (u64, Arc<Notify>) {
+        let queued = queue.push(rooms);
+        self.pd_waiting_rooms.fetch_add(rooms, Ordering::Relaxed);
+        queued
+    }
+
+    /// Claim `rooms` without queueing when no older waiter needs as few rooms.
+    #[must_use]
+    pub fn pd_try_claim_immediate(&self, rooms: usize, window: usize) -> bool {
+        let queue = self.pd_queue.lock();
+        queue.may_claim_newcomer(rooms) && self.try_admit_pd(rooms, window)
+    }
+
+    /// Claim `rooms` immediately if unblocked, or enqueue under the same lock.
+    ///
+    /// A returned [`PdTry::Queued`] place must go back through [`Self::pd_dequeue`].
+    pub fn pd_try_admit_or_enqueue(&self, rooms: usize, window: usize) -> PdTry {
+        let mut queue = self.pd_queue.lock();
+        if queue.may_claim_newcomer(rooms) && self.try_admit_pd(rooms, window) {
+            PdTry::Claimed
+        } else {
+            let (place, wake) = self.enqueue_locked(&mut queue, rooms);
+            PdTry::Queued {
+                place,
+                wake: Some(wake),
+            }
         }
     }
 
     /// Join the admission queue at the back, needing `rooms`; the place comes
     /// back through [`Self::pd_dequeue`] on every way out of the wait.
     pub fn pd_enqueue(&self, rooms: usize) -> u64 {
-        let mut queue = self.pd_queue.lock();
-        let place = queue.next;
-        queue.next += 1;
-        queue.waiting.push_back(PdPlace {
-            place,
-            rooms,
-            wake: Arc::new(Notify::new()),
-        });
-        self.pd_waiting_rooms.fetch_add(rooms, Ordering::Relaxed);
-        place
+        self.enqueue_locked(&mut self.pd_queue.lock(), rooms).0
     }
 
     /// Whether `place` may claim: no older place still waiting needs as few
@@ -1526,25 +1974,15 @@ impl WorkerRuntime {
     pub fn pd_dequeue(&self, place: u64) {
         let wakes = {
             let mut queue = self.pd_queue.lock();
-            let Some(at) = queue
-                .waiting
-                .iter()
-                .position(|waiting| waiting.place == place)
-            else {
+            let Some((rooms, wakes)) = queue.remove(place) else {
                 return;
             };
-            let could_claim = queue.may_claim(place);
-            let rooms = queue.waiting.remove(at).map_or(0, |gone| gone.rooms);
             let _ =
                 self.pd_waiting_rooms
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |waiting| {
                         Some(waiting.saturating_sub(rooms))
                     });
-            if could_claim {
-                queue.claimable_wakes()
-            } else {
-                Vec::new()
-            }
+            wakes
         };
         for wake in wakes {
             wake.notify_one();
@@ -2555,5 +2993,76 @@ mod tests {
         assert!(runtime.try_decrement_load());
         assert_eq!(spy.inc.load(Ordering::SeqCst), 2);
         assert_eq!(spy.dec.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn pd_queue_tracks_min_rooms_across_enqueue_and_dequeue() {
+        let runtime = WorkerRuntime::new("grpc://w:30001", WorkerStatus::Ready);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, None);
+        assert!(runtime.pd_queue.lock().may_claim_newcomer(usize::MAX));
+
+        let four = runtime.pd_enqueue(4);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(4));
+        assert!(runtime.pd_queue.lock().may_claim_newcomer(3));
+        assert!(!runtime.pd_queue.lock().may_claim_newcomer(4));
+
+        let two_a = runtime.pd_enqueue(2);
+        let three = runtime.pd_enqueue(3);
+        let two_b = runtime.pd_enqueue(2);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(2));
+        assert!(runtime.pd_queue.lock().may_claim_newcomer(1));
+        assert!(!runtime.pd_queue.lock().may_claim_newcomer(2));
+
+        // Removing a non-minimum keeps the cached minimum untouched.
+        runtime.pd_dequeue(three);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(2));
+
+        // Removing one of two equal minimums keeps 2.
+        runtime.pd_dequeue(two_a);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(2));
+        assert!(!runtime.pd_queue.lock().may_claim_newcomer(2));
+
+        // Removing the last 2 raises the minimum to 4.
+        runtime.pd_dequeue(two_b);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(4));
+        assert!(runtime.pd_queue.lock().may_claim_newcomer(3));
+        assert!(!runtime.pd_queue.lock().may_claim_newcomer(4));
+
+        // Emptying the queue clears the cached minimum.
+        runtime.pd_dequeue(four);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, None);
+        assert!(runtime.pd_queue.lock().may_claim_newcomer(usize::MAX));
+    }
+
+    #[test]
+    fn pd_dequeue_of_blocked_minimum_waiter_keeps_cached_min_rooms_without_rescanning() {
+        let runtime = WorkerRuntime::new("grpc://w:30001", WorkerStatus::Ready);
+        let p0 = runtime.pd_enqueue(2);
+        let p1 = runtime.pd_enqueue(2);
+        let p2 = runtime.pd_enqueue(3);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(2));
+
+        // Lower a trailing entry without updating min_rooms so a full-queue
+        // rescan on a blocked departure would overwrite min_rooms with Some(1).
+        runtime.pd_queue.lock().waiting[2].rooms = 1;
+
+        runtime.pd_dequeue(p1);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(2));
+
+        runtime.pd_dequeue(p0);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(1));
+
+        runtime.pd_dequeue(p2);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, None);
+    }
+
+    #[test]
+    fn pd_queue_handles_usize_max_rooms_as_claimable() {
+        let runtime = WorkerRuntime::new("grpc://w:30001", WorkerStatus::Ready);
+        let p = runtime.pd_enqueue(usize::MAX);
+        assert!(runtime.pd_may_claim(p));
+        assert_eq!(runtime.pd_queue.lock().min_rooms, Some(usize::MAX));
+        runtime.pd_dequeue(p);
+        assert_eq!(runtime.pd_queue.lock().min_rooms, None);
     }
 }
