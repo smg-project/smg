@@ -1869,8 +1869,28 @@ and may call only the methods of its rule.
 A caller's name is the URI name of its certificate: an exact name
 (`spiffe://cluster/router`), every name with a start (`spiffe://cluster/*`), or
 a pattern with `{model}`. A method is its full name on the wire, as in
-`spiffe://cluster/router=/vllm.grpc.engine.VllmEngine/Generate,/vllm.grpc.engine.VllmEngine/Abort`.
+`spiffe://cluster/operator=/vllm.grpc.engine.VllmEngine/FlushCache`.
 The files are read again when they change, without a restart.
+
+A call outside its client's rule is answered `PERMISSION_DENIED`. A router's
+rule therefore names every method the router calls, of the service the
+launcher's engine serves:
+
+| Method | What the router calls it for |
+|---|---|
+| `HealthCheck` | Registering the worker, and each health check after |
+| `GetModelInfo`, `GetServerInfo` | Reading the worker's model and settings when it registers |
+| `GetTokenizer` | Fetching the model's tokenizer |
+| `GetLoads`, `SubscribeKvEvents` | The load and the cache events its routing reads |
+| `Generate`, `Embed`, `Abort` | Requests |
+
+A service that lacks one of these needs no entry for it. A router that may not
+call `HealthCheck` does not register the worker. TokenSpeed's encode role
+serves a second service beside the scheduler's,
+`tokenspeed.grpc.encoder.TokenSpeedEncoder`: its `Encode` goes in the router's
+rule too. `FlushCache`, `StartProfile` and `StopProfile` change the engine for
+every client: a router's rule needs them only where operators flush the cache
+or profile through the router.
 
 A client whose certificate runs out of date keeps its connection for 180
 seconds more, for the calls in flight on it. A new call on that connection is
