@@ -453,8 +453,8 @@ fn finish_interruptibly<T: Send + 'static>(
         }
         Err(signal) => {
             drop(signals);
-            // Reporting may still be blocked on an undrained pipe after a signal; exit
-            // without waiting for that blocking thread to return.
+            // The report or the error line may still be blocked on an undrained pipe after a
+            // signal; exit without waiting for that blocking thread to return.
             runtime.shutdown_background();
             ExitCode::from(signal.exit_code())
         }
@@ -622,6 +622,8 @@ impl Signals {
         }
     }
 
+    /// Runs `work` on a blocking thread until it returns or a stop signal comes. A signal
+    /// leaves `work` running: end the runtime with `shutdown_background`, not a drop.
     async fn race<T: Send + 'static>(
         &mut self,
         work: impl FnOnce() -> T + Send + 'static,
