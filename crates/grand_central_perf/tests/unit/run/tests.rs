@@ -1,6 +1,8 @@
 use std::{
     fs::{OpenOptions, Permissions},
+    hint::black_box,
     os::unix::fs::PermissionsExt,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use super::*;
@@ -132,6 +134,87 @@ fn a_plain_run_gives_its_words_and_its_memory() {
         ran.memory
     );
     assert!(ran.seconds >= 0.2);
+}
+
+/// More than a shell holds, and less than the tests below hold ahead of one.
+const OVER_A_SHELL_KB: u64 = 12 * 1024;
+
+/// The starter's other threads keep its memory map locked. A child waits for that map between
+/// its start and its change of image, so a read taken at once finds the starter's memory in it.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "reads memory from /proc, which only Linux has"
+)]
+fn a_plain_run_reads_none_of_its_starters_memory() {
+    let scratch = tempfile::tempdir().unwrap();
+    let held = black_box(vec![1u8; 64 << 20]);
+    let line = shell("echo cell=shell");
+    let done = AtomicBool::new(false);
+    let runs: Vec<_> = thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    drop(black_box(vec![0u8; 64 << 20]));
+                }
+            });
+        }
+        let runs = (0..40).map(|_| plain(Path::new("/bin/sh"), &line, None, scratch.path()));
+        let runs = runs.collect();
+        done.store(true, Ordering::Relaxed);
+        runs
+    });
+    let largest = runs.into_iter().map(|ran| ran.unwrap().memory.hwm_kb).max();
+    assert!(
+        largest < Some(OVER_A_SHELL_KB),
+        "{largest:?} kB read of a shell, by a starter that holds {} MB",
+        held.len() >> 20
+    );
+}
+
+/// A plain run, by a thread named `starter`, of a stand-in for a child that is not yet its
+/// program: under `name` it holds 16 MB for a fifth of a second, then becomes a shell.
+fn reads_no_memory_of_a_held_image(name: &str, cores: Option<&str>) {
+    let scratch = tempfile::tempdir().unwrap();
+    let draft = scratch.path().join("draft");
+    let text = "#!/bin/sh\nheld=$(printf %016777216d 0)\nsleep 0.2\nexec /bin/sh -c 'sleep 0.2; echo cell=shell'\n";
+    fs::write(&draft, text).unwrap();
+    fs::set_permissions(&draft, Permissions::from_mode(0o755)).unwrap();
+    // A child copies it, so no fork of another test holds it open to write ("Text file busy").
+    let held = scratch.path().join(name);
+    let copied = Command::new("cp").arg(&draft).arg(&held).status().unwrap();
+    assert!(copied.success());
+    let starter = thread::Builder::new().name("starter".to_string());
+    let run = || plain(&held, &[], cores, &scratch.path().join("run"));
+    let ran = thread::scope(|scope| starter.spawn_scoped(scope, run).unwrap().join().unwrap());
+    let memory = ran.unwrap().memory;
+    assert!(
+        memory.samples > 0 && memory.hwm_kb < OVER_A_SHELL_KB,
+        "{memory:?}"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "reads memory from /proc, which only Linux has"
+)]
+fn a_plain_run_reads_no_memory_of_a_child_that_bears_its_starters_name() {
+    reads_no_memory_of_a_held_image("starter", None);
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "reads memory from /proc, which only Linux has"
+)]
+fn a_pinned_run_reads_no_memory_of_a_child_that_bears_the_pinning_tools_name() {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let allowed = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"));
+    let cpu = allowed.unwrap().trim().split([',', '-']).next().unwrap();
+    reads_no_memory_of_a_held_image("taskset", Some(cpu));
 }
 
 #[test]

@@ -256,6 +256,12 @@ fn read_status(path: &Path) -> io::Result<String> {
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
 }
 
+/// The process's name in a `/proc/<pid>/status`, its first line.
+fn name_of(status: &str) -> &str {
+    let first = status.lines().next().unwrap_or_default();
+    first.strip_prefix("Name:\t").unwrap_or(first)
+}
+
 /// Whether a run's memory can be read here, by a read of `status` (this process's
 /// `/proc/self/status`) as a run's is read.
 pub fn memory_readable(status: &Path) -> Result<()> {
@@ -384,6 +390,8 @@ fn spawn_past_busy_file_with(
 pub fn plain(program: &Path, line: &[String], cores: Option<&str>, scratch: &Path) -> Result<Ran> {
     let words = argv(&[], cores, program, line);
     let (out, err) = streams(scratch)?;
+    let starter = read_status(Path::new("/proc/thread-self/status")).unwrap_or_default();
+    let ahead = [Some(name_of(&starter)), cores.map(|_| words[0].as_str())];
     let mut command = Command::new(&words[0]);
     command
         .args(&words[1..])
@@ -392,14 +400,20 @@ pub fn plain(program: &Path, line: &[String], cores: Option<&str>, scratch: &Pat
         .stderr(File::create(&err)?);
     let (mut child, started) =
         spawn_past_busy_file(&mut command).with_context(|| format!("starting {}", words[0]))?;
-    // The pinning tool becomes the program in one process: the number is the program's.
-    // A read ahead of that sees the tool, whose memory is under a program's: the largest
-    // reads are the program's.
+    // A child has its starter's memory and name until it becomes another program, then the
+    // pinning tool's. The kernel changes the memory first and the name last, so a read counts
+    // once an earlier read gave neither name.
     let status_file = PathBuf::from(format!("/proc/{}/status", child.id()));
     let mut memory = Memory::default();
+    let mut is_program = false;
     let status = loop {
         if let Ok(text) = read_status(&status_file) {
-            memory.take(&text);
+            if is_program {
+                memory.take(&text);
+            } else if !ahead.contains(&Some(name_of(&text))) {
+                is_program = true;
+                continue;
+            }
         }
         if let Some(status) = child.try_wait().context("waiting for the program")? {
             break status;
