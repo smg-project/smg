@@ -294,6 +294,26 @@ impl LoadLimits {
         })
     }
 
+    /// Whether a turn that [`Self::book`] took on `pools` for a band of `level` still stands
+    /// where its request takes it up: each pool that counts sends has a worker that the overload
+    /// veto leaves to a pick, beyond the other turns out. Three counts a pool, and no write.
+    pub(crate) fn turn_stands(&self, pools: u8, level: usize) -> bool {
+        let enforced = self.enforced_queue_pools();
+        let on = pools & enforced & (FIRST | DECODES);
+        self.pools.iter().enumerate().all(|(pool, room)| {
+            let bit = 1 << pool;
+            if enforced & bit == 0 {
+                return true;
+            }
+            // Its own count stands among the turns out of a pool that it counts on.
+            let others = i64::from(room.turns_out.load(SeqCst)) - i64::from(on & bit != 0);
+            let free = room.free.get(level).map_or(0, |free| free.load(SeqCst));
+            let unreported = room.unreported.get(level);
+            let open = i64::from(free) + unreported.map_or(0, |only| only.load(SeqCst).into());
+            open > others
+        })
+    }
+
     /// Ends a turn on the pools of `pools`: the request's placing call
     /// picked its workers, or gave the request up. Where a level stands
     /// closed the latch is set by the counts again ([`Self::latched`]),

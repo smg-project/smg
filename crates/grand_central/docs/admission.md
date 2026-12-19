@@ -765,7 +765,15 @@ This section is a host's own process.
 
 - **Turn.**
   A turn is a decision, never a send.
-  The host asks the engine again with the ticket, and the profile places the request or sheds it.
+  The host asks the engine again with the ticket: the turn is judged again, and the profile places the request or sheds it.
+
+- **A turn that comes back to full workers** is not taken up.
+  The request waits again on its ticket, at its place, and is counted `held` once.
+  Neither cap refuses it: a ticket that waits again was filed once.
+
+- **How a turn is judged again.**
+  By the workers that the overload veto leaves to a pick under the limits that count sends, beyond the other turns out.
+  A worker with no report counts where only a limit that reads a report refuses it.
 
 - **A turn nobody takes up.**
   A turn has the bound a lease has for its dispatch, five seconds on main.
@@ -809,7 +817,7 @@ This section is a host's own process.
   Every ticket ends at once, and the host refuses each request with the retry hint.
   Behind the close a request that would take a ticket is shed `PolicyDeclined` under the name `admission-closed`, with the retry hint.
 
-- **A request that had its turn** is not held again.
+- **A request that took its turn up** is not held again.
   A decision with `attempt` above zero passes the step, and so does a pair's decode decided again.
   So does an ask that its host states as made again inside one attempt, with no ticket.
 

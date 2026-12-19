@@ -4,7 +4,7 @@
 use std::{collections::HashMap, time::Duration};
 
 use smg_worker::{
-    load::state::one_rank_load_reqs_only,
+    load::state::{one_rank_load_reqs_only, TestFeed},
     worker::{NamedValue, WorkerLoadResponse},
 };
 
@@ -208,5 +208,243 @@ async fn the_signals_of_a_load_limit_add_up_in_the_order_of_their_names() {
         "the second load limit is crossed: {waits:?}"
     );
     assert_eq!(held(engine), (vec![0.0, 1.6], 0));
+    task.abort();
+}
+
+/// One report a worker of the list, sampled now: the worker at each place
+/// states that many requests running.
+fn running(counts: &[i32]) -> HashMap<String, WorkerLoadResponse> {
+    let sampled_at = Some(tokio::time::Instant::now().into_std());
+    let report = |&running: &i32| {
+        let mut report = WorkerLoadResponse {
+            sampled_at,
+            ..one_rank_load_reqs_only(0, 0.0, 0.0)
+        };
+        report.loads[0].num_running_reqs = running;
+        report
+    };
+    let stated = counts.iter().map(report).enumerate();
+    stated.map(|(at, report)| (url(at), report)).collect()
+}
+
+/// The next report of each worker lands, sampled behind its last one, and
+/// the engine's task reads it.
+async fn lands(feed: &TestFeed, counts: &[i32]) {
+    tokio::time::advance(Duration::from_millis(10)).await;
+    feed.publish(&running(counts));
+    settle().await;
+}
+
+/// A load limit of two requests a worker, counted by the worker's report
+/// and this host's sends.
+fn two_running() -> Value {
+    json!({
+        "single": [
+            { "limit": 2, "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }] },
+        ],
+    })
+}
+
+/// The ticket of a request that no worker has room for.
+#[track_caller]
+fn waits<T>(answer: Result<T, Unplaced>) -> Ticket {
+    match answer.map(|_| ()) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("no worker has room for it: {other:?}"),
+    }
+}
+
+/// A report fills the worker that a ticket's turn was given for, ahead of
+/// the request's next ask: the request waits again on its own ticket, at
+/// its place, and is counted held once.
+#[tokio::test(start_paused = true)]
+async fn a_turn_that_comes_back_to_a_pool_closed_again_waits_on_its_own_ticket() {
+    let engine = hosted(&holding(stock("round_robin"), 1, two_running(), 2));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (feed, channel) = monitor(&running(&[2, 2]));
+    engine.set_loads(channel);
+    let task = spawned(engine.run()).await;
+    let place = |ticket: Option<Ticket>| {
+        let request = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let first = waits(place(None));
+    let second = waits(place(None));
+    assert_eq!(counted(engine, AdmissionResult::Held), 2);
+
+    // The first worker has room for one request: the first ticket's turn.
+    lands(&feed, &[1, 2]).await;
+    assert_eq!(engine.turn(first).await, Turn::Now);
+    assert_eq!(stood(engine).1, 1, "one turn is out");
+
+    // That worker is full again ahead of the request's next ask.
+    lands(&feed, &[2, 2]).await;
+    let again = waits(place(Some(first)));
+    assert_eq!(again.id, first.id, "its own ticket");
+    assert_eq!(stood(engine).1, 0, "the turn is given back");
+    assert_eq!(held(engine).1, 0, "no worker took its part");
+    assert_eq!(counted(engine, AdmissionResult::Held), 2, "held once");
+    assert!(!engine.tickets.turned_for(first.id, MODEL, FIRST));
+
+    // Room opens again: it goes ahead of the ticket that was filed behind it.
+    lands(&feed, &[1, 2]).await;
+    assert_eq!(engine.turn(again).await, Turn::Now);
+    assert!(!engine.tickets.turned_for(second.id, MODEL, FIRST));
+    let placed = place(Some(again)).expect("its turn came, and the worker has room");
+    assert!(Arc::ptr_eq(&placed.worker, &list[0]));
+    assert_eq!(counted(engine, AdmissionResult::Passed), 0, "the ticket's");
+    drop(placed);
+    task.abort();
+}
+
+/// Two turns are out and a report fills one of the two workers they were
+/// given for: the request that comes back first waits again, and the other
+/// takes the one worker that has room.
+#[tokio::test(start_paused = true)]
+async fn of_two_turns_out_over_one_open_worker_the_first_back_waits_again() {
+    let engine = hosted(&holding(stock("round_robin"), 1, two_running(), 2));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (feed, channel) = monitor(&running(&[2, 2]));
+    engine.set_loads(channel);
+    let task = spawned(engine.run()).await;
+    let place = |ticket: Option<Ticket>| {
+        let request = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let first = waits(place(None));
+    let second = waits(place(None));
+    lands(&feed, &[1, 1]).await;
+    assert_eq!(engine.turn(first).await, Turn::Now);
+    assert_eq!(engine.turn(second).await, Turn::Now);
+    assert_eq!(stood(engine).1, 2, "a turn for each worker that has room");
+
+    lands(&feed, &[2, 1]).await;
+    let again = waits(place(Some(first)));
+    assert_eq!(again.id, first.id, "its own ticket");
+    assert_eq!(stood(engine).1, 1, "the other turn stands");
+    let placed = place(Some(second)).expect("one worker has room for the one turn out");
+    assert!(Arc::ptr_eq(&placed.worker, &list[1]));
+    assert_eq!((held(engine).1, stood(engine).1), (1, 0));
+    assert!(
+        !engine.tickets.turned_for(again.id, MODEL, FIRST),
+        "both workers are full"
+    );
+    drop(placed);
+    task.abort();
+}
+
+/// A worker with no report is refused by no load limit that reads one: a
+/// turn that comes back while every worker with a report is full is placed
+/// on it, and waits for no report.
+#[tokio::test(start_paused = true)]
+async fn a_turn_that_comes_back_to_a_worker_with_no_report_is_placed_on_it() {
+    let engine = hosted(&holding(stock("round_robin"), 1, two_running(), 2));
+    let list = pool(3);
+    let members = PublishedList::new(Arc::clone(&list));
+    // The third worker states no report.
+    let (feed, channel) = monitor(&running(&[2, 2]));
+    engine.set_loads(channel);
+    let task = spawned(engine.run()).await;
+    let place = |ticket: Option<Ticket>| {
+        let request = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let first = waits(place(None));
+    lands(&feed, &[1, 2]).await;
+    assert_eq!(engine.turn(first).await, Turn::Now);
+
+    lands(&feed, &[2, 2]).await;
+    let placed = place(Some(first)).expect("the worker with no report takes it");
+    assert!(Arc::ptr_eq(&placed.worker, &list[2]));
+    assert_eq!(stood(engine).1, 0);
+    drop(placed);
+    task.abort();
+}
+
+/// A profile that keeps the healthy workers alone reads no load: the turn
+/// of its request is judged again by the admission's own count.
+#[tokio::test(start_paused = true)]
+async fn a_turn_under_a_profile_that_reads_no_load_waits_again_once() {
+    let healthy_alone: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "filter": ["healthy"], "pick": "random" } },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
+    }))
+    .expect("a well-formed document");
+    let engine = hosted(&holding(healthy_alone, 1, two_running(), 2));
+    let members = PublishedList::new(pool(2));
+    let (feed, channel) = monitor(&running(&[2, 2]));
+    engine.set_loads(channel);
+    let task = spawned(engine.run()).await;
+    let place = |ticket: Option<Ticket>| {
+        let request = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let first = waits(place(None));
+    lands(&feed, &[1, 2]).await;
+    assert_eq!(engine.turn(first).await, Turn::Now);
+
+    lands(&feed, &[2, 2]).await;
+    let again = waits(place(Some(first)));
+    assert_eq!(again.id, first.id, "its own ticket");
+    assert_eq!(stood(engine).1, 0, "the turn is given back");
+    assert_eq!(counted(engine, AdmissionResult::Held), 1, "held once");
+    assert!(
+        !engine.tickets.turned_for(again.id, MODEL, FIRST),
+        "no turn comes while both workers are full"
+    );
+
+    lands(&feed, &[1, 2]).await;
+    assert_eq!(engine.turn(again).await, Turn::Now);
+    drop(place(Some(again)).expect("its turn came"));
+    task.abort();
+}
+
+/// A load limit that reads a report alone holds no queue: a turn is judged
+/// again by the load limits that count sends, so it passes where the
+/// report's load limit alone is full, and waits again where the sends' is.
+#[tokio::test(start_paused = true)]
+async fn a_turn_is_judged_again_by_the_load_limits_that_count_sends() {
+    let load_limits = json!({
+        "single": [
+            { "limit": 2, "metrics": [{ "name": "load.running" }] },
+            { "limit": 1, "metrics": [{ "name": "sent.requests" }] },
+        ],
+    });
+    let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 2));
+    let members = PublishedList::new(pool(1));
+    let (feed, channel) = monitor(&running(&[0]));
+    engine.set_loads(channel);
+    let task = spawned(engine.run()).await;
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let stays = place(-100, None).expect("room for one send");
+    let first = waits(place(-100, None));
+    let second = waits(place(-100, None));
+    drop(stays);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(first).await, Turn::Now);
+
+    // The worker reports itself full: the load limit of its report alone.
+    lands(&feed, &[2]).await;
+    let placed = place(-100, Some(first)).expect("the load limit of sends has room");
+    assert_eq!(stood(engine).1, 0, "the turn was taken up once");
+    drop(placed);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(second).await, Turn::Now);
+
+    // A send of a band that is not held: the load limit of sends is full.
+    let mut sent = place(0, None).expect("no admission holds its band");
+    sent.sent(Side::Single);
+    let again = waits(place(-100, Some(second)));
+    assert_eq!(again.id, second.id, "its own ticket");
+    assert_eq!(stood(engine).1, 0, "the turn is given back");
+    assert_eq!(counted(engine, AdmissionResult::Held), 2, "each held once");
+    drop(sent);
     task.abort();
 }

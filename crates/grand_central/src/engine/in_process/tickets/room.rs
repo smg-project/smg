@@ -41,6 +41,11 @@ impl Room for LoadLimits {
         Self::candidate(self, Under { part, level }) && self.pass_first()
     }
 
+    fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
+        let level = band.map_or(0, |band| self.entries().level_of(band));
+        Self::turn_stands(self, pools, level)
+    }
+
     fn measure(&self, band: i32) -> Measure {
         Self::measure(self, self.hold().entries.level_of(band))
     }

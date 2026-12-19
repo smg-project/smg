@@ -302,7 +302,39 @@ impl LoadLimits {
                 }
             }
         }
+        self.moved_unreported(pool, was, is);
         self.moved_counted(pool, was, is);
+    }
+
+    /// [`Self::moved`] for `PoolRoom::unreported`, told of every write of a worker's marks. Two
+    /// tests for any worker but one with no report under a limit that reads one and counts sends.
+    #[inline(always)]
+    fn moved_unreported(&self, pool: usize, was: u64, is: u64) {
+        if (was | is) & UNREPORTED != 0 && self.report_rules & self.queue_rules != 0 {
+            self.unreported_moved(pool, was, is);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unreported_moved(&self, pool: usize, was: u64, is: u64) {
+        let rules = self.queue_rules;
+        if self.enforced_queue_pools() & (1 << pool) == 0 {
+            return;
+        }
+        // Closed under the limits that count sends, and open as the overload veto reads it.
+        let alone = |word: u64, level| {
+            word & UNREPORTED != 0
+                && !has_room(word & rules, level)
+                && has_room(word & rules & !self.report_rules, level)
+        };
+        let counts = self.pools[pool].unreported.iter().enumerate();
+        for (level, count) in counts.take(self.hold.entries.levels()) {
+            let (had, has) = (alone(was, level), alone(is, level));
+            if had != has {
+                count.fetch_add(i32::from(has) - i32::from(had), SeqCst);
+            }
+        }
     }
 
     fn add_free(&self, pool: usize, level: usize, by: i32) {
@@ -351,6 +383,7 @@ impl<'a> PendingFree<'a> {
     }
 
     fn defer(&mut self, mid: u64, next: u64) {
+        self.load_limits.moved_unreported(self.pool, mid, next);
         let queue_rules = self.load_limits.queue_rules;
         if self.load_limits.enforced_queue_pools() & (1 << self.pool) == 0
             || (mid ^ next) & queue_rules == 0
@@ -397,6 +430,7 @@ impl<'a> PendingFree<'a> {
                 }
             }
         }
+        self.load_limits.moved_unreported(self.pool, was, is);
         self.load_limits.moved_counted(self.pool, was, is);
         decreased
     }
@@ -797,6 +831,10 @@ impl Since {
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     if was != next {
                         self.load_limits.moved(self.pool, was, next);
+                        // A mark set here may take the pool's last worker with room.
+                        if next & !was != 0 {
+                            self.load_limits.close(self.pool);
+                        }
                         if cleared {
                             // A send may have seen a mark that the restate just cleared.
                             self.judged();
