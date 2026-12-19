@@ -972,6 +972,20 @@ mod tests {
         );
     }
 
+    /// An error the stream sends ends the call with that error, not with a truncated bundle.
+    #[tokio::test(start_paused = true)]
+    async fn collect_bundle_from_rpc_reports_an_error_the_stream_sends() {
+        let sent: Vec<ChunkResult> = vec![
+            Ok((b"part".to_vec(), String::new())),
+            Err("connection reset"),
+        ];
+        let rpc = async { Ok::<_, tonic::Status>(tonic::Response::new(stream::iter(sent))) };
+        assert_eq!(
+            collected(rpc).await,
+            (0, Err("Stream error: connection reset".to_string()))
+        );
+    }
+
     /// A call the worker refuses keeps its status: the gateway reads `Unimplemented` there.
     #[tokio::test]
     async fn collect_bundle_from_rpc_keeps_the_status_of_a_refused_call() {
