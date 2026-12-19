@@ -104,6 +104,10 @@ A spec source adds the four spec series.
 | `smg_grand_central_replication_lag_seconds` | Seconds since the standby last applied a frame and stood at the head its leader stated, as a rule. 0 when leading or before such a frame. |
 | `smg_grand_central_replication_restores_asked_total` | Standby's restore requests. |
 | `smg_grand_central_lease_takeovers_total` | Takes of another replica's lease, by `synced`: the standby's sync as of first seeing the record or its loss; no standby counts unsynced. Fresh and own leases go uncounted. |
+| `smg_grand_central_election_step_failures_total` | Election steps of this replica that failed, by `kind` (`renew`, `renew_late` or `take`). |
+| `smg_grand_central_worker_list_unproven` | 1 while this replica leads and its worker list is unproven. 0 otherwise. |
+| `smg_grand_central_hello_leases_total` | Leases that welcomed gateways listed on the pages of their `Hello`, by `result` (`restored` or `not_restored`). A pair's side counts as one. |
+| `smg_grand_central_hello_pins_total` | Session pins that those pages listed, by `result` (`restored` or `not_restored`). |
 | `smg_grand_central_load_polls_total` | The load monitor's poll decisions for workers on a connection, by `mode` (`poll`, `fallback`, `suppressed`). |
 | `smg_grand_central_load_poll_failures_total` | Failures of a poll over a connection, by `reason`. |
 | `smg_grand_central_load_scrapes_total` | Load reads over HTTP that brought a report: the native load route or the `/metrics` gauges. The ranks of one engine share one read. |
@@ -135,6 +139,7 @@ A spec source adds the four spec series.
 | `smg_engine_cache_hit_rate` | Prefix cache hit rate (0.0–1.0) with the same labels. Averages across downstream rows sharing a rank. |
 | `smg_engine_kv_capacity_tokens` | KV cache capacity in tokens with the same labels. Absent until every row of the rank reports a positive token capacity. |
 | `smg_workers_overloaded` | Overloaded workers by `model`. Each worker counts once per distinct label. A label with no overloaded workers shows 0 until its last worker leaves. |
+| `smg_grand_central_circuit_breakers_open` | Workers whose circuit breaker on this controller is open and inside its timeout. A filter that reads the breaker, such as `healthy`, keeps them out of a decision. |
 | `smg_kv_index_blocks` | Blocks the controller's KV index holds, by `worker`. Present for each registered worker with an indexed lane. |
 | `smg_kv_index_entries` | Distinct blocks held by the controller's KV index, by `model`. Shares the process model label limit. |
 | `smg_kv_event_batches_total` | KV event batches by `worker` and `disposition` (`applied`, `snapshot`, `stale`, `load_only`, `not_indexed`). |
@@ -173,6 +178,37 @@ This is the series a gateway publishes for its own probes, under the same name, 
 - A probe is not counted when its worker left before the outcome came back.
   The count names a worker's type by the worker, and adds no label value a gateway does not write.
 
+**`smg_grand_central_election_step_failures_total`.**
+The election's thread counts each failed step, where its log writes one line for a run of them.
+
+- `renew` is an error while this replica holds the lease: at a look, at a renewal or at a release.
+
+- `renew_late` is a renewal that landed more than the renew deadline after the take or renewal before it began.
+  This replica led nothing from that deadline until a renewal landed in time.
+  A take that returned past the deadline shows here too, at its first renewal.
+
+- `take` is an error while this replica holds no lease: at a look or at a take.
+  It also counts a failed write that raises a release's term to a term this replica was told.
+
+- All three stand at 0 from the start.
+
+**`smg_grand_central_worker_list_unproven`.**
+While it reads 1, the leader answers `Busy` to a request that finds no worker, and to every request once it holds a watch.
+[The controller restarts](what-breaks-when-a-part-fails.md#the-controller-restarts) has the rules, and the 120 seconds that bound it.
+It is read from the store at each scrape, and a replica that does not lead reads 0.
+
+**`smg_grand_central_hello_leases_total` and `smg_grand_central_hello_pins_total`.**
+A session counts both at its `Welcome`, from what the pages behind its gateway's `Hello` listed.
+
+- `restored` is the count the `Welcome` states: `leases_restored` or `pins_restored`.
+
+- `not_restored` is the rest of what the pages listed: mostly a lease or a pin on a worker this replica does not list.
+  Every pin counts so under a spec whose bindings name no sessions rule.
+
+- Each welcomed `Hello` counts, so a gateway that connects again to the same leader counts its leases and pins again.
+
+- A `Hello` that sends no page counts nothing: one that lists nothing, or one of a protocol before the pages.
+
 **`smg_grand_central_settings_mismatches`.**
 At connection time the controller compares the peer's spec, Grand Central build, protocol version and circuit breaker settings.
 For replicas it also compares load polling, overload thresholds and worker discovery settings.
@@ -200,6 +236,7 @@ Its `document_awaited` counts the requests of a controller that holds no spec.
 
 - A leader that answers so while its worker list is unproven counts under no cause.
   `smg_grand_central_decide_busy_total` holds those answers under `unspecified`.
+  `smg_grand_central_worker_list_unproven` reads 1 meanwhile.
 
 **`smg_policy_faults_total`.**
 This is the family an embedded gateway publishes.
