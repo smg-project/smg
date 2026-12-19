@@ -25,7 +25,10 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use tokio::sync::{broadcast, mpsc, Notify};
 use uuid::Uuid;
 
-pub use self::snapshot::{InferencePoolCounts, RoutingPool, RoutingSnapshot};
+pub use self::{
+    alias_claims::PublishedModelAlias,
+    snapshot::{InferencePoolCounts, RoutingPool, RoutingSnapshot},
+};
 use self::{
     alias_claims::{is_self_hosted, registration_models, AliasClaims, ResolvedAlias},
     overload_edge::{CountedModels, EdgeHeld},
@@ -61,6 +64,7 @@ pub struct WorkerId(String);
 #[cfg(test)]
 thread_local! {
     static WORKER_ID_EQ_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ACTIVE_ALIASES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl std::hash::Hash for WorkerId {
@@ -168,10 +172,30 @@ pub struct WorkerDescriptor {
 /// A superseded value can fall during a registry write. Its destructor
 /// must take no registry lock and call nothing of the registry.
 pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
-    /// Build the value under the model index or fleet publication guard.
-    /// Only the worker crate's routing projection reads members here.
-    /// Take no lock and call nothing of the registry.
+    /// Build a per-model value under its model index guard (and the fleet value
+    /// when [`Self::of_fleet`] returns `None`).
+    /// Only the worker crate's routing projection reads members here and
+    /// attaches each pool's `PoolRoutingSummary` without blocking (using a
+    /// nonblocking `try_lock` with a lock-free pending handoff). Take no
+    /// blocking lock and call nothing of the registry.
     fn of(members: Arc<[Arc<dyn Worker>]>) -> Self;
+
+    /// Build the fleet's value for [`WorkerRegistry::global_generation`]
+    /// with the registry's active aliases and their self-hosted ownership.
+    /// Return `None` (the default) when the fleet value needs no aliases;
+    /// publication then skips collecting them and falls back to [`Self::of`].
+    /// Runs under the fleet publication guard: take no blocking lock and call
+    /// nothing of the registry.
+    fn of_fleet(
+        members: &Arc<[Arc<dyn Worker>]>,
+        aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
+    ) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        let _ = (members, aliases);
+        None
+    }
 
     /// Build a replacement for [`WorkerRegistry::publish_again`] over unchanged members and cards.
     /// Called under the same guard rules as [`Self::of`].
@@ -184,6 +208,23 @@ pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
         Self: Sized,
     {
         Self::of(Arc::clone(self.members()))
+    }
+
+    /// Build a fleet replacement for [`WorkerRegistry::publish_again`] over
+    /// unchanged members and cards. Return `None` to fall back to [`Self::again`].
+    /// Runs under the fleet publication guard: take no blocking lock and call
+    /// nothing of the registry.
+    ///
+    /// The default calls [`Self::of_fleet`], so generations that do not override
+    /// `of_fleet` keep [`Self::again`] without collecting aliases, while those
+    /// that do preserve their alias projection across `publish_again` and build
+    /// the fleet value anew rather than through `again`. Override this as well
+    /// to keep what `again` keeps.
+    fn again_fleet(&self, aliases: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        Self::of_fleet(self.members(), aliases)
     }
 
     /// The generation's members, as [`Self::of`] took them.
@@ -1054,6 +1095,53 @@ impl<G: Generation> WorkerRegistry<G> {
         self.model_index
             .contains_key(resolved.canonical_id.as_ref())
             .then(|| Arc::clone(&resolved.canonical_id))
+    }
+
+    fn active_aliases(&self, update: &FleetUpdate) -> Vec<PublishedModelAlias> {
+        #[cfg(test)]
+        ACTIVE_ALIASES_CALLS.with(|c| c.set(c.get() + 1));
+        if self.model_alias_index.is_empty() && update.held_aliases.is_empty() {
+            return Vec::new();
+        }
+        let mut held: FxHashSet<&str> = update.held_aliases.iter().map(String::as_str).collect();
+        let mut aliases = Vec::with_capacity(self.model_alias_index.len() + held.len());
+        let claims = &update.alias_claims;
+        for entry in self.model_alias_index.iter() {
+            let (alias, resolved) = (entry.key().as_str(), entry.value());
+            let was_held = !held.is_empty() && held.remove(alias);
+            let canonical_id = &resolved.canonical_id;
+            if alias == UNKNOWN_MODEL_ID
+                || self.model_index.contains_key(alias)
+                || !self.model_index.contains_key(canonical_id.as_ref())
+            {
+                continue;
+            }
+            let self_hosted = was_held
+                .then(|| claims.self_hosted_for(alias, canonical_id))
+                .flatten()
+                .unwrap_or(resolved.self_hosted);
+            aliases.push(PublishedModelAlias {
+                alias: alias.to_owned(),
+                canonical_id: Arc::clone(canonical_id),
+                self_hosted,
+            });
+        }
+        for alias in held {
+            if alias == UNKNOWN_MODEL_ID || self.model_index.contains_key(alias) {
+                continue;
+            }
+            let claimant = claims
+                .indexed_claimants_for(alias, None, |id| self.model_index.contains_key(id))
+                .next();
+            if let Some((canonical_id, self_hosted)) = claimant {
+                aliases.push(PublishedModelAlias {
+                    alias: alias.to_owned(),
+                    canonical_id: Arc::from(canonical_id),
+                    self_hosted,
+                });
+            }
+        }
+        aliases
     }
 
     /// Return all workers of a given type as an immutable shared slice.
@@ -2556,16 +2644,21 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     /// Publishes every model's snapshot again over the same list, with the
-    /// global one. Each value is built from the one it replaces by
-    /// [`Generation::again`], and what that builds anew is read again by
-    /// the next request; the default builds the whole value again
-    /// ([`Generation::of`]). No worker is written and no list changes.
+    /// global one. Each model's value is built from the one it replaces by
+    /// [`Generation::again`], and the global one by
+    /// [`Generation::again_fleet`], which falls back to `again`. What they
+    /// build anew is read again by the next request; the defaults build the
+    /// whole value again ([`Generation::of`], or [`Generation::of_fleet`]
+    /// for a fleet value that takes aliases). Such a fleet value keeps what
+    /// `again` keeps only where the host overrides `again_fleet` as well.
+    /// No worker is written and no list changes.
     ///
     /// For a host that changes what its values keep, with no membership
     /// change at hand. The cost is one [`Generation::again`] call for every
-    /// model a worker serves (plus the global snapshot), so a host calls it
-    /// at such a change of its own and at no request. The generation without
-    /// a member is built once with the registry and is not published again.
+    /// model a worker serves, plus the global snapshot (and one read of
+    /// every alias where `of_fleet` builds it), so a host calls it at such a
+    /// change of its own and at no request. The generation without a member
+    /// is built once with the registry and is not published again.
     ///
     /// Emits no events.
     pub fn publish_again(&self) {
@@ -3269,8 +3362,13 @@ impl<G: Generation> WorkerRegistry<G> {
         if update.changed || update.cards_changed {
             return self.publish_global(update);
         }
-        let next = Arc::new(self.global_routing_snapshot.load().again());
-        let previous = self.global_routing_snapshot.swap(next);
+        let next = {
+            let current = self.global_routing_snapshot.load();
+            current
+                .again_fleet(|| self.active_aliases(&update))
+                .unwrap_or_else(|| current.again())
+        };
+        let previous = self.global_routing_snapshot.swap(Arc::new(next));
         #[cfg(any(test, feature = "test-util"))]
         {
             update.builds += 1;
@@ -3291,7 +3389,11 @@ impl<G: Generation> WorkerRegistry<G> {
         update.shown = models_shown_by(&members);
         let models = update.shown.len();
         self.fleet_models.fetch_max(models, Ordering::Relaxed);
-        let previous = self.global_routing_snapshot.swap(Arc::new(G::of(members)));
+        let next = match G::of_fleet(&members, || self.active_aliases(&update)) {
+            Some(generation) => generation,
+            None => G::of(members),
+        };
+        let previous = self.global_routing_snapshot.swap(Arc::new(next));
         self.fleet_models.store(models, Ordering::Relaxed);
         self.flush_held_aliases(&mut update);
         self.unpublished_body_edit.store(false, Ordering::SeqCst);

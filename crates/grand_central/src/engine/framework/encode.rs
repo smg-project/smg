@@ -30,7 +30,7 @@ use super::{
     carries_a_column, column_fits, debug_assert_cells, debug_assert_indexed,
     encode_classes::{number, DecodeClasses, EncoderClasses, EncoderFacts},
     reason_of, run_profile, shed, undecided, written, AllVetoed, Buffers, Engine, Filter as _,
-    PairPools, PairSide, Plan, Profile, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
+    PairPools, PairSide, Plan, Planned, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
 };
 use crate::{
     engine::{
@@ -699,13 +699,13 @@ fn reached<'a>(
 #[cold]
 #[inline(never)]
 fn saturation(
-    profile: &Profile,
+    profile: Planned<'_>,
     facts: &RequestFacts<'_>,
     cx: &Constraints<'_>,
     encode: &EncodePool<'_>,
     wanted: &Wanted<'_>,
 ) -> Option<&'static str> {
-    let hard = || profile.filters.iter().filter(|f| !f.soft());
+    let hard = || profile.hard_filters();
     // Where each of them is refused, counted over the hard filters: the
     // farthest of those places is the stage that left none.
     let taken = || {
@@ -962,7 +962,7 @@ impl Engine {
             *room = turned_away(ShedReason::PolicyDeclined, BINDING, unbound);
             return;
         };
-        let Some(profile) = self.profiles.get(usize::from(index)) else {
+        let Some(profile) = self.planned(index) else {
             *room = turned_away(ShedReason::PolicyDeclined, BINDING, unbound);
             return;
         };
@@ -1070,7 +1070,7 @@ impl Engine {
         // behind the pairs' membership gaps below, which stand whatever the places are.
         let mut held_off = false;
         let open = |cx: &Constraints<'_>, row: &Candidate| {
-            let hard = profile.filters.iter().filter(|f| !f.soft());
+            let hard = profile.hard_filters();
             hard.into_iter().all(|f| f.keep(&encode_facts, row, cx))
         };
         if needs {
