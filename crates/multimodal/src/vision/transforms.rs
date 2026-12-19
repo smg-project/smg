@@ -7098,6 +7098,25 @@ pub(crate) fn resize_bicubic_torch_aa_f32(
     TorchAaBicubicWeights::new(width, height, out_w, out_h)?.resize(data)
 }
 
+/// Window and band buffers reused across frames by [`TorchAaRows`]. Kept
+/// separate from the strip output buffer so `out` is never half-moved inside
+/// `torch_aa_passes_of`.
+#[derive(Default)]
+struct TorchAaWork {
+    rows: Vec<f32>,
+    band: Vec<f32>,
+    sums: Vec<f32>,
+}
+
+/// Reusable per-clip scratch buffers for
+/// [`TorchAaBicubicWeights::resize_strips_with_scratch`]. Held locally for one
+/// clip and dropped on return; nothing is kept globally or per thread.
+#[derive(Default)]
+pub(crate) struct TorchAaScratch {
+    work: TorchAaWork,
+    out: Vec<f32>,
+}
+
 /// The weights of both axes of [`resize_bicubic_torch_aa_f32`] from one size
 /// to another. They depend on the two sizes alone, so the frames of a clip,
 /// which share one size, are resized on one set of weights.
@@ -7157,14 +7176,17 @@ impl TorchAaBicubicWeights {
         self.resize_strips_into(data, self.out_h, |_| (), out)
     }
 
-    /// [`Self::resize_strips`] into the storage of `out`.
-    fn resize_strips_into(
+    /// [`Self::resize_strips`] reusing the workspace and strip buffers of
+    /// `scratch`. Unlike `resize_strips`, this returns `()` and retains the
+    /// strip buffer inside `scratch`, so output reaches the caller solely
+    /// through `full` (even when `strip` equals the output height).
+    pub(crate) fn resize_strips_with_scratch(
         &self,
         data: &[u8],
         strip: usize,
+        scratch: &mut TorchAaScratch,
         full: impl FnMut(&[f32]),
-        out: Vec<f32>,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<()> {
         let ((in_w, in_h), out_h) = (self.source, self.out_h);
         torch_bicubic_source(data, in_w, in_h)?;
         if strip == 0 || out_h % strip != 0 {
@@ -7180,25 +7202,43 @@ impl TorchAaBicubicWeights {
             bounds: &self.y.0,
             weights: &self.y.1,
         };
+        let out = std::mem::take(&mut scratch.out);
         let y = TorchAaRows {
             axis: y,
             strip,
             full,
             out,
+            scratch: Some(&mut scratch.work),
         };
-        Ok(torch_aa_resize(data, in_w, &x, y, |_, byte| {
-            f32::from(byte)
-        }))
+        scratch.out = torch_aa_resize(data, in_w, &x, y, |_, byte| f32::from(byte));
+        Ok(())
+    }
+
+    /// [`Self::resize_strips`] into the storage of `out`.
+    fn resize_strips_into(
+        &self,
+        data: &[u8],
+        strip: usize,
+        full: impl FnMut(&[f32]),
+        out: Vec<f32>,
+    ) -> Result<Vec<f32>> {
+        let mut scratch = TorchAaScratch {
+            out,
+            ..Default::default()
+        };
+        self.resize_strips_with_scratch(data, strip, &mut scratch, full)?;
+        Ok(scratch.out)
     }
 }
 
 /// Refuses `data` unless it holds `width x height` interleaved RGB bytes.
 pub(crate) fn torch_bicubic_source(data: &[u8], width: usize, height: usize) -> Result<()> {
-    if data.len() != width.saturating_mul(height).saturating_mul(3) {
+    let expected = width.checked_mul(height).and_then(|n| n.checked_mul(3));
+    if expected != Some(data.len()) {
         return Err(TransformError::ShapeError(format!(
             "torch bicubic RGB source has {} bytes, expected {} for {width}x{height}",
             data.len(),
-            width * height * 3
+            expected.map_or_else(|| "more than usize::MAX".to_string(), |n| n.to_string())
         )));
     }
     Ok(())
@@ -7279,6 +7319,7 @@ pub(crate) fn resize_bilinear_torch_aa_normalized(
             }
         },
         out: Vec::new(),
+        scratch: None,
     };
     torch_aa_resize(data, in_w, &x, y, |channel, byte| {
         table[channel][usize::from(byte)]
@@ -7362,6 +7403,9 @@ struct TorchAaRows<'a, F> {
     full: F,
     /// The storage the rows go into: its values dropped, its capacity kept.
     out: Vec<f32>,
+    /// Optional clip workspace whose `rows`, `band` and `sums` are reused
+    /// across frames; `None` allocates fresh ones for this call.
+    scratch: Option<&'a mut TorchAaWork>,
 }
 
 /// The two passes of [`resize_bicubic_torch_aa_f32`] and
@@ -7388,6 +7432,17 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
     torch_aa_passes_of::<F, false>(data, in_w, x, y, sample)
 }
 
+/// Ensures `buf` holds at least `len` floats without a `calloc` trap on first fill.
+fn ensure_f32_scratch(buf: &mut Vec<f32>, len: usize) {
+    if buf.len() < len {
+        if buf.is_empty() {
+            *buf = plain_f32(len);
+        } else {
+            buf.resize(len, 0.0);
+        }
+    }
+}
+
 /// [`torch_aa_passes`], with the width pass left out where `WIDTH_KEPT`
 /// ([`torch_aa_width_is_kept`]): the window's rows are then the source's
 /// values. A constant, so the passes that run the width pass compile without
@@ -7409,7 +7464,10 @@ fn torch_aa_passes_of<F: FnMut(&[f32]), const WIDTH_KEPT: bool>(
         strip,
         ref mut full,
         ref mut out,
+        ref mut scratch,
     } = y;
+    let mut local = TorchAaWork::default();
+    let scratch = scratch.as_deref_mut().unwrap_or(&mut local);
     let (out_w, out_h) = (x.bounds.len(), y.bounds.len());
     debug_assert_eq!(out_h % strip, 0, "the output is whole strips");
 
@@ -7444,27 +7502,36 @@ fn torch_aa_passes_of<F: FnMut(&[f32]), const WIDTH_KEPT: bool>(
             .all(|w| w[0].0 + w[0].1 <= w[1].0 + w[1].1),
         "an output row's taps end no earlier than those of the row above"
     );
-    let mut rows = plain_f32(kept * out_w * 3);
-    // A kept width reads the source into the window and takes neither the
-    // band nor its sums.
+    let row = out_w * 3;
+    let rows_len = kept * row;
+    ensure_f32_scratch(&mut scratch.rows, rows_len);
+    let rows = &mut scratch.rows[..rows_len];
+    // A kept width reads the source into the window and takes neither the band
+    // nor its sums.
     let band_pixels = if WIDTH_KEPT { 0 } else { BAND * 4 };
-    let mut band = plain_f32(in_w * band_pixels);
-    let (band, _) = band.as_chunks_mut::<4>();
+    let band_len = in_w * band_pixels;
+    ensure_f32_scratch(&mut scratch.band, band_len);
+    let (band, _) = scratch.band[..band_len].as_chunks_mut::<4>();
     let (band, _) = band.as_chunks_mut::<BAND>();
-    let mut sums = plain_f32(out_w * band_pixels);
-    let (sums, _) = sums.as_chunks_mut::<4>();
+    let sums_len = out_w * band_pixels;
+    ensure_f32_scratch(&mut scratch.sums, sums_len);
+    let (sums, _) = scratch.sums[..sums_len].as_chunks_mut::<4>();
     let (sums, _) = sums.as_chunks_mut::<BAND>();
     // The first strip pushes each row by its first tap, so no fill runs
     // ahead of the rows; a later strip overwrites them in place.
     let mut out = std::mem::take(out);
     out.clear();
-    out.reserve_exact(strip * out_w * 3);
+    let strip_len = strip * row;
+    if out.capacity() < strip_len {
+        out.reserve_exact(strip_len);
+    }
     // The output rows done, and how many of them the strip holds.
     let (mut written, mut in_strip) = (0, 0);
     for (index, src) in data.chunks(BAND * in_w * 3).enumerate() {
-        let (at, len) = ((index * BAND % kept) * out_w * 3, src.len() / in_w * out_w);
+        let band_rows = src.len() / (in_w * 3);
+        let (at, len) = ((index * BAND % kept) * row, band_rows * row);
         #[cfg(test)]
-        let window = WIDTH_KEPT.then(|| torch_aa_test::poison(&mut rows, at..at + len));
+        let window = WIDTH_KEPT.then(|| torch_aa_test::poison(rows, at..at + len));
         let dst = &mut rows[at..][..len];
         if WIDTH_KEPT {
             // The window's rows are the source's values (`torch_aa_width_is_kept`),
@@ -7546,7 +7613,7 @@ fn torch_aa_passes_of<F: FnMut(&[f32]), const WIDTH_KEPT: bool>(
                 }
                 *sum = acc;
             }
-            for (dst, row) in dst.chunks_exact_mut(out_w * 3).zip(0..BAND) {
+            for (dst, row) in dst.chunks_exact_mut(row).zip(0..BAND) {
                 let (outs, _) = dst.as_chunks_mut::<3>();
                 for (out, sum) in outs.iter_mut().zip(sums.iter()) {
                     let [r, g, b, _] = sum[row];
@@ -7557,12 +7624,11 @@ fn torch_aa_passes_of<F: FnMut(&[f32]), const WIDTH_KEPT: bool>(
 
         #[cfg(test)]
         if let Some(window) = window {
-            torch_aa_test::check_fill(&rows, window);
+            torch_aa_test::check_fill(rows, window);
         }
         // The output rows whose last tap this band holds are written now; a
         // row without taps waits for no source row.
-        let row = out_w * 3;
-        let held = index * BAND + src.len() / (in_w * 3);
+        let held = index * BAND + band_rows;
         while let Some(&(start, count)) = y.bounds.get(written) {
             if count != 0 && start + count > held {
                 break;
@@ -14209,6 +14275,7 @@ mod tests {
                 strip: out_h as usize,
                 full: |_: &[f32]| (),
                 out: Vec::new(),
+                scratch: None,
             };
             let bytes_as_floats = |_: usize, byte: u8| f32::from(byte);
             #[cfg(target_arch = "x86_64")]
@@ -14397,6 +14464,7 @@ mod tests {
                     strip: out_h,
                     full: |_: &[f32]| (),
                     out: Vec::new(),
+                    scratch: None,
                 };
                 let bodies = [
                     (
@@ -14520,6 +14588,7 @@ mod tests {
                             strip,
                             full: &mut push,
                             out: Vec::new(),
+                            scratch: None,
                         });
                         // The buffer handed back is the last strip.
                         assert_eq!(bits(&last), bits(&got[got.len() - strip * width * 3..]));
@@ -14585,6 +14654,7 @@ mod tests {
             strip: 3,
             full: |_: &[f32]| (),
             out: Vec::new(),
+            scratch: None,
         };
         let sample = |_: usize, byte: u8| f32::from(byte);
         assert_eq!(
@@ -14616,6 +14686,7 @@ mod tests {
             strip: out_h,
             full: (|_: &[f32]| ()) as fn(&[f32]),
             out: Vec::new(),
+            scratch: None,
         };
         let _ = torch_aa_test::take();
         let out = run(&data, &x, rows);
@@ -15027,6 +15098,7 @@ mod tests {
                 strip: out_h as usize,
                 full: |_: &[f32]| (),
                 out: Vec::new(),
+                scratch: None,
             };
             // The entry point appends planes behind what the vector holds;
             // read back as interleaved values, they are the generic body's.
@@ -15826,5 +15898,75 @@ mod whole_write_tests {
             );
             scratch::give_f32(filled);
         }
+    }
+
+    /// Reusing NaN-poisoned `TorchAaScratch` buffers across different sizes and
+    /// kept-width resizes matches fresh `resize_bicubic_torch_aa_f32` bit for bit.
+    #[test]
+    fn torch_aa_resize_with_poisoned_scratch_overwrites_every_output_float() {
+        let mut scratch = super::TorchAaScratch::default();
+        for (w, h, out_w, out_h, strip) in [
+            (73u32, 51u32, 32u32, 32u32, 16usize),
+            (64, 48, 32, 32, 16),
+            (32, 51, 32, 32, 16),
+            (19, 17, 48, 32, 16),
+        ] {
+            let raw: Vec<u8> = (0..(w as usize * h as usize * 3))
+                .map(|i| ((i * 31 + 7) & 0xff) as u8)
+                .collect();
+            let want = super::resize_bicubic_torch_aa_f32(&raw, w, h, out_w, out_h).unwrap();
+            let weights = super::TorchAaBicubicWeights::new(w, h, out_w, out_h).unwrap();
+            scratch.work.rows.fill(f32::NAN);
+            scratch.work.band.fill(f32::NAN);
+            scratch.work.sums.fill(f32::NAN);
+            scratch.out.fill(f32::NAN);
+            let mut got = Vec::with_capacity(want.len());
+            weights
+                .resize_strips_with_scratch(&raw, strip, &mut scratch, |s| got.extend_from_slice(s))
+                .unwrap();
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&got), bits(&want), "{w}x{h}->{out_w}x{out_h}");
+        }
+    }
+
+    /// Refusals mid-clip (bad source length or invalid strip) leave `scratch.out`
+    /// intact with its capacity and give bit-exact output on the next good frame.
+    #[test]
+    fn torch_aa_scratch_keeps_out_capacity_and_bits_after_mid_clip_refusal() {
+        let weights = super::TorchAaBicubicWeights::new(64, 48, 32, 32).unwrap();
+        let raw_a: Vec<u8> = (0..(64 * 48 * 3))
+            .map(|i| ((i * 19 + 3) & 0xff) as u8)
+            .collect();
+        let raw_b: Vec<u8> = (0..(64 * 48 * 3))
+            .map(|i| ((i * 29 + 11) & 0xff) as u8)
+            .collect();
+        let want_b = super::resize_bicubic_torch_aa_f32(&raw_b, 64, 48, 32, 32).unwrap();
+        let mut scratch = super::TorchAaScratch::default();
+
+        weights
+            .resize_strips_with_scratch(&raw_a, 16, &mut scratch, |_| {})
+            .unwrap();
+        let out_cap = scratch.out.capacity();
+        assert!(out_cap >= 16 * 32 * 3);
+
+        // Both error paths return before `scratch.out` is taken.
+        assert!(matches!(
+            weights.resize_strips_with_scratch(&raw_a[..raw_a.len() - 3], 16, &mut scratch, |_| {}),
+            Err(super::TransformError::ShapeError(_))
+        ));
+        assert_eq!(scratch.out.capacity(), out_cap);
+        assert!(matches!(
+            weights.resize_strips_with_scratch(&raw_a, 0, &mut scratch, |_| {}),
+            Err(super::TransformError::ShapeError(_))
+        ));
+        assert_eq!(scratch.out.capacity(), out_cap);
+
+        let mut got_b = Vec::with_capacity(want_b.len());
+        weights
+            .resize_strips_with_scratch(&raw_b, 16, &mut scratch, |s| got_b.extend_from_slice(s))
+            .unwrap();
+        assert_eq!(scratch.out.capacity(), out_cap);
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got_b), bits(&want_b));
     }
 }

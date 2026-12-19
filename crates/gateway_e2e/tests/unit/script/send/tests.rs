@@ -174,9 +174,16 @@ async fn a_send_to_a_worker_itself_waits_until_that_worker_has_counted_it() {
     let mut bed = bed();
     with_admin(&mut bed, "busy", &admin, "http:7002");
     let client = http::client().unwrap();
-    until_counted(&mut bed, &client, &mut JoinSet::new(), Some("busy"), 3, 3)
-        .await
-        .unwrap();
+    until_counted(
+        &mut bed,
+        &client,
+        &mut JoinSet::new(),
+        CountTarget::Worker("busy"),
+        (0, 0),
+        3,
+    )
+    .await
+    .unwrap();
     // Three reads were below the three requests asked and the fourth held
     // them, so this read is the fifth.
     let busy = bed.worker("busy").unwrap();
@@ -194,11 +201,28 @@ async fn an_open_send_to_the_gateway_waits_until_the_workers_together_have_count
     with_admin(&mut bed, "busy", &counting("http:7002"), "http:7002");
     let client = http::client().unwrap();
     // The two together count none, then two, then the four asked.
-    until_counted(&mut bed, &client, &mut JoinSet::new(), None, 4, 4)
-        .await
-        .unwrap();
-    assert_eq!(counted(&bed, &client, None).await.unwrap(), 6);
-    assert_eq!(counted(&bed, &client, Some("idle")).await.unwrap(), 4);
+    until_counted(
+        &mut bed,
+        &client,
+        &mut JoinSet::new(),
+        CountTarget::SingleFleet,
+        (0, 0),
+        4,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        counted(&bed, &client, CountTarget::SingleFleet)
+            .await
+            .unwrap(),
+        (6, 0)
+    );
+    assert_eq!(
+        counted(&bed, &client, CountTarget::Worker("idle"))
+            .await
+            .unwrap(),
+        (4, 0)
+    );
 }
 
 #[tokio::test]
@@ -213,9 +237,16 @@ async fn an_open_request_that_was_refused_fails_its_step_at_once_and_by_its_name
     let refusing = hanging_up("HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\n\r\n");
     let mut open = JoinSet::new();
     open.spawn(held_open("backlog".to_string(), 1, client.post(&refusing)));
-    let refused = until_counted(&mut bed, &client, &mut open, Some("busy"), 1, 1)
-        .await
-        .unwrap_err();
+    let refused = until_counted(
+        &mut bed,
+        &client,
+        &mut open,
+        CountTarget::Worker("busy"),
+        (0, 0),
+        1,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(
         format!("{refused:#}"),
         "`backlog`: open request 2 ended with status 429 Too Many Requests"
@@ -261,9 +292,16 @@ async fn an_open_request_that_failed_fails_its_step_on_the_read_that_reaches_the
         }
     };
     timeout(COUNT_TIMEOUT, finished).await.unwrap();
-    let refused = until_counted(&mut bed, &client, &mut open, Some("busy"), 1, 1)
-        .await
-        .unwrap_err();
+    let refused = until_counted(
+        &mut bed,
+        &client,
+        &mut open,
+        CountTarget::Worker("busy"),
+        (0, 0),
+        1,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(
         format!("{refused:#}"),
         "`backlog`: open request 1 ended with status 500 Internal Server Error"
@@ -605,4 +643,14 @@ async fn open_send_resolves_transport_request_id_headers_without_misattributing_
     .unwrap();
     assert_eq!(host_receipts.sent[0].effective_id(), "127.0.0.1:1");
     assert_eq!(host_receipts.sent[1].effective_id(), "127.0.0.1:1");
+}
+
+#[test]
+fn pair_fleet_open_send_waits_for_both_prefill_and_decode_totals() {
+    assert!(!CountTarget::PairFleet.reached((0, 0), (2, 0), 2));
+    assert!(!CountTarget::PairFleet.reached((0, 0), (2, 1), 2));
+    assert!(!CountTarget::PairFleet.reached((0, 0), (1, 2), 2));
+    assert!(CountTarget::PairFleet.reached((0, 0), (2, 2), 2));
+    assert!(CountTarget::PairFleet.reached((3, 5), (5, 7), 2));
+    assert!(!CountTarget::PairFleet.reached((3, 5), (5, 6), 2));
 }

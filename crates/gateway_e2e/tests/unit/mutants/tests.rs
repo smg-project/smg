@@ -376,6 +376,14 @@ fn every_cell_mutant_changes_only_its_pinned_spec_paths() {
             "drop-globex",
             &["bindings.0.canary.tenants.1"],
         ),
+        (
+            "pairs/canary-by-header",
+            "prefill-profiles-swapped",
+            &[
+                "bindings.0.canary.profile.prefill",
+                "bindings.0.profile.prefill",
+            ],
+        ),
     ];
     let dirs = cell::find(&root).unwrap();
     let cells: Vec<Loaded> = dirs

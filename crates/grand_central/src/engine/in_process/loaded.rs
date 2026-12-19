@@ -186,7 +186,9 @@ impl Loaded<'_, '_> {
             facts,
         };
         let spec = &self.document.spec;
-        cell.found_or_made(number, workers, || self.object.made_of(spec, lent))
+        cell.found_or_made(number, self.document.thread_keeps_under, workers, || {
+            self.object.made_of(spec, lent)
+        })
     }
 }
 
@@ -202,6 +204,12 @@ impl InProcess {
         debug_assert!(
             lent.facts.is_none_or(ids_stand),
             "a list's facts state an id for every worker or for none, and no id twice"
+        );
+        debug_assert!(
+            lent.cell
+                .summary()
+                .is_none_or(|summary| summary.len() == lent.workers.len()),
+            "a list's summary must match its worker count"
         );
         // `pool_members_with_fixed_facts` must ask once per worker in list order.
         let mut stated = lent.facts.unwrap_or_default().iter();
@@ -222,7 +230,10 @@ impl InProcess {
             return None;
         }
         let make = || self.made_of(spec, lent);
-        Some(lent.cell.found_or_made(number, lent.workers, make))
+        Some(
+            lent.cell
+                .found_or_made(number, spec.held_base(), lent.workers, make),
+        )
     }
 }
 
