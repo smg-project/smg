@@ -119,7 +119,7 @@ fn test_try_acquire_honors_live_capacity_shrink() {
     for _ in 0..50 {
         assert!(pool.try_acquire(Class::Default));
     }
-    pool.set_capacity(40); // used_total (50) > new capacity (40)
+    pool.resize(40, [0, 0, 0, 0]); // used_total (50) > new capacity (40)
     assert!(
         !pool.try_acquire(Class::Default),
         "must refuse against the new (lower) capacity"
@@ -132,7 +132,7 @@ fn test_try_acquire_ignoring_reservations_honors_live_capacity_shrink() {
     for _ in 0..50 {
         assert!(pool.try_acquire_ignoring_reservations(Class::Bulk));
     }
-    pool.set_capacity(40);
+    pool.resize(40, [0, 0, 0, 0]);
     assert!(
         !pool.try_acquire_ignoring_reservations(Class::Bulk),
         "starvation-override acquire must also honor the new capacity"

@@ -1,5 +1,5 @@
 //! [`PriorityScheduler::admit`] handles incoming requests. The dispatcher drains queued
-//! waiters on slot releases, capacity growth and starvation ticks.
+//! waiters on slot releases, capacity changes and starvation ticks.
 
 use std::{
     sync::{
@@ -365,7 +365,7 @@ impl PriorityScheduler {
     }
 
     /// Drain until no further progress on notifications or starvation ticks. Apply watched
-    /// capacity changes and trigger another drain on growth.
+    /// capacity changes and trigger another drain on each one.
     pub fn spawn_dispatcher(self: &Arc<Self>, capacity_watch: watch::Receiver<u16>) {
         self.spawn_dispatcher_inner(capacity_watch, None);
     }
@@ -538,9 +538,9 @@ impl PriorityScheduler {
             desired
         };
 
-        if self.slot_pool.resize(new_capacity, new_reserved) {
-            self.release_notify.notify_one();
-        }
+        self.slot_pool.resize(new_capacity, new_reserved);
+        // A shrink can open slots too, when the reservations drop by more than the capacity.
+        self.release_notify.notify_one();
     }
 }
 

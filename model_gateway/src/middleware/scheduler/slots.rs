@@ -69,26 +69,28 @@ impl SlotPool {
     /// so new slots aren't exposed before higher classes can claim their share. On shrink,
     /// lower capacity first. `slots_available_to` saturates, so temporary excess reservations
     /// can restrict admissions without creating extra headroom.
-    ///
-    /// Returns whether the pool grew.
-    pub fn resize(&self, new_capacity: u16, new_reserved: [u16; 4]) -> bool {
-        let grows = new_capacity > self.capacity();
-        if grows {
-            for class in Class::ALL {
-                self.set_reserved(class, new_reserved[class as usize]);
-            }
-            self.set_capacity(new_capacity);
+    pub fn resize(&self, new_capacity: u16, new_reserved: [u16; 4]) {
+        if new_capacity > self.capacity() {
+            self.store_reserved(new_reserved);
+            self.capacity.store(new_capacity, Ordering::Release);
         } else {
-            self.set_capacity(new_capacity);
-            for class in Class::ALL {
-                self.set_reserved(class, new_reserved[class as usize]);
-            }
+            self.capacity.store(new_capacity, Ordering::Release);
+            self.store_reserved(new_reserved);
         }
-        grows
+    }
+
+    fn store_reserved(&self, new_reserved: [u16; 4]) {
+        for (reserved, new) in self.reserved.iter().zip(new_reserved) {
+            reserved.store(new, Ordering::Release);
+        }
     }
 
     /// Returns the previous capacity.
-    fn set_capacity(&self, new_capacity: u16) -> u16 {
+    #[deprecated(
+        since = "1.18.0",
+        note = "use `resize`, which orders the capacity and reservation writes"
+    )]
+    pub fn set_capacity(&self, new_capacity: u16) -> u16 {
         self.capacity.swap(new_capacity, Ordering::AcqRel)
     }
 
@@ -96,7 +98,11 @@ impl SlotPool {
         self.reserved[class as usize].load(Ordering::Acquire)
     }
 
-    fn set_reserved(&self, class: Class, new_reserved: u16) {
+    #[deprecated(
+        since = "1.18.0",
+        note = "use `resize`, which orders the capacity and reservation writes"
+    )]
+    pub fn set_reserved(&self, class: Class, new_reserved: u16) {
         self.reserved[class as usize].store(new_reserved, Ordering::Release);
     }
 
