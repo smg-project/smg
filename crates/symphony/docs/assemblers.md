@@ -16,6 +16,15 @@ with nothing in it, on every path that reads the fragments (a client of the stre
 server call made from the arguments). A member whose key came and whose value never began is not
 one: the call ends with what arrived, and nothing is made up for a value the model botched.
 
+An engine built with `Engine::starts_calls_at_name` starts the call at the name instead: the head
+up to the name's closing quote is the `source` of `ToolCallStart`, and what stands between the name
+and the arguments value leaves with the value's first fragment. It is for a reader that streams, so
+that a client holds the name while the arguments are still being written. An output that ends
+behind the name and before the arguments value is then a call that started: it ends with no
+arguments, one `Malformed { UnterminatedRegion }` of no bytes says they are no whole value, and what
+stood behind the name comes back as the tail of an object that never closed does. Without the
+option, the default, such an output never started a call.
+
 The assembler keeps the promise `ToolCallArguments` makes, that the fragments so far are a prefix
 of JSON a strict reader accepts until the parser says otherwise: each new run of argument bytes is
 judged by `Prefix` before it is emitted, and at the first byte a strict reader refuses, one
@@ -626,9 +635,10 @@ What the syntax says, and what the assembler does with it:
   no bytes and the call's bytes stay the call's, since a client reads the prefix as written
   under `length` and never the call's bytes as the answer's prose: the member the cut found
   inside its value leaves as the call's own fragment, its key and the JSON the assembler would
-  have written for the value as far as that is known (an open string in either quote as an open
-  JSON string holding its text so far, decoded as the dialect reads it, `{"city": "Par`, an
-  escape the cut left unfinished left out; a value whole before the separator that never came
+  have written for the value as far as that is known (an open string in either quote, and so a
+  quoted dialect's value that went on behind a quote that closed its string, as an open JSON
+  string holding its text so far, decoded as the dialect reads it, `{"city": "Par`, an escape
+  the cut left unfinished left out; a value whole before the separator that never came
   written whole, `"days": 3`; a number's digits, the start of a literal word (`Tr` as `tr`)
   and a list or a dict still open as the JSON they stand for so far, which is the text as
   written where that is a prefix of a JSON value and a string holding the text where it is not,
