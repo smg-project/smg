@@ -1688,7 +1688,8 @@ A number keeps its meaning.
   Each of two gateways whose controller is killed passes five of its eight requests under a budget of ten a minute.
   The case must fail under a `share` of 1, where each gateway has the whole budget.
   It waits until each gateway answers ready, and holds neither a 503 ahead of the first count nor the 12 seconds to it.
-  One case holds the readiness of a fresh gateway under a new leader: [What works where](what-works-where.md) has the row.
+  No gateway case holds a load limit's part beneath a controller yet.
+  Another case holds the readiness of a fresh gateway under a new leader, the gateway's `a_fresh_gateway_under_a_new_leader_is_not_ready_until_its_first_count`: [What works where](what-works-where.md) has the row.
 
 ## The SMG gateway
 
