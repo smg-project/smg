@@ -6,7 +6,7 @@ use std::{path::Path, time::Instant};
 use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::process::Command;
 
 use super::{rows, tokenizer::TOKENIZER, topology::WorkerPlace, Bed, HOST};
@@ -165,6 +165,15 @@ impl Bed {
     /// refuses a field it does not take.
     pub async fn state_load(&self, client: &Client, worker: &Worker, load: &Value) -> Result<()> {
         post_load(client, &worker.admin, &worker.listener, load).await
+    }
+
+    /// Makes a worker's health check answer as `serving` from now on. The
+    /// mock worker keeps that word by port and takes it for a port that
+    /// nothing serves on, so the call names the port this worker started on.
+    pub async fn set_serving(&self, client: &Client, worker: &Worker, serving: bool) -> Result<()> {
+        let url = format!("{}/admin/serving/{}", worker.admin, worker.place.ports.0);
+        let body = json!({ "serving": serving });
+        http::post_json(client, &url, &body).await.map(drop)
     }
 
     /// How many generation requests a worker says it received, whoever sent

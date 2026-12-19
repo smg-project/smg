@@ -39,7 +39,7 @@ The harness reads the gateway's worker list with no credential, so such a gatewa
 
 ## The steps of `script`
 
-Each step is a map of one key: `send`, `wait`, `until`, `state_load`, `mark`, `join`, `leave`, `restart`, `replace`, `kill`, `pause`, `resume` or `spec`, or one of the keys of the last table of this section, which are not supported yet.
+Each step is a map of one key: `send`, `wait`, `until`, `state_load`, `health`, `mark`, `join`, `leave`, `restart`, `replace`, `kill`, `pause`, `resume` or `spec`, or one of the keys of the last table of this section, which are not supported yet.
 
 **`send`** sends requests.
 
@@ -121,6 +121,12 @@ The `load` is the body of the mock worker's `POST /admin/load/{name}`, which its
 The harness fills `{name}` with the name the worker's process goes by, which is not the cell's name of the worker.
 A `rank` beside the `load`, the rank of a worker with data-parallel ranks, is not supported yet.
 
+**`health`** makes a worker's health check answer as stated from the step on, over HTTP or gRPC: `health: { worker: b, serving: false }`.
+With `serving: false` the mock worker answers its health check as not serving, and still serves every request it is sent; `serving: true` turns the check back.
+The step ends once the worker's admin API has answered `POST /admin/serving/{port}`, `{port}` the worker's own port, and waits for no gateway.
+An `until` of `smg_worker_health`, the gateway's own reading of the worker's health, waits until the gateway has read it.
+A worker that a `restart` or a `replace` starts again answers as serving, and a killed worker takes no `health` step until one of them starts it.
+
 **`join`** starts a worker declared `joins: later` and registers it (via `POST /workers` on every gateway, or via the controller's discovery manifest under `controller`), waiting until every gateway lists it as healthy (and ready over gRPC): `join: b`.
 At least one worker must start at the start, every `joins: later` worker must be joined once, and no earlier step may reference it.
 
@@ -170,7 +176,6 @@ A header's `less_seconds_since` reads elapsed time from a mark that stands befor
 
 | Step | What it is |
 |---|---|
-| `health` | `{ worker, serving }`: the worker's health route answers as stated. |
 | `reports` | `{ worker, muted }`: whether the worker sends load reports. |
 | `load` | `{ as, rate }` and a send's `via`, `path`, `headers`, `prompt_tokens` and `body`: requests at `rate` a second, in the background. |
 | `load_rate` | `{ of, rate }`: a load's new rate. |

@@ -127,6 +127,11 @@ pub(crate) fn with_admin(bed: &mut Bed, name: &str, admin: &str, listener: &str)
     worker.listener = listener.to_string();
 }
 
+/// Puts the bed's worker `name` on `port`, as the port its process serves on.
+pub(crate) fn on_port(bed: &mut Bed, name: &str, port: u16) {
+    bed.worker_mut(name).unwrap().place.ports.0 = port;
+}
+
 /// A server on a loopback port that reads each request, writes the text
 /// `answer` gives for the request's number, from 0, and ends the
 /// connection. It serves until the test's process ends. Its address is
