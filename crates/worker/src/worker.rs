@@ -2375,6 +2375,40 @@ impl WorkerLoadResponse {
         self.sum_active_kv_tokens()
     }
 
+    /// Active KV comparable at a single decode worker's configured drain rate.
+    /// Grouped and pinned ranks may share capacity. TokenSpeed measures allocator
+    /// blocks whose token equivalents depend on packing and state reservations.
+    ///
+    /// Returns `None` for those workers, unverified or incomplete reports,
+    /// excluded ranks, negative running counts, missing capacity and ratios
+    /// outside [0, 1] or non-finite. Native HTTP polls lack verified coverage
+    /// and metrics scrapes lack capacity. A push needs verified rank coverage.
+    /// Legacy usage must agree with running work. Both zero means `Some(0)`.
+    /// Explicit active usage can measure zero or a transfer before decode.
+    pub fn decode_active_kv_tokens(&self, spec: &WorkerSpec) -> Option<u32> {
+        let [rank] = self.loads.as_slice() else {
+            return None;
+        };
+        if spec.runtime_type == RuntimeType::TokenSpeed
+            || spec.dp_rank.is_some()
+            || spec.dp_size.unwrap_or(1) != 1
+            || rank.verdict_excluded
+            || rank.num_running_reqs < 0
+        {
+            return None;
+        }
+        // Active usage includes transfers before decode starts. Legacy usage
+        // can include reclaimable cache when idle or default to zero when
+        // omitted, so require it to agree with the running count.
+        let ratio = rank.active_token_usage.unwrap_or(rank.token_usage);
+        if !(0.0..=1.0).contains(&ratio)
+            || (rank.active_token_usage.is_none() && (ratio == 0.0) != (rank.num_running_reqs == 0))
+        {
+            return None;
+        }
+        u32::try_from(self.total_active_kv_tokens()?).ok()
+    }
+
     /// Whether this response carries real absolute per-rank token counts
     /// (as opposed to a ratio-only snapshot synthesized from Prometheus
     /// `/metrics`, which knows KV *usage* but not token capacity).
@@ -3578,7 +3612,50 @@ mod debug_tests {
 
 #[cfg(test)]
 mod active_kv_and_rank_coverage_tests {
-    use super::{SchedulerLoadSnapshot, WorkerLoadResponse};
+    use super::{RuntimeType, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerSpec};
+
+    /// The decode floor needs one comparable report, including a measured zero.
+    #[test]
+    fn decode_active_kv_requires_a_verified_single_worker_measurement() {
+        let mut spec = WorkerSpec::new("http://decode:1");
+        let mut load = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![rank(0, 100_000, 75_000, 0.75, Some(0.25))],
+            ..Default::default()
+        };
+        assert_eq!(load.decode_active_kv_tokens(&spec), Some(25_000));
+        load.loads[0].active_token_usage = None;
+        assert_eq!(load.decode_active_kv_tokens(&spec), None);
+        load.loads[0].token_usage = 0.0;
+        assert_eq!(load.decode_active_kv_tokens(&spec), Some(0));
+        load.loads[0].token_usage = 0.75;
+        load.loads[0].active_token_usage = Some(0.25);
+        load.loads[0].num_running_reqs = 3;
+        assert_eq!(load.decode_active_kv_tokens(&spec), Some(25_000));
+        load.loads[0].active_token_usage = Some(0.0);
+        assert_eq!(load.decode_active_kv_tokens(&spec), Some(0));
+        load.loads[0].active_token_usage = None;
+        assert_eq!(load.decode_active_kv_tokens(&spec), Some(75_000));
+        for ratio in [0.0, -0.1, 1.1, f64::NAN, f64::INFINITY] {
+            load.loads[0].token_usage = ratio;
+            assert_eq!(load.decode_active_kv_tokens(&spec), None);
+        }
+        load.loads[0].token_usage = 0.75;
+        load.dp_rank_count_unverified = true;
+        assert_eq!(load.decode_active_kv_tokens(&spec), None);
+        load.dp_rank_count_unverified = false;
+        load.loads[0].verdict_excluded = true;
+        assert_eq!(load.decode_active_kv_tokens(&spec), None);
+        load.loads[0].verdict_excluded = false;
+        spec.runtime_type = RuntimeType::TokenSpeed;
+        assert_eq!(load.decode_active_kv_tokens(&spec), None);
+        spec.runtime_type = RuntimeType::Vllm;
+        spec.dp_rank = Some(0);
+        assert_eq!(load.decode_active_kv_tokens(&spec), None);
+        spec.dp_rank = None;
+        spec.dp_size = Some(2);
+        assert_eq!(load.decode_active_kv_tokens(&spec), None);
+    }
 
     fn rank(
         dp_rank: i32,
