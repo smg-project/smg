@@ -222,7 +222,7 @@ impl<'a> Tracker<'a> {
             },
             Step::StateLoad(state) => self.require_running(&state.worker)?,
             // Under a controller the gateways hear of a worker from the controller alone.
-            Step::Join(_) | Step::Leave(_) | Step::Replace(_) => ensure!(
+            Step::Join(_) | Step::Leave(_) | Step::Replace(_) | Step::Restart(_) => ensure!(
                 self.replica == Replica::Running,
                 "the controller replica is not running: no gateway learns of a worker's change \
                  until it runs"

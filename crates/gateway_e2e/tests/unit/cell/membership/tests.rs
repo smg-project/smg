@@ -89,10 +89,10 @@ fn only_the_controller_replica_is_frozen_and_woken() {
 }
 
 /// Under a controller a worker's change reaches a gateway through the
-/// controller alone: behind a `kill` or a `pause` the step would wait out its
-/// time on the gateways.
+/// controller alone, and so does a restarted worker's health: behind a `kill`
+/// or a `pause` the step would wait out its time on the gateways.
 #[test]
-fn a_worker_joins_leaves_or_is_replaced_only_while_the_controller_replica_runs() {
+fn a_worker_joins_leaves_restarts_or_is_replaced_only_while_the_controller_replica_runs() {
     let cell = |script: &str| {
         format!(
             "shows: A cell.\ncontroller: {{ replicas: [lead] }}\n\
@@ -107,6 +107,7 @@ fn a_worker_joins_leaves_or_is_replaced_only_while_the_controller_replica_runs()
             ("join: b", ""),
             ("leave: a", ", { join: b }"),
             ("replace: a", ", { join: b }"),
+            ("restart: a", ", { join: b }"),
         ] {
             let script = format!(
                 "[{{ {stop}: lead }}, {{ {change} }}, {{ {start}: lead }}{later}, \
@@ -117,10 +118,14 @@ fn a_worker_joins_leaves_or_is_replaced_only_while_the_controller_replica_runs()
             assert_eq!(format!("{refusal:#}"), refused, "{script}");
         }
     }
-    // Once the replica runs again, each of the three loads.
+    // Once the replica runs again, each of the four loads.
     let behind = "[{ kill: lead }, { restart: lead }, { pause: lead }, { resume: lead }, \
-                  { join: b }, { replace: a }, { leave: a }, { send: { as: s } }]";
+                  { join: b }, { restart: a }, { replace: a }, { leave: a }, { send: { as: s } }]";
     parse(&cell(behind)).unwrap();
+    // A worker ends at any time: no gateway is asked.
+    let ended = "[{ kill: lead }, { kill: a }, { restart: lead }, { restart: a }, { join: b }, \
+                 { send: { as: s } }]";
+    parse(&cell(ended)).unwrap();
 }
 
 /// A `kill` or a `restart` of a name reaches the controller replica of that

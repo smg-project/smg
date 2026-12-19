@@ -151,7 +151,7 @@ Freezing a worker or a gateway is not supported yet.
 
 A script ends with its controller running, since the rules read the controller's page then: a `restart` follows the last `kill`, and a `resume` or a `restart` the last `pause`.
 While the controller is killed or frozen, no `until` reads its page.
-Nor does a `join`, a `leave` or a `replace` run then: no gateway learns of a worker's change until the controller runs.
+Nor does a `join`, a `leave`, a `replace` or a worker's `restart` run then: no gateway learns of a worker's change until the controller runs.
 
 **`spec`** replaces the gateway's watched `spec.yaml` with another file of the cell's folder, and waits for the gateway to take or refuse it: `spec: { file: spec-2.yaml }`.
 `file` is a plain file name in the cell's folder (not `cell.yaml`), read when the cell loads, up to 128 KiB.

@@ -252,9 +252,9 @@ fn check_with_specs(
         }
         let all_steps = 0..cell.script.len();
         let traffic = script_traffic(cell, all_steps.clone(), &tenant_cfg, fill);
-        let (combined, by_gateway) = routed_intervals(cell, all_steps, seen, &tenant_cfg, fill);
-        let alone = killed_steps(cell)
-            .map(|steps| routed_intervals(cell, steps, seen, &tenant_cfg, fill).1);
+        let (_, by_gateway) = routed_intervals(cell, all_steps, seen, &tenant_cfg, fill);
+        let routed = |steps| routed_intervals(cell, steps, seen, &tenant_cfg, fill);
+        let by_process: Vec<_> = steps_by_process(cell).into_iter().map(routed).collect();
         for limit in &policy_limits {
             check_policy_limit(
                 limit,
@@ -262,9 +262,8 @@ fn check_with_specs(
                 window,
                 controller,
                 &traffic,
-                &combined,
+                &by_process,
                 &by_gateway,
-                alone.as_ref(),
                 &mut findings,
             );
         }
@@ -856,9 +855,8 @@ fn check_policy_limit(
     window: Duration,
     controller: Option<(&str, &[Sample])>,
     traffic: &ScriptTraffic,
-    combined: &Routed,
+    by_process: &[(Routed, BTreeMap<String, Routed>)],
     by_gateway: &BTreeMap<String, Routed>,
-    alone: Option<&BTreeMap<String, Routed>>,
     findings: &mut Vec<String>,
 ) {
     let many = gateways.len() > 1;
@@ -916,12 +914,16 @@ fn check_policy_limit(
                 gw_resolved.push((gw_name, gw_page, gw_share, prefix));
             }
             if limit.all_bindings {
-                if all_gw_zero && alone.is_none() {
-                    check_policy_windows(limit, None, ctl_page, 1.0, combined, "", findings);
-                } else if alone.is_some() || reported_zero_admissions(ctl_page, limit) {
-                    // Where the script ended a controller process, the controller's page is its
-                    // last process's alone: a gateway decided the answers that came while none ran.
-                    let own = alone.unwrap_or(by_gateway);
+                if all_gw_zero {
+                    // Each process decided what was sent under it; only the last has left a page.
+                    for (back, (routed, _)) in by_process[1..].iter().rev().enumerate() {
+                        let page = if back == 0 { ctl_page } else { &[] };
+                        check_policy_windows(limit, None, page, 1.0, routed, "", findings);
+                    }
+                } else {
+                    // With no controller a gateway decides alone, as under one that passed none.
+                    let alone = by_process.len() == 2 && reported_zero_admissions(ctl_page, limit);
+                    let own = if alone { by_gateway } else { &by_process[0].1 };
                     for (gw_name, gw_page, gw_share, prefix) in gw_resolved {
                         if let Some(share) = gw_share {
                             let routed = own.get(gw_name).unwrap_or(&empty);
@@ -966,20 +968,23 @@ fn check_policy_limit(
     }
 }
 
-/// The steps that ran while the controller replica stood killed, where the script ends a
-/// process of it at all: `None` where one process of the controller runs throughout.
-fn killed_steps(cell: &Cell) -> Option<Vec<usize>> {
-    let leader = cell.leader()?;
-    let (mut steps, mut killed, mut ended) = (Vec::new(), false, false);
+/// The script's steps by who decides under them: first those under no controller, while the
+/// replica stood killed or frozen, then those under each process of the controller in turn.
+fn steps_by_process(cell: &Cell) -> Vec<Vec<usize>> {
+    let (leader, mut by, mut under) = (cell.leader(), vec![Vec::new(); 2], 1);
     for (index, step) in cell.script.iter().enumerate() {
         match step {
-            Step::Kill(Kill::Process(name)) if name == leader => (killed, ended) = (true, true),
-            Step::Restart(name) if name == leader => (killed, ended) = (false, true),
-            _ if killed => steps.push(index),
-            _ => {}
+            Step::Kill(Kill::Process(name)) if leader == Some(name.as_str()) => under = 0,
+            Step::Restart(name) if leader == Some(name.as_str()) => {
+                by.push(Vec::new());
+                under = by.len() - 1;
+            }
+            Step::Pause(name) if leader == Some(name.as_str()) => under = 0,
+            Step::Resume(name) if leader == Some(name.as_str()) => under = by.len() - 1,
+            _ => by[under].push(index),
         }
     }
-    ended.then_some(steps)
+    by
 }
 
 fn push_unique(findings: &mut Vec<String>, message: String) {

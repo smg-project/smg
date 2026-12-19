@@ -544,6 +544,13 @@ fn timed_answer(worker: Option<&str>, sent_ms: u64, ended_ms: u64) -> script::An
     }
 }
 
+/// `count` answers of the worker `a`, one sent every 10 ms from `from_ms` on, each 10 ms long.
+fn burst(from_ms: u64, count: u64) -> Vec<script::Answer> {
+    (0..count)
+        .map(|at| timed_answer(Some("a"), from_ms + at * 10, from_ms + at * 10 + 10))
+        .collect()
+}
+
 fn scheduler_page(default_inflight: f64, default_queue: f64) -> Vec<Sample> {
     let mut rows = Vec::new();
     for class in SCHEDULER_CLASSES {
@@ -1664,36 +1671,123 @@ fn a_restarted_controllers_page_does_not_put_earlier_admissions_on_a_gateway() {
             && findings[0].contains("window limit of 5"),
         "{findings:?}"
     );
+}
 
-    // Each process of the controller has a budget of its own: ten before a restart and ten
-    // behind it are no excess, though no gateway passed one of them.
-    let twice = rate_cell(
+/// Where no gateway passed a request, a controller decided every answer, and
+/// the script's order says which process of it: the one that ran when the
+/// answer's send did. Each process is held to a budget of its own.
+#[test]
+fn a_controllers_answers_are_held_on_the_process_that_ran_when_they_were_sent() {
+    let spec = |shared: bool, per_minute: u64| {
+        json!({
+            "admissions": { "ten": { "share": 1, "rate_limits": [
+                { "shared": shared, "requests_per_minute": per_minute, "mode": "enforce" },
+            ] } },
+            "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "ten" }],
+        })
+    };
+    let cell = rate_cell(
         "controller: { replicas: [lead] }",
-        "  - send: { as: first, count: 10 }\n  - restart: lead\n  - send: { as: second, count: 10 }",
+        "  - send: { as: first, count: 11 }\n  - restart: lead\n  - send: { as: second, count: 11 }",
         "  - answers: { of: first, status: 200 }\n  - answers: { of: second, status: 200 }",
     );
-    let ten = |from: u64| -> Vec<script::Answer> {
-        (0..10)
-            .map(|at| timed_answer(Some("a"), from + at * 10, from + at * 10 + 10))
-            .collect()
+    let fill = |text: &str, _: u32| text.to_string();
+    // What was routed of the eleven sent under each process. The pages: no gateway passed
+    // one, and the controller's last process passed `passed`.
+    let check = |spec: &Value, first: u64, second: u64, passed: f64| {
+        let seen = Seen {
+            answers: BTreeMap::from([
+                ("first".to_string(), burst(0, first)),
+                ("second".to_string(), burst(2000, second)),
+            ]),
+            ..Seen::default()
+        };
+        rate_limit::check(
+            &cell,
+            spec,
+            &seen,
+            &[("gateway", &rl_rows("ten", "0", 0.0))],
+            Duration::from_secs(10),
+            Some(("lead", &rl_rows("ten", "0", passed))),
+            &fill,
+        )
     };
-    let seen = Seen {
-        answers: BTreeMap::from([
-            ("first".to_string(), ten(0)),
-            ("second".to_string(), ten(2000)),
-        ]),
-        ..Seen::default()
+    let over = "rate limit: admission `ten` rate_limit `0` routed 11 requests in 0.110 s, above \
+                the window limit of 10";
+
+    // Eleven under the process that the restart ended are over its ten, though the page is
+    // the later process's and reads that one's ten alone.
+    assert_eq!(check(&spec(true, 10), 11, 10, 10.0), [over]);
+    // Eleven under the later process are over its ten as well.
+    assert_eq!(check(&spec(true, 10), 10, 11, 11.0), [over]);
+    // Ten under each are no excess: a restarted controller's counters start full.
+    let within = check(&spec(true, 10), 10, 10, 10.0);
+    assert!(within.is_empty(), "{within:?}");
+
+    // A limit by tenant is held on answers only where a page says that every request was
+    // counted. No page is left of the process that the restart ended: of three answers under
+    // each process, over a limit of two, the later three alone are a finding.
+    let later = "rate limit: admission `ten` rate_limit `0` routed 3 requests for tenant `ip` in \
+                 0.030 s, above the window limit of 2";
+    assert_eq!(check(&spec(false, 2), 3, 3, 2.0), [later]);
+}
+
+/// While the controller stands frozen a gateway decides by itself, as while
+/// it is killed: the answers sent then are held on the gateway, whatever ends
+/// the freeze and whatever the controller's page reads.
+#[test]
+fn a_gateways_answers_under_a_frozen_controller_are_held_on_the_gateway() {
+    let spec = json!({
+        "admissions": { "two": { "share": 1, "rate_limits": [
+            { "shared": true, "requests_per_minute": 60, "burst_s": 2, "mode": "enforce" },
+        ] } },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "two" }],
+    });
+    let fill = |text: &str, _: u32| text.to_string();
+    // The pages: the gateway passed `gateway` by itself, and the controller's last process
+    // passed `controller`.
+    let check = |script: &str, sends: &[(&str, u64)], gateway: f64, controller: f64| {
+        let expect: String = sends
+            .iter()
+            .map(|(send, _)| format!("  - answers: {{ of: {send}, status: 200 }}\n"))
+            .collect();
+        let answers = sends.iter().zip([1000, 3000]);
+        let seen = Seen {
+            answers: answers
+                .map(|(&(send, count), from)| (send.to_string(), burst(from, count)))
+                .collect(),
+            ..Seen::default()
+        };
+        rate_limit::check(
+            &rate_cell("controller: { replicas: [lead] }", script, &expect),
+            &spec,
+            &seen,
+            &[("gateway", &rl_rows("two", "0", gateway))],
+            Duration::from_secs(5),
+            Some(("lead", &rl_rows("two", "0", controller))),
+            &fill,
+        )
     };
-    let findings = rate_limit::check(
-        &twice,
-        &spec,
-        &seen,
-        &[("gateway", &page(0.0))],
-        window,
-        Some(("lead", &page(10.0))),
-        &fill,
+    let over = "rate limit: admission `two` rate_limit `0` routed 3 requests in 0.030 s, above \
+                the window limit of 2";
+
+    // Three in 30 ms are over the gateway's two at once, and under its seven of five seconds.
+    let restarted = "  - pause: lead\n  - send: { as: frozen, count: 3 }\n  - restart: lead";
+    assert_eq!(check(restarted, &[("frozen", 3)], 3.0, 0.0), [over]);
+
+    // A woken controller that then passes two of its own changes nothing of that.
+    let woken = "  - pause: lead\n  - send: { as: frozen, count: 3 }\n  - resume: lead\n  \
+                 - send: { as: under, count: 2 }";
+    assert_eq!(
+        check(woken, &[("frozen", 3), ("under", 2)], 3.0, 2.0),
+        [over]
     );
-    assert!(findings.is_empty(), "{findings:?}");
+
+    // Three sent while the controller ran, of which it passed two and the gateway one, are
+    // held on neither: no page says which answer was whose.
+    let mixed = "  - send: { as: under, count: 3 }\n  - pause: lead\n  - resume: lead";
+    let unknown = check(mixed, &[("under", 3)], 1.0, 2.0);
+    assert!(unknown.is_empty(), "{unknown:?}");
 }
 
 #[test]
