@@ -369,9 +369,11 @@ impl Bed {
                     return Ok(());
                 }
                 Err(error) if try_again(&error, tries, deadline) => {
-                    // The old pair stays the bed's: no other bed gets a port found taken.
-                    let ports = self.ports.pick_more(2)?;
+                    // The old ports stay the bed's: no other bed gets a port found taken.
+                    let need = 2 + usize::from(self.later[at].spec.needs_bootstrap_port());
+                    let ports = self.ports.pick_more(need)?;
                     self.later[at].ports = (ports[0], ports[1]);
+                    self.later[at].bootstrap_port = ports.get(2).copied();
                     tries += 1;
                 }
                 Err(error) => return Err(error),
