@@ -211,27 +211,38 @@ fn decode_prices_active_kv_after_credit_release() {
 }
 
 #[test]
-fn equal_decode_floors_tie_above_f32_integer_precision() {
-    let ll = LeastLoad::new(0.15, 1024, 2000.0);
-    let view = DecodeKv {
-        pages: &[Arc::new([17_000_002; DECODE_PAGE])],
-        covered: true,
-    };
-    let facts = RequestFacts {
-        decode_kv: Some(&view),
-        ..Default::default()
-    };
-    let mut pool = [candidate(0, 0), candidate(1, 0)];
-    for (i, row) in pool.iter_mut().enumerate() {
-        row.role = Role::Decode;
-        row.decode_slot = std::num::NonZeroU32::new(i as u32 + 1);
-        row.load = Some(report(128, 1027 + 2 * i as u32));
+fn decode_work_rounds_once_above_f32_integer_precision() {
+    for (active, mean, running, queue, credit, expected) in [
+        // A binding floor ties both queues.
+        (17_000_002, 1024, 128, 1027, [0, 0], [1.0, 1.0]),
+        // Below the estimate, 3 + 3 tokens still cost less than 5 + 2.
+        (1024, 32_768, 512, 3, [3, 2], [1.0, 0.0]),
+    ] {
+        let ll = LeastLoad::new(0.15, mean, 2000.0);
+        let view = DecodeKv {
+            pages: &[Arc::new([active; DECODE_PAGE])],
+            covered: true,
+        };
+        let facts = RequestFacts {
+            decode_kv: Some(&view),
+            ..Default::default()
+        };
+        let mut pool = [candidate(0, 0), candidate(1, 0)];
+        for (i, row) in pool.iter_mut().enumerate() {
+            row.role = Role::Decode;
+            row.decode_slot = std::num::NonZeroU32::new(i as u32 + 1);
+            row.load = Some(report(running, queue + 2 * i as u32));
+            row.load_sampled_at_micros = 1_000;
+            if credit[i] > 0 {
+                send_to(&ll, row, 2_000, credit[i]);
+            }
+        }
+        let mut pair = [0.0; 2];
+        ll.score(&facts, &pool, &[0, 1], &mut pair);
+        let mut full = [0.0; 2];
+        ll.score_front(&facts, &pool, &[0, 1], &[0, 1], &mut full);
+        assert_eq!([pair, full], [expected; 2]);
     }
-    let mut scores = [0.0; 2];
-    ll.score(&facts, &pool, &[0, 1], &mut scores);
-    let mut full = [0.0; 2];
-    ll.score_front(&facts, &pool, &[0, 1], &[0, 1], &mut full);
-    assert_eq!([scores, full], [[1.0; 2]; 2]);
 }
 
 #[test]

@@ -198,17 +198,17 @@ impl LeastLoad {
         let reported = u64::from(r.running) + u64::from(r.queued);
         let unaccounted = u64::from(in_flight).saturating_sub(reported + u64::from(sent.requests));
         let mean_reqs = unaccounted + u64::from(sent.unsized_requests);
-        // A waiting transfer can already occupy KV. Apply the floor before
-        // credit, without subtracting and re-adding a rounded queue estimate.
+        // A waiting transfer can already occupy KV. Round only after adding
+        // credit so a large estimate cannot reverse the order of small queues.
         if let Some(active) = active {
-            let mean = self.mean_prefill_tokens as f32;
+            let mean = f64::from(self.mean_prefill_tokens);
             let queued = if r.waiting_uncached_tokens > 0 {
-                r.waiting_uncached_tokens as f32
+                f64::from(r.waiting_uncached_tokens)
             } else {
-                r.queued as f32 * mean
+                f64::from(r.queued) * mean
             };
-            let work = (queued + r.running as f32 * running_mean).max(active as f32);
-            return work + (sent.tokens as f32 + mean_reqs as f32 * mean);
+            let work = (queued + f64::from(r.running) * mean).max(f64::from(active));
+            return (work + sent.tokens as f64 + mean_reqs as f64 * mean) as f32;
         }
         let (mean_reqs, exact_tokens) = if r.waiting_uncached_tokens > 0 {
             (
