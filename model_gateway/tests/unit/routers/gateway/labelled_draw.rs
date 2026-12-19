@@ -1,9 +1,9 @@
-//! The cases of the draw of a router family under a binding that lists labels. Where Grand
-//! Central places the request, a family that the labelled binding places is weighed by the
-//! workers that carry the labels: a regular family by its pool, a pair family by its two sides.
-//! A family that holds none takes no request. Every other draw keeps its pools' sizes. The plan
-//! is asked ahead of the labels, with a label in the document or none: a family none of whose
-//! requests a binding places takes no request of the model.
+//! The draw of a router family under a binding that lists labels. Where Grand Central places the
+//! request, a family that the labelled binding places is weighed by the workers that carry the
+//! labels: a regular family by its pool, a pair family by its two sides; a family that holds none
+//! takes no request. Every other draw keeps its pools' sizes. The plan is asked ahead of the
+//! labels, with a label in the document or none: a family none of whose requests a binding places
+//! takes no request of the model.
 
 use std::collections::BTreeSet;
 
@@ -59,7 +59,6 @@ fn planned(model: &str, plan: &str, gold: bool) -> String {
     )
 }
 
-/// [`planned`] for [`MODEL`], held to `tier=gold`.
 fn planned_to_gold(plan: &str) -> String {
     planned(MODEL, plan, true)
 }
@@ -79,10 +78,9 @@ impl RouterTrait for Named {
     }
 }
 
-/// A gateway of several routers over regular workers of [`MODEL`], one for each of `workers`:
-/// its wire, and whether it carries `tier=gold`. The two regular families are mounted behind a
-/// default router of another name, and the gateway's policies hold an engine over `spec` where
-/// one is given.
+/// A gateway of several routers over regular workers of [`MODEL`], one for each of `workers`: its
+/// wire, and whether it carries `tier=gold`. The two regular families are mounted behind a default
+/// router of another name; the gateway's policies hold an engine over `spec` where one is given.
 fn gateway(workers: &[(ConnectionMode, bool)], spec: Option<&str>) -> Gateway {
     let registry = Arc::new(WorkerRegistry::new());
     for (at, &(mode, gold)) in workers.iter().enumerate() {
@@ -113,8 +111,7 @@ fn gateway(workers: &[(ConnectionMode, bool)], spec: Option<&str>) -> Gateway {
     gateway
 }
 
-/// Three HTTP workers and one gRPC worker. `gold` says which carry the
-/// label: the HTTP ones first.
+/// Three HTTP workers and one gRPC worker; `gold` says which carry the label, HTTP ones first.
 fn three_and_one(gold: [bool; 4], spec: Option<&str>) -> Gateway {
     let wires = [
         ConnectionMode::Http,
@@ -218,9 +215,9 @@ fn with_workers(gateway: &Gateway, wire: ConnectionMode, side: WorkerType, gold:
     }
 }
 
-/// Mounts the pair family of `wire` on `gateway` over prefill and decode
-/// workers of [`MODEL`], one for each of `gold`: the prefills', then the
-/// decodes'. The HTTP family answers `pair`, the gRPC one `grpc-pair`.
+/// Mounts the pair family of `wire` on `gateway` over prefill and decode workers of [`MODEL`], one
+/// for each of `gold`: the prefills', then the decodes'. The HTTP family answers `pair`, the gRPC
+/// one `grpc-pair`.
 fn with_a_pair_family(gateway: Gateway, wire: ConnectionMode, gold: [&[bool]; 2]) -> Gateway {
     with_workers(&gateway, wire, WorkerType::Prefill, gold[0]);
     with_workers(&gateway, wire, WorkerType::Decode, gold[1]);
@@ -265,9 +262,8 @@ fn a_family_no_binding_places_takes_no_request_of_the_model() {
     };
     let pair = planned(MODEL, "pd-pair", false);
     let other = planned("other", "pd-pair", false);
-    // The draw is handed the model alone. A pair's binding that asks a prompt's size, and behind
-    // it a pair's binding that asks nothing: alone, then with one of single requests behind the
-    // two.
+    // The draw is handed the model alone. A pair's binding that asks a prompt's size, and behind it
+    // a pair's binding that asks nothing: alone, then with one of single requests behind the two.
     let sides = r#""plan":"pd-pair","profile":{"prefill":"first","decode":"later"}"#;
     let sized = |behind: &str| {
         let turns = r#"{"filter":["healthy"],"pick":"round-robin"}"#;
@@ -370,10 +366,9 @@ fn the_epd_family_is_weighed_at_the_phases_its_models_plan_places() {
         assert_eq!(names, families, "{spec:?} {encoder} {beside}");
     }
 
-    // Three labelled encoders beside an HTTP pair of two labelled workers.
-    // Under `epd` they count: the family takes five of seven draws, 1,463
-    // of 2,048, as by the pools' sizes. Under `pd-pair` its pair alone
-    // counts: half, within nine standard deviations.
+    // Three labelled encoders beside an HTTP pair of two labelled workers. Under `epd` they count:
+    // the family takes five of seven draws, 1,463 of 2,048, as by the pools' sizes. Under `pd-pair`
+    // its pair alone counts: half, within nine standard deviations.
     let gold = [true; 3];
     let (_, counted) = drawn_as(&fleet(Some(epd.as_str()), &gold, true), Some(MODEL), "epd");
     assert!(counted > 1228, "{counted} of 2,048");
@@ -387,9 +382,9 @@ fn the_epd_family_is_weighed_at_the_phases_its_models_plan_places() {
     let (_, unlabelled) = drawn_as(&fleet(Some(epd.as_str()), &bare, true), Some(MODEL), "epd");
     assert!((820..=1228).contains(&unlabelled), "{unlabelled} of 2,048");
 
-    // A regular family beside it, which the `epd` binding does not place,
-    // takes no request. The family whose encoder carries no label takes
-    // each one, and its route serves it where a request has no item.
+    // A regular family beside it, which the `epd` binding does not place, takes no request. The
+    // family whose encoder carries no label takes each one, and its route serves it where a
+    // request has no item.
     let regular = gateway(&[(ConnectionMode::Http, false)], Some(epd.as_str()));
     let grpc = ConnectionMode::Grpc;
     let served = with_a_pair_family(regular, grpc, [&[true], &[true]]);

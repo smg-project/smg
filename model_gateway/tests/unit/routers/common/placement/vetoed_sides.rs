@@ -6,9 +6,8 @@
 //! whom a refused pair asks the route's rule of, and one of its fleets has a worker available
 //! on each side.
 //!
-//! The last case is a labelled pair's. The gateway places it among the workers that carry its
-//! binding's labels, and answers it as a pair nobody can take where a side holds none: it is
-//! not placed past its binding.
+//! The last case is a labelled pair's: the gateway places it only among the workers that carry
+//! its binding's labels, and answers it as a pair nobody can take where a side holds none.
 //!
 //! A pair that the engine shed while a worker of each side came free is asked of it once more:
 //! those cases are in [`asked_once_more`].
@@ -39,11 +38,9 @@ mod asked_once_more;
 /// How a case leaves a worker of its fleet.
 #[derive(Clone, Copy, Debug)]
 enum Stands {
-    /// Available.
     Open,
     /// Over its overload thresholds.
     Over,
-    /// Under a liveness doubt.
     Doubted,
     /// Ready, with its circuit open.
     Tripped,
@@ -93,9 +90,8 @@ fn kind(verdict: &PlacementFailure) -> &'static str {
     }
 }
 
-/// What the gateway's own selection answers the fleet under round robin,
-/// on `wire` where the case pins one: `None` where it places a pair, and
-/// else the role and the verdict's kind.
+/// What the gateway's own selection answers the fleet under round robin, on `wire` where the case
+/// pins one: `None` where it places a pair, else the role and the verdict's kind.
 fn own_selection(
     registry: &WorkerRegistry,
     wire: Option<WireConstraint>,
@@ -112,9 +108,8 @@ fn own_selection(
         .map(|failure| (failure.role, kind(&failure.verdict)))
 }
 
-/// What the gateway answers a pair that the engine shed for `side`, over
-/// the fleet as it stands: asked of the function that answers a pair not
-/// placed, with the engine's refusal as given.
+/// What the function that answers a pair not placed answers a pair the engine shed for `side`,
+/// over the fleet as it stands, with the engine's refusal as given.
 fn answered(
     registry: &WorkerRegistry,
     wire: Option<WireConstraint>,
@@ -135,7 +130,6 @@ fn answered(
     (failure.role, kind(&failure.verdict))
 }
 
-/// The three sides an engine's refusal can name: each side, and none.
 const NAMED: [Option<PairSide>; 3] = [Some(PairSide::Prefill), Some(PairSide::Decode), None];
 
 /// The role of the side a refusal names, the decode's where it names none.
@@ -146,8 +140,7 @@ fn role_of(side: Option<PairSide>) -> WorkerRole {
     }
 }
 
-/// Every answer of [`answered`] over the fleet that differs from `expected`,
-/// one line each.
+/// Every answer of [`answered`] over the fleet that differs from `expected`, one line each.
 fn wrong_answers(
     registry: &WorkerRegistry,
     wire: Option<WireConstraint>,
@@ -173,8 +166,7 @@ fn a_side_vetoed_whole_reads_open_where_the_gateways_own_selection_still_pairs()
     let decodes = Some((WorkerRole::Decode, "unavailable"));
     let prefills_shed = Some((WorkerRole::Prefill, "all overloaded"));
     let decodes_shed = Some((WorkerRole::Decode, "all overloaded"));
-    // The prefill, the decode, whether the gateway sheds, and its own
-    // selection's answer.
+    // The prefill, the decode, whether the gateway sheds, and its own selection's answer.
     let rows = [
         // Over their thresholds with no shedding: the selection still pairs.
         (Open, Over, false, None),
@@ -287,9 +279,8 @@ fn a_pair_over_the_vetoes_is_any_prefill_with_any_partner_of_its_own() {
 fn the_pairs_are_walked_behind_the_sides_own_reads_and_ask_a_standing_worker_alone() {
     use Stands::{Doubted, Down, Open, Over};
     let (first, second) = ("grpc://p:1", "grpc://p:2");
-    // The answer and the prefills the rule is asked of, under a gateway
-    // that sheds where `shedding`, with the two prefills and the decode
-    // left as told.
+    // The answer and the prefills the rule is asked of, under a gateway that sheds where
+    // `shedding`, with the two prefills and the decode left as told.
     let asked_of = |shedding: bool, left: [Stands; 2], decode: Stands| {
         let registry = pd_registry(&[
             (first, WorkerType::Prefill, Some("NixlConnector")),
@@ -391,8 +382,7 @@ fn a_vetoed_side_that_the_default_pairs_with_nobody_keeps_the_fleets_own_answer(
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// A prefill of these cases' fleets at `url`, whose circuit breaker is
-/// configured as given.
+/// A prefill of these cases' fleets at `url`, whose circuit breaker is configured as given.
 fn prefill_with(url: &str, circuit: CircuitBreakerConfig) -> Arc<dyn Worker> {
     let worker = BasicWorkerBuilder::new(url)
         .model(ModelCard::new(MODEL))
@@ -482,8 +472,8 @@ impl Filter for Nobody {
     }
 }
 
-/// Through the engine, a prefill profile that keeps nobody sheds the pair for the prefill side
-/// beside a vetoed decode (no shedding): the answer is the prefill's role, not a decode read empty.
+/// Through the engine, a prefill profile that keeps nobody sheds the pair for the prefill side: the
+/// answer is the prefill's role, not a decode read empty.
 #[test]
 fn a_prefill_side_its_stage_empties_is_the_role_beside_a_decode_side_vetoed_whole() {
     let mut stages = StageRegistry::builtin();
@@ -501,6 +491,8 @@ fn a_prefill_side_its_stage_empties_is_the_role_beside_a_decode_side_vetoed_whol
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
     engine_on(&policies, spec.expect("the stages hold the filter"));
     for decode in [Stands::Over, Stands::Doubted] {
+        // The decode is vetoed and the gateway does not shed (`shedding: false`), so its own
+        // selection places the pair.
         let registry = pair_left(Stands::Open, decode, false);
         let inputs = PlacementInputs::default();
         assert_eq!(own_selection(&registry, None, inputs), None, "{decode:?}");
@@ -597,10 +589,9 @@ fn a_labelled_pair_is_placed_among_the_workers_that_carry_its_labels() {
     );
     assert!(by_labels, "{:?}", failure.verdict);
     assert_eq!(failure.role, WorkerRole::Decode);
-    // A plain decode stands available beside the labelled prefill, so the
-    // gateway's read asks the engine once more for this shed too: no word
-    // of it tells the labels from a lifted veto. The engine counts the one
-    // shed that answers the call.
+    // A plain decode stands available beside the labelled prefill, so the gateway's read asks the
+    // engine once more for this shed too: no word of it tells the labels from a lifted veto. The
+    // engine counts the one shed that answers the call.
     let pairs = pairs_of(&none, &policies);
     let for_want = asked_once_more::shed(ShedReason::NoEndpoints, "binding-labels");
     let inputs = PlacementInputs::default();
