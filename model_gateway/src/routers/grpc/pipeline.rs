@@ -27,6 +27,7 @@ use openai_protocol::{
     embedding::EmbeddingRequest,
     generate::{GenerateRequest, GenerateResponse},
     messages::CreateMessageRequest,
+    profile::ProviderProfile,
 };
 use smg_external_router::header_utils::insert_routed_worker_id;
 use smg_grand_central::tracking::Placed;
@@ -1105,6 +1106,7 @@ impl RequestPipeline {
         request: Arc<ChatCompletionRequest>,
         headers: Option<http::HeaderMap>,
         model_id: String,
+        provider: ProviderProfile,
         components: Arc<SharedComponents>,
         tenant_request_meta: Option<TenantRequestMeta>,
         rate_limit_cell: Option<Arc<RateLimitCell>>,
@@ -1114,7 +1116,7 @@ impl RequestPipeline {
         const ENDPOINT: &str = metrics_labels::ENDPOINT_CHAT;
         let run = {
             let mut ctx = Box::new(RequestContext::for_resolved_chat(
-                request, headers, model_id, components,
+                request, headers, model_id, provider, components,
             ));
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
@@ -1521,13 +1523,14 @@ impl RequestPipeline {
         request: Arc<ChatCompletionRequest>,
         headers: Option<http::HeaderMap>,
         model_id: String,
+        provider: ProviderProfile,
         components: Arc<SharedComponents>,
         tenant_request_meta: Option<TenantRequestMeta>,
     ) -> Result<(ChatCompletionResponse, Option<IssuedHeader>), Response> {
         let rate_limit_cell = Arc::new(RateLimitCell::new());
         let run = {
             let mut ctx = Box::new(RequestContext::for_resolved_chat(
-                request, headers, model_id, components,
+                request, headers, model_id, provider, components,
             ));
             ctx.input.tenant_request_meta = tenant_request_meta.as_ref().map(iteration_charge);
             ctx.input.rate_limit_cell = Some(rate_limit_cell.clone());

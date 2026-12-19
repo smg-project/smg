@@ -50,6 +50,8 @@ use crate::{
     },
 };
 
+mod resolved_profile;
+
 /// A mode that does not serve an endpoint refuses it with the JSON error
 /// object under the endpoint's code, as the router trait's default does.
 #[tokio::test]
@@ -1396,7 +1398,7 @@ async fn responses_request_is_canonical_before_the_responses_layer_sees_it() {
     register_aliased_pd_workers(&ctx.worker_registry);
 
     let mut request = responses_request("model-alias");
-    let model_id =
+    let (model_id, _) =
         canonicalize_responses_request(&ctx.worker_registry, &mut request, "model-alias");
     assert_eq!(
         request.model, "canonical-model",
@@ -1409,7 +1411,7 @@ async fn responses_request_is_canonical_before_the_responses_layer_sees_it() {
 
     // The canonical ID is left alone, and costs no copy.
     let mut already_canonical = responses_request("canonical-model");
-    let model_id = canonicalize_responses_request(
+    let (model_id, _) = canonicalize_responses_request(
         &ctx.worker_registry,
         &mut already_canonical,
         "canonical-model",
@@ -1457,7 +1459,7 @@ async fn canonicalisation_rewrites_the_owned_request_in_place() {
             .as_deref()
             .expect("instructions")
             .as_ptr();
-        canonicalize_responses_request(&ctx.worker_registry, &mut request, model);
+        let _ = canonicalize_responses_request(&ctx.worker_registry, &mut request, model);
         let after = request
             .instructions
             .as_deref()

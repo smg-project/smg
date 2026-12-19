@@ -90,6 +90,7 @@ use crate::{
                 PrefillAhead, PrefillSelectionContext,
             },
             request_lease::{ReleasePoint, RequestLease, RoutingDerivatives},
+            resolved_model_profile,
             responses_compat::lower_responses_request_for_local_backend,
             retry::{
                 is_request_timeout, is_retryable_response, request_timeout_response, RetryExecutor,
@@ -869,6 +870,22 @@ impl PDRouter {
         body: R,
         model_id: &str,
     ) -> Response {
+        let canonical = self.worker_registry.resolve_model_alias(model_id);
+        self.route_resolved_pd(headers, tenant_meta, caller, body, model_id, canonical)
+            .await
+    }
+
+    /// [`Self::route_pd`] over the one resolution of `model_id` its caller
+    /// made, for a route that shapes its request by that resolution first.
+    async fn route_resolved_pd<R: PdRoute + TenantCharge + Serialize>(
+        &self,
+        headers: Option<&HeaderMap>,
+        tenant_meta: Option<&TenantRequestMeta>,
+        caller: &TenantRequestMeta,
+        body: R,
+        model_id: &str,
+        canonical: Option<Arc<str>>,
+    ) -> Response {
         // InferencePool discovery yields Regular workers only, so PD cannot form a pool-scoped pair (TLS is moot).
         if let Some(scope) = scope_of_meta(Some(caller)) {
             return pool_unsupported_mode(format!(
@@ -900,7 +917,7 @@ impl PDRouter {
             samples: body.samples_per_prompt(),
             keeps_frame: false,
         };
-        self.execute_dual_dispatch(headers, tenant_meta, body, routing, context)
+        self.execute_dual_dispatch(headers, tenant_meta, body, routing, context, canonical)
             .await
     }
 
@@ -916,15 +933,15 @@ impl PDRouter {
         original_request: T,
         routing: RoutingDerivatives,
         mut context: PDRequestContext<'_>,
+        canonical_model: Option<Arc<str>>,
     ) -> Response {
         let start_time = Instant::now();
 
         let route = context.route;
         let is_stream = context.is_stream;
-        // Resolve once, here, so every registry, policy and metrics lookup
+        // Resolved once, by the route, so every registry, policy and metrics lookup
         // below is keyed by the canonical model ID. Only `get_by_model`
         // understands aliases; retry configs, hash rings and policies do not.
-        let canonical_model = self.worker_registry.resolve_model_alias(context.model_id);
         let model = canonical_model.as_deref().unwrap_or(context.model_id);
         context.model_id = model;
         let model_label = self.worker_registry.metric_model_label(model);
@@ -4188,12 +4205,15 @@ impl RouterTrait for PDRouter {
         body: Arc<ChatCompletionRequest>,
         model_id: &str,
     ) -> Response {
-        self.route_pd(
+        let canonical_model = self.worker_registry.resolve_model_alias(model_id);
+        let profile = resolved_model_profile(&body.model, canonical_model.as_deref());
+        self.route_resolved_pd(
             headers,
             Some(tenant_meta),
             tenant_meta,
-            super::chat_for_upstream(Arc::unwrap_or_clone(body)),
+            super::chat_for_upstream(Arc::unwrap_or_clone(body), profile),
             model_id,
+            canonical_model,
         )
         .await
     }
@@ -9605,7 +9625,14 @@ mod tests {
         };
 
         let response = router
-            .execute_dual_dispatch(None, None, request, RoutingDerivatives::default(), context)
+            .execute_dual_dispatch(
+                None,
+                None,
+                request,
+                RoutingDerivatives::default(),
+                context,
+                None,
+            )
             .await;
 
         assert_eq!(response.status(), StatusCode::OK);
@@ -11128,7 +11155,7 @@ mod tests {
         };
         let (request, walks) = WalkedRequest::of("one two three");
         let routing = RoutingDerivatives::default();
-        let answer = router.execute_dual_dispatch(None, tenant, request, routing, context);
+        let answer = router.execute_dual_dispatch(None, tenant, request, routing, context, None);
         let status = answer.await.status();
         (walks.load(Ordering::SeqCst), status)
     }

@@ -853,12 +853,14 @@ async fn chat_response(
 ) -> Response {
     let request: Arc<ChatCompletionRequest> =
         Arc::new(serde_json::from_value(request).expect("chat request"));
+    let provider = ProviderProfile::for_model(&request.model);
     tokio::time::timeout(
         Duration::from_secs(10),
         pipeline.execute_chat(
             request,
             None,
             MODEL.to_string(),
+            provider,
             components,
             None,
             None,
@@ -2767,6 +2769,7 @@ async fn a_client_that_leaves_a_stalled_responses_stream_aborts_it_on_the_engine
         None,
         anonymous(),
         MODEL.to_string(),
+        ProviderProfile::for_model(MODEL),
     )
     .await;
     assert_eq!(response.status(), http::StatusCode::OK);
@@ -2825,6 +2828,7 @@ async fn a_client_that_leaves_a_background_responses_stream_leaves_its_generatio
         None,
         anonymous(),
         MODEL.to_string(),
+        ProviderProfile::for_model(MODEL),
         BackgroundStream::new(slot),
     )
     .await;
@@ -3059,11 +3063,13 @@ async fn v41_run_chat_on(
     let components = v41_components(dir, worker_registry, with_multimodal).await;
     let request: Arc<ChatCompletionRequest> =
         Arc::new(serde_json::from_value(request).expect("chat request"));
+    let provider = ProviderProfile::for_model(&request.model);
     let response = pipeline
         .execute_chat(
             request,
             None,
             MODEL.to_string(),
+            provider,
             components,
             None,
             None,
@@ -3926,6 +3932,7 @@ async fn a_responses_stream_to_a_silent_worker_names_the_request_timeout() {
         None,
         anonymous(),
         MODEL.to_string(),
+        ProviderProfile::for_model(MODEL),
     )
     .await;
     assert_eq!(response.status(), http::StatusCode::OK);

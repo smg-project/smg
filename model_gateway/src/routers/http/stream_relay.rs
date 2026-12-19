@@ -52,7 +52,7 @@ impl<F: FnMut(Bytes) -> ChunkStep + Send> ChunkHook for F {
 }
 
 /// Keep the modes exclusive so a hook cannot end the stream with text in the re-chunker.
-/// The regular router can re-chunk SSE deltas per the requested model's wire settings.
+/// The regular router can re-chunk SSE deltas per the resolved model's wire settings.
 /// The decode hook can merge prefill log probabilities and stops when it detects `[DONE]`.
 pub(crate) enum ChunkMode {
     Plain,

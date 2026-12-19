@@ -5,6 +5,7 @@ use axum::http;
 use openai_protocol::{
     chat::{ChatCompletionRequest, ChatCompletionResponse},
     common::{Tool, ToolChoice, ToolChoiceValue, ToolReference, Usage},
+    profile::ProviderProfile,
     responses::{
         self, ResponseInput, ResponseInputOutputItem, ResponseOutputItem, ResponseReasoningContent,
         ResponseUsage, ResponsesRequest,
@@ -57,6 +58,8 @@ pub(super) struct ToolLoopState {
 pub(super) struct ResponsesCallContext {
     pub headers: Option<http::HeaderMap>,
     pub model_id: String,
+    /// The provider profile of the model the route resolved the request to.
+    pub provider: ProviderProfile,
     pub response_id: Option<String>,
     pub tenant_request_meta: TenantRequestMeta,
 }

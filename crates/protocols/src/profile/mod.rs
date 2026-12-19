@@ -44,11 +44,13 @@ enum Registered {
     /// and whether the alias's own name names the vendor whose contract it
     /// resolves to (such an alias is read as its own name, the way a request
     /// naming it always was; an opaque alias, and one vendor's name for
-    /// another vendor's model, are read as the served model).
+    /// another vendor's model, are read as the served model). `contract` is
+    /// what the name itself takes, as a served model, from its own aliases.
     Alias {
         served: Arc<str>,
         profile: ProviderProfile,
         own_contract: bool,
+        contract: Option<ProviderProfile>,
     },
     /// A served model whose own name selects no vendor contract and which
     /// takes one from the vendor-named aliases it is served under: the
@@ -61,6 +63,16 @@ enum Registered {
         profile: ProviderProfile,
         vendor_names: Vec<Arc<str>>,
     },
+}
+
+impl Registered {
+    /// The contract the name takes as a model a worker serves under it.
+    fn served_contract(&self) -> Option<ProviderProfile> {
+        match self {
+            Self::Alias { contract, .. } => *contract,
+            Self::Contract { profile, .. } => Some(*profile),
+        }
+    }
 }
 
 /// The registered names, recorded once at startup from the configured model
@@ -200,6 +212,24 @@ impl ProviderProfile {
         registered.unwrap_or_else(|| Self::from_model_segments(model))
     }
 
+    /// Select the profile for a model id a worker serves under that name: the
+    /// contract its vendor-named aliases give it, else the one its own name
+    /// selects. A configured alias of the same name is not followed.
+    pub fn for_served_model(model: &str) -> Self {
+        let contract = registry()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(model)
+            .and_then(Registered::served_contract);
+        contract.unwrap_or_else(|| Self::from_model_segments(model))
+    }
+
+    /// Select the profile the model id's own name selects, by the name rule
+    /// of [`Self::for_model`], whatever the configured aliases record for it.
+    pub fn for_model_name(model: &str) -> Self {
+        Self::from_model_segments(model)
+    }
+
     /// Whether a model id selects the GLM-5.3-Flash Chat Completions
     /// tool-reference syntax. Opaque model names can inherit the Flash contract
     /// through the registered aliases.
@@ -333,9 +363,11 @@ impl ProviderProfile {
                         vendor_names.push(Arc::from(*alias));
                     }
                 }
-                // An alias of an alias names no served model: it binds
-                // nothing.
-                Some(Registered::Alias { .. }) => {}
+                // The name is a configured alias too: its contract is
+                // kept beside the alias, whichever was recorded first.
+                Some(Registered::Alias { contract, .. }) => {
+                    contract.get_or_insert(profile);
+                }
                 None => {
                     map.insert(
                         (*canonical).to_string(),
@@ -350,11 +382,13 @@ impl ProviderProfile {
         // ... then every alias resolves to its served model's profile.
         for (alias, canonical) in &aliases {
             let profile = match map.get(*canonical) {
-                Some(Registered::Alias { profile, .. } | Registered::Contract { profile, .. }) => {
-                    *profile
-                }
+                Some(Registered::Alias {
+                    profile, contract, ..
+                }) => contract.unwrap_or(*profile),
+                Some(Registered::Contract { profile, .. }) => *profile,
                 None => Self::from_model_segments(canonical),
             };
+            let contract = map.get(*alias).and_then(Registered::served_contract);
             // The alias's own name carries the contract only when it names
             // the vendor the alias resolves to.
             let own = Self::from_model_segments(alias);
@@ -364,6 +398,7 @@ impl ProviderProfile {
                     served: Arc::from(*canonical),
                     profile,
                     own_contract: own.is_vendor_contract() && own == profile,
+                    contract,
                 },
             );
         }
@@ -373,7 +408,7 @@ impl ProviderProfile {
     /// that an alias may bind to a served model; the default profile and
     /// OpenAI's are not: the former is the absence of a contract, the latter
     /// follows OpenAI's own model names only.
-    fn is_vendor_contract(self) -> bool {
+    pub fn is_vendor_contract(self) -> bool {
         matches!(
             self,
             ProviderProfile::Kimi
@@ -935,6 +970,117 @@ mod tests {
             == "MiniMax-M3-served-under-a-kimi-name"));
         // A name the table does not know is read as itself.
         assert!(served_under("unregistered-model", |name| name == "unregistered-model"));
+    }
+
+    #[test]
+    fn a_served_model_that_is_also_an_alias_keeps_its_contract_in_either_order() {
+        // Names unique to this test: the alias table is process-wide.
+        for (vendor_name, served, failover, vendor_name_first) in [
+            (
+                "first-order/deepseek-v4-pro",
+                "served-registered-behind-its-vendor-name",
+                "failover-of-the-first-order",
+                true,
+            ),
+            (
+                "second-order/deepseek-v4-pro",
+                "served-registered-ahead-of-its-vendor-name",
+                "failover-of-the-second-order",
+                false,
+            ),
+        ] {
+            let (vendor_alias, own_alias) = ((vendor_name, served), (served, failover));
+            ProviderProfile::register_model_aliases(if vendor_name_first {
+                [vendor_alias, own_alias]
+            } else {
+                [own_alias, vendor_alias]
+            });
+            assert_eq!(
+                ProviderProfile::for_model(vendor_name),
+                ProviderProfile::DeepSeek,
+                "{vendor_name}"
+            );
+            // The served name keeps the contract beside its own alias, which
+            // a request that names it still follows.
+            assert_eq!(
+                ProviderProfile::for_served_model(served),
+                ProviderProfile::DeepSeek,
+                "{served}"
+            );
+            assert_eq!(
+                ProviderProfile::for_model(served),
+                ProviderProfile::Generic,
+                "{served}"
+            );
+        }
+        // The same across two calls, the served name's own alias recorded
+        // by the earlier one.
+        const SERVED: &str = "served-recorded-by-an-earlier-call";
+        const VENDOR_NAME: &str = "later-call/deepseek-v4-pro";
+        ProviderProfile::register_model_aliases([(SERVED, "failover-of-the-earlier-call")]);
+        ProviderProfile::register_model_aliases([(VENDOR_NAME, SERVED)]);
+        assert_eq!(
+            ProviderProfile::for_model(VENDOR_NAME),
+            ProviderProfile::DeepSeek
+        );
+        assert_eq!(
+            ProviderProfile::for_served_model(SERVED),
+            ProviderProfile::DeepSeek
+        );
+    }
+
+    #[test]
+    fn a_served_model_keeps_its_own_profile_beside_a_configured_alias_of_its_name() {
+        // Names unique to this test: the alias table is process-wide.
+        const SERVED: &str = "gpt-5.4-served-beside-an-alias-of-its-name";
+        const OPAQUE: &str = "/models/opaque-under-a-deepseek-name";
+        const VENDOR_NAME: &str = "served-rule/deepseek-v4-pro";
+        ProviderProfile::register_model_aliases([
+            (SERVED, "deepseek-v4-pro"),
+            (VENDOR_NAME, OPAQUE),
+        ]);
+        // The alias is followed for a name a request carries, and not for
+        // the model a worker serves under that name.
+        assert_eq!(
+            ProviderProfile::for_model(SERVED),
+            ProviderProfile::DeepSeek
+        );
+        assert_eq!(
+            ProviderProfile::for_served_model(SERVED),
+            ProviderProfile::OpenAi
+        );
+        // A served model keeps the contract its vendor-named alias gives it,
+        // which its name alone does not select.
+        assert_eq!(
+            ProviderProfile::for_served_model(OPAQUE),
+            ProviderProfile::DeepSeek
+        );
+        assert_eq!(
+            ProviderProfile::for_model_name(OPAQUE),
+            ProviderProfile::Generic
+        );
+        assert_eq!(
+            ProviderProfile::for_model_name(VENDOR_NAME),
+            ProviderProfile::DeepSeek
+        );
+        assert_eq!(
+            ProviderProfile::for_served_model("/models/unregistered-checkpoint"),
+            ProviderProfile::Generic
+        );
+    }
+
+    #[test]
+    fn an_alias_binds_a_vendors_contract_and_no_other_profile() {
+        for (profile, binds) in [
+            (ProviderProfile::Kimi, true),
+            (ProviderProfile::Minimax, true),
+            (ProviderProfile::Zai, true),
+            (ProviderProfile::DeepSeek, true),
+            (ProviderProfile::OpenAi, false),
+            (ProviderProfile::Generic, false),
+        ] {
+            assert_eq!(profile.is_vendor_contract(), binds, "{profile:?}");
+        }
     }
 
     #[test]

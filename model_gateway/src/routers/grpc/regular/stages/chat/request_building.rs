@@ -211,7 +211,7 @@ impl ChatRequestBuildingStage {
                     processed_messages.continued_final_message,
                 );
                 reading::Auto {
-                    request: symphony::AutoRequest::Chat(Arc::clone(&chat_request)),
+                    request: symphony::AutoRequest::Chat(Arc::clone(&chat_request), provider),
                     reasoning_open,
                     thought_closed,
                 }

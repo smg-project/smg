@@ -28,7 +28,7 @@ fn wire_follows_the_profile_alone() {
         ("gpt-4o", Wire::OpenAi),
         ("self-hosted-model", Wire::OpenAi),
     ] {
-        assert_eq!(Wire::for_model(model), wire, "{model}");
+        assert_eq!(Wire::of(ProviderProfile::for_model(model)), wire, "{model}");
     }
 }
 

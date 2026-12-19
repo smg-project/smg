@@ -98,6 +98,7 @@ use crate::{
                 ws::handle_realtime_ws, RealtimeLabels, RealtimeRegistry,
             },
             request_lease::{ReleasePoint, RequestLease, RoutingDerivatives},
+            resolved_model_profile,
             responses_compat::lower_responses_request_for_local_backend,
             retry::{
                 is_request_timeout, is_retryable_response, is_retryable_status, mark_non_retryable,
@@ -837,15 +838,45 @@ impl Router {
     where
         T: TenantCharge + serde::Serialize + Send + 'a,
     {
-        let start = Instant::now();
-        let is_stream = typed_req.is_stream();
-        let samples = typed_req.samples_per_prompt();
-        let routing = self.routing_derivatives(headers, &typed_req);
         // Resolve once, here, so every registry, policy and metrics lookup
         // below is keyed by the canonical model ID. Only `get_by_model`
         // understands aliases; retry configs, hash rings and policies do not,
         // and an alias would silently fall back to router defaults.
         let canonical_model = self.worker_registry.resolve_model_alias(model_id);
+        self.route_resolved_typed_request(
+            headers,
+            tenant_meta,
+            caller,
+            typed_req,
+            route,
+            model_id,
+            canonical_model,
+        )
+    }
+
+    /// [`Self::route_typed_request_of`] over the one resolution of `model_id` its
+    /// caller made, for a route that shapes its request by that resolution first.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the typed route's arguments and the resolution of its model"
+    )]
+    fn route_resolved_typed_request<'a, T>(
+        &'a self,
+        headers: Option<&'a HeaderMap>,
+        tenant_meta: Option<&'a TenantRequestMeta>,
+        caller: Option<&'a TenantRequestMeta>,
+        typed_req: T,
+        route: &'static str,
+        model_id: &'a str,
+        canonical_model: Option<Arc<str>>,
+    ) -> impl Future<Output = Response> + Send + 'a
+    where
+        T: TenantCharge + serde::Serialize + Send + 'a,
+    {
+        let start = Instant::now();
+        let is_stream = typed_req.is_stream();
+        let samples = typed_req.samples_per_prompt();
+        let routing = self.routing_derivatives(headers, &typed_req);
         let estimate = tenant_rate_limit::estimate(
             self.rate_limit_manager.as_deref(),
             tenant_meta,
@@ -1522,9 +1553,9 @@ impl Router {
     }
 
     /// How the attempt's answer is relayed: streamed or buffered, and
-    /// re-chunked when the wire of the model the client asked for re-slices
-    /// its stream ([`Wire::rechunk_policy`]; the wire follows the requested
-    /// model, as request validation selects it, not the alias-resolved id).
+    /// re-chunked when the wire of the model the request resolved to
+    /// re-slices its stream ([`Wire::rechunk_policy`], under the profile the
+    /// request was shaped by: `resolved_model_profile`).
     fn relay_mode_for_attempt<T: GenerationRequest>(
         attempt: &TypedAttempt<'_, T>,
     ) -> StreamRelayMode {
@@ -1532,9 +1563,9 @@ impl Router {
         let rechunk = (is_stream && attempt.route == "/v1/chat/completions")
             .then(|| {
                 attempt.lease.with_view(|view| {
-                    view.request
-                        .get_model()
-                        .and_then(|model| Wire::for_model(model).rechunk_policy())
+                    let model = view.request.get_model()?;
+                    Wire::of(resolved_model_profile(model, attempt.canonical_model))
+                        .rechunk_policy()
                 })
             })
             .flatten();
@@ -2565,7 +2596,7 @@ impl Router {
     /// through a bounded channel with the load guard attached to the body; a
     /// buffered response is read capped at the ingress payload limit. With
     /// `rechunk`, SSE delta payloads are re-sliced to the bounds of the wire
-    /// of the model the client asked for ([`Wire::rechunk_policy`]). A streamed
+    /// of the model the request resolved to ([`Wire::rechunk_policy`]). A streamed
     /// body the worker ends with an error after a successful head is
     /// accounted to `source` and, when it is SSE, ended with the typed error
     /// event.
@@ -4284,12 +4315,16 @@ impl RouterTrait for Router {
         body: Arc<ChatCompletionRequest>,
         model_id: &str,
     ) -> Response {
-        self.route_typed_request(
+        let canonical_model = self.worker_registry.resolve_model_alias(model_id);
+        let profile = resolved_model_profile(&body.model, canonical_model.as_deref());
+        self.route_resolved_typed_request(
             headers,
             Some(tenant_meta),
-            super::chat_for_upstream(Arc::unwrap_or_clone(body)),
+            Some(tenant_meta),
+            super::chat_for_upstream(Arc::unwrap_or_clone(body), profile),
             "/v1/chat/completions",
             model_id,
+            canonical_model,
         )
         .await
     }
@@ -4665,6 +4700,10 @@ mod realtime_sessions;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/realtime_under_controller.rs"]
 mod realtime_under_controller;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/router/resolved_wire.rs"]
+mod resolved_wire;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/usage_frame.rs"]
@@ -9851,7 +9890,7 @@ mod tests {
     /// The upstream parks after this many deltas until the client has read
     /// their text: whatever the client reads meanwhile left before the next
     /// delta existed, with no clock in the assertion.
-    const RELAY_PARK_AFTER: usize = RELAY_DELTAS / 2;
+    pub(super) const RELAY_PARK_AFTER: usize = RELAY_DELTAS / 2;
     /// The client's patience per half; a path that held the deltas back
     /// fails here instead of hanging the suite.
     const RELAY_PATIENCE: Duration = Duration::from_secs(10);
@@ -9939,11 +9978,21 @@ mod tests {
     /// the relay, in two halves: those read while the upstream was parked
     /// after its `RELAY_PARK_AFTER`th delta, and those read after it resumed.
     async fn relayed_content_deltas_around_the_park(model: &str) -> (Vec<String>, Vec<String>) {
+        relayed_content_deltas_through(plain_worker, model, UNKNOWN_MODEL_ID).await
+    }
+
+    /// [`relayed_content_deltas_around_the_park`] through the worker
+    /// `worker_at` makes at the upstream's address, routed under `model_id`.
+    pub(super) async fn relayed_content_deltas_through(
+        worker_at: impl FnOnce(&str) -> BasicWorker,
+        model: &str,
+        model_id: &str,
+    ) -> (Vec<String>, Vec<String>) {
         use openai_protocol::validated::Normalizable;
 
         let resume = Arc::new(tokio::sync::Notify::new());
         let url = spawn_parked_sse_worker(resume.clone()).await;
-        let router = streaming_router(least_load_policy(), 1024 * 1024, vec![plain_worker(&url)]);
+        let router = streaming_router(least_load_policy(), 1024 * 1024, vec![worker_at(&url)]);
         let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
         let mut request: ChatCompletionRequest = serde_json::from_value(json!({
             "model": model,
@@ -9954,7 +10003,7 @@ mod tests {
         .unwrap();
         request.normalize();
         let response = router
-            .route_chat(None, &tenant, Arc::new(request), UNKNOWN_MODEL_ID)
+            .route_chat(None, &tenant, Arc::new(request), model_id)
             .await;
         assert_eq!(response.status(), StatusCode::OK, "{model}");
         let mut body = response.into_body();

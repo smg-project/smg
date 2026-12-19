@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use openai_protocol::profile::ProviderProfile;
 use smg_external_router::retry::REQUEST_TIMEOUT_CODE;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -1984,6 +1985,7 @@ async fn run_two_turn_streaming_mcp_loop(
     let params = ResponsesCallContext {
         headers: None,
         model_id: model.to_string(),
+        provider: ProviderProfile::for_model(model),
         response_id: None,
         tenant_request_meta: TenantRequestMeta::new(TenantKey::new("test-tenant")),
     };

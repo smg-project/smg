@@ -85,13 +85,15 @@ pub(crate) async fn prepare_chat_like(
     request: &Arc<ChatCompletionRequest>,
     wire_pools: &'static [RoutingPool],
 ) -> Result<(Vec<u32>, ProcessedMessages, symphony::PreparedConstraint), Response> {
-    // The model's provider profile, derived once for the request, before the
+    // The model's provider profile, the route's or else derived once here, before the
     // tools the prompt lists and the render that read it (the thinking the
     // prompt is rendered with); the stages after this one read it from the
     // state (the output budget, the constraint's tool-call reading, the
     // response spec).
-    let provider = ProviderProfile::for_model(&request.model);
-    ctx.state.provider = Some(provider);
+    let provider = *ctx
+        .state
+        .provider
+        .get_or_insert_with(|| ProviderProfile::for_model(&request.model));
     // Validate against the rendered tool set, which allowed_tools (or the
     // profile, `ProviderProfile::prompt_tools`) may narrow.
     let mut body_ref = utils::request_as_rendered_for(request, provider);
@@ -109,7 +111,7 @@ pub(crate) async fn prepare_chat_like(
     } else {
         utils::MediaListing::AsRendered
     };
-    utils::validate_chat_template_content_parts(&body_ref, media_listing)
+    utils::validate_chat_template_content_parts(&body_ref, provider, media_listing)
         .map_err(|e| error::bad_request("unsupported_content_part", e))?;
     {
         // Step 0: Resolve tokenizer from registry (cached for reuse in response processing)

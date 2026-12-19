@@ -86,7 +86,8 @@ async fn execute_without_mcp(
     original_request: &ResponsesRequest,
     params: ResponsesCallContext,
 ) -> Result<(ResponsesResponse, Option<IssuedHeader>), Response> {
-    let chat_request = conversions::responses_to_chat(modified_request).map_err(|e| {
+    let converted = conversions::responses_to_chat(modified_request, params.provider);
+    let chat_request = converted.map_err(|e| {
         warn!(
             function = "execute_without_mcp",
             error = %e,
@@ -101,6 +102,7 @@ async fn execute_without_mcp(
             Arc::new(chat_request),
             params.headers,
             params.model_id,
+            params.provider,
             ctx.components.clone(),
             Some(params.tenant_request_meta),
         )
@@ -176,6 +178,7 @@ pub(super) async fn execute_tool_loop(
             &current_request,
             &mcp_chat_tools,
             &mut folded,
+            params.provider,
         )
         .map_err(|e| {
             warn!(
@@ -196,6 +199,7 @@ pub(super) async fn execute_tool_loop(
             Arc::clone(&chat_request),
             params.headers.clone(),
             params.model_id.clone(),
+            params.provider,
             ctx.components.clone(),
             Some(params.tenant_request_meta.clone()),
         );

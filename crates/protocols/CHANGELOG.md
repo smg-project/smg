@@ -46,6 +46,13 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Added
 
+- `ProviderProfile::for_served_model`, `ProviderProfile::for_model_name` and
+  `ProviderProfile::is_vendor_contract`. The first is the profile of a model id a worker serves
+  under that name: the contract its vendor-named aliases give it, else the one its own name
+  selects, with no configured alias of the same name followed. The second is the profile a name
+  selects by itself, whatever the configured aliases record for it. The third says whether a
+  profile is a vendor's contract, the kind an alias binds to a served model. A router that
+  resolves a model alias itself selects the request's profile from them.
 - Set `GenerateRequest.return_prompt_token_ids` to `true` to receive the full prompt sent to
   the worker in `GenerateResponse.prompt_token_ids` on each collected answer. The flag defaults
   to `false` and is serialized only when true. The response omits the ids unless requested.
@@ -222,6 +229,10 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Fixed
 
+- A served model whose name is also a configured alias keeps the contract its vendor-named
+  aliases give it, and such an alias selects that contract, whatever order the aliases are
+  recorded in. With `deepseek-v4-pro=prod` and `prod=backup` configured, `deepseek-v4-pro`
+  selected the DeepSeek profile or the default one by the order of the two.
 - A function declared as a member of a Responses namespace is held to the two rules a top-level
   function is held to. `parameters` that are not a JSON object are refused (`400`, `error.code`
   `invalid_type`, `Invalid type for 'tools[0].tools[1].parameters': expected an object, but got a

@@ -108,10 +108,12 @@ impl ConversionError {
 ///   `top_k`, `min_p`, `repetition_penalty`) → their chat twins; the three the Responses
 ///   request keeps as plain values cross only when set
 /// - Response-specific fields (previous_response_id, conversation) are handled by router
+/// - `provider`, the resolved model's profile, judges the history (`unanswerable_tool_result`)
 pub(crate) fn responses_to_chat(
     req: &ResponsesRequest,
+    provider: ProviderProfile,
 ) -> Result<ChatCompletionRequest, ConversionError> {
-    responses_to_chat_with_tools(req, None)
+    responses_to_chat_with_tools(req, None, provider)
 }
 
 /// What a tool loop has folded of its request so far: the chat messages of
@@ -169,9 +171,10 @@ pub(super) fn responses_to_chat_in_tool_loop(
     req: &ResponsesRequest,
     mcp_chat_tools: &[Tool],
     folded: &mut FoldedInput,
+    provider: ProviderProfile,
 ) -> Result<ChatCompletionRequest, ConversionError> {
     let ResponseInput::Items(items) = &req.input else {
-        return responses_to_chat_with_tools(req, Some(mcp_chat_tools));
+        return responses_to_chat_with_tools(req, Some(mcp_chat_tools), provider);
     };
     if !folded.started || items.len() < folded.items {
         folded.messages.clear();
@@ -188,9 +191,9 @@ pub(super) fn responses_to_chat_in_tool_loop(
         folded.lent = true;
         folded.started = false;
         let messages = std::mem::take(&mut folded.messages);
-        return chat_request_over(req, messages, Some(mcp_chat_tools));
+        return chat_request_over(req, messages, Some(mcp_chat_tools), provider);
     }
-    chat_request_over(req, folded.messages.clone(), Some(mcp_chat_tools))
+    chat_request_over(req, folded.messages.clone(), Some(mcp_chat_tools), provider)
 }
 
 /// Whether a folded message holds an image, the part whose text a copy of
@@ -219,6 +222,7 @@ fn push_instructions(messages: &mut Vec<ChatMessage>, req: &ResponsesRequest) {
 fn responses_to_chat_with_tools(
     req: &ResponsesRequest,
     mcp_chat_tools: Option<&[Tool]>,
+    provider: ProviderProfile,
 ) -> Result<ChatCompletionRequest, ConversionError> {
     let mut messages = Vec::new();
 
@@ -243,7 +247,7 @@ fn responses_to_chat_with_tools(
         }
     }
 
-    chat_request_over(req, messages, mcp_chat_tools)
+    chat_request_over(req, messages, mcp_chat_tools, provider)
 }
 
 /// The chat request over the folded messages of `req`: the tail both roads of
@@ -252,6 +256,7 @@ fn chat_request_over(
     req: &ResponsesRequest,
     messages: Vec<ChatMessage>,
     mcp_chat_tools: Option<&[Tool]>,
+    provider: ProviderProfile,
 ) -> Result<ChatCompletionRequest, ConversionError> {
     // Ensure we have at least one message
     if messages.is_empty() {
@@ -278,7 +283,7 @@ fn chat_request_over(
     // calls and drops a stored result whose call did not survive the reload
     // (`history::load_history`), so a result with no call before it here is
     // the client's.
-    if let Some(call_id) = ProviderProfile::for_model(&model).unanswerable_tool_result(&messages) {
+    if let Some(call_id) = provider.unanswerable_tool_result(&messages) {
         return Err(ConversionError::UnansweredToolResult(call_id.to_string()));
     }
 

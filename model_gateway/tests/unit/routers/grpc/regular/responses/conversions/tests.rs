@@ -11,6 +11,28 @@ use crate::routers::grpc::common::responses::utils::{
 
 mod logprobs;
 
+/// The conversions as these tests ask them: under the profile the request's own model name
+/// selects.
+fn responses_to_chat(req: &ResponsesRequest) -> Result<ChatCompletionRequest, ConversionError> {
+    super::responses_to_chat(req, ProviderProfile::for_model(&req.model))
+}
+
+fn responses_to_chat_with_tools(
+    req: &ResponsesRequest,
+    mcp_chat_tools: Option<&[Tool]>,
+) -> Result<ChatCompletionRequest, ConversionError> {
+    super::responses_to_chat_with_tools(req, mcp_chat_tools, ProviderProfile::for_model(&req.model))
+}
+
+fn responses_to_chat_in_tool_loop(
+    req: &ResponsesRequest,
+    mcp_chat_tools: &[Tool],
+    folded: &mut FoldedInput,
+) -> Result<ChatCompletionRequest, ConversionError> {
+    let provider = ProviderProfile::for_model(&req.model);
+    super::responses_to_chat_in_tool_loop(req, mcp_chat_tools, folded, provider)
+}
+
 #[test]
 fn chat_to_responses_serializes_responses_api_usage() {
     let chat_response = ChatCompletionResponse::builder("chatcmpl_test", "test-model")

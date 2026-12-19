@@ -76,6 +76,28 @@ pub mod stream;
 mod worker_health_tests;
 pub mod worker_selection;
 
+use openai_protocol::profile::ProviderProfile;
+
+/// The provider profile of a request that names `requested`, from its route's one resolution of
+/// that name: `canonical` is the served model it is an alias of, `None` where it is no alias.
+/// An alias reads as a configured one of the same names does, whether or not the configuration
+/// knows it: `ProviderProfile::register_model_aliases` states the rule.
+pub(crate) fn resolved_model_profile(requested: &str, canonical: Option<&str>) -> ProviderProfile {
+    let Some(served) = canonical else {
+        return ProviderProfile::for_served_model(requested);
+    };
+    let profile = ProviderProfile::for_served_model(served);
+    if profile.is_vendor_contract() {
+        return profile;
+    }
+    let named = ProviderProfile::for_model_name(requested);
+    if named.is_vendor_contract() {
+        named
+    } else {
+        profile
+    }
+}
+
 /// Body size from which upstream request bodies are sent as one-shot streams. A streamed body's
 /// `try_clone()` is `None` in every layer that would otherwise hold a refcount until response
 /// headers (the stale-conn resend guard, reqwest's internal retry and redirect clones), so the
@@ -1276,3 +1298,7 @@ mod tests {
 #[cfg(test)]
 #[expect(clippy::print_stdout, reason = "a recorder says where its sheet went")]
 mod classic_pair_select_rows;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/common/resolved_profile.rs"]
+mod resolved_profile;

@@ -54,7 +54,7 @@ use crate::{
     observability::metrics::metrics_labels,
     routers::{
         common::{
-            json_response, placement,
+            json_response, placement, resolved_model_profile,
             snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error,
@@ -298,7 +298,8 @@ impl GrpcRouter {
     }
 
     /// The chat request as the pipeline takes it: validated, its `model`
-    /// field canonical, in the `Arc` the request context holds. Done before
+    /// field canonical, in the `Arc` the request context holds, with the
+    /// provider profile of the model it resolved to. Done before
     /// the async hops of [`Self::route_chat_impl`], so that only the handle
     /// travels through their state machines, not a copy of the 1 KiB request
     /// per hop.
@@ -306,7 +307,7 @@ impl GrpcRouter {
         &self,
         mut body: Arc<ChatCompletionRequest>,
         model_id: &str,
-    ) -> Result<(Arc<ChatCompletionRequest>, String), Response> {
+    ) -> Result<(Arc<ChatCompletionRequest>, String, ProviderProfile), Response> {
         if let Err(response) = super::validate_text_only_output(&body) {
             return Err(*response);
         }
@@ -320,11 +321,13 @@ impl GrpcRouter {
         // already canonical, so `RequestContext::new`'s own alias resolve
         // would no-op and otherwise leave the alias sitting in the body for
         // response metadata and parser selection to read.
-        let model_id_cloned = self.resolve_canonical_model_id(model_id);
+        let canonical = self.worker_registry.resolve_model_alias(model_id);
+        let provider = resolved_model_profile(model_id, canonical.as_deref());
+        let model_id_cloned = canonical.as_deref().unwrap_or(model_id).to_string();
         if body.model != model_id_cloned {
             Arc::make_mut(&mut body).model.clone_from(&model_id_cloned);
         }
-        Ok((body, model_id_cloned))
+        Ok((body, model_id_cloned, provider))
     }
 
     /// Main route_chat implementation, over the request
@@ -335,6 +338,7 @@ impl GrpcRouter {
         tenant_meta: &TenantRequestMeta,
         body: Arc<ChatCompletionRequest>,
         model_id: String,
+        provider: ProviderProfile,
         pipeline: &RequestPipeline,
     ) -> Response {
         // The request Arc moves into the pipeline: no handle survives out
@@ -347,6 +351,7 @@ impl GrpcRouter {
                         body,
                         headers.cloned(),
                         model_id,
+                        provider,
                         self.shared_components.clone(),
                         Some(tenant_meta.clone()),
                         Some(rate_limit_cell),
@@ -442,7 +447,7 @@ impl GrpcRouter {
             );
         };
 
-        let canonical_model_id =
+        let (canonical_model_id, provider) =
             canonicalize_responses_request(&self.worker_registry, &mut body, model_id);
         let model_id = canonical_model_id.as_ref();
 
@@ -468,7 +473,14 @@ impl GrpcRouter {
                     ..responses_context.clone()
                 };
                 return self
-                    .route_background_responses(&ctx, headers, tenant_meta, body, model_id)
+                    .route_background_responses(
+                        &ctx,
+                        headers,
+                        tenant_meta,
+                        body,
+                        model_id,
+                        provider,
+                    )
                     .await;
             }
             body.background = None;
@@ -487,6 +499,7 @@ impl GrpcRouter {
             headers.cloned(),
             tenant_meta.clone(),
             model_id.to_string(),
+            provider,
         )
         .await
     }
@@ -502,6 +515,7 @@ impl GrpcRouter {
         tenant_meta: &TenantRequestMeta,
         request: ResponsesRequest,
         model_id: &str,
+        provider: ProviderProfile,
     ) -> Response {
         // The work runs on behind the answer, so a queue's `can_preempt`
         // lists no placing call of a background response.
@@ -545,6 +559,7 @@ impl GrpcRouter {
                 headers,
                 tenant_meta,
                 model_id,
+                provider,
                 stream,
             )
             .await;
@@ -571,6 +586,7 @@ impl GrpcRouter {
                         headers,
                         tenant_meta,
                         model_id,
+                        provider,
                         id,
                     )
                     .await
@@ -1132,8 +1148,9 @@ impl RouterTrait for GrpcRouter {
         model_id: &str,
     ) -> Response {
         match self.chat_request_for_pipeline(body, model_id) {
-            Ok((body, model_id)) => {
-                self.route_chat_impl(headers, tenant_meta, body, model_id, &self.pipeline)
+            Ok((body, model_id, provider)) => {
+                let pipeline = &self.pipeline;
+                self.route_chat_impl(headers, tenant_meta, body, model_id, provider, pipeline)
                     .await
             }
             Err(response) => response,
@@ -1302,18 +1319,20 @@ impl RouterTrait for GrpcRouter {
 /// The id is rewritten on the body the router already owns, so neither the
 /// alias nor the canonical case copies the request. Returns the canonical
 /// model ID the workers are selected by; the common path borrows it untouched
-/// and allocates nothing.
+/// and allocates nothing. Beside it, the provider profile of that resolution.
 fn canonicalize_responses_request<'a>(
     worker_registry: &WorkerRegistry,
     body: &mut ResponsesRequest,
     model_id: &'a str,
-) -> Cow<'a, str> {
-    let Some(canonical_model) = worker_registry.resolve_model_alias(model_id) else {
-        return Cow::Borrowed(model_id);
+) -> (Cow<'a, str>, ProviderProfile) {
+    let canonical_model = worker_registry.resolve_model_alias(model_id);
+    let provider = resolved_model_profile(model_id, canonical_model.as_deref());
+    let Some(canonical_model) = canonical_model else {
+        return (Cow::Borrowed(model_id), provider);
     };
     body.model.clear();
     body.model.push_str(&canonical_model);
-    Cow::Owned(canonical_model.to_string())
+    (Cow::Owned(canonical_model.to_string()), provider)
 }
 
 /// Clears the reasoning config's `mode`, `context` and `generate_summary`,

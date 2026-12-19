@@ -11,7 +11,10 @@
 use std::sync::Arc;
 
 use axum::{http, response::Response};
-use openai_protocol::responses::{ResponsesRequest, ResponsesResponse};
+use openai_protocol::{
+    profile::ProviderProfile,
+    responses::{ResponsesRequest, ResponsesResponse},
+};
 use tracing::debug;
 use uuid::Uuid;
 
@@ -36,12 +39,14 @@ pub(crate) async fn route_responses(
     headers: Option<http::HeaderMap>,
     tenant_request_meta: TenantRequestMeta,
     model_id: String,
+    provider: ProviderProfile,
 ) -> Response {
     let is_streaming = request.stream.unwrap_or(false);
     if is_streaming {
         let params = ResponsesCallContext {
             headers,
             model_id,
+            provider,
             response_id: None,
             tenant_request_meta,
         };
@@ -50,6 +55,7 @@ pub(crate) async fn route_responses(
         let params = ResponsesCallContext {
             headers,
             model_id,
+            provider,
             response_id: Some(format!("resp_{}", Uuid::now_v7())),
             tenant_request_meta,
         };
@@ -65,11 +71,13 @@ pub(crate) async fn route_responses_background(
     headers: Option<http::HeaderMap>,
     tenant_request_meta: TenantRequestMeta,
     model_id: String,
+    provider: ProviderProfile,
     response_id: String,
 ) -> Result<ResponsesResponse, Response> {
     let params = ResponsesCallContext {
         headers,
         model_id,
+        provider,
         response_id: Some(response_id),
         tenant_request_meta,
     };
@@ -86,11 +94,13 @@ pub(crate) async fn route_responses_background_stream(
     headers: Option<http::HeaderMap>,
     tenant_request_meta: TenantRequestMeta,
     model_id: String,
+    provider: ProviderProfile,
     background: BackgroundStream,
 ) -> Response {
     let params = ResponsesCallContext {
         headers,
         model_id,
+        provider,
         response_id: Some(background.id().to_string()),
         tenant_request_meta,
     };
@@ -148,7 +158,8 @@ async fn route_responses_streaming(
         .await;
     }
 
-    let chat_request = match conversions::responses_to_chat(&modified_request) {
+    let converted = conversions::responses_to_chat(&modified_request, params.provider);
+    let chat_request = match converted {
         Ok(req) => Arc::new(req),
         Err(e) => {
             return error::bad_request(e.code(), e.to_string());

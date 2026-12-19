@@ -741,7 +741,9 @@ async fn resolved_chat_preparation_rejects_repointed_alias_even_with_cached_toke
             {"type": "image_url", "image_url": {"url": "https://a/1.png"}}
         ]}]
     }));
-    let mut ctx = RequestContext::for_resolved_chat(Arc::new(body), None, PROD.into(), components);
+    let provider = ProviderProfile::for_model(PROD);
+    let mut ctx =
+        RequestContext::for_resolved_chat(Arc::new(body), None, PROD.into(), provider, components);
     let err = ChatPreparationStage::new(&[])
         .prepare(&mut ctx)
         .await

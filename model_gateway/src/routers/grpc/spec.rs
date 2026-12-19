@@ -85,7 +85,7 @@ pub(crate) struct TranscriptionResponseSpec {
 #[derive(Clone)]
 pub(crate) struct ChatResponseSpec {
     /// The wire the answer leaves in, selected by the profile of the model
-    /// the client asked for ([`Wire::of`]): the stream's shape follows it.
+    /// the request resolved to ([`Wire::of`]): the stream's shape follows it.
     pub wire: Wire,
     pub tool_choice: Option<ToolChoice>,
     /// The tools the response is read against, shared with the readers that
