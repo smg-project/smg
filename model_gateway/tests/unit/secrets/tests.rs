@@ -101,7 +101,7 @@ fn a_reload_whose_caller_leaves_still_logs_its_outcome() {
 
         let (release, held) = std_mpsc::channel::<()>();
         let _hold = task::spawn_blocking(move || held.recv());
-        let mut reload = Box::pin(reload_logged(Arc::clone(&reloader), "route"));
+        let mut reload = Box::pin(Arc::clone(&reloader).reload_logged("route"));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(
             std::future::Future::poll(reload.as_mut(), &mut cx).is_pending(),
@@ -459,7 +459,9 @@ async fn the_watch_puts_a_rotated_file_in_force_without_a_call() {
         )
         .expect("a file source"),
     );
-    let handle = start_auto_reload(Arc::clone(&reloader)).expect("the directory is watched");
+    let handle = Arc::clone(&reloader)
+        .start_watching()
+        .expect("the directory is watched");
 
     let staged = write(dir.path(), "key.staged", "k-two\n");
     std::fs::rename(&staged, &file).expect("renamed over the key file");
@@ -500,7 +502,9 @@ async fn a_rotation_before_the_watch_starts_is_in_force_once_it_starts() {
     // Rotated before the watch exists: no event will ever report it.
     let staged = write(dir.path(), "key.staged", "k-two\n");
     std::fs::rename(&staged, &file).expect("renamed over the key file");
-    let handle = start_auto_reload(Arc::clone(&reloader)).expect("the directory is watched");
+    let handle = Arc::clone(&reloader)
+        .start_watching()
+        .expect("the directory is watched");
     let deadline = time::Instant::now() + Duration::from_secs(10);
     while !serving.contains_token("k-two") {
         assert!(
@@ -538,7 +542,9 @@ async fn a_lost_directory_is_watched_again_and_its_rotated_key_put_in_force() {
         )
         .expect("a file source"),
     );
-    let handle = start_auto_reload(Arc::clone(&reloader)).expect("the directory is watched");
+    let handle = Arc::clone(&reloader)
+        .start_watching()
+        .expect("the directory is watched");
 
     std::fs::remove_dir_all(&dir).expect("the directory removed");
     time::sleep(Duration::from_millis(300)).await;
@@ -592,7 +598,9 @@ async fn a_mounted_secret_swap_is_seen_through_the_data_symlink() {
         )
         .expect("a file source"),
     );
-    let handle = start_auto_reload(Arc::clone(&reloader)).expect("the mount is watched");
+    let handle = Arc::clone(&reloader)
+        .start_watching()
+        .expect("the mount is watched");
 
     let second = mount.path().join("..2026_11_08_v2");
     std::fs::create_dir(&second).expect("the second version");
@@ -628,7 +636,9 @@ async fn a_directory_that_cannot_be_watched_is_refused_by_flag_and_directory() {
         )
         .expect("a file source"),
     );
-    let error = start_auto_reload(reloader).expect_err("a file is no directory to watch");
+    let error = reloader
+        .start_watching()
+        .expect_err("a file is no directory to watch");
     let text = error.to_string();
     let directory = blocker.display().to_string();
     assert!(
@@ -857,7 +867,7 @@ fn a_reload_of_every_file_reports_them_in_the_reload_order() {
             .iter()
             .map(|file| file.setting)
             .collect::<Vec<_>>(),
-        reloader.files().names().collect::<Vec<_>>(),
+        reloader.watched_names().collect::<Vec<_>>(),
         "the reload reports the files in the order the record names them"
     );
     assert_eq!(report.files.len(), 3, "every file read");

@@ -199,8 +199,8 @@ impl SecretReloader {
         })
     }
 
-    pub fn files(&self) -> &SecretFiles {
-        &self.files
+    pub fn watched_names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.files.names()
     }
 
     /// Configuration view at startup or after the last accepted reload. Rejections leave it intact.
@@ -311,56 +311,56 @@ impl SecretReloader {
         }
         Ok(report)
     }
-}
 
-/// A mount can stall, so reload off the runtime threads. The task logs the result under the
-/// caller's span and `trigger` (`route` or `watch`) even if the client leaves mid-reload.
-/// Dropping this future leaves the task running. If the task fails to complete, `reload_logged`
-/// logs an error and returns `None`.
-pub async fn reload_logged(
-    reloader: Arc<SecretReloader>,
-    trigger: &'static str,
-) -> Option<Result<ReloadReport, BadFile>> {
-    let span = tracing::Span::current();
-    let reloaded = task::spawn_blocking(move || {
-        span.in_scope(|| {
-            let outcome = reloader.reload();
-            match &outcome {
-                Ok(report) => info!(
-                    trigger,
-                    files = report.files.len(),
-                    serving_changed = report.serving_changed,
-                    control_plane_changed = report.control_plane_changed,
-                    "the keys were reloaded from their files"
-                ),
-                Err(BadFile(error)) => {
-                    warn!(trigger, %error, "the keys were not reloaded; the keys in force stand");
+    /// A mount can stall, so reload off the runtime threads. The task logs the result under the
+    /// caller's span and `trigger` (`route` or `watch`) even if the client leaves mid-reload.
+    /// Dropping this future leaves the task running. If the task fails to complete, `reload_logged`
+    /// logs an error and returns `None`.
+    pub async fn reload_logged(
+        self: Arc<Self>,
+        trigger: &'static str,
+    ) -> Option<Result<ReloadReport, BadFile>> {
+        let span = tracing::Span::current();
+        let reloaded = task::spawn_blocking(move || {
+            span.in_scope(|| {
+                let outcome = self.reload();
+                match &outcome {
+                    Ok(report) => info!(
+                        trigger,
+                        files = report.files.len(),
+                        serving_changed = report.serving_changed,
+                        control_plane_changed = report.control_plane_changed,
+                        "the keys were reloaded from their files"
+                    ),
+                    Err(BadFile(error)) => {
+                        warn!(trigger, %error, "the keys were not reloaded; the keys in force stand");
+                    }
                 }
-            }
-            outcome
+                outcome
+            })
         })
-    })
-    .await;
-    match reloaded {
-        Ok(outcome) => Some(outcome),
-        Err(error) => {
-            error!(trigger, %error, "the keys' reload did not complete");
-            None
+        .await;
+        match reloaded {
+            Ok(outcome) => Some(outcome),
+            Err(error) => {
+                error!(trigger, %error, "the keys' reload did not complete");
+                None
+            }
         }
     }
-}
 
-/// `--secrets-auto-reload` runs the route's reload after key file changes settle and on watch
-/// attachment or recovery. Non-transient watch errors on any directory and missing stable parents
-/// stop startup. Vanished targets may be retried. The task runs until aborted or server shutdown.
-pub fn start_auto_reload(reloader: Arc<SecretReloader>) -> notify::Result<task::JoinHandle<()>> {
-    let paths: Vec<PathBuf> = reloader.files.paths().cloned().collect();
-    spawn_file_watch_loop(paths, "key files", move || {
-        let reloader = Arc::clone(&reloader);
-        async move {
-            let _ = reload_logged(reloader, "watch").await;
-        }
-    })
+    /// `--secrets-auto-reload` runs the route's reload after key file changes settle and on watch
+    /// attachment or recovery. Non-transient watch errors on any directory and missing stable parents
+    /// stop startup. Vanished targets may be retried. The task runs until aborted or server shutdown.
+    pub fn start_watching(self: Arc<Self>) -> notify::Result<task::JoinHandle<()>> {
+        let paths: Vec<PathBuf> = self.files.paths().cloned().collect();
+        spawn_file_watch_loop(paths, "key files", move || {
+            let reloader = Arc::clone(&self);
+            async move {
+                let _ = reloader.reload_logged("watch").await;
+            }
+        })
+    }
 }
 
 /// Match Linux `MAXSYMLINKS` so loops cannot stall the watcher.
