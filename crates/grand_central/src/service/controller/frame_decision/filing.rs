@@ -243,7 +243,7 @@ fn rebooked(stages: &Engine, seed: u64, filed: Option<&Lease>) {
         return;
     };
     match filed {
-        Some(lease) => admitted.rekey(seed, lease.id.0),
+        Some(lease) => admitted.bookings().rekey(seed, lease.id.0),
         None => {
             let both = lease_events::FIRST_POOL | lease_events::DECODE_POOL;
             admitted.unbook(Key::Seed(seed), both);
@@ -559,14 +559,16 @@ pub(crate) fn issue_decode(
     let issued = store.issue_decided_decode(taken.gateway, lease, side, taken.now, told);
     let stages = world.spec().engine();
     // A count of sends took the side here where its stages hear of it, and there alone the
-    // decodes' part ends behind it; a side its sessions rule keeps books on to its dispatch
-    // ([`decode_taken`]).
-    if let Some(admitted) = stages.admitted().filter(|_| issued.is_ok()) {
+    // decodes' part ends behind it; a side its sessions rule keeps books on to its dispatch.
+    if let Ok((issued_lease, _)) = &issued {
         if hears {
-            decode_taken(stages, lease);
-            if stages.puts_out() {
-                admitted.counted_side(lease.0, Side::Decode, Some((tokens, 0)));
-            }
+            let key = (issued_lease.generation, Key::Lease(lease.0));
+            front.unbook(key, lease_events::DECODE_POOL);
+        }
+    }
+    if let Some(admitted) = stages.admitted().filter(|_| issued.is_ok()) {
+        if hears && stages.puts_out() {
+            admitted.counted_side(lease.0, Side::Decode, Some((tokens, 0)));
         }
         // Under a limit of tokens the charge waits for the pair's next word.
         // No word of the lease is told between the issue and this move: a decode call runs on its
@@ -583,8 +585,8 @@ pub(crate) fn issue_decode(
 /// Behind the issue of a pair's decode side that its stages hear of, under a document with an
 /// admission: the booking the pair's lease keeps ends on the decodes' load limits, since a count of
 /// sends takes the decode at that issue. A lease that keeps no booking ends nothing. It runs behind
-/// the counts at a pair's filing for a decode issued with its prefill ([`issue_pair`]), at a decode
-/// call's issue for a later decode ([`issue_decode`]).
+/// the counts at a pair's filing for a decode issued with its prefill ([`issue_pair`]); a decode
+/// call's issue of a later decode ends the part itself ([`issue_decode`]).
 ///
 /// [`lease_words`]: super::super::lease_words
 ///

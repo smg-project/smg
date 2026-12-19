@@ -377,7 +377,7 @@ fn a_seed_that_reads_as_a_leases_number_keeps_its_own_booking() {
     assert_eq!(booked_on(store), (vec![0.0], 0), "its lease's words end it");
 }
 
-/// The next spec never held the old booking, but it still counts the lease's dispatch here.
+/// An earlier spec's booking survives onto the next spec, and its dispatch ends only its own.
 #[test]
 fn a_booked_lease_of_an_earlier_document_moves_no_booking_of_the_next() {
     let bed = holding();
@@ -390,11 +390,19 @@ fn a_booked_lease_of_an_earlier_document_moves_no_booking_of_the_next() {
         .expect("above the first document");
     let next = filed(&bed, 2, 1).expect("the store files the lease");
     let next = next.expect("a pick");
-    assert_eq!(booked_on(store), (vec![1.0], 1), "the next document's own");
+    assert_eq!(
+        booked_on(store),
+        (vec![2.0], 2),
+        "the earlier booking survives beside the next document's own"
+    );
 
     let now = Instant::now();
     lifecycle::dispatched(store, &hand, &a_dispatched(earlier.id.0), now).expect("the frame reads");
-    assert_eq!(booked_on(store), (vec![2.0], 1), "a send, and no booking");
+    assert_eq!(
+        booked_on(store),
+        (vec![2.0], 1),
+        "earlier's send replaces its booking; next stays booked"
+    );
     lifecycle::released(store, &hand, &a_released(next.id.0)).expect("the frame reads");
     assert_eq!(booked_on(store), (vec![1.0], 0));
 }
