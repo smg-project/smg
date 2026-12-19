@@ -195,10 +195,21 @@ impl<'a> WorkerSelector<'a> {
         );
 
         let auth = extract_auth_header(req.router.as_ref().and(req.headers), None);
-        let external_workers = self.external_model_workers(req.router.as_ref());
-        let complete = self
-            .refresh_external_models(&external_workers, auth.as_ref())
-            .await;
+        // Only a worker that passes the request's other filters can leave its miss
+        // unconfirmed. The others are asked too: their lists serve later requests.
+        let in_scope = || -> (Vec<_>, Vec<_>) {
+            let mut workers = self.external_model_workers(req.router.as_ref());
+            workers.sort_unstable_by_key(|worker| Arc::as_ptr(worker).cast::<()>());
+            workers.into_iter().partition(|worker| {
+                Self::matches_worker_filters(worker, req)
+                    && (!req.require_realtime_capable || worker.is_realtime_capable())
+            })
+        };
+        let (could_serve, others) = in_scope();
+        let (complete, _) = tokio::join!(
+            self.refresh_external_models(&could_serve, auth.as_ref()),
+            self.refresh_external_models(&others, auth.as_ref()),
+        );
 
         self.find_best_worker(req).ok_or_else(|| {
             if self.any_worker_supports_model(req) {
@@ -209,7 +220,7 @@ impl<'a> WorkerSelector<'a> {
                         req.model_id
                     ),
                 )
-            } else if complete {
+            } else if complete && same_workers(&could_serve, &in_scope().0) {
                 error::model_not_found(req.model_id)
             } else {
                 model_inventory_unavailable()
@@ -1780,6 +1791,103 @@ mod tests {
         let listing = || async { Json(serde_json::json!({"data": [{"id": "listed-model"}]})) };
         let refusal = miss_behind(get(listing)).await;
         assert_eq!(status_and_code(&refusal), (404, "model_not_found"));
+    }
+
+    /// The stub replaces its worker while its list is read: nobody asked the replacement.
+    #[tokio::test]
+    async fn a_miss_behind_a_worker_replaced_during_its_refresh_answers_inventory_unavailable() {
+        use axum::{
+            http::{header::HOST, HeaderMap},
+            routing::get,
+            Json,
+        };
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let declared = |url: &str| provider_worker(url, "openai", "declared-model");
+        let listing = {
+            let registry = Arc::clone(&registry);
+            move |headers: HeaderMap| {
+                let host = headers[HOST].to_str().expect("a host");
+                registry.register_or_replace(declared(&format!("http://{host}")));
+                std::future::ready(Json(serde_json::json!({"data": [{"id": "listed-model"}]})))
+            }
+        };
+        let app = axum::Router::new().route("/v1/models", get(listing));
+        let (addr, server) = spawn_stub_server(app).await;
+        registry
+            .register(declared(&format!("http://{addr}")))
+            .expect("register worker");
+        let refusal = WorkerSelector::new(&registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "missing-model",
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await
+            .expect_err("no worker lists the model");
+        server.abort();
+        assert_eq!(status_and_code(&refusal), INVENTORY_UNAVAILABLE);
+    }
+
+    /// A realtime session's refusal of a model that its one external worker,
+    /// whose `/v1/models` is `listing`, does not list. Only a worker `labeled`
+    /// realtime passes the request's filters.
+    async fn realtime_miss_behind(listing: axum::routing::MethodRouter, labeled: bool) -> Response {
+        use smg_worker::identity::basic::ConnectionMode;
+
+        let app = axum::Router::new().route("/v1/models", listing);
+        let (addr, server) = spawn_stub_server(app).await;
+        let mut external = BasicWorkerBuilder::new(format!("http://{addr}"))
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new("declared-model"))
+            .health_config(no_health_check());
+        if labeled {
+            external = external.label("realtime", "true");
+        }
+        let registry = WorkerRegistry::new();
+        registry
+            .register(Arc::new(external.build()))
+            .expect("register worker");
+        let refusal = WorkerSelector::new(&registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "missing-model",
+                worker_type: Some(WorkerType::Regular),
+                connection_mode: Some(ConnectionMode::Http),
+                require_realtime_capable: true,
+                ..Default::default()
+            })
+            .await
+            .expect_err("no worker lists the model");
+        server.abort();
+        refusal
+    }
+
+    #[tokio::test]
+    async fn a_realtime_miss_behind_an_unlabeled_workers_refusal_answers_model_not_found() {
+        use axum::{http::StatusCode, routing::get};
+
+        let refusal = realtime_miss_behind(get(|| async { StatusCode::UNAUTHORIZED }), false).await;
+        assert_eq!(status_and_code(&refusal), (404, "model_not_found"));
+    }
+
+    /// The paused clock runs to the refresh's deadline, which ends the wait for the worker.
+    #[tokio::test(start_paused = true)]
+    async fn a_realtime_miss_behind_an_unlabeled_workers_silence_answers_model_not_found() {
+        use axum::{http::StatusCode, routing::get};
+
+        let asked = tokio::time::Instant::now();
+        let refusal = realtime_miss_behind(get(std::future::pending::<StatusCode>), false).await;
+        assert!(asked.elapsed() >= MODEL_REFRESH_TIMEOUT);
+        assert_eq!(status_and_code(&refusal), (404, "model_not_found"));
+    }
+
+    #[tokio::test]
+    async fn a_realtime_miss_behind_a_realtime_workers_refusal_answers_inventory_unavailable() {
+        use axum::{http::StatusCode, routing::get};
+
+        let refusal = realtime_miss_behind(get(|| async { StatusCode::UNAUTHORIZED }), true).await;
+        assert_eq!(status_and_code(&refusal), INVENTORY_UNAVAILABLE);
     }
 
     /// A worker registered with a query whose model list is no JSON: the
