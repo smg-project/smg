@@ -1524,3 +1524,115 @@ fn publish_again_during_refresh_models_updates_model_count_before_multi_model_fl
     });
     assert_eq!(split.model_count(), 2);
 }
+
+#[derive(Debug)]
+struct FleetWithAliases {
+    members: Arc<[Arc<dyn Worker>]>,
+    aliases: Vec<PublishedModelAlias>,
+}
+
+impl Generation for FleetWithAliases {
+    fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+        Self {
+            members,
+            aliases: Vec::new(),
+        }
+    }
+
+    fn of_fleet(members: Arc<[Arc<dyn Worker>]>, aliases: &[PublishedModelAlias]) -> Self {
+        Self {
+            members,
+            aliases: aliases.to_vec(),
+        }
+    }
+
+    fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+        &self.members
+    }
+}
+
+/// Fleet publications receive active aliases with their self-hosted ownership,
+/// deferring promotions and vacant alias activations inside a batch until drop.
+#[test]
+fn fleet_publication_carries_alias_self_hosted_ownership_and_respects_batches() {
+    let registry = WorkerRegistry::<FleetWithAliases>::new();
+    let ext: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("https://api.example.com")
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new("m").with_alias("x"))
+            .build(),
+    );
+    let ext_id = registry.register(ext).expect("external");
+    assert_eq!(
+        registry.global_generation().aliases,
+        vec![PublishedModelAlias {
+            alias: "x".to_string(),
+            canonical_id: Arc::from("m"),
+            self_hosted: false,
+        }]
+    );
+
+    let kept_local: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("http://local-2:8000")
+            .model(ModelCard::new("m").with_alias("x"))
+            .build(),
+    );
+    let kept_id = registry.batch_membership(3, || {
+        let transient: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-1:8000")
+                .model(ModelCard::new("m").with_alias("x"))
+                .build(),
+        );
+        let transient_id = registry.register(transient).expect("transient");
+        let kept_id = registry.register(Arc::clone(&kept_local)).expect("kept");
+        registry.remove(&transient_id).expect("remove transient");
+        assert!(!registry.global_generation().aliases[0].self_hosted);
+        kept_id
+    });
+    assert_eq!(
+        registry.global_generation().aliases,
+        vec![PublishedModelAlias {
+            alias: "x".to_string(),
+            canonical_id: Arc::from("m"),
+            self_hosted: true,
+        }]
+    );
+
+    assert!(registry.refresh_models(&kept_local, vec![ModelCard::new("m")]));
+    assert!(registry.global_generation().aliases[0].self_hosted);
+
+    registry.remove(&kept_id).expect("remove kept");
+    assert_eq!(
+        registry.global_generation().aliases,
+        vec![PublishedModelAlias {
+            alias: "x".to_string(),
+            canonical_id: Arc::from("m"),
+            self_hosted: false,
+        }]
+    );
+
+    registry.remove(&ext_id).expect("remove external");
+    assert!(registry.global_generation().aliases.is_empty());
+
+    // Vacant aliases held during a batch stay hidden until the batch publishes.
+    let vacant_id = registry.batch_membership(2, || {
+        let local: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-3:8000")
+                .model(ModelCard::new("n").with_alias("y"))
+                .build(),
+        );
+        let id = registry.register(local).expect("local");
+        assert!(registry.global_generation().aliases.is_empty());
+        id
+    });
+    assert_eq!(
+        registry.global_generation().aliases,
+        vec![PublishedModelAlias {
+            alias: "y".to_string(),
+            canonical_id: Arc::from("n"),
+            self_hosted: true,
+        }]
+    );
+    registry.remove(&vacant_id).expect("remove local");
+    assert!(registry.global_generation().aliases.is_empty());
+}
