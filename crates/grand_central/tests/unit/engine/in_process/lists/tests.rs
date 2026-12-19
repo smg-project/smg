@@ -721,6 +721,16 @@ fn repeated_spec_reloads_on_unchanged_list_reuse_one_summary_per_worker() {
             .expect("first generation holds summary"),
         &summary,
     ));
+    // Records made without the list's summary never stand: this fails if a fill drops it.
+    let tracks = |members: &PoolMembers, gen: u64| {
+        let records = members.records(engine.standing_spec(), engine.clock());
+        assert!(records.stands(), "generation {gen}: every worker available");
+        assert!(workers[0].set_overloaded(true));
+        assert!(!records.stands(), "generation {gen}: a worker overloaded");
+        assert!(workers[0].set_overloaded(false));
+        assert!(records.stands(), "generation {gen}: the worker recovered");
+    };
+    tracks(first, 1);
 
     // Apply 8 reloads (past the 4 inline RoutingSummaries slots) on the unchanged list.
     for gen in 2..=9u64 {
@@ -736,6 +746,7 @@ fn repeated_spec_reloads_on_unchanged_list_reuse_one_summary_per_worker() {
                 .expect("reloaded generation reuses one summary"),
             &summary,
         ));
+        tracks(members, gen);
     }
 
     for rt in &runtimes {

@@ -369,12 +369,34 @@ impl PoolRoutingSummary {
         self.len == 0
     }
 
+    /// Whether every member of each pool is [`PublishedRouting::Available`] at
+    /// one common quiescent instant; returns `false` if a writer is in flight
+    /// or raced.
+    #[inline]
+    pub fn all_available_in<const N: usize>(pools: [&Self; N]) -> bool {
+        let mut seqs = [0u64; N];
+        for i in 0..N {
+            let seq = pools[i].seq.load(Ordering::Acquire);
+            if seq & IN_FLIGHT_MASK != 0 {
+                return false;
+            }
+            let avail =
+                pools[i].counts[PublishedRouting::Available as usize].load(Ordering::Relaxed);
+            summary_hook(i as u8);
+            if avail != pools[i].len {
+                return false;
+            }
+            seqs[i] = seq;
+        }
+        fence(Ordering::Acquire);
+        (0..N).all(|i| pools[i].seq.load(Ordering::Relaxed) == seqs[i])
+    }
+
     /// Whether every member is [`PublishedRouting::Available`] in one coherent,
-    /// non-blocking snapshot; returns `false` if initialization or a writer is in flight or raced.
+    /// non-blocking check; returns `false` if initialization or a writer is in flight or raced.
     #[inline]
     pub fn all_available(&self) -> bool {
-        self.try_snapshot()
-            .is_some_and(PoolRoutingSnapshot::all_available)
+        Self::all_available_in([self])
     }
 
     /// Non-blocking coherent read across `N` summaries (no retry loop).
@@ -553,11 +575,10 @@ static PUBLISHED_WORD: PublishedWord = PublishedWord(AtomicU64::new(1));
 /// ([`WorkerRuntime::swap_published_state`],
 /// [`WorkerRuntime::mark_published_stale`]).
 ///
-/// A caller that reads it, then asks workers whether their published state
-/// says available (`Worker::published_available`), and later reads the same
-/// value again knows that no published state has changed since: what the
-/// workers answered still stands. A write that lands between its two reads
-/// shows in the second.
+/// A caller that reads it before a check and reads the same value later
+/// knows that no worker's published routing state changed in between. For
+/// pool-level availability without a process-wide word load, use
+/// [`PoolRoutingSummary`].
 #[inline]
 pub fn published_word() -> u64 {
     PUBLISHED_WORD.0.load(Ordering::Acquire)

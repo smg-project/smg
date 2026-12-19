@@ -472,6 +472,31 @@ fn a_generations_debug_form_prints_no_credential() {
     assert!(!shown().contains("secret"), "its ring laid");
 }
 
+#[test]
+fn cut_builds_pool_summary_once_and_reuses_it_across_republish() {
+    let replica = Replica::new();
+    replica.write(SINGLE_0, Role::Single, false);
+    replica.write(SINGLE_1, Role::Single, false);
+    let first = replica.generation();
+    let first_lent = replica.objects.lent(&first, Role::Single);
+    let first_summary = first_lent
+        .summary()
+        .expect("single list carries pre-built summary");
+    assert_eq!(first_summary.len(), 2);
+
+    replica.objects.registry().publish_again();
+    let again = replica.generation();
+    let again_lent = replica.objects.lent(&again, Role::Single);
+    let again_summary = again_lent
+        .summary()
+        .expect("republished generation reuses summary");
+    assert!(Arc::ptr_eq(first_summary, again_summary));
+    for worker in first_lent.workers.iter() {
+        let rt = worker.runtime_state().expect("basic worker runtime");
+        assert_eq!(rt.live_routing_summary_count(), 1);
+    }
+}
+
 mod encode;
 mod gateway_pairing;
 mod pairs;

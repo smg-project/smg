@@ -1,5 +1,5 @@
-//! At rest, round robin can use the admitted set's rotation key from the list's rows
-//! without a pass, even on the first pick. Narrow rules still run a pass.
+//! At rest, round robin uses the admitted set's rotation key from the list's rows
+//! without a pass, even on the first pick and for narrow rules.
 //! Either way the rotation must match a whole decision's.
 
 use super::*;
@@ -11,7 +11,10 @@ type Takes = fn(usize, usize) -> bool;
 /// Overload the last admitted worker for part of the run to exercise both transitions.
 fn held_run(fresh: Fresh, size: usize, takes: Takes) -> Vec<usize> {
     let list = pool(size);
-    let members = PublishedList::new(Arc::clone(&list));
+    let members = PublishedList::with_summary(
+        Arc::clone(&list),
+        smg_worker::runtime::PoolRoutingSummary::from_workers(&list),
+    );
     let engine = fresh();
     let ids: Vec<WorkerId> = list
         .iter()
@@ -64,7 +67,10 @@ fn a_held_request_over_a_list_at_rest_is_picked_by_no_pass() {
     for size in [3, 16, 64] {
         let engine = hosted(preset("round_robin"));
         let list = pool(size);
-        let members = PublishedList::new(Arc::clone(&list));
+        let members = PublishedList::with_summary(
+            Arc::clone(&list),
+            smg_worker::runtime::PoolRoutingSummary::from_workers(&list),
+        );
         let read = || passed_by(|| placed_under(engine, &list, &members, Some(0)));
         let mut turns = vec![0; size];
         for turn in 0..ROUNDS * (size - 1) {
@@ -85,39 +91,41 @@ fn a_held_request_over_a_list_at_rest_is_picked_by_no_pass() {
     }
 }
 
-/// After a published state changes, checking the list can cost a read of every worker.
-/// A narrow rule scans its own workers even if a wider rule just checked the list.
+/// With O(1) summary availability, even a narrow rule skips the pass at rest and falls back
+/// to scanning only its own workers when any worker in the list carries a veto.
 #[test]
-fn a_rule_that_takes_few_workers_of_a_long_list_asks_the_list_nothing() {
+fn a_narrow_rule_takes_no_pass_at_rest_and_falls_back_on_veto() {
     for size in [16, 64] {
         let engine = hosted(preset("round_robin"));
         let list = pool(size);
-        let members = PublishedList::new(Arc::clone(&list));
+        let members = PublishedList::with_summary(
+            Arc::clone(&list),
+            smg_worker::runtime::PoolRoutingSummary::from_workers(&list),
+        );
         let last = worker_id(list[size - 1].as_ref());
         let alone = |worker: &dyn Worker| worker_id(worker) == last;
-        let passed = |wide: bool| {
-            let (passed, at) = passed_by(|| {
-                if wide {
-                    placed_under(engine, &list, &members, Some(0))
-                } else {
-                    placed_by(engine, &list, &members, Some(&alone))
-                }
-            });
-            assert!(wide || at == size - 1, "{size} workers: the last alone");
+        let passed = || {
+            let (passed, at) = passed_by(|| placed_by(engine, &list, &members, Some(&alone)));
+            assert_eq!(at, size - 1, "{size} workers: the last alone");
             passed
         };
         let own = Some(vec![size as u32 - 1]);
-        let unasked = [passed(false), passed(false)];
         assert_eq!(
-            unasked,
-            [own.clone(), own.clone()],
-            "{size} workers: its own"
+            [passed(), passed()],
+            [None, None],
+            "{size} workers: at rest"
         );
-        let behind = [passed(true), passed(false), passed(false)];
+        assert!(list[0].set_overloaded(true));
         assert_eq!(
-            behind,
-            [None, own.clone(), own],
-            "{size} workers: no answer taken"
+            [passed(), passed()],
+            [own.clone(), own],
+            "{size} workers: veto falls back to narrow pass"
+        );
+        assert!(list[0].set_overloaded(false));
+        assert_eq!(
+            passed(),
+            None,
+            "{size} workers: returns to rest immediately after recovery"
         );
     }
 }
