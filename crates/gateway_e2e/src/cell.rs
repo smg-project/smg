@@ -613,6 +613,10 @@ impl Cell {
                 );
             }
         }
+        // The gateway's own words of an encode worker, a role no cell runs yet.
+        if let Some(word) = first_named(&self.gateway.args, ["--epd-disaggregation", "--encode"]) {
+            return Err(not_supported_yet(&format!("`gateway.args` `{word}`")));
+        }
         ensure!(!self.workers.is_empty(), "`workers` names no worker");
         let mut workers = BTreeSet::new();
         for worker in &self.workers {
@@ -667,6 +671,11 @@ impl Cell {
                         ensure!(named, "{}: no gateway is named `{via}`", at());
                     }
                     send.check(&known, &filled).with_context(at)?;
+                    // A pair worker asks a rendezvous of every request: the harness writes none.
+                    if send.to.is_some() && self.workers.iter().any(Worker::is_pair_side) {
+                        return Err(not_supported_yet("a send `to` a prefill or decode worker"))
+                            .with_context(at);
+                    }
                     let name = send.name.as_str();
                     let counts = send.to.is_some() || (send.open && !send.held);
                     if let Some(held) = held_at.filter(|_| counts) {

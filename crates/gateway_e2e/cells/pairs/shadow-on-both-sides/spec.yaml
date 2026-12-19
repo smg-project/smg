@@ -1,6 +1,8 @@
 # The live profiles filter out overloaded workers on each side; per-side shadows read no load and take both workers in turn.
+# The setup binding rotates over both sides with no filter and no shadow, so
+# each worker takes one setup request and each load limit counts both of its workers.
 apiVersion: smg.policy/v1
-view: { max_report_age_ms: 30000 }
+view: { headers: [x-setup], max_report_age_ms: 30000 }
 admissions:
   worker_load:
     load_limits:
@@ -19,7 +21,13 @@ profiles:
     pick: round-robin
   shadow_d:
     pick: round-robin
+  setup:
+    pick: round-robin
 bindings:
+  - match: { model: "*", header: { name: x-setup, values: ["on"] } }
+    plan: pd-pair
+    profile: { prefill: setup, decode: setup }
+    admission: worker_load
   - match: { model: "*" }
     plan: pd-pair
     profile: { prefill: live_p, decode: live_d }

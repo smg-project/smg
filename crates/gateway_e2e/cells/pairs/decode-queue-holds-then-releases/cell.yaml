@@ -54,10 +54,6 @@ expect:
       is: 1
   - metric:
       name: smg_policy_admission_requests_total
-      labels: { admission: gate, result: held }
-      is: 1
-  - metric:
-      name: smg_policy_admission_requests_total
       labels: { admission: gate, band: "0", result: held }
       is: 1
   - metric:

@@ -1580,6 +1580,18 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             worker("role: encode"),
             "the worker `idle`: `workers[].role` `encode`",
         ),
+        // The gateway's own words of an encode worker.
+        (
+            edited("args: [--log-level, debug]", "args: [--epd-disaggregation]"),
+            "`gateway.args` `--epd-disaggregation`",
+        ),
+        (
+            edited(
+                "args: [--log-level, debug]",
+                "args: [--encode, \"http://127.0.0.1:9\"]",
+            ),
+            "`gateway.args` `--encode`",
+        ),
         (worker("ranks: 2"), "the worker `idle`: `workers[].ranks`"),
         (
             worker("provider: openai"),
@@ -3151,6 +3163,15 @@ expect:
         (
             format!("controller: {{ replicas: [lead] }}\n{valid}"),
             "worker roles under `controller` is not supported yet",
+        ),
+        // The harness writes no rendezvous, which a pair worker asks of every request.
+        (
+            valid.replace("{ as: one }", "{ as: one, to: p1 }"),
+            "step 1 of the script: a send `to` a prefill or decode worker is not supported yet",
+        ),
+        (
+            valid.replace("{ as: one }", "{ as: one, to: d1 }"),
+            "step 1 of the script: a send `to` a prefill or decode worker is not supported yet",
         ),
     ] {
         let got = refusal(&text);

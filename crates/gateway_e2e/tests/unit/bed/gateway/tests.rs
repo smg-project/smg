@@ -493,18 +493,13 @@ expect: [{ answers: { of: read, status: 200 } }]
             "http://127.0.0.1:7007",
         ]
     );
-    for flag in [
-        "--pd-disaggregation",
-        "--epd-disaggregation",
-        "--prefill",
-        "--decode",
-        "--encode",
-    ] {
+    for flag in ["--pd-disaggregation", "--prefill", "--decode"] {
         let text = format!(
             "shows: A cell.\ngateway: {{ args: [{flag}] }}\nworkers: [{{ name: a }}]\n\
              script: [{{ send: {{ as: read }} }}]\nexpect: [{{ answers: {{ of: read, status: 200 }} }}]\n"
         );
         let refused = format!("{:#}", cell::parse(&text).expect_err(flag));
-        assert!(refused.contains(flag), "{flag}: {refused}");
+        let own = format!("`gateway.args` names `{flag}`: the harness sets it");
+        assert!(refused.contains(&own), "{flag}: {refused}");
     }
 }

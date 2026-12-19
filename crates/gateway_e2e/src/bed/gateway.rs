@@ -355,17 +355,13 @@ fn each_bed_flag<'a>(
                     emit("--worker-urls", &[], &urls);
                 }
                 BedWorkers::Pairs { prefills, decodes } => {
-                    emit("--pd-disaggregation", &["--epd-disaggregation"], &[]);
+                    emit("--pd-disaggregation", &[], &[]);
                     for &(url, bootstrap_port) in prefills {
                         if let Some(port) = bootstrap_port {
                             let port = port.to_string();
-                            emit(
-                                "--prefill",
-                                &["--encode"],
-                                &[OsStr::new(url), port.as_ref()],
-                            );
+                            emit("--prefill", &[], &[OsStr::new(url), port.as_ref()]);
                         } else {
-                            emit("--prefill", &["--encode"], &[OsStr::new(url)]);
+                            emit("--prefill", &[], &[OsStr::new(url)]);
                         }
                     }
                     for &url in decodes {

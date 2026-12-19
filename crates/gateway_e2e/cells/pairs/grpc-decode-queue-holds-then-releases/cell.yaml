@@ -52,9 +52,5 @@ expect:
   - answers: { of: prime, status: 200, worker: { d1: 1 }, attempts: 2 }
   - metric:
       name: smg_policy_admission_requests_total
-      labels: { admission: gate, result: held }
-      is: 1
-  - metric:
-      name: smg_policy_admission_requests_total
       labels: { admission: gate, band: "0", result: held }
       is: 1

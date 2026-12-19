@@ -11,22 +11,26 @@ workers:
     role: decode
 
 script:
+  # Until each side's load limit counts both workers: see the README (#11676).
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: worker_load, role: prefill }, is: 2 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: worker_load, role: decode }, is: 2 }
   - state_load: { worker: p2, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
   - state_load: { worker: d2, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  # The engine reads the reports after the gateway shows them: 8 of 16 on each side.
   - until:
-      report_read: { worker: p2, running: 1, waiting: 8 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load, role: prefill }, is: 0.5 }
   - until:
-      report_read: { worker: d2, running: 1, waiting: 8 }
-  - until:
-      report_read: { worker: p1, running: 0 }
-  - until:
-      report_read: { worker: d1, running: 0 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load, role: decode }, is: 0.5 }
   - send: { as: burst, count: 6 }
 
 expect:
+  - answers: { of: prime, status: 200, worker: { d1: 1, d2: 1 }, attempts: 2 }
   - answers:
       of: burst
       status: 200
       worker: { d1: 6 }
       attempts: 2
-  - received: { p1: 6, p2: 0, d1: 6, d2: 0 }
+  - received: { p1: 7, p2: 1, d1: 7, d2: 1 }
