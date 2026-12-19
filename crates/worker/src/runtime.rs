@@ -279,11 +279,16 @@ const EPOCH_STEP: u64 = 1u64 << IN_FLIGHT_BITS;
 /// (1) add `EPOCH_STEP + 1` to `seq`, `fence(Release)`, and store `published_state`;
 /// (2) decrement `counts[before]` before incrementing `counts[after]` by coalesced weight;
 /// (3) decrement `seq` by `1` (`Release`).
+///
+/// Initialization holds one in-flight marker in `seq` while `pending_init` is nonzero;
+/// `finish_initial` and every deferred attachment drained on unlock decrement `pending_init`
+/// after adding their counts, and the last releases that marker in `seq`.
 #[derive(Debug)]
 pub struct PoolRoutingSummary {
     len: usize,
     counts: [AtomicUsize; 4],
     seq: AtomicU64,
+    pending_init: AtomicUsize,
 }
 
 impl PoolRoutingSummary {
@@ -291,10 +296,16 @@ impl PoolRoutingSummary {
         Arc::new(Self {
             len,
             counts: std::array::from_fn(|_| AtomicUsize::new(0)),
-            // Hold one in-flight count until `finish_initial` commits synchronous
-            // counts, so deferred attaches cannot expose a partial snapshot early.
+            // Hold one in-flight marker in `seq` until `pending_init` reaches zero.
             seq: AtomicU64::new(if len == 0 { 0 } else { EPOCH_STEP + 1 }),
+            pending_init: AtomicUsize::new(usize::from(len != 0)),
         })
+    }
+
+    fn complete_init_step(&self) {
+        if self.pending_init.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.seq.fetch_sub(1, Ordering::Release);
+        }
     }
 
     fn finish_initial(&self, initial: [usize; 4]) {
@@ -304,10 +315,12 @@ impl PoolRoutingSummary {
         for (bucket, count) in initial.into_iter().enumerate().filter(|&(_, c)| c != 0) {
             self.counts[bucket].fetch_add(count, Ordering::AcqRel);
         }
-        self.seq.fetch_sub(1, Ordering::Release);
+        self.complete_init_step();
     }
 
     /// Attach to every runtime in `runtimes` (coalescing duplicates by weight), with no size cap.
+    /// A runtime whose summaries lock is held takes its attach when the holder unlocks; until
+    /// then the summary reads as in flight ([`Self::try_snapshot`] returns `None`).
     pub fn from_runtimes(runtimes: &[Arc<WorkerRuntime>]) -> Arc<Self> {
         let summary = Self::new_empty(runtimes.len());
         let mut initial = [0usize; 4];
@@ -322,6 +335,8 @@ impl PoolRoutingSummary {
 
     /// Attach to every worker's runtime when `workers` is non-empty and every member is a
     /// [`BasicWorker`]; returns `None` for empty lists or lists containing any custom [`Worker`].
+    /// A runtime whose summaries lock is held takes its attach when the holder unlocks; until
+    /// then the summary reads as in flight ([`Self::try_snapshot`] returns `None`).
     pub fn from_workers(workers: &[Arc<dyn Worker>]) -> Option<Arc<Self>> {
         fn basic_of(worker: &Arc<dyn Worker>) -> Option<&BasicWorker> {
             let object: &dyn Any = &**worker;
@@ -378,7 +393,7 @@ impl PoolRoutingSummary {
     }
 
     /// Whether every member is [`PublishedRouting::Available`] in one coherent,
-    /// non-blocking check; returns `false` if a writer is in flight or raced.
+    /// non-blocking check; returns `false` if initialization or a writer is in flight or raced.
     #[inline]
     pub fn all_available(&self) -> bool {
         Self::all_available_in([self])
@@ -388,8 +403,8 @@ impl PoolRoutingSummary {
     ///
     /// Loads each pool's `seq` (`Acquire`, rejecting `in_flight != 0`) and counts
     /// before `fence(Acquire)`, then re-checks every pool's `seq` (`Relaxed`).
-    /// Paired with the writer's three-pass protocol, accepted snapshots come from
-    /// one common quiescent instant across all `N` pools.
+    /// Paired with the writer's three-pass protocol and the initialization in-flight
+    /// marker, accepted snapshots come from one common quiescent instant across all `N` pools.
     #[inline]
     fn read_coherent<const N: usize>(pools: [&Self; N]) -> Option<[PoolRoutingSnapshot; N]> {
         let mut seqs = [0u64; N];
@@ -415,7 +430,7 @@ impl PoolRoutingSummary {
             .then_some(snaps)
     }
 
-    /// Non-blocking snapshot of all four counts; `None` if a writer is in flight or raced.
+    /// Non-blocking snapshot of all four counts; `None` if initialization or a writer is in flight or raced.
     #[inline]
     pub fn try_snapshot(&self) -> Option<PoolRoutingSnapshot> {
         Self::read_coherent([self]).map(|[s]| s)
@@ -521,6 +536,15 @@ impl RoutingSummaries {
 struct PendingSummary {
     observer: Weak<PoolRoutingSummary>,
     next: Option<Arc<PendingSummary>>,
+}
+
+impl Drop for PendingSummary {
+    fn drop(&mut self) {
+        let mut next = self.next.take();
+        while let Some(node) = next {
+            next = Arc::into_inner(node).and_then(|mut n| n.next.take());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1426,7 +1450,7 @@ impl WorkerRuntime {
             if let Some(summary) = node.observer.upgrade() {
                 let _ = summaries.push(Arc::downgrade(&summary));
                 summary.counts[state as usize].fetch_add(1, Ordering::AcqRel);
-                summary.seq.fetch_sub(1, Ordering::Release);
+                summary.complete_init_step();
             }
             let Some(next) = node.next.as_ref().cloned() else {
                 break;
@@ -1461,7 +1485,7 @@ impl WorkerRuntime {
             drop(replaced);
             return Some(classify_published_state(code));
         }
-        summary.seq.fetch_add(EPOCH_STEP + 1, Ordering::AcqRel);
+        summary.pending_init.fetch_add(1, Ordering::Relaxed);
         let observer = Arc::downgrade(summary);
         self.pending_summaries.rcu(|head| {
             Some(Arc::new(PendingSummary {

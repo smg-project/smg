@@ -45,13 +45,15 @@ use crate::engine::view::FixedFacts;
 ///   allocated and walked past until the list is published again.
 /// - The first read per spec pays for a fill that grows with the list. [`InProcess::set_lists`]
 ///   can move it off the request path. Later reads compare spec numbers up to the match.
-/// - With `follower`, the second field maps worker object addresses to first positions.
+/// - With `follower`, the third field maps worker object addresses to first positions.
 ///   Built on first lookup only for lists over 21 workers, it uses under 40 bytes per worker.
 #[derive(Default)]
 pub struct ListCell(
     /// Boxed: a value is aligned to cache lines of its own for the word a
     /// pick writes, which would otherwise pad every list's cell.
     OnceLock<Box<Made>>,
+    /// The routing summary the host built with the list ([`Self::with_summary`]). Only the
+    /// cell a list is published with carries one; the cells of later values hold none.
     Option<Arc<PoolRoutingSummary>>,
     #[cfg(feature = "follower")] OnceLock<Box<Places>>,
 );
