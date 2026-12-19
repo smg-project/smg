@@ -1513,8 +1513,8 @@ fn a_usage_frame_is_kept_wherever_a_chunk_end_falls() {
     }
 }
 
-/// A stream whose lines end in CRLF is read alike. Where a chunk end parts the two beside the
-/// kept frame one line feed moves, and the client reads the same events: the line feed ahead of
+/// A stream whose lines end in CRLF is read alike. Where a chunk end parts CR from LF beside the
+/// kept frame, one line feed moves, and the client reads the same events: the line feed ahead of
 /// the frame goes with it, and the frame's own last one goes on with the next event.
 #[test]
 fn a_chunk_end_inside_a_line_end_beside_the_kept_frame_moves_one_line_feed() {

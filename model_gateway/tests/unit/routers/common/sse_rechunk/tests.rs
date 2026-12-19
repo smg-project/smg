@@ -251,7 +251,8 @@ fn choice_level_metadata_is_forwarded_once() {
 }
 
 /// A stream under `include_usage` writes `usage: null` on every chunk before the usage-only
-/// one: synthesized slices carry it after their choices, an opening keeps it, none invents it.
+/// one: synthesized slices carry it after their choices, an opening keeps it, and no slice
+/// invents one for a stream without it.
 #[test]
 fn the_usage_placeholder_rides_every_synthesized_slice() {
     let text = "data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"abcdefghij\"},\"finish_reason\":null}],\"usage\":null}\n\n";
@@ -841,7 +842,7 @@ fn a_closer_arriving_alone_rides_with_its_call_when_the_next_call_opens() {
 }
 
 /// An idle flush of a call's arguments keeps a tail for the closer; the tail alone is not worth
-/// a flush, and the end of the stream releases it with whatever followed.
+/// an idle flush, and the end of the stream releases the tail with whatever followed.
 #[test]
 fn an_idle_flush_keeps_a_tail_of_a_calls_arguments_for_its_closer() {
     let mut r = SseRechunker::new(policy());
@@ -917,8 +918,8 @@ fn done_passthrough_after_flush() {
     assert_eq!(r.feed(bytes(b"trailing")).as_ref(), b"trailing");
 }
 
-/// Under idle timing a flush waits for silence while something worth an event is held, and
-/// never releases a remainder under the tail, which waits for more text or the end.
+/// Under idle timing a timed flush waits for silence while something worth an event is held,
+/// and never releases a remainder under the tail, which waits for more text or the end.
 #[test]
 fn an_idle_flush_waits_on_silence_and_never_releases_a_tiny_remainder() {
     let mut r = SseRechunker::new(policy());
@@ -1250,7 +1251,8 @@ async fn argument_timeline(
 
 /// Arguments paced by time, four characters every 30 ms: what is held beyond the kept tail leaves
 /// 200 ms after the arguments first held a tail beyond it; the tail waits for no deadline, and
-/// arguments after it wait from their own start.
+/// arguments after the tail wait from their own start, so the stream keeps its cadence instead
+/// of a packet per chunk from a deadline long past.
 #[tokio::test(start_paused = true)]
 async fn stream_adapter_times_a_calls_arguments_from_the_tail_beyond_the_kept_one() {
     let every = Duration::from_millis(30);
