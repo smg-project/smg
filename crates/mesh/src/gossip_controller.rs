@@ -322,24 +322,32 @@ impl GossipController {
     }
 
     /// Alternate with join peers so a stalled restart cannot prevent joining.
-    /// A join peer in `unprobed` comes before a live member: that member may
-    /// have dialed this node first and hold nobody of the join peer's mesh.
+    /// A join peer in `unprobed` comes first, since a live member may hold nobody
+    /// of its mesh; one at a live member's address is left to that member's probe.
     fn peer_to_dial(
         &self,
         targets: &BTreeMap<String, NodeState>,
         round: u64,
         unprobed: &HashSet<usize>,
     ) -> Option<DialTarget> {
-        let live = targets
-            .iter()
-            .any(|(name, node)| self.is_live_peer(name, node));
-        let alternate = !targets.is_empty() && !self.init_peers.is_empty() && !live;
-        let index = if targets.is_empty() || (alternate && round.is_multiple_of(2)) {
+        let alternate = !targets.is_empty()
+            && !self.init_peers.is_empty()
+            && targets
+                .iter()
+                .all(|(name, node)| !self.is_live_peer(name, node));
+        let join_turn = targets.is_empty() || (alternate && round.is_multiple_of(2));
+        let undialed = self.init_peers.iter().enumerate().find(|(index, peer)| {
+            unprobed.contains(index)
+                && !targets.iter().any(|(name, held)| {
+                    self.is_live_peer(name, held) && held.address.parse() == Ok(**peer)
+                })
+        });
+        let index = if let Some((index, _)) = undialed.filter(|_| join_turn || !alternate) {
+            Some(index)
+        } else if join_turn {
             let round = if alternate { round / 2 } else { round };
             let count = u64::try_from(self.init_peers.len()).ok()?;
             Some(usize::try_from(round.checked_rem(count)?).ok()?)
-        } else if live {
-            unprobed.iter().min().copied()
         } else {
             None
         };
