@@ -172,7 +172,11 @@ The servicer relays the engine's publisher into `SubscribeKvEvents` through one 
   it did not, the subscriber gets a snapshot that marks what lies before the replay's start as
   unknown, but not the tail. A live batch the replay already brought is a duplicate only if its
   payload matches the replayed one byte for byte; any other payload under that sequence, the
-  counter back at 0 or 1 and the sequence the replay ended on included, is a restart.
+  counter back at 0 or 1 included, is a restart, except under the sequence the replay ended on:
+  there a batch without the engine's startup clear is a duplicate by its sequence alone, whatever
+  its payload, since a stale frame queued before the replayed one reads the same as a restarted
+  publisher's. A restart whose first live batch lands there goes unseen until the sequence
+  shows it.
 - **Publisher restarts** are read by rules that hold on every wire (the sequence goes backwards on
   the socket, the engine's startup clear arrives under a passed sequence, the counter is back at 0
   or 1 under a larger cursor); each ends live streams with `DATA_LOSS` and starts a new incarnation.
