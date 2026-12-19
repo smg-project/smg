@@ -76,6 +76,7 @@ use crate::{
     tracking::lease::LeaseId,
 };
 
+mod block_sizes;
 mod counts;
 mod floors;
 mod gateway_failures;

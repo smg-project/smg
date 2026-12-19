@@ -1185,6 +1185,20 @@ fn a_forgotten_block_size_is_gone_and_a_new_one_stands() {
 }
 
 #[test]
+fn the_count_of_block_size_changes_moves_only_where_a_size_is_set_or_dropped() {
+    let tables = KvTables::default();
+    let moves = || tables.block_sizes_epoch();
+    tables.set_block_size("m", 32);
+    assert_eq!(moves(), 1, "a size set");
+    tables.set_block_size("m", 16);
+    assert_eq!(moves(), 1, "the setter only raises");
+    tables.forget_block_size("other");
+    assert_eq!(moves(), 1, "a model with no size of record drops none");
+    tables.forget_block_size("m");
+    assert_eq!(moves(), 2, "a size dropped");
+}
+
+#[test]
 fn a_cached_lane_refuses_admission_as_soon_as_forget_retires_it() {
     let store = Kept::new();
     let row = publishing(&store, "w", 0);

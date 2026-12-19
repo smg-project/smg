@@ -253,6 +253,35 @@ fn a_frame_tells_turns_and_an_older_peer_reads_its_term_alone() {
     assert!(matches!(read.frame, Some(Frame::Turns(turns)) if turns.tickets.is_empty()));
 }
 
+/// An empty list still selects the `Hashing` case: it tells that no model has a size of record.
+#[test]
+fn a_frame_tells_block_sizes_again_and_an_older_peer_reads_its_term_alone() {
+    let told = proto::ControllerFrame {
+        seq: 9,
+        term: 4,
+        frame: Some(Frame::Hashing(proto::HashingPush {
+            models: vec![proto::ModelHashing {
+                model: "model-a".to_owned(),
+                block_size: 256,
+                kind: proto::HashKind::Token.into(),
+                seed_rule: String::new(),
+            }],
+        })),
+        ..Default::default()
+    };
+    let bytes = crossed(&told);
+    assert_eq!(
+        OlderFrame::decode(bytes.as_slice()),
+        Ok(OlderFrame { seq: 9, term: 4 })
+    );
+    let empty = proto::ControllerFrame {
+        frame: Some(Frame::Hashing(proto::HashingPush::default())),
+        ..told
+    };
+    let read = proto::ControllerFrame::decode(crossed(&empty).as_slice()).expect("read");
+    assert!(matches!(read.frame, Some(Frame::Hashing(push)) if push.models.is_empty()));
+}
+
 /// Envelope field 8 distinguishes zero gateways from an omitted count even without a member.
 #[test]
 fn a_frame_states_a_count_of_gateways_and_an_older_peer_reads_past_it() {

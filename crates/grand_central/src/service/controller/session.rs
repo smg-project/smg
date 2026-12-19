@@ -42,6 +42,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use prost::{encoding::message, Message as _};
 use tokio::{sync::mpsc, time};
 use tonic::{codegen::tokio_stream::Stream, Code, Status, Streaming};
 use tracing::{debug, info, warn};
@@ -262,6 +263,49 @@ async fn push(shared: &Shared, term: u64, pushed: u64, answers: &mut Answers) ->
         }
         _ => pushed,
     }
+}
+
+/// The bytes a session frame's member holds at most: the transport's limit of 4 MiB a message,
+/// less the frame's own number, term, count and member key.
+const MEMBER_MAX: usize = 4 * 1024 * 1024 - 64;
+
+/// Each model's block size of record, by model, for the `Welcome` or `HashingPush` of `subject`,
+/// behind the tables' count of size changes: read first, so a size that moves later moves it. The
+/// list is cut where the member, `used` bytes beside it, would pass [`MEMBER_MAX`].
+fn model_hashing(
+    shared: &Shared,
+    subject: &str,
+    mut used: usize,
+) -> (u32, Vec<proto::ModelHashing>) {
+    let Some(tables) = shared.objects.kv_tables() else {
+        return (0, Vec::new());
+    };
+    let moves = tables.block_sizes_epoch();
+    let mut sizes = tables.block_sizes();
+    sizes.sort_unstable();
+    let total = sizes.len();
+    let mut models = Vec::with_capacity(total);
+    for (model, block_size) in sizes {
+        let entry = proto::ModelHashing {
+            model,
+            block_size,
+            kind: proto::HashKind::Token.into(),
+            seed_rule: String::new(),
+        };
+        // An entry's key is one byte in a `Welcome` and in a `HashingPush`.
+        used = used.saturating_add(message::encoded_len(1, &entry));
+        if used > MEMBER_MAX {
+            warn!(
+                gateway = %subject,
+                told = models.len(),
+                left_out = total - models.len(),
+                "the block sizes of record pass a Session frame's 4 MiB: the gateway is told no size for the models left out"
+            );
+            break;
+        }
+        models.push(entry);
+    }
+    (moves, models)
 }
 
 /// The `SpecAck` arm: keeps the answer with the seat ([`SessionPlace::answered`]), its reason cut
@@ -527,13 +571,15 @@ async fn session(
     // ahead of the Welcome, which states the count first: a pass between
     // the two is told by the wake.
     let mut counts = shared.gateways.counts();
+    // So are the passes that find a block size of record moved: the Welcome states the sizes.
+    let mut resized = shared.gateways.resized();
     // Only a session whose `Hello` says it reads counts waits on the passes, pushed a spec or
     // not: a client that reads no frame would keep each one in its stream's window.
     let mut counting = hello.reads_counts;
     let (generation, _mismatch) = shared.compare_gateway(&hello);
     // The hello stands for the whole session; its digest is not read again.
     hello.settings_digest = Vec::new();
-    let welcome = proto::Welcome {
+    let mut welcome = proto::Welcome {
         protocol,
         generation,
         controller_id: shared.controller_id.clone(),
@@ -556,6 +602,9 @@ async fn session(
         pins_restored,
         vetoes_restored: u32::try_from(vetoes_restored).unwrap_or(u32::MAX),
     };
+    let (mut sizes_told, hashing) =
+        model_hashing(shared, &principal.subject, welcome.encoded_len());
+    welcome.hashing = hashing;
     if let Err(why) = seat.send_welcome(term, |gateways| answers.welcome(term, gateways, welcome)) {
         hand.back();
         return Some(refused_hello(shared, answers, why).await);
@@ -631,6 +680,19 @@ async fn session(
                         break Some(status);
                     }
                     answers.alone(term, gateways).await;
+                }
+            }
+            moved = resized.changed(), if counting => {
+                if moved.is_err() {
+                    counting = false;
+                } else if *resized.borrow() != sizes_told {
+                    if let Some(status) = fenced(shared, term, Instant::now(), answers).await {
+                        break Some(status);
+                    }
+                    let (moves, models) = model_hashing(shared, &principal.subject, 0);
+                    sizes_told = moves;
+                    let push = controller_frame::Frame::Hashing(proto::HashingPush { models });
+                    answers.frame(term, push).await;
                 }
             }
             () = told(turns.as_deref()), if turns.is_some() => {
