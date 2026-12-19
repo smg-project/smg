@@ -296,9 +296,8 @@ impl Ring {
 #[cfg(feature = "controller")]
 type LimitReader = Box<dyn Fn(u64) -> bool + Send + Sync>;
 
-/// The last replicated writes of one store ([`Event`]s), each at its position and under its term,
-/// in one ring and one order of positions. A reader keeps its place for as long as the ring holds
-/// what follows it.
+/// The last replicated writes of one store ([`Event`]s), each at its position and under its term.
+/// A reader keeps its place for as long as the ring holds what follows it.
 ///
 /// A slot is at most 120 bytes. A membership event's rows stand apart (a replacement has two), 376
 /// bytes a row and its strings: about 0.57 KB an event at a short URL, one model and no label,
