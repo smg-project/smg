@@ -154,19 +154,8 @@ async fn loads_only_fallback_routes_non_carrier_rank_load_across_shared_roster()
         loads: Box::new(Script::StreamOpen(vec![Ok(load_only_batch(1, 23))])),
     };
     let engine = Arc::new(ScriptedEngine::new(script));
-    let connector: Arc<dyn EngineConnector> = Arc::clone(&engine) as Arc<dyn EngineConnector>;
     let workers: Vec<Arc<dyn Worker>> = (0..2)
-        .map(|rank| {
-            Arc::new(
-                BasicWorkerBuilder::new("grpc://dp-fallback:9000")
-                    .worker_type(WorkerType::Regular)
-                    .connection_mode(ConnectionMode::Grpc)
-                    .health_config(no_health_check())
-                    .dp_config(rank, 2)
-                    .engine_connector(Arc::clone(&connector))
-                    .build(),
-            ) as Arc<dyn Worker>
-        })
+        .map(|rank| engine.rank_worker("grpc://dp-fallback:9000", rank, 2))
         .collect();
     assert_ne!(workers[0].url(), workers[1].url());
     let roster = Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&workers)));
