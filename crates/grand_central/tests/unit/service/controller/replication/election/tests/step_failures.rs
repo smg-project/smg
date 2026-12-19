@@ -26,6 +26,8 @@ struct Scripted {
     script: VecDeque<Answer>,
     late: Duration,
     stop: mpsc::Sender<Word>,
+    /// Of each write that failed: whether its record is a release, and the record's term.
+    unwritten: Arc<Mutex<Vec<(bool, u64)>>>,
 }
 
 impl LeaseBackend for Scripted {
@@ -48,10 +50,14 @@ impl LeaseBackend for Scripted {
                 thread::sleep(self.late);
                 self.lease.write(expected, record)
             }
-            Answer::Fails => Err(ElectError::Io {
-                place: self.place(),
-                source: std::io::Error::other("the store is away"),
-            }),
+            Answer::Fails => {
+                let unwritten = (record.is_released(), record.term);
+                self.unwritten.lock().push(unwritten);
+                Err(ElectError::Io {
+                    place: self.place(),
+                    source: std::io::Error::other("the store is away"),
+                })
+            }
         }
     }
 
@@ -62,11 +68,16 @@ impl LeaseBackend for Scripted {
 
 /// What one run of the loop counts over a lease that follows `script`.
 fn counted(script: &[Answer]) -> Arc<StepFailures> {
-    counted_behind(MemoryLease::new(), script, Vec::new())
+    counted_behind(MemoryLease::new(), script, Vec::new()).0
 }
 
 /// [`counted`] over a `lease` that holds a record, with `ahead` queued before the first step.
-fn counted_behind(lease: MemoryLease, script: &[Answer], ahead: Vec<Word>) -> Arc<StepFailures> {
+/// The second value is what the [`Scripted`] lease kept of each write that failed.
+fn counted_behind(
+    lease: MemoryLease,
+    script: &[Answer],
+    ahead: Vec<Word>,
+) -> (Arc<StepFailures>, Vec<(bool, u64)>) {
     let settings = ElectionSettings {
         duration: Duration::from_millis(90),
         renew_period: Duration::from_millis(10),
@@ -76,11 +87,13 @@ fn counted_behind(lease: MemoryLease, script: &[Answer], ahead: Vec<Word>) -> Ar
     for word in ahead {
         stop.send(word).expect("the loop's channel");
     }
+    let unwritten = Arc::default();
     let lease = Scripted {
         lease,
         script: script.iter().copied().collect(),
         late: settings.renew_deadline * 2,
         stop,
+        unwritten: Arc::clone(&unwritten),
     };
     let mut elector = Elector::new(Box::new(lease), "a@127.0.0.1:1", settings)
         .expect("the settings are in order");
@@ -88,7 +101,8 @@ fn counted_behind(lease: MemoryLease, script: &[Answer], ahead: Vec<Word>) -> Ar
     let failed = Arc::new(StepFailures::default());
     let store = Arc::new(MemoryStore::new());
     run_loop(&mut elector, &store, &standing, &words, &failed);
-    failed
+    let unwritten = unwritten.lock().clone();
+    (failed, unwritten)
 }
 
 #[test]
@@ -108,12 +122,14 @@ fn a_release_that_fails_on_a_word_counts_as_the_holders() {
     use Answer::{Fails, Lands};
 
     let told = vec![Word::StepDown(None)];
-    let failed = counted_behind(MemoryLease::new(), &[Lands, Fails, Lands], told);
+    let (failed, unwritten) = counted_behind(MemoryLease::new(), &[Lands, Fails, Lands], told);
+    assert_eq!(unwritten, [(true, 1)], "the release of term 1 fails");
     assert_eq!(failed.read(), [1, 0, 0]);
 }
 
-/// The lease stands released under a term below the one said. The replica waits the release's
-/// duration out, so its one write is the term's.
+/// The lease stands released for a minute under a term below the one said, so this replica
+/// takes nothing: its one write raises the release's term. A stop waits behind the word, so a
+/// run that writes no term ends there too.
 #[test]
 fn a_term_a_word_says_that_fails_to_be_written_counts_as_a_take() {
     let mut lease = MemoryLease::new();
@@ -126,8 +142,9 @@ fn a_term_a_word_says_that_fails_to_be_written_counts_as_a_take() {
         lease.write(None, &released).expect("a write"),
         ConditionalWriteOutcome::Done
     );
-    let told = vec![Word::StepDown(Some(9))];
-    let failed = counted_behind(lease, &[Answer::Fails], told);
+    let told = vec![Word::StepDown(Some(9)), Word::Stop];
+    let (failed, unwritten) = counted_behind(lease, &[Answer::Fails], told);
+    assert_eq!(unwritten, [(true, 9)], "the release raised to term 9 fails");
     assert_eq!(failed.read(), [0, 0, 1]);
 }
 

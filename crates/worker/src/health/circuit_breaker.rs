@@ -759,6 +759,8 @@ mod tests {
 
         thread::sleep(Duration::from_millis(150));
 
+        assert_eq!(cb.open_window_left(), None, "the window has run out");
+        assert_eq!(cb.peek_state(), CircuitState::Open, "still open as stored");
         assert_eq!(cb.state(), CircuitState::HalfOpen);
         assert!(cb.can_execute());
     }
