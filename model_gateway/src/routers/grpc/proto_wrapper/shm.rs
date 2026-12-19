@@ -184,8 +184,9 @@ fn write_new_shm_file(
     Ok(path)
 }
 
-// Use one segment per tensor at offset zero. Sharing a segment would require consumer
-// support for offsets and a reference count to unlink it once after the last tensor.
+// TODO: pack a request's tensors into one segment at running offsets (`ShmHandle.offset` is
+// always 0 here). Needs consumer offset support and a per-segment refcount to unlink once.
+// Fewer files only, not a measured win: tmpfs makes per-file syscalls negligible.
 pub fn write_tokenspeed_shm_with(
     nbytes: usize,
     write_fn: impl FnOnce(&mut [u8]) -> std::io::Result<()>,
@@ -422,7 +423,8 @@ fn collect_vllm_tensor_shm_handles(
     }
 }
 
-/// TokenSpeed handle cleanup requires this prefix to avoid unlinking unrelated `/dev/shm` files.
+/// vLLM and TokenSpeed payloads both carry this prefix. Cleanup refuses any other name so it
+/// cannot unlink unrelated `/dev/shm` files.
 const TOKENSPEED_SHM_NAME_PREFIX: &str = "smg-tokenspeed-";
 const EPD_SHM_NAME_PREFIX: &str = "smg-epd-";
 static EPD_SHM_COUNTER: AtomicU64 = AtomicU64::new(0);
