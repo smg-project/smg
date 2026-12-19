@@ -38,16 +38,12 @@ use crate::{
 };
 
 /// Have the installed retirable store keep `smg_worker_selection_total` instead of the
-/// Prometheus exporter. Call right after [`start_prometheus`] when the scrape appends
-/// [`render_selection_series`]; callers rendering the exporter handle alone leave it unset.
+/// Prometheus exporter. Call right after [`start_prometheus`] when
+/// [`start_metrics_server`](super::metrics_server::start_metrics_server) serves the scrape,
+/// which appends the store's series; callers rendering the exporter handle alone leave it unset.
 #[must_use]
 pub fn keep_selection_series() -> bool {
     selection_series::keep_selections()
-}
-
-/// Append `smg_worker_selection_total` series from the installed retirable store.
-pub fn render_selection_series(out: &mut String) {
-    selection_series::render_into(out);
 }
 
 /// Per-thread handles for the gateway's per-request metrics. The worker
