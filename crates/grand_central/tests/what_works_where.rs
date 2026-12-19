@@ -215,8 +215,7 @@ fn first_word(cell: &str) -> &str {
         .unwrap_or_default()
 }
 
-/// Whether a cell says, after its first word, that some case is not yet
-/// proved or refused.
+/// Whether a cell says, after its first word, "not yet proved" or the word "No".
 fn holds_a_condition(cell: &str) -> bool {
     let rest = cell.strip_prefix(first_word(cell)).unwrap_or(cell);
     rest.to_lowercase().contains("not yet proved")
