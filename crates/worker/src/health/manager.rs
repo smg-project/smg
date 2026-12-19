@@ -54,6 +54,7 @@ use crate::{
     labels::DISCOVERY_PROVIDER_LABEL,
     load::{
         metrics_aggregator::{self, MetricPack},
+        monitor::engine_of,
         state::LoadSnapshot,
     },
     metrics::writers::Metrics,
@@ -2145,17 +2146,40 @@ impl WorkerManager {
             zmq_skipped
         );
 
-        let (ok_pairs, failed_pairs) = Self::admin_fan_out(
-            workers,
-            |w| (w.redacted_url().to_string(), w.url().to_string()),
+        // The rank workers of a ZMQ engine share its connection, and a flush on it reaches
+        // every rank: the first of them flushes, and its outcome is every rank's.
+        let engine = |worker: &dyn Worker| {
+            let (ranked, address) = match worker.connection_mode() {
+                ConnectionMode::Zmq => engine_of(worker),
+                ConnectionMode::Http | ConnectionMode::Grpc => (false, worker.url()),
+            };
+            (ranked, address.to_string())
+        };
+        let mut names: HashMap<(bool, String), Vec<(String, String)>> = HashMap::new();
+        let mut callers = Vec::with_capacity(workers.len());
+        for worker in workers {
+            let of_engine = names.entry(engine(worker.as_ref())).or_default();
+            of_engine.push((worker.redacted_url().to_string(), worker.url().to_string()));
+            if of_engine.len() == 1 {
+                callers.push(worker);
+            }
+        }
+
+        let (ok_names, failed_names) = Self::admin_fan_out(
+            callers,
+            |w| names.get(&engine(w)).cloned().unwrap_or_default(),
             |w| async move { w.flush_cache().await },
         )
         .await;
         let (successful, successful_keys): (Vec<String>, Vec<String>) =
-            ok_pairs.into_iter().unzip();
-        let failed: Vec<(String, String)> = failed_pairs
+            ok_names.into_iter().flatten().unzip();
+        let failed: Vec<(String, String)> = failed_names
             .into_iter()
-            .map(|((redacted, _raw), err)| (redacted, err))
+            .flat_map(|(ranks, err)| {
+                ranks
+                    .into_iter()
+                    .map(move |(redacted, _raw)| (redacted, err.clone()))
+            })
             .collect();
 
         let mut message = if failed.is_empty() {
