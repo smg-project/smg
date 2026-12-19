@@ -27,8 +27,8 @@ impl PrefixStageId {
 /// the two numbers wait in a slot of the thread. That rests on a decision that runs on one thread
 /// from its priced pass to its end, which holds while the engine's decision never waits.
 ///
-/// The slot and this type are private to the module (its tests alone name them): a stage reaches
-/// the slot by [`keep_prefix_pass`], [`withdraw_prefix_pass`] and [`take_prefix_pass`]. A pass
+/// The slot and this type are private to this file and its tests: a stage reaches the slot by
+/// [`keep_prefix_pass`], [`withdraw_prefix_pass`] and [`take_prefix_pass`]. A pass
 /// keeps its numbers only where it prices the held prefix, and one that orders nothing under the
 /// fleet's KV gate withdraws them, so the slot holds the stage's last pass.
 ///

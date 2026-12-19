@@ -156,7 +156,7 @@ impl Rings {
         self.stand(band, place, id, tenant);
     }
 
-    /// Files ticket `id` in the line at `place` of `band`; a vacant place opens a line for `tenant`.
+    /// Files ticket `id` in the line at `place` of `band`; a vacant place opens one for `tenant`.
     fn stand(&mut self, band: i32, place: u64, id: u64, tenant: u64) {
         match self.lines.entry((band, place)) {
             btree_map::Entry::Occupied(line) => line.into_mut().file(id),

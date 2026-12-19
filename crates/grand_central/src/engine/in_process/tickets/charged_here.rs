@@ -194,7 +194,7 @@ impl ChargedHere {
             .then_some((paid.under, paid.filed_under))
     }
 
-    /// The held blocks the dropped ticket `id` kept, as `Tickets::held_blocks` reads them.
+    /// The held blocks the dropped ticket `id` kept, as `Tickets::held_blocks` reads one on file.
     pub(super) fn held_blocks(&self, id: u64, gateway: GatewayId, model: &str) -> Option<u16> {
         let paid = self.0.get(&id)?;
         (paid.gateway == gateway && *paid.model == *model).then_some(paid.held_blocks)
