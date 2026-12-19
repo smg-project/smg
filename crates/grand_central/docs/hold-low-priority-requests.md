@@ -684,7 +684,8 @@ Gateways outside the selector that share the workers are not counted: there, wri
 
 Any other gateway with no controller takes the whole.
 Set its `share` to one over the number of gateways, or together they can take a worker to that many times its ceiling.
-The scheduler's cap then bounds each gateway, not all of them together.
+
+With no controller, the scheduler's cap bounds each gateway, not all of them together: `share` parts each worker's ceiling, never the cap.
 
 With `share` under 1 a gateway keeps to its part of each worker.
 It counts its own requests on a worker divided by the share, beside the work of others that the worker's report states.
