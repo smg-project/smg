@@ -21,7 +21,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, OnceLock,
     },
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 
@@ -312,6 +312,14 @@ impl StaleCloseHandle {
         self.closed.load(Ordering::Acquire)
     }
 
+    fn closed_or_park(&self, waker: &Waker) -> bool {
+        if self.is_closed() {
+            return true;
+        }
+        self.read_waker.register(waker);
+        self.is_closed()
+    }
+
     fn is_deadline_armed(&self) -> bool {
         self.deadline_armed.load(Ordering::Acquire)
     }
@@ -408,11 +416,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for CloseOnStaleStream<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.close.is_closed() {
-            return Poll::Ready(Ok(()));
-        }
-        self.close.read_waker.register(cx.waker());
-        if self.close.is_closed() {
+        if self.close.closed_or_park(cx.waker()) {
             return Poll::Ready(Ok(()));
         }
         if self.close.is_deadline_armed() {

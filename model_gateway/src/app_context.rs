@@ -3090,9 +3090,9 @@ mod tests {
         use crate::config::{CacheIndexKind, PolicyConfig};
 
         const LINE: &str = "cache_index = hash";
-        const SAID: &str = "cache_boundaries [8192, 32768] lie past the 4096 tokens a request is hashed to at the document's block size of 16 tokens, so cache_aware remembers no prefill-decode pair at them";
+        const SAID: &str = "cache_boundaries [65552, 131072] lie past the 65536 tokens a request is hashed to at the document's block size of 16 tokens, so cache_aware remembers no prefill-decode pair at them";
         let of_kind = |kind: CacheIndexKind| {
-            let boundaries = vec![512, 8192, 32768];
+            let boundaries = vec![512, 65_552, 131_072];
             let mut config = RouterConfig {
                 policy: PolicyConfig::cache_aware(0.5, 32, 1.1, 60, 1_000),
                 cache_boundaries: boundaries.clone(),

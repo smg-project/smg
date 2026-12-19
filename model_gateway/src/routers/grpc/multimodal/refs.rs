@@ -311,7 +311,7 @@ fn fleet_runs_gateway_pipeline(
     registry: &WorkerRegistry,
     model_id: &str,
 ) -> bool {
-    let workers = registry.get_by_model(model_id);
+    let workers = registry.get_canonical_by_model(model_id);
     let mut capable = ref_target_workers(components, &workers)
         .filter(|worker| worker_accepts_media_refs(worker.as_ref()))
         .peekable();
@@ -344,7 +344,7 @@ fn fleet_applies_media_hints(
     needs_hints: bool,
     needs_detail: bool,
 ) -> bool {
-    let workers = registry.get_by_model(model_id);
+    let workers = registry.get_canonical_by_model(model_id);
     let mut admitted = false;
     for worker in ref_target_workers(components, &workers) {
         if !worker_accepts_media_refs(worker.as_ref()) {
@@ -385,7 +385,7 @@ fn fleet_has_any_detail_worker(
     model_id: &str,
     pin: PipelinePin,
 ) -> bool {
-    let workers = registry.get_by_model(model_id);
+    let workers = registry.get_canonical_by_model(model_id);
     let capable = |w: &dyn Worker| {
         worker_accepts_media_refs(w)
             && pipeline_admits(pin, w)
@@ -406,7 +406,7 @@ fn fleet_has_any_detail_worker(
             if capable_encoders.is_empty() {
                 return false;
             }
-            let snapshot = registry.get_routing_snapshot(model_id);
+            let snapshot = registry.get_canonical_routing_snapshot(model_id);
             let pairs = snapshot.pd_pairs(PdWire::Grpc, components.pd_pairing_mode());
             pairs
                 .prefill
@@ -424,7 +424,7 @@ fn fleet_has_any_detail_worker(
                 })
         }
         WorkerType::Prefill | WorkerType::Decode => {
-            let snapshot = registry.get_routing_snapshot(model_id);
+            let snapshot = registry.get_canonical_routing_snapshot(model_id);
             let pairs = snapshot.pd_pairs(PdWire::Grpc, components.pd_pairing_mode());
             pairs
                 .prefill
@@ -598,7 +598,7 @@ fn ensure_fleet_processes_media_refs(
     registry: &WorkerRegistry,
     model_id: &str,
 ) -> Result<(), MmRefsError> {
-    let workers = registry.get_by_model(model_id);
+    let workers = registry.get_canonical_by_model(model_id);
     if workers.is_empty()
         || pool_has_encode_worker(workers.iter())
         || pool_processes_media_refs(workers.iter())
@@ -715,7 +715,7 @@ pub(crate) fn resolve_mm_processing_for(
                 let needs_detail = detail_relevant && plan_has_detail(plan);
                 // Every registered worker, healthy or not: a health flap must
                 // not flip a model between modes request to request.
-                let workers = registry.get_by_model(model_id);
+                let workers = registry.get_canonical_by_model(model_id);
                 // An encode pool whose encoders take references under a push handoff processes
                 // them itself; its prefill/decode workers consume the identity.
                 let epd = pool_has_encode_worker(workers.iter());
