@@ -79,35 +79,83 @@ fn prompt_logprobs_require_one_complete_aligned_and_finite_reply() {
     let convert = |replies: &[_]| convert_generate_input_token_ids_logprobs(replies, &spec);
     let good = complete(valid.clone());
     assert!(convert(std::slice::from_ref(&good)).is_ok());
-    assert!(convert(&[good.clone(), good]).is_err());
-    let invalid = |change: fn(&mut vllm::GenerateComplete)| {
+    assert_eq!(
+        convert(&[good.clone(), good]).unwrap_err(),
+        "expected one completion"
+    );
+    let invalid = |change: fn(&mut _), reason: &str| {
         let mut reply = valid.clone();
         change(&mut reply);
-        assert!(convert(&[complete(reply)]).is_err());
+        assert_eq!(convert(&[complete(reply)]).unwrap_err(), reason);
     };
-    invalid(|reply| reply.index = 1);
-    invalid(|reply| reply.finish_reason = "abort".into());
-    invalid(|reply| reply.prompt_tokens = 2);
-    invalid(|reply| reply.cached_tokens = 4);
-    invalid(|reply| reply.output_ids.push(1));
-    invalid(|reply| reply.completion_tokens = 1);
-    invalid(|reply| reply.input_logprobs = None);
-    let invalid_prompt = |change: fn(&mut vllm::InputLogProbs)| {
+    invalid(
+        |reply| reply.index = 1,
+        "unexpected completion index or finish reason",
+    );
+    invalid(
+        |reply| reply.finish_reason = "abort".into(),
+        "unexpected completion index or finish reason",
+    );
+    invalid(
+        |reply| reply.prompt_tokens = 2,
+        "prompt token count mismatch",
+    );
+    invalid(
+        |reply| reply.cached_tokens = 4,
+        "cached token count exceeds prompt length",
+    );
+    invalid(|reply| reply.output_ids.push(1), "unexpected output tokens");
+    invalid(
+        |reply| reply.completion_tokens = 1,
+        "unexpected output tokens",
+    );
+    invalid(
+        |reply| reply.input_logprobs = None,
+        "missing or incompatible prompt logprobs",
+    );
+    let invalid_prompt = |change: fn(&mut _), reason: &str| {
         let mut reply = valid.clone();
         change(reply.input_logprobs.as_mut().unwrap());
-        assert!(convert(&[complete(reply)]).is_err());
+        assert_eq!(convert(&[complete(reply)]).unwrap_err(), reason);
     };
-    invalid_prompt(|p| p.token_ids.push(13));
-    invalid_prompt(|p| p.token_ids[1] = 2);
-    invalid_prompt(|p| p.token_logprobs.push(Default::default()));
-    invalid_prompt(|p| p.token_ids_logprobs.push(Default::default()));
-    invalid_prompt(|p| p.token_logprobs[0].value = Some(0.0));
-    invalid_prompt(|p| p.token_ids_logprobs[0].values.push(1.0));
-    invalid_prompt(|p| p.token_logprobs[2].value = None);
-    invalid_prompt(|p| p.token_logprobs[2].value = Some(f32::NAN));
-    invalid_prompt(|p| p.token_ids_logprobs[2].values.push(-1.0));
-    invalid_prompt(|p| p.token_ids_logprobs[1].values[1] = f32::NEG_INFINITY);
-    invalid_prompt(|p| p.token_ids_logprobs[1].values[2] = 0.0);
+    invalid_prompt(|p| p.token_ids.push(13), "prompt token ids mismatch");
+    invalid_prompt(|p| p.token_ids[1] = 2, "prompt token ids mismatch");
+    invalid_prompt(
+        |p| p.token_logprobs.push(Default::default()),
+        "prompt logprob count mismatch",
+    );
+    invalid_prompt(
+        |p| p.token_ids_logprobs.push(Default::default()),
+        "prompt row count mismatch",
+    );
+    invalid_prompt(
+        |p| p.token_logprobs[0].value = Some(0.0),
+        "unexpected score at the first position",
+    );
+    invalid_prompt(
+        |p| p.token_ids_logprobs[0].values.push(1.0),
+        "unexpected score at the first position",
+    );
+    invalid_prompt(
+        |p| p.token_logprobs[2].value = None,
+        "missing prompt logprob",
+    );
+    invalid_prompt(
+        |p| p.token_logprobs[2].value = Some(f32::NAN),
+        "non-finite prompt logprob",
+    );
+    invalid_prompt(
+        |p| p.token_ids_logprobs[2].values.push(-1.0),
+        "prompt row width mismatch",
+    );
+    invalid_prompt(
+        |p| p.token_ids_logprobs[1].values[1] = f32::NEG_INFINITY,
+        "non-finite selected logprob",
+    );
+    invalid_prompt(
+        |p| p.token_ids_logprobs[1].values[2] = 0.0,
+        "selected logprob differs from prompt logprob",
+    );
 }
 
 #[test]
