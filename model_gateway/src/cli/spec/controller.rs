@@ -12,7 +12,8 @@ use smg_grand_central::{
     service::{
         proto::{
             grand_central_client::GrandCentralClient, ApplyMode, ApplyRequest, ApplyResult,
-            GetPolicySpecRequest, RollbackRequest,
+            DeregisterWorkerRequest, GetPolicySpecRequest, PatchWorkerRequest,
+            RegisterWorkerRequest, RollbackRequest, Snapshot, SnapshotRequest, WorkerEvent,
         },
         protocol::PRINCIPAL_ENTRY,
     },
@@ -26,7 +27,7 @@ use url::Url;
 
 use crate::server::install_crypto_provider;
 
-pub(super) struct Client {
+pub(in crate::cli) struct Client {
     rpc: GrandCentralClient<Channel>,
     principal: AsciiMetadataValue,
 }
@@ -64,6 +65,38 @@ impl Client {
             .metadata_mut()
             .insert(PRINCIPAL_ENTRY, self.principal.clone());
         request
+    }
+
+    pub(in crate::cli) async fn register_worker(
+        &mut self,
+        request: RegisterWorkerRequest,
+    ) -> Result<WorkerEvent> {
+        let call = self.request(request);
+        Ok(self.rpc.register_worker(call).await?.into_inner())
+    }
+
+    pub(in crate::cli) async fn patch_worker(
+        &mut self,
+        request: PatchWorkerRequest,
+    ) -> Result<WorkerEvent> {
+        let call = self.request(request);
+        Ok(self.rpc.patch_worker(call).await?.into_inner())
+    }
+
+    pub(in crate::cli) async fn deregister_worker(
+        &mut self,
+        request: DeregisterWorkerRequest,
+    ) -> Result<WorkerEvent> {
+        let call = self.request(request);
+        Ok(self.rpc.deregister_worker(call).await?.into_inner())
+    }
+
+    pub(in crate::cli) async fn get_snapshot(
+        &mut self,
+        request: SnapshotRequest,
+    ) -> Result<Snapshot> {
+        let call = self.request(request);
+        Ok(self.rpc.get_snapshot(call).await?.into_inner())
     }
 
     pub(super) async fn get(&mut self) -> Result<()> {
@@ -129,7 +162,7 @@ impl Client {
     }
 }
 
-fn one_line(text: &str) -> String {
+pub(in crate::cli) fn one_line(text: &str) -> String {
     let mut line = String::with_capacity(text.len());
     for ch in text.chars() {
         if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
