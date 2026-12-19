@@ -10,16 +10,16 @@ are told apart by the lexer of ci_comments_only.py.
 A block is a run of comment lines of one kind (`//!` or `/*!`, `///` or `/**`, `//` or `/*`);
 blank lines inside it do not end it. A block is reported when it is over its cap and longer than
 what it takes of the old blocks of its kind that git's diff of the file maps its unchanged lines
-to. Of the new blocks that keep lines of an old block, the one holding most of its lines by their
-words continues it and takes its whole length, as git may pair the repeated lines of a copy with
-the copy (then the one that keeps the most, then the first); any other takes only the lines it
-keeps, and of several old blocks the longest take counts. Only a line that counts towards a length
-on both sides links two blocks. A line whose whitespace alone changed is kept. So a block the
-change leaves alone, shortens or splits is never reported, and one that was over its cap before is
-reported only when it grows, with both lengths; of a block and a whole copy of it, one is new. A
-block that keeps no counted line of an old block of its kind (new, moved or rewritten whole) is
-compared with 0, so it is held to its cap: over it, it is shortened or the pull request takes the
-`comments-ok` label.
+to. Of the new blocks that keep lines of an old block, the one holding most of its lines continues
+it and takes its whole length, as git may pair the repeated lines of a copy with the copy (then the
+one that keeps the most, then the first); any other takes only the lines it keeps, and of several
+old blocks the longest take counts. Only a line that counts towards a length on both sides links
+two blocks. Lines are compared as git's diff compares them, whitespace ignored, so a line whose
+whitespace alone changed is kept and held. So a block the change leaves alone, shortens or splits
+is never reported, and one that was over its cap before is reported only when it grows, with both
+lengths; of a block and a whole copy of it, one is new. A block that keeps no counted line of an
+old block of its kind (new, moved or rewritten whole) is compared with 0, so it is held to its cap:
+over it, it is shortened or the pull request takes the `comments-ok` label.
 
 The lines of a fenced code block inside a doc comment are tests and count for neither rule. A
 `// SAFETY:` comment, to the end of its block, and the `# Safety`, `# Errors` and `# Panics`
@@ -62,6 +62,7 @@ GENERATED_LINES = 5
 FENCE = re.compile(r"(`{3,}|~{3,})(.*)")
 MOST_FILES = 10
 MOST_ANNOTATIONS = 10
+WHITESPACE = b" \t\r"  # what git's diff ignores in a line under --ignore-all-space
 
 ROOT = Path(__file__).resolve().parents[1]
 NO_BLOB = re.compile(r"^0+$")
@@ -75,7 +76,7 @@ class Lines:
     kind: list[str]  # "code", "comment", "blank", or "doctest" (a fenced doc line)
     style: list[str | None]  # the kind of comment, a key of BLOCK_CAPS
     counted: list[bool]  # counts towards its block's length
-    words: list[str]  # a comment line's words without its markers
+    content: list[bytes]  # the line without whitespace, as git's diff compares lines
 
 
 @dataclass
@@ -105,7 +106,7 @@ class Span:
     style: str
     first: int  # its first line, by index from 0
     counted: tuple[int, ...]  # by index from 0, the lines that count towards its length
-    words: tuple[str, ...]  # those lines' words
+    content: tuple[bytes, ...]  # those lines' content, as Lines.content
 
 
 @dataclass(frozen=True)
@@ -251,7 +252,8 @@ def classify(data: bytes) -> Lines:
                     exempt = said.rstrip(" #") in EXEMPT_DOC_SECTIONS
                 kinds.append("comment")
         counted.append(kinds[-1] == "comment" and not exempt)
-    return Lines(kinds, style, counted, words)
+    lines = data.split(b"\n")[:count]
+    return Lines(kinds, style, counted, [line.translate(None, WHITESPACE) for line in lines])
 
 
 def closes(fence: str, said: str) -> bool:
@@ -375,7 +377,7 @@ def blocks(lines: Lines) -> list[Span]:
             if lines.counted[at]:
                 found[-1][2].append(at)
     return [
-        Span(style, first, tuple(counted), tuple(lines.words[at] for at in counted))
+        Span(style, first, tuple(counted), tuple(lines.content[at] for at in counted))
         for style, first, counted in found
     ]
 
@@ -415,8 +417,8 @@ class Side:
     def grown_blocks(self) -> list[Block]:
         """The new blocks over their cap that are longer than what they take of the old blocks of
         their kind. Of the new blocks that keep counted lines of an old block, the one holding most
-        of its lines by their words continues it and takes its whole length (then the one that
-        keeps the most, then the first); any other takes only the lines it keeps."""
+        of its lines continues it and takes its whole length (then the one that keeps the most,
+        then the first); any other takes only the lines it keeps."""
         olds, news = blocks(self.old), blocks(self.new)
         owner = {at: i for i, b in enumerate(olds) for at in b.counted}
         keeps = [
@@ -427,17 +429,18 @@ class Side:
             )
             for b in news
         ]
-
-        def rank(i: int, j: int) -> tuple[int, int]:
-            # words first, as git may pair the repeated lines of a copy with the copy
-            held = Counter(news[j].words) & Counter(olds[i].words)
-            return sum(held.values()), keeps[j][i]
-
+        old_lines = [Counter(b.content) for b in olds]
         heir: dict[int, int] = {}
+        rank: dict[int, tuple[int, int]] = {}  # the heir's
         for j, counts in enumerate(keeps):
-            for i in counts:
-                if i not in heir or rank(i, j) > rank(i, heir[i]):
-                    heir[i] = j
+            lines = Counter(news[j].content)
+            for i, k in counts.items():
+                # the lines it holds first, as git may pair the repeated lines of a copy with the
+                # copy; counted over the block with fewer distinct lines, as one may pair with many
+                fewer, more = sorted((old_lines[i], lines), key=len)
+                this = (sum(min(n, more[line]) for line, n in fewer.items()), k)
+                if i not in heir or this > rank[i]:
+                    heir[i], rank[i] = j, this
         found = []
         for j, b in enumerate(news):
             was = max((len(olds[i].counted) for i in keeps[j] if heir[i] == j), default=0)

@@ -277,8 +277,8 @@ def joined(*parts: list[str] | str) -> str:
 
 # Each row: the files before, the files after, and the blocks reported as (path, line, length,
 # was), `was` being the length of the old block it continues, 0 for none. Of the new blocks that
-# keep counted lines of an old block, the one holding most of them by their words continues it;
-# any other may hold only the lines it keeps.
+# keep counted lines of an old block, the one holding most of them, as git compares lines,
+# continues it; any other may hold only the lines it keeps.
 BLOCK_RULE = {
     "left alone": ({"src/a.rs": joined(DOC, FN)}, {"src/a.rs": joined(DOC, FN, "fn b() {}\n")}, []),
     "shortened": ({"src/a.rs": joined(DOC, FN)}, {"src/a.rs": joined(DOC[:7], DOC[9:], FN)}, []),
@@ -300,6 +300,16 @@ BLOCK_RULE = {
     "split in two, the second half made longer": (
         {"src/a.rs": joined(TWELVE, FN)},
         {"src/a.rs": joined(TWELVE[:6], "fn m() {}\n", TWELVE[6:], "// more\n", FN)},
+        [("src/a.rs", 8, 7, 0)],
+    ),
+    "split in two, the second half made longer, a space added in the first": (
+        {"src/a.rs": joined(TWELVE, FN)},
+        {"src/a.rs": joined("// t  0\n", TWELVE[1:6], "fn m() {}\n", TWELVE[6:], "// more\n", FN)},
+        [("src/a.rs", 8, 7, 0)],
+    ),
+    "split in two, the second half made longer by a line opening with an old one": (
+        {"src/a.rs": joined(TWELVE, FN)},
+        {"src/a.rs": joined(TWELVE[:6], "fn m() {}\n", TWELVE[6:], "/* t 0 */ // more\n", FN)},
         [("src/a.rs", 8, 7, 0)],
     ),
     "split in two, the second half's last line reworded": (
@@ -389,6 +399,33 @@ def test_a_block_is_compared_with_the_old_block_it_keeps_a_counted_line_of(
     tree.base = tree.commit("before")
     result = tree.measure(after)
     assert [(b.path, b.line, b.length, b.was) for b in result.blocks] == reported
+
+
+# Each row: a comment line before and after, and whether git's diff, which ignores whitespace,
+# keeps the one as the other. A block holds an old line by the same rule.
+SAME_LINE = {
+    "a space added inside": ("// t 0", "// t  0", True),
+    "a tab for a space": ("// t 0", "//\tt 0", True),
+    "indented": ("/// t 0", "    /// t 0", True),
+    "a carriage return at its end": ("// t 0", "// t 0\r", True),
+    "a comment after it": ("// t 0", "/* t 0 */ // more", False),
+    "another marker": ("// t 0", "/* t 0 */", False),
+    "a vertical tab for a space": ("// t 0", "// t\v0", False),
+    "a no-break space for a space": ("// t 0", "// t\u00a00", False),
+}
+
+
+@pytest.mark.parametrize("before,after,same", SAME_LINE.values(), ids=SAME_LINE.keys())
+def test_two_lines_are_one_exactly_when_git_keeps_the_one_as_the_other(
+    tmp_path, before, after, same
+) -> None:
+    for name, line in (("before.rs", before), ("after.rs", after)):
+        (tmp_path / name).write_bytes(f"{line}\n".encode())
+    diff = ["git", "diff", "--no-index", "--ignore-all-space", "--quiet", "before.rs", "after.rs"]
+    env = {"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1"}
+    exit_code = subprocess.run(diff, cwd=tmp_path, env=env).returncode
+    old, new = (limit.classify(f"{line}\n".encode()).content[0] for line in (before, after))
+    assert (exit_code, old == new) == (0 if same else 1, same)
 
 
 def test_two_paths_that_print_alike_are_two_files(tree, tmp_path: Path) -> None:
