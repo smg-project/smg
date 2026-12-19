@@ -5,22 +5,17 @@
 //! index's summary ([`kv_summary`]) and where the session keys asked are pinned ([`session_rows`]).
 //!
 //! A request that names no slice asks for every one, the sessions slice by the keys it states
-//! ([`asked`]). It is refused where one that names a refused slice is: by a controller with no spec
-//! source, for the spec's status, and by a standby, for its leader's own state.
-//!
-//! A standby synced with its leader's log serves four slices: the worker rows and the spec's
-//! status as the log told them, the plugins its own catalog was handed and its own tables'
-//! summary. The other five are its leader's own state, which no entry of the log carries: a
-//! request that names one is refused whole ([`SnapshotQuery::refused_by_a_standby`]).
+//! ([`asked`]). A controller with no spec source refuses the spec slice. A standby synced with
+//! its leader's log serves four slices: the worker rows and the spec's status as the log told
+//! them, the plugins its own catalog was handed and its own tables' summary. The other five are
+//! its leader's own state, which no log entry carries: a request that asks one is refused whole
+//! ([`SnapshotQuery::refused_by_a_standby`]).
 //!
 //! The answer is redacted ([`snapshot`]). Identifiers in clear are an admin's to ask and this
-//! build holds no role, so that request is refused by its name, never answered redacted in
-//! silence. Each slice's rows are bounded by the caller's `limit` and, but for the session rows,
-//! by bytes, so the answer fits a frame; `truncated` says a bound left a row out. No standby is
-//! restored from the answer: redacted, and cut where a bound bit, it names no place of the log.
-//!
-//! One snapshot is taken at a time, off the runtime's workers ([`in_turn`]). The rows come by
-//! one of three roads ([`read`]).
+//! build holds no role, so that request is refused by name, never answered redacted in silence.
+//! Each slice's rows are bounded by the caller's `limit` and, but for the session rows, by bytes
+//! so the answer fits a frame; `truncated` says a bound left a row out. No standby is restored
+//! from the answer: redacted and cut, it names no place of the log.
 //!
 //! # Invariants
 //! - A slice this replica cannot tell is refused by its name, never answered empty: an empty
@@ -74,17 +69,14 @@ const SLICES: [Slice; 9] = [
     Slice::Gateways,
 ];
 
-/// The refusal of identifiers in clear.
 const PLAIN: &str =
     "plain_identifiers: identifiers in clear are an admin's to ask, and this build holds no role";
 
-/// The refusal of the spec slice by a controller that was given no spec
-/// source, in the spec calls' own words.
+/// The spec slice's refusal by a controller with no spec source, in the spec calls' own words.
 const NO_SOURCE: &str =
     "slices: SLICE_SPEC is not served by a controller started with no spec source";
 
-/// How many snapshots may wait their turn behind the one that is taken: a
-/// call past them is told to ask again.
+/// How many snapshots may wait behind the one being taken; a call past them is told to ask again.
 pub(crate) const SNAPSHOTS_WAITING: usize = 32;
 
 /// The lease rows one answer holds at most, whatever is asked: a row measures 346 bytes at its
@@ -107,10 +99,8 @@ const PLUGINS_BYTES: usize = snapshot::PAGE_BYTES / 16;
 /// largest, so the rows of a call are under 8 KiB.
 pub(crate) const SESSION_KEYS: usize = 128;
 
-/// Whether `slice` tells a leader's own state, which no entry of the log
-/// carries: the workers' health, their load reports, the sessions' pins,
-/// the leases in flight and the gateways. A standby holds none of its
-/// leader's.
+/// Whether `slice` tells a leader's own state, which no log entry carries: health, loads, session
+/// pins, leases and gateways. A standby holds none of it.
 const fn leaders_own(slice: Slice) -> bool {
     matches!(
         slice,
@@ -133,10 +123,10 @@ fn names(keep: impl Fn(Slice) -> bool) -> String {
         .join(", ")
 }
 
-/// Takes a snapshot off the runtime's workers, in the turn of `readers`
-/// ([`Readers::snapshot`]), which is held until the take ends. The
-/// readers let their kept cut go when the last place goes back, including
-/// where a caller leaves while it waits. A watch's open and a standby's base copy take no turn.
+/// Takes a snapshot off the runtime's workers, one at a time, in the turn of `readers`
+/// ([`Readers::snapshot`]), which is held until the take ends. The readers let their kept cut go
+/// when the last place goes back, including where a caller leaves while it waits. A watch's open
+/// and a standby's base copy take no turn.
 pub(super) async fn in_turn<T: Send + 'static>(
     readers: &Arc<Readers>,
     take: impl FnOnce() -> T + Send + 'static,
@@ -154,8 +144,7 @@ pub(super) async fn in_turn<T: Send + 'static>(
     .map_err(|join| Status::internal(format!("the snapshot did not end: {join}")))
 }
 
-/// What a snapshot's caller asked for, once the request holds this build's
-/// rules ([`asked`]).
+/// What a snapshot's caller asked for, once the request meets this build's rules ([`asked`]).
 #[derive(Debug)]
 pub(crate) struct SnapshotQuery {
     workers: bool,
@@ -172,12 +161,9 @@ pub(crate) struct SnapshotQuery {
     rows: WorkerRowsQuery,
 }
 
-/// What the health, the loads, the sessions, the leases, the gateways and
-/// the cache index's summary read beside the rows. They are the worker
-/// objects and their KV tables, the store's standing vetoes, its files of
-/// leases and its engine's session table, and the load monitor's reports.
-/// The presence table and the open decide streams' counts stand beside
-/// them.
+/// What the health, loads, sessions, leases, gateways and cache-index slices read beside the rows:
+/// the worker objects and their KV tables, the store's standing vetoes, lease files and session
+/// table, the load monitor's reports, the presence table and the open decide streams' counts.
 pub(crate) struct Held<'a> {
     pub(crate) objects: &'a Objects<Members>,
     pub(crate) store: &'a MemoryStore,
@@ -193,10 +179,9 @@ impl SnapshotQuery {
         self.leases && !self.rows.models.is_empty()
     }
 
-    /// The refusal of the spec slice, by its name, where the controller was
-    /// given no spec source (`bound` says whether it was). The handler
-    /// reads it ahead of the turn, as it reads each rule of the request: a
-    /// refused call takes no place.
+    /// The refusal of the spec slice, by its name, where the controller was given no spec source
+    /// (`bound` says whether it was). The handler reads it ahead of the turn, like each rule of the
+    /// request: a refused call takes no place.
     pub(crate) fn sourced(&self, bound: bool) -> Result<(), Status> {
         if self.spec && !bound {
             return Err(Status::unimplemented(NO_SOURCE));
@@ -204,10 +189,9 @@ impl SnapshotQuery {
         Ok(())
     }
 
-    /// Whether this request asks `slice`. The match names every slice of
-    /// the contract: one the contract gains does not build here until its
-    /// step says how a request asks it, so none is answered empty in
-    /// silence.
+    /// Whether this request asks `slice`. The match names every slice of the contract: a slice the
+    /// contract gains does not build here until it says how a request asks it, so none is answered
+    /// empty in silence.
     const fn asks(&self, slice: Slice) -> bool {
         match slice {
             Slice::Unspecified => false,
@@ -223,9 +207,8 @@ impl SnapshotQuery {
         }
     }
 
-    /// A standby's refusal of this request, in words: it asks a slice of
-    /// its leader's own state ([`leaders_own`]), named here beside the
-    /// slices a standby serves. `None` where it asks none of them. The
+    /// A standby's refusal of this request, in words: it asks a slice of its leader's own state
+    /// ([`leaders_own`]), named beside the slices a standby serves. `None` where it asks none. The
     /// request is refused whole: no slice is answered beside a refused one.
     pub(crate) fn refused_by_a_standby(&self) -> Option<String> {
         let own = names(|slice| leaders_own(slice) && self.asks(slice));
@@ -271,13 +254,11 @@ fn session_keys(stated: &[u64], sliced: bool) -> Result<Vec<Session>, Status> {
     Ok(keys)
 }
 
-/// What `request` asks for, or the refusal of a field by its name, the
-/// fields in the contract's order. A number that names no slice is the
-/// caller's error. No slice named is every slice, and the sessions slice
-/// by the keys the request states: it is not asked where none is stated.
-/// Identifiers in clear are this build's: `UNIMPLEMENTED`. The models are
-/// held to a watch's bounds: the list is read at each row. The session
-/// keys come last ([`session_keys`]).
+/// What `request` asks for, or the refusal of a field by its name, the fields in the contract's
+/// order. A number that names no slice is the caller's error. No slice named is every slice, and
+/// the sessions slice by the keys the request states: it is not asked where none is stated.
+/// Identifiers in clear are this build's: `UNIMPLEMENTED`. The models are held to a watch's
+/// bounds: the list is read at each row. The session keys come last ([`session_keys`]).
 pub(crate) fn asked(request: proto::SnapshotRequest) -> Result<SnapshotQuery, Status> {
     let mut named = 0;
     for &number in &request.slices {
@@ -501,10 +482,10 @@ fn kv_summary(asked: &SnapshotQuery, held: &Held<'_>) -> proto::KvIndexSummary {
 /// lease files keep, a pair's lease counting once: no lease is read and no count cuts the answer.
 ///
 /// # Invariants
-/// - Locks one at a time: the presence table's for a copy of its rows' plain fields
-///   ([`Gateways::seen`]), then the open decide streams' ([`Streams::held`]).
-/// - Then each lease file's turn alone, for the counts of the gateways the limit keeps
-///   ([`MemoryStore::in_flight_by_gateway`]); no turn where it keeps none.
+/// - Locks one at a time: the presence table's, for a copy of its rows' plain fields
+///   ([`Gateways::seen`]); the open decide streams' ([`Streams::held`]); then each lease file's
+///   turn alone, for the counts of the gateways the limit keeps
+///   ([`MemoryStore::in_flight_by_gateway`]), none where it keeps none.
 /// - The rows are ordered, built and measured under no lock. No decision of a placed stream takes
 ///   the presence table's lock or the streams' lock.
 fn gateway_rows(
@@ -514,8 +495,7 @@ fn gateway_rows(
 ) -> (Vec<proto::GatewayRow>, bool) {
     let mut seen = held.gateways.seen(now);
     let streams = held.streams.held();
-    // One name has one key, so no two rows of a table tie by name. The key
-    // stands behind the name all the same, for an order that is whole.
+    // One name has one key, so no two rows tie by name; the key follows it for a whole order.
     seen.sort_unstable_by(|one, other| {
         let (one, other) = (
             (&one.subject, one.gateway.0),
