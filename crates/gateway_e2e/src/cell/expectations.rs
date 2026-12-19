@@ -22,7 +22,6 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// The entry's key in the file.
     pub(crate) fn word(&self) -> &'static str {
         match &self.expectation {
             Expectation::Answers(_) => "answers",
@@ -48,7 +47,6 @@ impl Entry {
     }
 }
 
-/// What one entry expects.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expectation {
     Answers(Answers),
@@ -146,9 +144,8 @@ pub(super) const COUNT_WORDS: [&str; 4] = ["since", "until", "each", "fleet"];
 pub struct Answers {
     /// The send whose answers these are, by its `as` name.
     pub of: String,
-    /// The status: one number for every answer, or a map of a status to how
-    /// many answers carry it. Every entry states it, so that no other rule
-    /// passes answers whose status the cell did not name.
+    /// One status for every answer, or a map of a status to how many answers carry it. Every
+    /// entry states it, so no other rule passes answers whose status the cell did not name.
     pub status: Statuses,
     /// The code in the body of every answer.
     pub code: Option<String>,
@@ -161,9 +158,8 @@ pub struct Answers {
     /// Whether one worker served every answer.
     #[serde(default)]
     pub one_worker: bool,
-    /// `true`: the workers served the answers in turn, in the order the
-    /// requests were sent, each worker once a round, and that round again.
-    /// `false`: every answer names a worker, and the answers break that order.
+    /// `true`: the workers served the answers in turn, in send order, each once a round, and
+    /// that round again. `false`: every answer names a worker, and the answers break that order.
     #[serde(default, deserialize_with = "key_written")]
     pub in_turn: Written<bool>,
     /// How long each answer took, in milliseconds.
@@ -235,7 +231,6 @@ pub enum EndOrder {
 }
 
 impl EndOrder {
-    /// The send this order names.
     pub fn send(&self) -> &str {
         match self {
             Self::Send(of) | Self::OfStatus { of, .. } => of,
@@ -260,7 +255,6 @@ impl EndOrder {
 pub enum HeaderRule {
     /// The header's value, as text.
     Is(String),
-    /// A looser rule.
     Loose(LooseHeader),
 }
 

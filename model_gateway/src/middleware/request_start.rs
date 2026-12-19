@@ -63,9 +63,9 @@ impl RequestStarted {
         STARTED.try_with(Cell::get).ok()
     }
 
-    /// Add client wait when a body read ends. The body timeout layer, the earlier WASM hook and
-    /// multipart uploads (stall limits only) share this measure. A body ready in full needs no
-    /// clock read or update for upload wait. Calls outside a scope have no effect.
+    /// Add client wait when a body read ends. The body timeout layer, the WASM request hook ahead
+    /// of it and multipart uploads (stall limits only) share this measure. A body ready in full
+    /// needs no clock read or update for upload wait. Calls outside a scope have no effect.
     pub(crate) fn upload_waited(waited: Duration) {
         let nanos = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
         STARTED

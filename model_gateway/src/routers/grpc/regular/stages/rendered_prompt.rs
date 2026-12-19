@@ -162,8 +162,8 @@ pub(crate) async fn prepare_rendered_prompt(
                 model_id,
                 wire_pools,
             );
-            // The smallest per-item bound its workers advertise: an item above it would
-            // never be scheduled.
+            // The engine's per-item bound, the smallest its workers advertise: an item above
+            // it would never be scheduled.
             let encoder_budget =
                 multimodal::engine_encoder_budget(&ctx.components.worker_registry, model_id);
             match multimodal::process_multimodal_plan(

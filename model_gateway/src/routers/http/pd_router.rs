@@ -757,6 +757,7 @@ impl PDRouter {
                     ("prefill", RoutingPool::HttpPrefill),
                     ("decode", RoutingPool::HttpDecode),
                 ],
+                canonical: false,
             },
             // The line is written inside the request's span, which carries
             // the id.

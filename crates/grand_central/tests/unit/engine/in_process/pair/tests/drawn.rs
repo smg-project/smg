@@ -778,12 +778,32 @@ fn a_pair_whose_draw_is_its_pass_is_decided_whole_where_its_records_do_not_rest(
 /// Every worker published available where the decision began.
 #[test]
 fn a_worker_that_turns_not_ready_inside_the_admission_takes_no_part_of_a_drawn_pair() {
+    turns_inside_the_admission(false);
+}
+
+/// The same over two lists published each with its summary, as the
+/// gateway publishes them: the lists answer by their summaries, and the
+/// pair is decided as over lists published with none.
+#[test]
+fn a_worker_that_turns_not_ready_inside_the_admission_takes_no_part_of_a_pair_with_summaries() {
+    turns_inside_the_admission(true);
+}
+
+fn turns_inside_the_admission(summed: bool) {
+    use smg_worker::runtime::PoolRoutingSummary;
+
     use crate::engine::records::RECORDS_WRITTEN;
 
     // The records a pair's draws write: five at rest, four of a pick of
     // two.
     for (preset, drawn) in [("random", 5), ("passthrough", 5), ("power_of_two", 4)] {
-        let host = Host::under((presets(preset, preset), Arc::default()), 8, 8);
+        let mut host = Host::under((presets(preset, preset), Arc::default()), 8, 8);
+        if summed {
+            host.lists = [&host.prefills, &host.decodes].map(|list| {
+                let summary = PoolRoutingSummary::from_workers(list);
+                PublishedList::with_summary(Arc::clone(list), summary)
+            });
+        }
         // Every worker of both lists but the last of each.
         let turned = host.prefills[..7].iter().chain(&host.decodes[..7]);
         let turning = Turning(turned.cloned().collect());
