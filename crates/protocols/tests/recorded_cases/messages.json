@@ -6,7 +6,7 @@
     "https://docs.anthropic.com/en/api/messages",
     "https://docs.anthropic.com/en/api/messages-count-tokens"
   ],
-  "note": "All request cases drive ValidatedJson directly, and refusal cases assert its extractor rejection envelope (status, error.type, error.code, error.param). In the gateway, MessagesErrorEnvelopeLayer rewrites /v1/messages and /v1/messages/count_tokens error bodies into Anthropic's {\"type\":\"error\",\"error\":{\"type\",\"message\"},\"request_id\"} shape, omitting code and param from JSON. The outer HTTP metrics layer exposes the extractor's rejection code in the x-smg-error-code header. Gateway outcomes can also differ after extraction: the /v1/messages handler applies validate_with_betas, and HTTP relays refuse max_tokens 0 (model_gateway/src/routers/http/mod.rs:58-67). On gRPC routes, message conversion rejects image, document, server-tool-result, and container-upload blocks in system turns with 400 process_messages_failed (model_gateway/src/routers/grpc/utils/message_utils.rs:524-544). A /v1/messages body the HTTP router streams reaches no extractor and is forwarded without body validation.",
+  "note": "All request cases drive ValidatedJson directly, and refusal cases assert its extractor rejection envelope (status, error.type, error.code, error.param). In the gateway, MessagesErrorEnvelopeLayer rewrites /v1/messages and /v1/messages/count_tokens error bodies into Anthropic's {\"type\":\"error\",\"error\":{\"type\",\"message\"},\"request_id\"} shape, omitting code and param from JSON. The outer HTTP metrics layer exposes the extractor's rejection code in the x-smg-error-code header. Gateway outcomes can also differ after extraction: the /v1/messages handler applies validate_with_betas, and HTTP relays refuse max_tokens 0 (refuse_max_tokens_zero in model_gateway/src/routers/http/mod.rs). On gRPC routes, convert_system_message refuses an image block in a system turn with 400 process_messages_failed (model_gateway/src/routers/grpc/utils/message_utils.rs, PromptError::answer in model_gateway/src/routers/grpc/utils/chat_utils.rs). A /v1/messages body the HTTP router streams reaches no extractor and is forwarded without body validation.",
   "departures": [
     {
       "id": "sampling_params_accepted",
@@ -25,11 +25,11 @@
     {
       "id": "system_role_in_messages_kept",
       "field": "messages[].role, messages[].content",
-      "today": "The entry check accepts a system role inside messages in any position (including first) and with any InputContent. On gRPC routes, convert_system_message refuses image, document, server-tool-result, and container-upload blocks in system turns with 400 process_messages_failed (model_gateway/src/routers/grpc/utils/message_utils.rs:524-544, model_gateway/src/routers/grpc/utils/chat_utils.rs:1825-1826).",
+      "today": "The entry check accepts a system role inside messages in any position (including first) and with any InputContent. On gRPC routes, convert_system_message refuses an image block in a system turn with 400 process_messages_failed (model_gateway/src/routers/grpc/utils/message_utils.rs, PromptError::answer in model_gateway/src/routers/grpc/utils/chat_utils.rs).",
       "documented": "The messages prose describes user and assistant turns with top-level system prompts, while MessageParam includes SystemMessageParam (string or text blocks) for mid-conversation system messages. Per https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages, a system message carrying content cannot be the first entry and returns 400 if placement rules fail. It must directly follow a user turn or an assistant turn ending in a server tool result. It must also precede an assistant turn or end the array, and not sit between a tool_use block and its tool_result.",
       "kind": "by_design",
       "source": "https://docs.anthropic.com/en/api/messages",
-      "reason": "Accepted by design in the entry check for clients that send a system role inside messages. InputMessage shares InputContent across roles in crates/protocols/src/messages.rs, and validate_message_contents and validate_tool_pairing skip Role::System in crates/protocols/src/messages_validation.rs. Downstream gRPC routes still refuse unsupported non-text blocks in system turns via convert_system_message (model_gateway/src/routers/grpc/utils/message_utils.rs:524-544).",
+      "reason": "Accepted by design in the entry check for clients that send a system role inside messages. InputMessage shares InputContent across roles in crates/protocols/src/messages.rs, and validate_message_contents and validate_tool_pairing skip Role::System in crates/protocols/src/messages_validation.rs.",
       "case_ids": [
         "request_system_role_in_messages_kept",
         "request_system_role_image_content_kept"
@@ -38,7 +38,7 @@
     {
       "id": "unknown_fields_forwarded",
       "field": "*",
-      "today": "The entry check accepts unknown top-level request fields and preserves them in the flattened other map. HTTP relays forward other in outbound JSON, whereas gRPC request builders and gRPC count_tokens read only typed fields and select keys (model_gateway/src/routers/grpc/router.rs:755-769, crates/grpc_client/src/).",
+      "today": "The entry check accepts unknown top-level request fields and preserves them in the flattened other map; HTTP relays forward other in outbound JSON.",
       "documented": "The Messages page lists only its documented top-level body parameters with no extension fields, and POST /v1/messages/count_tokens lists no max_tokens (see https://platform.claude.com/docs/en/api/messages/count_tokens). Neither page states a general rule for unknown top-level fields.",
       "kind": "by_design",
       "source": "https://docs.anthropic.com/en/api/messages",
@@ -63,7 +63,7 @@
     {
       "id": "image_media_type_unchecked",
       "field": "messages[].content[].source.media_type",
-      "today": "The entry check accepts a base64 image source of any media_type string. On gRPC media-reference paths, validation requires an RFC 6838 type/subtype pair (model_gateway/src/routers/grpc/multimodal/refs.rs:1253-1285), and text-only renderers reject images (model_gateway/src/routers/grpc/multimodal/resolve.rs:100-105).",
+      "today": "The entry check accepts a base64 image source of any media_type string.",
       "documented": "media_type is one of image/jpeg, image/png, image/gif, or image/webp.",
       "kind": "undecided",
       "source": "https://docs.anthropic.com/en/api/messages",
@@ -77,9 +77,9 @@
       "field": "content[].citations, usage.server_tool_use, usage.output_tokens_details",
       "today": "Message and messages::Usage serialization omits content[].citations, usage.server_tool_use, and usage.output_tokens_details when None.",
       "documented": "The Messages Returns section lists each as a non-optional nullable key (citations: array of TextCitation or null, server_tool_use: ServerToolUsage or null, output_tokens_details: OutputTokensDetails or null), and its 200 example writes citations: null and both usage objects.",
-      "kind": "by_design",
+      "kind": "undecided",
       "source": "https://docs.anthropic.com/en/api/messages",
-      "reason": "Omitted by design in crates/protocols/src/messages.rs: ContentBlock::Text skips None citations, and Usage skips None server_tool_use and output_tokens_details so those objects appear only with server tools or thinking.",
+      "reason": "Usage documents omitting None server_tool_use and output_tokens_details by design in crates/protocols/src/messages.rs so those objects appear only with server tools or thinking, while ContentBlock::Text skips None citations without a recorded rationale; kept undecided until whether to serialize null citations is decided.",
       "case_ids": [
         "response_unary_text_shape"
       ]
@@ -349,6 +349,52 @@
       "note": "The reference page lists auto and standard_only."
     },
     {
+      "id": "request_service_tier_auto_accepted",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-19",
+      "field": "service_tier",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "service_tier": "auto"
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/service_tier": "auto"
+        }
+      }
+    },
+    {
+      "id": "request_service_tier_standard_only_accepted",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-19",
+      "field": "service_tier",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "service_tier": "standard_only"
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/service_tier": "standard_only"
+        }
+      }
+    },
+    {
       "id": "request_thinking_budget_under_1024_refused",
       "page": "https://docs.anthropic.com/en/api/messages",
       "read_on": "2026-12-18",
@@ -525,7 +571,7 @@
           "/messages/1/content/0/source/data": "iVBORw0KGgo="
         }
       },
-      "note": "Placement follows a user turn and ends the array, which mid-conversation system message rules allow, so this case isolates entry-check non-text content acceptance (gRPC routers refuse image blocks in system turns via convert_system_message)."
+      "note": "Placement follows a user turn and ends the array, which mid-conversation system message rules allow, so this case isolates entry-check non-text content acceptance (gRPC routers refuse an image block in a system turn via convert_system_message)."
     },
     {
       "id": "request_unknown_top_level_field_forwarded",
