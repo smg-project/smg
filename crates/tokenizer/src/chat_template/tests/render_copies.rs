@@ -6,7 +6,11 @@ fn apply_owned(
     params: ChatTemplateParams,
 ) -> Result<String> {
     state
-        .apply_messages(Cow::Owned(messages.to_vec()), params)
+        .apply_messages(
+            Cow::Owned(messages.to_vec()),
+            params,
+            WideOwnedMessage::Lazy,
+        )
         .map(|(s, _)| s)
 }
 
@@ -471,4 +475,147 @@ fn errors_keep_exact_variant_and_message_across_entries() {
     let uo = apply_owned(&undef_state, &msg, ChatTemplateParams::default()).unwrap_err();
     assert_eq!(ub.to_string(), uo.to_string());
     assert_eq!(ub.is::<TemplateFailure>(), uo.is::<TemplateFailure>());
+}
+
+/// Inline two-field owned messages preserve key order, unread fields, and debug parity
+/// across 0-, 1-, 2-, and 3-field messages against the borrowed path.
+#[test]
+fn owned_message_inline_preserves_order_unread_fields_and_parity() {
+    use serde_json::json;
+
+    let tpl = "{% for m in messages %}\
+               R={{ m.get('role', '-') }}|M={{ m.get('missing', 'none') }}|\
+               K={% for k, v in m|items %}{{ k }}={{ v }},{% endfor %}|\
+               REV={{ m|reverse|list }}|D={{ m }}\n\
+               {% endfor %}";
+    let state = ChatTemplateState::new(Some(tpl.to_owned())).unwrap();
+    let messages = vec![
+        json!({}),
+        json!({ "role": "system" }),
+        json!({ "role": "user", "content": "hi" }),
+        json!({ "role": "user", "unused": [1, 2, 3] }),
+        json!({ "role": "assistant", "content": "ok", "extra": { "a": 1 } }),
+    ];
+    let borrowed = state
+        .apply(&messages, ChatTemplateParams::default())
+        .unwrap();
+    let owned = apply_owned(&state, &messages, ChatTemplateParams::default()).unwrap();
+    assert_eq!(owned, borrowed);
+
+    let role_only = ChatTemplateState::new(Some(
+        "{% for m in messages %}{{ m.role }}:{% endfor %}".to_owned(),
+    ))
+    .unwrap();
+    let with_unread = vec![
+        json!({ "role": "user", "never_read": { "nested": [1, 2, 3] } }),
+        json!({ "role": "assistant", "content": "x", "never_read": "big" }),
+    ];
+    assert_eq!(
+        apply_owned(&role_only, &with_unread, ChatTemplateParams::default()).unwrap(),
+        role_only
+            .apply(&with_unread, ChatTemplateParams::default())
+            .unwrap()
+    );
+}
+
+/// Two-field inline owned messages convert fields lazily on read: zero conversions when a
+/// template reads no field and one conversion when it reads one of two fields.
+#[test]
+fn owned_message_inline_converts_fields_lazily() {
+    use serde_json::json;
+
+    let count_converted = |tpl: &str, expected_out: &str| -> usize {
+        let state = ChatTemplateState::new(Some(tpl.to_owned())).unwrap();
+        let env = state.env.as_ref().unwrap();
+        let msg = OwnedMessage::value(
+            json!({
+                "role": "user",
+                "unused": { "a": [1, 2, 3] },
+            }),
+            WideOwnedMessage::Lazy,
+        );
+        let inline = msg
+            .downcast_object_ref::<OwnedMessage<[OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX]>>()
+            .expect("two-field message uses inline OwnedMessage");
+        let (out, _) = render_values(
+            env,
+            vec![msg.clone()],
+            ChatTemplateParams::default(),
+            &state.output_len,
+        )
+        .unwrap();
+        assert_eq!(out, expected_out);
+        inline
+            .values
+            .iter()
+            .filter(|cell| cell.get().is_some())
+            .count()
+    };
+
+    assert_eq!(
+        count_converted("{% for m in messages %}x{% endfor %}", "x"),
+        0
+    );
+    assert_eq!(
+        count_converted("{% for m in messages %}{{ m.role }}{% endfor %}", "user"),
+        1
+    );
+}
+
+/// Wide owned messages (`> OWNED_MAP_LINEAR_MAX`) fall back to a hashed map under
+/// [`WideOwnedMessage::Hashed`] and stay lazy under [`WideOwnedMessage::Lazy`].
+#[test]
+fn owned_message_wide_fields_fall_back_to_hashed_map() {
+    let make_wide = |n: usize| -> serde_json::Value {
+        let map: serde_json::Map<String, serde_json::Value> = (0..n)
+            .map(|i| (format!("f{i}"), serde_json::Value::from(i)))
+            .collect();
+        serde_json::Value::Object(map)
+    };
+
+    let at_cap = OwnedMessage::value(make_wide(OWNED_MAP_LINEAR_MAX), WideOwnedMessage::Hashed);
+    assert!(
+        at_cap.downcast_object_ref::<OwnedMessage>().is_some(),
+        "messages at OWNED_MAP_LINEAR_MAX keep boxed OwnedMessage"
+    );
+    let above_cap_hashed = OwnedMessage::value(
+        make_wide(OWNED_MAP_LINEAR_MAX + 1),
+        WideOwnedMessage::Hashed,
+    );
+    assert!(
+        above_cap_hashed
+            .downcast_object_ref::<OwnedMessage>()
+            .is_none()
+            && above_cap_hashed
+                .downcast_object_ref::<OwnedMessage<[OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX]>>()
+                .is_none(),
+        "Hashed mode falls back to a hashed map above OWNED_MAP_LINEAR_MAX"
+    );
+    let above_cap_lazy =
+        OwnedMessage::value(make_wide(OWNED_MAP_LINEAR_MAX + 1), WideOwnedMessage::Lazy);
+    assert!(
+        above_cap_lazy
+            .downcast_object_ref::<OwnedMessage>()
+            .is_some(),
+        "Lazy mode keeps boxed OwnedMessage above OWNED_MAP_LINEAR_MAX"
+    );
+
+    let tpl = "{% for m in messages %}{% for k in m %}{{ k }}={{ m[k] }};{% endfor %}{% endfor %}";
+    let state = ChatTemplateState::new(Some(tpl.to_owned())).unwrap();
+    let messages = vec![make_wide(64)];
+    let borrowed = state
+        .apply(&messages, ChatTemplateParams::default())
+        .unwrap();
+    let owned_lazy = apply_owned(&state, &messages, ChatTemplateParams::default()).unwrap();
+    let owned_hashed = state
+        .apply_messages(
+            Cow::Owned(messages),
+            ChatTemplateParams::default(),
+            WideOwnedMessage::Hashed,
+        )
+        .unwrap()
+        .0;
+    assert_eq!(owned_lazy, borrowed);
+    assert_eq!(owned_hashed, borrowed);
+    assert!(owned_hashed.starts_with("f0=0;f1=1;") && owned_hashed.ends_with("f63=63;"));
 }

@@ -25,7 +25,7 @@ use crate::{
     chat_template::{
         load_chat_template_from_file, python_isspace, ChatTemplateContentFormat,
         ChatTemplateParams, ChatTemplateState, ConfigChatTemplates, PreparedTools, TemplateFailure,
-        ThinkingKeyName, ThinkingToggle,
+        ThinkingKeyName, ThinkingToggle, WideOwnedMessage,
     },
     encode_path::{self, EncodePath},
     encoders::{
@@ -1149,7 +1149,7 @@ impl TiktokenTokenizer {
     /// final message (see `ChatTemplateState::apply_with_continuation`).
     fn apply_with_continuation(
         &self,
-        messages: &[serde_json::Value],
+        messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
     ) -> Result<(String, bool)> {
         let (text, continued_final_message) = self.render(messages, params)?;
@@ -1168,7 +1168,7 @@ impl TiktokenTokenizer {
     /// message.
     fn render(
         &self,
-        messages: &[serde_json::Value],
+        messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
     ) -> Result<(String, bool)> {
         // A marked template writes its control tokens between marks, the
@@ -1177,7 +1177,7 @@ impl TiktokenTokenizer {
         // removed, so no request can forge one; else the tokenizer's special
         // tokens stand in when the caller passed none.
         let (messages, inputs) = marks::TemplateInputs::new(
-            Cow::Borrowed(messages),
+            messages,
             &params,
             self.special_tokens_marked
                 .as_ref()
@@ -1209,9 +1209,20 @@ impl TiktokenTokenizer {
             }
             None => params,
         };
+        let wide = if inputs.messages_rewritten() {
+            WideOwnedMessage::Lazy
+        } else {
+            WideOwnedMessage::Hashed
+        };
         match self.renderer {
-            Renderer::Jinja => self.chat_template.apply_messages(messages, params),
-            Renderer::KimiK25Tools => apply_kimi_k25_tools(&self.chat_template, &messages, params),
+            Renderer::Jinja => self.chat_template.apply_messages(messages, params, wide),
+            Renderer::KimiK25Tools => apply_kimi_k25_tools(
+                &self.chat_template,
+                messages,
+                params,
+                // Keep borrowed-equivalent hashed lookup even when marks were stripped.
+                WideOwnedMessage::Hashed,
+            ),
             // This is the layer the checkpoint's own `apply_chat_template` sits
             // at, so it applies that wrapper's `thinking_effort` default. K3 does
             // not continue a final message (its prefill is the assistant prefix).
@@ -1241,7 +1252,7 @@ impl TiktokenTokenizer {
     /// encode of the segments, the text between two controls as plain BPE.
     fn apply_marked_with_encoding(
         &self,
-        messages: &[serde_json::Value],
+        messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
         assistant_prefix: Option<&str>,
     ) -> Result<ChatTemplateOutput> {
@@ -1282,6 +1293,75 @@ impl TiktokenTokenizer {
             unbilled_prompt_tokens: 0,
             continued_final_message,
             generation_prompt: generation_prompt_unless_continued && !continued_final_message,
+        })
+    }
+    /// Renders chat messages (borrowed or owned) with segment-aware prompt encoding.
+    fn apply_with_encoding(
+        &self,
+        messages: Cow<'_, [serde_json::Value]>,
+        params: ChatTemplateParams,
+        assistant_prefix: Option<&str>,
+    ) -> Result<ChatTemplateOutput> {
+        let Renderer::KimiXtml(model) = self.renderer else {
+            // A marked template or native marked renderer (see `controls`):
+            // the prompt is encoded by segments, so that a control spelling
+            // typed in a message stays text.
+            if self.uses_marked_render() {
+                return self.apply_marked_with_encoding(messages, params, assistant_prefix);
+            }
+            let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
+            let (mut text, continued_final_message) =
+                self.apply_with_continuation(messages, params)?;
+            if let Some(prefix) = assistant_prefix {
+                text.push_str(prefix);
+            }
+            return Ok(ChatTemplateOutput {
+                text,
+                encoding: PromptEncoding::FromText,
+                unbilled_prompt_tokens: 0,
+                continued_final_message,
+                generation_prompt: generation_prompt_unless_continued && !continued_final_message,
+            });
+        };
+        // K3's ids are not a function of the flat text: render the reference's
+        // segments and hand the caller the piecewise encode to run where it
+        // would have encoded the text. The renderer reads none of
+        // `params.special_tokens`, so the injection `apply_chat_template`
+        // performs is a no-op here.
+        let RenderedXtml { segments, pending } =
+            render_kimi_k3_xtml_prompt(model, &messages, &params, assistant_prefix)?;
+        let text = join_segments(&segments);
+        // Piecewise encoding makes the stub's own count its share of the full
+        // encode: its ids, encoded once here for the count, are kept for the
+        // job, which writes the segments before and after them around them.
+        let checkpoint_pieces = self.checkpoint_pieces;
+        let pending_ids = encode_segments(
+            &self.tokenizer,
+            self.native.as_deref(),
+            &segments[pending.clone()],
+            checkpoint_pieces,
+        )?;
+        let unbilled_prompt_tokens = pending_ids.len() as u32;
+        let bpe = Arc::clone(&self.tokenizer);
+        let native = self.native.clone();
+        let job = EncodeJob::new(move || {
+            let native = native.as_deref();
+            let allowed = bpe.special_tokens();
+            let mut ids = Vec::with_capacity(ids_capacity(&segments));
+            let (before, after) = (&segments[..pending.start], &segments[pending.end..]);
+            encode_segments_into(&bpe, native, &allowed, before, checkpoint_pieces, &mut ids)?;
+            ids.extend_from_slice(&pending_ids);
+            encode_segments_into(&bpe, native, &allowed, after, checkpoint_pieces, &mut ids)?;
+            Ok(Encoding::Tiktoken(ids))
+        });
+        Ok(ChatTemplateOutput {
+            text,
+            encoding: PromptEncoding::Deferred(job),
+            unbilled_prompt_tokens,
+            continued_final_message: false,
+            // K3 writes the generation header under the flag and never
+            // continues a message (its prefill is the assistant prefix).
+            generation_prompt: params.add_generation_prompt,
         })
     }
 }
@@ -1998,7 +2078,7 @@ impl TokenizerTrait for TiktokenTokenizer {
         messages: &[serde_json::Value],
         params: ChatTemplateParams,
     ) -> Result<String> {
-        self.apply_with_continuation(messages, params)
+        self.apply_with_continuation(Cow::Borrowed(messages), params)
             .map(|(text, _)| text)
     }
 
@@ -2016,67 +2096,16 @@ impl TokenizerTrait for TiktokenTokenizer {
         params: ChatTemplateParams,
         assistant_prefix: Option<&str>,
     ) -> Result<ChatTemplateOutput> {
-        let Renderer::KimiXtml(model) = self.renderer else {
-            // A marked template or native marked renderer (see `controls`):
-            // the prompt is encoded by segments, so that a control spelling
-            // typed in a message stays text.
-            if self.uses_marked_render() {
-                return self.apply_marked_with_encoding(messages, params, assistant_prefix);
-            }
-            let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
-            let (mut text, continued_final_message) =
-                self.apply_with_continuation(messages, params)?;
-            if let Some(prefix) = assistant_prefix {
-                text.push_str(prefix);
-            }
-            return Ok(ChatTemplateOutput {
-                text,
-                encoding: PromptEncoding::FromText,
-                unbilled_prompt_tokens: 0,
-                continued_final_message,
-                generation_prompt: generation_prompt_unless_continued && !continued_final_message,
-            });
-        };
-        // K3's ids are not a function of the flat text: render the reference's
-        // segments and hand the caller the piecewise encode to run where it
-        // would have encoded the text. The renderer reads none of
-        // `params.special_tokens`, so the injection `apply_chat_template`
-        // performs is a no-op here.
-        let RenderedXtml { segments, pending } =
-            render_kimi_k3_xtml_prompt(model, messages, &params, assistant_prefix)?;
-        let text = join_segments(&segments);
-        // Piecewise encoding makes the stub's own count its share of the full
-        // encode: its ids, encoded once here for the count, are kept for the
-        // job, which writes the segments before and after them around them.
-        let checkpoint_pieces = self.checkpoint_pieces;
-        let pending_ids = encode_segments(
-            &self.tokenizer,
-            self.native.as_deref(),
-            &segments[pending.clone()],
-            checkpoint_pieces,
-        )?;
-        let unbilled_prompt_tokens = pending_ids.len() as u32;
-        let bpe = Arc::clone(&self.tokenizer);
-        let native = self.native.clone();
-        let job = EncodeJob::new(move || {
-            let native = native.as_deref();
-            let allowed = bpe.special_tokens();
-            let mut ids = Vec::with_capacity(ids_capacity(&segments));
-            let (before, after) = (&segments[..pending.start], &segments[pending.end..]);
-            encode_segments_into(&bpe, native, &allowed, before, checkpoint_pieces, &mut ids)?;
-            ids.extend_from_slice(&pending_ids);
-            encode_segments_into(&bpe, native, &allowed, after, checkpoint_pieces, &mut ids)?;
-            Ok(Encoding::Tiktoken(ids))
-        });
-        Ok(ChatTemplateOutput {
-            text,
-            encoding: PromptEncoding::Deferred(job),
-            unbilled_prompt_tokens,
-            continued_final_message: false,
-            // K3 writes the generation header under the flag and never
-            // continues a message (its prefill is the assistant prefix).
-            generation_prompt: params.add_generation_prompt,
-        })
+        self.apply_with_encoding(Cow::Borrowed(messages), params, assistant_prefix)
+    }
+
+    fn apply_chat_template_with_encoding_owned(
+        &self,
+        messages: Vec<serde_json::Value>,
+        params: ChatTemplateParams,
+        assistant_prefix: Option<&str>,
+    ) -> Result<ChatTemplateOutput> {
+        self.apply_with_encoding(Cow::Owned(messages), params, assistant_prefix)
     }
 
     fn chat_template_content_format(&self) -> ChatTemplateContentFormat {
@@ -4799,5 +4828,231 @@ mod tests {
         let tokenizer = TiktokenTokenizer::new(TiktokenModel::Cl100kBase).unwrap();
         assert_eq!(tokenizer.vocab_size(), 100256);
         assert_eq!(tokenizer.max_token_id(), Some(100276));
+    }
+
+    /// Owned Tiktoken chat rendering matches borrowed rendering across marked and unmarked
+    /// templates, tools, kwargs, prefixes, part lists, unread fields, and errors.
+    #[test]
+    fn tiktoken_owned_entry_matches_borrowed_across_modes() {
+        let vocab = full_byte_tiktoken_model();
+        let tpl_marked = "{% set open = '[INST{}]'.format(':x') %}\
+                          {% set close = '[/INST{}]'.format(':x') %}\
+                          {% if tools %}T={{ tools|length }}:{{ tools[0]|tojson }};{% endif %}\
+                          {% if tag is defined %}K={{ tag }};{% endif %}\
+                          {% for m in messages %}\
+                          {% if m.role == 'bad' %}{{ raise_exception('bad role') }}{% endif %}\
+                          {{ open }}{{ m.role }}\n\
+                          {% if m.content is iterable and m.content is not string %}\
+                          {% for p in m.content %}{{ p.text }}{% endfor %}\
+                          {% else %}{{ m.content }}{% endif %}{{ close }}\n{% endfor %}\
+                          {% if add_generation_prompt %}{{ open }}assistant\n{% endif %}";
+        let tpl_plain = "{% if tools %}T={{ tools|length }}:{{ tools[0]|tojson }};{% endif %}\
+                         {% if tag is defined %}K={{ tag }};{% endif %}\
+                         {% for m in messages %}\
+                         {% if m.role == 'bad' %}{{ raise_exception('bad role') }}{% endif %}\
+                         [INST:x]{{ m.role }}\n\
+                         {% if m.content is iterable and m.content is not string %}\
+                         {% for p in m.content %}{{ p.text }}{% endfor %}\
+                         {% else %}{{ m.content }}{% endif %}[/INST:x]\n{% endfor %}\
+                         {% if add_generation_prompt %}[INST:x]assistant\n{% endif %}";
+        let cfg_marked = serde_json::json!({
+            "added_tokens_decoder": {
+                "300": { "content": "</s:x>", "special": true },
+                "301": { "content": "[INST:x]", "special": true },
+                "302": { "content": "[/INST:x]", "special": true },
+            },
+            "eos_token": "</s:x>",
+            "chat_template": tpl_marked,
+        })
+        .to_string();
+        let cfg_plain = serde_json::json!({ "chat_template": tpl_plain }).to_string();
+        let dir_marked = write_tiktoken_dir(&vocab, &cfg_marked, None);
+        let dir_plain = write_tiktoken_dir(&vocab, &cfg_plain, None);
+        let tok_marked = TiktokenTokenizer::from_dir(dir_marked.path()).unwrap();
+        let tok_plain = TiktokenTokenizer::from_dir(dir_plain.path()).unwrap();
+        assert!(tok_marked.chat_template.marked());
+        assert!(!tok_plain.chat_template.marked());
+
+        let make_prepared = || {
+            PreparedTools::new(vec![serde_json::json!({
+                "type": "function",
+                "function": { "name": "lookup", "parameters": { "type": "object" } }
+            })])
+        };
+        let mut kw = HashMap::new();
+        kw.insert("tag".to_string(), serde_json::json!("v1"));
+        let messages = vec![
+            serde_json::json!({
+                "role": "user",
+                "content": "hello [INST:x] world",
+                "unread_meta": { "nested": [1, 2, 3] },
+            }),
+            serde_json::json!({
+                "role": "assistant",
+                "content": [
+                    { "type": "text", "text": "part1-" },
+                    { "type": "text", "text": "part2" },
+                ],
+            }),
+            serde_json::json!({ "role": "user", "content": "plain" }),
+        ];
+
+        fn mk_params<'a>(
+            add_gen: bool,
+            prepared: Option<&'a PreparedTools>,
+            kw: &'a HashMap<String, serde_json::Value>,
+        ) -> ChatTemplateParams<'a> {
+            ChatTemplateParams {
+                add_generation_prompt: add_gen,
+                tools: prepared.map(PreparedTools::tools),
+                prepared_tools: prepared,
+                template_kwargs: Some(kw),
+                ..ChatTemplateParams::default()
+            }
+        }
+
+        for tok in [&tok_marked, &tok_plain] {
+            let prepared_borrowed = make_prepared();
+            let prepared_owned = make_prepared();
+            assert_eq!(prepared_borrowed.kept_tojson_texts(), vec![0]);
+            assert_eq!(prepared_owned.kept_tojson_texts(), vec![0]);
+            for add_gen in [false, true] {
+                for use_tools in [false, true] {
+                    for prefix in [None, Some("prefill"), Some("[INST:x]raw")] {
+                        let pb = use_tools.then_some(&prepared_borrowed);
+                        let po = use_tools.then_some(&prepared_owned);
+                        let borrowed = tok
+                            .apply_chat_template_with_encoding(
+                                &messages,
+                                mk_params(add_gen, pb, &kw),
+                                prefix,
+                            )
+                            .unwrap();
+                        let owned = tok
+                            .apply_chat_template_with_encoding_owned(
+                                messages.clone(),
+                                mk_params(add_gen, po, &kw),
+                                prefix,
+                            )
+                            .unwrap();
+                        assert_eq!(owned.text, borrowed.text);
+                        assert_eq!(
+                            owned.continued_final_message,
+                            borrowed.continued_final_message
+                        );
+                        assert_eq!(owned.generation_prompt, borrowed.generation_prompt);
+                        match (borrowed.encoding, owned.encoding) {
+                            (PromptEncoding::FromText, PromptEncoding::FromText) => {}
+                            (PromptEncoding::Deferred(jb), PromptEncoding::Deferred(jo)) => {
+                                assert_eq!(
+                                    jo.run().unwrap().token_ids(),
+                                    jb.run().unwrap().token_ids()
+                                );
+                            }
+                            _ => panic!("encoding variant differed"),
+                        }
+                        if prefix.is_none() {
+                            let flat = tok
+                                .apply_chat_template(&messages, mk_params(add_gen, pb, &kw))
+                                .unwrap();
+                            assert_eq!(flat, owned.text);
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                prepared_borrowed.kept_tojson_texts(),
+                vec![1],
+                "borrowed render must hit PreparedTools"
+            );
+            assert_eq!(
+                prepared_owned.kept_tojson_texts(),
+                vec![1],
+                "owned render must hit PreparedTools"
+            );
+
+            let bad = vec![serde_json::json!({ "role": "bad", "content": "x" })];
+            let eb = tok
+                .apply_chat_template_with_encoding(&bad, ChatTemplateParams::default(), None)
+                .unwrap_err();
+            let eo = tok
+                .apply_chat_template_with_encoding_owned(bad, ChatTemplateParams::default(), None)
+                .unwrap_err();
+            assert_eq!(eo.to_string(), eb.to_string());
+        }
+    }
+
+    /// Wide messages past the linear-scan cap render identically through owned and borrowed
+    /// Tiktoken entries under keyed iteration.
+    #[test]
+    fn tiktoken_owned_wide_message_matches_borrowed() {
+        let vocab = full_byte_tiktoken_model();
+        let tpl =
+            "{% for m in messages %}{% for k in m %}{{ k }}={{ m[k] }};{% endfor %}{% endfor %}";
+        let cfg = serde_json::json!({ "chat_template": tpl }).to_string();
+        let dir = write_tiktoken_dir(&vocab, &cfg, None);
+        let tok = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        let map: serde_json::Map<String, serde_json::Value> = (0..64)
+            .map(|i| (format!("k{i}"), serde_json::Value::from(i)))
+            .collect();
+        let messages = vec![serde_json::Value::Object(map)];
+        let borrowed = tok
+            .apply_chat_template_with_encoding(&messages, ChatTemplateParams::default(), None)
+            .unwrap();
+        let owned = tok
+            .apply_chat_template_with_encoding_owned(messages, ChatTemplateParams::default(), None)
+            .unwrap();
+        assert_eq!(owned.text, borrowed.text);
+        assert!(owned.text.starts_with("k0=0;k1=1;") && owned.text.ends_with("k63=63;"));
+    }
+
+    /// A tekken-loaded tokenizer with Kimi K2.5 architecture marks its template, keeps marking
+    /// across `set_chat_template`, and triggers `TemplateInputs::messages_rewritten` on marks.
+    #[test]
+    fn tekken_kimi_k25_marks_template_and_rewrites_marked_messages() {
+        let dir = tekken::testing::dir_with(&tekken::testing::minimal());
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"architectures": ["KimiK25ForConditionalGeneration"]}"#,
+        )
+        .unwrap();
+        let tpl = "{% for m in messages %}<s>{{ m.role }}:{{ m.content }}</s>{% endfor %}";
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            serde_json::json!({ "chat_template": tpl }).to_string(),
+        )
+        .unwrap();
+        let mut tok = TiktokenTokenizer::from_tekken_file(&dir.path().join("tekken.json")).unwrap();
+        assert!(matches!(tok.renderer, Renderer::KimiK25Tools));
+        assert!(tok.chat_template.marked());
+        assert!(tok.special_tokens_marked.is_some());
+
+        let dirty = vec![serde_json::json!({"role": "user", "content": "a\u{FDD0}b"})];
+        let marked = tok
+            .special_tokens_marked
+            .as_ref()
+            .filter(|_| tok.chat_template.marked());
+        assert!(marked.is_some());
+        let (_, inputs) = marks::TemplateInputs::new(
+            Cow::Owned(dirty.clone()),
+            &ChatTemplateParams::default(),
+            marked,
+            &tok.special_tokens,
+        );
+        assert!(inputs.messages_rewritten());
+
+        tok.set_chat_template(
+            "{% for m in messages %}<s>[{{ m.role }}]{{ m.content }}</s>{% endfor %}".to_string(),
+        )
+        .unwrap();
+        assert!(tok.chat_template.marked());
+        let borrowed = tok
+            .apply_chat_template_with_encoding(&dirty, ChatTemplateParams::default(), None)
+            .unwrap();
+        let owned = tok
+            .apply_chat_template_with_encoding_owned(dirty, ChatTemplateParams::default(), None)
+            .unwrap();
+        assert_eq!(owned.text, "<s>[user]ab</s>");
+        assert_eq!(owned.text, borrowed.text);
     }
 }
