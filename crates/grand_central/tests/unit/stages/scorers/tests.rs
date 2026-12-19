@@ -110,6 +110,7 @@ pub(crate) fn unlike_the_default(seed: u64, now_micros: u64) -> RequestFacts<'st
         decode_ring_positions: Some(&[22]),
         session_key_from_rid: true,
         held_blocks: 2,
+        decode_kv: None,
     }
 }
 
@@ -249,6 +250,9 @@ fn a_report_age_limit_preserves_the_stages_methods() {
                 ..Overlap::default()
             }
         }
+        fn reads_session_pins(&self) -> bool {
+            true
+        }
     }
 
     impl ReadsLoad for Probe {
@@ -347,6 +351,8 @@ fn a_report_age_limit_preserves_the_stages_methods() {
     assert_eq!(wrapped.warm_up_rule(), bare.warm_up_rule());
     assert_eq!(wrapped.states_overlap(), bare.states_overlap());
     assert_eq!(wrapped.said(&facts, &rows, 1), bare.said(&facts, &rows, 1));
+    assert!(bare.reads_session_pins());
+    assert!(wrapped.reads_session_pins());
     assert_eq!(wrapped.keeps_loads(), bare.keeps_loads());
     assert_eq!(wrapped.needs_lifecycle(), bare.needs_lifecycle());
     // The part that hears on is the wrapped stage's, through the limit
@@ -1224,4 +1230,41 @@ fn the_session_scorer_reads_the_rows_own_bit() {
     let mut scores = [0.0f32; 2];
     SessionAffinity.score(&facts, &pool, &[1, 2], &mut scores);
     assert_eq!(scores, [1.0, 0.0]);
+}
+
+#[test]
+fn session_affinity_scores_preferred_over_failover_and_duplicate_failover_ids() {
+    assert!(SessionAffinity.reads_session_pins());
+    assert!(!LeastRequests.reads_session_pins());
+
+    let mut pool = [
+        candidate(0, 0),
+        candidate(1, 0),
+        candidate(2, 0),
+        candidate(3, 0),
+    ];
+    let (id1, id2) = (pool[1].id, pool[2].id);
+
+    // Single preferred pin scores 1.0.
+    let mut scores = [0.0f32; 4];
+    score_session_affinity([id2, WorkerId(0)], &pool, &kept(4), &mut scores);
+    assert_eq!(scores, [0.0, 0.0, 1.0, 0.0]);
+
+    // When both preferred and failover survive, preferred wins and failover clears to 0.0.
+    score_session_affinity([id2, id1], &pool, &kept(4), &mut scores);
+    assert_eq!(scores, [0.0, 0.0, 1.0, 0.0]);
+
+    // When preferred is filtered out, failover scores 1.0.
+    let mut sub = [0.0f32; 3];
+    score_session_affinity([id2, id1], &pool, &[0, 1, 3], &mut sub);
+    assert_eq!(sub, [0.0, 1.0, 0.0]);
+
+    // Duplicate rows sharing the failover id are all cleared when preferred survives.
+    pool[3].id = id1;
+    score_session_affinity([id2, id1], &pool, &kept(4), &mut scores);
+    assert_eq!(scores, [0.0, 0.0, 1.0, 0.0]);
+
+    // Without preferred, duplicate failover rows both score 1.0.
+    score_session_affinity([id2, id1], &pool, &[0, 1, 3], &mut sub);
+    assert_eq!(sub, [0.0, 1.0, 1.0]);
 }

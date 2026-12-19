@@ -1,11 +1,10 @@
-//! Validation of one profile's stages: the checks of a scorer stage's
-//! parameters ([`check_stage`]), the stages a scorer, a filter and a picker
-//! entry resolve to, a consistent-hash stage's prefix depths against the
-//! view ([`check_prefix_depth`]), and the profile [`check_profile`] builds
-//! of them. Of `least-cost`, [`check_stage`] checks the weight above zero
-//! alone, and [`least_cost_of`] makes the stage's other checks where it
-//! resolves, as [`has_room_of`] does for `has-room` and [`picker_of`] for a
-//! picker.
+//! Validation of one profile's stages: a scorer stage's parameters ([`check_stage`]), the stages a
+//! scorer, a filter and a picker entry resolve to, a consistent-hash stage's prefix depths against
+//! the view ([`check_prefix_depth`]), and the profile [`check_profile`] builds of them.
+//!
+//! Of `least-cost`, [`check_stage`] checks the weight above zero alone, and [`least_cost_of`] makes
+//! the stage's other checks where it resolves, as [`has_room_of`] does for `has-room` and
+//! [`picker_of`] for a picker.
 
 use std::{cmp::Ordering, sync::Arc};
 
@@ -68,8 +67,7 @@ fn check_stage(stage: &ScoreStage, at: &At) -> Result<(), SpecError> {
                 "a finite number above zero",
             )
         }
-        // The resident-work price has no bound: zero compares the tokens
-        // alone.
+        // No bound on the resident-work price: zero compares the tokens alone.
         ScoreStage::LeastRequests(_)
         | ScoreStage::FewestSessions(_)
         | ScoreStage::SessionAffinity(_)
@@ -144,8 +142,7 @@ fn check_stage(stage: &ScoreStage, at: &At) -> Result<(), SpecError> {
     }
 }
 
-/// Check the cost parameters while resolving the field names into readers
-/// and the signals' names into their columns.
+/// Checks the cost parameters, resolving field names into readers and signals' names into columns.
 fn least_cost_of(
     p: &LeastCostParams,
     signals: &[SignalColumn],
@@ -230,10 +227,9 @@ fn least_cost_of(
     })
 }
 
-/// What a prefix depth breaks against the view that carries a request's
-/// block hashes: `under` when it holds no whole block of the view's block
-/// size, `over` when a request carries no block that deep
-/// ([`ViewSpec::compare_depth`]).
+/// What a prefix depth breaks against the view that carries a request's block hashes: `under` when
+/// it holds no whole block of the view's block size, `over` when a request carries no block that
+/// deep ([`ViewSpec::compare_depth`]).
 fn depth_edge(
     depth: u32,
     gates: Gates,
@@ -248,15 +244,12 @@ fn depth_edge(
     }
 }
 
-/// A consistent-hash stage's prefix depths against the view. A key ends
-/// with the last whole block at or under its depth, so `prefix_tokens` and
-/// each of the view's boundaries hold at least one block and no more blocks
-/// than a request carries. Under a host that lends its ring a profile the
-/// lent ring places is held to neither bound: that ring keys a prompt by
-/// its heads, cut in tokens
-/// ([`StageRegistry::lending_rings`](crate::stages::StageRegistry::lending_rings)).
-/// Every other profile of such a host is held to both
-/// ([`check_own_rings`]).
+/// A consistent-hash stage's prefix depths against the view. A key ends with the last whole block
+/// at or under its depth, so `prefix_tokens` and each of the view's boundaries hold at least one
+/// block and no more blocks than a request carries. Under a host that lends its ring
+/// ([`StageRegistry::lending_rings`](crate::stages::StageRegistry::lending_rings)), a profile the
+/// lent ring places is held to neither bound: that ring keys a prompt by its heads, cut in tokens.
+/// Every other profile of such a host is held to both ([`check_own_rings`]).
 fn check_prefix_depth(
     stage: &ScoreStage,
     gates: Gates,
@@ -297,14 +290,12 @@ fn check_prefix_depth(
     Ok(())
 }
 
-/// [`check_prefix_depth`] for each `consistent-hash` stage of a profile
-/// that keys by its own blocks under a host that lends its ring. The
-/// document's check asks the built engine which profiles the lent ring
-/// places
+/// [`check_prefix_depth`] for each `consistent-hash` stage of a profile that keys by its own blocks
+/// under a host that lends its ring. The document's check asks the built engine which profiles the
+/// lent ring places
 /// ([`Engine::placed_by_a_lent_ring`](crate::engine::Engine::placed_by_a_lent_ring)),
-/// and holds every other one here to what [`check_profile`] holds a
-/// profile to over any other catalog. A depth is written with its stage's
-/// parameters, and a stage named bare sets none.
+/// and holds every other one here to what [`check_profile`] holds a profile to over any other
+/// catalog. A depth is written with its stage's parameters; a stage named bare sets none.
 pub(super) fn check_own_rings(
     name: &str,
     p: &ProfileSpec,
@@ -324,29 +315,21 @@ fn built_scorer(scorer: impl Scorer + 'static) -> Box<dyn Scorer> {
     Box::new(scorer)
 }
 
-/// The gates a profile's affinity stages share: the spill gate of its
-/// `prefix-affinity` entry, the fleet gate of its `kv-pressure` entry and
-/// the view's block size. Of two entries of a kind that write parameters
-/// the last one's stand here, and the defaults where none does; a
-/// `prefix-affinity` scorer spills by its own entry's gate. A
-/// `warmup-slice` follows this spill gate by its `rel` and `abs`, so beside
-/// one `check_profile` refuses `prefix-affinity` entries that write two.
+/// The gates a profile's affinity stages share: the fleet gate of its `kv-pressure` entry and the
+/// view's block size. Each `prefix-affinity` scorer spills by its own entry's gate, and
+/// `warmup-slice` reads no spill gate.
 fn gates_of(p: &ProfileSpec, view: &ViewSpec) -> Gates {
-    let mut affinity = None;
     let mut kv = None;
     for entry in &p.score {
-        match entry {
-            ScoreSpec::Params(ScoreStage::PrefixAffinity(params)) => affinity = Some(params),
-            ScoreSpec::Params(ScoreStage::KvPressure(params)) => kv = Some(params),
-            _ => {}
+        if let ScoreSpec::Params(ScoreStage::KvPressure(params)) = entry {
+            kv = Some(params);
         }
     }
-    Gates::of(affinity, kv, view.block_size)
+    Gates::of(None, kv, view.block_size)
 }
 
-/// The load-aware scoring composition used by the cache-aware preset.
-/// Match the built-ins, not the profile name: pairs and serialized
-/// documents may use the same composition under another name.
+/// The load-aware scoring composition used by the cache-aware preset, matched by the built-ins and
+/// not the profile name: pairs and serialized documents may use it under another name.
 fn has_backend_queue(score: &[ScoreSpec]) -> bool {
     // Built-in names are reserved. Only scored() may invoke a registered factory.
     score.iter().map(ScoreSpec::name).eq([
@@ -358,23 +341,20 @@ fn has_backend_queue(score: &[ScoreSpec]) -> bool {
 }
 
 /// The least a send to a holder counts in the profile's count of sends
-/// ([`SentSettings::uncached_floor`]): `Some` where a `prefix-affinity`
-/// entry of the profile writes `spill.uncached_credit: true`. It is the
-/// profile's mean prefill ([`mean_prefill`]): the classic policy floors
-/// the credit at its load scorer's mean prefill. A profile that writes the
-/// word and holds no reader of the count builds no count, and the word
-/// does nothing there.
+/// ([`SentSettings::uncached_floor`]): `Some` where a `prefix-affinity` entry of the profile writes
+/// `spill.uncached_credit: true`. It is the profile's mean prefill ([`mean_prefill`]): the
+/// classic policy floors the credit at its load scorer's mean prefill. A profile that writes the
+/// word and holds no reader of the count builds no count, and the word does nothing there.
 fn uncached_floor(p: &ProfileSpec) -> Option<u32> {
     credited_at(p)?;
     Some(mean_prefill(p))
 }
 
-/// The mean prefill the profile's `least-load` entry writes, the last such
-/// entry's where several write one, and the parameter's default where
-/// none does: the floor of a count that credits a send's remainder. It is
-/// the floor of the profile's own count ([`uncached_floor`]), and of the
-/// count an admission's load limit reads `sent.uncached_tokens` from, where the
-/// side's first binding names the profile.
+/// The mean prefill the profile's `least-load` entry writes, the last such entry's where several
+/// write one, and the parameter's default where none does: the floor of a count that credits a
+/// send's remainder. It is the floor of the profile's own count ([`uncached_floor`]), and of the
+/// count an admission's load limit reads `sent.uncached_tokens` from, where the side's first
+/// binding names the profile.
 pub(super) fn mean_prefill(p: &ProfileSpec) -> u32 {
     let mean = p.score.iter().rev().find_map(|entry| match entry {
         ScoreSpec::Params(ScoreStage::LeastLoad(params)) => params.mean_prefill_tokens,
@@ -395,10 +375,9 @@ fn credited_at(p: &ProfileSpec) -> Option<usize> {
     })
 }
 
-/// The stage's scorer, with its profile's gates and the view's boundaries.
-/// A scorer that reads a load report is made under the build's age limit,
-/// the one `from.reports` holds: the function is handed no view to read
-/// another from. `sent` hands out the profile's count of sends.
+/// The stage's scorer, with its profile's gates and the view's boundaries. A scorer that reads a
+/// load report is made under the build's age limit, the one `from.reports` holds: no view is handed
+/// here to read another from. `sent` hands out the profile's count of sends.
 fn scorer_of(
     stage: &ScoreStage,
     gates: Gates,
@@ -423,10 +402,9 @@ fn scorer_of(
         ScoreStage::FewestSessions(_) => built_scorer(FewestSessions),
         ScoreStage::SessionAffinity(_) => built_scorer(SessionAffinity),
         ScoreStage::PrefixAffinity(p) => {
-            // The entry spills by the gate it writes itself. The KV gate
-            // and the block size stay the profile's. Its uncached credit
-            // is the profile's count's ([`uncached_floor`]): the stage
-            // reads nothing of it.
+            // The entry spills by the gate it writes itself; the KV gate and the block size stay
+            // the profile's. Its uncached credit is the profile's count's ([`uncached_floor`]): the
+            // stage reads none of it.
             let own = Gates::of(Some(p), None, None);
             let gates = Gates {
                 rel: own.rel,
@@ -434,12 +412,10 @@ fn scorer_of(
                 prefix_margin_tokens: own.prefix_margin_tokens,
                 ..gates
             };
-            // A decay or a temperature above zero builds the stage's
-            // second type: it ranks its holders by their decayed matches
-            // and draws among them. So does an accounting time the stage
-            // reads: under it the stage reads every holder too. Without
-            // the three the stage is the one it was: its passes hold
-            // nothing of them.
+            // A decay or a temperature above zero builds the stage's second type: it ranks its
+            // holders by their decayed matches and draws among them. So does an accounting time the
+            // stage reads: under it the stage reads every holder too. Without the three the stage
+            // is the one it was: its passes hold nothing of them.
             let above = |written: Option<f32>| written.is_some_and(|value| value > 0.0);
             let timed = p.accounting_time() != 0;
             if above(p.decay) || above(p.temperature) || timed {
@@ -473,12 +449,11 @@ fn scorer_of(
     })
 }
 
-/// The profile's picker. The catalog is asked for a name first, as it is
-/// for a filter: a picker it builds from the document's map is handed what
-/// stands under the name, a picker registered with no parameter is written
-/// by its name alone, and a name it does not hold is refused as unknown
-/// whatever is written under it. `sent` hands a factory that asks for it
-/// the profile's count of sends.
+/// The profile's picker. The catalog is asked for the name first, as for a filter ([`filtered`]): a
+/// name it does not hold is refused as unknown whatever is written under it. A picker it builds
+/// from the document's map is handed what stands under the name; one registered with no parameter
+/// is written by its name alone. `sent` hands a factory that asks for it the profile's count of
+/// sends.
 fn picker_of(
     pick: &PickSpec,
     profile: &str,
@@ -586,15 +561,13 @@ fn picker_of(
                 })?;
                 made(build, params.clone(), sent)
             }
-            // A picker registered with no parameter is written by its name
-            // alone: whatever stands under it is refused.
+            // A picker registered with no parameter is written by its name alone: whatever
+            // stands under it is refused (see `filtered`).
             Some(Found::Built(_)) => Err(SpecError::BadField {
                 path: path(),
                 value: written.to_string(),
                 reason: "left out: this picker takes no parameter, write its bare name",
             }),
-            // A plugin's picker is written by its name alone, as a picker
-            // registered with no parameter is.
             None if named_plugin(name, from, path)?.is_some() => Err(SpecError::BadField {
                 path: path(),
                 value: written.to_string(),
@@ -607,13 +580,11 @@ fn picker_of(
     }
 }
 
-/// The refusal of a document that names a host's stage under one of the
-/// names the engine refuses under
-/// ([`KEPT`](crate::engine::decision::KEPT)): a shed under such a name
-/// reads as the engine's word, so no document runs a stage registered
-/// under one. The registry takes such a stage, and the catalog's lookup
-/// says so where a document names it ([`Found::Kept`]), ahead of any
-/// build. `path` is the stage's own, and names the profile.
+/// The refusal of a document that names a host's stage under one of the names the engine refuses
+/// under ([`KEPT`](crate::engine::decision::KEPT)), whatever is written under it: a shed under such
+/// a name reads as the engine's word, so no document runs a stage registered under one. The
+/// registry takes such a stage, and the catalog's lookup says so where a document names it
+/// ([`Found::Kept`]), ahead of any build. `path` is the stage's own, and names the profile.
 fn kept_name(path: String, kind: StageKind, name: &str) -> SpecError {
     SpecError::BadStage {
         path,
@@ -623,12 +594,11 @@ fn kept_name(path: String, kind: StageKind, name: &str) -> SpecError {
     }
 }
 
-/// The refusal of a document that names a stage whose build answers
-/// another name than the one it is registered under: a factory that
-/// reads the document's map, and a plain factory, whose stage the
-/// catalog's lookup dropped ([`Found::Misnamed`]). So the name a document
-/// writes is the name its stage answers at that build. `path` is the
-/// stage's own, and names the profile.
+/// The refusal of a document that names a stage whose build answers another name than the one it is
+/// registered under: a factory that reads the document's map, once built from it, and a plain
+/// factory, whose stage the catalog's lookup dropped ([`Found::Misnamed`]) whatever is written
+/// under it. So the name a document writes is the name its stage answers at that build. `path` is
+/// the stage's own, and names the profile.
 fn misnamed(path: String, kind: StageKind, named: &str, answers: &str) -> SpecError {
     SpecError::BadStage {
         path,
@@ -636,11 +606,10 @@ fn misnamed(path: String, kind: StageKind, named: &str, answers: &str) -> SpecEr
     }
 }
 
-/// Holds a stage the catalog built with no context to the signal cells,
-/// as [`StageBuild::built`] holds one a factory built under a context. It
-/// resolved no signal, so its needs declare no cells: a host would hand
-/// cells nothing reads. `remedy` is what the stage's author can do, and
-/// `path` is the stage's own, made where a refusal names it.
+/// Holds a stage the catalog built with no context to the signal cells, as [`StageBuild::built`]
+/// holds one a factory built under a context: it resolved no signal, so its needs declare no cells
+/// (a host would hand cells nothing reads). `remedy` is what the stage's author can do; `path` is
+/// the stage's own, made where a refusal names it.
 fn no_cells_without_a_context(
     needs: Needs,
     remedy: &'static str,
@@ -649,10 +618,9 @@ fn no_cells_without_a_context(
     StageBuild::held_to_cells(false, needs, remedy).map_err(|error| error.at(&path()))
 }
 
-/// The document's hold on the plugin an entry names, where `name` is a
-/// plugin's: `None` for a name that is no plugin's. A plugin the catalog
-/// holds and the document's `plugins` block leaves out is refused at
-/// `path`, the entry's own.
+/// The document's hold on the plugin an entry names, where `name` is a plugin's: `None` for a name
+/// that is no plugin's. A plugin the catalog holds and the document's `plugins` block leaves out is
+/// refused at `path`, the entry's own.
 fn named_plugin<'a>(
     name: &str,
     from: StageInputs<'a>,
@@ -670,26 +638,21 @@ fn named_plugin<'a>(
     Ok(None)
 }
 
-/// Holds a plugin's stage to the signal cells, as
-/// [`no_cells_without_a_context`] holds a stage the catalog built: it
-/// resolved no signal, so its row's needs declare no cells.
+/// Holds a plugin's stage to the signal cells, as [`no_cells_without_a_context`] does: it resolved
+/// no signal, so its row's needs declare no cells.
 fn no_cells_in_a_plugins_row(needs: Needs, path: impl FnOnce() -> String) -> Result<(), SpecError> {
     no_cells_without_a_context(needs, "leave the need unset in the plugin's row", path)
 }
 
-/// What a filter entry stands for.
 enum Filtered<'a> {
-    /// A built-in, by the parameters the document wrote.
     Typed(&'a FilterStage),
-    /// A filter the catalog built.
     Built(Box<dyn Filter>),
 }
 
-/// What the entry at `index` of a profile's list stands for. The catalog
-/// is asked for the name first: a name it does not hold is refused as
-/// unknown whatever is written under it. `at` is the profile's path: the
-/// entry's own is written where a refusal names it, so an entry that
-/// validates builds none.
+/// What the entry at `index` of a profile's list stands for. The catalog is asked for the name
+/// first: a name it does not hold is refused as unknown whatever is written under it. `at` is the
+/// profile's path: the entry's own is written where a refusal names it, so an entry that validates
+/// builds none.
 fn filtered<'a>(
     entry: &'a FilterSpec,
     profile: &str,
@@ -724,11 +687,7 @@ fn filtered<'a>(
         Ok(Filtered::Built(filter))
     };
     match (from.catalog.find_filter(name), entry) {
-        // A host's filter under a name the engine keeps, whatever is
-        // written under it.
         (Some(Found::Kept), _) => Err(kept_name(path(), StageKind::Filter, name)),
-        // A plain filter whose build answers another name, whatever is
-        // written under it.
         (Some(Found::Misnamed(answers)), _) => {
             Err(misnamed(path(), StageKind::Filter, name, answers))
         }
@@ -740,8 +699,7 @@ fn filtered<'a>(
             value: name.to_string(),
             reason: "a filter added in code: a built-in's parameters are typed",
         }),
-        // A built-in's parameters are the validator's to check, under a
-        // name the catalog holds.
+        // A built-in's parameters are the validator's to check, under a name the catalog holds.
         (Some(Found::Built(_) | Found::With(_)), FilterSpec::Params(stage)) => {
             Ok(Filtered::Typed(stage))
         }
@@ -771,9 +729,8 @@ fn filtered<'a>(
             })?;
             made(build, params.clone(), sent)
         }
-        // A name the catalog holds no filter under: a plugin's, written by
-        // its name alone as a filter registered with no parameter is, or
-        // unknown.
+        // A name the catalog holds no filter under: a plugin's, written by its name alone as a
+        // filter registered with no parameter is, or unknown.
         (None, entry) => match (named_plugin(name, from, path)?, entry) {
             (Some(plugin), FilterSpec::Name(_)) => {
                 let filter = plugin.hold.filter(plugin.failure);
@@ -798,9 +755,8 @@ fn filtered<'a>(
     }
 }
 
-/// The stage's filter, made under the build's age limit of load reports,
-/// the one `from.reports` holds. `sent` hands out the profile's count of
-/// sends.
+/// The stage's filter, made under the build's age limit of load reports, the one `from.reports`
+/// holds. `sent` hands out the profile's count of sends.
 fn filter_of(
     stage: &FilterStage,
     from: StageInputs<'_>,
@@ -815,13 +771,11 @@ fn filter_of(
     }
 }
 
-/// One worker's capacity as the field `field` under `at` writes it: a
-/// finite number above zero, or a signal the document declares, with its
-/// column. Under a signal the number is that of a capacity of one: a
-/// row's value scales it. The rule of `has-room` writes it as
-/// `capacity_per_worker` and an admission's load limit as `limit`: the two
-/// hold a number and a signal alike. A load limit's `limit` takes one name
-/// more, the running window, ahead of this resolver
+/// One worker's capacity as the field `field` under `at` writes it: a finite number above zero, or
+/// a signal the document declares, with its column. Under a signal the number is that of a capacity
+/// of one: a row's value scales it. The rule of `has-room` writes it as `capacity_per_worker` and
+/// an admission's load limit as `limit`: the two hold a number and a signal alike. A load limit's
+/// `limit` takes one name more, the running window, ahead of this resolver
 /// ([`limit_of`](super::admission::limit_of)).
 pub(super) fn capacity_of(
     capacity: &Capacity,
@@ -847,12 +801,10 @@ pub(super) fn capacity_of(
     }
 }
 
-/// Check the rule's parameters while resolving the field names into
-/// readers and the signals' names into their columns. Only a term that
-/// reads sends makes the profile's count. A rule that still writes the
-/// word `capacity` is refused first, by that word's own path: its author
-/// is told where the word is written now, never that the new word is
-/// unset.
+/// Checks the rule's parameters, resolving field names into readers and signals' names into
+/// columns. Only a term that reads sends makes the profile's count. A rule that still writes the
+/// word `capacity` is refused first, by that word's own path: its author is told where the word is
+/// written now, never that the new word is unset.
 fn has_room_of(
     p: &HasRoomParams,
     signals: &[SignalColumn],
@@ -873,8 +825,7 @@ fn has_room_of(
     let mut request_tokens = 0.0;
     let mut output_tokens = 0.0;
     for (name, &coefficient) in &p.used {
-        // The request's own values are read off the request: no term of a
-        // worker stands for one.
+        // The request's own values are read off the request: no term of a worker stands for one.
         let term = if name == HasRoomRule::REQUEST_TOKENS || name == HasRoomRule::OUTPUT_TOKENS {
             None
         } else {
@@ -906,12 +857,11 @@ fn has_room_of(
         return Err(at.bad("capacity_per_worker", window, WINDOW_ELSEWHERE));
     }
     let (capacity, capacity_signal) = capacity_of(capacity, signals, at, "capacity_per_worker")?;
-    // Under a capacity that is a number, the request's own values alone are
-    // one answer for every row: such a rule reads nothing of a worker, and
-    // it keeps every row or steps aside. A signal in the sum reads a worker,
-    // and so does a capacity read of each worker, so both are settled
-    // first. Every name of such a rule is the request's, since any other
-    // became a term or was refused: the refusal names the first of them.
+    // Under a capacity that is a number, the request's own values alone are one answer for every
+    // row: such a rule reads nothing of a worker, and it keeps every row or steps aside. A signal
+    // in the sum reads a worker, and so does a capacity read of each worker, so both are settled
+    // first. Every name of such a rule is the request's, since any other became a term or was
+    // refused: the refusal names the first of them.
     if terms.is_empty() && signal_terms.is_empty() && capacity_signal.is_none() {
         return Err(at.bad(
             "used",
@@ -945,18 +895,15 @@ fn has_room_of(
     })
 }
 
-/// What a score entry stands for.
 enum Scored {
     /// A built-in, by its parameters: the written ones, or a bare name's
     /// defaults.
     Typed(ScoreStage),
-    /// A scorer the catalog built, with its weight.
     Built(WeightedScorer),
 }
 
-/// The stage a score entry stands for. The catalog is asked for the name
-/// first: a name it does not hold is refused as unknown whatever is written
-/// under it, so a misspelt built-in reads its name and not a key it carries.
+/// The stage a score entry stands for. The catalog is asked for the name first, as in [`filtered`],
+/// so a misspelt built-in reads its name and not a key it carries.
 fn scored(
     entry: &ScoreSpec,
     profile: &str,
@@ -996,11 +943,7 @@ fn scored(
         )?;
     }
     match (entry, found) {
-        // A host's scorer under a name the engine keeps, whatever is
-        // written under it.
         (_, Found::Kept) => Err(kept_name(at.sub(name).0, StageKind::Scorer, name)),
-        // A plain scorer whose build answers another name, whatever is
-        // written under it.
         (_, Found::Misnamed(answers)) => {
             Err(misnamed(at.sub(name).0, StageKind::Scorer, name, answers))
         }
@@ -1071,9 +1014,8 @@ fn scored(
     }
 }
 
-/// One order of a stage's parameters for its factory, the canonical bytes
-/// and the digest: the keys of every map in order, whatever order the
-/// document wrote them in.
+/// One order of a stage's parameters for its factory, the canonical bytes and the digest: the keys
+/// of every map in order, whatever order the document wrote them in.
 fn in_key_order(params: &mut serde_json::Map<String, serde_json::Value>) {
     params.sort_keys();
     params
@@ -1120,12 +1062,10 @@ fn check_added_weight(value: &serde_json::Value, at: &At) -> Result<f32, SpecErr
     Ok(weight)
 }
 
-/// A profile's accounting time, in milliseconds: the longest any
-/// `prefix-affinity` stage of it reads
-/// ([`PrefixAffinityParams::accounting_time`]), and `0` where none reads
-/// one. The engine over worker lists reads its record of sent prefixes
-/// under it (`Engine::accounting_for`), and holds a time past its own
-/// longest to that.
+/// A profile's accounting time, in milliseconds: the longest any `prefix-affinity` stage of it
+/// reads ([`PrefixAffinityParams::accounting_time`]), and `0` where none reads one. The engine over
+/// worker lists reads its record of sent prefixes under it (`Engine::accounting_for`), and holds a
+/// time past its own longest to that.
 ///
 /// [`PrefixAffinityParams::accounting_time`]: crate::document::spec::stages::PrefixAffinityParams::accounting_time
 pub(super) fn accounting_of(profile: &ProfileSpec) -> u32 {
@@ -1137,22 +1077,18 @@ pub(super) fn accounting_of(profile: &ProfileSpec) -> u32 {
     u32::try_from(longest).unwrap_or(u32::MAX)
 }
 
-/// A profile as [`check_profile`] built it: the profile, whether it keeps a
-/// session key on its worker, and the count of sends its stages read, where
-/// one of them asked for it.
+/// A profile as [`check_profile`] built it: the profile, whether it keeps a session key on its
+/// worker, and the count of sends its stages read, where one of them asked for it.
 type BuiltProfile = (Profile, bool, Option<Arc<DispatchCredit>>);
 
-/// One profile's stages, built, and whether the profile keeps a session
-/// key on its worker over the overload veto. `depth` is deepened to what
-/// the built stages read of a request's block hashes.
+/// One profile's stages, built, and whether the profile keeps a session key on its worker over the
+/// overload veto. `depth` is deepened to what the built stages read of a request's block hashes.
 ///
-/// The build reads four values of the view and no header: the block size,
-/// the boundaries and the bound of block hashes off `view`, and the age
-/// limit of load reports through `from`, whose reading the document's
-/// build makes of the view's field. The keep of a profile across a new
-/// header list rests on that (`AppliedSpec::keep_from`). `shared` answers
-/// the count of sends that an earlier profile's stages asked for under the
-/// same two send settings.
+/// The build reads four values of the view and no header: the block size, the boundaries and the
+/// bound of block hashes off `view`, and the age limit of load reports through `from`, whose
+/// reading the document's build makes of the view's field. The keep of a profile across a new
+/// header list rests on that (`AppliedSpec::keep_from`). `shared` answers the count of sends that
+/// an earlier profile's stages asked for under the same two send settings.
 pub(super) fn check_profile(
     name: &str,
     p: &ProfileSpec,
@@ -1203,9 +1139,6 @@ pub(super) fn check_profile(
     let mut scorers = Vec::with_capacity(p.score.len());
     let mut by_key = false;
     let mut kv_gate = None;
-    let mut spill_gate = None;
-    let mut other_spill = None;
-    let mut sliced = false;
     for (i, entry) in p.score.iter().enumerate() {
         let entry_at = At::new(format!("{}.score[{i}]", at.0));
         let stage = match scored(entry, name, &entry_at, from, settings, &mut sent)? {
@@ -1244,28 +1177,6 @@ pub(super) fn check_profile(
                     ));
                 }
             }
-        }
-        // A `prefix-affinity` scorer spills by its own gate; a warm-up slice
-        // asks the shared one with no held tokens: its `rel` and `abs` alone.
-        match &stage {
-            ScoreStage::PrefixAffinity(params) if other_spill.is_none() => {
-                let own = Gates::of(Some(params), None, None);
-                let first = *spill_gate.get_or_insert(own);
-                if own.rel != first.rel || own.abs != first.abs {
-                    other_spill = Some((i, own, first));
-                }
-            }
-            ScoreStage::WarmupSlice(_) => sliced = true,
-            _ => {}
-        }
-        if let Some((entry, own, first)) = other_spill.take_if(|_| sliced) {
-            let spill_at = At::new(format!("{}.score[{entry}].prefix-affinity.spill", at.0));
-            let reason = "the limit the profile's first prefix-affinity entry writes: a warmup-slice follows one spill gate, so beside one the entries write the same rel and abs";
-            return Err(if own.rel == first.rel {
-                spill_at.bad("abs", own.abs, reason)
-            } else {
-                spill_at.bad("rel", own.rel, reason)
-            });
         }
         // A lent ring reads no block. Under a host that lends its ring a
         // depth is held to the view's blocks behind the engine's build, in

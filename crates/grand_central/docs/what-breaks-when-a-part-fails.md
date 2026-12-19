@@ -57,6 +57,7 @@ This table says what each section of this page means for such a gateway:
 - It also happens where an answer gives only workers that the gateway cannot send to: ones its own [circuit breaker](#a-worker-fails) shuts out, or ones it does not know yet.
 - It decides under the spec the controller last sent it.
 - Before the first one arrives, it runs the spec that its own flags imply.
+- A gateway is not ready until its first worker list arrives from the controller, so a gateway started during an outage adds no capacity.
 - A gateway under a controller polls no worker's load, so its own engine decides with no load report.
 - The stages that read a worker's load then do what they do with no report: [The load reports stop](#the-load-reports-stop) names them.
 - Such a gateway judges no worker overloaded, and runs no health check.
@@ -66,8 +67,13 @@ This table says what each section of this page means for such a gateway:
 - A spec can set rate limits: each allows a *budget* of requests or tokens, for each *tenant* (the caller that a request belongs to) or for all together.
 - A budget refills evenly, the whole amount in a minute.
 - For the requests it decides by itself, each gateway counts those limits by itself, and may hand out only its `share` of each budget.
-- `share` is a field of the spec's admission, `admissions.NAME.share`, and `auto` by default: in this build each gateway then hands out a whole budget.
-- So set it to one over the number of gateways: [Several gateways](rate-limit-tenants.md#several-gateways) has the rule.
+- `share` is a field of the spec's admission, `admissions.NAME.share`, and `auto` by default: under a controller each gateway divides each budget by the controller's count of gateways.
+- Until a gateway's first count is in force, `auto` in a spec the controller sent reads as a share of 0.
+  The gateway then reads not ready, and a rate limit has room for no request: where it refuses one, the retry hint is one second.
+- While the controller is unreachable, the gateway keeps the last count.
+- A controller whose build states no count leaves the gateway the whole of each budget, as one gateway alone.
+  So does one that left ahead of its first count, once the gateway has had no link to a controller for 10 seconds.
+- Set `share` to a number to fix the part: [Several gateways](rate-limit-tenants.md#several-gateways) has the rule.
 - An answer `Busy` means the same: decide this one yourself.
 - `smg_grand_central_decide_busy_total` counts the controller's `Busy` answers, and `smg_grand_central_decide_budget_outlasted_total` the decisions it dropped because too little time was left.
 - A controller that is down raises neither counter: its `/readiness` no longer answers 200.
@@ -115,7 +121,7 @@ This table says what each section of this page means for such a gateway:
 - It must also have gone 5 seconds with no change to a worker or a status.
 - It also counts as proven 120 seconds after the controller becomes the leader.
 - Once the list is proven, the controller decides again, and tells each held watch to start again: its gateway must then read the whole new list.
-- The controller's log says so in one line, and no series does: `the list of workers is proven: a held watch is told to start again`.
+- The controller's log says so in one line, `the list of workers is proven: a held watch is told to start again`, and `smg_grand_central_worker_list_unproven` falls from 1 to 0.
 - `smg_grand_central_state` reads `leader` before that, and `smg_grand_central_decide_busy_total` rises under `reason="unspecified"` while the controller decides nothing.
 - Other causes raise that reason too, and a second counter splits them by `cause`: `smg_grand_central_decide_no_decision_total`.
 - An unproven list is not among that counter's causes.
@@ -171,7 +177,7 @@ This table says what each section of this page means for such a gateway:
 - The new leader restores the listed requests and session pins whose workers it knows; it restores a pin only under a spec whose bindings name a sessions rule.
 - A listed request whose worker it does not know is not restored, as [after a restart](#the-controller-restarts).
 - For each gateway, the new leader writes one log line, `a gateway is welcomed`: its fields `leases_restored` and `pins_restored` count what it restored.
-- Its fields `leases` and `pins` count what the gateway listed, and no series counts either.
+- Its fields `leases` and `pins` count what the gateway listed, and `smg_grand_central_hello_leases_total` and `smg_grand_central_hello_pins_total` count both by `result`.
 - Each gateway also asks the new leader once for each [held request](#a-held-request), with its ticket.
 - The new leader keeps the number of a ticket that an older leader issued, so that request keeps its place among the held requests that have asked.
 - Under a new leader that copied no worker list, a held request can still lose its place, as [after a restart](#the-controller-restarts).

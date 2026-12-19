@@ -62,7 +62,7 @@ Useful switches of `run`:
 |---|---|
 | `--cells plain,turn-fifo` | Runs these cells with the cell each is read beside, and that cell's own: by the head's table, or the base's where the head's names none. |
 | `--set nightly` | Runs the cells of one set of the head's table in the place of `--cells`. `pull-request`, the default, is the whole run. |
-| `--sizes 8,512` | Runs these pool sizes, or `--sizes full` for 8, 16, 64, 256 and 512. |
+| `--sizes 8,512` | Runs these pool sizes, or `--sizes full` for 8, 16, 64, 256 and 512. A size outside the pools a cell states refuses the run. |
 | `--repeats 5` | Interleaved repeats a side. The default is the gate file's `repeats`, 3. |
 | `--counts 2000,6000` | Two run lengths in the place of the table's. A cell that states its own keeps them. |
 | `--counters off` | Counts no instructions. The default counts them where `perf stat` can. |
@@ -107,7 +107,19 @@ A cell is one line of one of Grand Central's own bench programs.
 | `eviction` | An arrival that puts a placed request out, takes a ticket and is placed in its turn. |
 | `sessions`, `sessions-first` | A session that comes back, and a session's first request. |
 | `sessions-no-key` | That document with a request that carries no session header. |
+| `sessions-ruled` | A returning sticky session under `session-affinity` and `least-load` (`best`) with a route `admits` rule. |
 | `consistent-hashing`, `consistent-hashing-no-key` | A keyed decision on the `consistent_hashing` preset's ring, and an unkeyed one through `place`. |
+| `consistent-hashing-by-header`, `consistent-hashing-by-header-no-key` | The same keyed and unkeyed ring decisions behind a binding matching the session-key header. |
+| `random`, `round-robin`, `passthrough` | A plain decision under each of those presets, which one pick of its picker decides. |
+| `least-load` | A plain decision under the `least_load` preset, which reads every worker's report. |
+| `bucket`, `pair-bucket` | A single request and a pair under the `bucket` preset: its scorer leads a pair's prefill alone. |
+| `prefix-hash` | A request with no routing key under the `prefix_hash` preset, keyed by its prompt's first 256 tokens. |
+| `manual` | A returning routing key under the `manual` preset, placed by its pin. |
+| `cache-aware`, `cache-aware-held` | A conversation's turn under the `cache_aware` preset, whose holder the host's token tree names, or its cache-event index. |
+| `cache-aware-no-holder` | That preset over a prompt no worker holds, beside an index that holds another prompt's block. |
+
+Every shipped preset has a cell that runs it as its own document through `place`: `plain` is `power_of_two`'s.
+A unit test names a preset that has none.
 
 The rest of the table measures individual stages, composed profiles and the work around a decision.
 Only `--cell composed` accepts `--profile`, `--keep-all`, `--constant` and `--plain-stages`.
@@ -153,6 +165,10 @@ Use `--tenants` with `--admission enforced-queue` or a plain `place` request tha
 The wait requests under `--put-out 2` and `--put-out 3` carry no tenant.
 For counted runs above 65,536 tenants, each caller must cover the warm-up seeds, at least 4,096 or eight per worker, whichever is larger.
 The total across callers must fit 65,536 counters, including each caller's 256 untimed requests.
+
+A cell states its `smallest_size` or `largest_size` where its bench refuses a pool outside it.
+The ticket, turn and eviction cells run at two workers or more, `tenants-new` at 2,532 at the most, and `cache-aware-held` at 1,024 at the most.
+A run asked a size outside refuses before it measures, and names the cell: `cell cache-aware-held runs at 1024 workers at the most, not at 4096`.
 
 A cell's `set` is `pull-request`, the default, or `nightly`.
 A run that names no cell, or `--set pull-request`, runs the pull-request cells, and on the base alone each base pull-request cell that the head leaves out.
@@ -225,6 +241,7 @@ Ids are `<cell>/<workers>/<metric>`.
 A cell at one pool size is two plain runs of two lengths, and two counted runs more where instructions are counted.
 For instructions and allocation calls, what one decision costs is the difference of the two runs over the difference of their lengths.
 The setup and the untimed first decisions are in both runs, so they are in neither figure.
+A conversation's caller prepares its prompts by the run's length: `cache-aware` and `cache-aware-held` prepare the longer run's in both runs (`--prepared`), and state their own lengths.
 The time is the long run's mean, and the memory is the whole process's: the difference takes nothing out of them.
 Memory is read from `/proc/<pid>/status` from outside the process, with half a millisecond between two reads.
 Only Linux has that file, so elsewhere `run` stops at once with an error that names it.

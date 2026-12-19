@@ -1999,6 +1999,118 @@ async fn a_gateway_under_a_controller_asks_it_for_a_single_requests_worker() {
     served.expect("the controller stops clean");
 }
 
+/// The two gauges a gateway's page tells of its controller, each `None`
+/// where the page holds no row of it: the seconds the gateway has had no
+/// session with one, and the age of its worker list's last write.
+fn controller_gauges(app: &AppContext) -> [Option<f64>; 2] {
+    let engine = app.policy_registry.engine().expect("the gateway's engine");
+    let mut page = String::new();
+    engine.render_series(&mut page);
+    let families = [
+        "smg_policy_without_controller_seconds",
+        "smg_policy_worker_list_age_seconds",
+    ];
+    families.map(|family| {
+        let row = page
+            .lines()
+            .find_map(|line| line.strip_prefix(family)?.strip_prefix(' '));
+        row.map(|seconds| seconds.parse().expect("a gauge's seconds"))
+    })
+}
+
+/// A gateway's page tells how long the gateway has had no controller, and
+/// how old its worker list is. While its session stands the first gauge
+/// reads 0, and the second counts from the list's last write: the first
+/// list, then each change the controller tells. Once the controller is gone
+/// the first gauge counts from the session's end, and the list, which
+/// nobody writes now, ages on.
+#[tokio::test]
+async fn a_gateway_tells_how_long_it_has_had_no_controller_and_how_old_its_list_is() {
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let since = |from: Instant| from.elapsed().as_secs_f64();
+        tell(&store, &holder, "http://127.0.0.1:1", Role::Single, MODEL);
+        let app = gateway_following(address, "http://127.0.0.1:1").await;
+        let followed = || {
+            let [alone, age] = controller_gauges(&app);
+            alone == Some(0.0) && age.is_some()
+        };
+        until("a session that stands and a first list", followed).await;
+
+        // A change the controller tells is a write of the list: its age
+        // starts again there. A page read ahead of that write tells an age
+        // older than the change, whatever the wait.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let told = Instant::now();
+        tell(&store, &holder, "http://127.0.0.1:2", Role::Single, MODEL);
+        let written = || {
+            let [_, age] = controller_gauges(&app);
+            age.is_some_and(|age| age <= since(told))
+        };
+        until("the list's age behind a change", written).await;
+        assert_eq!(controller_gauges(&app)[0], Some(0.0), "the session stands");
+
+        // The controller is gone: the seconds count from the session's end.
+        let stopping = Instant::now();
+        stop.send(()).expect("the controller still serves");
+        let counted = || controller_gauges(&app)[0].is_some_and(|alone| alone > 0.0);
+        until("the seconds with no controller", counted).await;
+        let [alone, age] = controller_gauges(&app);
+        let (alone, age) = (alone.expect("under a controller"), age.expect("a list"));
+        assert!(alone <= since(stopping), "{alone} from the session's end");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let [later, older] = controller_gauges(&app);
+        assert!(
+            later.is_some_and(|later| later >= alone + 0.04),
+            "{later:?}"
+        );
+        assert!(older.is_some_and(|older| older >= age + 0.04), "{older:?}");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// A gateway that never reached its controller counts the seconds from its
+/// own start, and tells no age of a list it never wrote. A gateway under no
+/// controller tells neither gauge.
+#[tokio::test]
+async fn a_gateway_that_never_reached_its_controller_counts_from_its_start() {
+    let config = RouterConfig {
+        grand_central: true,
+        ..RouterConfig::default()
+    };
+    let alone = AppContext::from_config(config, 60, None, None)
+        .await
+        .expect("the gateway starts");
+    assert_eq!(controller_gauges(&alone), [None, None]);
+
+    let starting = Instant::now();
+    let app = strict_under_an_absent_controller(false).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let [seconds, age] = controller_gauges(&app);
+    let since = starting.elapsed().as_secs_f64();
+    let from_its_start = |seconds: f64| (0.04..=since).contains(&seconds);
+    assert!(seconds.is_some_and(from_its_start), "{seconds:?}");
+    assert_eq!(age, None, "no list was written");
+}
+
 /// A new folder for a case's lease file and its spec, removed with the
 /// value. A lease file's write returns once the file and its folder are
 /// synced, and a busy filesystem holds such a sync past the renew
@@ -6244,25 +6356,20 @@ async fn a_limit_by_tenant_its_controller_counts_refuses_the_tenant_over_it_alon
         );
 
         assert_eq!(generate_as(&router, Some(&other)).await, StatusCode::OK);
+        assert_eq!(limit_counted(admin, "passed").await, u64::from(BUDGET) + 1);
         assert_eq!(limit_counted(admin, "no-tenant").await, 0, "a tenant each");
         assert_eq!(generate_as(&router, None).await, StatusCode::OK);
-        let local = placed_without_controller(&app, &[]);
-        assert_eq!(answered + 2, counted_for_the_controller(&series) + local);
-        let uncounted = tokio::time::timeout(WITHIN, async {
-            loop {
-                let uncounted = limit_counted(admin, "no-tenant").await;
-                if uncounted != 0 {
-                    break uncounted;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        });
-        let uncounted = uncounted.await;
-        let uncounted = uncounted.expect("the controller counts a request of no tenant");
-        assert_eq!(uncounted, 1, "one request stated no tenant");
+        assert_eq!(counted_for_the_controller(&series), by_controller + 2);
+        assert_eq!(
+            limit_counted(admin, "no-tenant").await,
+            1,
+            "one request stated no tenant"
+        );
 
         stop.send(()).expect("the controller still serves");
     };
+    // Hold each ask for the controller's answer so a busy runner never drops one as late.
+    let gateway = placement::controller_answers_within(WITHIN, Box::pin(gateway));
     let (served, ()) = tokio::join!(served, gateway);
     served.expect("the controller stops clean");
 }

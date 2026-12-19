@@ -48,16 +48,16 @@ use tracing::instrument;
 use super::{
     crdt_kv::CrdtWatermark,
     dialer::Dialer,
-    metrics::{peer_connection_opened, record_ack, record_nack, record_peer_reconnect},
-    partition::PartitionDetector,
-    service::{
-        gossip::{
-            self,
-            gossip_server::{Gossip, GossipServer},
-            GossipMessage, NodeState, NodeStatus, NodeUpdate, Ping, PingReq, StreamMessage,
-        },
+    membership::{
         member_transition_line, notify_membership, status_of, write_member, ClusterState, Probe,
         Write,
+    },
+    metrics::{peer_connection_opened, record_ack, record_nack, record_peer_reconnect},
+    partition::PartitionDetector,
+    service::gossip::{
+        self,
+        gossip_server::{Gossip, GossipServer},
+        GossipMessage, NodeState, NodeStatus, NodeUpdate, Ping, PingReq, StreamMessage,
     },
     transport::{
         limits::MAX_MESSAGE_SIZE,

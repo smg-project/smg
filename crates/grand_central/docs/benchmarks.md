@@ -1,7 +1,7 @@
 # Benchmarks and regression gates
 
 The crate's benchmarks time a decision and the work around it: the view build, the store's writes, placement, the plugins and the service.
-Seven regression gates each hold rows of one benchmark against a pull request's base.
+Seven Criterion regression gates each hold rows of one benchmark against a pull request's base, and [`grand-central-perf`](../../grand_central_perf/README.md) is the main cost gate over the engine's decision cells.
 This page lists the benchmarks and the gates, and says how a gate judges.
 
 ## Run a benchmark
@@ -186,6 +186,12 @@ The same workflows run each benchmark once on a push to `main` that changes one 
 Those runs compare nothing.
 Where the base has no such bench file, the two store gates judge nothing either: the pull request's benchmark runs once.
 [Benchmark workflows](../../../CONTRIBUTING.md#benchmark-workflows) says how a fork turns the workflows on.
+
+Beside the gate files, the main cost gate is [`crates/grand_central_perf`](../../grand_central_perf/README.md).
+It runs Grand Central's bench programs base against head at 8, 64 and 512 workers.
+[Its workflow](../../../.github/workflows/benchmark-grand-central-perf.yml) runs for a pull request to `main` that changes a path it lists.
+That run fails on allocation calls, on valgrind instruction counts of the steady cells, on a gated cell gone from the head, and on scaling (`growth.toml`).
+Resident memory and time are reported only, and the speed bars are not read there.
 
 ## How a gate judges
 

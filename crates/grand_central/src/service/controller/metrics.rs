@@ -13,9 +13,12 @@
 //! a list from the holder of the worker objects, so none carries a
 //! recorder handle and a decision writes no series. The engine's shadow
 //! counts are read from the store's engine at each render too, and each
-//! series is added what its count grew by. Each held worker's load and the
-//! overloaded count are read from the objects and the load snapshot at each
-//! render, onto a recorder of that render's own.
+//! series is added what its count grew by. Each held worker's load, the
+//! overloaded count and the open circuit breakers are read from the objects
+//! and the load snapshot at each render, onto a recorder of that render's
+//! own. The election's failed steps and what a `Hello`'s pages restored are
+//! read from atomics too: the election's thread writes the first at a step,
+//! a session the second at its `Welcome`.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -28,7 +31,7 @@ use metrics::{Counter, Gauge, Key, KeyName, Label, Level, Metadata, Recorder};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle, PrometheusRecorder};
 use parking_lot::Mutex;
 use smg_worker::{
-    identity::basic::Worker,
+    identity::basic::{BasicWorker, Worker},
     kv_events::{
         port::ResyncReason, KvBatchDisposition, KvGapOutcome, KV_RESYNC_REASONS, KV_STREAM_ERRORS,
     },
@@ -47,8 +50,10 @@ use super::{
     decision_slots::{
         DecideCounter, DecideStats, ANSWER_TIME_BOUNDS, MATCH_RATIO_BUCKETS, MATCH_RATIO_SCALE,
     },
+    hello_pages::RestoreCounts,
     policy::generations::Generations,
     readiness::{Sample, State},
+    replication::election::{FailedStep, StepFailures},
     settings::Mismatches,
 };
 use crate::{
@@ -90,6 +95,18 @@ pub(crate) const REPLICATION_RESTORES_ASKED_TOTAL: &str =
 /// standby's sync as of first seeing that record or its loss, read at the take.
 /// A replica that runs no standby counts as not synced. A take of a lease nobody held, or of its own, is not counted.
 pub(crate) const LEASE_TAKEOVERS_TOTAL: &str = "smg_grand_central_lease_takeovers_total";
+/// Steps of this replica's election that failed, by `kind` ([`FailedStep`]).
+/// Each such step counts, where the log writes one line a streak.
+pub(crate) const ELECTION_STEP_FAILURES_TOTAL: &str =
+    "smg_grand_central_election_step_failures_total";
+/// `1` while this replica leads and its list of workers is unproven
+/// ([`MemoryStore::list_unproven`]), `0` otherwise and on every other replica.
+pub(crate) const WORKER_LIST_UNPROVEN: &str = "smg_grand_central_worker_list_unproven";
+/// The leases the pages of welcomed `Hello`s listed, by `result` (`restored`,
+/// `not_restored`). A pair's side counts as one, as its page lists it.
+pub(crate) const HELLO_LEASES_TOTAL: &str = "smg_grand_central_hello_leases_total";
+/// The session pins those pages listed, by the same `result`.
+pub(crate) const HELLO_PINS_TOTAL: &str = "smg_grand_central_hello_pins_total";
 /// Load polls by the arbitration's decision (`mode`: `poll`, `fallback`,
 /// `suppressed`; a suppressed one made no call): one for each worker on a
 /// connection, each time the arbitration decides for it. That can be more
@@ -244,6 +261,9 @@ pub(crate) const ENGINE_CACHE_HIT_RATE: &str = "smg_engine_cache_hit_rate";
 pub(crate) const ENGINE_KV_CAPACITY_TOKENS: &str = "smg_engine_kv_capacity_tokens";
 /// Overloaded workers per model label, including zero, even without a load report.
 pub(crate) const WORKERS_OVERLOADED: &str = "smg_workers_overloaded";
+/// Workers whose circuit breaker on this controller is open and inside its
+/// timeout: a filter that reads it, such as `healthy`, keeps them out.
+pub(crate) const CIRCUIT_BREAKERS_OPEN: &str = "smg_grand_central_circuit_breakers_open";
 /// Blocks the controller's KV index holds for each indexed worker.
 pub(crate) const KV_INDEX_BLOCKS: &str = "smg_kv_index_blocks";
 /// Distinct blocks the controller's KV index holds per model.
@@ -282,6 +302,13 @@ pub(crate) struct Metrics {
     restores: Counter,
     /// The lease's takeovers, `synced="false"` first, from that sample too.
     takeovers: [Counter; 2],
+    /// In the order of [`FailedStep::KINDS`], once the election runs.
+    step_failures: [Counter; FailedStep::KINDS.len()],
+    election: OnceLock<Arc<StepFailures>>,
+    list_unproven: Gauge,
+    /// The leases restored and not restored, then the pins.
+    hello: [[Counter; 2]; 2],
+    hello_restores: RestoreCounts,
     loads: LoadCounters,
     /// The health probes by worker type and result, in the order of
     /// [`ProbeTotals`]. Each joins the recorder at its first count, so a
@@ -342,24 +369,33 @@ impl HeldLoads {
                 WORKERS_OVERLOADED,
                 "Workers currently flagged overloaded and excluded from routing, by model",
             ),
+            (
+                CIRCUIT_BREAKERS_OPEN,
+                "Workers whose circuit breaker on this controller is open and inside its timeout: a filter that reads the breaker, such as healthy, keeps them out of a decision",
+            ),
         ];
         for (name, description) in descriptions {
             recorder.describe_gauge(KeyName::from_const_str(name), None, description.into());
         }
         let metadata = Metadata::new(module_path!(), Level::INFO, Some(module_path!()));
-        self.for_each_sample(|key, value| {
+        let open = self.for_each_sample(|key, value| {
             recorder.register_gauge(&key, &metadata).set(value);
         });
+        recorder
+            .register_gauge(&Key::from_name(CIRCUIT_BREAKERS_OPEN), &metadata)
+            .set(f64::from(open));
         page.push_str(&recorder.handle().render());
     }
 
     /// Count each worker once per model label. Aggregate backends sharing a gateway rank,
-    /// skipping ranks the report excludes.
-    fn for_each_sample(&self, mut sample: impl FnMut(Key, f64)) {
+    /// skipping ranks the report excludes. Returns the count of open breakers ([`breaker_open`]).
+    fn for_each_sample(&self, mut sample: impl FnMut(Key, f64)) -> u32 {
         let workers = self.registry.get_all_with_ids();
         let loads = Arc::clone(&self.loads.borrow());
         let mut overloaded = BTreeMap::<Label, u32>::new();
+        let mut open = 0;
         for (id, worker) in workers {
+            open += u32::from(breaker_open(worker.as_ref()));
             let models = model_labels(worker.as_ref());
             let flagged = u32::from(worker.is_overloaded());
             for model in &models {
@@ -406,6 +442,7 @@ impl HeldLoads {
                 f64::from(count),
             );
         }
+        open
     }
 }
 
@@ -431,7 +468,7 @@ impl HeldKv {
             ),
             (
                 KV_EVENTS_UNAVAILABLE,
-                "1 while a worker's backend serves no KV events (SubscribeKvEvents answered UNIMPLEMENTED: the engine's publisher is off), 0 once the worker leaves, by worker. Cache-aware routing is blind to such a worker's cache",
+                "1 while a worker's backend serves no KV events (SubscribeKvEvents answered UNIMPLEMENTED or FAILED_PRECONDITION: the engine's publisher is off or its relay failed to connect), 0 once events connect again or the worker leaves, by worker. Cache-aware routing is blind to such a worker's cache",
             ),
         ];
         for (name, description) in gauges {
@@ -568,6 +605,13 @@ impl HeldKv {
         }
         page.push_str(&recorder.handle().render());
     }
+}
+
+/// Whether the circuit breaker of `worker` reads open inside its timeout, by a read that
+/// moves no breaker. An object that is not a [`BasicWorker`] states no breaker.
+fn breaker_open(worker: &dyn Worker) -> bool {
+    let object = worker.as_any().downcast_ref::<BasicWorker>();
+    object.is_some_and(|object| object.circuit_breaker.load().open_window_left().is_some())
 }
 
 fn worker_label(id: &ObjectId, worker: &dyn Worker) -> Label {
@@ -719,6 +763,8 @@ struct DecideCounters {
 pub(crate) struct Scraped<'a> {
     pub(crate) store: StoreStats,
     pub(crate) outside: [u32; 2],
+    /// [`MemoryStore::list_unproven`] at the scrape.
+    pub(crate) list_unproven: bool,
     /// The store whose engine counted the shadow decisions this scrape
     /// shows ([`POLICY_SHADOW_DECISIONS_TOTAL`]). The render reads them of
     /// it under the scrape's lock. With none, the family is not written.
@@ -728,14 +774,14 @@ pub(crate) struct Scraped<'a> {
 impl Metrics {
     #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self::observing(Mismatches::default())
+        Self::observing(Mismatches::default(), RestoreCounts::default())
     }
 
     /// A recorder with the series registered and the start time set.
     ///
     /// No histogram lives on the recorder, so it needs no upkeep task:
     /// [`DECIDE_SECONDS`] is written beside its render.
-    pub(super) fn observing(mismatches: Mismatches) -> Self {
+    pub(super) fn observing(mismatches: Mismatches, hello_restores: RestoreCounts) -> Self {
         let recorder = PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let metadata = Metadata::new(module_path!(), Level::INFO, Some(module_path!()));
@@ -779,6 +825,27 @@ impl Metrics {
             KeyName::from_const_str(LEASE_TAKEOVERS_TOTAL),
             None,
             "Takes of the lease from another replica by this replica, by its standby's sync as of first seeing that replica's record or its loss, read at the take; a replica that runs no standby counts as not synced; a take of a lease nobody held, or of its own, is not counted".into(),
+        );
+        recorder.describe_counter(
+            KeyName::from_const_str(ELECTION_STEP_FAILURES_TOTAL),
+            None,
+            "Steps of this replica's election that failed, by kind: renew (a step or a release of the lease's holder returned an error), renew_late (a renewal landed on a fence that had closed), take (a step of a replica that held no lease, or its write of a term it was told, returned an error)".into(),
+        );
+        recorder.describe_gauge(
+            KeyName::from_const_str(WORKER_LIST_UNPROVEN),
+            None,
+            "1 while this replica leads and its list of workers is unproven, 0 otherwise".into(),
+        );
+        recorder.describe_counter(
+            KeyName::from_const_str(HELLO_LEASES_TOTAL),
+            None,
+            "Leases the pages of welcomed Hellos listed, by result (restored, not_restored); a pair's side counts as one".into(),
+        );
+        recorder.describe_counter(
+            KeyName::from_const_str(HELLO_PINS_TOTAL),
+            None,
+            "Session pins the pages of welcomed Hellos listed, by result (restored, not_restored)"
+                .into(),
         );
         recorder.describe_counter(
             KeyName::from_const_str(LOAD_POLLS_TOTAL),
@@ -891,6 +958,12 @@ impl Metrics {
         };
         let takeovers =
             ["false", "true"].map(|synced| counter(LEASE_TAKEOVERS_TOTAL, "synced", synced));
+        let step_failures =
+            FailedStep::KINDS.map(|kind| counter(ELECTION_STEP_FAILURES_TOTAL, "kind", kind));
+        let list_unproven =
+            recorder.register_gauge(&Key::from_name(WORKER_LIST_UNPROVEN), &metadata);
+        let hello = [HELLO_LEASES_TOTAL, HELLO_PINS_TOTAL]
+            .map(|name| ["restored", "not_restored"].map(|result| counter(name, "result", result)));
         let loads = LoadCounters {
             polls: ["poll", "fallback", "suppressed"]
                 .map(|mode| counter(LOAD_POLLS_TOTAL, "mode", mode)),
@@ -952,6 +1025,11 @@ impl Metrics {
             mismatch_gauge,
             restores,
             takeovers,
+            step_failures,
+            election: OnceLock::new(),
+            list_unproven,
+            hello,
+            hello_restores,
             loads,
             probes: Default::default(),
             decides,
@@ -1019,6 +1097,11 @@ impl Metrics {
         });
     }
 
+    /// Renders the election's failed steps from `failed`, its loop's counts.
+    pub(super) fn election(&self, failed: Arc<StepFailures>) {
+        let _ = self.election.set(failed);
+    }
+
     pub(super) fn worker_loads(&self, registry: Arc<WorkerRegistry<Members>>, loads: LoadReceiver) {
         let _ = self.held_loads.set(HeldLoads { registry, loads });
     }
@@ -1074,6 +1157,16 @@ impl Metrics {
         for (counter, count) in self.takeovers.iter().zip(sample.takeovers) {
             counter.absolute(count);
         }
+        if let Some(failed) = self.election.get() {
+            for (counter, count) in self.step_failures.iter().zip(failed.read()) {
+                counter.absolute(count);
+            }
+        }
+        for (counters, counts) in self.hello.iter().zip(self.hello_restores.read()) {
+            for (counter, count) in counters.iter().zip(counts) {
+                counter.absolute(count);
+            }
+        }
         self.observe_loads(loads);
         self.observe_probes(&loads.probes);
         if let Some(spec) = self.spec.get() {
@@ -1087,7 +1180,7 @@ impl Metrics {
                 .set(spec.generations.refused_above_standing() as f64);
         }
         self.observe_decides(decides);
-        self.observe_store(store().into(), &mut one);
+        self.observe_store(store().into(), sample.leads, &mut one);
         let mut page = self.handle.render();
         write_decide_seconds(decides, &mut page);
         write_match_ratio(decides, &mut page);
@@ -1126,7 +1219,8 @@ impl Metrics {
 
     /// Sets the store's series from one read of its counts, the lifecycle
     /// calls that panicked and the panics its engine held, by kind, and
-    /// the members outside a list as the scrape counted them. Then it adds
+    /// the members outside a list as the scrape counted them. An unproven
+    /// list is told of a replica that `leads` alone. Then it adds
     /// the growth of the engine's shadow counts since `last` read them
     /// ([`Self::observe_shadows`]).
     fn observe_store(
@@ -1134,13 +1228,17 @@ impl Metrics {
         Scraped {
             store: counts,
             outside,
+            list_unproven,
             shadows,
         }: Scraped<'_>,
+        leads: bool,
         last: &mut ShadowsRead,
     ) {
         for (gauge, count) in self.outside.iter().zip(outside) {
             gauge.set(f64::from(count));
         }
+        let unproven = leads && list_unproven;
+        self.list_unproven.set(if unproven { 1.0 } else { 0.0 });
         self.lifecycle_faults.absolute(counts.lifecycle_faults);
         // The engine's counts stand for the store's life, whichever
         // document each rose under: each series is set to its count as read.

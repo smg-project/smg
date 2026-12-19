@@ -964,3 +964,119 @@ fn report_mutants_to_propagates_non_broken_pipe_errors_for_empty_plan() {
         suite::ALL_PASSED
     );
 }
+
+struct FailingFlush(io::ErrorKind);
+
+impl Write for FailingFlush {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Err(io::Error::new(self.0, "simulated flush failure"))
+    }
+}
+
+fn cells_args(root: &Path) -> CellsArgs {
+    CellsArgs {
+        cells: root.to_path_buf(),
+    }
+}
+
+fn coverage_args(root: &Path, check: bool) -> CoverageCmd {
+    CoverageCmd {
+        cells: cells_args(root),
+        check,
+    }
+}
+
+fn list_and_coverage<W: Write>(out: impl Fn() -> W) -> [Result<ExitCode, String>; 3] {
+    let root = tempfile::tempdir().unwrap();
+    cell_at(root.path(), "plans/alone", "");
+    [
+        list(cells_args(root.path()), &mut out()),
+        coverage(coverage_args(root.path(), false), &mut out()),
+        coverage(coverage_args(root.path(), true), &mut out()),
+    ]
+    .map(|answer| answer.map_err(|error| format!("{error:#}")))
+}
+
+#[test]
+fn list_prints_a_line_a_cell_and_coverage_its_tables_or_its_findings_then_the_totals() {
+    let root = tempfile::tempdir().unwrap();
+    cell_at(root.path(), "plans/alone", "");
+    cell_at(root.path(), "plans/beside", "");
+    let read = Coverage::read(&load(root.path(), &[]).unwrap()).unwrap();
+    let totals = read.totals();
+
+    let mut listed = Vec::new();
+    let code = list(cells_args(root.path()), &mut listed).unwrap();
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(
+        String::from_utf8(listed).unwrap(),
+        "plans/alone: A cell.\nplans/beside: A cell.\n"
+    );
+
+    let cases = [
+        (false, read.tables(), ExitCode::SUCCESS),
+        (true, read.findings().join("\n") + "\n", ExitCode::FAILURE),
+    ];
+    for (check, body, expected) in cases {
+        let mut printed = Vec::new();
+        let code = coverage(coverage_args(root.path(), check), &mut printed).unwrap();
+        assert_eq!(code, expected, "check: {check}");
+        assert_eq!(
+            String::from_utf8(printed).unwrap(),
+            format!("{body}{totals}\n"),
+            "check: {check}"
+        );
+    }
+}
+
+/// The crate's own cells are the one input whose check is clean: the gaps file must be exact
+/// for them, by the coverage test over the same folder.
+#[test]
+fn a_clean_coverage_check_prints_the_totals_alone_and_exits_0() {
+    let cells = Path::new(env!("CARGO_MANIFEST_DIR")).join("cells");
+    let read = Coverage::read(&load(&cells, &[]).unwrap()).unwrap();
+    let mut printed = Vec::new();
+    let code = coverage(coverage_args(&cells, true), &mut printed).unwrap();
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(
+        String::from_utf8(printed).unwrap(),
+        format!("{}\n", read.totals())
+    );
+}
+
+#[test]
+fn list_and_coverage_ignore_broken_pipe() {
+    let closed = io::ErrorKind::BrokenPipe;
+    let written = [
+        Ok(ExitCode::SUCCESS),
+        Ok(ExitCode::SUCCESS),
+        Ok(ExitCode::FAILURE),
+    ];
+    assert_eq!(list_and_coverage(Vec::<u8>::new), written);
+    assert_eq!(list_and_coverage(|| FailingWriter(closed)), written);
+    assert_eq!(list_and_coverage(|| FailingFlush(closed)), written);
+}
+
+#[test]
+fn list_and_coverage_propagate_non_broken_pipe_errors() {
+    let full = io::ErrorKind::StorageFull;
+    let refused = |cause: &str| {
+        [
+            Err(format!("writing list: {cause}")),
+            Err(format!("writing coverage: {cause}")),
+            Err(format!("writing coverage: {cause}")),
+        ]
+    };
+    assert_eq!(
+        list_and_coverage(|| FailingWriter(full)),
+        refused("simulated write failure")
+    );
+    assert_eq!(
+        list_and_coverage(|| FailingFlush(full)),
+        refused("simulated flush failure")
+    );
+}

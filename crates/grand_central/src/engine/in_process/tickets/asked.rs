@@ -1,28 +1,25 @@
-//! The tickets a controller issued this host's requests, and the host's
-//! own for a request its controller gave no answer ([`InProcess::asked_own`]).
+//! The tickets a controller issued this host's requests, and the host's own for a request its
+//! controller gave no answer ([`InProcess::asked_own`]).
 //!
-//! Where an admission of the controller's document holds a request the host
-//! asked it to place ([`InProcess::place_asked`]), the answer is a queue ticket
-//! of the controller's file. A host that holds requests keeps the request on it
-//! here ([`InProcess::asked_held`]); one that holds none says so at each ask
-//! (`DecideRequest.holds_requests`), and gives up at once a ticket it is
+//! Where an admission of the controller's document holds a request the host asked it to place
+//! ([`InProcess::place_asked`]), the answer is a queue ticket of the controller's file. A host
+//! that holds requests keeps the request on it ([`InProcess::asked_held`]); one that holds none
+//! says so at each ask (`DecideRequest.holds_requests`) and gives up at once a ticket it is
 //! answered all the same.
 //!
-//! The controller keeps the order: it notifies a turn on the host's session,
-//! the link's reader notifies the waiter ([`Link::file_waiter`]), and the host asks
-//! again with a frame that states the ticket. A session that stands on the
-//! link notifies every waiter too: a controller that took the lead holds no
-//! ticket of the one before until it is asked so. The longest wait runs here,
-//! on the host's clock, from the request's first answer.
+//! The controller keeps the order: it notifies a turn on the host's session, the link's reader
+//! notifies the waiter ([`Link::file_waiter`]), and the host asks again with a frame that states
+//! the ticket. A session that stands on the link notifies every waiter too: a controller that
+//! took the lead holds no ticket of the one before until it is asked so. The longest wait runs
+//! here, on the host's clock, from the request's first answer.
 //!
-//! A ticket that ends here is given up by name (`Released.ticket`), so the
-//! controller's order moves up at once; so is one an answer ended, since a
-//! controller reads a stated ticket at its hold alone. One that a queue under
-//! another number replaced leaves with no word: that queue is the hold's own.
-//! The host's own tickets bear [`LeaseId::OWN`] and [`UNANSWERED`]: no
-//! controller's number bears the first, and the engine's own file counts
-//! below the second, so the files share no ticket. A request takes this
-//! file's lock only where it is queued, states a ticket or gets no answer.
+//! A ticket that ends here is given up by name (`Released.ticket`), so the controller's order
+//! moves up at once; so is one an answer ended, since a controller reads a stated ticket at its
+//! hold alone. One that a queue under another number replaced leaves with no word: that queue is
+//! the hold's own. The host's own tickets bear [`LeaseId::OWN`] and [`UNANSWERED`]: no
+//! controller's number bears the first, and the engine's own file counts below the second, so
+//! the files share no ticket. A request takes this file's lock only where it is queued, states
+//! a ticket or gets no answer.
 
 use std::{
     collections::hash_map::Entry,
@@ -537,18 +534,13 @@ impl InProcess {
         every.then_some((admission, wait))
     }
 
-    /// The budget the first frame of `request` states, where the host's
-    /// own document holds the request's band ([`Self::asked_own`]): its
-    /// band's longest wait. Only its controller places such a
-    /// request, and the frame's answer is the request's for that long:
-    /// the host's own ticket keeps the ask behind the host's wait
-    /// ([`Self::asked_first`]). A second frame would be a new arrival to
-    /// that controller's limits. `None` for any other request, whose
-    /// frame states its host's wait.
-    ///
-    /// Read at each first ask under a document that may hold a request
-    /// so, and out of line: under any other document a first ask pays one
-    /// test for it ([`Self::holds_own`]).
+    /// The budget the first frame of `request` states, where the host's own document holds the
+    /// request's band ([`Self::asked_own`]): its band's longest wait. Only its controller places
+    /// such a request, and the frame's answer is the request's for that long: the host's own ticket
+    /// keeps the ask behind the host's wait ([`Self::asked_first`]). A second frame would be a new
+    /// arrival to that controller's limits. `None` for any other request, whose frame states its
+    /// host's wait. Read at each first ask under a document that may hold a request so, and out of
+    /// line: under any other document a first ask pays one test for it ([`Self::holds_own`]).
     #[inline(never)]
     pub(in crate::engine::in_process) fn asked_first_wait(
         &self,
@@ -587,18 +579,15 @@ impl InProcess {
         self.asked_ended_as(id, said, end).is_some()
     }
 
-    /// [`Self::asked_ended`] for a ticket that ends with its request's
-    /// decision: an answer that is no queue took its place, or no later
-    /// ask mends its ask and its host's own engine decides. It is given
-    /// up by name, as abandoned. One the file minted itself is counted as
-    /// `turn`: its hold is over and its request goes on, and no client
-    /// left. The request states the ticket still, and by its number the
-    /// host's engine counts no second answer of it under `enforce`.
+    /// [`Self::asked_ended`] for a ticket that ends with its request's decision: an answer that is
+    /// no queue took its place, or no later ask mends its ask and its host's own engine decides. It
+    /// is given up by name, as abandoned. One the file minted itself is counted as `turn`: its hold
+    /// is over, its request goes on, and no client left. The request states the ticket still, and
+    /// by its number the host's engine counts no second answer of it under `enforce`.
     ///
-    /// A controller's ticket that followed one the file minted itself
-    /// bears no such number. The answer is the ticket its request states
-    /// to the host's engine in the place of `stated` ([`counted_at_mint`]).
-    /// `None` for any other ticket: its request states it as it is.
+    /// A controller's ticket that followed one the file minted itself bears no such number: the
+    /// answer is the ticket its request states to the host's engine in the place of `stated`
+    /// ([`counted_at_mint`]). `None` for any other ticket: its request states it as it is.
     pub(in crate::engine::in_process) fn asked_decided(&self, stated: Ticket) -> Option<Ticket> {
         let said = Some(ReleaseReason::Abandoned);
         let follows_own = self.asked_ended_as(stated.id, said, TicketEnd::Turn)?;
@@ -713,17 +702,14 @@ impl InProcess {
         file.held.get(&id).map(|held| Arc::clone(&held.waiter))
     }
 
-    /// The end of [`InProcess::turn`] for a ticket of this file, whose
-    /// host's wait on `waiter` ended as `ended`. `None` for a ticket of
-    /// the engine's own file. At its turn the ticket stays on file: the
-    /// ask that follows states it, and that ask's answer ends it. A wait
-    /// that ended by the clock ahead of the ticket's longest one ended
-    /// for an ask ([`Self::asked_kept`]): it reads as a turn, and its
-    /// waiter is told so. Where its longest wait passes it is given up by
-    /// name, and so it is where the wait is dropped: the guard of that
-    /// wait gives it up. The close gave it up already: it leaves the file
-    /// where its host reads that end. A ticket the file minted itself
-    /// waits by the same rule, and no word of it is said to a controller.
+    /// The end of [`InProcess::turn`] for a ticket of this file, whose host's wait on `waiter`
+    /// ended as `ended`. `None` for a ticket of the engine's own file. At its turn the ticket stays
+    /// on file: the ask that follows states it, and that ask's answer ends it. A wait that ended by
+    /// the clock ahead of the ticket's longest one ended for an ask ([`Self::asked_kept`]): it
+    /// reads as a turn, and its waiter is told so. Where its longest wait passes, or the wait is
+    /// dropped (the wait's guard), it is given up by name. The close gave it up already: it leaves
+    /// the file where its host reads that end. A ticket the file minted itself waits by the same
+    /// rule, and no word of it is said to a controller.
     pub(super) fn asked_turned(&self, id: u64, waiter: &Waiter, ended: Wait) -> Option<Turn> {
         if !asked(id) {
             return None;

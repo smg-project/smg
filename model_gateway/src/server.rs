@@ -124,7 +124,7 @@ use crate::{
         http::router::StreamBodyState,
         RouterTrait,
     },
-    secrets::{reload_logged, start_auto_reload, BadFile, KeySets, SecretFiles, SecretReloader},
+    secrets::{BadFile, KeySets, SecretFiles, SecretReloader},
     server::{
         connection_limit::{BoundedListener, ConnectionLimitAcceptor},
         connection_timeouts::{ConnectionTimeoutAcceptor, ConnectionTimeouts},
@@ -136,7 +136,7 @@ use crate::{
     },
     tenant,
     wasm::route::{add_wasm_module, list_wasm_modules, remove_wasm_module},
-    worker_tls_reload::{start_worker_tls_auto_reload, WorkerTlsReloader},
+    worker_tls_reload::WorkerTlsReloader,
     workflow::{
         job_queue::{JobQueue, JobQueueConfig},
         worker_events::spawn_worker_event_reactions,
@@ -823,9 +823,42 @@ async fn v1_realtime_transcription_session(
 }
 
 async fn flush_cache(State(state): State<Arc<AppState>>, _req: Request) -> Response {
-    WorkerManager::flush_cache_all(&state.context.worker_registry)
-        .await
-        .into_response()
+    let (result, flushed) =
+        WorkerManager::flush_cache_all_with_keys(&state.context.worker_registry).await;
+    let cleanup = (!flushed.is_empty()).then(|| {
+        let policies = Arc::clone(&state.context.policy_registry);
+        tokio::task::spawn_blocking(move || policies.clear_cache_for_workers(&flushed))
+    });
+    finish_flush_cache(result, cleanup).await
+}
+
+async fn finish_flush_cache(
+    result: smg_worker::worker::FlushCacheResult,
+    cleanup: Option<tokio::task::JoinHandle<()>>,
+) -> Response {
+    if let Some(handle) = cleanup {
+        if let Err(error) = handle.await {
+            error!(%error, "Failed to clear policy caches after flush_cache");
+            let body = serde_json::json!({
+                "status": "error",
+                "message": format!("{}; gateway cache cleanup failed: {error}", result.message),
+                "cache_cleanup_error": error.to_string(),
+                "workers_flushed": result.successful.len(),
+                "total_http_workers": result.http_workers,
+                "total_grpc_workers": result.grpc_workers,
+                "total_zmq_workers_skipped": result.zmq_workers,
+                "total_workers": result.total_workers,
+                "successful": result.successful,
+                "failed": result
+                    .failed
+                    .into_iter()
+                    .map(|(worker, err)| serde_json::json!({"worker": worker, "error": err}))
+                    .collect::<Vec<_>>(),
+            });
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response();
+        }
+    }
+    result.into_response()
 }
 
 async fn start_profile(
@@ -936,7 +969,7 @@ async fn reload_secrets(State(state): State<Arc<AppState>>) -> Response {
         )
             .into_response();
     };
-    match reload_logged(reloader, "route").await {
+    match reloader.reload_logged("route").await {
         Some(Ok(report)) => smg_auth::AuditResource::name(Json(report).into_response(), "secrets"),
         Some(Err(BadFile(error))) => (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -3385,19 +3418,18 @@ async fn startup_with_inner(
         let mut watched_names: Vec<&str> = Vec::new();
         if let Some(reloader) = &secrets {
             discovery_tasks
-                .push(try_guarded!(start_auto_reload(Arc::clone(reloader))).abort_handle());
-            watched_names.extend(reloader.files().names());
+                .push(try_guarded!(Arc::clone(reloader).start_watching()).abort_handle());
+            watched_names.extend(reloader.watched_names());
         }
         if let Some(reloader) = &tls_reloader {
             discovery_tasks
-                .push(try_guarded!(tls::start_auto_reload(Arc::clone(reloader))).abort_handle());
-            watched_names.extend(reloader.files().names());
+                .push(try_guarded!(Arc::clone(reloader).start_watching()).abort_handle());
+            watched_names.extend(reloader.watched_names());
         }
         if let Some(reloader) = &worker_tls_reloader {
-            discovery_tasks.push(
-                try_guarded!(start_worker_tls_auto_reload(Arc::clone(reloader))).abort_handle(),
-            );
-            watched_names.extend(reloader.files().names());
+            discovery_tasks
+                .push(try_guarded!(Arc::clone(reloader).start_watching()).abort_handle());
+            watched_names.extend(reloader.watched_names());
         }
         if watched_names.is_empty() {
             warn!(
@@ -4787,6 +4819,10 @@ mod beside_a_controller_tests;
 #[cfg(test)]
 #[path = "../tests/unit/server/body_clock_tests.rs"]
 mod body_clock_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/server/flush_cache_tests.rs"]
+mod flush_cache_tests;
 
 #[cfg(test)]
 mod tests {

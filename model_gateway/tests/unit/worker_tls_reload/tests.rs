@@ -301,7 +301,7 @@ async fn auto_reload_rotates_live_worker_mtls_and_survives_invalid_pem() {
         )
         .expect("reloader"),
     );
-    let watch_task = start_worker_tls_auto_reload(Arc::clone(&reloader)).expect("start watch");
+    let watch_task = Arc::clone(&reloader).start_watching().expect("start watch");
 
     // Before rotation: server1 succeeds with mTLS, server2 fails TLS handshake.
     let initial_client = worker.http_client();
@@ -446,7 +446,7 @@ async fn auto_reload_handles_kubernetes_dot_data_symlink_swap() {
         )
         .expect("reloader"),
     );
-    let watch_task = start_worker_tls_auto_reload(Arc::clone(&reloader)).expect("start watch");
+    let watch_task = Arc::clone(&reloader).start_watching().expect("start watch");
 
     let r1 = slot.client().get(&url1).send().await.expect("v1 ok");
     assert_eq!(r1.text().await.expect("body"), "k8s-v1");
@@ -496,8 +496,8 @@ fn auto_reload_refuses_unwatchable_directory() {
         )
         .expect("reloader"),
     );
-    let err =
-        start_worker_tls_auto_reload(reloader).expect_err("missing directory must refuse startup");
+    let err = WorkerTlsReloader::start_watching(reloader)
+        .expect_err("missing directory must refuse startup");
     assert!(
         err.to_string().contains("--secrets-auto-reload"),
         "error should name --secrets-auto-reload: {err}"
@@ -698,7 +698,7 @@ async fn auto_reload_watches_symlink_target_in_different_directory() {
         )
         .expect("reloader"),
     );
-    let watch_task = start_worker_tls_auto_reload(Arc::clone(&reloader)).expect("start watch");
+    let watch_task = Arc::clone(&reloader).start_watching().expect("start watch");
 
     let r1 = slot.client().get(&url1).send().await.expect("v1 ok");
     assert_eq!(r1.text().await.expect("body"), "sym-v1");
@@ -844,7 +844,7 @@ async fn auto_reload_recovers_after_symlink_target_is_unlinked_and_recreated() {
         )
         .expect("reloader"),
     );
-    let watch_task = start_worker_tls_auto_reload(Arc::clone(&reloader)).expect("start watch");
+    let watch_task = Arc::clone(&reloader).start_watching().expect("start watch");
 
     let r1 = slot.client().get(&url1).send().await.expect("v1 ok");
     assert_eq!(r1.text().await.expect("body1"), "recreate-v1");
@@ -1351,7 +1351,7 @@ async fn auto_reload_watches_intermediate_directory_symlink_retarget() {
         )
         .expect("reloader"),
     );
-    let watch_task = start_worker_tls_auto_reload(Arc::clone(&reloader)).expect("start watch");
+    let watch_task = Arc::clone(&reloader).start_watching().expect("start watch");
 
     // Wait for the startup catch-up reload to install v1 and settle.
     let startup_deadline = Instant::now() + Duration::from_secs(10);

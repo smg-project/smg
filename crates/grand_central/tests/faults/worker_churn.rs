@@ -75,6 +75,8 @@ const OVER_AFTER: usize = 150;
 /// A queue that holds every request of the backlog.
 const HELD: usize = 2000;
 const HELD_WAIT_MS: u64 = 60_000;
+/// A loopback poll can beat a dispatched request to its worker.
+const SEND_LAG_MS: u32 = 50;
 
 const CASE: Duration = Duration::from_secs(180);
 
@@ -92,8 +94,9 @@ profiles:
       - has-room:
           used: {{ candidate.in_flight: 1 }}
           capacity_per_worker: {LIMIT}
-    score: [least-requests]
+    score: [least-load]
     pick: best
+    sent_report_delay_ms: {SEND_LAG_MS}
 admissions:
   gate:
     load_limits:

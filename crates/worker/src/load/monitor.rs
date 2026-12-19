@@ -2913,13 +2913,18 @@ impl<G: Generation> WorkerMonitor<G> {
             return Err(no_gauges);
         }
 
-        match worker.metadata().spec.runtime_type {
+        let sampled = tokio::time::Instant::now().into_std();
+        let answer = match worker.metadata().spec.runtime_type {
             RuntimeType::Vllm => Self::fetch_http_load_vllm(worker).await,
             RuntimeType::Sglang => Self::fetch_http_load_sglang(worker).await,
             // Custom engines expose no gauge schema we can parse; the native
             // routes above were their only path.
             _ => Err(no_gauges),
-        }
+        };
+        answer.map(|mut load| {
+            load.sampled_at.get_or_insert(sampled);
+            load
+        })
     }
 
     /// Probe one native load route.
@@ -2973,6 +2978,7 @@ impl<G: Generation> WorkerMonitor<G> {
 
     /// What a native load route answers `request`.
     async fn read_native_loads(request: reqwest::RequestBuilder) -> NativeLoads {
+        let sampled = tokio::time::Instant::now().into_std();
         let resp = match request.send().await {
             Ok(resp) => resp,
             // Transport error or timeout: says nothing about the route.
@@ -3023,6 +3029,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 mut response,
             }) => {
                 response.loads = loads;
+                response.sampled_at.get_or_insert(sampled);
                 // Native HTTP `/v1/loads` and `/loads` JSON responses do not carry
                 // a `dp_rank_count_verified` field, so keep them unverified.
                 response.dp_rank_count_unverified = true;
@@ -3193,11 +3200,13 @@ impl<G: Generation> WorkerMonitor<G> {
         // group's poll (the group awaits every worker's poll together). A
         // poll that times out is a slow worker, not a dead one: the keepalive
         // on the connection is what reports those.
+        let sampled = tokio::time::Instant::now().into_std();
         match tokio::time::timeout(LOAD_POLL_DEADLINE, backend_client.get_loads()).await {
             Ok(Ok(mut load)) => {
                 for member in members {
                     liveness::on_contact(member);
                 }
+                load.sampled_at.get_or_insert(sampled);
                 load.source = LoadReportSource::Poll;
                 Ok(load)
             }
@@ -3233,8 +3242,10 @@ impl<G: Generation> WorkerMonitor<G> {
         worker: &Arc<dyn Worker>,
         source: &dyn LoadSource,
     ) -> Result<WorkerLoadResponse, FetchFailure> {
+        let sampled = tokio::time::Instant::now().into_std();
         match tokio::time::timeout(LOAD_POLL_DEADLINE, source.get_loads()).await {
             Ok(Ok(mut load)) => {
+                load.sampled_at.get_or_insert(sampled);
                 load.source = LoadReportSource::Poll;
                 Ok(load)
             }
@@ -3679,10 +3690,10 @@ async fn run_event_loop<G: Generation>(
 /// How long a backend load poll may take before the tick moves on without it.
 const LOAD_POLL_DEADLINE: Duration = Duration::from_secs(3);
 
-/// How long the last report of a worker whose load fetch fails is kept
-/// beside the snapshot's entries ([`LoadSnapshot::report_or_kept`]), from
-/// the report's own sample, as the ticks of its group judge it: ten
-/// deadlines of a load poll.
+/// How long the last report of a worker whose load fetch fails stays
+/// eligible for scoring in the worker's entry
+/// ([`LoadSnapshot::report_or_kept`]), from the report's own sample, as the
+/// ticks of its group judge it: ten deadlines of a load poll.
 pub(super) const KEPT_REPORT_LIFE: Duration =
     Duration::from_secs(10 * LOAD_POLL_DEADLINE.as_secs());
 
@@ -5035,12 +5046,16 @@ mod native_loads_tests {
     struct HostLoads {
         answer: Option<WorkerLoadResponse>,
         calls: AtomicUsize,
+        delay: Duration,
     }
 
     #[async_trait::async_trait]
     impl LoadSource for HostLoads {
         async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
             self.calls.fetch_add(1, Ordering::Relaxed);
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
             self.answer
                 .clone()
                 .ok_or_else(|| tonic::Status::unavailable("the host's service is down"))
@@ -5061,10 +5076,15 @@ mod native_loads_tests {
 
     impl SourceConnector {
         fn keeping(answer: Option<WorkerLoadResponse>) -> Arc<Self> {
+            Self::keeping_after(answer, Duration::ZERO)
+        }
+
+        fn keeping_after(answer: Option<WorkerLoadResponse>, delay: Duration) -> Arc<Self> {
             Arc::new(Self {
                 source: Some(Arc::new(HostLoads {
                     answer,
                     calls: AtomicUsize::new(0),
+                    delay,
                 })),
                 asked: Mutex::new(Vec::new()),
                 asked_as: Mutex::new(Vec::new()),
@@ -5556,6 +5576,185 @@ mod native_loads_tests {
             std::slice::from_ref(&stub.url)
         );
         assert_eq!(stub.probes.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_load_source_answer_keeps_its_stamp_and_stamps_unstamped_at_call_start() {
+        let earlier = tokio::time::Instant::now().into_std();
+        tokio::time::advance(Duration::from_millis(500)).await;
+
+        let mut stamped = host_answer(1);
+        stamped.sampled_at = Some(earlier);
+        let kept_connector = SourceConnector::keeping(Some(stamped));
+        let kept_worker = hosted_worker("http://stamped.invalid:8000", &kept_connector, None);
+        let kept = engine_fetch(vec![kept_worker], &DashMap::new())
+            .await
+            .pop()
+            .flatten()
+            .expect("stamped source report");
+        assert_eq!(kept.sampled_at, Some(earlier));
+
+        let call_start = tokio::time::Instant::now().into_std();
+        let slow_connector =
+            SourceConnector::keeping_after(Some(host_answer(1)), Duration::from_millis(200));
+        let slow_worker = hosted_worker("http://slow-src.invalid:8000", &slow_connector, None);
+        let report = engine_fetch(vec![slow_worker], &DashMap::new())
+            .await
+            .pop()
+            .flatten()
+            .expect("delayed source report");
+        assert_eq!(report.sampled_at, Some(call_start));
+        assert!(tokio::time::Instant::now().into_std() >= call_start + Duration::from_millis(200));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_backend_load_answer_stamps_after_connect_and_keeps_its_stamp() {
+        use crate::{
+            common_proto::KvEventBatch,
+            connection::engine::{AdminAnswer, HealthAnswer, LoadRecordStream},
+            worker::ProfileOptions,
+        };
+
+        #[derive(Debug)]
+        struct DelayedBackend {
+            answer: WorkerLoadResponse,
+            delay: Duration,
+        }
+
+        fn unscripted<T>() -> Result<T, tonic::Status> {
+            Err(tonic::Status::unimplemented("unscripted"))
+        }
+
+        #[async_trait::async_trait]
+        impl EngineConnection for DelayedBackend {
+            fn carries_admin_calls(&self) -> bool {
+                false
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+                unscripted()
+            }
+            async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+                if !self.delay.is_zero() {
+                    tokio::time::sleep(self.delay).await;
+                }
+                Ok(self.answer.clone())
+            }
+            async fn flush_cache(&self, _timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
+                unscripted()
+            }
+            async fn start_profile(
+                &self,
+                _options: &ProfileOptions,
+            ) -> Result<AdminAnswer, tonic::Status> {
+                unscripted()
+            }
+            async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+                unscripted()
+            }
+            async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+                unscripted()
+            }
+            async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+                unscripted()
+            }
+            async fn subscribe_kv_events(
+                &self,
+                _start_seq: u64,
+            ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+                unscripted()
+            }
+            async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+                unscripted()
+            }
+        }
+
+        #[derive(Debug)]
+        struct DelayedConnector {
+            connect_delay: Duration,
+            backend: Arc<DelayedBackend>,
+        }
+
+        #[async_trait::async_trait]
+        impl EngineConnector for DelayedConnector {
+            async fn connect_grpc(
+                &self,
+                _base_url: &str,
+                _runtime: RuntimeType,
+            ) -> Result<Arc<dyn EngineConnection>, String> {
+                if !self.connect_delay.is_zero() {
+                    tokio::time::sleep(self.connect_delay).await;
+                }
+                Ok(Arc::clone(&self.backend) as Arc<dyn EngineConnection>)
+            }
+            async fn connect_zmq(
+                &self,
+                _link: ZmqLink,
+            ) -> Result<Arc<dyn EngineConnection>, String> {
+                Err("gRPC only".to_string())
+            }
+            async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let make_worker = |url: &str, connect_delay, load_delay, answer| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Vllm)
+                    .model(ModelCard::new("a"))
+                    .engine_connector(Arc::new(DelayedConnector {
+                        connect_delay,
+                        backend: Arc::new(DelayedBackend {
+                            answer,
+                            delay: load_delay,
+                        }),
+                    }))
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .build(),
+            )
+        };
+
+        let earlier = tokio::time::Instant::now().into_std();
+        tokio::time::advance(Duration::from_millis(500)).await;
+
+        let mut stamped = host_answer(1);
+        stamped.sampled_at = Some(earlier);
+        let stamped_worker = make_worker(
+            "grpc://stamped-backend.invalid:50051",
+            Duration::ZERO,
+            Duration::from_millis(50),
+            stamped,
+        );
+        let kept = WorkerMonitor::fetch_backend_load(&[stamped_worker])
+            .await
+            .expect("stamped backend report");
+        assert_eq!(kept.sampled_at, Some(earlier));
+
+        let before_connect = tokio::time::Instant::now().into_std();
+        let slow_worker = make_worker(
+            "grpc://slow-backend.invalid:50051",
+            Duration::from_millis(300),
+            Duration::from_millis(200),
+            host_answer(1),
+        );
+        let report = WorkerMonitor::fetch_backend_load(&[slow_worker])
+            .await
+            .expect("delayed backend report");
+        assert_eq!(
+            report.sampled_at,
+            Some(before_connect + Duration::from_millis(300))
+        );
+        assert!(
+            tokio::time::Instant::now().into_std() >= before_connect + Duration::from_millis(500)
+        );
     }
 
     /// A member's copy of its rank is the whole answer scoped to that rank,
