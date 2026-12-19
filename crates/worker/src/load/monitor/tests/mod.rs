@@ -6122,7 +6122,7 @@ async fn release_reservation_same_url_prefill_race_stops_regular_group() {
             .group_handles
             .lock()
             .contains_key(&key("m-orig", WorkerType::Regular)),
-        "Removed must stop (m-orig, Regular) even when release_reservation + same-URL prefill evicted its reverse index first"
+        "Removed must stop (m-orig, Regular) even when a same-URL prefill successor has already reserved its URL"
     );
     assert_eq!(
         monitor
