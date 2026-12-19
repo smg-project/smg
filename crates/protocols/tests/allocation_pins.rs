@@ -9,9 +9,10 @@
 //! noise.
 //! The drain of a part the transcription form does not read is pinned by
 //! the bytes it holds at its peak.
-//! The read of one accepted request of each family and of three multi-turn
-//! structured requests through the entry check is counted, in calls and in
-//! bytes asked, printed as a `RESULT` line and pinned at today's calls.
+//! The read of one accepted request of each family, of three multi-turn
+//! structured requests, and of chat content-part shapes through the entry check
+//! is counted, in calls and in bytes asked, printed as a `RESULT` line and
+//! pinned at today's calls.
 //! A separate executable, so it can declare the counting allocator the pins
 //! need.
 
@@ -298,17 +299,17 @@ fn calls_and_bytes_during<T>(work: impl FnOnce() -> T) -> (T, usize, usize) {
     )
 }
 
-/// Reads `body` as `T` through the entry check twice on one thread, once to
-/// warm and once counted, prints the count as a `RESULT` line (the
-/// allocation calls and the bytes asked from the posted request to the
-/// parsed, normalized and validated value) and returns the accepted value
-/// with its counts. A body the check refuses is the error, as the text of
-/// its answer.
 #[cfg(feature = "axum")]
-fn read_through_entry_check<T>(
-    family: &str,
-    body: &'static str,
-) -> Result<(T, usize, usize), String>
+enum EntryCheckOutcome<T> {
+    Accepted(T),
+    Refused(axum::http::StatusCode, String),
+}
+
+/// Reads `body` as `T` through the entry check twice on one thread (once to
+/// warm, once counted) and returns the extraction outcome alongside its
+/// allocation counts.
+#[cfg(feature = "axum")]
+fn run_entry_check<T>(body: &'static str) -> Result<(EntryCheckOutcome<T>, usize, usize), String>
 where
     T: serde::de::DeserializeOwned + validator::Validate + Normalizable + Send + 'static,
 {
@@ -316,7 +317,6 @@ where
         body::{to_bytes, Body},
         extract::FromRequest,
         http::Request,
-        response::Response,
     };
     use openai_protocol::validated::ValidatedJson;
 
@@ -332,21 +332,65 @@ where
     };
     let read =
         |request: Request<Body>| runtime.block_on(ValidatedJson::<T>::from_request(request, &()));
-    let refusal = |refused: Response| {
-        runtime
-            .block_on(to_bytes(refused.into_body(), usize::MAX))
-            .map_or_else(
-                |err| err.to_string(),
-                |answer| String::from_utf8_lossy(&answer).into_owned(),
-            )
-    };
     // Warm: what the first read of a thread sets up is not the count's.
-    read(posted()?).map_err(refusal)?;
+    let _ = read(posted()?);
     let request = posted()?;
-    let (accepted, calls, bytes) = calls_and_bytes_during(|| read(request));
-    let ValidatedJson(value) = accepted.map_err(refusal)?;
+    let (result, calls, bytes) = calls_and_bytes_during(|| read(request));
+    let outcome = match result {
+        Ok(ValidatedJson(value)) => EntryCheckOutcome::Accepted(value),
+        Err(response) => {
+            let status = response.status();
+            let answer = runtime
+                .block_on(to_bytes(response.into_body(), usize::MAX))
+                .map_err(|err| err.to_string())?;
+            EntryCheckOutcome::Refused(status, String::from_utf8_lossy(&answer).into_owned())
+        }
+    };
+    Ok((outcome, calls, bytes))
+}
+
+/// Reads `body` as `T` through the entry check twice on one thread, once to
+/// warm and once counted, prints the count as a `RESULT` line (the
+/// allocation calls and the bytes asked from the posted request to the
+/// parsed, normalized and validated value) and returns the accepted value
+/// with its counts. A body the check refuses is the error, as the text of
+/// its answer.
+#[cfg(feature = "axum")]
+fn read_through_entry_check<T>(
+    family: &str,
+    body: &'static str,
+) -> Result<(T, usize, usize), String>
+where
+    T: serde::de::DeserializeOwned + validator::Validate + Normalizable + Send + 'static,
+{
+    let (outcome, calls, bytes) = run_entry_check::<T>(body)?;
+    let value = match outcome {
+        EntryCheckOutcome::Accepted(value) => value,
+        EntryCheckOutcome::Refused(_, answer) => return Err(answer),
+    };
     eprintln!("RESULT family={family} calls={calls} bytes={bytes}");
     Ok((value, calls, bytes))
+}
+
+/// Reads a refused `body` as `T` through the entry check, prints its `RESULT`
+/// line, and returns the status code, raw refusal text, and allocation counts.
+#[cfg(feature = "axum")]
+fn read_refusal_through_entry_check<T>(
+    family: &str,
+    body: &'static str,
+) -> Result<(axum::http::StatusCode, String, usize, usize), String>
+where
+    T: serde::de::DeserializeOwned + validator::Validate + Normalizable + Send + 'static,
+{
+    let (outcome, calls, bytes) = run_entry_check::<T>(body)?;
+    let (status, answer) = match outcome {
+        EntryCheckOutcome::Accepted(_) => {
+            return Err(format!("{family} was unexpectedly accepted"))
+        }
+        EntryCheckOutcome::Refused(status, answer) => (status, answer),
+    };
+    eprintln!("RESULT family={family} calls={calls} bytes={bytes}");
+    Ok((status, answer, calls, bytes))
 }
 
 /// Pins the allocation calls of `family` at `pinned`, today's count. A count
@@ -665,9 +709,183 @@ fn reading_structured_requests_through_the_entry_check() {
         } if matches!(parts.as_slice(), [ResponseContentPart::InputText { .. }])
     ));
 
-    assert_entry_check_pin("chat-structured", chat_calls, chat_bytes, 40);
+    assert_entry_check_pin("chat-structured", chat_calls, chat_bytes, 21);
     assert_entry_check_pin("messages-structured", msg_calls, msg_bytes, 40);
     assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 121);
+}
+
+/// Pins allocation counts for seven chat content-part shapes through the entry
+/// check.
+///
+/// The seven shapes pin an unknown `type` (`ContentPart::Unknown`), two-part
+/// and eight-part bodies with `"type"` last (buffered once without
+/// `KnownContentPart`), and a repeated-key refusal (retried on the buffered
+/// path). They also pin leading-`"type"` known parts streamed directly: one
+/// with an unknown key, one with escaped keys, and one spanning the six known
+/// kinds. Empty `{}` parts, positional struct arrays, objects with more than
+/// eight keys, non-string leading `type` values (null, bool, signed/unsigned
+/// integers, float, array, object), and missing, malformed, or repeated fields
+/// on parts whose `type` is not first are exercised by
+/// `chat::content_tests::direct_content_parts_match_buffered_read` instead of
+/// being pinned here. Each of the seven shapes prints its `RESULT` line before
+/// its pin is asserted.
+#[cfg(feature = "axum")]
+#[test]
+fn reading_chat_content_part_shapes_through_the_entry_check() {
+    use axum::http::StatusCode;
+    use openai_protocol::common::ContentPart;
+
+    const UNKNOWN_TYPE: &str = r#"{"model":"m","messages":[{"role":"user","content":[{"type":"vendor_media","payload":{"items":[1],"label":"a"}}]}]}"#;
+    const SORTED_KEYS: &str = r#"{"model":"m","messages":[{"role":"user","content":[{"text":"What city is in this photo?","type":"text"},{"image_url":{"detail":"auto","url":"https://example.com/boston.jpg"},"type":"image_url"}]}]}"#;
+    const SORTED_KEYS_8PARTS: &str = r#"{"model":"m","messages":[{"role":"user","content":[{"text":"p0","type":"text"},{"image_url":{"detail":"auto","url":"https://example.com/0.jpg"},"type":"image_url"},{"text":"p1","type":"text"},{"image_url":{"detail":"low","url":"https://example.com/1.jpg"},"type":"image_url"},{"audio_url":{"url":"https://example.com/2.wav"},"type":"audio_url"},{"input_audio":{"data":"UklGRg==","format":"wav"},"type":"input_audio"},{"video_url":{"detail":"low","fps":2.0,"url":"https://example.com/3.mp4"},"type":"video_url"},{"text":"p7","type":"text"}]}]}"#;
+    const UNKNOWN_KEY: &str = r#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hello","extra":{"a":1,"b":[2,3]}}]}]}"#;
+    const ESCAPED_KEY: &str = r#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","\u0074ext":"hello"},{"type":"image_url","image_url":{"\u0075rl":"https://example.com/a.jpg","detail":"low"}}]}]}"#;
+    const REPEATED_KEY: &str = r#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"a","text":"b"}]}]}"#;
+    const ALL_KNOWN_KINDS: &str = r#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"describe media"},{"type":"image_url","image_url":{"url":"https://example.com/a.jpg","detail":"auto","max_long_side_pixel":1024}},{"type":"audio_url","audio_url":{"url":"https://example.com/a.wav"}},{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}},{"type":"video_url","video_url":{"url":"https://example.com/a.mp4","detail":"low","fps":2.0,"max_long_side_pixel":504}}]},{"role":"assistant","content":[{"type":"text","text":"cannot comply"},{"type":"refusal","refusal":"policy refusal"}]}]}"#;
+
+    let (unknown_type_req, unknown_type_calls, unknown_type_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-parts-unknown-type", UNKNOWN_TYPE)
+            .expect("unknown-type body is accepted");
+    let (sorted_req, sorted_calls, sorted_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-parts-sorted-keys", SORTED_KEYS)
+            .expect("sorted-keys body is accepted");
+    let (sorted8_req, sorted8_calls, sorted8_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>(
+            "chat-parts-sorted-keys-8parts",
+            SORTED_KEYS_8PARTS,
+        )
+        .expect("sorted-keys-8parts body is accepted");
+    let (unknown_key_req, unknown_key_calls, unknown_key_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-parts-unknown-key", UNKNOWN_KEY)
+            .expect("unknown-key body is accepted");
+    let (escaped_req, escaped_calls, escaped_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-parts-escaped-key", ESCAPED_KEY)
+            .expect("escaped-key body is accepted");
+    let (repeated_status, repeated_body, repeated_calls, repeated_bytes) =
+        read_refusal_through_entry_check::<ChatCompletionRequest>(
+            "chat-parts-repeated-key",
+            REPEATED_KEY,
+        )
+        .expect("repeated-key body is refused");
+    let (all_kinds_req, all_kinds_calls, all_kinds_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>(
+            "chat-parts-all-known-kinds",
+            ALL_KNOWN_KINDS,
+        )
+        .expect("all-known-kinds body is accepted");
+
+    assert!(matches!(
+        &unknown_type_req.messages[0],
+        ChatMessage::User {
+            content: MessageContent::Parts(parts),
+            ..
+        } if matches!(parts.as_slice(), [ContentPart::Unknown(_)])
+    ));
+    assert!(matches!(
+        &sorted_req.messages[0],
+        ChatMessage::User {
+            content: MessageContent::Parts(parts),
+            ..
+        } if matches!(parts.as_slice(), [ContentPart::Text { .. }, ContentPart::ImageUrl { .. }])
+    ));
+    assert!(matches!(
+        &sorted8_req.messages[0],
+        ChatMessage::User {
+            content: MessageContent::Parts(parts),
+            ..
+        } if matches!(
+            parts.as_slice(),
+            [
+                ContentPart::Text { .. },
+                ContentPart::ImageUrl { .. },
+                ContentPart::Text { .. },
+                ContentPart::ImageUrl { .. },
+                ContentPart::AudioUrl { .. },
+                ContentPart::InputAudio { .. },
+                ContentPart::VideoUrl { .. },
+                ContentPart::Text { .. },
+            ]
+        )
+    ));
+    assert!(matches!(
+        &unknown_key_req.messages[0],
+        ChatMessage::User {
+            content: MessageContent::Parts(parts),
+            ..
+        } if matches!(parts.as_slice(), [ContentPart::Text { text }] if text == "hello")
+    ));
+    assert!(matches!(
+        &escaped_req.messages[0],
+        ChatMessage::User {
+            content: MessageContent::Parts(parts),
+            ..
+        } if matches!(parts.as_slice(), [ContentPart::Text { .. }, ContentPart::ImageUrl { .. }])
+    ));
+    assert_eq!(repeated_status, StatusCode::BAD_REQUEST);
+    assert!(
+        repeated_body.contains("duplicate field `text`, in `content[0]`"),
+        "{repeated_body}"
+    );
+    assert!(matches!(
+        &all_kinds_req.messages[0],
+        ChatMessage::User {
+            content: MessageContent::Parts(parts),
+            ..
+        } if matches!(
+            parts.as_slice(),
+            [
+                ContentPart::Text { .. },
+                ContentPart::ImageUrl { .. },
+                ContentPart::AudioUrl { .. },
+                ContentPart::InputAudio { .. },
+                ContentPart::VideoUrl { .. },
+            ]
+        )
+    ));
+    assert!(matches!(
+        &all_kinds_req.messages[1],
+        ChatMessage::Assistant {
+            content: Some(MessageContent::Parts(parts)),
+            ..
+        } if matches!(parts.as_slice(), [ContentPart::Text { .. }, ContentPart::Refusal { .. }])
+    ));
+
+    // Per-part buffered pass-through shape.
+    assert_entry_check_pin(
+        "chat-parts-unknown-type",
+        unknown_type_calls,
+        unknown_type_bytes,
+        15,
+    );
+    // Non-leading `"type"` shapes (single strict-map buffer, converted without `KnownContentPart`).
+    assert_entry_check_pin("chat-parts-sorted-keys", sorted_calls, sorted_bytes, 23);
+    assert_entry_check_pin(
+        "chat-parts-sorted-keys-8parts",
+        sorted8_calls,
+        sorted8_bytes,
+        87,
+    );
+    // Leading-`"type"` direct-streamed shapes.
+    assert_entry_check_pin(
+        "chat-parts-unknown-key",
+        unknown_key_calls,
+        unknown_key_bytes,
+        5,
+    );
+    assert_entry_check_pin("chat-parts-escaped-key", escaped_calls, escaped_bytes, 12);
+    assert_entry_check_pin(
+        "chat-parts-all-known-kinds",
+        all_kinds_calls,
+        all_kinds_bytes,
+        24,
+    );
+    // Refused shape (rejected in direct mode, then retried on the buffered path).
+    assert_entry_check_pin(
+        "chat-parts-repeated-key",
+        repeated_calls,
+        repeated_bytes,
+        78,
+    );
 }
 
 /// The call id of the `index`th call of [`history`].

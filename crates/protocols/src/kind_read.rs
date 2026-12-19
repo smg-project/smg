@@ -1,14 +1,23 @@
-//! The read of a list whose items are objects of several kinds, the kind named
-//! by one key: today the `messages` of a chat request, by `role`. Inside
-//! [`direct`] an item is read straight into the variant its kind names; a value
-//! that stands before that key is kept as it was parsed until the kind is
-//! known. An item that is no object and every read outside [`direct`] take the
-//! derived read of the type, which first copies the whole item into a generic
-//! tree. Both read a body into the same value and refuse the same bodies: a
-//! value the variant ignores is parsed before it is dropped, as the derived
-//! read parses it. Every refusal is worded by the derived read.
+//! Direct deserialization for internally tagged lists inside `direct`: today
+//! the `messages` of a chat request (by `role`) and the `content` parts of a
+//! chat message (by `type`).
+//!
+//! Inside `direct`, a chat message object is read straight into the variant its
+//! `role` names, keeping entries before `role` in a reused per-list buffer
+//! until `role` is seen. A non-object message and any read outside `direct`
+//! take the derived read of the type.
+//!
+//! For a chat message's `content` parts inside `direct`, a part object whose
+//! first key is `"type"` naming one of the six known kinds is read straight
+//! into that variant with unique keys enforced at every depth. An empty object
+//! `{}` returns an empty `Unknown` map. Any other part object is buffered once
+//! into a strict field map and converted without `KnownContentPart`. Reads
+//! outside `direct` keep the buffered reader for every part. Both paths produce
+//! the same value and accept or refuse the same bodies. A refusal inside
+//! `direct` is retried outside `direct` by `ValidatedJson` so the error message
+//! and path match the non-direct read.
 
-use std::{borrow::Cow, cell::Cell, fmt, marker::PhantomData};
+use std::{borrow::Cow, cell::Cell, collections::HashSet, fmt, marker::PhantomData};
 
 use serde::{
     de::{
@@ -27,12 +36,13 @@ thread_local! {
     static DIRECT: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Runs `f`, the parse of a body of type `T`, with the direct read of a
-/// message on when `T` is the chat request itself. The caller parses again
-/// outside when `f` refuses a body, so that the refusal names the path and the
-/// place of the error as the derived read does. A chat request nested in
-/// another body type may be parsed where a refusal is not retried, so it keeps
-/// the derived read: every other type turns the switch off.
+/// Runs `f`, the parse of a body of type `T`, with the direct read of chat
+/// messages and their content parts on when `T` is the chat request itself.
+/// The caller parses again outside when `f` refuses a body, so that the
+/// refusal names the path and the place of the error as the non-direct read
+/// does. A chat request nested in another body type may be parsed where a
+/// refusal is not retried, so it keeps the non-direct read: every other type
+/// turns the switch off.
 #[cfg(feature = "axum")]
 pub(crate) fn direct<T: 'static, R>(f: impl FnOnce() -> R) -> R {
     /// Puts the switch back when the direct read ends, also by a panic.
@@ -50,10 +60,15 @@ pub(crate) fn direct<T: 'static, R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Whether the current thread is inside a direct read of a chat request.
+pub(crate) fn is_direct() -> bool {
+    DIRECT.get()
+}
+
 pub(crate) fn list<'de, T: ByKind + Deserialize<'de>, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<T>, D::Error> {
-    if DIRECT.get() {
+    if is_direct() {
         deserializer.deserialize_seq(List(PhantomData))
     } else {
         Vec::deserialize(deserializer)
@@ -150,7 +165,7 @@ impl<'de, T: ByKind + Deserialize<'de>> Visitor<'de> for Item<'_, 'de, T> {
 }
 
 /// A key of an item, borrowed from the body where it holds no escape.
-struct Key;
+pub(crate) struct Key;
 
 impl<'de> DeserializeSeed<'de> for Key {
     type Value = Cow<'de, str>;
@@ -173,6 +188,10 @@ impl<'de> Visitor<'de> for Key {
 
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
         Ok(Cow::Owned(v.to_owned()))
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(Cow::Owned(v))
     }
 }
 
@@ -459,6 +478,157 @@ impl<'de, E: de::Error> Deserializer<'de> for Replayed<'de, E> {
     }
 }
 
+/// Inline key slots checked by linear scan before spilling to a hash set,
+/// matching `strict_fields`'s initial capacity while keeping per-depth stack
+/// frames small.
+const INLINE_KEYS: usize = 8;
+
+/// Tracks keys already seen in one JSON object to refuse duplicates without
+/// allocating a hash set while the key count stays within [`INLINE_KEYS`].
+pub(crate) struct SeenKeys<'de> {
+    inline: [Cow<'de, str>; INLINE_KEYS],
+    len: usize,
+    overflow: Option<HashSet<Cow<'de, str>>>,
+}
+
+impl<'de> SeenKeys<'de> {
+    pub(crate) fn new() -> Self {
+        Self {
+            inline: [const { Cow::Borrowed("") }; INLINE_KEYS],
+            len: 0,
+            overflow: None,
+        }
+    }
+
+    /// Records `key`, refusing it with serde's duplicate-field wording if an
+    /// equal key (after JSON unescaping) was already recorded.
+    pub(crate) fn insert<E: de::Error>(&mut self, key: Cow<'de, str>) -> Result<(), E> {
+        let duplicate = match &self.overflow {
+            Some(set) => set.contains(key.as_ref()),
+            None => self.inline[..self.len].iter().any(|seen| seen == &key),
+        };
+        if duplicate {
+            return Err(de::Error::custom(format!("duplicate field `{key}`")));
+        }
+        if let Some(set) = &mut self.overflow {
+            set.insert(key);
+        } else if self.len < INLINE_KEYS {
+            self.inline[self.len] = key;
+            self.len += 1;
+        } else {
+            let mut set = HashSet::with_capacity(INLINE_KEYS * 2);
+            set.extend(self.inline.iter_mut().map(std::mem::take));
+            set.insert(key);
+            self.overflow = Some(set);
+        }
+        Ok(())
+    }
+}
+
+/// Wraps a `MapAccess` to refuse repeated keys (after JSON unescaping) on all
+/// keys—known and unknown alike—and check ignored values recursively for
+/// syntax and duplicate keys via [`UniqueField`].
+struct UniqueMap<'de, A> {
+    map: A,
+    seen: SeenKeys<'de>,
+}
+
+impl<'de, A: MapAccess<'de>> MapAccess<'de> for UniqueMap<'de, A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, A::Error> {
+        let Some(key) = self.map.next_key_seed(Key)? else {
+            return Ok(None);
+        };
+        let out = match &key {
+            Cow::Borrowed(s) => seed.deserialize(BorrowedStrDeserializer::new(s))?,
+            Cow::Owned(s) => seed.deserialize(StrDeserializer::new(s))?,
+        };
+        self.seen.insert(key)?;
+        Ok(Some(out))
+    }
+
+    fn next_value_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<T::Value, A::Error> {
+        self.map.next_value_seed(UniqueField(seed))
+    }
+}
+
+/// Forwards a field value of a flat struct inside [`UniqueStruct`], replacing
+/// `deserialize_ignored_any` with a recursive [`Checked::<true>`] walk so
+/// ignored objects refuse duplicate keys and syntax errors at every depth.
+struct UniqueField<T>(T);
+
+impl<'de, T: DeserializeSeed<'de>> DeserializeSeed<'de> for UniqueField<T> {
+    type Value = T::Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<T::Value, D::Error> {
+        self.0.deserialize(UniqueField(deserializer))
+    }
+}
+
+impl<'de, D: Deserializer<'de>> Deserializer<'de> for UniqueField<D> {
+    type Error = D::Error;
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf unit unit_struct newtype_struct seq tuple tuple_struct
+        map struct enum identifier
+    }
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
+        self.0.deserialize_any(visitor)
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
+        self.0.deserialize_option(visitor)
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
+        self.0.deserialize_any(Checked::<true>)?;
+        visitor.visit_unit()
+    }
+
+    fn is_human_readable(&self) -> bool {
+        self.0.is_human_readable()
+    }
+}
+
+/// Deserializes a flat struct (one whose declared fields are scalars or
+/// optional scalars, with no nested maps or serde enums) from a JSON object or
+/// sequence while refusing repeated keys on the object and at every depth
+/// inside any ignored field.
+pub(crate) struct UniqueStruct<T>(pub(crate) PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for UniqueStruct<T> {
+    type Value = T;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for UniqueStruct<T> {
+    type Value = T;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a map or sequence")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<T, A::Error> {
+        T::deserialize(SeqAccessDeserializer::new(seq))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+        T::deserialize(MapAccessDeserializer::new(UniqueMap {
+            map,
+            seen: SeenKeys::new(),
+        }))
+    }
+}
+
 /// Hands a value on as it is. A value the reader ignores is parsed before it
 /// is dropped, as the derived read parses it, where the JSON parser skips it.
 struct Strict<T>(T);
@@ -543,7 +713,7 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for Strict<D> {
     }
 
     fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
-        self.0.deserialize_any(Checked)?;
+        self.0.deserialize_any(Checked::<false>)?;
         visitor.visit_unit()
     }
 
@@ -693,10 +863,11 @@ impl<'de, A: VariantAccess<'de>> VariantAccess<'de> for Strict<A> {
     }
 }
 
-/// A value that is parsed and dropped.
-struct Checked;
+/// A value that is parsed and dropped. When `UNIQUE` is `true`, every object
+/// visited at any depth refuses repeated keys via [`SeenKeys`].
+pub(crate) struct Checked<const UNIQUE: bool>;
 
-impl<'de> DeserializeSeed<'de> for Checked {
+impl<'de, const UNIQUE: bool> DeserializeSeed<'de> for Checked<UNIQUE> {
     type Value = ();
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
@@ -704,7 +875,7 @@ impl<'de> DeserializeSeed<'de> for Checked {
     }
 }
 
-impl<'de> Visitor<'de> for Checked {
+impl<'de, const UNIQUE: bool> Visitor<'de> for Checked<UNIQUE> {
     type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -736,13 +907,21 @@ impl<'de> Visitor<'de> for Checked {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        while seq.next_element_seed(Checked)?.is_some() {}
+        while seq.next_element_seed(Checked::<UNIQUE>)?.is_some() {}
         Ok(())
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        while map.next_key_seed(Checked)?.is_some() {
-            map.next_value_seed(Checked)?;
+        if UNIQUE {
+            let mut seen = SeenKeys::new();
+            while let Some(key) = map.next_key_seed(Key)? {
+                seen.insert(key)?;
+                map.next_value_seed(Checked::<true>)?;
+            }
+        } else {
+            while map.next_key_seed(Checked::<false>)?.is_some() {
+                map.next_value_seed(Checked::<false>)?;
+            }
         }
         Ok(())
     }

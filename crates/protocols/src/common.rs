@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    marker::PhantomData,
     sync::{Arc, LazyLock},
 };
 
@@ -15,7 +16,10 @@ use serde::{
 use serde_json::{Map, Value};
 use validator;
 
-use crate::strict_value::StrictValue;
+use crate::{
+    kind_read::{Checked, Key, SeenKeys, UniqueStruct},
+    strict_value::{strict_entries_from, StrictValue},
+};
 
 // ============================================================================
 // Default value helpers
@@ -582,6 +586,10 @@ pub enum ContentPart {
 
 /// The parts the gateway knows, read by their `type` as serde reads a tagged
 /// enum, so a malformed one carries serde's reason for the field.
+/// Any `#[serde(alias = ...)]` added to a variant here takes effect only if
+/// added to `KnownPartType::from_name`, which gates all three reads.
+/// A field alias must also be mirrored in `dispatch_known_part!`,
+/// `read_single_field`, and `take_field`.
 #[derive(Deserialize)]
 #[serde(tag = "type")]
 enum KnownContentPart {
@@ -599,13 +607,224 @@ enum KnownContentPart {
     Refusal { refusal: String },
 }
 
-impl KnownContentPart {
-    /// The `type` names a kind the gateway knows.
-    fn names(kind: &str) -> bool {
-        matches!(
-            kind,
-            "text" | "image_url" | "audio_url" | "input_audio" | "video_url" | "refusal"
-        )
+/// One of the six recognized [`ContentPart`] kinds.
+enum KnownPartType {
+    Text,
+    ImageUrl,
+    AudioUrl,
+    InputAudio,
+    VideoUrl,
+    Refusal,
+}
+
+impl KnownPartType {
+    fn from_name(kind: &str) -> Option<Self> {
+        match kind {
+            "text" => Some(Self::Text),
+            "image_url" => Some(Self::ImageUrl),
+            "audio_url" => Some(Self::AudioUrl),
+            "input_audio" => Some(Self::InputAudio),
+            "video_url" => Some(Self::VideoUrl),
+            "refusal" => Some(Self::Refusal),
+            _ => None,
+        }
+    }
+}
+
+/// The parsed value of a `"type"` key: a [`KnownPartType`] (matched without
+/// allocating a `String` when streamed by `PartTypeSeed`), or any other JSON
+/// value read via [`StrictValue`].
+enum PartType {
+    Known(KnownPartType),
+    Other(Value),
+}
+
+struct PartTypeSeed;
+
+impl<'de> DeserializeSeed<'de> for PartTypeSeed {
+    type Value = PartType;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+macro_rules! part_type_scalars {
+    ($($method:ident: $ty:ty;)*) => {$(
+        fn $method<E: de::Error>(self, v: $ty) -> Result<Self::Value, E> {
+            StrictValue.$method(v).map(PartType::Other)
+        }
+    )*};
+}
+
+impl<'de> Visitor<'de> for PartTypeSeed {
+    type Value = PartType;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    part_type_scalars! {
+        visit_bool: bool;
+        visit_i64: i64;
+        visit_u64: u64;
+        visit_f64: f64;
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(KnownPartType::from_name(v).map_or_else(
+            || PartType::Other(Value::String(v.to_owned())),
+            PartType::Known,
+        ))
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(KnownPartType::from_name(&v)
+            .map_or_else(|| PartType::Other(Value::String(v)), PartType::Known))
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(PartType::Other(Value::Null))
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(PartType::Other(Value::Null))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, elements: A) -> Result<Self::Value, A::Error> {
+        StrictValue.visit_seq(elements).map(PartType::Other)
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, entries: A) -> Result<Self::Value, A::Error> {
+        StrictValue.visit_map(entries).map(PartType::Other)
+    }
+}
+
+/// Reads a known single-field content part after its leading `"type"` entry,
+/// enforcing unique keys on the part and on every ignored value at any depth.
+fn read_single_field<'de, S: DeserializeSeed<'de>, A: de::MapAccess<'de>>(
+    field: &'static str,
+    seed: S,
+    mut map: A,
+) -> Result<S::Value, A::Error> {
+    let mut seed = Some(seed);
+    let mut value = None;
+    let mut extra = SeenKeys::new();
+    while let Some(key) = map.next_key_seed(Key)? {
+        if key == "type" {
+            return Err(de::Error::duplicate_field("type"));
+        }
+        if key == field {
+            let Some(seed) = seed.take() else {
+                return Err(de::Error::duplicate_field(field));
+            };
+            value = Some(map.next_value_seed(seed)?);
+        } else {
+            extra.insert(key)?;
+            map.next_value_seed(Checked::<true>)?;
+        }
+    }
+    value.ok_or_else(|| de::Error::missing_field(field))
+}
+
+fn read_str<'de, A: de::MapAccess<'de>>(field: &'static str, map: A) -> Result<String, A::Error> {
+    read_single_field(field, PhantomData::<String>, map)
+}
+
+fn read_struct<'de, T: Deserialize<'de>, A: de::MapAccess<'de>>(
+    field: &'static str,
+    map: A,
+) -> Result<T, A::Error> {
+    read_single_field(field, UniqueStruct::<T>(PhantomData), map)
+}
+
+fn take_field<T: de::DeserializeOwned, E: de::Error>(
+    field: &'static str,
+    fields: &mut Map<String, Value>,
+) -> Result<T, E> {
+    let val = fields
+        .swap_remove(field)
+        .ok_or_else(|| de::Error::missing_field(field))?;
+    serde_json::from_value(val).map_err(de::Error::custom)
+}
+
+macro_rules! dispatch_known_part {
+    ($kind:expr, $s:ident, $o:ident, $src:expr) => {
+        match $kind {
+            KnownPartType::Text => $s("text", $src).map(|text| ContentPart::Text { text }),
+            KnownPartType::ImageUrl => {
+                $o("image_url", $src).map(|image_url| ContentPart::ImageUrl { image_url })
+            }
+            KnownPartType::AudioUrl => {
+                $o("audio_url", $src).map(|audio_url| ContentPart::AudioUrl { audio_url })
+            }
+            KnownPartType::InputAudio => {
+                $o("input_audio", $src).map(|input_audio| ContentPart::InputAudio { input_audio })
+            }
+            KnownPartType::VideoUrl => {
+                $o("video_url", $src).map(|video_url| ContentPart::VideoUrl { video_url })
+            }
+            KnownPartType::Refusal => {
+                $s("refusal", $src).map(|refusal| ContentPart::Refusal { refusal })
+            }
+        }
+    };
+}
+
+/// Converts an already-buffered strict field map into a [`ContentPart`] inside
+/// `kind_read::direct` without the second `KnownContentPart` buffering pass.
+// Kept out of line (over 16 KiB in `allocation_pins --release`) so the six
+// typed `from_value` paths are not duplicated into each `DirectContentPart` caller.
+#[inline(never)]
+fn from_fields_direct<E: de::Error>(mut m: Map<String, Value>) -> Result<ContentPart, E> {
+    let kind = m.get("type").and_then(Value::as_str);
+    match kind.and_then(KnownPartType::from_name) {
+        Some(k) => dispatch_known_part!(k, take_field, take_field, &mut m),
+        None => Ok(ContentPart::Unknown(m)),
+    }
+}
+
+/// Reads one [`ContentPart`] inside `kind_read::direct`.
+///
+/// Leading-`"type"` known parts stream directly without buffering. Empty `{}`
+/// returns an empty `Unknown` map. Any other part object buffers once via
+/// `strict_entries_from` (and `from_fields_direct` when `"type"` is not first).
+struct DirectContentPart;
+
+impl<'de> DeserializeSeed<'de> for DirectContentPart {
+    type Value = ContentPart;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for DirectContentPart {
+    type Value = ContentPart;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a content part object")
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let Some(first_key) = map.next_key_seed(Key)? else {
+            return Ok(ContentPart::Unknown(Map::new()));
+        };
+        if first_key != "type" {
+            let first_value = map.next_value_seed(StrictValue)?;
+            let fields = strict_entries_from(first_key.into_owned(), first_value, &mut map)?;
+            return from_fields_direct(fields);
+        }
+        match map.next_value_seed(PartTypeSeed)? {
+            PartType::Known(k) => dispatch_known_part!(k, read_str, read_struct, map),
+            PartType::Other(v) => {
+                strict_entries_from(first_key.into_owned(), v, &mut map).map(ContentPart::Unknown)
+            }
+        }
     }
 }
 
@@ -650,10 +869,29 @@ fn known_part_reason(kind: &str, error: &serde_json::Error) -> String {
 }
 
 impl ContentPart {
+    /// Reads a sequence of content parts under `kind_read::direct`.
+    ///
+    /// A known part whose first key is `"type"` is read straight into its
+    /// variant with unique keys enforced at every depth. An empty `{}` returns
+    /// an empty [`ContentPart::Unknown`]. Any other part object is buffered
+    /// once into a strict field map and converted without `KnownContentPart`.
+    // Kept out of line so `MessageContent::deserialize` stays ~3.2 KiB on
+    // `StrRead` (~8.8 KiB if inlined in `allocation_pins --release`).
+    #[inline(never)]
+    pub(crate) fn read_direct_list<'de, A: SeqAccess<'de>>(
+        mut seq: A,
+    ) -> Result<Vec<Self>, A::Error> {
+        let mut parts = Vec::new();
+        while let Some(part) = seq.next_element_seed(DirectContentPart)? {
+            parts.push(part);
+        }
+        Ok(parts)
+    }
+
     /// The part an object's fields make, for a reader that holds them already.
     pub(crate) fn from_fields(fields: Map<String, Value>) -> Result<Self, serde_json::Error> {
         let kind = match fields.get("type").and_then(Value::as_str) {
-            Some(kind) if KnownContentPart::names(kind) => kind.to_string(),
+            Some(kind) if KnownPartType::from_name(kind).is_some() => kind.to_string(),
             _ => return Ok(Self::Unknown(fields)),
         };
         serde_json::from_value::<KnownContentPart>(Value::Object(fields))
@@ -2705,11 +2943,19 @@ mod tests {
         }
     }
 
-    /// Every typed kind reads back typed: the `ContentPart` variants, the
-    /// `KnownContentPart` mirror and `KnownContentPart::names` name the same
-    /// set, and the match below has no wildcard, so a new variant does not
-    /// compile until it has a sample here (a kind missing from the mirror or
-    /// the names would read back as an unknown part and fail the round trip).
+    /// Every typed kind reads back typed across `ContentPart`,
+    /// `KnownContentPart`, `KnownPartType::from_name`, `DirectContentPart`, and
+    /// `from_fields_direct`. The match below has no wildcard, so a new variant
+    /// or nested field does not compile until covered here. A kind missing from
+    /// `KnownPartType::from_name` reads back as `ContentPart::Unknown` and fails
+    /// the round-trip assertion; one missing from `KnownContentPart` fails to
+    /// deserialize with serde's unknown-variant error. A non-scalar field added
+    /// to a nested struct must also be checked against `UniqueStruct`. Any
+    /// future `#[serde(alias = ...)]` on a `KnownContentPart` variant must be
+    /// added to `KnownPartType::from_name`, and any field alias must be
+    /// mirrored in `dispatch_known_part!`, `read_single_field`, and
+    /// `take_field`. Populate any new `Option` field as `Some(...)` in its
+    /// sample below.
     #[test]
     fn every_typed_content_part_reads_back_typed() {
         let samples = [
@@ -2719,8 +2965,8 @@ mod tests {
             ContentPart::ImageUrl {
                 image_url: ImageUrl {
                     url: "u".to_string().into(),
-                    detail: None,
-                    max_long_side_pixel: None,
+                    detail: Some("auto".to_string()),
+                    max_long_side_pixel: Some(1024),
                 },
             },
             ContentPart::AudioUrl {
@@ -2738,8 +2984,8 @@ mod tests {
                 video_url: VideoUrl {
                     url: "u".to_string().into(),
                     detail: Some("high".to_string()),
-                    fps: None,
-                    max_long_side_pixel: None,
+                    fps: Some(2.0),
+                    max_long_side_pixel: Some(504),
                 },
             },
             ContentPart::Refusal {
@@ -2748,16 +2994,63 @@ mod tests {
         ];
         for part in samples {
             match &part {
-                ContentPart::Text { .. }
-                | ContentPart::ImageUrl { .. }
-                | ContentPart::AudioUrl { .. }
-                | ContentPart::InputAudio { .. }
-                | ContentPart::VideoUrl { .. }
-                | ContentPart::Refusal { .. } => {}
+                ContentPart::Text { text } => {
+                    let _: &String = text;
+                }
+                ContentPart::ImageUrl {
+                    image_url:
+                        ImageUrl {
+                            url,
+                            detail,
+                            max_long_side_pixel,
+                        },
+                } => {
+                    let _: (&Arc<String>, &Option<String>, &Option<u32>) =
+                        (url, detail, max_long_side_pixel);
+                }
+                ContentPart::AudioUrl {
+                    audio_url: AudioUrl { url },
+                } => {
+                    let _: &Arc<String> = url;
+                }
+                ContentPart::InputAudio {
+                    input_audio: InputAudio { data, format },
+                } => {
+                    let _: (&Arc<String>, &String) = (data, format);
+                }
+                ContentPart::VideoUrl {
+                    video_url:
+                        VideoUrl {
+                            url,
+                            detail,
+                            fps,
+                            max_long_side_pixel,
+                        },
+                } => {
+                    let _: (&Arc<String>, &Option<String>, &Option<f64>, &Option<u32>) =
+                        (url, detail, fps, max_long_side_pixel);
+                }
+                ContentPart::Refusal { refusal } => {
+                    let _: &String = refusal;
+                }
                 ContentPart::Unknown(_) => panic!("a typed sample"),
             }
             let value = serde_json::to_value(&part).unwrap();
             assert_eq!(serde_json::from_value::<ContentPart>(value).unwrap(), part);
+            let json = serde_json::to_string(&part).unwrap();
+            let mut de = serde_json::Deserializer::from_str(&json);
+            let direct = DirectContentPart.deserialize(&mut de).unwrap();
+            assert_eq!(direct, part);
+            // Reverse object keys so `"type"` is not first, exercising `from_fields_direct`.
+            let Value::Object(map) = serde_json::to_value(&part).unwrap() else {
+                panic!("a typed sample serializes as an object");
+            };
+            let reversed: Map<String, Value> = map.into_iter().rev().collect();
+            assert_ne!(reversed.keys().next().map(String::as_str), Some("type"));
+            let reversed_json = serde_json::to_string(&reversed).unwrap();
+            let mut de = serde_json::Deserializer::from_str(&reversed_json);
+            let direct_reversed = DirectContentPart.deserialize(&mut de).unwrap();
+            assert_eq!(direct_reversed, part);
         }
     }
 

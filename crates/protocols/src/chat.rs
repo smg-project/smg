@@ -234,9 +234,15 @@ pub enum MessageContent {
 /// A string is the text, a list is the parts. A part's refusal is kept as
 /// the refusal, under the part's place in the list (`content[1]`): a derived
 /// untagged read would replace it with its own generic words, and serde's
-/// path stops at the message a tagged enum buffers. Each part is buffered by
-/// the strict value reader: the plain one keeps the last of a repeated key,
-/// and the typed read after it would never see the repeat.
+/// path stops at the message a tagged enum buffers. Outside `kind_read::direct`,
+/// each part is buffered by the strict value reader so repeated keys are
+/// refused. Inside `kind_read::direct`, a known part whose first key is `"type"`
+/// is read straight into its variant with unique keys enforced at every depth.
+/// An empty part object becomes `ContentPart::Unknown`. Any other part object
+/// is buffered once into a strict field map and converted without
+/// `KnownContentPart`. A refusal inside `kind_read::direct` is left to the
+/// caller (`ValidatedJson`) to retry outside direct mode so the error keeps its
+/// non-direct message and path.
 impl<'de> Deserialize<'de> for MessageContent {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct ContentVisitor;
@@ -257,6 +263,9 @@ impl<'de> Deserialize<'de> for MessageContent {
             }
 
             fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                if crate::kind_read::is_direct() {
+                    return ContentPart::read_direct_list(seq).map(MessageContent::Parts);
+                }
                 let mut parts = Vec::new();
                 loop {
                     // Only a repeated key's refusal takes the part's place (any other error is
@@ -3171,6 +3180,88 @@ mod content_tests {
         ] {
             let error = serde_json::from_str::<ChatMessage>(message).unwrap_err();
             assert_eq!(error.to_string(), reason, "{message}");
+        }
+    }
+
+    /// Checks `kind_read::direct` against the buffered read across accepted and
+    /// refused content-part shapes.
+    ///
+    /// Covers the six known kinds, sorted keys, unknown or non-string or
+    /// missing `type`, empty parts, unknown keys, escaped keys, positional
+    /// struct arrays, empty keys, 17-key objects, `content` before `role`,
+    /// array-form messages, repeated keys on the part or inside nested/ignored
+    /// objects, malformed known fields with `type` first or later, and a
+    /// missing known field with `type` later.
+    #[cfg(feature = "axum")]
+    #[test]
+    fn direct_content_parts_match_buffered_read() {
+        let many_keys: String = (0..17)
+            .map(|i| format!(r#""k{i}":{i}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let good = [
+            r#"{"role":"user","content":[{"type":"text","text":"hi"}]}"#.to_string(),
+            r#"{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://a.com/x.png","detail":"auto","max_long_side_pixel":1024}}]}"#.to_string(),
+            r#"{"role":"user","content":[{"type":"audio_url","audio_url":{"url":"https://a.com/x.wav"}}]}"#.to_string(),
+            r#"{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}}]}"#.to_string(),
+            r#"{"role":"user","content":[{"type":"video_url","video_url":{"url":"https://a.com/x.mp4","detail":"low","fps":2.0,"max_long_side_pixel":504}}]}"#.to_string(),
+            r#"{"role":"assistant","content":[{"type":"refusal","refusal":"no"}]}"#.to_string(),
+            r#"{"role":"user","content":[{"text":"sorted","type":"text"},{"image_url":{"detail":"high","url":"u"},"type":"image_url"}]}"#.to_string(),
+            r#"{"role":"user","content":[{"type":"vendor_x","z":1,"a":2},{"z":1,"type":"vendor_y","a":2},{},{"text":"no_type"},{"type":0,"text":"int_tag"},{"type":null,"text":"n"},{"type":true,"text":"b"},{"type":-1,"text":"i"},{"type":1.5,"text":"f"},{"type":[1,"text"]},{"type":{"text":null},"text":"obj_tag"}]}"#.to_string(),
+            r#"{"role":"user","content":[{"type":"text","text":"hi","extra":{"a":1,"b":[2,3]},"":0}]}"#.to_string(),
+            r#"{"role":"user","content":[{"\u0074ype":"\u0074ext","\u0074ext":"hi"},{"type":"image_url","image_url":{"\u0075rl":"u","\u0064etail":"low"}}]}"#.to_string(),
+            r#"{"role":"user","content":[{"type":"image_url","image_url":["https://a.com/x.png","high",512]},{"type":"audio_url","audio_url":["u"]},{"type":"input_audio","input_audio":["d","wav"]},{"type":"video_url","video_url":["u",null,-0,null]}]}"#.to_string(),
+            r#"{"content":[{"type":"text","text":"before role"},{"text":"sorted before role","type":"text"},{"\u0074ype":"vendor\u005fx","\u0061":1}],"role":"user"}"#.to_string(),
+            r#"["tool",[{"type":"text","text":"array msg"}],"call_1"]"#.to_string(),
+            format!(r#"{{"role":"user","content":[{{"type":"text","text":"hi",{many_keys},"extra":{{{many_keys}}}}},{{"type":"image_url","image_url":{{"url":"u",{many_keys}}}}}]}}"#),
+        ];
+        let bad = [
+            r#"{"role":"user","content":[{"type":"text","text":"a","text":"b"}]}"#.to_string(),
+            r#"{"role":"user","content":[{"type":"text","type":"text","text":"a"}]}"#.to_string(),
+            r#"{"role":"user","content":[{"text":"a","type":"text","text":"b"}]}"#.to_string(),
+            r#"{"role":"user","content":[{"type":"text","text":"a","\u0074ext":"b"}]}"#.to_string(),
+            r#"{"role":"user","content":[{"type":"text","text":"a","extra":1,"extra":2}]}"#.to_string(),
+            r#"{"role":"user","content":[{"type":"text","text":"a","extra":{"k":1,"\u006b":2}}]}"#.to_string(),
+            r#"{"role":"user","content":[{"type":"text","text":"a","":1,"":2}]}"#.to_string(),
+            r#"{"role":"user","content":[{"type":"image_url","image_url":{"url":"a","url":"b"}}]}"#.to_string(),
+            r#"{"role":"user","content":[{"type":"image_url","image_url":{"url":"a","x":1,"x":2}}]}"#.to_string(),
+            r#"{"role":"user","content":[{"type":"image_url","image_url":{"url":"a","x":{"k":1,"k":2}}}]}"#.to_string(),
+            r#"{"role":"user","content":[{"type":"vendor","a":1,"a":2}]}"#.to_string(),
+            r#"{"role":"user","content":[{"type":"vendor","type":"text","text":"a"}]}"#.to_string(),
+            r#"{"role":"user","content":[{"type":{"a":1,"a":2}}]}"#.to_string(),
+            r#"{"role":"user","content":[{"type":"image_url","image_url":{"detail":"high"}}]}"#.to_string(),
+            r#"{"role":"user","content":[{"x":1,"type":"image_url"}]}"#.to_string(),
+            r#"{"role":"user","content":[{"image_url":{"detail":"high"},"type":"image_url"}]}"#.to_string(),
+            r#"{"role":"user","content":[{"type":"image_url","image_url":{"url":"u","max_long_side_pixel":-0}}]}"#.to_string(),
+            r#"{"role":"user","content":[5]}"#.to_string(),
+            r#"{"content":[{"type":"text","text":"hi","extra":{"a":1,"a":2}}],"role":"user"}"#.to_string(),
+            format!(r#"{{"role":"user","content":[{{"type":"text","text":"hi",{many_keys},"k0":99}}]}}"#),
+            format!(r#"{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"u",{many_keys},"k16":99}}}}]}}"#),
+        ];
+        let parse = |msg: &str, direct_road: bool| {
+            let body = format!(r#"{{"model":"m","messages":[{msg}]}}"#);
+            let run = || serde_json::from_str::<ChatCompletionRequest>(&body);
+            let res = if direct_road {
+                crate::kind_read::direct::<ChatCompletionRequest, _>(run)
+            } else {
+                run()
+            };
+            res.map(|req| {
+                (
+                    format!("{:?}", req.messages),
+                    serde_json::to_string(&req).unwrap(),
+                )
+            })
+            .map_err(|err| err.to_string())
+        };
+        for msg in &good {
+            let buffered = parse(msg, false);
+            assert!(buffered.is_ok(), "buffered refused {msg}: {buffered:?}");
+            assert_eq!(parse(msg, true), buffered, "{msg}");
+        }
+        for msg in &bad {
+            assert!(parse(msg, false).is_err(), "buffered accepted {msg}");
+            assert!(parse(msg, true).is_err(), "direct accepted {msg}");
         }
     }
 

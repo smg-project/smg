@@ -16,23 +16,60 @@ use serde_json::{map::Entry, Map, Number, Value};
 
 /// The entries of an object, each value read by [`StrictValue`]: the read
 /// costs what the plain value read costs.
+// Inlined along with `entries_with`, `extend_entries_with`, `visit_seq`, and
+// `visit_map` so `StrictValue::visit_seq` folds into `deserialize_any` on the
+// `StrRead` and non-`Strict` `SliceRead` paths (avoiding three 445-592 B stubs
+// in `allocation_pins --release`).
+#[inline]
 pub(crate) fn strict_entries<'de, A: MapAccess<'de>>(
     entries: &mut A,
 ) -> Result<Map<String, Value>, A::Error> {
     entries_with(entries, |_, entries| entries.next_value_seed(StrictValue))
 }
 
+/// Builds a strict object map starting from an already-read `(first_key,
+/// first_value)` entry and reading the remaining entries with [`StrictValue`].
+/// A key matching `first_key` or repeated among the remaining entries is
+/// refused when it is met, before its value is read.
+pub(crate) fn strict_entries_from<'de, A: MapAccess<'de>>(
+    first_key: String,
+    first_value: Value,
+    entries: &mut A,
+) -> Result<Map<String, Value>, A::Error> {
+    let mut fields = Map::new();
+    fields.insert(first_key, first_value);
+    extend_entries_with(&mut fields, entries, |_, entries| {
+        entries.next_value_seed(StrictValue)
+    })?;
+    Ok(fields)
+}
+
 /// The entries of an object, each value read by `read`, which is given the
 /// value's key. A repeated key is refused when it is met, before its value is read.
+#[inline]
 pub(crate) fn entries_with<'de, A, F>(
     entries: &mut A,
-    mut read: F,
+    read: F,
 ) -> Result<Map<String, Value>, A::Error>
 where
     A: MapAccess<'de>,
     F: FnMut(&str, &mut A) -> Result<Value, A::Error>,
 {
     let mut fields = Map::new();
+    extend_entries_with(&mut fields, entries, read)?;
+    Ok(fields)
+}
+
+#[inline]
+fn extend_entries_with<'de, A, F>(
+    fields: &mut Map<String, Value>,
+    entries: &mut A,
+    mut read: F,
+) -> Result<(), A::Error>
+where
+    A: MapAccess<'de>,
+    F: FnMut(&str, &mut A) -> Result<Value, A::Error>,
+{
     while let Some(key) = entries.next_key::<String>()? {
         let slot = match fields.entry(key) {
             Entry::Occupied(slot) => {
@@ -43,7 +80,7 @@ where
         let value = read(slot.key().as_str(), entries)?;
         slot.insert(value);
     }
-    Ok(fields)
+    Ok(())
 }
 
 /// The entries of an object in arrival order, each value read by
@@ -132,6 +169,8 @@ impl<'de> Visitor<'de> for StrictValue {
         Ok(Value::Null)
     }
 
+    // See `strict_entries` for the inlining rationale on `StrictValue`'s container visitors.
+    #[inline]
     fn visit_seq<A: SeqAccess<'de>>(self, mut elements: A) -> Result<Value, A::Error> {
         let mut values = Vec::new();
         while let Some(value) = elements.next_element_seed(StrictValue)? {
@@ -140,6 +179,7 @@ impl<'de> Visitor<'de> for StrictValue {
         Ok(Value::Array(values))
     }
 
+    #[inline]
     fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Value, A::Error> {
         strict_entries(&mut entries).map(Value::Object)
     }
