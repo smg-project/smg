@@ -222,8 +222,7 @@ impl MemoryStore {
     /// - Returns once every end is handed; a file whose decider is at work keeps the lease, count
     ///   booked, until that decider's next turn, and a full ring blocks the restore until then.
     /// - The store keeps the rows laid here and files a dropped member as gone by its kept row;
-    ///   with none kept (a holder's, [`Self::follow_handed`]'s) nothing is filed and its pins
-    ///   leave.
+    ///   with none kept (a holder's, [`Self::follow_handed`]'s) nothing is filed; its pins leave.
     pub fn restore_from(&self, cut: StoreCheckpoint) -> bool {
         self.restored(cut, Vec::new(), Door::Bare)
     }
