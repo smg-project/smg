@@ -3690,10 +3690,10 @@ async fn run_event_loop<G: Generation>(
 /// How long a backend load poll may take before the tick moves on without it.
 const LOAD_POLL_DEADLINE: Duration = Duration::from_secs(3);
 
-/// How long the last report of a worker whose load fetch fails is kept
-/// beside the snapshot's entries ([`LoadSnapshot::report_or_kept`]), from
-/// the report's own sample, as the ticks of its group judge it: ten
-/// deadlines of a load poll.
+/// How long the last report of a worker whose load fetch fails stays
+/// eligible for scoring in the worker's entry
+/// ([`LoadSnapshot::report_or_kept`]), from the report's own sample, as the
+/// ticks of its group judge it: ten deadlines of a load poll.
 pub(super) const KEPT_REPORT_LIFE: Duration =
     Duration::from_secs(10 * LOAD_POLL_DEADLINE.as_secs());
 

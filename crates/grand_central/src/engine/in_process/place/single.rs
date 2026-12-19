@@ -509,7 +509,7 @@ fn behind_pick<'a>(
             let _ = made.headers.set(headers);
         }
     };
-    ask_seeded::<false, true, _>(engine, request, Some(list), &mut call, seed)
+    ask_seeded::<false, true, true, _>(engine, request, Some(list), &mut call, seed)
 }
 
 /// What [`charged_ahead`] answers of a call's plain request.
@@ -923,6 +923,8 @@ type KeyAhead<'a> = Option<Option<(DerivedKey<'a>, &'a str)>>;
 enum KeyAnswer {
     /// The short path's own answer ([`super::super::single::alone_by`]).
     Ahead(Ahead),
+    /// The model has no model-only short-path word under a document that matches request facts.
+    Unmatched,
     /// The pin a request that states a key follows with no request made
     /// ([`Loaded::follow_ahead`](super::super::Loaded::follow_ahead)), and what its send tells the table.
     Followed(AlonePick, Followed),
@@ -957,6 +959,10 @@ pub(super) fn key_ahead<'a>(
     let mut said: KeyAhead<'a> = None;
     let asked = engine.caught(|| {
         let members = engine.members_of(list);
+        let spec = &engine.document.spec;
+        if engine.document.matches_requests && members.alone(spec, request.model).is_none() {
+            return Ok(KeyAnswer::Unmatched);
+        }
         let states_key = |spec: &AppliedSpec, at: Option<u32>, _| {
             let sources = match at {
                 Some(at) => spec.key_sources_at(at),
@@ -997,16 +1003,17 @@ pub(super) fn key_ahead<'a>(
             placement.routing_key = key.and_then(|(derived, _)| derived.key.plain);
             Ok(placement)
         }
-        KeyAnswer::Ahead(_) => behind_key(engine, request, list, began, said),
+        KeyAnswer::Unmatched => behind_key::<false>(engine, request, list, began, None),
+        KeyAnswer::Ahead(_) => behind_key::<true>(engine, request, list, began, said),
     }
 }
 
 /// The first decision behind [`key_ahead`]'s word, over `list`: the request states a key of its
 /// place's rule, or its pick kept nobody. It is given the whole budget, counted from `began`, and
-/// asks no pick again ([`ask`]); its making takes what the word found (`said`) and derives no key
-/// again.
+/// under `ASKED_AHEAD` asks no pick again ([`ask`]); its making takes what the word found (`said`)
+/// and derives no key again.
 #[inline(never)]
-fn behind_key<'a>(
+fn behind_key<'a, const ASKED_AHEAD: bool>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
     list: LentList<'_>,
@@ -1024,7 +1031,7 @@ fn behind_key<'a>(
             made.said_under.set(Some(generation));
         }
     };
-    ask_seeded::<false, true, _>(engine, request, Some(list), &mut call, seed)
+    ask_seeded::<false, true, ASKED_AHEAD, _>(engine, request, Some(list), &mut call, seed)
 }
 
 /// One ask for a single request over `list`: one decision, and the first of its targets that is
@@ -1043,9 +1050,9 @@ fn behind_key<'a>(
 ///   takes no target tests once whether a rule is stated, in both `RULE` instances. So is the
 ///   ask behind a shed as saturated, as a pair's is, where the rule refuses a worker: its
 ///   decision judged the whole list.
-/// - `ASKED_AHEAD` (behind [`behind_pick`], [`behind_key`], [`behind_word`]): the decision is
-///   given the whole budget and asks no pick for the place again ([`decide`]).
-fn ask_seeded<'a, const RULE: bool, const ASKED_AHEAD: bool, S>(
+/// - `FULL_BUDGET` gives the decision the whole budget; `ASKED_AHEAD` skips asking a pick again
+///   ([`decide`]).
+fn ask_seeded<'a, const RULE: bool, const FULL_BUDGET: bool, const ASKED_AHEAD: bool, S>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
     list: Option<LentList<'_>>,
@@ -1056,7 +1063,7 @@ where
     S: FnOnce(&Made<'_, 'a>),
 {
     let mut made = Made {
-        budget_micros: if ASKED_AHEAD {
+        budget_micros: if FULL_BUDGET {
             request.budget_micros
         } else {
             call.left(request)?
@@ -1213,7 +1220,7 @@ pub(super) fn ask<'a, const RULE: bool, const ASKED_AHEAD: bool>(
     list: Option<LentList<'_>>,
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
-    ask_seeded::<RULE, ASKED_AHEAD, _>(engine, request, list, call, |_| ())
+    ask_seeded::<RULE, ASKED_AHEAD, ASKED_AHEAD, _>(engine, request, list, call, |_| ())
 }
 
 /// The decision of a call's single request with no route's rule that an ask ahead of its maker did

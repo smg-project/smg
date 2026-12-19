@@ -25,7 +25,10 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use tokio::sync::{broadcast, mpsc, Notify};
 use uuid::Uuid;
 
-pub use self::snapshot::{InferencePoolCounts, RoutingPool, RoutingSnapshot};
+pub use self::{
+    alias_claims::PublishedModelAlias,
+    snapshot::{InferencePoolCounts, RoutingPool, RoutingSnapshot},
+};
 use self::{
     alias_claims::{is_self_hosted, registration_models, AliasClaims, ResolvedAlias},
     overload_edge::{CountedModels, EdgeHeld},
@@ -61,6 +64,7 @@ pub struct WorkerId(String);
 #[cfg(test)]
 thread_local! {
     static WORKER_ID_EQ_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ACTIVE_ALIASES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl std::hash::Hash for WorkerId {
@@ -168,12 +172,30 @@ pub struct WorkerDescriptor {
 /// A superseded value can fall during a registry write. Its destructor
 /// must take no registry lock and call nothing of the registry.
 pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
-    /// Build the value under the model index or fleet publication guard.
+    /// Build a per-model value under its model index guard (and the fleet value
+    /// when [`Self::of_fleet`] returns `None`).
     /// Only the worker crate's routing projection reads members here and
     /// attaches each pool's `PoolRoutingSummary` without blocking (using a
     /// nonblocking `try_lock` with a lock-free pending handoff). Take no
     /// blocking lock and call nothing of the registry.
     fn of(members: Arc<[Arc<dyn Worker>]>) -> Self;
+
+    /// Build the fleet's value for [`WorkerRegistry::global_generation`]
+    /// with the registry's active aliases and their self-hosted ownership.
+    /// Return `None` (the default) when the fleet value needs no aliases;
+    /// publication then skips collecting them and falls back to [`Self::of`].
+    /// Runs under the fleet publication guard: take no blocking lock and call
+    /// nothing of the registry.
+    fn of_fleet(
+        members: &Arc<[Arc<dyn Worker>]>,
+        aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
+    ) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        let _ = (members, aliases);
+        None
+    }
 
     /// Build a replacement for [`WorkerRegistry::publish_again`] over unchanged members and cards.
     /// Called under the same guard rules as [`Self::of`].
@@ -186,6 +208,23 @@ pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
         Self: Sized,
     {
         Self::of(Arc::clone(self.members()))
+    }
+
+    /// Build a fleet replacement for [`WorkerRegistry::publish_again`] over
+    /// unchanged members and cards. Return `None` to fall back to [`Self::again`].
+    /// Runs under the fleet publication guard: take no blocking lock and call
+    /// nothing of the registry.
+    ///
+    /// The default calls [`Self::of_fleet`], so generations that do not override
+    /// `of_fleet` keep [`Self::again`] without collecting aliases, while those
+    /// that do preserve their alias projection across `publish_again` and build
+    /// the fleet value anew rather than through `again`. Override this as well
+    /// to keep what `again` keeps.
+    fn again_fleet(&self, aliases: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        Self::of_fleet(self.members(), aliases)
     }
 
     /// The generation's members, as [`Self::of`] took them.
@@ -375,6 +414,15 @@ struct TransitionTestHooks {
     before_model_deindex: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
     after_worker_leave: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
+}
+
+/// Atomic per-worker snapshot captured under `worker_mutation_locks` before
+/// deciding whether to queue a health probe or a failed-worker removal.
+pub(crate) struct ProbeSnapshot {
+    pub(crate) worker: Arc<dyn Worker>,
+    pub(crate) status: WorkerStatus,
+    pub(crate) revision: u64,
+    pub(crate) origin: Option<WorkerOrigin>,
 }
 
 /// Worker registry with model-based indexing
@@ -735,6 +783,36 @@ impl<G: Generation> WorkerRegistry<G> {
         self.workers.get(worker_id).map(|entry| entry.clone())
     }
 
+    /// Look up a worker together with its status, revision, and origin under
+    /// its mutation lock.
+    ///
+    /// A same-URL replacement bumps the revision and may update status or
+    /// ownership while holding that lock, so reading all four together
+    /// guarantees they describe the same instance.
+    pub(crate) fn snapshot_for_probe(&self, worker_id: &WorkerId) -> Option<ProbeSnapshot> {
+        let lock = self
+            .worker_mutation_locks
+            .entry(worker_id.clone())
+            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
+            .clone();
+        let _guard = lock.lock();
+
+        let Some(worker) = self.workers.get(worker_id).map(|entry| entry.clone()) else {
+            drop(_guard);
+            self.forget_lock_of_missing(worker_id, lock);
+            return None;
+        };
+        let status = worker.status();
+        let revision = worker.revision();
+        let origin = self.worker_origins.get(worker_id).map(|entry| *entry);
+        Some(ProbeSnapshot {
+            worker,
+            status,
+            revision,
+            origin,
+        })
+    }
+
     /// Look up a worker by its URL.
     ///
     /// Returns `Some(worker)` when a worker with this URL is registered,
@@ -1056,6 +1134,53 @@ impl<G: Generation> WorkerRegistry<G> {
         self.model_index
             .contains_key(resolved.canonical_id.as_ref())
             .then(|| Arc::clone(&resolved.canonical_id))
+    }
+
+    fn active_aliases(&self, update: &FleetUpdate) -> Vec<PublishedModelAlias> {
+        #[cfg(test)]
+        ACTIVE_ALIASES_CALLS.with(|c| c.set(c.get() + 1));
+        if self.model_alias_index.is_empty() && update.held_aliases.is_empty() {
+            return Vec::new();
+        }
+        let mut held: FxHashSet<&str> = update.held_aliases.iter().map(String::as_str).collect();
+        let mut aliases = Vec::with_capacity(self.model_alias_index.len() + held.len());
+        let claims = &update.alias_claims;
+        for entry in self.model_alias_index.iter() {
+            let (alias, resolved) = (entry.key().as_str(), entry.value());
+            let was_held = !held.is_empty() && held.remove(alias);
+            let canonical_id = &resolved.canonical_id;
+            if alias == UNKNOWN_MODEL_ID
+                || self.model_index.contains_key(alias)
+                || !self.model_index.contains_key(canonical_id.as_ref())
+            {
+                continue;
+            }
+            let self_hosted = was_held
+                .then(|| claims.self_hosted_for(alias, canonical_id))
+                .flatten()
+                .unwrap_or(resolved.self_hosted);
+            aliases.push(PublishedModelAlias {
+                alias: alias.to_owned(),
+                canonical_id: Arc::clone(canonical_id),
+                self_hosted,
+            });
+        }
+        for alias in held {
+            if alias == UNKNOWN_MODEL_ID || self.model_index.contains_key(alias) {
+                continue;
+            }
+            let claimant = claims
+                .indexed_claimants_for(alias, None, |id| self.model_index.contains_key(id))
+                .next();
+            if let Some((canonical_id, self_hosted)) = claimant {
+                aliases.push(PublishedModelAlias {
+                    alias: alias.to_owned(),
+                    canonical_id: Arc::from(canonical_id),
+                    self_hosted,
+                });
+            }
+        }
+        aliases
     }
 
     /// Return all workers of a given type as an immutable shared slice.
@@ -1658,21 +1783,23 @@ impl<G: Generation> WorkerRegistry<G> {
     /// Holds the per-worker mutation lock for the duration of the
     /// underlying `register` or `replace` call.
     pub fn register_or_replace(&self, worker: Arc<dyn Worker>) -> WorkerId {
-        self.upsert(worker, false, false)
+        self.upsert(worker, ReplacementStatus::Inherit)
     }
 
     /// [`Self::register_or_replace`] for a registration of the URL: over a
-    /// worker that reads `Draining` the replacement reads `Pending`. The
-    /// mark is a removal's, written for the worker that stood there. It is
-    /// cleared under the per-worker mutation lock, ahead of the
-    /// [`WorkerEvent::Replaced`] event (the worker in it reads `Pending`),
-    /// and no `StatusChanged` is published. The worker is then admitted as
-    /// any new worker is, and a removal pinned to the worker it replaced
-    /// leaves it. Every other writer leaves a draining worker as it is: an
-    /// update, an import and [`Self::register_or_replace`] keep the mark and
-    /// go with the removal.
+    /// worker that reads `Draining` the replacement reads `Pending`, and over
+    /// a `Failed` worker it resets probe counters and takes the new worker's
+    /// admission status when that is not `Failed`. Both are written under the
+    /// per-worker mutation lock ahead of [`WorkerEvent::Replaced`], with no
+    /// `StatusChanged` event, so the worker is admitted as any new worker is
+    /// and a removal pinned to the worker it replaced leaves it. Every other
+    /// writer leaves a draining worker as it is: an update, an import and
+    /// [`Self::register_or_replace`] keep the mark and go with the removal.
     pub fn register_or_replace_clearing_drain(&self, worker: Arc<dyn Worker>) -> WorkerId {
-        self.upsert(worker, true, false)
+        self.upsert(
+            worker,
+            ReplacementStatus::AdmitRegistration { clear_drain: true },
+        )
     }
 
     /// [`Self::register_or_replace`] for a registration of the URL as
@@ -1691,14 +1818,13 @@ impl<G: Generation> WorkerRegistry<G> {
         worker: Arc<dyn Worker>,
         clear_drain: bool,
     ) -> WorkerId {
-        self.upsert(worker, clear_drain, true)
+        self.upsert(worker, ReplacementStatus::StartAnew { clear_drain })
     }
 
     /// The upsert behind [`Self::register_or_replace`],
     /// [`Self::register_or_replace_clearing_drain`] and
-    /// [`Self::register_or_replace_starting_anew`]: the last two pass
-    /// `clear_drain`, and the last alone passes `anew`.
-    fn upsert(&self, worker: Arc<dyn Worker>, clear_drain: bool, anew: bool) -> WorkerId {
+    /// [`Self::register_or_replace_starting_anew`].
+    fn upsert(&self, worker: Arc<dyn Worker>, status_policy: ReplacementStatus) -> WorkerId {
         // Try to create first — succeeds for fresh URLs and pre-reserved IDs
         // (where url_to_id has an entry but workers does not).
         if let Some(id) = self.register(worker.clone()) {
@@ -1723,8 +1849,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 Some(WorkerOrigin::Local),
                 None,
                 None,
-                clear_drain,
-                anew,
+                status_policy,
             ) {
                 tracing::warn!(
                     "register_or_replace: worker {} was removed during replace",
@@ -1745,7 +1870,7 @@ impl<G: Generation> WorkerRegistry<G> {
                     .get(&existing_id)
                     .is_some_and(|standing| standing.url() != worker.url());
                 if !another_url_stands {
-                    return self.upsert(worker, clear_drain, anew);
+                    return self.upsert(worker, status_policy);
                 }
             }
             return existing_id;
@@ -1758,7 +1883,7 @@ impl<G: Generation> WorkerRegistry<G> {
         // takes one more removal by another caller.
         #[cfg(any(test, feature = "test-util"))]
         self.pause_upsert();
-        self.upsert(worker, clear_drain, anew)
+        self.upsert(worker, status_policy)
     }
 
     /// Test support for the interleaving proofs of [`Self::upsert`]: takes
@@ -1815,13 +1940,18 @@ impl<G: Generation> WorkerRegistry<G> {
     /// - the worker is still at `expected_revision` — a second `PUT` that
     ///   finished first makes the older, slower one fail instead of silently
     ///   restoring the older specification.
+    /// When the replacement disables health checks, its status is moved to
+    /// `Ready` (unless `Draining`) under the same mutation lock before
+    /// [`WorkerEvent::Replaced`] is published, so a claimed `Failed` worker
+    /// with checks disabled is never scheduled for removal.
     pub fn replace_claiming_local(
         &self,
         worker_id: &WorkerId,
         new_worker: Arc<dyn Worker>,
         expected_revision: u64,
     ) -> bool {
-        self.replace_inner(
+        self.replace_as(
+            Replacement::Carry,
             worker_id,
             new_worker,
             Some(WorkerOrigin::Local),
@@ -1830,6 +1960,9 @@ impl<G: Generation> WorkerRegistry<G> {
                 refuse_draining: false,
             }),
             None,
+            ReplacementStatus::Carry {
+                ready_if_unprobed: true,
+            },
         )
     }
 
@@ -1837,7 +1970,9 @@ impl<G: Generation> WorkerRegistry<G> {
     /// also returns `false` when the worker reads `Draining`, checked under
     /// the same lock. A removal's mark leaves the revision as it is, so a
     /// `PUT` answered before the mark would otherwise write its replacement
-    /// onto a worker that is leaving.
+    /// onto a worker that is leaving. Over a `Failed` worker it resets probe
+    /// counters and takes the new worker's admission status ahead of
+    /// [`WorkerEvent::Replaced`].
     pub fn replace_claiming_local_unless_draining(
         &self,
         worker_id: &WorkerId,
@@ -1854,8 +1989,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 refuse_draining: true,
             }),
             None,
-            false,
-            false,
+            ReplacementStatus::AdmitRegistration { clear_drain: false },
         )
     }
 
@@ -1876,8 +2010,7 @@ impl<G: Generation> WorkerRegistry<G> {
             promote_origin,
             expected,
             import,
-            false,
-            false,
+            ReplacementStatus::Inherit,
         )
     }
 
@@ -1898,14 +2031,8 @@ impl<G: Generation> WorkerRegistry<G> {
     /// the replacement. `replacement` tells the settle of the models' retry
     /// settings whether a registration resolved the worker: a rebuild that
     /// carries an import on stays an import there, whatever origin it is
-    /// promoted to. `clear_drain` is
-    /// [`Self::register_or_replace_clearing_drain`]'s: every other
-    /// replacement (an update, an import, [`Self::register_or_replace`])
-    /// keeps a removal's `Draining` mark and goes with that removal, while a
-    /// registration of the URL starts `Pending` and is admitted as any new
-    /// worker is. `anew` is [`Self::register_or_replace_starting_anew`]'s:
-    /// the replacement's probe counters are reset and it reads `Pending`
-    /// unless it reads `Draining`, under the same lock and with no event.
+    /// promoted to. `status_policy` controls how the inherited lifecycle
+    /// status is adjusted under the lock ahead of [`WorkerEvent::Replaced`].
     #[expect(
         clippy::too_many_arguments,
         reason = "the one core of every replacement: each argument is one choice of its caller"
@@ -1918,8 +2045,7 @@ impl<G: Generation> WorkerRegistry<G> {
         promote_origin: Option<WorkerOrigin>,
         expected: Option<Expected>,
         import: Option<ImportRecord>,
-        clear_drain: bool,
-        anew: bool,
+        status_policy: ReplacementStatus,
     ) -> bool {
         // Serialize concurrent replacements for the same worker ID.
         // Lock is held only during the in-memory diff (no I/O, microseconds).
@@ -2002,6 +2128,9 @@ impl<G: Generation> WorkerRegistry<G> {
         // and a flag carried onto a possibly different model set would leak
         // its counter. The next poll re-derives the verdict for the URL.
         let entering = Some(Arc::clone(&new_worker));
+        let intended_status = new_worker.status();
+        let health_check_disabled = new_worker.metadata().health_config.disable_health_check;
+        let mut promote_to_ready = false;
         let prepare = || {
             if !new_worker.inherit_shared_state_from(&*old_worker) {
                 tracing::warn!(
@@ -2010,26 +2139,52 @@ impl<G: Generation> WorkerRegistry<G> {
                     "replace() did not preserve shared mutable worker state"
                 );
             }
-            // A registration of the URL as another worker is admitted anew: no
-            // probe counted for the worker replaced counts for it, and it reads
-            // `Pending` where that worker was not draining. No event, as for the
-            // mark below.
-            if anew {
+            let reset_probes = || {
                 if let Some(state) = new_worker.runtime_state() {
                     state.consecutive_failures_reset();
                     state.consecutive_successes_reset();
                     state.total_pending_probes_reset();
                 }
-                if new_worker.status() != WorkerStatus::Draining {
-                    new_worker.set_status(WorkerStatus::Pending);
+            };
+            // Non-Ready adjustments land before the registry swap; promotions
+            // to Ready wait until routing indexes are updated below (still
+            // under the mutation lock and ahead of `WorkerEvent::Replaced`), so
+            // no live index lists a failed predecessor as Ready under its old
+            // models. A generation a reader loaded before the swap still holds
+            // the predecessor, which reads Ready with the shared runtime.
+            match status_policy {
+                ReplacementStatus::Inherit => {}
+                ReplacementStatus::StartAnew { clear_drain } => {
+                    reset_probes();
+                    if clear_drain || new_worker.status() != WorkerStatus::Draining {
+                        new_worker.set_status(WorkerStatus::Pending);
+                    }
                 }
-            }
-            // The status is shared with the worker replaced. No event: the
-            // `Replaced` event that follows is the one subscribers act on, and
-            // the health manager schedules the replacement by the status it
-            // reads then.
-            if clear_drain && new_worker.status() == WorkerStatus::Draining {
-                new_worker.set_status(WorkerStatus::Pending);
+                ReplacementStatus::AdmitRegistration { clear_drain } => {
+                    if clear_drain && new_worker.status() == WorkerStatus::Draining {
+                        new_worker.set_status(WorkerStatus::Pending);
+                    } else if new_worker.status() == WorkerStatus::Failed
+                        && intended_status != WorkerStatus::Failed
+                    {
+                        reset_probes();
+                        if intended_status == WorkerStatus::Ready {
+                            promote_to_ready = true;
+                        } else {
+                            new_worker.set_status(intended_status);
+                        }
+                    }
+                }
+                ReplacementStatus::Carry { ready_if_unprobed } => {
+                    if ready_if_unprobed
+                        && health_check_disabled
+                        && new_worker.status() != WorkerStatus::Draining
+                    {
+                        reset_probes();
+                        if new_worker.status() != WorkerStatus::Ready {
+                            promote_to_ready = true;
+                        }
+                    }
+                }
             }
         };
         let (left, mut update) =
@@ -2159,6 +2314,11 @@ impl<G: Generation> WorkerRegistry<G> {
             self.import_records.alter(worker_id, |_, _| record);
         }
 
+        if promote_to_ready {
+            new_worker.set_status(WorkerStatus::Ready);
+            Self::on_status_changed(&new_worker, WorkerStatus::Ready);
+        }
+
         self.announce_with_models(
             WorkerEvent::Replaced {
                 worker_id: worker_id.clone(),
@@ -2256,11 +2416,13 @@ impl<G: Generation> WorkerRegistry<G> {
     /// A caller whose target depends on the current status reads it in
     /// `f`, under the lock, never before the call: a status read outside
     /// the lock may be gone by the time the write lands.
-    /// Three other status writes reach a registered worker, and none
-    /// publishes anything: the removal's [`Self::demote_before_removal`],
-    /// the mark [`Self::register_or_replace_clearing_drain`] clears in
-    /// `replace_as`, and the `Pending` that
-    /// [`Self::register_or_replace_starting_anew`] lays there.
+    /// Other status writes reach a registered worker without publishing
+    /// `StatusChanged`: the removal's [`Self::demote_before_removal`], and
+    /// `replace_as`'s `ReplacementStatus` adjustments (clearing `Draining`,
+    /// laying `Pending` on `StartAnew`, resetting `Failed` to admission status
+    /// on registration replacements, and promoting to `Ready` when a local
+    /// replacement disables health checks — promotions to `Ready` run
+    /// [`Self::on_status_changed`] after index updates, ahead of `Replaced`).
     fn transition_under_lock<T, F>(
         &self,
         worker_id: &WorkerId,
@@ -2558,16 +2720,21 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     /// Publishes every model's snapshot again over the same list, with the
-    /// global one. Each value is built from the one it replaces by
-    /// [`Generation::again`], and what that builds anew is read again by
-    /// the next request; the default builds the whole value again
-    /// ([`Generation::of`]). No worker is written and no list changes.
+    /// global one. Each model's value is built from the one it replaces by
+    /// [`Generation::again`], and the global one by
+    /// [`Generation::again_fleet`], which falls back to `again`. What they
+    /// build anew is read again by the next request; the defaults build the
+    /// whole value again ([`Generation::of`], or [`Generation::of_fleet`]
+    /// for a fleet value that takes aliases). Such a fleet value keeps what
+    /// `again` keeps only where the host overrides `again_fleet` as well.
+    /// No worker is written and no list changes.
     ///
     /// For a host that changes what its values keep, with no membership
     /// change at hand. The cost is one [`Generation::again`] call for every
-    /// model a worker serves (plus the global snapshot), so a host calls it
-    /// at such a change of its own and at no request. The generation without
-    /// a member is built once with the registry and is not published again.
+    /// model a worker serves, plus the global snapshot (and one read of
+    /// every alias where `of_fleet` builds it), so a host calls it at such a
+    /// change of its own and at no request. The generation without a member
+    /// is built once with the registry and is not published again.
     ///
     /// Emits no events.
     pub fn publish_again(&self) {
@@ -3271,8 +3438,13 @@ impl<G: Generation> WorkerRegistry<G> {
         if update.changed || update.cards_changed {
             return self.publish_global(update);
         }
-        let next = Arc::new(self.global_routing_snapshot.load().again());
-        let previous = self.global_routing_snapshot.swap(next);
+        let next = {
+            let current = self.global_routing_snapshot.load();
+            current
+                .again_fleet(|| self.active_aliases(&update))
+                .unwrap_or_else(|| current.again())
+        };
+        let previous = self.global_routing_snapshot.swap(Arc::new(next));
         #[cfg(any(test, feature = "test-util"))]
         {
             update.builds += 1;
@@ -3293,7 +3465,11 @@ impl<G: Generation> WorkerRegistry<G> {
         update.shown = models_shown_by(&members);
         let models = update.shown.len();
         self.fleet_models.fetch_max(models, Ordering::Relaxed);
-        let previous = self.global_routing_snapshot.swap(Arc::new(G::of(members)));
+        let next = match G::of_fleet(&members, || self.active_aliases(&update)) {
+            Some(generation) => generation,
+            None => G::of(members),
+        };
+        let previous = self.global_routing_snapshot.swap(Arc::new(next));
         self.fleet_models.store(models, Ordering::Relaxed);
         self.flush_held_aliases(&mut update);
         self.unpublished_body_edit.store(false, Ordering::SeqCst);
@@ -3679,6 +3855,22 @@ enum Replacement {
     Registration,
     /// A rebuild that carries the replaced worker's settings on.
     Carry,
+}
+
+/// How [`WorkerRegistry::replace_as`] adjusts the inherited lifecycle status
+/// under the per-worker mutation lock before publishing `WorkerEvent::Replaced`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplacementStatus {
+    /// Keep the replaced worker's status as-is.
+    Inherit,
+    /// Registration replacement (`Upsert`, `PUT`): clear `Draining` when asked,
+    /// and reset `Failed` to the new worker's admission status when not `Failed`.
+    AdmitRegistration { clear_drain: bool },
+    /// Reset probe counters and start `Pending` (clearing `Draining` when asked).
+    StartAnew { clear_drain: bool },
+    /// Metadata/settings carry (`PATCH`): keep the replaced worker's status,
+    /// forcing `Ready` (unless `Draining`) when health checks are disabled.
+    Carry { ready_if_unprobed: bool },
 }
 
 /// What a replacement asks of the worker it replaces, tested under the
