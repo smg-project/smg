@@ -447,7 +447,8 @@ fn one_step(candidate: &mut Elector, store: &Arc<MemoryStore>) -> ElectionObserv
     let (standing, _) = watch::channel(ElectionObservation::default());
     let (stop, words) = mpsc::channel();
     stop.send(Word::Stop).expect("stop after the first look");
-    run_loop(candidate, store, &standing, &words)
+    let failed = StepFailures::default();
+    run_loop(candidate, store, &standing, &words, &failed)
 }
 
 #[test]
@@ -849,8 +850,9 @@ fn a_release_that_reads_a_term_past_the_ceiling_still_answers_the_word() -> Resu
         ..held.clone().expect("the held record")
     };
     lease.write(held.as_ref(), &corrupt)?;
-    assert_eq!(step_down(&mut leader, Some(TERM_CEILING - 1)), None);
-    assert_eq!(step_down(&mut leader, None), Some(true));
+    let count = StepFailures::default();
+    assert_eq!(step_down(&mut leader, Some(TERM_CEILING - 1), &count), None);
+    assert_eq!(step_down(&mut leader, None, &count), Some(true));
     assert!(leader.is_holder(), "the release is tried again");
     Ok(())
 }
