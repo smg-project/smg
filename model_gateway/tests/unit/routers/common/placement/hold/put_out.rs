@@ -558,3 +558,38 @@ async fn a_preempted_handback_answers_503_instead_of_returning_err() {
     );
     placed_at_its_turn(turning.expect("arrival queued"), &registry, &policies).await;
 }
+
+#[tokio::test]
+async fn a_handback_nobody_put_out_stays_a_handback() {
+    let (registry, policies) = with_the_right();
+    let work = async {
+        let hold = RequestHold::default();
+        let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
+        drop(placed.expect("the load limit has room"));
+        Err::<Response, &'static str>("handed_back")
+    };
+    let back = watched_result(&policies, work).await;
+    assert_eq!(back.err(), Some("handed_back"));
+    assert!(put_out_rows(&policies).is_empty(), "nobody is put out");
+}
+
+/// A watch wraps its work once: it adds the cell, not a second copy of the
+/// work (the stream layer boxes a watched dispatch per request).
+#[test]
+fn a_watch_holds_its_work_once() {
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let work = || async {
+        let held = [7u8; 4096];
+        tokio::task::yield_now().await;
+        std::hint::black_box(&held);
+        head(StatusCode::OK)
+    };
+    let handing_back = || async { Ok::<_, ()>(work().await) };
+    let alone = size_of_val(&work());
+    let answering = size_of_val(&watched(&policies, work()));
+    let fallible = size_of_val(&watched_result(&policies, handing_back()));
+    assert!(
+        answering < alone + 256 && fallible < alone + 256,
+        "a work of {alone} bytes watched takes {answering}, and {fallible} where it may hand back"
+    );
+}

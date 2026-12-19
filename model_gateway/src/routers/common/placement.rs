@@ -2425,17 +2425,12 @@ pub(crate) fn watched(
     policies: &PolicyRegistry,
     work: impl Future<Output = Response>,
 ) -> impl Future<Output = Response> {
-    use std::convert::Infallible;
-
     use futures_util::future::Either;
 
     if !policies.engine().is_some_and(InProcess::can_preempt) {
         return Either::Left(work);
     }
-    Either::Right(async move {
-        let Ok(response) = watch_result(async move { Ok::<_, Infallible>(work.await) }).await;
-        response
-    })
+    Either::Right(watch(work))
 }
 
 /// [`watched`] for a fallible fast path (such as streamed body dispatch) that
@@ -2449,18 +2444,57 @@ pub(crate) fn watched_result<T>(
     if !policies.engine().is_some_and(InProcess::can_preempt) {
         return Either::Left(work);
     }
-    Either::Right(watch_result(work))
+    Either::Right(watch(work))
 }
 
-fn watch_result<T>(
-    work: impl Future<Output = Result<Response, T>>,
-) -> impl Future<Output = Result<Response, T>> {
-    use std::{cell::Cell, task::Poll};
+/// What watched work ends with: an answer, or what a fallible fast path
+/// hands back in an answer's place ([`watched_result`]).
+trait Watched {
+    fn from_answer(answer: Response) -> Self;
+    fn answer_mut(&mut self) -> Option<&mut Response>;
+}
 
-    let watch = async move {
-        let mut work = std::pin::pin!(work);
-        let race = std::future::poll_fn(|cx| {
-            let polled = work.as_mut().poll(cx);
+impl Watched for Response {
+    fn from_answer(answer: Response) -> Self {
+        answer
+    }
+
+    fn answer_mut(&mut self) -> Option<&mut Response> {
+        Some(self)
+    }
+}
+
+impl<T> Watched for Result<Response, T> {
+    fn from_answer(answer: Response) -> Self {
+        Ok(answer)
+    }
+
+    fn answer_mut(&mut self) -> Option<&mut Response> {
+        self.as_mut().ok()
+    }
+}
+
+/// The watch around `work`. Its future holds the work once and polls it in
+/// place: an async block would keep the work it was given beside the copy it
+/// pins, and the stream layer boxes this future around a whole dispatch.
+fn watch<W: Future<Output: Watched>>(work: W) -> impl Future<Output = W::Output> {
+    use std::{
+        cell::Cell,
+        task::{Context, Poll},
+    };
+
+    pin_project_lite::pin_project! {
+        struct Watch<W> {
+            #[pin]
+            work: W,
+        }
+    }
+
+    impl<W: Future<Output: Watched>> Future for Watch<W> {
+        type Output = W::Output;
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let polled = self.project().work.poll(cx);
             // The wait that a placing call left, read out of its cell.
             let wait = PUT_OUT.try_with(|(_, kept)| kept.take()).ok().flatten();
             let put_out = match &wait {
@@ -2475,18 +2509,17 @@ fn watch_result<T>(
                 (Poll::Ready(put_out), _) => {
                     let word = put_out.refusal();
                     let answer = word.and_then(|word| refusal_answer(word, None));
-                    Poll::Ready(Ok(
-                        answer.unwrap_or_else(|| preempted(Some(NonZeroU16::MIN)))
-                    ))
+                    let answer = answer.unwrap_or_else(|| preempted(Some(NonZeroU16::MIN)));
+                    Poll::Ready(Watched::from_answer(answer))
                 }
                 // The answer's head: its body keeps the wait from here on.
-                (Poll::Pending, Poll::Ready(Ok(mut response))) => {
-                    if let Some(wait) = wait {
-                        BodyDuties::hand(&mut response, |duties| duties.placed = Some(wait));
+                // A request handed back lets its wait go: it is listed no more.
+                (Poll::Pending, Poll::Ready(mut ended)) => {
+                    if let (Some(wait), Some(answer)) = (wait, ended.answer_mut()) {
+                        BodyDuties::hand(answer, |duties| duties.placed = Some(wait));
                     }
-                    Poll::Ready(Ok(response))
+                    Poll::Ready(ended)
                 }
-                (Poll::Pending, Poll::Ready(Err(back))) => Poll::Ready(Err(back)),
                 // The wait stays in its cell for the watch's next poll.
                 (Poll::Pending, Poll::Pending) => {
                     PUT_OUT
@@ -2495,10 +2528,10 @@ fn watch_result<T>(
                     Poll::Pending
                 }
             }
-        });
-        race.await
-    };
-    PUT_OUT.scope((Cell::new(false), Cell::new(None)), watch)
+        }
+    }
+
+    PUT_OUT.scope((Cell::new(false), Cell::new(None)), Watch { work })
 }
 
 /// The calling task's request comes to work that no later ask of its client
