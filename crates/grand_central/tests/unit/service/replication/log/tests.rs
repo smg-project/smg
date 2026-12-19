@@ -1729,6 +1729,7 @@ fn a_write_refused_for_its_term_ends_no_hold_of_an_applier() {
 #[test]
 fn a_status_told_as_a_membership_change_is_refused_and_keeps_no_entry() {
     let (log, told) = counted(Log::new(16));
+    // The term's start is told now, so the release behind the refusals has nothing to tell.
     log.term_rose(3);
     log.released();
     let (id, from, to) = (WorkerId(7), WorkerStatus::Ready, WorkerStatus::Draining);

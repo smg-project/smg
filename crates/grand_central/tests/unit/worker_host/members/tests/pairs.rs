@@ -559,7 +559,7 @@ fn a_patched_label_moves_the_contract_a_stated_descriptor_keeps() {
 /// A contract a row's descriptor states is not read: the worker object's contract stands alone. A
 /// row whose object states none has none, whatever its descriptor states; it pairs with a worker
 /// that states none and with no worker that states a contract, the descriptor's own included. A
-/// gateway's own index reads each worker object's descriptor and nothing else
+/// gateway's own index answers so: it reads each worker object's descriptor and nothing else
 /// (`model_gateway/src/routers/common/pair_index.rs`); the worker crate's rule compares the
 /// contracts first, returns there under off, and compares transports after
 /// (`crates/worker/src/pd/pairing.rs`).

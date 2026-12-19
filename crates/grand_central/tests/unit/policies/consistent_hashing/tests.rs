@@ -1348,9 +1348,10 @@ fn a_lent_ring_ranks_the_survivors_its_walk_reaches_in_the_rings_order() {
     assert_eq!(ranked(&ring, 0, &rows, &[4, 6, 8]), [6, 8]);
 }
 
-/// A lent ring that reaches no survivor places nothing by its walk: the survivor at the key's
-/// position modulo their count, in list order, takes the key, and no other is ranked. It is the
-/// gateway's own rule for a key no ring places
+/// A lent ring that reaches no survivor (no worker yet, another membership than the rows, or no
+/// worker kept: row 3 is in no case's list) places nothing by its walk: the survivor at the key's
+/// position modulo the survivors' count, in list order, takes the key, and no other is ranked. It
+/// is the gateway's own rule for a key no ring places
 /// (`model_gateway/src/policies/consistent_hashing.rs`, line 139 at 882be6f4f), so a key keeps
 /// one worker there too.
 #[test]
@@ -1440,7 +1441,7 @@ fn a_stage_that_placed_by_its_own_ring_places_by_a_lent_one() {
 /// owner. The gateway's own policy tries a prompt's heads in that order and takes the first under
 /// the same bound (`model_gateway/src/policies/prefix_hash.rs`, lines 291 to 319 and 236 to 247
 /// at 882be6f4f). With every one past it, it takes the worker with the fewest requests (lines 321
-/// to 331).
+/// to 331), as the stage behind the ring does under the stock document.
 #[test]
 fn a_lent_rings_places_are_tried_in_order_under_the_bounded_load_rule() {
     // Rows 5 and 2 hold 40 and 30 requests and the others none: the
