@@ -18,11 +18,10 @@
 //!   at entry after making the request ([`Loaded::cut_asked`]). Encode requests
 //!   are also cut after construction.
 //!
-//! Taking the minimum twice under the same cap leaves the band unchanged.
-//! Count a reduction once, at the first decision. Retries, repeated asks and a pair's
-//! decode decided again do not count. A returned ticket normally suppresses counting.
-//! See `Loaded::cut_asked` for the controller exception and `Loaded::count_cut` for
-//! a host's own ticket.
+//! Taking the minimum twice under the same cap leaves the band unchanged. Count a reduction once,
+//! at the first decision: retries, repeated asks and a pair's decode decided again do not count. A
+//! returned ticket normally suppresses counting; see `Loaded::cut_asked` for the controller
+//! exception and `Loaded::count_cut` for a host's own ticket.
 
 use std::{cell::Cell, sync::atomic::Ordering};
 
@@ -50,14 +49,12 @@ impl Loaded<'_, '_> {
         self.document.cuts_bands
     }
 
-    /// Call only if [`Self::cuts_bands`] and the request's band cell is empty
-    /// (see [`Self::band_made`]). Hold the guard through the call so all readers share
-    /// one header read and one tenant lookup ([`PlaceRequest::made_band`]) without copying
-    /// the request.
-    ///
-    /// Set `first` if this may be the first decision. A retry, ticket or repeated ask
-    /// suppresses counting. Giving up a controller pick makes the next ask a repeat,
-    /// so the local engine applies the cap without counting the cut.
+    /// Call only if [`Self::cuts_bands`] and the request's band cell is empty (see
+    /// [`Self::band_made`]). Hold the guard through the call so all readers share one header read
+    /// and one tenant lookup ([`PlaceRequest::made_band`]) without copying the request. Set `first`
+    /// if this may be the first decision; a retry, ticket or repeated ask suppresses counting.
+    /// Giving up a controller pick makes the next ask a repeat, so the local engine applies the cap
+    /// without counting the cut.
     #[cold]
     #[inline(never)]
     pub(super) fn make_band<'r>(self, request: &'r PlaceRequest<'_>, first: bool) -> MadeBand<'r> {

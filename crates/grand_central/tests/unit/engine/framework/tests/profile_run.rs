@@ -991,8 +991,9 @@ fn a_profile_band_is_the_weighted_sum_of_its_scorers_bands() {
     let pool = [candidate(0, 1), candidate(1, 1)];
     let kept = [0u32, 1];
     let (mut scores, mut stage) = (Vec::new(), Vec::new());
+    let plan = StagePlan::of(&profile);
     let band = combine(
-        &profile,
+        Planned::new(&profile, &plan),
         &RequestFacts::default(),
         &pool,
         &kept,
@@ -1047,8 +1048,9 @@ fn a_profile_of_one_stage_scores_as_the_sum_scores_it() {
             picker: Box::new(Best),
         };
         let (mut scores, mut stage) = (Vec::new(), Vec::new());
+        let plan = StagePlan::of(&profile);
         let band = combine(
-            &profile,
+            Planned::new(&profile, &plan),
             &RequestFacts::default(),
             &pool,
             &kept,

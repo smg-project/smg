@@ -10,11 +10,7 @@ use tokio::time::timeout;
 use zeromq::{PubSocket, RouterSocket, SocketEvent};
 
 use super::{golden, *};
-use crate::{
-    kv_state::CHUNK_BLOCKS,
-    kv_wire::WireBatch,
-    testing::{self, captured_logs},
-};
+use crate::{kv_state::CHUNK_BLOCKS, kv_wire::WireBatch, testing};
 
 /// A state the relay reads loads from: one rank's fixed record and a
 /// fresh engine link (nothing reported yet).
@@ -208,8 +204,37 @@ async fn a_relay_that_gave_up_has_nothing_to_wait_for() {
         })
         .err()
         .expect("a down relay refuses");
-    assert_eq!(refused.code(), tonic::Code::Internal);
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
     assert!(refused.message().contains("is down"), "{refused}");
+}
+
+/// A relay whose dial fails permanently returns `FAILED_PRECONDITION` both to
+/// subscribers already open when the dial fails and to later subscribers.
+#[tokio::test]
+async fn a_latched_relay_failure_returns_failed_precondition_and_stops_open_streams() {
+    let relay = relay_dialling("bogus://nowhere");
+    let request = common::SubscribeKvEventsRequest {
+        start_sequence_number: 0,
+        load_records_before_first_batch: false,
+        loads_only: false,
+    };
+    let mut open = relay
+        .subscribe(request)
+        .expect("subscribe before dial finishes");
+    let mid_stream = timeout(MOCK_DEADLINE, open.next())
+        .await
+        .expect("open stream terminates when dial fails")
+        .expect("stream yields status")
+        .expect_err("failed relay ends stream with error");
+    assert_eq!(mid_stream.code(), tonic::Code::FailedPrecondition);
+    assert!(mid_stream.message().contains("is down"), "{mid_stream}");
+
+    let later = relay
+        .subscribe(request)
+        .err()
+        .expect("a latched failed relay refuses later subscribers");
+    assert_eq!(later.code(), tonic::Code::FailedPrecondition);
+    assert!(later.message().contains("is down"), "{later}");
 }
 
 #[test]
@@ -3724,7 +3749,7 @@ async fn live_batches_queued_while_the_start_replay_pages_are_not_a_restart() {
 /// one's end instead of reading as a regression under a cursor past them.
 #[tokio::test]
 async fn a_buffer_that_rolls_between_start_replay_pages_ends_the_start_replay_before_the_roll() {
-    let logs = captured_logs();
+    let (logs, _subscribed) = testing::thread_logs(tracing::Level::WARN);
     let mut lab = start_lab_unanswered(100, true).await;
     let batch2 = golden::bytes(golden::BATCH2);
     let request = lab.replay_requested(0).await;
@@ -4235,7 +4260,7 @@ async fn gap_pages_after_a_skip(from: u64, until: u64, first: &[u64], again: u64
 /// but the engine answered, so no early-end warning blames its silence.
 #[tokio::test]
 async fn a_gap_the_buffer_rolled_past_ends_the_replay_without_a_silence_warning() {
-    let logs = captured_logs();
+    let (logs, _subscribed) = testing::thread_logs(tracing::Level::WARN);
     let (mut router, endpoint) = bare_replay_router().await;
     let engine = async {
         let request = router.recv().await.expect("request");
@@ -4274,7 +4299,7 @@ async fn a_gap_the_buffer_rolled_past_ends_the_replay_without_a_silence_warning(
 
 #[tokio::test]
 async fn a_page_that_fails_after_the_first_keeps_what_the_first_brought() {
-    let logs = captured_logs();
+    let (logs, _subscribed) = testing::thread_logs(tracing::Level::WARN);
     let (mut router, endpoint) = bare_replay_router().await;
     let engine = async {
         let request = router.recv().await.expect("request");

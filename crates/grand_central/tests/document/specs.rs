@@ -12,25 +12,25 @@ use smg_grand_central::document::PolicySpec;
 const DIGESTS: &[(&str, &str)] = &[
     (
         "admission-bare-key.yaml",
-        "sha256:c723b62ee0441f9338b60302452fdac8bbcde8e584cbbac4c28e3cba50a30f33",
+        "sha256:2059651ae799e2a8b87b369bece343fce46a102f351fdc7e71358fe7951a1eb1",
     ),
     (
         "one-profile.yaml",
-        "sha256:b4007a1f2c4771477242f793bfa293febfae52e62c894d1cd5ea6dfb2bdb4b18",
+        "sha256:ecd550ee37486c71cbae1817f075ae165d9823e45a2599f52db99cf87fba9437",
     ),
     (
         "pair-and-single.yaml",
-        "sha256:7b7eaab4869e65ae517fc7121c4fe24cd56a2022a305ff639cbc60bb76d3eb40",
+        "sha256:332785c1887841d0fa9e7058a6269da7f7104abfc3d8967369a6430255ceb60c",
     ),
     (
         "single-and-overload.yaml",
-        "sha256:88d55c45bbc072a2103dbb0c56b6aa5971caa125015fbe1b582afd5b1442d5e7",
+        "sha256:291d767c2abcb2cb50902cae18c511ddfc0d5014b1d4b758dcf96f6065023d04",
     ),
     // One model's pair binding and its single binding, beside two
     // admissions that no binding names: both are off.
     (
         "pair-and-single-admissions.yaml",
-        "sha256:8b42820fe5384e9720bf3516873f337020b9cb46fc2149a0d370adee6e939ea1",
+        "sha256:e1299cf57afbf403f372654cd0a3b52480982754ccbaf59792ac85a7b62b8d10",
     ),
 ];
 

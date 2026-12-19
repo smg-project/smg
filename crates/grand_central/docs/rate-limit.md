@@ -623,8 +623,8 @@ That end is a single request's, or the decode's of a pair or of a request with a
 [The counter](#the-counter) names the ends that settle there and those that keep the charge.
 
 **A gateway's own engine** counts what the gateway decides alone, by `share`: a request with no answer in time, and every road that is not asked yet.
-So set `share` to one over the number of gateways there too.
 Under `share: auto` in a spec that the controller pushes, a gateway's part is one of as many gateways as the controller counts.
+Where the spec writes a number, set it to one over the number of gateways.
 Each side's counter holds `burst_s` seconds of its own budget: the controller's of the whole amount, a gateway's of its `share`.
 
 A tenant's rate is then two budgets a minute at most: the controller's, and the gateways' together.
