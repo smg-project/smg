@@ -2,7 +2,7 @@ shows: A gRPC worker whose health probes fail leaves rotation so the survivor se
 
 not_under:
   - file: not-under-held-to-b.yaml
-    why: Held to `b` by its label, the requests of the outage find no survivor and are refused.
+    why: Held to `b` by their `x-pin` header, the requests of the outage find no survivor and are refused.
 
 gateway:
   # One attempt a request: one placed on the dead worker would fail, not move on.
@@ -21,7 +21,7 @@ gateway:
 workers:
   - name: a
     wire: grpc
-  # `b` alone serves this context length: the neighbouring spec holds requests to it.
+  # `b` alone serves this context length: the neighbouring spec holds `while-dead` to it.
   - name: b
     wire: grpc
     args: [--context-length, "65536"]
@@ -33,7 +33,7 @@ script:
   # dead worker pushes none, so no step waits for a report of it.
   - until:
       metric: { name: smg_worker_health, labels: { worker: "${b}" }, is: 0 }
-  - send: { as: while-dead, count: 4 }
+  - send: { as: while-dead, count: 4, headers: { x-pin: b } }
   # The step ends once the gateway lists `b` healthy: two probes that pass.
   - restart: b
   - send: { as: after, count: 4 }
@@ -42,7 +42,8 @@ expect:
   - answers: { of: before, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
   - answers: { of: while-dead, status: 200, worker: { a: 4 } }
   - answers: { of: after, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
-  - received: { a: 8, b: 4 }
+  # `b` alone: under the neighbouring spec the count of `a` would fail beside `while-dead`.
+  - received: { b: 4 }
   - metric:
       name: smg_worker_health
       labels: { worker: "${b}" }

@@ -4,6 +4,10 @@ not_under:
   - file: not-under-three-a-send.yaml
     why: Counted three a send, as a send for each choice would read, the load limit reads 0.75.
 
+gateway:
+  # One runtime thread: no send lands inside a restate of the load limit and counts twice.
+  args: [--runtime-worker-threads, "1"]
+
 workers:
   # The realistic engine samples each choice: a canned worker answers one.
   - name: a
