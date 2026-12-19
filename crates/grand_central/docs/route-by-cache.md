@@ -213,7 +213,7 @@ Its `factor` defaults to 1.25 and its `abs_margin` to 10, once `bounded_load` is
 `least-requests` places a request that is left with no owner.
 The ring's next worker gets the key of an owner that is down or was already tried.
 
-In a standalone service's spec, `prefix_tokens` must cover at least one whole block, and at most `view.max_block_hashes` blocks, 256 by default.
+In a standalone service's spec, `prefix_tokens` must cover at least one whole block, and at most `view.max_block_hashes` blocks, 4,096 by default.
 An SMG gateway applies neither bound to the preset's `prefix_tokens`.
 [`consistent-hash`](stages.md#consistent-hash) has the bounds.
 

@@ -9,9 +9,9 @@
 //! noise.
 //! The drain of a part the transcription form does not read is pinned by
 //! the bytes it holds at its peak.
-//! The read of one accepted request of each family through the entry check
-//! is counted, in calls and in bytes asked, printed as a `RESULT` line and
-//! pinned at today's calls.
+//! The read of one accepted request of each family and of three multi-turn
+//! structured requests through the entry check is counted, in calls and in
+//! bytes asked, printed as a `RESULT` line and pinned at today's calls.
 //! A separate executable, so it can declare the counting allocator the pins
 //! need.
 
@@ -301,14 +301,14 @@ fn calls_and_bytes_during<T>(work: impl FnOnce() -> T) -> (T, usize, usize) {
 /// Reads `body` as `T` through the entry check twice on one thread, once to
 /// warm and once counted, prints the count as a `RESULT` line (the
 /// allocation calls and the bytes asked from the posted request to the
-/// parsed, normalized and validated value) and pins the calls at `pinned`,
-/// today's count. A count that falls fails as one that rises does, so a
-/// change that saves an allocation lowers the pin with it, and a read that
-/// moves to another thread, where the counters of this one do not see it,
-/// fails rather than passing as a saving. A body the check refuses is the
-/// error, as the text of its answer.
+/// parsed, normalized and validated value) and returns the accepted value
+/// with its counts. A body the check refuses is the error, as the text of
+/// its answer.
 #[cfg(feature = "axum")]
-fn entry_check_allocations<T>(family: &str, pinned: usize, body: &'static str) -> Result<(), String>
+fn read_through_entry_check<T>(
+    family: &str,
+    body: &'static str,
+) -> Result<(T, usize, usize), String>
 where
     T: serde::de::DeserializeOwned + validator::Validate + Normalizable + Send + 'static,
 {
@@ -344,13 +344,34 @@ where
     read(posted()?).map_err(refusal)?;
     let request = posted()?;
     let (accepted, calls, bytes) = calls_and_bytes_during(|| read(request));
-    accepted.map_err(refusal)?;
+    let ValidatedJson(value) = accepted.map_err(refusal)?;
     eprintln!("RESULT family={family} calls={calls} bytes={bytes}");
+    Ok((value, calls, bytes))
+}
+
+/// Pins the allocation calls of `family` at `pinned`, today's count. A count
+/// that falls fails as one that rises does, so a change that saves an
+/// allocation lowers the pin with it, and a read that moves to another
+/// thread, where the counters of this one do not see it, fails rather than
+/// passing as a saving.
+#[cfg(feature = "axum")]
+fn assert_entry_check_pin(family: &str, calls: usize, bytes: usize, pinned: usize) {
     assert_eq!(
         calls, pinned,
         "a {family} request reads through the entry check in {calls} allocation calls \
          ({bytes} bytes), {pinned} pinned: a count that falls lowers the pin with it"
     );
+}
+
+/// Reads `body` as `T` through the entry check and pins its calls at
+/// `pinned`.
+#[cfg(feature = "axum")]
+fn entry_check_allocations<T>(family: &str, pinned: usize, body: &'static str) -> Result<(), String>
+where
+    T: serde::de::DeserializeOwned + validator::Validate + Normalizable + Send + 'static,
+{
+    let (_, calls, bytes) = read_through_entry_check::<T>(family, body)?;
+    assert_entry_check_pin(family, calls, bytes, pinned);
     Ok(())
 }
 
@@ -521,6 +542,132 @@ fn reading_an_empty_conversations_body_through_the_entry_check() {
         "{}",
     )
     .expect("the body is accepted");
+}
+
+/// Three multi-turn structured requests (Chat Completions with content parts
+/// and tool turns, Messages with content blocks and paired tool turns, and
+/// Responses with structured input items) read through the entry check on one
+/// thread: each cell prints its own `RESULT` line and is pinned individually,
+/// alongside their combined `structured-total` `RESULT` line.
+#[cfg(feature = "axum")]
+#[test]
+fn reading_structured_requests_through_the_entry_check() {
+    use openai_protocol::{
+        common::ContentPart,
+        messages::{CreateMessageRequest, InputContent, InputContentBlock},
+        responses::{ResponseContentPart, ResponseInput, ResponsesRequest, StringOrContentParts},
+    };
+
+    const CHAT_STRUCTURED: &str = r#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"What city is in this photo, and what is the weather there?"},{"type":"image_url","image_url":{"url":"https://example.com/boston.jpg","detail":"auto"}}]},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"location\":\"Boston, MA\"}"}}]},{"role":"tool","tool_call_id":"call_1","content":"{\"temp_c\":18,\"condition\":\"sunny\"}"},{"role":"user","content":"Should I bring a jacket?"}]}"#;
+    const MESSAGES_STRUCTURED: &str = r#"{"model":"m","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"text","text":"Check the weather in Boston and suggest what to wear."}]},{"role":"assistant","content":[{"type":"text","text":"I will check the current weather in Boston."},{"type":"tool_use","id":"toolu_01","name":"get_weather","input":{"location":"Boston, MA","unit":"celsius"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01","content":"18 C and sunny"}]},{"role":"assistant","content":[{"type":"text","text":"It is 18 C and sunny in Boston, so a light layer is enough."}]},{"role":"user","content":[{"type":"text","text":"What about tonight?"}]}]}"#;
+    const RESPONSES_STRUCTURED: &str = r#"{"model":"m","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"What city is in this photo, and what is the weather there?"},{"type":"input_image","image_url":"https://example.com/boston.jpg","detail":"auto"}]},{"type":"reasoning","id":"rs_01","summary":[{"type":"summary_text","text":"Identify Boston from the skyline and look up the forecast."}],"status":"completed"},{"type":"function_call","id":"fc_01","call_id":"call_1","name":"get_weather","arguments":"{\"location\":\"Boston, MA\"}","status":"completed"},{"type":"function_call_output","call_id":"call_1","output":"{\"temp_c\":18,\"condition\":\"sunny\"}"},{"type":"message","id":"msg_01","role":"assistant","status":"completed","content":[{"type":"output_text","text":"That is Boston, where it is currently 18 C and sunny.","annotations":[]}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"Should I bring a jacket?"}]}]}"#;
+
+    let (chat_req, chat_calls, chat_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-structured", CHAT_STRUCTURED)
+            .expect("the chat-structured body is accepted");
+    let (msg_req, msg_calls, msg_bytes) = read_through_entry_check::<CreateMessageRequest>(
+        "messages-structured",
+        MESSAGES_STRUCTURED,
+    )
+    .expect("the messages-structured body is accepted");
+    let (resp_req, resp_calls, resp_bytes) =
+        read_through_entry_check::<ResponsesRequest>("responses-structured", RESPONSES_STRUCTURED)
+            .expect("the responses-structured body is accepted");
+
+    let total_calls = chat_calls + msg_calls + resp_calls;
+    let total_bytes = chat_bytes + msg_bytes + resp_bytes;
+    eprintln!("RESULT family=structured-total calls={total_calls} bytes={total_bytes}");
+
+    // Confirm each structured body parsed into its typed variants without fallback.
+    assert_eq!(chat_req.messages.len(), 4);
+    assert!(matches!(
+        &chat_req.messages[0],
+        ChatMessage::User {
+            content: MessageContent::Parts(parts),
+            ..
+        } if matches!(parts.as_slice(), [ContentPart::Text { .. }, ContentPart::ImageUrl { .. }])
+    ));
+    assert!(matches!(
+        &chat_req.messages[1],
+        ChatMessage::Assistant {
+            tool_calls: Some(calls),
+            ..
+        } if calls.len() == 1
+    ));
+    assert!(matches!(&chat_req.messages[2], ChatMessage::Tool { .. }));
+    assert!(matches!(
+        &chat_req.messages[3],
+        ChatMessage::User {
+            content: MessageContent::Text(_),
+            ..
+        }
+    ));
+
+    assert_eq!(msg_req.messages.len(), 5);
+    assert!(matches!(
+        &msg_req.messages[0].content,
+        InputContent::Blocks(blocks) if matches!(blocks.as_slice(), [InputContentBlock::Text(_)])
+    ));
+    assert!(matches!(
+        &msg_req.messages[1].content,
+        InputContent::Blocks(blocks)
+            if matches!(blocks.as_slice(), [InputContentBlock::Text(_), InputContentBlock::ToolUse(_)])
+    ));
+    assert!(matches!(
+        &msg_req.messages[2].content,
+        InputContent::Blocks(blocks) if matches!(blocks.as_slice(), [InputContentBlock::ToolResult(_)])
+    ));
+    assert!(matches!(
+        &msg_req.messages[3].content,
+        InputContent::Blocks(blocks) if matches!(blocks.as_slice(), [InputContentBlock::Text(_)])
+    ));
+    assert!(matches!(
+        &msg_req.messages[4].content,
+        InputContent::Blocks(blocks) if matches!(blocks.as_slice(), [InputContentBlock::Text(_)])
+    ));
+
+    let ResponseInput::Items(items) = &resp_req.input else {
+        panic!("expected ResponseInput::Items, got {:?}", resp_req.input);
+    };
+    assert_eq!(items.len(), 6);
+    assert!(matches!(
+        &items[0],
+        ResponseInputOutputItem::SimpleInputMessage {
+            content: StringOrContentParts::Array(parts),
+            ..
+        } if matches!(
+            parts.as_slice(),
+            [ResponseContentPart::InputText { .. }, ResponseContentPart::InputImage { .. }]
+        )
+    ));
+    assert!(matches!(
+        &items[1],
+        ResponseInputOutputItem::Reasoning { summary, .. } if summary.len() == 1
+    ));
+    assert!(matches!(
+        &items[2],
+        ResponseInputOutputItem::FunctionToolCall { .. }
+    ));
+    assert!(matches!(
+        &items[3],
+        ResponseInputOutputItem::FunctionCallOutput { .. }
+    ));
+    assert!(matches!(
+        &items[4],
+        ResponseInputOutputItem::Message { content, .. }
+            if matches!(content.as_slice(), [ResponseContentPart::OutputText { .. }])
+    ));
+    assert!(matches!(
+        &items[5],
+        ResponseInputOutputItem::SimpleInputMessage {
+            content: StringOrContentParts::Array(parts),
+            ..
+        } if matches!(parts.as_slice(), [ResponseContentPart::InputText { .. }])
+    ));
+
+    assert_entry_check_pin("chat-structured", chat_calls, chat_bytes, 40);
+    assert_entry_check_pin("messages-structured", msg_calls, msg_bytes, 40);
+    assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 121);
 }
 
 /// The call id of the `index`th call of [`history`].
