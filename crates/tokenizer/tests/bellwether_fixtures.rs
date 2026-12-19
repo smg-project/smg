@@ -1638,13 +1638,20 @@ fn hf_cache_snapshot(model: &str, revision: &str) -> Option<PathBuf> {
 /// holds `tokenizer_config.json` and one of [`VOCABULARIES`] whole. One that
 /// holds only `tekken.json` is not taken: a Mistral loader's cache holds it
 /// without `tokenizer_config.json` even for a checkpoint that serves one, so
-/// the download asks the Hub instead.
+/// the download asks the Hub instead. Nor is one with `tekken.json` and no
+/// standalone chat template: the cache cannot tell a template the checkpoint
+/// does not serve from one it was never asked for, and a template beside a v15
+/// `tekken.json` selects the renderer.
 fn snapshot_under(hub: &Path, model: &str, revision: &str) -> Option<PathBuf> {
     let dir = hub
         .join(format!("models--{}", model.replace('/', "--")))
         .join("snapshots")
         .join(revision);
+    let has_template = ["chat_template.jinja", "chat_template.json"]
+        .iter()
+        .any(|file| dir.join(file).is_file());
     (dir.join("tokenizer_config.json").is_file()
+        && (has_template || !dir.join("tekken.json").is_file())
         && VOCABULARIES
             .iter()
             .any(|files| files.iter().all(|file| dir.join(file).is_file())))
@@ -1985,6 +1992,18 @@ fn a_cache_snapshot_with_any_whole_vocabulary_is_the_tokenizer_dir() {
             &["tokenizer_config.json", "vocab.json", "merges.txt"],
         ),
         snapshot("org/tekken", &["tekken.json"]),
+        snapshot(
+            "org/tekken-config",
+            &["tokenizer_config.json", "tekken.json"],
+        ),
+        snapshot(
+            "org/tekken-template",
+            &[
+                "tokenizer_config.json",
+                "tekken.json",
+                "chat_template.jinja",
+            ],
+        ),
         snapshot("org/half-pair", &["tokenizer_config.json", "vocab.json"]),
         snapshot("org/no-config", &["vocab.json", "merges.txt"]),
     ]
@@ -1999,6 +2018,8 @@ fn a_cache_snapshot_with_any_whole_vocabulary_is_the_tokenizer_dir() {
         ("org/tiktoken", true),
         ("org/pair", true),
         ("org/tekken", false),
+        ("org/tekken-config", false),
+        ("org/tekken-template", true),
         ("org/half-pair", false),
         ("org/no-config", false),
         ("org/absent", false),
