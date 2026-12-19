@@ -1,7 +1,7 @@
 //! The counters of an admission's limits: what each budget has spent, and for whom.
 //!
 //! A limit gives a tenant, or every request of an admission's bindings, a budget of requests
-//! and tokens for a minute. A counter is a bucket ([`Limit`]): it starts full, a charge takes
+//! and tokens for a minute. A counter is a bucket ([`Counter`]): it starts full, a charge takes
 //! from it, and it refills evenly, the whole budget in a minute and never past it. A request is
 //! charged once, as one request and the tokens its host states of its body.
 //! - **Bucket**: holds the limit's seconds of burst ([`Limit::bursting`]), the whole budget at
@@ -11,8 +11,9 @@
 //! - **Count-only**: a limit counts its [`Answer`]: it charges with room, takes nothing
 //!   without, and counts a would-refuse.
 //! - **`enforce`**: the limits of one admission that enforce answer a request together, each
-//!   under its lock, all held until the last has answered. One refusal charges no limit; none
-//!   charges each. A refusal says how long the request is kept out ([`judge`], [`Wait`]).
+//!   under its lock, all held until the last has answered. A request one of them refuses
+//!   charges no limit; one that none refuses is charged in each. A refusal says how long the
+//!   request is kept out ([`judge`], [`Wait`]).
 //! - **By tenant**: one counter per tenant fingerprint, [`TENANTS`] at most ([`Tenants`]). Past
 //!   that a new tenant passes uncounted, as does a request that states no tenant. The upkeep's
 //!   pass drops a counter that has filled again ([`Limit::sweep`]), so the table holds only
@@ -65,15 +66,15 @@ use tenants::Shard;
 use tenants::Tenants;
 
 /// The most tenants one limit counts. A new tenant past it passes uncounted
-/// ([`Answer::PastBound`]).
+/// ([`Answer::PastBound`]) until the upkeep's pass drops a counter ([`Limit::sweep`]).
 pub(crate) const TENANTS: usize = 65_536;
 
 /// A minute on the engine's clock, in microseconds.
 const MINUTE_MICROS: f64 = 60_000_000.0;
 
 /// The multiplier on each number a budget among hosts derives ([`Budget::among`]): one part in
-/// 2^40, 4,096 of a float's last steps, on the part of a minute, the bucket and the refill of a
-/// microsecond.
+/// 2^40 over one, 4,096 of a float's last steps, on the part of a minute, the bucket and the
+/// refill of a microsecond.
 ///
 /// A count of hosts leaves parts no float holds: 120 a minute among 7 hosts under 6 seconds of
 /// burst are 12 over 7 a bucket, refilled 2 over 7 a second. The refill's rounding may read a
@@ -992,8 +993,9 @@ impl Limit {
     /// counters keep other numbers than the standing one's ([`Slot`]).
     ///
     /// Called ahead of this limit's first charge: a limit that has been charged keeps the
-    /// state it made. The engine settles `standing` at the push first ([`Self::settle`]),
-    /// so each counter is refilled by the amounts of the limit that charges it.
+    /// state it made. A counter is refilled where it is charged, by the amounts of the limit
+    /// that charges it, so the engine settles `standing` ahead of the swap ([`Self::settle`]):
+    /// `standing`'s amounts pay the time before the push, and this limit's the time behind it.
     pub(crate) fn succeed(&self, standing: &Self) {
         if self.by == standing.by && self.by_kind == standing.by_kind {
             // A limit that was charged already keeps its own: nothing to do.
