@@ -127,6 +127,7 @@ MAIN_ATTENTION_KINDS = ("full_attention", "mla_attention", "sink_full_attention"
 # The most physical copies of one block counted per record: the gateway's cap.
 COPIES_CAP = 8
 _RESIDENCY_AGENT = "kvcr"
+_SUPPORTS_REQUIRE_PARENT = "require_parent" in common_pb2.KvBlocksStored.DESCRIPTOR.fields_by_name
 
 _TIER_BY_MEDIUM = {
     "GPU": common_pb2.KV_CACHE_TIER_DEVICE,
@@ -202,25 +203,32 @@ def _hashes(value: object) -> list[int] | None:
 
 def _tokens(value: object) -> tuple[list[int], list[int] | None] | None:
     """Token ids as plain ints, or bigram ``[token, next]`` cells folded to their
-    tokens; the second item is both words of every bigram (for the engine-hash
-    check), ``None`` for plain ids."""
+    tokens. Keep only the prefix before the first wide image pad, validating
+    the entire event. The second item holds both words for the hash check."""
     if not isinstance(value, (list, tuple)):
         return None
     ids: list[int] = []
     words: list[int] = []
     pairs = 0
+    wide = False
     for cell in value:
         if isinstance(cell, int) and not isinstance(cell, bool):
-            if not 0 <= cell < 2**32:
+            if cell < 0:
                 return None
-            ids.append(cell)
+            if cell >= 2**32:
+                wide = True
+            if not wide:
+                ids.append(cell)
         elif (
             isinstance(cell, (list, tuple))
             and len(cell) == 2
-            and all(isinstance(t, int) and not isinstance(t, bool) and 0 <= t < 2**32 for t in cell)
+            and all(isinstance(t, int) and not isinstance(t, bool) and t >= 0 for t in cell)
         ):
-            ids.append(cell[0])
-            words.extend(cell)
+            if cell[0] >= 2**32 or cell[1] >= 2**32:
+                wide = True
+            if not wide:
+                ids.append(cell[0])
+                words.extend(cell)
             pairs += 1
         else:
             return None
@@ -298,7 +306,8 @@ _REMOVED_SLOTS = ("block_hashes", "medium", "group_idx", "locality", "ownership"
 @dataclass
 class WireEvent:
     """One decoded event. ``kind`` is the engine's tag, ``"unknown"`` for a tag
-    the relay does not convert, or ``"malformed"`` (``missing`` names the field
+    the relay does not convert, ``"wide_token"`` for a store with no usable text
+    prefix before a wide pad, or ``"malformed"`` (``missing`` names the field
     that was absent or unreadable)."""
 
     kind: str
@@ -320,6 +329,7 @@ class WireEvent:
     locality: str | None = None
     ownership: str | None = None
     session_id: str | None = None
+    truncated: bool = False
 
 
 @dataclass
@@ -344,24 +354,40 @@ def _event_from_fields(kind: str, raw: dict[str, Any]) -> WireEvent:
         hashes = _hashes(raw.get("block_hashes"))
         if hashes is None:
             return WireEvent("malformed", "block_hashes")
-        tokens = _tokens(raw.get("token_ids"))
+        cells = raw.get("token_ids")
+        tokens = _tokens(cells)
         if tokens is None:
             return WireEvent("malformed", "token_ids")
         block_size = _signed(raw.get("block_size"))
         if block_size is None:
             return WireEvent("malformed", "block_size")
+        extra_keys = _extra_keys(raw.get("extra_keys"))
+        ids, words = tokens
+        truncated = len(ids) < len(cells)
+        if truncated:
+            # A shorter hash list names the tail. Never bind those hashes to the head.
+            if block_size <= 0 or len(hashes) * block_size != len(cells) or len(ids) < block_size:
+                return WireEvent("wide_token")
+            keep = len(ids) // block_size
+            del hashes[keep:]
+            del ids[keep * block_size :]
+            if words is not None:
+                del words[2 * keep * block_size :]
+            if extra_keys is not None:
+                del extra_keys[keep:]
         return WireEvent(
             kind,
             block_hashes=hashes,
             parent_block_hash=fold_hash(raw.get("parent_block_hash")),
-            token_ids=tokens[0],
-            bigrams=tokens[1] is not None,
-            bigram_words=tokens[1],
+            token_ids=ids,
+            truncated=truncated,
+            bigrams=words is not None,
+            bigram_words=words,
             block_size=block_size,
             lora_id=_signed(raw.get("lora_id")),
             lora_name=_text(raw.get("lora_name")),
             cache_salt=_text(raw.get("cache_salt")),
-            extra_keys=_extra_keys(raw.get("extra_keys")),
+            extra_keys=extra_keys,
             **tail_parsed,
         )
     if kind == "BlockRemoved":
@@ -529,6 +555,9 @@ class Normalizer:
         if event.kind == "unknown":
             self._drop("unknown_type", event_id)
             return None
+        if event.kind == "wide_token":
+            self._drop("wide_token", event_id)
+            return None
         if event.kind == "malformed":
             logger.debug("KV event %d field unreadable: %s", event_id, event.missing)
             self._drop("malformed", event_id)
@@ -608,6 +637,14 @@ class Normalizer:
             event.extra_keys, lora_name
         )
         blocks_state = self.ranks.setdefault(rank, _RankState()).tiers.setdefault(tier, {})
+        # Older proto packages cannot tell the worker to skip root fallback.
+        if (
+            event.truncated
+            and event.parent_block_hash is not None
+            and (event.parent_block_hash not in blocks_state or not _SUPPORTS_REQUIRE_PARENT)
+        ):
+            self._drop("wide_token", event_id)
+            return None
         if (lora_name is None or cache_salt is None) and event.parent_block_hash is not None:
             parent = blocks_state.get(event.parent_block_hash)
             if parent is not None:
@@ -648,6 +685,8 @@ class Normalizer:
                 block.extra_keys.extend(_extra_key_proto(key) for key in keys)
             blocks.append(block)
         stored = common_pb2.KvBlocksStored(blocks=blocks, tier=tier, locality=locality)
+        if event.truncated and _SUPPORTS_REQUIRE_PARENT:
+            stored.require_parent = True
         if event.parent_block_hash is not None:
             stored.parent_block_hash = event.parent_block_hash
         for name, value in (
