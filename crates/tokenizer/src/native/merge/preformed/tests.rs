@@ -130,7 +130,7 @@ fn analysed(table: &MergeTable, tokens: &[Vec<u8>]) -> Preformed {
 }
 
 /// The bigram filter of `tokens` as `str::from_utf8` reads their characters: each distinct
-/// pair of adjacent whole characters inside one token, sized by how many there are.
+/// pair of adjacent whole characters inside one token, the filter sized by how many there are.
 fn expected_bigrams(tokens: &[Vec<u8>]) -> (usize, Vec<u64>) {
     let mut pairs = BTreeSet::new();
     for raw in std::iter::once(&"中".as_bytes().to_vec()).chain(tokens) {

@@ -1,6 +1,7 @@
 use std::{cell::Cell, fs::Permissions, os::unix::fs::symlink};
 
 use super::*;
+use crate::run::spawn_past_busy_file;
 
 const MESSAGES: &str = r#"{"reason":"compiler-artifact","package_id":"p","target":{"kind":["lib"],"name":"in_process"},"executable":null}
 {"reason":"compiler-artifact","package_id":"p","target":{"kind":["bench"],"name":"decision"},"executable":"/t/release/deps/decision-1"}
@@ -93,6 +94,20 @@ fn repository(dir: &Path) {
     git(dir, &[&identity[..], &commit[..]].concat()).unwrap();
 }
 
+/// What a program prints. A build copied it a moment ago, and a child of another test may
+/// still hold the copy open for writing, so it is started as a run starts one.
+fn printed(program: &Path) -> String {
+    let mut command = Command::new(program);
+    // The streams as `Command::output` sets them: no input, both outputs read.
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (child, _) = spawn_past_busy_file(&mut command).unwrap();
+    let said = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&said.stdout).into_owned()
+}
+
 #[test]
 fn a_side_is_built_from_a_checkout_and_a_base_from_a_worktree_of_a_revision() {
     let dir = tempfile::tempdir().unwrap();
@@ -100,10 +115,7 @@ fn a_side_is_built_from_a_checkout_and_a_base_from_a_worktree_of_a_revision() {
     repository(&repo);
     let commit = git(&repo, &["rev-parse", "HEAD"]).unwrap();
     assert_eq!(standing(&repo), commit);
-    let says = |side: &Side| {
-        let said = Command::new(side.program("engine")).output().unwrap();
-        String::from_utf8_lossy(&said.stdout).into_owned()
-    };
+    let says = |side: &Side| printed(&side.program("engine"));
 
     let moved = "fn main() {\n    println!(\"cell=small decisions=8\");\n}\n";
     fs::write(repo.join("benches/engine.rs"), moved).unwrap();
@@ -158,10 +170,7 @@ fn a_side_names_a_build_once_it_is_whole_and_an_open_side_keeps_its_own() {
     let target = dir.path().join("target");
     let build = |label: &str| build_side(&repo, Some(&target), &out, label);
     let open = || Side::open("pr", &out).unwrap();
-    let says = |side: &Side, program: &str| {
-        let said = Command::new(side.program(program)).output().unwrap();
-        String::from_utf8_lossy(&said.stdout).into_owned()
-    };
+    let says = |side: &Side, program: &str| printed(&side.program(program));
     let builds = || {
         let folders = fs::read_dir(out.join(BUILDS)).unwrap().flatten();
         folders
@@ -442,10 +451,7 @@ fn build_and_base_disable_incremental_compilation_even_when_repo_enables_it() {
     ];
     git(&repo, &[&identity[..], &commit[..]].concat()).unwrap();
 
-    let says = |side: &Side| {
-        let said = Command::new(side.program("engine")).output().unwrap();
-        String::from_utf8_lossy(&said.stdout).into_owned()
-    };
+    let says = |side: &Side| printed(&side.program("engine"));
 
     let head = dir.path().join("head");
     let head_target = dir.path().join("head-target");

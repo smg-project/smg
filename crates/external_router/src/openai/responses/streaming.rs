@@ -297,11 +297,7 @@ async fn send_buffered_arguments(
         .unwrap_or(output_index);
     *mapped_output_index = Some(assigned_index);
 
-    let Some(call) = handler
-        .pending_calls
-        .iter()
-        .find(|c| c.output_index == output_index)
-    else {
+    let Some(call) = handler.pending_call_at(output_index) else {
         return true;
     };
 
@@ -982,7 +978,7 @@ async fn relay_upstream_stream(
                                     });
                                 if let Some(terminal) = terminal {
                                     if let Some(event) = parsed.as_ref() {
-                                        handler.accumulator.keep_unfinished_outcome(event);
+                                        handler.keep_unfinished_outcome(event);
                                     }
                                     if handler.end_waiting_calls() {
                                         return RelayEnd::ToolCalls;
@@ -1117,7 +1113,7 @@ async fn relay_upstream_stream(
     if handler.end_waiting_calls() {
         return RelayEnd::ToolCalls;
     }
-    if upstream_stream.handed_over && !handler.accumulator.is_completed() {
+    if upstream_stream.handed_over && !handler.turn_completed() {
         warn!(
             "The stream of an upstream turn ended without its terminal event behind a tool call of that turn: the turn ends there and the upstream is asked again"
         );
@@ -1237,10 +1233,8 @@ pub(super) fn handle_streaming_with_tool_interception(
 
             let mut upstream_stream = TurnStream::new(response.bytes_stream());
             let mut handler = StreamingToolHandler::with_starting_index(next_output_index)
-                .with_client_functions(client_functions.clone());
-            if let Some(ref id) = preserved_response_id {
-                handler.original_response_id = Some(id.clone());
-            }
+                .with_client_functions(client_functions.clone())
+                .with_original_response_id(preserved_response_id.clone());
             let mut chunk_processor = ChunkProcessor::new();
             let mut calls_ran = false;
             let mut turn_answered = false;
@@ -1317,8 +1311,7 @@ pub(super) fn handle_streaming_with_tool_interception(
 
                 let mut pending_calls = handler.take_pending_calls();
 
-                state.iteration += 1;
-                state.total_calls += pending_calls.len();
+                state.begin_iteration();
 
                 // Count each handoff, independent of how many upstream requests supplied the calls.
                 Metrics::record_mcp_tool_iteration(&original_request.model);
@@ -1330,7 +1323,7 @@ pub(super) fn handle_streaming_with_tool_interception(
 
                 // As in the non-streamed loop, run the part of the batch that fits.
                 // Stop if any calls exceed the remaining allowance.
-                let over_limit = state.total_calls.saturating_sub(effective_limit);
+                let over_limit = state.count_calls(pending_calls.len(), effective_limit);
                 let mut skipped =
                     pending_calls.split_off(pending_calls.len().saturating_sub(over_limit));
 
@@ -1438,12 +1431,7 @@ pub(super) fn handle_streaming_with_tool_interception(
 
         // Only a client-call stop keeps the unfinished outcome in the fallback.
         // A limit stop uses `completed` and supplies its own reason.
-        let accumulator = if end == ToolLoopEnd::ClientCall {
-            handler.accumulator
-        } else {
-            handler.accumulator.without_unfinished_outcome()
-        };
-        let mut final_response = match accumulator.into_final_response() {
+        let mut final_response = match handler.into_final_response(end == ToolLoopEnd::ClientCall) {
             Some(resp) => resp,
             None => {
                 warn!("Final response unavailable; skipping synthetic completion event");

@@ -1,6 +1,6 @@
-//! The first batch after a reconnect empties the rank only below the cursor; at it and past it the
-//! old blocks stay. A restarted servicer's relay past the cursor reads here as a resume: its batch
-//! carries no incarnation for the tables to tell its life by.
+//! With no replay asked, the first batch after a reconnect empties the rank only below the cursor;
+//! at it and past it the old blocks stay. A restarted servicer's relay past the cursor reads here
+//! as a resume: its batch carries no incarnation for the tables to tell its life by.
 
 use std::collections::BTreeMap;
 
