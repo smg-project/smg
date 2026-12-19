@@ -19,6 +19,7 @@ use tracing::{debug, error, info};
 
 use super::{
     port::KvEventSink,
+    roster::EngineRoster,
     subscription::{Backoff, KvEventFeed, PushedLoadSink, Rounds, SubscriptionKind},
 };
 use crate::{
@@ -428,6 +429,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             let result = std::panic::AssertUnwindSafe(async move {
                 let mut next_ticket = ticket;
                 let mut backoff = Backoff::new();
+                let roster = EngineRoster::single_cell(&worker);
                 loop {
                     let feed = match next_ticket.take() {
                         Some(ticket) => match opener.open_stream(ticket, &worker, &loop_model_id) {
@@ -440,6 +442,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     if !Rounds::subscription_loop(
                         Arc::clone(&worker),
                         worker_url.clone(),
+                        Arc::clone(&roster),
                         feed,
                         loop_model_id.clone(),
                         &mut shutdown_rx,
