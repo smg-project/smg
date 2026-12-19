@@ -2,9 +2,11 @@
 mod leases;
 
 use std::{
+    cell::{Cell, RefCell},
     future::Future,
     mem,
     pin::{pin, Pin},
+    rc::Rc,
     task::{Context, Poll, Waker},
 };
 
@@ -24,9 +26,10 @@ use crate::{
         client::{numbered, tests::sized, GrandCentralClient, Principal, MAX_FRAME},
         proto::{
             busy, controller_frame, decide_answer, decision, released, Completed, ControllerFrame,
-            Credit, DecideAnswer, EncodeItems, GatewayFrame, GatewayVeto, Header, HelloPage,
-            Identity, Lease, LeaseAssertion, NotLeader, Phase as FramePhase, Principal as Echoed,
-            Queue, Released, RequestFacts, Side, SpecAck, Target,
+            Credit, DecideAnswer, EncodeItems, GatewayFrame, GatewayVeto, HashingPush, Header,
+            HelloPage, Identity, Lease, LeaseAssertion, ModelHashing, NotLeader,
+            Phase as FramePhase, Principal as Echoed, Queue, Released, RequestFacts, Side, SpecAck,
+            Target,
         },
         protocol::frame_ranges::VETOES_MAX,
     },
@@ -68,6 +71,16 @@ pub(crate) struct Peer {
 impl Peer {
     pub(crate) fn new(window: u32) -> Self {
         Self::over(window, Endpoint::from_static(NOWHERE))
+    }
+
+    /// A peer whose welcome carries the given `hashing` list.
+    pub(crate) fn hashing(window: u32, hashing: Vec<ModelHashing>) -> Self {
+        let link = Link::idle();
+        let told = Welcome {
+            hashing,
+            ..welcome(window, Duration::ZERO)
+        };
+        Self::session(link, Endpoint::from_static(NOWHERE), told)
     }
 
     /// A peer whose welcome chose the protocol version `protocol`.
@@ -1646,4 +1659,111 @@ async fn a_link_bears_the_key_of_the_subject_its_welcome_echoes() {
     assert_eq!(link.gateway(), Some(own));
     drop(peer.redial_as(1, None));
     assert_eq!(link.gateway(), None, "a welcome that echoes no principal");
+}
+
+/// A `HashingPush` takes the place of the sizes its session's welcome told, whole: a model it
+/// lists reads its new size, a model it omits reads none, and an empty push leaves no size. A
+/// push its reader held across its session's end tells the next session nothing.
+#[tokio::test]
+async fn a_hashing_push_takes_the_place_of_the_block_sizes_its_welcome_told() {
+    let of = |model: &str, block_size| ModelHashing {
+        model: model.to_owned(),
+        block_size,
+        ..ModelHashing::default()
+    };
+    let pushed = |models| ControllerFrame {
+        term: WELCOME_TERM,
+        frame: Some(controller_frame::Frame::Hashing(HashingPush { models })),
+        ..ControllerFrame::default()
+    };
+    let mut peer = Peer::hashing(1, vec![of("kept", 256), of("gone", 16)]);
+    let link = peer.link.clone();
+    let told = |model| link.hashing_block_size(model);
+    assert_eq!((told("kept"), told("gone")), (Some(256), Some(16)));
+    let first = link.shared.state().session;
+
+    link.shared
+        .read_session(first, pushed(vec![of("kept", 64), of("new", 32)]));
+    assert_eq!(
+        (told("kept"), told("gone"), told("new")),
+        (Some(64), None, Some(32))
+    );
+    link.shared.read_session(first, pushed(Vec::new()));
+    assert_eq!((told("kept"), told("new")), (None, None));
+
+    drop(peer.redial(1));
+    link.shared
+        .read_session(first, pushed(vec![of("kept", 64)]));
+    assert_eq!(told("kept"), None);
+    assert!(link.stands());
+}
+
+thread_local! {
+    /// A case's step, run once in this thread's next making of the block sizes a controller told.
+    static AT_THE_MAKING: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+/// Runs and takes away the case's step: the link calls it where it makes the block sizes of a
+/// welcome or of a push (`session::hashing_of`).
+pub(super) fn run_at_the_making() {
+    if let Some(step) = AT_THE_MAKING.with(RefCell::take) {
+        step();
+    }
+}
+
+/// Whether another thread took the lock of `link` in this thread's next making of block sizes.
+/// The making's step starts a thread that takes the lock, and waits for it [`WAIT`] at the most:
+/// a making under the lock keeps that thread out until it ends. `None` until a making ran.
+fn taken_at_the_making(link: &Link) -> Rc<Cell<Option<bool>>> {
+    const TICK: Duration = Duration::from_millis(1);
+    let (taken, lock) = (Rc::new(Cell::new(None)), link.clone());
+    let told = Rc::clone(&taken);
+    let step = move || {
+        let taker = std::thread::spawn(move || drop(lock.shared.state()));
+        let mut waited = Duration::ZERO;
+        while !taker.is_finished() && waited < WAIT {
+            std::thread::sleep(TICK);
+            waited += TICK;
+        }
+        told.set(Some(taker.is_finished()));
+    };
+    AT_THE_MAKING.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+    taken
+}
+
+/// A session's start makes its welcome's block sizes, and the reader a push's, while the link's
+/// lock is free: every ask and the reader of every answer take that lock, and a list near the
+/// frame's bound takes milliseconds to make.
+#[tokio::test]
+async fn a_links_block_sizes_are_made_with_its_lock_free() {
+    let sized = |block_size| {
+        vec![ModelHashing {
+            model: "model".to_owned(),
+            block_size,
+            ..ModelHashing::default()
+        }]
+    };
+    let link = Link::idle();
+    let taken = taken_at_the_making(&link);
+    let told = Welcome {
+        hashing: sized(16),
+        ..welcome(1, Duration::ZERO)
+    };
+    let _peer = Peer::session(link.clone(), Endpoint::from_static(NOWHERE), told);
+    let free = "another thread takes the link's lock while the sizes are made";
+    assert_eq!(taken.get(), Some(true), "a welcome's: {free}");
+    assert_eq!(link.hashing_block_size("model"), Some(16));
+
+    let taken = taken_at_the_making(&link);
+    let first = link.shared.state().session;
+    let push = ControllerFrame {
+        term: WELCOME_TERM,
+        frame: Some(controller_frame::Frame::Hashing(HashingPush {
+            models: sized(64),
+        })),
+        ..ControllerFrame::default()
+    };
+    link.shared.read_session(first, push);
+    assert_eq!(taken.get(), Some(true), "a push's: {free}");
+    assert_eq!(link.hashing_block_size("model"), Some(64));
 }

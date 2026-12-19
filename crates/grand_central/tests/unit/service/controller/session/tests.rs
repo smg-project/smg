@@ -1626,3 +1626,207 @@ fn applied(bed: &Bed, document: &str) {
         .apply(document.as_bytes().to_vec(), Format::Yaml)
         .expect("the document validates");
 }
+
+#[tokio::test]
+async fn a_welcome_lists_each_models_block_size_of_record() {
+    use crate::worker_host::tests::block_size_of_record;
+
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let tables = bed
+        .shared
+        .objects
+        .kv_tables()
+        .expect("the bed's objects keep KV tables");
+    block_size_of_record(&tables, "model-b", Some(256));
+    block_size_of_record(&tables, "model-a", Some(64));
+
+    let mut session = open(bed.addr).await;
+    let welcome = session.welcomed(1).await;
+    assert_eq!(
+        welcome.hashing,
+        vec![
+            proto::ModelHashing {
+                model: "model-a".to_owned(),
+                block_size: 64,
+                kind: proto::HashKind::Token.into(),
+                seed_rule: String::new(),
+            },
+            proto::ModelHashing {
+                model: "model-b".to_owned(),
+                block_size: 256,
+                kind: proto::HashKind::Token.into(),
+                seed_rule: String::new(),
+            },
+        ]
+    );
+}
+
+/// The transport refuses a frame over 4 MiB: a list that would pass it is cut, in a `Welcome` and
+/// in a `HashingPush`, and each still reaches a reader that takes 4 MiB a message at the most.
+#[tokio::test]
+async fn a_welcome_and_a_push_bound_hashing_within_the_session_frame_limit() {
+    use prost::Message as _;
+
+    use crate::worker_host::tests::block_size_of_record;
+
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let tables = bed
+        .shared
+        .objects
+        .kv_tables()
+        .expect("the bed's objects keep KV tables");
+    let total = 17_000usize;
+    let pad = "a".repeat(247);
+    for i in 0..total {
+        let model = format!("m-{i:06}-{pad}");
+        block_size_of_record(&tables, &model, Some(256));
+    }
+
+    let mut session = open(bed.addr).await;
+    session.send(reading(GATEWAY)).await;
+    let welcome = session.frame().await;
+    let Some(controller_frame::Frame::Welcome(welcomed)) = &welcome.frame else {
+        panic!("a Welcome answers a Hello: {welcome:?}");
+    };
+    assert!(!welcomed.hashing.is_empty());
+    assert!(welcomed.hashing.len() < total);
+    assert!(welcome.encoded_len() <= 4 * 1024 * 1024);
+
+    block_size_of_record(&tables, "m-000000", Some(16));
+    bed.shared.gateways.sweep(Instant::now());
+    let push = session.frame().await;
+    let Some(controller_frame::Frame::Hashing(pushed)) = &push.frame else {
+        panic!("a size that moved is told: {push:?}");
+    };
+    assert_eq!(pushed.models[0].model, "m-000000");
+    assert!(pushed.models.len() < total);
+    assert!(push.encoded_len() <= 4 * 1024 * 1024);
+}
+
+/// Model a link that reads counts but has taken no document, so it states no generation.
+fn reading(name: &str) -> proto::GatewayFrame {
+    let mut said = hello(name);
+    if let Some(Frame::Hello(hello)) = said.frame.as_mut() {
+        hello.reads_counts = true;
+    }
+    said
+}
+
+/// The frame that tells `models` as the block sizes of record, in the bed's first grace period,
+/// where a frame states a count of 0.
+fn sizes_told(seq: u64, models: &[(&str, u32)]) -> proto::ControllerFrame {
+    let models = models
+        .iter()
+        .map(|&(model, block_size)| proto::ModelHashing {
+            model: model.to_owned(),
+            block_size,
+            kind: proto::HashKind::Token.into(),
+            seed_rule: String::new(),
+        });
+    proto::ControllerFrame {
+        seq,
+        term: 1,
+        gateways: Some(0),
+        frame: Some(controller_frame::Frame::Hashing(proto::HashingPush {
+            models: models.collect(),
+        })),
+    }
+}
+
+/// A size of record that moves behind a `Welcome` is told at the sweep's next pass, the list
+/// whole: a size learned, one corrected, and one dropped, which leaves the list empty. A pass
+/// that finds no size moved tells nothing, and neither does one behind a `Welcome` that stated
+/// the move already. A gateway that does not say it reads its frames is told none.
+#[tokio::test]
+async fn a_block_size_that_moves_behind_a_welcome_is_told_at_the_sweeps_next_pass() {
+    use crate::worker_host::tests::block_size_of_record;
+
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let tables = bed
+        .shared
+        .objects
+        .kv_tables()
+        .expect("the bed's objects keep KV tables");
+    let pass = || bed.shared.gateways.sweep(Instant::now());
+
+    let mut session = open(bed.addr).await;
+    session.send(reading(GATEWAY)).await;
+    let welcome = session.frame().await;
+    assert!(
+        matches!(&welcome.frame, Some(controller_frame::Frame::Welcome(welcome)) if welcome.hashing.is_empty()),
+        "{welcome:?}"
+    );
+    let mut unread = open_as(bed.addr, "gateway-b").await;
+    unread.welcomed_as("gateway-b", 1).await;
+
+    block_size_of_record(&tables, "model-b", Some(64));
+    block_size_of_record(&tables, "model-a", Some(256));
+    // Welcomed behind the move and ahead of the pass that finds it: its welcome states the sizes.
+    let mut late = open_as(bed.addr, "gateway-c").await;
+    late.send(reading("gateway-c")).await;
+    let welcome = late.frame().await;
+    assert!(
+        matches!(&welcome.frame, Some(controller_frame::Frame::Welcome(welcome)) if welcome.hashing.len() == 2),
+        "{welcome:?}"
+    );
+    pass();
+    let learned = [("model-a", 256), ("model-b", 64)];
+    assert_eq!(session.frame().await, sizes_told(2, &learned));
+
+    // A pass that finds no size moved tells nothing: each session's next frame bears its next
+    // number, the late one's too, which the pass above told nothing.
+    pass();
+    block_size_of_record(&tables, "model-a", None);
+    block_size_of_record(&tables, "model-a", Some(16));
+    pass();
+    let corrected = [("model-a", 16), ("model-b", 64)];
+    assert_eq!(session.frame().await, sizes_told(3, &corrected));
+    assert_eq!(late.frame().await, sizes_told(2, &corrected));
+
+    block_size_of_record(&tables, "model-a", None);
+    block_size_of_record(&tables, "model-b", None);
+    pass();
+    assert_eq!(session.frame().await, sizes_told(4, &[]));
+
+    assert!(bed.elector.release().expect("the release"));
+    bed.step("", 1);
+    assert_eq!(unread.frame().await, not_leader(2, 1, ""));
+}
+
+/// A model whose last events subscription ends with no block size of record moved no size: the
+/// pass behind it wakes no session, and the session's next frame bears its next number.
+#[tokio::test]
+async fn a_model_that_leaves_with_no_block_size_of_record_tells_no_gateway() {
+    use crate::worker_host::tests::block_size_of_record;
+
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let tables = bed
+        .shared
+        .objects
+        .kv_tables()
+        .expect("the bed's objects keep KV tables");
+    let mut session = open(bed.addr).await;
+    session.send(reading(GATEWAY)).await;
+    let welcome = session.frame().await;
+    assert!(
+        matches!(&welcome.frame, Some(controller_frame::Frame::Welcome(_))),
+        "{welcome:?}"
+    );
+    let resized = bed.shared.gateways.resized();
+
+    block_size_of_record(&tables, "model-a", None);
+    bed.shared.gateways.sweep(Instant::now());
+    let woken = resized.has_changed().expect("the sweep stands");
+    assert!(
+        !woken,
+        "a model that had no size of record left: no size moved"
+    );
+
+    assert!(bed.elector.release().expect("the release"));
+    bed.step("", 1);
+    assert_eq!(session.frame().await, not_leader(2, 1, ""));
+}

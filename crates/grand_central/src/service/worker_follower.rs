@@ -713,6 +713,9 @@ async fn run<G: Generation>(
     after_event: impl Fn(),
     progress: watch::Sender<bool>,
 ) {
+    if let Some(engine) = settings.engine {
+        engine.affinity().set_told_block_sizes(link.hashing());
+    }
     let mut watcher = Watcher::new(store, objects);
     let mut waits = Waits::of(&settings.gateway_id, Instant::now());
     let mut addresses = settings.address.split(',').cycle();

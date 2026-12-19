@@ -101,6 +101,7 @@ pub struct Asked<'k, G> {
     asks: bool,
     heard: Option<bool>,
     unfiled: Option<Unfiled>,
+    hashed: u32,
 }
 
 #[expect(
@@ -222,6 +223,7 @@ impl InProcess {
     ) -> impl Future<Output = Asked<'k, G>> + Send + use<'k, G> {
         let names = Names::Stated(profile);
         let mut apart = None;
+        let mut hashed = 0;
         let waits = match request.ticket {
             Some(ticket) if !wait.is_zero() => {
                 let left = self.asked_left(ticket.id);
@@ -230,7 +232,8 @@ impl InProcess {
                 left.map_or(wait, |left| left.max(wait))
             }
             None if !wait.is_zero() && self.holds_own() => {
-                apart = keeping(self, link, objects, request, wait, names, cancelled);
+                let kept = keeping(self, link, objects, request, wait, names, cancelled);
+                (apart, hashed) = kept.map_or((None, 0), |(apart, size)| (Some(apart), size));
                 wait
             }
             _ => wait,
@@ -239,6 +242,9 @@ impl InProcess {
             Some(apart) => apart.map(Ask::Apart),
             None => frame(self, link, objects, request, waits, None, names).map(Ask::Frame),
         };
+        if let Ok(Ask::Frame(frame)) = &ask {
+            hashed = hashed_by(frame);
+        }
         let named = Box::<[u8]>::from(profile);
         let asks = !wait.is_zero();
         async move {
@@ -260,6 +266,7 @@ impl InProcess {
                 asks,
                 heard,
                 unfiled,
+                hashed,
             }
         }
     }
@@ -269,6 +276,11 @@ impl InProcess {
     pub(crate) fn own_id(&self) -> LeaseId {
         LeaseId(self.leases.0.fetch_add(1, Ordering::Relaxed) + 1)
     }
+}
+
+/// The block size `frame` states: of a block of token ids, or of a window of text in bytes.
+fn hashed_by(((asked, _), _): &Frame) -> u32 {
+    asked.facts.as_ref().map_or(0, |facts| facts.block_size)
 }
 
 /// Only a band that holds longer than `wait` needs a separate future.
@@ -283,13 +295,15 @@ fn keeping<'k, G: Generation>(
     wait: Duration,
     names: Names<'_>,
     cancelled: Option<(Instant, fn(Instant))>,
-) -> Option<Result<Apart<'k>, Option<DecisionUnavailable>>> {
+) -> Option<(Result<Apart<'k>, Option<DecisionUnavailable>>, u32)> {
     let keep = engine.asked_first_wait(request);
     let keep = keep.filter(|keep| *keep > wait)?;
     let asked = frame(engine, link, objects, request, keep, None, names);
-    Some(asked.map(|frame| -> Apart<'k> {
+    let hashed = asked.as_ref().map_or(0, hashed_by);
+    let apart = asked.map(|frame| -> Apart<'k> {
         Box::pin(Wait::new(cancelled).keeping(link, frame, (wait, keep)))
-    }))
+    });
+    Some((apart, hashed))
 }
 
 /// Resuming a kept ask sends no frame and starts no new round trip.
@@ -547,8 +561,14 @@ fn frame<G: Generation>(
         }
     }
     let rows = tried_rows(objects, lists.into_iter().flatten(), request.tried);
+    let ticket = request.ticket.filter(|_| decode_of.is_none());
+    let ticket = ticket.and_then(|ticket| stated_ticket(link, ticket));
+    // A controller counts by a ticket's held blocks for a single request of token ids alone.
+    let counted = ticket.filter(|_| lists[1].is_none() && request.prompt.tokens.is_some());
+    let kept = counted.and_then(|id| engine.asked_hashed(id));
     let made = Made {
         budget_micros,
+        asking: Some((link, kept)),
         ..Made::new(engine, request, &[])
     };
     let again;
@@ -603,9 +623,7 @@ fn frame<G: Generation>(
             let whole = found.is_some_and(|at| decode_named(&document, at, crossing));
             let later = !whole && stated.constraints.decode_later;
             asked.decode_later = link.states_later(later);
-            asked.ticket = request
-                .ticket
-                .and_then(|ticket| stated_ticket(link, ticket));
+            asked.ticket = ticket;
             // The controller issues tickets only to asks that advertise support.
             asked.holds_requests = spec.engine().host_holds();
         }
@@ -861,6 +879,7 @@ impl<G: Generation> Asked<'_, G> {
             named,
             asks,
             mut unfiled,
+            hashed,
             ..
         } = self;
         let (mut held, beside) = match answer {
@@ -896,7 +915,7 @@ impl<G: Generation> Asked<'_, G> {
                     // `asked_own` excludes retries after failed sends. All model bindings must
                     // name the enforcing admission holding this band, regardless of load limits.
                     // Use its retry hint. A band entry can override its longest wait.
-                    if let Some(held) = engine.asked_own(link, request, again, first) {
+                    if let Some(held) = engine.asked_own(link, request, again, first, hashed) {
                         return Err(held);
                     }
                 }
@@ -939,7 +958,7 @@ impl<G: Generation> Asked<'_, G> {
                         if let Some(guard) = &mut unfiled {
                             guard.taken();
                         }
-                        engine.asked_held(link, request, queue)
+                        engine.asked_held(link, request, queue, hashed)
                     }
                     // Controllers predating the amount field leave the supplied cell with `None`.
                     refused @ Decision::Shed(shed) if shed.emptied_by == ADMISSION_LIMIT => {

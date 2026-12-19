@@ -77,6 +77,8 @@ struct Held {
     /// Whether this controller's ticket replaced one the file minted, or one that
     /// followed it; that mint counted its request `held` ([`InProcess::asked_decided`]).
     follows_own: bool,
+    /// The block size that its request's frame stated ([`InProcess::asked_hashed`]).
+    hashed: u32,
 }
 
 /// What the file keeps of a ticket it minted itself: the admission whose
@@ -243,6 +245,7 @@ impl InProcess {
         link: &Link,
         request: &PlaceRequest<'_>,
         queue: &Queue,
+        mut hashed: u32,
     ) -> Unplaced {
         let (id, seed) = (queue.ticket, queue.trace.seed);
         if !wired(id) {
@@ -295,6 +298,7 @@ impl InProcess {
                 ended(engine, own, TicketEnd::Turn, Instant::now());
             }
             follows_own |= held.follows_own;
+            hashed = if hashed == 0 { held.hashed } else { hashed };
             Some(held.until)
         });
         match file.held.entry(id) {
@@ -320,6 +324,7 @@ impl InProcess {
                     until,
                     own: None,
                     follows_own,
+                    hashed,
                 });
             }
         }
@@ -402,6 +407,7 @@ impl InProcess {
         request: &PlaceRequest<'_>,
         again: Again,
         first: Option<Box<KeptAsk>>,
+        hashed: u32,
     ) -> Option<Unplaced> {
         let document = self.in_force();
         // The request's band as the document makes it: the ticket is
@@ -498,6 +504,7 @@ impl InProcess {
                 first,
             }),
             follows_own: false,
+            hashed,
         };
         file.held.insert(id, held);
         drop(file);
@@ -676,6 +683,14 @@ impl InProcess {
     pub(in crate::engine::in_process) fn asked_left(&self, id: u64) -> Option<Duration> {
         let until = self.tickets.asked.file.lock().held.get(&id)?.until;
         Some(until.saturating_duration_since(Instant::now()))
+    }
+
+    /// The block size that the frame which took the ticket of number `id`
+    /// stated. Its controller counted a single request's held blocks by
+    /// it, so such a frame that hands the ticket back states it again.
+    pub(in crate::engine::in_process) fn asked_hashed(&self, id: u64) -> Option<u32> {
+        let hashed = self.tickets.asked.file.lock().held.get(&id)?.hashed;
+        (hashed != 0).then_some(hashed)
     }
 
     /// The end of its request's first ask that the ticket of number `id`
