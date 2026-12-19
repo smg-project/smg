@@ -1236,14 +1236,7 @@ fn a_store_under_a_twin_whose_first_name_was_removed_does_not_panic() {
         .apply_stored(w, &blocks, None, &mut map)
         .expect("chain");
     // Twins of positions 4..8: the same content under the same parent, other engine hashes.
-    let twins: Vec<StoredBlock> = blocks[4..]
-        .iter()
-        .enumerate()
-        .map(|(i, b)| StoredBlock {
-            seq_hash: SequenceHash(b.seq_hash.0 ^ (0x5151 << (i + 8))),
-            content_hash: b.content_hash,
-        })
-        .collect();
+    let twins = twins_of(&blocks[4..]);
     index
         .apply_stored(w, &twins, Some(blocks[3].seq_hash), &mut map)
         .expect("twins");
