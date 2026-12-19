@@ -330,6 +330,17 @@ class InProcess(unittest.TestCase):
                 self.assertIn(f"warmup_conversions={expected}", words)
                 self.assertIn("conversions=0", words)
 
+    def test_two_runs_of_a_drawing_cell_make_the_same_allocator_calls(self):
+        plain = next(cell for cell in cells()["cell"] if cell["name"] == "plain")
+        # At 10,000 decisions the rate's four decimals are the count itself.
+        line = plain["args"].replace("{workers}", "64").replace("{count}", "10000")
+        rates = set()
+        for _ in range(8):
+            run = self.bench(*line.split())
+            self.assertEqual(run.returncode, 0, run.stderr)
+            rates.update(w for w in run.stdout.split() if w.startswith("allocations_per_decision="))
+        self.assertEqual(len(rates), 1, rates)
+
     def test_refusals_before_a_pick_can_leave_the_list_partly_read(self):
         for limit, workers, mode, converted in [
             ("admission", 8, "enforce", 1),
