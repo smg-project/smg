@@ -151,7 +151,12 @@ fn the_same_line_without_the_flags_passes_and_so_does_the_spec_the_refusal_names
 #[test]
 fn with_no_spec_a_start_takes_the_three_flags() {
     let (_held, port) = held_port().expect("a held port");
+    let (_held_too, metrics) = held_port().expect("a held port");
     let flags = [
+        "--prometheus-host",
+        "127.0.0.1",
+        "--prometheus-port",
+        metrics.as_str(),
         "--prefill-max-inflight-requests-per-worker",
         "4",
         "--prefill-queue-size",
@@ -163,5 +168,6 @@ fn with_no_spec_a_start_takes_the_three_flags() {
     let ended = text(&started.stderr);
     assert_eq!(started.status.code(), Some(1), "{ended}");
     assert!(!ended.contains("is refused"), "{ended}");
-    assert!(ended.contains(&format!("127.0.0.1:{port}")), "{ended}");
+    // The metrics listener binds first, so the start ends there, past every check.
+    assert!(ended.contains(&format!("127.0.0.1:{metrics}")), "{ended}");
 }

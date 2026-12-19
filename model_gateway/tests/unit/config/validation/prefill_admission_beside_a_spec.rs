@@ -73,8 +73,10 @@ fn refusal(config: &RouterConfig, field: &str, value: &str, flag: &str) -> Strin
     for words in [
         "A request waits in one place only, the queue of an admission's scheduler",
         "Remove --prefill-max-inflight-requests-per-worker, --prefill-queue-size and --prefill-queue-timeout-secs;",
-        "write the cap as a load limit of the `prefill` role",
+        "write the cap as a load limit of the `prefill` role on `sent.requests`",
         "and the wait as a queue of that admission's `scheduler`",
+        "That load limit is not a strict cap on requests in flight",
+        "keep the three flags and state no --policy-spec",
     ] {
         assert!(reason.contains(words), "{words}: {reason}");
     }
@@ -160,7 +162,7 @@ fn without_a_supplied_spec_the_three_settings_stand() {
     }
 }
 
-/// A gateway under a controller is handed no spec at its start: the rule reads nothing there.
+/// Under a controller's address with no supplied spec, the rule reads nothing.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn under_a_controllers_address_the_three_settings_stand() {
@@ -171,6 +173,23 @@ fn under_a_controllers_address_the_three_settings_stand() {
     under_a_controller
         .validate()
         .expect("the validator takes it");
+}
+
+/// The address exempts nothing beside a supplied spec, unlike in the priority scheduler's rule.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn under_a_controllers_address_a_supplied_spec_still_refuses_them() {
+    let with_a_spec = RouterConfig {
+        grand_central_address: Some("controller:30100".to_owned()),
+        prefill_max_inflight_requests_per_worker: 2,
+        ..beside_a_spec()
+    };
+    refusal(
+        &with_a_spec,
+        "prefill_max_inflight_requests_per_worker",
+        "2",
+        "--prefill-max-inflight-requests-per-worker",
+    );
 }
 
 /// A path with no loaded document leaves the flags' spec in force, and keeps its own refusal.

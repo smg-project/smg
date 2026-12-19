@@ -625,7 +625,7 @@ impl ConfigValidator {
             field,
             value,
             format!(
-                "--{flag} is refused beside a policy spec (--policy-spec). A request waits in one place only, the queue of an admission's scheduler, and the gateway's own prefill admission would be a second place. Remove --prefill-max-inflight-requests-per-worker, --prefill-queue-size and --prefill-queue-timeout-secs; in the spec, write the cap as a load limit of the `prefill` role, and the wait as a queue of that admission's `scheduler`"
+                "--{flag} is refused beside a policy spec (--policy-spec). A request waits in one place only, the queue of an admission's scheduler, and the gateway's own prefill admission would be a second place. Remove --prefill-max-inflight-requests-per-worker, --prefill-queue-size and --prefill-queue-timeout-secs; in the spec, write the cap as a load limit of the `prefill` role on `sent.requests`, and the wait as a queue of that admission's `scheduler`. That load limit is not a strict cap on requests in flight: it counts a send until its request ends or its worker's report states it, so more requests than the limit can prefill on one worker at once. Where the cap must be strict, keep the three flags and state no --policy-spec"
             ),
         ))
     }

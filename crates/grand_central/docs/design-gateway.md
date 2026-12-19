@@ -186,7 +186,7 @@ request ──> route (HTTP or gRPC, any family)
   It keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
 
   Beside a supplied spec the start refuses the prefill admission's three flags, so a pair waits for no prefill slot there.
-  Under a controller a pair that had its turn takes its prefill slot like any pair.
+  Under a controller with no supplied spec a pair that had its turn takes its prefill slot like any pair.
   Where the slot comes later than the turn's five seconds ([a ticket's life](admission.md#a-tickets-life)), the pair asks again as a new arrival, inside its first ticket's wait.
   With the prefill admission on, a pair that leaves that queue for a hold is counted there under `unavailable`.
 
