@@ -33,8 +33,8 @@
 //! rows (the mean of its two runs), how far those two runs are apart, and the capped thread
 //! count; the line before it says the same gap. `--lock` takes one mutex around every read, a
 //! check of the bench itself: its figures must then fall far below linear. Without `--bench`, as
-//! under `cargo test -p kv-index --bench reads`, a point counts for ten milliseconds and no
-//! result is printed: a check that the rows run, not a measure.
+//! under `cargo test -p kv-index --bench reads`, each thread runs 64 reads a point without a
+//! warm-up and no result is printed: a check that the rows run, not a measure.
 #![expect(
     clippy::expect_used,
     reason = "a bench: a set-up step or a poisoned --lock mutex ends the run; no request runs it"
@@ -75,6 +75,8 @@ const SYSTEM_TOKENS: usize = 512;
 const TURN_TOKENS: usize = 64;
 const SYSTEM_CHARS: usize = 2048;
 const TURN_CHARS: usize = 256;
+
+const SMOKE_READS: usize = 64;
 const ROWS: [&str; 3] = [
     "find_matches/88_blocks/20_holders",
     "token_tree/match_and_insert/hit",
@@ -91,14 +93,14 @@ struct Args {
         value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
     )]
     threads: usize,
-    /// Milliseconds every point counts reads for, one or more, after a warm-up a quarter as
-    /// long.
+    /// Milliseconds every point counts reads for under `--bench`, one or more, after a warm-up a
+    /// quarter as long.
     #[arg(long, default_value = "1000", value_parser = clap::value_parser!(u64).range(1..))]
     millis: u64,
     /// Take one mutex around every read: the bench's check that it reports lost scaling.
     #[arg(long)]
     lock: bool,
-    /// Passed by `cargo bench`; without it every point counts for ten milliseconds.
+    /// Passed by `cargo bench`; without it each thread runs a fixed smoke count of reads.
     #[arg(long, hide = true)]
     bench: bool,
 }
@@ -261,8 +263,9 @@ impl StartGate {
         state.released && !state.aborted
     }
 
-    /// Wait for `target` readers to arrive, then release them; returns `false` if aborted.
-    fn wait_and_release(&self, target: usize) -> bool {
+    /// Wait for `target` readers to arrive, then release them; returns the release instant, or
+    /// `None` if aborted.
+    fn wait_and_release(&self, target: usize) -> Option<Instant> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         while state.arrived < target && !state.aborted {
             state = self
@@ -271,11 +274,12 @@ impl StartGate {
                 .unwrap_or_else(PoisonError::into_inner);
         }
         if state.aborted {
-            return false;
+            return None;
         }
+        let released = Instant::now();
         state.released = true;
         self.changed.notify_all();
-        true
+        Some(released)
     }
 }
 
@@ -293,10 +297,33 @@ impl Drop for AbortOnDrop<'_> {
     }
 }
 
-/// What every point of a run shares: how long it counts, the lock of `--lock`, the CPUs its
+/// How a point decides when a reader stops: timed mode uses one shared counting window after a
+/// warm-up; smoke mode (without `--bench`) runs a fixed count of reads per thread so scheduler
+/// preemption cannot produce an empty sample.
+#[derive(Clone, Copy)]
+enum Mode {
+    Timed(Duration),
+    Smoke(usize),
+}
+
+/// Join every scoped reader before returning so `thread::scope` never panics during an implicit
+/// join and hides the error returned to `main`. Returns `None` if any reader panicked.
+fn join_readers(readers: Vec<thread::ScopedJoinHandle<'_, u64>>) -> Option<u64> {
+    let mut total = 0u64;
+    let mut panicked = false;
+    for reader in readers {
+        match reader.join() {
+            Ok(count) => total = total.saturating_add(count),
+            Err(_) => panicked = true,
+        }
+    }
+    (!panicked).then_some(total)
+}
+
+/// What every point of a run shares: its counting mode, the lock of `--lock`, the CPUs its
 /// threads are pinned to, and whether a thread was left unpinned.
 struct Run<'a> {
-    time: Duration,
+    mode: Mode,
     lock: Option<&'a Mutex<()>>,
     cpus: Vec<usize>,
     unpinned: AtomicBool,
@@ -324,9 +351,27 @@ impl Run<'_> {
         i
     }
 
+    /// Call `read` `count` times, under the lock where one is given; `i` numbers the reads.
+    fn read_n<R: Fn(usize)>(&self, count: usize, read: &R, mut i: usize) -> u64 {
+        if let Some(lock) = self.lock {
+            for _ in 0..count {
+                let _held = lock.lock().expect("a reader panicked under the lock");
+                read(i);
+                i += 1;
+            }
+        } else {
+            for _ in 0..count {
+                read(i);
+                i += 1;
+            }
+        }
+        count as u64
+    }
+
     /// Reads a second of `threads` threads that call `read` in a loop. Thread `t` starts at
-    /// read `t`, so the threads walk the prompts out of step. The two flags are written once
-    /// each, and the main thread times the counting window once for all threads.
+    /// read `t`, so the threads walk the prompts out of step. In timed mode the two flags are
+    /// written once each and the main thread times the counting window once for all threads; in
+    /// smoke mode each thread runs a fixed count of reads.
     fn point<R: Fn(usize) + Sync>(&self, threads: usize, read: &R) -> Result<f64, String> {
         let (counting, stop) = (AtomicBool::new(false), AtomicBool::new(false));
         let gate = StartGate::new();
@@ -348,40 +393,55 @@ impl Run<'_> {
                     if !go {
                         return 0u64;
                     }
-                    let first = self.read_until(counting, read, t);
-                    let last = self.read_until(stop, read, first);
-                    (last - first) as u64
+                    match self.mode {
+                        Mode::Timed(_) => {
+                            let first = self.read_until(counting, read, t);
+                            let last = self.read_until(stop, read, first);
+                            (last - first) as u64
+                        }
+                        Mode::Smoke(reads) => self.read_n(reads, read, t),
+                    }
                 }) {
                     Ok(reader) => readers.push(reader),
                     Err(err) => {
                         gate.abort();
+                        // Join already-spawned readers before leaving the scope so a secondary
+                        // panic cannot trigger a scope panic that hides the spawn error.
+                        let _ = join_readers(readers);
                         return Err(format!("failed to spawn reader {t} of {threads}: {err}"));
                     }
                 }
             }
-            if !gate.wait_and_release(threads) {
-                for reader in readers {
-                    if reader.join().is_err() {
-                        return Err("a reader panicked before the start gate".to_string());
-                    }
+            let Some(released) = gate.wait_and_release(threads) else {
+                return if join_readers(readers).is_some() {
+                    Err("start gate aborted before all readers arrived".to_string())
+                } else {
+                    Err("a reader panicked before the start gate".to_string())
+                };
+            };
+            let (total, elapsed) = match self.mode {
+                Mode::Timed(time) => {
+                    thread::sleep(time / 4);
+                    let start = Instant::now();
+                    counting.store(true, Ordering::Release);
+                    thread::sleep(time);
+                    stop.store(true, Ordering::Release);
+                    let elapsed = start.elapsed().as_secs_f64();
+                    let total = join_readers(readers)
+                        .ok_or_else(|| "a reader panicked during measurement".to_string())?;
+                    (total, elapsed)
                 }
-                return Err("start gate aborted before all readers arrived".to_string());
-            }
-            thread::sleep(self.time / 4);
-            let start = Instant::now();
-            counting.store(true, Ordering::Release);
-            thread::sleep(self.time);
-            stop.store(true, Ordering::Release);
-            let elapsed = start.elapsed().as_secs_f64();
-            let mut total = 0u64;
-            for reader in readers {
-                let count = reader
-                    .join()
-                    .map_err(|_| "a reader panicked during measurement".to_string())?;
-                total = total.saturating_add(count);
-            }
+                Mode::Smoke(_) => {
+                    let total = join_readers(readers)
+                        .ok_or_else(|| "a reader panicked during measurement".to_string())?;
+                    let elapsed = released.elapsed().as_secs_f64();
+                    (total, elapsed)
+                }
+            };
             if !elapsed.is_finite() || elapsed <= 0.0 {
-                return Err(format!("non-positive measurement interval: {elapsed}s"));
+                return Err(format!(
+                    "measurement interval must be positive and finite: {elapsed}s"
+                ));
             }
             if total == 0 {
                 return Err(format!(
@@ -416,7 +476,11 @@ fn run_bench() -> Result<(), String> {
     let args = Args::parse();
     let mutex = Mutex::new(());
     let run = Run {
-        time: Duration::from_millis(if args.bench { args.millis } else { 10 }),
+        mode: if args.bench {
+            Mode::Timed(Duration::from_millis(args.millis))
+        } else {
+            Mode::Smoke(SMOKE_READS)
+        },
         lock: args.lock.then_some(&mutex),
         cpus: allowed_cpus(),
         unpinned: AtomicBool::new(false),
@@ -476,21 +540,12 @@ fn run_bench() -> Result<(), String> {
     let token_down = run.ladder(&counts, true, &token_hit)?;
     let down = [run.ladder(&counts, true, &lookup)?, token_down, string_down];
 
-    for (name, (up, down)) in ROWS.iter().zip(up.iter().zip(&down)) {
-        let one = up[0].max(down[0]);
-        if !one.is_finite() || one <= 0.0 {
-            return Err(format!(
-                "{name}: one-thread baseline must be positive and finite, got {one}"
-            ));
-        }
-        if up.iter().chain(down).any(|rate| !rate.is_finite()) {
-            return Err(format!("{name}: non-finite read rate"));
-        }
-    }
-
+    let mode_label = match run.mode {
+        Mode::Timed(time) => format!("{} ms a point", time.as_millis()),
+        Mode::Smoke(reads) => format!("{reads} reads a thread (smoke)"),
+    };
     println!(
-        "reads a second, {} ms a point, {cpus} CPUs, threads {}{}",
-        run.time.as_millis(),
+        "reads a second, {mode_label}, {cpus} CPUs, threads {}{}",
         if run.unpinned.load(Ordering::Relaxed) {
             "not pinned"
         } else {
@@ -509,7 +564,7 @@ fn run_bench() -> Result<(), String> {
         );
     }
     let top = counts.len() - 1;
-    let mut lowest: Option<(f64, f64)> = None;
+    let (mut lowest, mut apart) = (f64::INFINITY, 0.0);
     for (name, (up, down)) in ROWS.iter().zip(up.iter().zip(&down)) {
         // The row's one-thread figure: the higher of its two readings divides both runs.
         let one = up[0].max(down[0]);
@@ -531,16 +586,11 @@ fn run_bench() -> Result<(), String> {
         let (first, second) = (percent(up, top), percent(down, top));
         let mean = (first + second) / 2.0;
         let diff = (first - second).abs();
-        if !mean.is_finite() || !diff.is_finite() {
-            return Err(format!(
-                "{name}: non-finite scaling percentage at {cap} threads"
-            ));
-        }
-        if lowest.is_none_or(|(best, _)| mean < best) {
-            lowest = Some((mean, diff));
+        if mean < lowest {
+            lowest = mean;
+            apart = diff;
         }
     }
-    let (lowest, apart) = lowest.ok_or_else(|| "no rows measured".to_string())?;
     if args.bench {
         println!("lowest percent of linear at {cap} threads; its two runs are {apart:.2} apart");
         println!(
@@ -548,7 +598,7 @@ fn run_bench() -> Result<(), String> {
              spread={apart:.2} threads={cap}"
         );
     } else {
-        println!("ten milliseconds a point: not a measure");
+        println!("{SMOKE_READS} reads a thread: smoke run, not a measure");
     }
     Ok(())
 }
