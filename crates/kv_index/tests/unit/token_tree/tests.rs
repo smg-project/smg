@@ -39,22 +39,18 @@ fn branching_paths() -> (Vec<TokenId>, Vec<TokenId>, Vec<TokenId>) {
 fn test_basic_insert_match() {
     let tree = TokenTree::new();
 
-    // Insert 2 pages (32 tokens)
     let tokens = make_tokens(1, 2);
     tree.insert_tokens(&tokens, "tenant1");
 
-    // Exact match
     let result = tree.match_prefix_with_counts(&tokens);
     assert_eq!(result.matched_token_count, 32);
     assert_eq!(result.tenant.as_ref(), "tenant1");
 
-    // Match first page only
     let first_page = make_tokens(1, 1);
     let result = tree.match_prefix_with_counts(&first_page);
     assert_eq!(result.matched_token_count, PAGE_SIZE);
     assert_eq!(result.tenant.as_ref(), "tenant1");
 
-    // Match with extra tokens (truncated to page boundary)
     let mut extended = tokens.clone();
     extended.extend([100, 101, 102, 103, 104]);
     let result = tree.match_prefix_with_counts(&extended);
@@ -65,14 +61,11 @@ fn test_basic_insert_match() {
 fn test_short_sequences_skipped() {
     let tree = TokenTree::new();
 
-    // Sequences shorter than PAGE_SIZE are skipped
     tree.insert_tokens(&[1, 2, 3, 4, 5], "tenant1");
 
-    // Should have no entries (too short)
     let counts = tree.get_tenant_token_counts();
     assert!(counts.is_empty() || counts.get("tenant1").copied().unwrap_or(0) == 0);
 
-    // Lookup also returns 0 for short sequences
     let result = tree.match_prefix_with_counts(&[1, 2, 3, 4, 5]);
     assert_eq!(result.matched_token_count, 0);
     assert_eq!(result.input_token_count, 5);
@@ -88,7 +81,6 @@ fn test_multiple_tenants() {
 
     let result = tree.match_prefix_with_counts(&tokens);
     assert_eq!(result.matched_token_count, PAGE_SIZE);
-    // Either tenant is valid
     assert!(result.tenant.as_ref() == "tenant1" || result.tenant.as_ref() == "tenant2");
 }
 
@@ -96,19 +88,15 @@ fn test_multiple_tenants() {
 fn test_prefix_split() {
     let tree = TokenTree::new();
 
-    // Insert 3 pages first
     let long_tokens = make_tokens(1, 3);
     tree.insert_tokens(&long_tokens, "tenant1");
 
-    // Insert 1 page (causes split)
     let short_tokens = make_tokens(1, 1);
     tree.insert_tokens(&short_tokens, "tenant2");
 
-    // Short match
     let result = tree.match_prefix_with_counts(&short_tokens);
     assert_eq!(result.matched_token_count, PAGE_SIZE);
 
-    // Long match
     let result = tree.match_prefix_with_counts(&long_tokens);
     assert_eq!(result.matched_token_count, 3 * PAGE_SIZE);
     assert_eq!(result.tenant.as_ref(), "tenant1");
@@ -195,7 +183,6 @@ fn test_no_match() {
     let tokens = make_tokens(1, 1);
     tree.insert_tokens(&tokens, "tenant1");
 
-    // Different page key
     let other = make_tokens(1000, 1);
     let result = tree.match_prefix_with_counts(&other);
     assert_eq!(result.matched_token_count, 0);
@@ -215,7 +202,6 @@ fn test_eviction() {
 
     tree.evict(&TenantId::from("tenant1"), 0);
 
-    // After eviction, counts should be reduced
     let new_counts = tree.get_tenant_token_counts();
     let new_count = new_counts.get("tenant1").copied().unwrap_or(0);
     assert!(new_count < *counts.get("tenant1").unwrap());
@@ -226,7 +212,6 @@ fn test_concurrent_insert_match() {
     let tree = Arc::new(TokenTree::new());
     let mut handles = vec![];
 
-    // Spawn inserters - use page-aligned sequences
     for i in 0..4 {
         let tree = Arc::clone(&tree);
         handles.push(thread::spawn(move || {
@@ -238,7 +223,6 @@ fn test_concurrent_insert_match() {
         }));
     }
 
-    // Spawn matchers
     for i in 0..4 {
         let tree = Arc::clone(&tree);
         handles.push(thread::spawn(move || {
@@ -262,18 +246,15 @@ fn test_prefix_match_with_counts() {
     let tokens = make_tokens(1, 2);
     tree.insert_tokens(&tokens, "tenant1");
 
-    // Exact match
     let result = tree.match_prefix_with_counts(&tokens);
     assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
     assert_eq!(result.input_token_count, 2 * PAGE_SIZE);
 
-    // Match first page
     let first_page = make_tokens(1, 1);
     let result = tree.match_prefix_with_counts(&first_page);
     assert_eq!(result.matched_token_count, PAGE_SIZE);
     assert_eq!(result.input_token_count, PAGE_SIZE);
 
-    // Extended input (aligned)
     let extended = make_tokens(1, 3);
     let result = tree.match_prefix_with_counts(&extended);
     assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
@@ -309,7 +290,6 @@ fn test_disjoint_paths() {
 fn test_branching_paths() {
     let tree = TokenTree::new();
 
-    // Common first page, different second page
     let (tokens1, tokens2, tokens3) = branching_paths();
 
     tree.insert_tokens(&tokens1, "tenant1");
@@ -324,7 +304,6 @@ fn test_branching_paths() {
     assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
     assert_eq!(result.tenant.as_ref(), "tenant2");
 
-    // Partial match at branch point
     let first_page = make_tokens(1, 1);
     let result = tree.match_prefix_with_counts(&first_page);
     assert_eq!(result.matched_token_count, PAGE_SIZE);
@@ -341,7 +320,6 @@ fn test_radix_tree_trait() {
     assert!(tenant.is_some());
     assert_eq!(tenant.unwrap().as_ref(), "tenant1");
 
-    // Extended input - should match 2 pages (short sequences get 0)
     let extended = make_tokens(1, 3);
     let result = RadixTree::prefix_match_with_counts(&tree, &extended);
     assert_eq!(result.matched_count(), 2 * PAGE_SIZE);
@@ -393,12 +371,10 @@ fn test_tenant_token_count() {
 #[test]
 fn test_cold_start() {
     let tree = TokenTree::new();
-    // Short sequences return 0 (no cache benefit)
     let result = tree.match_prefix_with_counts(&[1, 2, 3, 4, 5]);
     assert_eq!(result.matched_token_count, 0);
     assert_eq!(result.input_token_count, 5);
 
-    // Page-sized sequences also return 0 on empty tree
     let tokens = make_tokens(1, 1);
     let result = tree.match_prefix_with_counts(&tokens);
     assert_eq!(result.matched_token_count, 0);
@@ -430,7 +406,6 @@ fn test_exact_match_concurrent() {
     let num_threads = 8;
     let entries_per_thread = 100;
 
-    // Insert phase
     on_threads(&tree, num_threads, |tree, t| {
         for i in 0..entries_per_thread {
             let base = (t * 1000000 + i * 1000) as u32;
@@ -439,7 +414,6 @@ fn test_exact_match_concurrent() {
         }
     });
 
-    // Match phase
     on_threads(&tree, num_threads, |tree, t| {
         for i in 0..entries_per_thread {
             let base = (t * 1000000 + i * 1000) as u32;
@@ -457,7 +431,6 @@ fn test_partial_match_concurrent() {
     let num_threads = 8;
     let entries_per_thread = 100;
 
-    // Insert full sequences (3 pages)
     on_threads(&tree, num_threads, |tree, t| {
         for i in 0..entries_per_thread {
             let base = (t * 1000000 + i * 1000) as u32;
@@ -466,7 +439,6 @@ fn test_partial_match_concurrent() {
         }
     });
 
-    // Match with partial (1 page)
     on_threads(&tree, num_threads, |tree, t| {
         for i in 0..entries_per_thread {
             let base = (t * 1000000 + i * 1000) as u32;
@@ -482,7 +454,6 @@ fn test_group_prefix_insert_match_concurrent() {
     let tree = TokenTree::new();
     let num_threads = 8;
 
-    // All threads share the same prefix (1 page)
     let common_prefix = make_tokens(100, 1);
 
     on_threads(&tree, num_threads, |tree, t| {
@@ -494,7 +465,6 @@ fn test_group_prefix_insert_match_concurrent() {
         }
     });
 
-    // Verify prefix matching works
     let result = tree.match_prefix_with_counts(&common_prefix);
     assert_eq!(result.matched_token_count, PAGE_SIZE);
 }
@@ -504,7 +474,6 @@ fn test_mixed_concurrent_insert_match() {
     let tree = Arc::new(TokenTree::new());
     let num_threads = 4;
 
-    // Pre-populate some data
     for i in 0..100 {
         let base = (i * 1000) as u32;
         let tokens = make_tokens(base, 2);
@@ -513,7 +482,6 @@ fn test_mixed_concurrent_insert_match() {
 
     let mut handles = vec![];
 
-    // Concurrent inserters
     for t in 0..num_threads {
         let tree = Arc::clone(&tree);
         handles.push(thread::spawn(move || {
@@ -525,7 +493,6 @@ fn test_mixed_concurrent_insert_match() {
         }));
     }
 
-    // Concurrent matchers (matching existing data)
     for t in 0..num_threads {
         let tree = Arc::clone(&tree);
         handles.push(thread::spawn(move || {
@@ -555,7 +522,6 @@ fn test_simple_eviction() {
     let tenant1_id: TenantId = Arc::from("tenant1");
     tree.evict_tenant(&tenant1_id, 0);
 
-    // tenant2 should still work
     let result = tree.match_prefix_with_counts(&tokens2);
     assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
     assert_eq!(result.tenant.as_ref(), "tenant2");
@@ -565,7 +531,6 @@ fn test_simple_eviction() {
 fn test_advanced_eviction() {
     let tree = TokenTree::new();
 
-    // Insert multiple paths for tenant1
     let (tokens1, tokens2, tokens3) = branching_paths();
 
     tree.insert_tokens(&tokens1, "tenant1");
@@ -574,7 +539,6 @@ fn test_advanced_eviction() {
 
     let tenant1_id: TenantId = Arc::from("tenant1");
 
-    // Partial eviction
     let initial_size = tree.tenant_token_size(&tenant1_id);
     tree.evict_tenant(&tenant1_id, initial_size / 2);
     let after_size = tree.tenant_token_size(&tenant1_id);
@@ -587,7 +551,6 @@ fn test_concurrent_operations_with_eviction() {
     let tree = Arc::new(TokenTree::new());
     let num_threads = 4;
 
-    // Pre-populate
     for i in 0..100 {
         let base = (i * 1000) as u32;
         let tokens = make_tokens(base, 2);
@@ -596,7 +559,6 @@ fn test_concurrent_operations_with_eviction() {
 
     let mut handles = vec![];
 
-    // Inserters
     for t in 0..num_threads {
         let tree = Arc::clone(&tree);
         handles.push(thread::spawn(move || {
@@ -608,7 +570,6 @@ fn test_concurrent_operations_with_eviction() {
         }));
     }
 
-    // Evictors
     for t in 0..num_threads {
         let tree = Arc::clone(&tree);
         handles.push(thread::spawn(move || {
@@ -620,7 +581,6 @@ fn test_concurrent_operations_with_eviction() {
         }));
     }
 
-    // Matchers
     for _ in 0..num_threads {
         let tree = Arc::clone(&tree);
         handles.push(thread::spawn(move || {
@@ -707,10 +667,8 @@ fn test_prefix_match_tenant() {
     tree.insert_tokens(&tokens, "tenant1");
     tree.insert_tokens(&tokens, "tenant2");
 
-    // Both tenants should have access time updated
     let result = tree.match_prefix_with_counts(&tokens);
     assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
-    // tenant should be either tenant1 or tenant2 (last_tenant cache)
     assert!(result.tenant.as_ref() == "tenant1" || result.tenant.as_ref() == "tenant2");
 }
 
@@ -718,7 +676,6 @@ fn test_prefix_match_tenant() {
 fn test_complex_tenant_eviction() {
     let tree = TokenTree::new();
 
-    // Create overlapping paths (common first page, different second pages)
     let (tokens1, tokens2, tokens3) = branching_paths();
 
     tree.insert_tokens(&tokens1, "tenant1");
@@ -728,7 +685,6 @@ fn test_complex_tenant_eviction() {
     let tenant1_id: TenantId = Arc::from("tenant1");
     tree.evict_tenant(&tenant1_id, 0);
 
-    // tenant2's path should still work
     let result = tree.match_prefix_with_counts(&tokens2);
     assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
     assert_eq!(result.tenant.as_ref(), "tenant2");
@@ -736,55 +692,43 @@ fn test_complex_tenant_eviction() {
 
 #[test]
 fn test_empty_node_cleanup_after_eviction() {
-    // Test that empty nodes are removed from the tree after tenant eviction
-    // This prevents memory bloat from orphaned nodes
     let tree = TokenTree::new();
 
-    // Insert a path only owned by tenant1
     let tokens1 = make_tokens(500, 2); // Unique path
     tree.insert_tokens(&tokens1, "tenant1");
 
-    // Verify tree has children before eviction
     assert!(
         !tree.root.children.is_empty(),
         "Tree should have children after insert"
     );
 
-    // Evict tenant1 completely
     let tenant1_id: TenantId = Arc::from("tenant1");
     tree.evict_tenant(&tenant1_id, 0);
 
-    // Verify empty nodes were cleaned up
     assert!(
         tree.root.children.is_empty(),
         "Empty nodes should be removed after tenant eviction"
     );
 
-    // Verify tenant count is zero
     assert_eq!(tree.tenant_token_size(&tenant1_id), 0);
 }
 
 #[test]
 fn test_partial_cleanup_shared_nodes() {
-    // Test that shared nodes are NOT cleaned up when still owned by other tenants
     let tree = TokenTree::new();
 
-    // Both tenants share the same path
     let tokens = make_tokens(100, 2);
     tree.insert_tokens(&tokens, "tenant1");
     tree.insert_tokens(&tokens, "tenant2");
 
-    // Evict tenant1
     let tenant1_id: TenantId = Arc::from("tenant1");
     tree.evict_tenant(&tenant1_id, 0);
 
-    // Tree should still have children (owned by tenant2)
     assert!(
         !tree.root.children.is_empty(),
         "Shared nodes should NOT be removed when other tenants exist"
     );
 
-    // tenant2 should still work
     let result = tree.match_prefix_with_counts(&tokens);
     assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
     assert_eq!(result.tenant.as_ref(), "tenant2");
@@ -792,59 +736,44 @@ fn test_partial_cleanup_shared_nodes() {
 
 #[test]
 fn test_leaf_first_eviction() {
-    // Test that eviction follows leaf-first LRU like SGLang's radix cache
-    //
-    // Tree structure for tenant1:
-    //   root -> [A: page1] -> [B: page2] -> [C: page3]
-    //
-    // When we evict, C (leaf) should be evicted first, then B, then A.
-    // This ensures shared prefixes (like system prompts near root) survive longer.
+    // Leaf-first LRU like SGLang's radix cache: of root -> A -> B -> C (a page each) for
+    // tenant1, C goes first, then B, so shared prefixes near the root survive longer.
 
     let tree = TokenTree::new();
 
-    // Insert a 3-page path: A -> B -> C
     let path_abc = make_tokens(1, 3); // 3 pages
     tree.insert_tokens(&path_abc, "tenant1");
 
-    // Also insert just the first page (shared prefix)
     let path_a = make_tokens(1, 1); // 1 page
     tree.insert_tokens(&path_a, "tenant1");
 
-    // Initial count should be 3 pages (A, B, C share with the single A)
     let initial_count = tree.tenant_token_size(&Arc::from("tenant1"));
     assert_eq!(initial_count, 3 * PAGE_SIZE);
 
-    // Evict to keep only 2 pages - should evict C (the leaf)
     let tenant1_id: TenantId = Arc::from("tenant1");
     tree.evict_tenant(&tenant1_id, 2 * PAGE_SIZE);
 
-    // After evicting C, we should still match A and B
     let result = tree.match_prefix_with_counts(&path_abc);
-    // Should match 2 pages (A and B), not 3
     assert!(
         result.matched_token_count <= 2 * PAGE_SIZE,
         "Expected at most 2 pages matched after evicting leaf, got {}",
         result.matched_token_count / PAGE_SIZE
     );
 
-    // The prefix path should still work
     let result = tree.match_prefix_with_counts(&path_a);
     assert_eq!(
         result.matched_token_count, PAGE_SIZE,
         "Shared prefix A should still be cached"
     );
 
-    // Evict more - should evict B (now the new leaf)
     tree.evict_tenant(&tenant1_id, PAGE_SIZE);
 
-    // Now only A should remain
     let result = tree.match_prefix_with_counts(&path_abc);
     assert!(
         result.matched_token_count <= PAGE_SIZE,
         "Expected at most 1 page matched after evicting B"
     );
 
-    // A should still work
     let result = tree.match_prefix_with_counts(&path_a);
     assert_eq!(
         result.matched_token_count, PAGE_SIZE,
@@ -889,19 +818,15 @@ fn a_tie_of_stamps_evicts_the_leaf_a_walk_reaches_first() {
 fn test_existing_is_prefix_of_new() {
     let tree = TokenTree::new();
 
-    // Insert shorter first (1 page)
     let short_tokens = make_tokens(1, 1);
     tree.insert_tokens(&short_tokens, "tenant1");
 
-    // Insert longer (3 pages)
     let long_tokens = make_tokens(1, 3);
     tree.insert_tokens(&long_tokens, "tenant2");
 
-    // Short match
     let result = tree.match_prefix_with_counts(&short_tokens);
     assert_eq!(result.matched_token_count, PAGE_SIZE);
 
-    // Long match
     let result = tree.match_prefix_with_counts(&long_tokens);
     assert_eq!(result.matched_token_count, 3 * PAGE_SIZE);
     assert_eq!(result.tenant.as_ref(), "tenant2");
@@ -911,22 +836,18 @@ fn test_existing_is_prefix_of_new() {
 fn test_prefix_match_with_counts_accuracy() {
     let tree = TokenTree::new();
 
-    // Insert 4 pages
     let tokens = make_tokens(1, 4);
     tree.insert_tokens(&tokens, "tenant1");
 
-    // Exact match
     let result = tree.match_prefix_with_counts(&tokens);
     assert_eq!(result.matched_token_count, 4 * PAGE_SIZE);
     assert_eq!(result.input_token_count, 4 * PAGE_SIZE);
 
-    // Partial match (2 pages)
     let partial = make_tokens(1, 2);
     let result = tree.match_prefix_with_counts(&partial);
     assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
     assert_eq!(result.input_token_count, 2 * PAGE_SIZE);
 
-    // Extended match (input longer than inserted)
     let extended = make_tokens(1, 6);
     let result = tree.match_prefix_with_counts(&extended);
     assert_eq!(result.matched_token_count, 4 * PAGE_SIZE);
@@ -937,23 +858,18 @@ fn test_prefix_match_with_counts_accuracy() {
 fn test_multiple_splits_same_path() {
     let tree = TokenTree::new();
 
-    // Insert 4 pages first
     let tokens4 = make_tokens(1, 4);
     tree.insert_tokens(&tokens4, "tenant1");
 
-    // Insert 3 pages
     let tokens3 = make_tokens(1, 3);
     tree.insert_tokens(&tokens3, "tenant2");
 
-    // Insert 2 pages
     let tokens2 = make_tokens(1, 2);
     tree.insert_tokens(&tokens2, "tenant3");
 
-    // Insert 1 page
     let tokens1 = make_tokens(1, 1);
     tree.insert_tokens(&tokens1, "tenant4");
 
-    // All should match correctly
     let result = tree.match_prefix_with_counts(&tokens1);
     assert_eq!(result.matched_token_count, PAGE_SIZE);
 
@@ -982,7 +898,6 @@ fn test_high_contention_same_prefix() {
         }
     });
 
-    // Verify prefix matching
     let result = tree.match_prefix_with_counts(&prefix);
     assert_eq!(result.matched_token_count, PAGE_SIZE);
 }
@@ -995,13 +910,11 @@ fn test_rapid_insert_remove_cycles() {
     on_threads(&tree, num_threads, |tree, t| {
         let tenant_id: TenantId = Arc::from(format!("tenant{t}"));
         for cycle in 0..10 {
-            // Insert
             for i in 0..20 {
                 let base = (t * 10000000 + cycle * 100000 + i * 1000) as u32;
                 let tokens = make_tokens(base, 2);
                 tree.insert_tokens(&tokens, &format!("tenant{t}"));
             }
-            // Evict
             tree.evict_tenant(&tenant_id, 10);
         }
     });
@@ -1012,7 +925,6 @@ fn test_eviction_empty_tree() {
     let tree = TokenTree::new();
     let tenant_id: TenantId = Arc::from("nonexistent");
 
-    // Should not panic
     tree.evict_tenant(&tenant_id, 0);
     tree.evict_tenant(&tenant_id, 100);
 }
@@ -1029,7 +941,6 @@ fn test_eviction_zero_max_size() {
     let tenant_id: TenantId = Arc::from("tenant1");
     tree.evict_tenant(&tenant_id, 0);
 
-    // Eviction with max_size=0 should remove entries
     let size = tree.tenant_token_size(&tenant_id);
     assert!(size < 4 * PAGE_SIZE);
 }
@@ -1038,7 +949,6 @@ fn test_eviction_zero_max_size() {
 fn test_eviction_single_tenant_all_entries() {
     let tree = TokenTree::new();
 
-    // Insert multiple entries for one tenant
     for i in 0..10 {
         let base = (i * 1000) as u32;
         let tokens = make_tokens(base, 2);
@@ -1063,11 +973,9 @@ fn test_last_tenant_cache_update() {
     tree.insert_tokens(&tokens, "tenant1");
     tree.insert_tokens(&tokens, "tenant2");
 
-    // First match
     let result1 = tree.match_prefix_with_counts(&tokens);
     let first_tenant = result1.tenant.clone();
 
-    // Match again - should get cached tenant
     let result2 = tree.match_prefix_with_counts(&tokens);
     assert_eq!(result2.tenant, first_tenant);
 }
@@ -1080,14 +988,11 @@ fn test_stale_cache_after_tenant_removal() {
     tree.insert_tokens(&tokens, "tenant1");
     tree.insert_tokens(&tokens, "tenant2");
 
-    // Match to populate cache
     let _ = tree.match_prefix_with_counts(&tokens);
 
-    // Evict one tenant
     let tenant1_id: TenantId = Arc::from("tenant1");
     tree.evict_tenant(&tenant1_id, 0);
 
-    // Match should still work (tenant2 or cache still valid)
     let result = tree.match_prefix_with_counts(&tokens);
     assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
 }
@@ -1096,7 +1001,6 @@ fn test_stale_cache_after_tenant_removal() {
 fn test_token_count_consistency_after_operations() {
     let tree = TokenTree::new();
 
-    // Insert
     let tokens1 = make_tokens(1, 3);
     let tokens2 = make_tokens(1, 5);
     tree.insert_tokens(&tokens1, "tenant1");
@@ -1106,12 +1010,10 @@ fn test_token_count_consistency_after_operations() {
     let count1 = tree.tenant_token_size(&tenant1_id);
     assert!(count1 >= PAGE_SIZE);
 
-    // Partial eviction
     tree.evict_tenant(&tenant1_id, count1 / 2);
     let count2 = tree.tenant_token_size(&tenant1_id);
     assert!(count2 <= count1);
 
-    // Insert more
     let tokens3 = make_tokens(2000, 2);
     tree.insert_tokens(&tokens3, "tenant1");
     let count3 = tree.tenant_token_size(&tenant1_id);
@@ -1123,7 +1025,6 @@ fn test_tree_structure_integrity_after_stress() {
     let tree = TokenTree::new();
     let num_threads = 8;
 
-    // Stress insert
     on_threads(&tree, num_threads, |tree, t| {
         for i in 0..200 {
             let base = (t * 10000000 + i * 1000) as u32;
@@ -1132,7 +1033,6 @@ fn test_tree_structure_integrity_after_stress() {
         }
     });
 
-    // Verify structure by matching
     for t in 0..num_threads {
         for i in 0..10 {
             let base = (t * 10000000 + i * 1000) as u32;
@@ -1147,16 +1047,13 @@ fn test_tree_structure_integrity_after_stress() {
 fn test_very_long_sequences() {
     let tree = TokenTree::new();
 
-    // Insert a very long sequence (64 pages = 1024 tokens)
     let long_seq = make_tokens(1, 64);
     tree.insert_tokens(&long_seq, "tenant1");
 
-    // Match the full sequence
     let result = tree.match_prefix_with_counts(&long_seq);
     assert_eq!(result.matched_token_count, 64 * PAGE_SIZE);
     assert_eq!(result.tenant.as_ref(), "tenant1");
 
-    // Match a prefix (32 pages)
     let prefix = make_tokens(1, 32);
     let result = tree.match_prefix_with_counts(&prefix);
     assert_eq!(result.matched_token_count, 32 * PAGE_SIZE);
@@ -1175,7 +1072,6 @@ fn test_many_tenants_same_path() {
     let result = tree.match_prefix_with_counts(&tokens);
     assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
 
-    // Some tenants should have registered
     let counts = tree.get_tenant_token_counts();
     assert!(!counts.is_empty()); // At least some tenants tracked
 }
@@ -1184,18 +1080,14 @@ fn test_many_tenants_same_path() {
 fn test_token_id_edge_values() {
     let tree = TokenTree::new();
 
-    // Test with edge case token IDs in page-aligned sequences
-    // Create page starting with 0
     let mut zeros_page: Vec<TokenId> = (0..PAGE_SIZE as u32).collect();
     zeros_page[0] = 0;
     tree.insert_tokens(&zeros_page, "tenant1");
 
-    // Create page starting with u32::MAX
     let mut max_page: Vec<TokenId> = (0..PAGE_SIZE as u32).collect();
     max_page[0] = u32::MAX;
     tree.insert_tokens(&max_page, "tenant2");
 
-    // Create page with mixed edge values
     let mut mixed_page: Vec<TokenId> = (0..PAGE_SIZE as u32).collect();
     mixed_page[0] = 0;
     mixed_page[1] = u32::MAX;
@@ -1218,16 +1110,13 @@ fn test_hit_ratio_calculation() {
     let one_page = make_tokens(1, 1); // 1 page = PAGE_SIZE tokens
     tree.insert_tokens(&one_page, "tenant1");
 
-    // 100% hit ratio - query exactly the inserted sequence
     let result = tree.match_prefix_with_counts(&one_page);
     assert!((result.hit_ratio() - 1.0).abs() < 0.001);
 
-    // 50% hit ratio - query 2 pages, only 1 page cached
     let two_pages = make_tokens(1, 2);
     let result = tree.match_prefix_with_counts(&two_pages);
     assert!((result.hit_ratio() - 0.5).abs() < 0.001);
 
-    // 0% hit ratio - query non-existent tokens (but page-aligned)
     let no_match = make_tokens(1000, 1);
     let result = tree.match_prefix_with_counts(&no_match);
     assert_eq!(result.hit_ratio(), 0.0);
@@ -1260,19 +1149,14 @@ fn three_inserted_pages(tree: &TokenTree) -> [Vec<TokenId>; 3] {
 
 #[test]
 fn test_eviction_policy_lru() {
-    // LRU: Evict oldest by last access time
     let tree = TokenTree::with_policy(EvictionPolicy::Lru);
 
-    // Insert 3 paths, access them in order (oldest first)
     let [tokens1, tokens2, tokens3] = three_inserted_pages(&tree);
 
-    // Access tokens2 to make it newer
     let _ = tree.match_prefix_with_counts(&tokens2);
 
-    // Evict 1 page - should evict tokens1 (oldest by last_access_time)
     tree.evict_tenant(&Arc::from("tenant1"), 2 * PAGE_SIZE);
 
-    // tokens1 should be evicted, tokens2 and tokens3 should remain
     let result = tree.match_prefix_with_counts(&tokens1);
     assert_eq!(
         result.matched_token_count, 0,
@@ -1294,15 +1178,12 @@ fn test_eviction_policy_lru() {
 
 #[test]
 fn test_eviction_policy_mru() {
-    // MRU: Evict newest by last access time (opposite of LRU)
     let tree = TokenTree::with_policy(EvictionPolicy::Mru);
 
     let [tokens1, _, tokens3] = three_inserted_pages(&tree);
 
-    // Evict 1 page - should evict tokens3 (newest by last_access_time)
     tree.evict_tenant(&Arc::from("tenant1"), 2 * PAGE_SIZE);
 
-    // tokens3 should be evicted (newest), tokens1 and tokens2 should remain
     let result = tree.match_prefix_with_counts(&tokens3);
     assert_eq!(
         result.matched_token_count, 0,
@@ -1323,15 +1204,12 @@ fn test_eviction_policy_fifo() {
 
     let [tokens1, _, _] = three_inserted_pages(&tree);
 
-    // Access tokens1 multiple times (shouldn't affect FIFO)
     for _ in 0..10 {
         let _ = tree.match_prefix_with_counts(&tokens1);
     }
 
-    // Evict 1 page - should evict tokens1 (oldest by creation_time)
     tree.evict_tenant(&Arc::from("tenant1"), 2 * PAGE_SIZE);
 
-    // tokens1 should be evicted despite being accessed most recently
     let result = tree.match_prefix_with_counts(&tokens1);
     assert_eq!(
         result.matched_token_count, 0,
@@ -1341,15 +1219,12 @@ fn test_eviction_policy_fifo() {
 
 #[test]
 fn test_eviction_policy_filo() {
-    // FILO: Evict newest by creation time (stack-like)
     let tree = TokenTree::with_policy(EvictionPolicy::Filo);
 
     let [tokens1, _, tokens3] = three_inserted_pages(&tree);
 
-    // Evict 1 page - should evict tokens3 (newest by creation_time)
     tree.evict_tenant(&Arc::from("tenant1"), 2 * PAGE_SIZE);
 
-    // tokens3 should be evicted (newest creation)
     let result = tree.match_prefix_with_counts(&tokens3);
     assert_eq!(
         result.matched_token_count, 0,
@@ -1365,34 +1240,26 @@ fn test_eviction_policy_filo() {
 
 #[test]
 fn test_eviction_policy_lfu() {
-    // LFU: Evict least frequently used (by hit_count)
     let tree = TokenTree::with_policy(EvictionPolicy::Lfu);
 
     let [tokens1, tokens2, tokens3] = three_inserted_pages(&tree);
 
-    // Access tokens1 many times to increase its hit_count
     for _ in 0..20 {
         let _ = tree.match_prefix_with_counts(&tokens1);
     }
 
-    // Access tokens3 a few times
     for _ in 0..5 {
         let _ = tree.match_prefix_with_counts(&tokens3);
     }
 
-    // tokens2 has the lowest hit_count (only 1 from insert)
-
-    // Evict 1 page - should evict tokens2 (lowest hit_count)
     tree.evict_tenant(&Arc::from("tenant1"), 2 * PAGE_SIZE);
 
-    // tokens2 should be evicted (least frequently used)
     let result = tree.match_prefix_with_counts(&tokens2);
     assert_eq!(
         result.matched_token_count, 0,
         "tokens2 should be evicted (lowest hit count)"
     );
 
-    // tokens1 should remain (highest hit count)
     let result = tree.match_prefix_with_counts(&tokens1);
     assert_eq!(
         result.matched_token_count, PAGE_SIZE,
@@ -1402,7 +1269,6 @@ fn test_eviction_policy_lfu() {
 
 #[test]
 fn test_eviction_policy_enum_default() {
-    // Default should be LRU
     assert_eq!(EvictionPolicy::default(), EvictionPolicy::Lru);
 }
 
@@ -1420,17 +1286,14 @@ fn test_tree_with_policy_getter() {
 
 #[test]
 fn test_tree_with_config() {
-    // Test with_config constructor with valid page_size
     let tree = TokenTree::with_config(PAGE_SIZE, EvictionPolicy::Lfu);
     assert_eq!(tree.page_size(), PAGE_SIZE);
     assert_eq!(tree.eviction_policy(), EvictionPolicy::Lfu);
 
-    // Verify defaults: new() should use PAGE_SIZE=16 and LRU
     let tree_default = TokenTree::new();
     assert_eq!(tree_default.page_size(), 16);
     assert_eq!(tree_default.eviction_policy(), EvictionPolicy::Lru);
 
-    // with_policy should use default page_size
     let tree_policy = TokenTree::with_policy(EvictionPolicy::Fifo);
     assert_eq!(tree_policy.page_size(), PAGE_SIZE);
     assert_eq!(tree_policy.eviction_policy(), EvictionPolicy::Fifo);
@@ -1759,11 +1622,9 @@ fn clear_advances_epoch_after_wiping_root_so_concurrent_iter_sees_no_stale_root(
     );
 }
 
-/// Build the same sequence of operations two ways — `match_prefix_with_counts`
-/// + `insert_tokens` (the legacy pair) vs the fused `match_and_insert` — and
-/// assert the returned match results and the resulting per-tenant token
-/// counts match step for step. Timestamps are intentionally not compared
-/// (the fused path may consume a different number of monotonic ticks).
+/// Runs `ops` through `match_prefix_with_counts` + `insert_tokens` and through the fused
+/// `match_and_insert`, and asserts the match results and per-tenant token counts agree step
+/// by step. Timestamps are not compared: the fused path may use a different number of ticks.
 fn assert_fused_matches_pair(ops: &[(Vec<TokenId>, &str)]) {
     let pair = TokenTree::new();
     let fused = TokenTree::new();
@@ -1880,22 +1741,12 @@ fn test_match_and_insert_with_select_and_skip() {
     );
 }
 
-/// Concurrency stress test — settles whether the fused
-/// `match_and_insert` / `match_and_insert_with` path corrupts
-/// `tenant_token_count` or loses routes under concurrent node splits
-/// (the review concern).
-///
-/// Invariant under test (exact, concurrency-independent): a tenant's
-/// count equals the tokens it owns — `align_to_page(input_len)` counted
-/// once on first attach, never again on repeats — no matter how nodes are
-/// split mid-flight or how calls interleave (first-attach is atomic in
-/// `touch_tenant`, per-node `advance`s are frozen at match time, and the
-/// suffix splice re-walks from the fall-off node). Inflation from repeat
-/// traffic or concurrent splits fails the exact-equality assert below.
-/// There is no background eviction in a bare `TokenTree`.
-///
-/// Both variants run concurrently (inline + replay) on overlapping, nested,
-/// diverging prefixes chosen to force splits.
+/// The fused `match_and_insert` / `match_and_insert_with` keep a tenant's count exact and lose
+/// no route under concurrent splits: `align_to_page(input_len)` counted once on first attach,
+/// never again on repeats, however nodes split or calls interleave (first attach is atomic in
+/// `touch_tenant`, per-node `advance`s are frozen at match time, the suffix splice re-walks
+/// from the fall-off node). A bare `TokenTree` has no background eviction. Both variants run
+/// on overlapping, nested, diverging prefixes chosen to force splits.
 #[test]
 fn test_concurrent_match_and_insert_count_and_route_integrity() {
     const N_PREFIXES: usize = 8;
@@ -1931,11 +1782,11 @@ fn test_concurrent_match_and_insert_count_and_route_integrity() {
                 for i in 0..ITERS {
                     let j = (t + i) % N_PREFIXES;
                     if t % 2 == 0 {
-                        // replay variant (#1: count-drift concern)
+                        // replay variant
                         let tn = tenants[j].as_str();
                         tree.match_and_insert_with(&prefixes[j], |_| Some(tn));
                     } else {
-                        // inline variant (#2: touch-order concern)
+                        // inline variant
                         tree.match_and_insert(&prefixes[j], tenants[j].as_str());
                     }
                     local[j] += 1;
@@ -1953,10 +1804,7 @@ fn test_concurrent_match_and_insert_count_and_route_integrity() {
         }
     }
 
-    // DEFINITIVE: exact, concurrency-independent count. Repeat traffic
-    // must not inflate ownership: each tenant owns its full path exactly
-    // once regardless of iteration count or interleaving (first-attach is
-    // atomic in touch_tenant).
+    // Exact: each tenant owns its full path once, whatever the iteration count or interleaving.
     let counts = tree.get_tenant_token_counts();
     for j in 0..N_PREFIXES {
         assert!(total[j] > 0);
@@ -2515,35 +2363,30 @@ fn test_match_and_insert_with_lfu_hit_counts_match_two_pass() {
     assert_eq!(hit_counts(&path_nodes(&fused, &long)), vec![6, 5]);
 }
 
-/// A tenant removed from the path between the match and the insert replay
-/// (an eviction racing the request) is re-attached and credited by the
-/// replay, as it was when the insert re-walked the tree. The request routes
-/// to whichever tenant the match stamped, which is what makes the replay
-/// take its skip branch; routing to the other tenant would exercise the
-/// ordinary `touch_tenant` path whatever the guard does.
+/// A tenant removed from the path between the match and the insert replay (an eviction
+/// racing the request) is re-attached and credited by the replay. The request routes to the
+/// tenant the match stamped, which makes the replay take its skip branch; routing to the
+/// other tenant would take the ordinary `touch_tenant` path whatever the guard does.
 #[test]
 fn test_match_and_insert_with_reattaches_after_eviction_during_select() {
     let tokens = make_tokens(1, 3);
     let tree = TokenTree::new();
     tree.insert_tokens(&tokens, "w1");
-    tree.insert_tokens(&tokens, "w2"); // the node outlives either removal
-                                       // One node holds the whole sequence, so the match stamps exactly one
-                                       // tenant and reports it as `matched.tenant`.
+    tree.insert_tokens(&tokens, "w2");
+    // One node holds the whole sequence and outlives either removal; the match stamps one tenant.
     assert_eq!(path_nodes(&tree, &tokens).len(), 1);
 
     let mut evicted: Option<&'static str> = None;
     let result = tree.match_and_insert_with(&tokens, |matched| {
         assert_eq!(matched.matched_token_count, tokens.len());
-        // Which tenant the match stamped depends on the node's cached
-        // `last_tenant` and map order; take whichever it was.
+        // The stamped tenant depends on the cached `last_tenant` and map order.
         let stamped: &'static str = match matched.tenant.as_ref() {
             "w1" => "w1",
             "w2" => "w2",
             other => panic!("unexpected tenant {other}"),
         };
         evicted = Some(stamped);
-        // Between the match (which stamped this tenant on the path) and
-        // the replay: strip it from the whole tree, then route to it.
+        // Between the match and the replay: strip the stamped tenant, then route to it.
         tree.remove_tenant_all(&intern_tenant(stamped));
         Some(stamped)
     });
@@ -2764,10 +2607,9 @@ fn test_touch_any_tenant_reports_only_a_stamped_tenant() {
     assert!(node.tenant_last_access_time.is_empty());
 }
 
-/// A miss of the `last_tenant` cache writes it, so the next lookup of the
-/// node takes the fast path instead of walking the tenant map's shards again
-/// (dashmap's walk allocates once per shard it enters, and a node whose
-/// touches never land on a multiple of sixteen never cached before).
+/// A miss of the `last_tenant` cache writes it, so the next lookup takes the fast path and
+/// does not walk the tenant map's shards (that allocates once per shard; a node whose touches
+/// never land on a multiple of sixteen never cached before).
 #[test]
 fn test_any_tenant_lookups_write_the_cache_on_a_miss() {
     let node = Node::new(make_tokens(1, 1));
