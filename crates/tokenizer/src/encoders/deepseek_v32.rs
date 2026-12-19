@@ -293,10 +293,13 @@ fn tool_run_call_count(run_start: usize, messages: &[Value]) -> Result<usize, Ds
     let Some(prev) = run_start.checked_sub(1).and_then(|i| messages.get(i)) else {
         return Err(DsEncodingError::NoToolCalls);
     };
-    if text(prev, "role") != "assistant" {
+    let prev_role = text(prev, "role");
+    if prev_role != "assistant" {
         return Err(DsEncodingError::InvalidToolMessages {
             index: run_start,
-            context: prev.to_string(),
+            context: format!(
+                "tool result follows a {prev_role} message, not an assistant turn with tool_calls"
+            ),
         });
     }
     let count = prev
@@ -1890,5 +1893,32 @@ mod tests {
         let msgs = [tool_result(Some("a"), "ra")];
         let err = encode_messages(&msgs, ThinkingMode::Chat, &EncodeParams::default()).unwrap_err();
         assert!(matches!(err, DsEncodingError::NoToolCalls), "{err}");
+    }
+
+    #[test]
+    fn anchor_error_names_role_without_preceding_content() {
+        let huge_content = "q".repeat(1024 * 1024);
+        let msgs = [user(&huge_content), tool_result(Some("a"), "ra")];
+        let err = encode_messages(&msgs, ThinkingMode::Chat, &EncodeParams::default()).unwrap_err();
+        assert!(
+            matches!(err, DsEncodingError::InvalidToolMessages { index: 1, .. }),
+            "{err}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.len() < 256,
+            "anchor error echoed preceding message content: len={}",
+            msg.len()
+        );
+        assert!(
+            msg.contains(
+                "tool result follows a user message, not an assistant turn with tool_calls"
+            ),
+            "{msg}"
+        );
+        assert!(
+            !msg.contains("qqqq"),
+            "anchor error contained preceding message content"
+        );
     }
 }
