@@ -44,7 +44,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::Worker,
     load::state::{LoadCursor, LoadSnapshot},
-    runtime::{LoadObserverGuard, WorkerLoadObserver},
+    runtime::{LoadObserverGuard, WorkerLoadObserver, WorkerRuntime},
 };
 
 use super::{
@@ -306,7 +306,7 @@ impl LoadLimitRule {
         (worker, report): (&Arc<dyn Worker>, Option<&(LoadRow, u64)>),
         cells: &[SignalCell],
         (now_micros, max_age_micros): (u64, u64),
-        before_end: Option<&put_out::Restated>,
+        before_end: Option<&mut Option<BeforeEnd>>,
     ) -> Option<(f64, f64, f64)> {
         let mut used = 0.0;
         if self.loads {
@@ -373,7 +373,7 @@ impl LoadLimitRule {
             (used, self.bound, reported)
         };
         if let Some(before_end) = before_end {
-            before_end.state(reported, units);
+            *before_end = Some((reported, units));
         }
         Some((used, bound, sends))
     }
@@ -1560,6 +1560,54 @@ fn object(worker: &Arc<dyn Worker>) -> *const () {
     Arc::as_ptr(worker).cast()
 }
 
+fn runtime_state_of(worker: &dyn Worker) -> Option<Arc<WorkerRuntime>> {
+    #[cfg(test)]
+    tests::run_the_runtime_state_step();
+    worker.runtime_state()
+}
+
+fn url_of(worker: &dyn Worker) -> &str {
+    #[cfg(test)]
+    tests::run_the_url_step();
+    worker.url()
+}
+
+/// Staged `(reported, sends)` units committed to [`Stated::before_end`] at restate commit.
+type BeforeEnd = (f64, [i128; 3]);
+
+/// Balances `WorkerLoad::restating` across [`Held::restate`], restoring drained
+/// sends and prior `stated`/`near` on unwind before [`Since::commit_restate`].
+#[derive(Default)]
+struct RestatingGuard<'a> {
+    since: Option<&'a Since>,
+    taken: (i64, i64, i64),
+    prev_near: Option<(i64, i64, i64)>,
+    prev_stated: [Option<((f64, f64), f64)>; put_out::RULES],
+}
+
+impl Drop for RestatingGuard<'_> {
+    fn drop(&mut self) {
+        let Some(since) = self.since.take() else {
+            return;
+        };
+        since.load.on.more(self.taken);
+        since.load.sent.more(self.taken);
+        for (stated, prev) in since.load.stated.iter().zip(self.prev_stated) {
+            if let Some(((load, sends), cap)) = prev {
+                stated.load.store(load.to_bits(), SeqCst);
+                stated.sends.store(sends.to_bits(), SeqCst);
+                stated.cap.store(cap.to_bits(), SeqCst);
+            }
+        }
+        if let Some(near) = self.prev_near {
+            since.load.near.state(near);
+        }
+        since.load.restating.fetch_add(1, SeqCst);
+        let rejudge = since.load.rejudge.swap(false, SeqCst);
+        since.recheck_unwind(rejudge);
+    }
+}
+
 #[derive(Debug)]
 struct Held {
     worker: Arc<dyn Worker>,
@@ -1662,6 +1710,10 @@ impl Held {
             let was = load.over.load(SeqCst);
             let sized_pool = load_limits.sized_pool(pool);
             load.restating.fetch_add(1, SeqCst);
+            let mut restating = RestatingGuard {
+                since: Some(since),
+                ..Default::default()
+            };
             let prev_on = load.on.read();
             let prev_in_flight = if sized_pool && load.live_worker.is_some() {
                 member
@@ -1671,28 +1723,29 @@ impl Held {
             } else {
                 0
             };
-            load.on.less(load.sent.take());
+            restating.taken = load.sent.take();
+            load.on.less(restating.taken);
             #[cfg(test)]
             tests::look::run_the_look_step();
             // Read `sent.in_flight` live at judgment when required. It stays out of the part.
             let mut is = if ready { 0 } else { NOT_READY };
             let mut near = (i64::MAX, i64::MAX, i64::MAX);
-            let mut prev_parts = [None; put_out::RULES];
+            let mut next_parts = [None; put_out::RULES];
+            let mut next_before_end = [None; put_out::RULES];
             let rules = load_limits.readings(load);
-            for (at, ((rule, stated), part)) in rules.zip(&mut member.parts).enumerate() {
+            for (at, ((rule, stated), part)) in rules.zip(&mut next_parts).enumerate() {
                 if rule.pool != pool {
                     continue;
                 }
-                if at < prev_parts.len() {
-                    prev_parts[at] = part.map(|(u, c, _)| (u, c));
-                }
+                restating.prev_stated[at] = Some(stated.read());
+                let before_end = stated.before_end.as_ref().map(|_| &mut next_before_end[at]);
                 *part = rule.part(
                     id,
                     ranks,
                     (worker, report.as_ref()),
                     cells,
                     (now_micros, max_age_micros),
-                    stated.before_end.as_deref(),
+                    before_end,
                 );
                 let Some((used, cap, sends)) = *part else {
                     stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
@@ -1717,10 +1770,10 @@ impl Held {
                 stated.cap.store(cap.to_bits(), SeqCst);
             }
             // Publish only the minimum over all rules, before rechecking the tally.
+            restating.prev_near = Some(load.near.read());
             load.near.state(near);
             let mut freed_sized_room = false;
-            for (at, ((rule, _), part)) in load_limits.readings(load).zip(&member.parts).enumerate()
-            {
+            for (at, ((rule, _), part)) in load_limits.readings(load).zip(&next_parts).enumerate() {
                 let Some((used, cap, sends)) = *part else {
                     continue;
                 };
@@ -1740,11 +1793,11 @@ impl Held {
                 };
                 let added =
                     rule.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, in_flight as f64]);
-                if ready && sized_pool && rule.reads_sends() && at < prev_parts.len() {
+                if ready && sized_pool && rule.reads_sends() {
                     let new_total = used + added;
-                    let more_room = match prev_parts[at] {
+                    let more_room = match member.parts[at] {
                         None => true,
-                        Some((prev_used, prev_cap)) => {
+                        Some((prev_used, prev_cap, _)) => {
                             let prev_total = prev_used
                                 + rule.weighed_units([
                                     prev_on.0 as f64,
@@ -1773,14 +1826,19 @@ impl Held {
                     }
                 }
             }
-            if !ready {
+            for ((_, stated), before_end) in load_limits.readings(load).zip(next_before_end) {
+                if let (Some(dst), Some((reported, units))) = (&stated.before_end, before_end) {
+                    dst.state(reported, units);
+                }
+            }
+            if ready {
+                let len = member.parts.len().min(next_parts.len());
+                member.parts[..len].copy_from_slice(&next_parts[..len]);
+            } else {
                 member.parts.fill(None);
             }
-            let mut cleared = since.restated(was, is);
-            load.restating.fetch_add(1, SeqCst);
-            if load.rejudge.swap(false, SeqCst) {
-                cleared |= since.rejudged();
-            }
+            restating.since = None;
+            let cleared = since.commit_restate(was, is, true);
             if (cleared || (sized_pool && (wake_sized || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
             {
@@ -1806,24 +1864,54 @@ impl Held {
     }
 
     /// Keep pool memberships but discard the previous registration's report.
-    fn stand_as(&mut self, worker: &Arc<dyn Worker>, key: Key, wake: Option<&InFlightWake>) {
-        let old = std::mem::replace(self, Self::of(worker));
+    /// Returns `Some(runtime)` when resolved, or `None` when skipped.
+    fn stand_as(
+        &mut self,
+        worker: &Arc<dyn Worker>,
+        key: Key,
+        wake: Option<&InFlightWake>,
+        also_reads_in_flight: bool,
+    ) -> Option<Option<Arc<WorkerRuntime>>> {
+        let replacement = Self::of(worker);
+        let reads_if = also_reads_in_flight
+            || self
+                .of
+                .iter()
+                .any(|m| m.pool == 0 && m.load_limits.reads_in_flight());
+        let runtime = reads_if.then(|| runtime_state_of(&**worker));
+        let old = std::mem::replace(self, replacement);
         for member in old.of {
             member.since.gone();
-            self.join(&member.load_limits, member.pool, key, wake);
+            self.join(
+                &member.load_limits,
+                member.pool,
+                key,
+                wake,
+                runtime.as_ref(),
+            );
         }
+        runtime
     }
 
+    /// Join `(load_limits, pool)`; `resolved` skips `runtime_state` when `Some`.
     fn join(
         &mut self,
         load_limits: &Arc<LoadLimits>,
         pool: usize,
         (id, first): Key,
         wake: Option<&InFlightWake>,
+        resolved: Option<&Option<Arc<WorkerRuntime>>>,
     ) {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
         if !self.of.iter().any(stands) {
+            let reads_if = pool == 0 && load_limits.reads_in_flight();
+            let runtime = reads_if
+                .then(|| match resolved {
+                    Some(runtime) => runtime.clone(),
+                    None => runtime_state_of(&*self.worker),
+                })
+                .flatten();
             let load = Arc::new(WorkerLoad {
                 on: Tally::default(),
                 sent: Tally::default(),
@@ -1839,9 +1927,6 @@ impl Held {
                 rejudge: AtomicBool::new(false),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
-            load_limits.size_on(pool, (id, first), Some(&load));
-            let reads_if = pool == 0 && load_limits.reads_in_flight();
-            let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
             let unobservable = reads_if && runtime.is_none();
             let since = Arc::new(Since {
                 load_limits: Arc::clone(load_limits),
@@ -1859,6 +1944,7 @@ impl Held {
                 });
                 runtime.register_load_observer(obs)
             });
+            load_limits.size_on(pool, (id, first), Some(&since.load));
             if unobservable {
                 load_limits.unobservable_joined();
             }
@@ -1902,6 +1988,9 @@ impl Held {
             .iter()
             .filter(|member| member.since.stands_in(limits, rule.pool))
         {
+            if member.since.load.over.load(SeqCst) & (NOT_READY | uncounted_bit(at)) != 0 {
+                continue;
+            }
             if let Some(Some((used, cap, _))) = member.parts.get(at) {
                 if rule.unbound(*cap) {
                     held.2 += 1;
@@ -2009,18 +2098,22 @@ fn rebind_held(
     worker: &Arc<dyn Worker>,
     key: Key,
     wake: Option<&InFlightWake>,
+    also_reads_in_flight: bool,
     by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>,
     expiries: &mut BTreeSet<(u64, Key)>,
-) {
+) -> Option<Option<Arc<WorkerRuntime>>> {
     let old_valid = held.valid_through;
-    let new_url = worker.url();
-    if held.worker.url() != new_url {
-        unindex_url(by_url, held.worker.url(), key);
+    let old_worker = Arc::clone(&held.worker);
+    let old_url = url_of(&*old_worker);
+    let new_url = url_of(&**worker);
+    let runtime = held.stand_as(worker, key, wake, also_reads_in_flight);
+    if old_url != new_url {
+        unindex_url(by_url, old_url, key);
         index_url(by_url, new_url, key);
     }
-    held.stand_as(worker, key, wake);
     held.valid_through = 0;
     update_expiry(expiries, key, old_valid, 0);
+    runtime
 }
 
 enum Update<'a> {
@@ -2575,24 +2668,29 @@ impl Admitted {
         let members: Vec<_> = listed.filter(|((place, _), _)| of_the_cut(place)).collect();
         let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
         let wake = self.in_flight_wake.get();
+        let needs_runtime = pool == 0 && load_limits.reads_in_flight();
         for ((_, key), worker) in members {
-            let held = match held.entry(key) {
+            match held.entry(key) {
                 Entry::Occupied(entry) => {
                     let held = entry.into_mut();
-                    if !held.holds(worker) {
-                        // The last list asked wins, even an older registration. While unready it
-                        // does not count. After its list drops, a whole pass can restore the current
-                        // object. A sweep reads no report, so a later snapshot must supply it.
-                        rebind_held(held, worker, key, wake, by_url, expiries);
-                    }
-                    held
+                    // The last list asked wins, even an older registration. While unready it
+                    // does not count. After its list drops, a whole pass can restore the current
+                    // object. A sweep reads no report, so a later snapshot must supply it.
+                    let runtime = (!held.holds(worker))
+                        .then(|| {
+                            rebind_held(held, worker, key, wake, needs_runtime, by_url, expiries)
+                        })
+                        .flatten();
+                    held.join(load_limits, pool, key, wake, runtime.as_ref());
                 }
                 Entry::Vacant(entry) => {
-                    index_url(by_url, worker.url(), key);
-                    entry.insert(Held::of(worker))
+                    let url = url_of(&**worker);
+                    let mut next = Held::of(worker);
+                    next.join(load_limits, pool, key, wake, None);
+                    index_url(by_url, url, key);
+                    entry.insert(next);
                 }
-            };
-            held.join(load_limits, pool, key, wake);
+            }
         }
         // From the new generation on, placements whose lists include these IDs owe sends.
         self.list(keys.iter().map(|(_, (id, _))| *id));
@@ -2820,6 +2918,9 @@ impl Admitted {
                     at.is_some_and(|at| standing.contains(&(at, member.pool, *key)))
                 };
                 let leave = held.leaving(stands);
+                for member in leave {
+                    member.since.gone();
+                }
                 if !named.contains(&held.object()) {
                     // A surviving list may name another registration at this address.
                     let stands = alive.iter().find_map(|(list, keys)| {
@@ -2827,11 +2928,12 @@ impl Admitted {
                         list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
-                        rebind_held(
+                        let _ = rebind_held(
                             held,
                             stands,
                             *key,
                             self.in_flight_wake.get(),
+                            false,
                             by_url,
                             expiries,
                         );
@@ -2839,9 +2941,6 @@ impl Admitted {
                             *last_cursor = LoadCursor::default();
                         }
                     }
-                }
-                for member in leave {
-                    member.since.gone();
                 }
             }
             workers.retain(|_, held| held.in_a_pool());
