@@ -45,9 +45,11 @@ fn clearing_an_in_place_extended_chain_releases_the_root_child_table() {
     index
         .apply_stored(w, &blocks[..4], None, &mut map)
         .expect("initial 4-block store");
+    let before_append = index.stats().arena_bytes;
     index
         .apply_stored(w, &blocks[4..8], Some(blocks[3].seq_hash), &mut map)
         .expect("in-place 4-block append");
+    assert_eq!(index.stats().arena_bytes, before_append);
 
     assert!(!index.is_empty());
     assert_eq!(scores_of(&index, &contents), BTreeMap::from([(w, 8)]));
@@ -73,6 +75,7 @@ fn clearing_an_in_place_extended_chain_releases_the_root_child_table() {
         index
             .apply_stored(w, &next_blocks[..4], None, &mut map)
             .expect("cycle store");
+        let before_append = index.stats().arena_bytes;
         index
             .apply_stored(
                 w,
@@ -81,6 +84,7 @@ fn clearing_an_in_place_extended_chain_releases_the_root_child_table() {
                 &mut map,
             )
             .expect("cycle append");
+        assert_eq!(index.stats().arena_bytes, before_append);
         index.apply_cleared(w, &mut map);
 
         let stats = index.stats();
@@ -119,9 +123,11 @@ fn unlinking_one_child_keeps_a_non_empty_child_table_live_until_emptied() {
     index
         .apply_stored(w_a, &a_blocks[..6], None, &mut m_a)
         .expect("first child 4-block tail");
+    let before_append = index.stats().arena_bytes;
     index
         .apply_stored(w_a, &a_blocks[6..10], Some(a_blocks[5].seq_hash), &mut m_a)
         .expect("first child in-place append");
+    assert_eq!(index.stats().arena_bytes, before_append);
 
     let b_contents = extended_contents(&parent_contents[..2], 12, 2);
     let b_blocks = blocks_of(&b_contents);
@@ -282,6 +288,9 @@ fn cascading_unlink_stops_at_an_ancestor_with_a_live_sibling() {
         .apply_stored(w2, &sibling_blocks, None, &mut m2)
         .expect("sibling store");
 
+    // Drop w2's coverage of the grandparent prefix first so gp has no holders left when w1's
+    // cascade reaches it; only the live sibling child keeps gp alive.
+    index.apply_removed(w2, &seq_hashes(&sibling_blocks[..2]), &mut m2);
     index.apply_removed(w1, &seq_hashes(&gp_blocks), &mut m1);
     index.apply_removed(w1, &seq_hashes(&parent_blocks[2..]), &mut m1);
     index.apply_removed(w1, &seq_hashes(&child_blocks[4..]), &mut m1);
@@ -291,17 +300,12 @@ fn cascading_unlink_stops_at_an_ancestor_with_a_live_sibling() {
     assert_eq!(mid.runs_live, 2);
     assert_eq!(mid.blocks_live, 6);
     assert_eq!(mid.child_entries, 1);
+    assert_eq!(mid.partial_entries, 0);
     assert_eq!(mid.runs_died, 2);
-    assert_eq!(
-        scores_of(&index, &sibling_contents),
-        BTreeMap::from([(w2, 4)])
-    );
-    assert_eq!(
-        scores_of(&index, &child_contents),
-        BTreeMap::from([(w2, 2)])
-    );
+    assert!(scores_of(&index, &sibling_contents).is_empty());
+    assert!(scores_of(&index, &child_contents).is_empty());
+    assert_eq!(index.worker_block_count(w2), 2);
 
-    index.apply_removed(w2, &seq_hashes(&sibling_blocks[..2]), &mut m2);
     index.apply_removed(w2, &seq_hashes(&sibling_blocks[2..]), &mut m2);
 
     let after = index.stats();
@@ -355,9 +359,14 @@ fn unlinking_past_half_of_a_child_table_compacts_tombstones() {
     assert_eq!(full.child_entries, 12);
     assert_eq!(full.child_tombstones, 0);
 
-    for (_, blocks) in &children[..9] {
+    for (_, blocks) in &children[..8] {
         index.apply_removed(w1, &seq_hashes(&blocks[1..]), &mut m1);
     }
+    let half_16 = index.stats();
+    assert_eq!(half_16.child_entries, 4);
+    assert_eq!(half_16.child_tombstones, 8);
+
+    index.apply_removed(w1, &seq_hashes(&children[8].1[1..]), &mut m1);
 
     let compacted_16 = index.stats();
     assert_eq!(compacted_16.child_entries, 3);
@@ -396,9 +405,14 @@ fn unlinking_past_half_of_a_child_table_compacts_tombstones() {
     assert_eq!(index.stats().child_tombstones, 0);
 
     index.apply_removed(w2, &seq_hashes(&children[9].1[1..]), &mut m2);
-    for idx in [9, 10, 12, 13, 14] {
+    for idx in [9, 10, 12, 13] {
         index.apply_removed(w1, &seq_hashes(&children[idx].1[1..]), &mut m1);
     }
+    let half_8 = index.stats();
+    assert_eq!(half_8.child_entries, 2);
+    assert_eq!(half_8.child_tombstones, 4);
+
+    index.apply_removed(w1, &seq_hashes(&children[14].1[1..]), &mut m1);
 
     let compacted_8 = index.stats();
     assert_eq!(compacted_8.child_entries, 1);
