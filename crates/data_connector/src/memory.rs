@@ -323,16 +323,16 @@ impl ConversationItemInner {
     fn insert_or_get(
         &mut self,
         id: ConversationItemId,
-        item: Arc<ConversationItem>,
+        item: &Arc<ConversationItem>,
         bounds: &Bounds,
     ) -> Arc<ConversationItem> {
         if let Some(stored) = self.items.get(&id) {
             Arc::clone(stored)
         } else {
-            self.items.insert(id.clone(), Arc::clone(&item));
+            self.items.insert(id.clone(), Arc::clone(item));
             self.order.push(item.created_at, id);
             self.evict(bounds, item.created_at);
-            item
+            Arc::clone(item)
         }
     }
 
@@ -552,10 +552,14 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
             created_at,
             tenant: new_item.tenant,
         });
-        // Keep lookup, insertion and eviction under one lock. Copy the item afterward.
-        let stored = self.inner.write().insert_or_get(id, item, &self.bounds);
+        #[cfg(test)]
+        let built = Arc::downgrade(&item);
+        // Keep lookup, insertion and eviction under one lock. Copy or free the item afterward.
+        let stored = self.inner.write().insert_or_get(id, &item, &self.bounds);
         #[cfg(test)]
         LOCK_FREE_AT_COPY.with(|free| free.set(Some(self.inner.try_write().is_some())));
+        #[cfg(test)]
+        BUILT_ITEM_OUTLIVES_LOCK.with(|alive| alive.set(Some(built.strong_count() > 0)));
         Ok(Arc::unwrap_or_clone(stored))
     }
 
@@ -773,6 +777,8 @@ fn listed_ids_read() -> u64 {
 thread_local! {
     /// Was the write lock free when this thread last copied a record or item?
     static LOCK_FREE_AT_COPY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Did the item this thread's last create built still live after the write lock was released?
+    static BUILT_ITEM_OUTLIVES_LOCK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// See [`MemoryConfig::max_responses`] for the count exception for `queued` and
