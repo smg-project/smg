@@ -6445,17 +6445,17 @@ fn the_engine_places_a_prompt_by_a_ring_under_one_block_as_the_classic_ring_does
 }
 
 /// Prompts of token ids that reach past the blocks a request carries:
-/// of 4,112 to 9,000 tokens, and a twin of each that keeps its first
-/// 4,104 tokens and differs behind them.
+/// of 65,552 to 132,000 tokens, and a twin of each that keeps its first
+/// 65,544 tokens and differs behind them.
 fn deep_prompts() -> Vec<Prefixed> {
     let mut requests = Vec::new();
-    for (len, p) in [4_112u32, 4_200, 8_191, 8_192, 9_000]
+    for (len, p) in [65_552u32, 66_000, 131_071, 131_072, 132_000]
         .into_iter()
         .zip(0u32..)
     {
-        let tokens: Vec<u32> = (0..len).map(|i| p * 100_000 + i).collect();
+        let tokens: Vec<u32> = (0..len).map(|i| p * 200_000 + i).collect();
         let mut twin = tokens.clone();
-        for id in twin.iter_mut().skip(4_104) {
+        for id in twin.iter_mut().skip(65_544) {
             *id += 1;
         }
         let plain = HeaderMap::new;
@@ -6470,9 +6470,9 @@ fn deep_prompts() -> Vec<Prefixed> {
 /// engine its ring, which reads a prompt's head in tokens and no
 /// block, and its table of stages says so
 /// (`RouterConfig::stage_table`): the settings and the gateway's
-/// check hold the ring to no block size. A ring of 4,112 tokens, more
+/// check hold the ring to no block size. A ring of 65,552 tokens, more
 /// blocks of 16 than a request carries. A ring of 256 tokens over a
-/// boundary of 8 tokens, under one block, and over one of 8,192, past
+/// boundary of 8 tokens, under one block, and over one of 131,072, past
 /// those blocks. A main ring in a pair gateway whose sides run
 /// `cache_aware`: of 256 tokens beside blocks of 512, which it holds
 /// none of, and of 100, which it ends on no whole one of, and of 8
@@ -6511,11 +6511,11 @@ fn the_engine_places_by_a_ring_of_any_depth_as_the_classic_ring_does() {
         }
     };
     let rows = [
-        ("a ring of 4,112 tokens", alone(ring(4112, &[])), true),
+        ("a ring of 65,552 tokens", alone(ring(65_552, &[])), true),
         ("a boundary of 8 tokens", alone(ring(256, &[8])), true),
         (
-            "a boundary of 8,192 tokens",
-            alone(ring(256, &[8192])),
+            "a boundary of 131,072 tokens",
+            alone(ring(256, &[131_072])),
             true,
         ),
         ("256 tokens beside blocks of 512", beside(256, 512), true),
