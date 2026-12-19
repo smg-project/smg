@@ -17,7 +17,7 @@ The [README](../README.md) shows a whole cell, and how to write and run one.
 | `workers[].ranks` | The worker's data-parallel ranks, 2 and up. Not supported yet. |
 | `workers[].provider` | `openai`: the worker is registered as an external provider. Not supported yet. |
 | `workers[].joins` | `at-start` or `later`: `later` starts and registers the worker at a `join` step. Unwritten, `at-start`. |
-| `controller.replicas` | The names of the controller's replicas, the first one leading at the start. One replica runs: the leader, a process of its own. A second is not supported yet. See [the controller bed](deployment.md). |
+| `controller.replicas` | The names of the controller's replicas, the first one leading at the start. One replica runs: the leader, a process of its own. A second is not supported yet. No worker bears a replica's name: a step that names a process reaches the replica of that name. See [the controller bed](deployment.md). |
 | `controller.copies` | `false`: the standbys copy nothing of the leader. Unwritten, they do. Not supported yet. |
 | `controller.dial` | The replica the gateways dial. Unwritten, the last one. Not supported yet. |
 | `gateways` | The gateways' names, each a process of its own. Unwritten, one gateway named `gateway`. No gateway or controller replica is named `each`. |
@@ -109,7 +109,7 @@ The condition is one of `report_read`, a load report the gateway has read, `metr
 | `answered` | `{ of, count }`: how many requests of a load have their answer. Not supported yet. | |
 | `ended` | `{ of, count }`: how many requests of an open send have ended by themselves. Not supported yet. | |
 | `metric` | A series, written as an entry `metric` of `expect` is: `{ name: smg_policy_admission_held, labels: { admission: gate }, is: 8 }`. | Not asked |
-| `ready` | A gateway's name, or `each`: the gateway's `/readiness` answers 200. | Not asked |
+| `ready` | A gateway's name, or `each`: the gateway's `/readiness` answers 200. Under `each`, every gateway answers 200 in one round of reads. | Not asked |
 | `within_ms` | How long the script waits. | `10000` |
 
 A `report_read` of one worker names `running`, `waiting` or both, and is refused under `controller` or with more than one gateway.
@@ -145,11 +145,13 @@ On the controller replica, `kill: lead` ends its process abruptly, frozen or not
 Killing a gateway, or `{ process, at }` at a lease point, is not supported yet.
 
 **`pause`** freezes the controller replica's process, which keeps its state and its connections and answers nothing: `pause: lead`.
+The step ends once the process stands stopped.
 **`resume`** wakes it, and waits until it answers ready again: `resume: lead`.
 Freezing a worker or a gateway is not supported yet.
 
 A script ends with its controller running, since the rules read the controller's page then: a `restart` follows the last `kill`, and a `resume` or a `restart` the last `pause`.
 While the controller is killed or frozen, no `until` reads its page.
+Nor does a `join`, a `leave` or a `replace` run then: no gateway learns of a worker's change until the controller runs.
 
 **`spec`** replaces the gateway's watched `spec.yaml` with another file of the cell's folder, and waits for the gateway to take or refuse it: `spec: { file: spec-2.yaml }`.
 `file` is a plain file name in the cell's folder (not `cell.yaml`), read when the cell loads, up to 128 KiB.

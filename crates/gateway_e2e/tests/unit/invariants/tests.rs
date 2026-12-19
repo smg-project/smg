@@ -1590,6 +1590,112 @@ fn controller_local_fallback_checks_gateway_windows_and_missing_gw_counter_block
     );
 }
 
+/// A restarted controller counts from nothing, so its page says nothing of
+/// the process before it. The script's own order says which answers a gateway
+/// decided alone: those of the sends between a `kill` and the `restart`.
+#[test]
+fn a_restarted_controllers_page_does_not_put_earlier_admissions_on_a_gateway() {
+    let spec = json!({
+        "admissions": {
+            "ten": {
+                "share": 0.5,
+                "rate_limits": [
+                    { "shared": true, "requests_per_minute": 10, "mode": "enforce" },
+                ],
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "ten" }],
+    });
+    let cell = rate_cell(
+        "controller: { replicas: [lead] }\ngateways: [g1, g2]",
+        "  - send: { as: under, via: g1, count: 6 }\n  - kill: lead\n  \
+         - send: { as: alone, via: g2, count: 6 }\n  - restart: lead",
+        "  - answers: { of: under, status: 200 }\n  - answers: { of: alone, status: 200 }",
+    );
+    let fill = |text: &str, _: u32| text.to_string();
+    let window = Duration::from_secs(5);
+    let page = |passed: f64| rl_rows("ten", "0", passed);
+    // Six in 60 ms, each passed by a worker or refused.
+    let six = |from: u64, passed: u64| -> Vec<script::Answer> {
+        (0..6)
+            .map(|at| {
+                timed_answer(
+                    (at < passed).then_some("a"),
+                    from + at * 10,
+                    from + at * 10 + 10,
+                )
+            })
+            .collect()
+    };
+    let seen = |alone: u64| Seen {
+        answers: BTreeMap::from([
+            ("under".to_string(), six(0, 6)),
+            ("alone".to_string(), six(1000, alone)),
+        ]),
+        ..Seen::default()
+    };
+
+    // The controller passed six via `g1` of its whole budget of ten, and `g2` passed one alone.
+    let findings = rate_limit::check(
+        &cell,
+        &spec,
+        &seen(1),
+        &[("g1", &page(0.0)), ("g2", &page(1.0))],
+        window,
+        Some(("lead", &page(0.0))),
+        &fill,
+    );
+    assert!(findings.is_empty(), "{findings:?}");
+
+    // Six that `g2` passed alone are over its half of ten, whatever its counter reads.
+    let findings = rate_limit::check(
+        &cell,
+        &spec,
+        &seen(6),
+        &[("g1", &page(0.0)), ("g2", &page(5.0))],
+        window,
+        Some(("lead", &page(0.0))),
+        &fill,
+    );
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].starts_with("`g2`: rate limit:")
+            && findings[0].contains("routed 6 requests")
+            && findings[0].contains("window limit of 5"),
+        "{findings:?}"
+    );
+
+    // Each process of the controller has a budget of its own: ten before a restart and ten
+    // behind it are no excess, though no gateway passed one of them.
+    let twice = rate_cell(
+        "controller: { replicas: [lead] }",
+        "  - send: { as: first, count: 10 }\n  - restart: lead\n  - send: { as: second, count: 10 }",
+        "  - answers: { of: first, status: 200 }\n  - answers: { of: second, status: 200 }",
+    );
+    let ten = |from: u64| -> Vec<script::Answer> {
+        (0..10)
+            .map(|at| timed_answer(Some("a"), from + at * 10, from + at * 10 + 10))
+            .collect()
+    };
+    let seen = Seen {
+        answers: BTreeMap::from([
+            ("first".to_string(), ten(0)),
+            ("second".to_string(), ten(2000)),
+        ]),
+        ..Seen::default()
+    };
+    let findings = rate_limit::check(
+        &twice,
+        &spec,
+        &seen,
+        &[("gateway", &page(0.0))],
+        window,
+        Some(("lead", &page(10.0))),
+        &fill,
+    );
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
 #[test]
 fn per_tenant_passed_counter_is_bounded_even_when_shed_requests_have_no_worker() {
     let spec = json!({

@@ -385,7 +385,7 @@ async fn run_steps<'a>(
             Step::Kill(Kill::Process(worker)) => {
                 membership::kill(worker, bed, open).await.with_context(at)?;
             }
-            Step::Pause(_) => bed.pause_controller().with_context(at)?,
+            Step::Pause(_) => bed.pause_controller().await.with_context(at)?,
             Step::Resume(_) => membership::resume(bed, open).await.with_context(at)?,
             unbuilt => bail!("{}: `{}` is not supported yet", at(), unbuilt.word()),
         }

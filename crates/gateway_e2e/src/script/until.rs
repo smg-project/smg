@@ -175,8 +175,9 @@ async fn until_metric(
 }
 
 /// Waits until the gateway `of`, or each gateway under `each`, answers its
-/// readiness route with a success. An open request that has failed fails the
-/// step at once.
+/// readiness route with a success: under `each`, every one in the same round of
+/// reads, since a gateway that was ready can cease to be. An open request that
+/// has failed fails the step at once.
 async fn until_ready(
     of: &str,
     within_ms: u64,
@@ -188,21 +189,35 @@ async fn until_ready(
         metrics::EACH_GATEWAY => bed.gateway_names(),
         name => vec![name.to_string()],
     };
-    let mut last = "no gateway answered its readiness route".to_string();
+    // The gateway asked last, and the last answer that was not ready with its gateway.
+    let (mut asked, mut last) = (of, None);
     let reads = async {
-        for name in &gateways {
-            let readiness = format!("{}/readiness", bed.gateway(Some(name))?);
-            while let Err(error) = beside_open(open, http::get_text(client, &readiness)).await? {
-                last = format!("`{name}` was not ready: {error:#}");
-                bed.all_alive()?;
-                beside_open(open, sleep(POLL)).await?;
+        loop {
+            for name in &gateways {
+                asked = name;
+                let readiness = format!("{}/readiness", bed.gateway(Some(name))?);
+                match beside_open(open, http::get_text(client, &readiness)).await? {
+                    // A ready answer takes back what the same gateway answered before.
+                    Ok(_) => last = last.take().filter(|(unready, _)| *unready != name),
+                    Err(error) => {
+                        last = Some((name, format!("{error:#}")));
+                        break;
+                    }
+                }
             }
+            if last.is_none() {
+                return Ok::<(), anyhow::Error>(());
+            }
+            bed.all_alive()?;
+            beside_open(open, sleep(POLL)).await?;
         }
-        Ok::<(), anyhow::Error>(())
     };
     match timeout(Duration::from_millis(within_ms), reads).await {
         Ok(read) => read,
-        Err(_) => bail!("within {within_ms} ms {last}"),
+        Err(_) => match last {
+            Some((name, error)) => bail!("within {within_ms} ms `{name}` was not ready: {error}"),
+            None => bail!("within {within_ms} ms `{asked}` did not answer its readiness route"),
+        },
     }
 }
 

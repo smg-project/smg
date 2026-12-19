@@ -1,13 +1,15 @@
 //! The controller of a bed: its leading replica, which reads the bed's
 //! workers from a manifest file and decides for every gateway under it.
 
-use std::{io, path::Path, time::Instant};
+use std::{io, mem, path::Path, time::Instant};
 
 use anyhow::{ensure, Context, Result};
 use serde_json::json;
-use tokio::process::Command;
+use tokio::{process::Command, time::sleep};
 
-use super::{gateway::LOAD_READ_MS, topology::ControllerPlace, Bed, HOST, START_TIMEOUT};
+use super::{
+    gateway::LOAD_READ_MS, topology::ControllerPlace, Bed, HOST, REAP_POLL, START_TIMEOUT,
+};
 use crate::{cell::SPEC_FILE, files};
 
 /// The manifest of the bed's workers in the run folder, which the
@@ -81,9 +83,20 @@ impl Bed {
         self.spawn_controller(&place, deadline).await
     }
 
-    /// Freezes the controller: its process stands, and answers nothing.
-    pub fn pause_controller(&self) -> Result<()> {
-        self.signal_controller(libc::SIGSTOP)
+    /// Freezes the controller, and waits until its process stands stopped: one
+    /// that has not yet taken the signal still answers, and a wake discards it.
+    pub async fn pause_controller(&mut self) -> Result<()> {
+        let pid = self.signal_controller(libc::SIGSTOP)?;
+        let end = Instant::now() + START_TIMEOUT;
+        while !stopped(pid)? {
+            self.all_alive()?;
+            ensure!(
+                Instant::now() < end,
+                "the controller did not stop within {START_TIMEOUT:?}"
+            );
+            sleep(REAP_POLL).await;
+        }
+        Ok(())
     }
 
     /// Wakes the frozen controller, and waits until it answers ready again.
@@ -100,28 +113,44 @@ impl Bed {
     }
 
     #[expect(unsafe_code, reason = "no safe call freezes or wakes a child process")]
-    fn signal_controller(&self, signal: libc::c_int) -> Result<()> {
+    fn signal_controller(&self, signal: libc::c_int) -> Result<u32> {
         let name = self.controller_place()?.name;
         let running = self.programs.iter().find(|program| program.name == name);
         // A child that was reaped states no id: its number may be another process's by now.
         let pid = running
             .and_then(|program| program.child.id())
-            .and_then(|pid| libc::pid_t::try_from(pid).ok())
             .with_context(|| format!("the bed has no running program `{name}`"))?;
         // SAFETY: `kill` reads two numbers, and the pid is this bed's own unreaped child's.
-        let sent = unsafe { libc::kill(pid, signal) };
+        let sent = unsafe { libc::kill(libc::pid_t::try_from(pid)?, signal) };
         ensure!(
             sent == 0,
             "signaling `{name}`: {}",
             io::Error::last_os_error()
         );
-        Ok(())
+        Ok(pid)
     }
 
     pub(super) fn publish_controller_workers(&self, urls: &[String]) -> Result<()> {
         let workers: Vec<_> = urls.iter().map(|url| json!({ "url": url })).collect();
         let manifest = json!({ "version": 1, "workers": workers }).to_string();
         files::publish(&self.dir.join(WORKERS_FILE), manifest.as_bytes())
+    }
+}
+
+/// Whether the system states the child `pid` as stopped. It reaps no child.
+#[expect(unsafe_code, reason = "no safe call reads whether a child is stopped")]
+fn stopped(pid: u32) -> Result<bool> {
+    // SAFETY: `waitid` writes one `siginfo_t`, of which all zeroes is a value.
+    let (read, info) = unsafe {
+        let mut info: libc::siginfo_t = mem::zeroed();
+        let options = libc::WSTOPPED | libc::WNOHANG | libc::WNOWAIT;
+        (libc::waitid(libc::P_PID, pid, &raw mut info, options), info)
+    };
+    match (read, io::Error::last_os_error()) {
+        (0, _) => Ok(info.si_code == libc::CLD_STOPPED),
+        // A child that has ended can stop no more: the system then states no such child.
+        (_, ended) if ended.raw_os_error() == Some(libc::ECHILD) => Ok(false),
+        (_, error) => Err(error).context("reading the controller's state"),
     }
 }
 

@@ -87,3 +87,59 @@ fn only_the_controller_replica_is_frozen_and_woken() {
     let refused = format!("{:#}", parse(alone).unwrap_err());
     assert_eq!(refused, "step 1 of the script: no worker is named `lead`");
 }
+
+/// Under a controller a worker's change reaches a gateway through the
+/// controller alone: behind a `kill` or a `pause` the step would wait out its
+/// time on the gateways.
+#[test]
+fn a_worker_joins_leaves_or_is_replaced_only_while_the_controller_replica_runs() {
+    let cell = |script: &str| {
+        format!(
+            "shows: A cell.\ncontroller: {{ replicas: [lead] }}\n\
+             workers: [{{ name: a }}, {{ name: b, joins: later }}]\nscript: {script}\n\
+             expect: [{{ answers: {{ of: s, status: 200 }} }}]"
+        )
+    };
+    let refused = "step 2 of the script: the controller replica is not running: no gateway \
+                   learns of a worker's change until it runs";
+    for (stop, start) in [("kill", "restart"), ("pause", "resume")] {
+        for (change, later) in [
+            ("join: b", ""),
+            ("leave: a", ", { join: b }"),
+            ("replace: a", ", { join: b }"),
+        ] {
+            let script = format!(
+                "[{{ {stop}: lead }}, {{ {change} }}, {{ {start}: lead }}{later}, \
+                 {{ send: {{ as: s }} }}]"
+            );
+            let loaded = parse(&cell(&script)).map(|_| ());
+            let refusal = loaded.expect_err(&format!("the cell loaded: {script}"));
+            assert_eq!(format!("{refusal:#}"), refused, "{script}");
+        }
+    }
+    // Once the replica runs again, each of the three loads.
+    let behind = "[{ kill: lead }, { restart: lead }, { pause: lead }, { resume: lead }, \
+                  { join: b }, { replace: a }, { leave: a }, { send: { as: s } }]";
+    parse(&cell(behind)).unwrap();
+}
+
+/// A `kill` or a `restart` of a name reaches the controller replica of that
+/// name first: a worker of the same name could not be told apart from it.
+#[test]
+fn no_worker_bears_the_name_of_the_controller_replica() {
+    let named = |controller: &str| {
+        format!(
+            "shows: A cell.\n{controller}workers: [{{ name: lead }}]\n\
+             script: [{{ kill: lead }}, {{ restart: lead }}, {{ send: {{ as: s }} }}]\n\
+             expect: [{{ answers: {{ of: s, status: 200 }} }}]"
+        )
+    };
+    let loaded = parse(&named("controller: { replicas: [lead] }\n")).map(|_| ());
+    let refused = loaded.expect_err("the cell loaded with two processes named `lead`");
+    assert_eq!(
+        format!("{refused:#}"),
+        "a worker and the controller replica are both named `lead`"
+    );
+    // With no controller the name is the worker's own.
+    parse(&named("")).unwrap();
+}

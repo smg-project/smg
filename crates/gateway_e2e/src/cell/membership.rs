@@ -36,6 +36,11 @@ impl<'a> Tracker<'a> {
         let mut alive = BTreeSet::new();
         for worker in &cell.workers {
             let name = worker.name.as_str();
+            // A step that names a process reaches the replica of that name first.
+            ensure!(
+                cell.leader() != Some(name),
+                "a worker and the controller replica are both named `{name}`"
+            );
             if worker.starts_later() {
                 later.insert(name);
             } else {
@@ -216,6 +221,12 @@ impl<'a> Tracker<'a> {
                 _ => {}
             },
             Step::StateLoad(state) => self.require_running(&state.worker)?,
+            // Under a controller the gateways hear of a worker from the controller alone.
+            Step::Join(_) | Step::Leave(_) | Step::Replace(_) => ensure!(
+                self.replica == Replica::Running,
+                "the controller replica is not running: no gateway learns of a worker's change \
+                 until it runs"
+            ),
             _ => {}
         }
         Ok(())

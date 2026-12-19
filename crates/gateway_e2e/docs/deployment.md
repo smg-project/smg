@@ -40,6 +40,7 @@ So a script waits with `until` for `smg_policy_hosts` on the controller's page, 
 
 A cell that expects a gateway to place or to refuse by itself states each count: [the rules](invariants.md#decisions-under-a-controller) hold every count that the cell does not state.
 A gateway whose spec divides a budget by the count of gateways is not ready until its engine has put a first count in force: `until: { ready: each }` waits for that.
+Under a share written as a number a gateway is ready before any count comes, so a script that reads `smg_policy_hosts` there waits for it with `until` first.
 
 ## What is not supported yet
 

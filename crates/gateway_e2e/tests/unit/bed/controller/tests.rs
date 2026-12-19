@@ -4,7 +4,6 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
-    time::Duration,
 };
 
 use tempfile::TempDir;
@@ -32,24 +31,33 @@ fn pid(bed: &Bed) -> u32 {
     program.child.id().unwrap()
 }
 
-/// Waits until the system states the process `pid` as stopped, or as stopped
-/// no longer.
+/// Whether the system states the process `pid` as stopped.
 #[cfg(target_os = "linux")]
-async fn until_stopped(pid: u32, stopped: bool) {
-    let read = async {
-        loop {
-            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-            // The state is the first word behind the program's name in brackets.
-            let state = stat.rsplit(')').next().unwrap().trim_start().chars().next();
-            if (state == Some('T')) == stopped {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
+fn stands_stopped(pid: u32) -> bool {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    // The state is the first word behind the program's name in brackets.
+    stat.rsplit(')')
+        .next()
+        .unwrap()
+        .trim_start()
+        .starts_with('T')
+}
+
+/// Whether the system states that the child `pid` stood stopped and then went on.
+#[cfg(target_os = "linux")]
+#[expect(
+    unsafe_code,
+    reason = "no safe call reads whether a child went on from a stop"
+)]
+fn went_on(pid: u32) -> bool {
+    // SAFETY: `waitid` writes one `siginfo_t`, of which all zeroes is a value, and reaps nothing.
+    let (read, info) = unsafe {
+        let mut info: libc::siginfo_t = mem::zeroed();
+        let options = libc::WCONTINUED | libc::WNOHANG | libc::WNOWAIT;
+        (libc::waitid(libc::P_PID, pid, &raw mut info, options), info)
     };
-    tokio::time::timeout(Duration::from_secs(30), read)
-        .await
-        .unwrap();
+    assert_eq!(read, 0, "{}", io::Error::last_os_error());
+    info.si_code == libc::CLD_CONTINUED
 }
 
 #[tokio::test]
@@ -69,7 +77,7 @@ async fn a_killed_controller_is_gone_and_a_restart_starts_a_new_process_on_its_p
     assert!(bed.programs.is_empty());
     assert!(!root.path().join("lead.pid").exists());
     bed.all_alive().unwrap();
-    let frozen = bed.pause_controller().unwrap_err();
+    let frozen = bed.pause_controller().await.unwrap_err();
     assert_eq!(
         format!("{frozen:#}"),
         "the bed has no running program `lead`"
@@ -110,7 +118,7 @@ async fn a_woken_controller_is_waited_for_until_it_answers_ready() {
         })
     });
     let mut bed = started(&root, &readiness).await;
-    bed.pause_controller().unwrap();
+    bed.pause_controller().await.unwrap();
     bed.resume_controller().await.unwrap();
     assert_eq!(asked.load(Ordering::SeqCst), 4);
     bed.stop().await;
@@ -124,31 +132,71 @@ async fn a_frozen_controller_stands_stopped_until_it_is_woken_restarted_or_the_b
     let mut bed = started(&root, &readiness).await;
     let first = pid(&bed);
 
-    bed.pause_controller().unwrap();
-    until_stopped(first, true).await;
+    // The freeze ends once the process stands stopped, and no sooner.
+    bed.pause_controller().await.unwrap();
+    assert!(stands_stopped(first));
     // A frozen program has not ended: the script goes on.
     bed.all_alive().unwrap();
     bed.resume_controller().await.unwrap();
-    until_stopped(first, false).await;
+    assert!(!stands_stopped(first));
 
-    bed.pause_controller().unwrap();
-    until_stopped(first, true).await;
+    bed.pause_controller().await.unwrap();
+    assert!(stands_stopped(first));
     bed.restart_controller().await.unwrap();
     let second = pid(&bed);
     assert_ne!(second, first);
 
-    bed.pause_controller().unwrap();
-    until_stopped(second, true).await;
+    bed.pause_controller().await.unwrap();
+    assert!(stands_stopped(second));
     bed.kill_controller().await.unwrap();
     assert!(bed.programs.is_empty());
 
     bed.restart_controller().await.unwrap();
     let third = pid(&bed);
-    bed.pause_controller().unwrap();
-    until_stopped(third, true).await;
+    bed.pause_controller().await.unwrap();
+    assert!(stands_stopped(third));
     // The bed's end reaps a frozen controller too.
     bed.stop().await;
     assert!(!root.path().join("lead.pid").exists());
+}
+
+/// A wake discards a stop that the process has not yet taken: a freeze that
+/// ended on the signal alone could leave a controller that never stood.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_freeze_that_is_woken_at_once_had_stopped_the_controller() {
+    let root = tempfile::tempdir().unwrap();
+    let readiness = writing(|_| answer("200 OK"));
+    let mut bed = started(&root, &readiness).await;
+    let lead = pid(&bed);
+    bed.pause_controller().await.unwrap();
+    bed.resume_controller().await.unwrap();
+    assert!(
+        went_on(lead),
+        "the wake came before the process had stopped"
+    );
+    bed.stop().await;
+}
+
+/// A signal still reaches a process that has ended and is not yet reaped: the
+/// freeze fails on the end, where the signal alone would pass.
+#[expect(
+    unsafe_code,
+    reason = "no safe call ends the bed's child behind its back"
+)]
+#[tokio::test]
+async fn a_freeze_fails_where_the_controller_has_ended() {
+    let root = tempfile::tempdir().unwrap();
+    let readiness = writing(|_| answer("200 OK"));
+    let mut bed = started(&root, &readiness).await;
+    // SAFETY: `kill` reads two numbers, and the pid is the bed's own unreaped child's.
+    let sent = unsafe { libc::kill(pid(&bed).try_into().unwrap(), libc::SIGKILL) };
+    assert_eq!(sent, 0, "{}", io::Error::last_os_error());
+    let failed = format!("{:#}", bed.pause_controller().await.unwrap_err());
+    assert!(
+        failed.starts_with("lead ended: signal: 9 (SIGKILL)"),
+        "{failed}"
+    );
 }
 
 #[tokio::test]
@@ -163,7 +211,10 @@ async fn a_bed_with_no_controller_has_none_to_end_freeze_or_start() {
         format!("{:#}", bed.restart_controller().await.unwrap_err()),
         none
     );
-    assert_eq!(format!("{:#}", bed.pause_controller().unwrap_err()), none);
+    assert_eq!(
+        format!("{:#}", bed.pause_controller().await.unwrap_err()),
+        none
+    );
     assert_eq!(
         format!("{:#}", bed.resume_controller().await.unwrap_err()),
         none

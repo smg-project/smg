@@ -14,6 +14,12 @@ workers:
   - name: a
 
 script:
+  # The controller states its count of gateways ten seconds behind its take.
+  # Under the neighbouring spec's whole share a gateway is ready before that,
+  # so the script waits for the count itself.
+  - until:
+      metric: { of: each, name: smg_policy_hosts, is: 2 }
+      within_ms: 40000
   # A gateway is not ready until its engine has put the controller's count of
   # gateways in force: until then its share of the budget is nothing.
   - until:

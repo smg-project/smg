@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use super::{bound_admissions, counted, CHAT};
 use crate::{
-    cell::{request_id_headers, Cell, Loaded, SendStep, Step},
+    cell::{request_id_headers, Cell, Kill, Loaded, SendStep, Step},
     metrics::{self, Sample},
     receipts::{is_acceptable_inbound_id, REQUEST_ID_HEADER},
     script::{send::request_body, Seen, SpecEdit},
@@ -253,6 +253,8 @@ fn check_with_specs(
         let all_steps = 0..cell.script.len();
         let traffic = script_traffic(cell, all_steps.clone(), &tenant_cfg, fill);
         let (combined, by_gateway) = routed_intervals(cell, all_steps, seen, &tenant_cfg, fill);
+        let alone = killed_steps(cell)
+            .map(|steps| routed_intervals(cell, steps, seen, &tenant_cfg, fill).1);
         for limit in &policy_limits {
             check_policy_limit(
                 limit,
@@ -262,6 +264,7 @@ fn check_with_specs(
                 &traffic,
                 &combined,
                 &by_gateway,
+                alone.as_ref(),
                 &mut findings,
             );
         }
@@ -855,6 +858,7 @@ fn check_policy_limit(
     traffic: &ScriptTraffic,
     combined: &Routed,
     by_gateway: &BTreeMap<String, Routed>,
+    alone: Option<&BTreeMap<String, Routed>>,
     findings: &mut Vec<String>,
 ) {
     let many = gateways.len() > 1;
@@ -912,12 +916,15 @@ fn check_policy_limit(
                 gw_resolved.push((gw_name, gw_page, gw_share, prefix));
             }
             if limit.all_bindings {
-                if all_gw_zero {
+                if all_gw_zero && alone.is_none() {
                     check_policy_windows(limit, None, ctl_page, 1.0, combined, "", findings);
-                } else if reported_zero_admissions(ctl_page, limit) {
+                } else if alone.is_some() || reported_zero_admissions(ctl_page, limit) {
+                    // Where the script ended a controller process, the controller's page is its
+                    // last process's alone: a gateway decided the answers that came while none ran.
+                    let own = alone.unwrap_or(by_gateway);
                     for (gw_name, gw_page, gw_share, prefix) in gw_resolved {
                         if let Some(share) = gw_share {
-                            let routed = by_gateway.get(gw_name).unwrap_or(&empty);
+                            let routed = own.get(gw_name).unwrap_or(&empty);
                             check_policy_windows(
                                 limit, None, gw_page, share, routed, &prefix, findings,
                             );
@@ -957,6 +964,22 @@ fn check_policy_limit(
             }
         }
     }
+}
+
+/// The steps that ran while the controller replica stood killed, where the script ends a
+/// process of it at all: `None` where one process of the controller runs throughout.
+fn killed_steps(cell: &Cell) -> Option<Vec<usize>> {
+    let leader = cell.leader()?;
+    let (mut steps, mut killed, mut ended) = (Vec::new(), false, false);
+    for (index, step) in cell.script.iter().enumerate() {
+        match step {
+            Step::Kill(Kill::Process(name)) if name == leader => (killed, ended) = (true, true),
+            Step::Restart(name) if name == leader => (killed, ended) = (false, true),
+            _ if killed => steps.push(index),
+            _ => {}
+        }
+    }
+    ended.then_some(steps)
 }
 
 fn push_unique(findings: &mut Vec<String>, message: String) {
@@ -1257,7 +1280,7 @@ fn script_traffic(
 
 fn routed_intervals(
     cell: &Cell,
-    steps: Range<usize>,
+    steps: impl IntoIterator<Item = usize>,
     seen: &Seen,
     tenant_cfg: &TenantConfig<'_>,
     fill: &dyn Fn(&str, u32) -> String,
