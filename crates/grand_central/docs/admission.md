@@ -1684,7 +1684,10 @@ A number keeps its meaning.
   The spec then follows the count, and the gateway shows one more applied generation.
   A spec with no `auto`, and each later push of the spec in force, is no change.
 
-- **No gateway case measures the part beneath a controller yet.**
+- **One gateway case measures the part beneath a controller**: [`controller/two-gateways-alone-share-auto`](../../gateway_e2e/cells/controller/two-gateways-alone-share-auto), for a rate limit's budget.
+  Each of two gateways whose controller is killed passes five of its eight requests under a budget of ten a minute.
+  The case must fail under a `share` of 1, where each gateway has the whole budget.
+  It waits until each gateway answers ready, and holds neither a 503 ahead of the first count nor the 12 seconds to it.
   One case holds the readiness of a fresh gateway under a new leader: [What works where](what-works-where.md) has the row.
 
 ## The SMG gateway
