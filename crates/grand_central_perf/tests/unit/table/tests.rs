@@ -308,6 +308,44 @@ fn word_behind<'a>(cell: &'a Cell, switch: &str) -> Option<&'a str> {
     words.next()
 }
 
+const BENCH: &str = include_str!("../../../../grand_central/benches/in_process.rs");
+
+/// What the bench states of the cell a line names: its fields, up to `..Cell::PLAIN`.
+fn bench_fields(cell: &Cell) -> Option<&'static str> {
+    let named = format!("name: \"{}\",", word_behind(cell, "--cell")?);
+    let (_, rest) = BENCH.split_once(&named)?;
+    Some(rest.split_once("..Cell::PLAIN")?.0)
+}
+
+/// The switches of a line that runs a bench cell as the bench states it. Any other changes
+/// the cell's document, its workers or its request: a shadow, a limit, other models' bindings.
+const AS_STATED: [&str; 7] = [
+    "--cell",
+    "--workers",
+    "--callers",
+    "--decisions",
+    "--entry",
+    "--upkeep-thread",
+    "--prepared",
+];
+
+/// The presets of `shipped` that no pull-request cell of `table` runs as the preset's own
+/// document by a placing call.
+fn presets_with_no_cell<'p>(table: &Table, shipped: &[&'p str]) -> Vec<&'p str> {
+    let runs = |cell: &Cell, preset: &str| {
+        let mut switches = cell.args.split_whitespace().filter(|w| w.starts_with("--"));
+        let placed = matches!(word_behind(cell, "--entry"), Some("place" | "place_keyed"));
+        let own = format!("document: || preset(\"{preset}\"),");
+        cell.set == CellSet::PullRequest
+            && cell.program == "in_process"
+            && placed
+            && switches.all(|switch| AS_STATED.contains(&switch))
+            && bench_fields(cell).is_some_and(|fields| fields.contains(&own))
+    };
+    let has_none = |preset: &&str| !table.cells.iter().any(|cell| runs(cell, preset));
+    shipped.iter().copied().filter(has_none).collect()
+}
+
 /// A gate holds the cells that exist: a preset with no cell gets slower unseen.
 #[test]
 fn every_shipped_preset_runs_as_its_own_document_by_a_placing_call() {
@@ -319,23 +357,8 @@ fn every_shipped_preset_runs_as_its_own_document_by_a_placing_call() {
     let (list, _) = list.split_once("];").expect("the list's end");
     let shipped: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
     assert!(shipped.contains(&"cache_aware"), "{shipped:?}");
-    // The bench states a cell as its name, then its fields up to `..Cell::PLAIN`.
-    let bench = include_str!("../../../../grand_central/benches/in_process.rs");
     let table = Table::current().expect("the current table");
-    let runs = |cell: &Cell, preset: &str| {
-        let placed = matches!(word_behind(cell, "--entry"), Some("place" | "place_keyed"));
-        let named = word_behind(cell, "--cell").map(|name| format!("name: \"{name}\","));
-        let stated = named.and_then(|named| bench.split_once(&named));
-        let fields = stated.and_then(|(_, rest)| rest.split_once("..Cell::PLAIN"));
-        let own = format!("document: || preset(\"{preset}\"),");
-        placed
-            && cell.set == CellSet::PullRequest
-            && fields.is_some_and(|(fields, _)| fields.contains(&own))
-    };
-    let without: Vec<&str> = shipped
-        .into_iter()
-        .filter(|preset| !table.cells.iter().any(|cell| runs(cell, preset)))
-        .collect();
+    let without = presets_with_no_cell(&table, &shipped);
     assert!(
         without.is_empty(),
         "presets no pull-request cell runs: {without:?}"
@@ -343,35 +366,89 @@ fn every_shipped_preset_runs_as_its_own_document_by_a_placing_call() {
 }
 
 #[test]
+fn a_cell_that_changes_its_presets_run_or_takes_the_engines_own_entry_is_no_cell_of_the_preset() {
+    let current = Table::current().expect("the current table");
+    let only = |names: &[&str]| {
+        let own = |name: &&str| Cell {
+            control: None,
+            ..current.cell(name).expect("a cell of the table").clone()
+        };
+        Table {
+            cells: names.iter().map(own).collect(),
+            ..current.clone()
+        }
+    };
+    // Each names the bench cell of `power_of_two`: under a shadow, a limit, other models'
+    // bindings, or by the engine's own entry.
+    let changed = only(&["shadow-twin", "rate-limit", "bindings-16", "decide-at"]);
+    assert_eq!(
+        presets_with_no_cell(&changed, &["power_of_two"]),
+        ["power_of_two"]
+    );
+    assert!(presets_with_no_cell(&only(&["plain"]), &["power_of_two"]).is_empty());
+}
+
+/// Else the difference of the two runs keeps the preparing, and reads it as a decision's cost.
+#[test]
+fn a_cell_whose_callers_prepare_their_prompts_prepares_the_longer_runs_in_both_runs() {
+    let table = Table::current().expect("the current table");
+    let mut prepared = Vec::new();
+    for cell in &table.cells {
+        let prepares = bench_fields(cell).is_some_and(|fields| fields.contains("caller: Some("));
+        if !prepares {
+            assert_eq!(word_behind(cell, "--prepared"), None, "{}", cell.name);
+            continue;
+        }
+        // Its own lengths: a run's lengths would take the table's place, and not the line's.
+        let long = cell.counts.map(|[_, long]| long.to_string());
+        assert!(long.is_some(), "{}: its own lengths", cell.name);
+        assert_eq!(
+            word_behind(cell, "--prepared"),
+            long.as_deref(),
+            "{}",
+            cell.name
+        );
+        prepared.push(cell.name.as_str());
+    }
+    assert_eq!(prepared, ["cache-aware", "cache-aware-held"]);
+}
+
+#[test]
 fn the_default_presets_cells_cover_a_holder_in_a_tree_one_in_an_index_and_none() {
     let table = Table::current().expect("the current table");
     let cases = [
-        ("cache-aware", "cache_aware"),
-        ("cache-aware-held", "cache_aware_held"),
-        ("cache-aware-no-holder", "cache_aware_one_prompt_beside"),
+        ("cache-aware", "cache_aware", &["--prepared", "60000"][..]),
+        (
+            "cache-aware-held",
+            "cache_aware_held",
+            &["--prepared", "60000"],
+        ),
+        (
+            "cache-aware-no-holder",
+            "cache_aware_one_prompt_beside",
+            &[],
+        ),
     ];
-    for (name, bench_cell) in cases {
+    for (name, bench_cell, more) in cases {
         let cell = table.cell(name).expect("a cell of the default preset");
         assert_eq!(cell.set, CellSet::PullRequest, "{name}");
         assert_eq!(cell.program, "in_process", "{name}");
-        assert_eq!(
-            cell.line(64, 20_000),
-            [
-                "--cell",
-                bench_cell,
-                "--workers",
-                "64",
-                "--callers",
-                "1",
-                "--decisions",
-                "20000",
-                "--entry",
-                "place",
-                "--upkeep-thread",
-                "0",
-            ],
-            "{name}"
-        );
+        let mut line = vec![
+            "--cell",
+            bench_cell,
+            "--workers",
+            "64",
+            "--callers",
+            "1",
+            "--decisions",
+            "20000",
+            "--entry",
+            "place",
+            "--upkeep-thread",
+            "0",
+        ];
+        line.extend(more);
+        assert_eq!(cell.line(64, 20_000), line, "{name}");
     }
 }
 

@@ -338,17 +338,23 @@ part = "A returning key under the `manual` preset: a request that states one of 
 program = "in_process"
 args = "--cell manual --workers {workers} --callers 1 --decisions {count} --entry place_keyed --upkeep-thread 0"
 
+# A conversation's caller prepares its prompts ahead of its turns, by the run's length, and
+# `cache-aware-held` fills its index with them. Both runs of such a cell prepare the longer
+# run's (`--prepared`), so the difference of the two holds none of the preparing. The cell
+# states its lengths as its own: no run's lengths take their place and leave the line behind.
 [[cell]]
 name = "cache-aware"
 part = "A conversation's turn under the `cache_aware` preset over the host's lent token tree: a prompt of 1,024 tokens grows by 64 a turn to 2,048, so 16 turns in 17 find the worker their conversation was sent to, and each turn is written to the tree."
 program = "in_process"
-args = "--cell cache_aware --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+args = "--cell cache_aware --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --prepared 60000"
+counts = [20000, 60000]
 
 [[cell]]
 name = "cache-aware-held"
 part = "That turn over the host's cache-event index and no tree: before the first request the index holds each conversation on one worker, and the 32 tokens all conversations share on every worker."
 program = "in_process"
-args = "--cell cache_aware_held --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+args = "--cell cache_aware_held --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --prepared 60000"
+counts = [20000, 60000]
 
 [[cell]]
 name = "cache-aware-no-holder"

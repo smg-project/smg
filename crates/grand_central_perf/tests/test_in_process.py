@@ -470,6 +470,18 @@ class InProcess(unittest.TestCase):
             with self.subTest(switch=switch, value=value, line=line):
                 self.refuses(switch, value, *line.split())
 
+    def test_prepared_takes_a_conversation_cell_and_the_runs_decisions_at_the_least(self):
+        for name in ("power_of_two", "pair_round_robin", "encode_round_robin"):
+            with self.subTest(cell=name):
+                self.refuses("--prepared", "60", "--cell", name)
+        self.refuses("--prepared", "1", "--cell", "cache_aware")
+        for name in ("cache_aware", "cache_aware_held", "pair_cache_aware_conversations"):
+            with self.subTest(cell=name):
+                run = self.bench("--prepared", "60", "--cell", name)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn("prepared=60", run.stdout.split())
+                self.assertIn("decisions=2", run.stdout.split())
+
 
 if __name__ == "__main__":
     unittest.main()

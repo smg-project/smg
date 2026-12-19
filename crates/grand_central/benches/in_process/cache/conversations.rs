@@ -1,7 +1,7 @@
 //! Conversation cells share a prompt head across callers. Set `--decisions` explicitly.
-//! Each caller prepares prompts before timing at about half a kilobyte per decision. Since
-//! setup grows with the run, count instructions by function in both profiles, including the
-//! engine entry, guard calls and their callees.
+//! Each caller prepares prompts before timing at about half a kilobyte per decision, so setup
+//! grows with the run. Count instructions by function in both profiles (the engine entry, guard
+//! calls and their callees), or state one `--prepared` in both runs: their setups then cancel.
 //!
 //! The runner supplies block hashes and token IDs. `place` takes IDs and a prompt entry,
 //! and `place_ruled` adds the route rule. The host can lend its sent-prompt tree like the
@@ -36,6 +36,29 @@ const TURNS: u64 = ((FULL - BEGINS) / GROWS + 1) as u64;
 
 static CARRIED: AtomicU64 = AtomicU64::new(0);
 static RETURNED: AtomicU64 = AtomicU64::new(0);
+
+/// `--prepared`: the decisions prompts are prepared for; zero prepares for the run's own.
+static PREPARED: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn prepare(decisions: u64) {
+    PREPARED.store(decisions, Ordering::Relaxed);
+}
+
+pub(super) fn prepares() -> bool {
+    PREPARED.load(Ordering::Relaxed) != 0
+}
+
+/// The turns a caller's prompts cover: its untimed ones, then the run's or the prepared.
+pub(super) fn prepared_for(decisions: u64) -> u64 {
+    CALLER_WARM + decisions.max(PREPARED.load(Ordering::Relaxed))
+}
+
+pub(super) fn word() -> String {
+    match PREPARED.load(Ordering::Relaxed) {
+        0 => String::new(),
+        decisions => format!(" prepared={decisions}"),
+    }
+}
 
 /// Tokens cover the conversation so far. Hashes cover its full prompt.
 pub(super) struct Turn<'a> {
@@ -98,7 +121,12 @@ pub(super) fn fits(run: &Run) {
         matches!(run.entry.as_str(), "decide_at" | "place" | ruled::ENTRY),
         "the cell's callers ask the engine's entry or the one call"
     );
-    let ids = run.callers as u64 * ids_of(CALLER_WARM + run.decisions);
+    let prepared = PREPARED.load(Ordering::Relaxed);
+    assert!(
+        prepared == 0 || prepared >= run.decisions,
+        "--prepared: the run's decisions at the least"
+    );
+    let ids = run.callers as u64 * ids_of(prepared_for(run.decisions));
     assert!(
         HEAD as u64 + ids <= u64::from(u32::MAX),
         "the callers' prompts outgrow the token ids: fewer callers or decisions"
@@ -146,7 +174,7 @@ pub(super) fn held(run: &Run, engine: &InProcess) {
     }
     let mut place = 0;
     for caller in 0..run.callers as u64 {
-        let said = Said::by(engine, caller, CALLER_WARM + run.decisions);
+        let said = Said::by(engine, caller, prepared_for(run.decisions));
         for full in said.tokens.chunks(FULL) {
             indexed::hold(place, full);
             place += 1;
@@ -178,7 +206,7 @@ fn turns<const SIZED: bool>(
     decisions: u64,
     caller: u64,
 ) -> (u64, u64, u64) {
-    let said = Said::by(host.engine, caller, CALLER_WARM + decisions);
+    let said = Said::by(host.engine, caller, prepared_for(decisions));
     let by_call = place::asks();
     let (mut carried, mut returned, mut last) = (0u64, 0u64, None);
     let turn = |turn: u64| {
@@ -209,5 +237,8 @@ pub(super) fn words() -> String {
         RETURNED.load(Ordering::Relaxed),
     );
     let rate = returned as f64 / carried.max(1) as f64;
-    format!(" turns={carried} returned={returned} return_rate={rate:.4}")
+    format!(
+        " turns={carried} returned={returned} return_rate={rate:.4}{}",
+        word()
+    )
 }
