@@ -514,15 +514,12 @@ impl ProviderProfile {
         }
     }
 
-    /// Shape a chat request for an upstream server that renders the prompt
-    /// itself, the way the HTTP routers forward it: a field the vendor's API
-    /// reads through an alias goes out as the level it reads. DeepSeek's effort
-    /// names `minimal`, `medium`, `xhigh` and `ultra` are such fields (sent as
-    /// `low`, `high`, `high` and `max`, the levels every upstream knows; the
-    /// table lives with the profile), held to that reading here whatever path
-    /// the body took; every other profile forwards the request
-    /// [`Self::normalize_chat`] produced as it is.
+    /// Prepare a chat request for an HTTP upstream that renders its own prompt.
+    /// If both thinking budget fields are present, the top-level value wins.
+    /// DeepSeek also maps `minimal`, `medium`, `xhigh` and `ultra` to the upstream
+    /// levels `low`, `high`, `high` and `max`, respectively.
     pub fn normalize_chat_for_upstream(self, req: &mut ChatCompletionRequest) {
+        req.normalize_upstream_thinking_budget();
         match self {
             ProviderProfile::DeepSeek => deepseek::alias_effort_for_upstream(req),
             ProviderProfile::Kimi
