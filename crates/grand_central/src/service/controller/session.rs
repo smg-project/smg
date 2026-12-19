@@ -560,6 +560,11 @@ async fn session(
         hand.back();
         return Some(refused_hello(shared, answers, why).await);
     }
+    let leases = pages.as_ref().map_or(0, Pages::leases);
+    let pins = pages.as_ref().map_or(0, Pages::pins);
+    shared
+        .restores
+        .welcomed([leases, pins], [leases_restored, pins_restored]);
     info!(
         gateway = %principal.subject,
         version = %release(&hello.version),
@@ -568,9 +573,9 @@ async fn session(
         gateway_generation = hello.generation,
         vetoes = hello.vetoes.len(),
         vetoes_restored,
-        leases = pages.as_ref().map_or(0, Pages::leases),
+        leases,
         leases_restored,
-        pins = pages.as_ref().map_or(0, Pages::pins),
+        pins,
         pins_restored,
         "a gateway is welcomed"
     );
