@@ -14,7 +14,7 @@ use crate::{
         ModeSettings, PolicySettings, RoutingSettings,
     },
     engine::{
-        framework::{self, PairTable},
+        framework::{self, PairTable, Profile, StagePlan},
         view::{Health, MediaCounts, Role, WorkerId},
         LiftedVeto, Pick, PlacedBy,
     },
@@ -50,6 +50,7 @@ fn refold(engine: &mut Engine) {
 
     let fold = |profile: &Arc<Profile>| RowTests::of(&profile.filters);
     engine.row_tests = engine.profiles.iter().map(fold).collect();
+    engine.plans = engine.profiles.iter().map(|p| StagePlan::of(p)).collect();
 }
 
 fn document() -> PolicySpec {

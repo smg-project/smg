@@ -24,6 +24,7 @@ use crate::{
     routers::{
         common::{
             attempt_ledger::mark_upstream_answer,
+            overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE,
             placement::{preempted, PREEMPTED_CODE},
         },
         error::{service_unavailable, too_many_requests, HOLD_FULL_CODE, POLICY_RATE_LIMIT_CODE},
@@ -156,6 +157,20 @@ async fn a_policy_refusal_with_a_server_error_status_is_logged_as_a_refusal() {
         mark_upstream_answer(&mut response);
         response
     };
+    let reported_shed = || async {
+        let mut response =
+            service_unavailable(WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE, "overloaded");
+        response.extensions_mut().insert(ReportedRefusal);
+        response
+    };
+    let unreported_shed =
+        || async { service_unavailable(WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE, "overloaded") };
+    let worker_shed = || async {
+        let mut response =
+            service_unavailable(WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE, "overloaded");
+        mark_upstream_answer(&mut response);
+        response
+    };
     let app = Router::new()
         .route(
             "/hold_full",
@@ -167,6 +182,9 @@ async fn a_policy_refusal_with_a_server_error_status_is_logged_as_a_refusal() {
             get(|| async { SchedulerError::Preempted }),
         )
         .route("/worker_hold_full", get(worker_hold_full))
+        .route("/reported_shed", get(reported_shed))
+        .route("/unreported_shed", get(unreported_shed))
+        .route("/worker_shed", get(worker_shed))
         .route(
             "/relayed_preempted",
             get(|| async {
@@ -206,6 +224,14 @@ async fn a_policy_refusal_with_a_server_error_status_is_logged_as_a_refusal() {
         ("/no_workers", failed, true, None),
         ("/rate_limited", client_error, false, None),
         ("/reported", reported, true, None),
+        ("/reported_shed", reported, false, None),
+        (
+            "/unreported_shed",
+            refused,
+            false,
+            Some(WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE),
+        ),
+        ("/worker_shed", failed, true, None),
     ] {
         let lines = ResponseLines::default();
         let fields = Fields::default();

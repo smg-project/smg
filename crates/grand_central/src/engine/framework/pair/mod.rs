@@ -347,10 +347,9 @@ impl Engine {
         let canary = entry.canary.as_ref().filter(|canary| canary.takes(facts));
         let sides = canary.map_or_else(|| live_sides(binding), |canary| canary.sides());
         let ([prefill_index, decode_index], canary) = (sides, canary.is_some());
-        let (Some(prefill_profile), Some(decode_profile)) = (
-            self.profiles.get(usize::from(prefill_index)),
-            self.profiles.get(usize::from(decode_index)),
-        ) else {
+        let (Some(prefill_profile), Some(decode_profile)) =
+            (self.planned(prefill_index), self.planned(decode_index))
+        else {
             *room = shed(ShedReason::PolicyDeclined, BINDING, bare);
             return;
         };
@@ -394,9 +393,7 @@ impl Engine {
             .filter(|d| {
                 d.pair_class != 0
                     && decode_profile
-                        .filters
-                        .iter()
-                        .filter(|f| !f.soft())
+                        .hard_filters()
                         .all(|f| f.keep(&decode_facts, d, decode_cx))
             })
             .map(|d| d.pair_class);
@@ -435,7 +432,7 @@ impl Engine {
                     overload_lifted: true,
                     ..*decode_cx
                 };
-                let hard = || decode_profile.filters.iter().filter(|f| !f.soft());
+                let hard = || decode_profile.hard_filters();
                 // Here too a decode outside its side's places partners
                 // nobody: the rule's pass above opened with those places.
                 // So does a decode of class 0.
@@ -498,10 +495,10 @@ impl Engine {
             self.placed_prefill::<false>(
                 (firsts, binding.shadow.is_some()),
                 binding,
-                (prefill_index, prefill_profile),
+                (prefill_index, &prefill_profile),
                 &prefill_facts,
                 pool,
-                prefills,
+                (prefills, pools.prefill_places),
                 run_cx,
                 Some(&mut prefill_full),
                 scratch,
@@ -570,10 +567,10 @@ impl Engine {
                     prefill = self.placed_prefill::<false>(
                         (false, binding.shadow.is_some()),
                         binding,
-                        (prefill_index, prefill_profile),
+                        (prefill_index, &prefill_profile),
                         &prefill_facts,
                         pool,
-                        prefills,
+                        (prefills, pools.prefill_places),
                         run_cx,
                         Some(&mut prefill_full),
                         scratch,
@@ -831,10 +828,11 @@ impl Engine {
                 *room = self.placed_side::<true, false>(
                     binding,
                     decode_index,
-                    decode_profile,
+                    &decode_profile,
                     &decode_facts,
                     pool,
                     partners,
+                    pools.decode_places,
                     decode_cx,
                     binding.decode_shadow.is_some(),
                     Some(&mut decode_full),
@@ -1459,7 +1457,7 @@ impl Engine {
             FollowsBy::Request => canary.filter(|canary| canary.takes_again(facts, None)),
         };
         let index = canary.map_or_else(|| live_sides(binding), |canary| canary.sides())[1];
-        let Some(profile) = self.profiles.get(usize::from(index)) else {
+        let Some(profile) = self.planned(index) else {
             return shed(ShedReason::PolicyDeclined, BINDING, bare);
         };
         // The held prefill is looked for before any constraint is read: a
@@ -1499,7 +1497,7 @@ impl Engine {
         let class = prefill.pair_class;
         let first = pools.first.of(class);
         let firsts = !first.is_empty() && {
-            let hard = || profile.filters.iter().filter(|f| !f.soft());
+            let hard = || profile.hard_filters();
             let open = |among: &[u32], facts: &RequestFacts<'_>, cx: &Constraints<'_>| {
                 let kept = |d: &Candidate| hard().all(|f| f.keep(facts, d, cx));
                 places::rows(decodes, decode_cx).any(|d| classed(among, d.pair_class) && kept(d))
@@ -1536,10 +1534,11 @@ impl Engine {
             self.placed_side::<true, false>(
                 binding,
                 index,
-                profile,
+                &profile,
                 &decode_facts,
                 pool,
                 partners,
+                pools.decode_places,
                 decode_cx,
                 binding.decode_shadow.is_some(),
                 None,

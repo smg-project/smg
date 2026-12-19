@@ -23,7 +23,7 @@
 //! call. Each row is timed twice, the second time in turned order, and its
 //! line gives the mean of the two and their spread: a difference inside the
 //! spread is no difference. Each line also gives the host's parallelism,
-//! which sizes the maps a call builds.
+//! which sizes the shards of the orchestrator's maps a call reads.
 
 use rmcp::{
     model::{

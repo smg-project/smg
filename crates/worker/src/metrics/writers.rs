@@ -586,8 +586,9 @@ pub fn describe_series() {
     describe_gauge!(
         "smg_kv_events_unavailable",
         "1 while a worker's backend serves no KV events (SubscribeKvEvents answered \
-         UNIMPLEMENTED: the engine's publisher is off), 0 once the worker leaves, by \
-         worker. Cache-aware routing is blind to such a worker's cache"
+         UNIMPLEMENTED or FAILED_PRECONDITION: the engine's publisher is off or its \
+         relay failed to connect), 0 once events connect again or the worker leaves, \
+         by worker. Cache-aware routing is blind to such a worker's cache"
     );
     describe_counter!(
         "smg_kv_event_batches_total",
@@ -1155,10 +1156,10 @@ impl Metrics {
         .increment(1);
     }
 
-    /// Whether a worker's backend serves no KV events: its subscription ended
-    /// on `UNIMPLEMENTED`, and until the worker leaves cache-aware routing is
-    /// blind to its cache. A gauge per worker, so a dashboard or an alert sees
-    /// a blind cache-aware router where the log had one WARN line.
+    /// Whether a worker's backend serves no KV events (`UNIMPLEMENTED` or a
+    /// latched `FAILED_PRECONDITION` relay failure) until events connect again
+    /// or the worker leaves. A gauge per worker, so a dashboard or an alert
+    /// sees a blind cache-aware router where the log had one WARN line.
     pub fn set_kv_events_unavailable(worker_url: &str, unavailable: bool) {
         gauge!("smg_kv_events_unavailable", "worker" => intern_string(worker_url))
             .set(if unavailable { 1.0 } else { 0.0 });
@@ -1611,8 +1612,9 @@ impl Metrics {
     // ========================================================================
 
     /// Re-export a worker's `GetLoads` snapshot as `smg_engine_*` gauges:
-    /// every current rank the report carries, as a poll's does. A pushed record
-    /// names one rank and goes through [`Self::record_engine_rank_load`].
+    /// every current rank (`!verdict_excluded`) the report carries. The gauge
+    /// mirror (`EngineGauges` in `load/gauges.rs`) calls this with each scored
+    /// snapshot, pushed or polled.
     ///
     /// Core gauges are per DP rank (`dp_rank` bounded by dp_size) and carry
     /// `role`, the role their worker is registered in
@@ -1656,18 +1658,21 @@ impl Metrics {
         }
     }
 
-    /// Re-export one rank's figures as its `smg_engine_*` gauges: through
-    /// the handles `worker` keeps for the model and rank (built on the
-    /// rank's first sight, dropped when the worker set changes), or
-    /// through keys built per call when handles are not kept. A record
-    /// pushed at the engine's batch rate is then a few atomic stores, with
-    /// nothing built or allocated, and touches no other rank's series.
+    /// Re-export one current (`!verdict_excluded`) rank's figures as its
+    /// `smg_engine_*` gauges: through the handles `worker` keeps for the model
+    /// and rank (built on the rank's first sight, dropped when the worker set
+    /// changes), or through keys built per call when handles are not kept.
+    /// With kept handles each update is a few atomic stores, with nothing
+    /// built or allocated, and touches no other rank's series.
     pub fn record_engine_rank_load(
         worker: &dyn Worker,
         model_id: &str,
         role: &'static str,
         load: &crate::worker::SchedulerLoadSnapshot,
     ) {
+        if load.verdict_excluded {
+            return;
+        }
         let pd = load
             .disagg_mode
             .as_deref()

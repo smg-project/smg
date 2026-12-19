@@ -755,9 +755,10 @@ impl Router {
     }
 
     /// The line and marker of a refusal this router answers on its own (a
-    /// `no_available_workers` 503, a `model_not_found` 404, the
-    /// `no_policy_plan_for_model` 501 of a request no plan binds): one WARN per
-    /// refusal, rate-limited, with the regular pool's state, through
+    /// `no_available_workers` 503, a `worker_overload_protection_shed` 503, a
+    /// `model_not_found` 404, the `no_policy_plan_for_model` 501 of a request
+    /// no plan binds): one WARN per refusal, rate-limited, with the regular
+    /// pool's state (or O(1) counts for sheds), through
     /// [`placement::report_refusal`]; the access log then keeps quiet about
     /// it. Every other response passes through unchanged.
     fn report_refusal(
@@ -772,6 +773,7 @@ impl Router {
                 function,
                 mode: "Regular",
                 pools: &[("regular", RoutingPool::HttpRegular)],
+                canonical: false,
             },
             // The line is written inside the request's span, which carries
             // the id.
@@ -1171,7 +1173,7 @@ impl Router {
             attempt.model_id,
             self.worker_registry.overload_shed_enabled(),
         ) {
-            return shed;
+            return self.report_refusal(site, route_id, shed);
         }
 
         let mut decision_adapter =
@@ -1383,7 +1385,9 @@ impl Router {
             SelectionRefusal::Ready(response) | SelectionRefusal::OfModel(response) => {
                 self.report_refusal(function, model, response)
             }
-            SelectionRefusal::AllOverloaded => overload::selection_shed(model),
+            SelectionRefusal::AllOverloaded => {
+                self.report_refusal(function, model, overload::selection_shed(model))
+            }
         }
     }
 
@@ -1954,6 +1958,11 @@ impl Router {
             attempt.model_id,
             self.worker_registry.overload_shed_enabled(),
         ) {
+            let resp = self.report_refusal(
+                "Router::route_multipart_transcription",
+                attempt.model_id,
+                resp,
+            );
             outcome.pre_send_error(&resp);
             return resp;
         }
@@ -3961,6 +3970,7 @@ impl Router {
         // sends, before its body is read.
         let shedding = self.worker_registry.overload_shed_enabled();
         if let Some(shed) = overload::shed_if_worker_overloaded(worker.as_ref(), served, shedding) {
+            let shed = self.report_refusal(STREAMED_SITE, served, shed);
             return Ok(self.refused_unread(route, stream_reason, shed));
         }
         Metrics::record_request_body_path(BODY_PATH_STREAMED, stream_reason);

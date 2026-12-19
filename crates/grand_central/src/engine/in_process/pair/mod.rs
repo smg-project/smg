@@ -778,7 +778,12 @@ impl<'a> PairLists<'a> {
             let mut read = None;
             let apart;
             let came = facts.seed;
-            let mut facts = facts;
+            let view = decode_live.decode_kv(spec.engine(), decode_workers.len());
+            let measured = view.as_ref().map(|kv| RequestFacts {
+                decode_kv: Some(kv),
+                ..*facts
+            });
+            let mut facts = measured.as_ref().unwrap_or(facts);
             if spec.engine().pairs_drawn()
                 && held.is_none()
                 && PoolRecords::pair_drawn_now(
@@ -1031,6 +1036,12 @@ impl<'a> PairLists<'a> {
                 decodes,
                 prefill_signal_cells,
                 decode_signal_cells,
+                prefill_places: if held.is_none() {
+                    prefill_records.places_by_id()
+                } else {
+                    None
+                },
+                decode_places: decode_records.places_by_id(),
                 ..PairPools::default()
             };
             let over_columns = |scratch: &mut Scratch,
