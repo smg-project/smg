@@ -454,9 +454,11 @@ fn shared_prefix_count(a: &str, b: &str) -> usize {
 }
 
 /// Common prefix of `a` and `b` as (chars, bytes), so the caller can slice
-/// past it without a second walk over the matched text. Inlined into its
-/// callers explicitly: left to the inliner, the fused walk lost it once the
-/// helper had a second caller (a call per entry compared, measured).
+/// past it without a second walk over the matched text. Inlined explicitly
+/// into its callers (`Tree::insert_from`, `Tree::match_prefix_with_counts`,
+/// `Tree::prefix_match_tenant`, and `shared_prefix_count`): left to
+/// `#[inline]`, the inliner outlines it to a call per node compared in each
+/// walk.
 #[inline(always)]
 fn shared_prefix_len(a: &str, b: &str) -> (usize, usize) {
     let a_bytes = a.as_bytes();
@@ -465,8 +467,9 @@ fn shared_prefix_len(a: &str, b: &str) -> (usize, usize) {
 }
 
 /// `shared`, the first bytes of `a` and the ones it shares with another
-/// string from the start, as (chars, bytes). Inlined like
-/// [`shared_prefix_len`], whose scan it is.
+/// string from the start, as (chars, bytes). Inlined explicitly into
+/// `shared_prefix_len` and `Tree::match_and_insert_dyn`: left to `#[inline]`,
+/// the inliner outlines it across those callers.
 #[inline(always)]
 fn counted_prefix(a: &str, shared: &[u8]) -> (usize, usize) {
     let common_byte_len = shared.len();
@@ -486,8 +489,9 @@ fn counted_prefix(a: &str, shared: &[u8]) -> (usize, usize) {
 /// where `input` runs through the whole of `text`. The length is the count
 /// [`common_byte_prefix`] gives, by the same compare of one slice; the two
 /// lengths are compared first, so that each outcome has its own branch and
-/// no caller tells a whole match from a count afterwards. Inlined like
-/// [`shared_prefix_len`].
+/// no caller tells a whole match from a count afterwards. Inlined into
+/// `Tree::match_and_insert_dyn`'s match loop so the full- and partial-match
+/// arms fold directly into the per-node descent.
 #[inline(always)]
 fn partial_shared_prefix<'a>(input: &'a [u8], text: &[u8]) -> Option<&'a [u8]> {
     match input.split_at_checked(text.len()) {
