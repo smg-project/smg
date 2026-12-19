@@ -1102,6 +1102,9 @@ jobs:
               # The harness's coverage test holds its known gaps file to Grand
               # Central's spec schema, which it reads from that crate's folder.
               - 'crates/grand_central/policyspec.schema.json'
+              # The perf harness's preset test holds its cell table to Grand
+              # Central's list of presets, which it reads from this file.
+              - 'crates/grand_central/src/document/spec/presets.rs'
               - 'crates/protocols/**'
               - 'crates/worker/**'
               - 'crates/workflow/**'
