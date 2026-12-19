@@ -40,7 +40,7 @@ fn extract_media_parts<'a>(
         if let Some(MessageContent::Parts(message_parts)) = content {
             for part in message_parts {
                 match part {
-                    ContentPart::ImageUrl { image_url } => {
+                    ContentPart::ImageUrl { image_url, .. } => {
                         let detail = image_url.detail.as_deref().and_then(parse_detail);
                         parts.push(MediaContentPart::ImageUrl {
                             url: Arc::clone(&image_url.url),
@@ -49,13 +49,13 @@ fn extract_media_parts<'a>(
                             max_long_side_pixel: image_url.max_long_side_pixel,
                         });
                     }
-                    ContentPart::AudioUrl { audio_url } => {
+                    ContentPart::AudioUrl { audio_url, .. } => {
                         parts.push(MediaContentPart::AudioUrl {
                             url: Arc::clone(&audio_url.url),
                             uuid: None,
                         });
                     }
-                    ContentPart::InputAudio { input_audio }
+                    ContentPart::InputAudio { input_audio, .. }
                         if media_type_is_plain(&input_audio.format) =>
                     {
                         parts.push(MediaContentPart::AudioBase64 {
@@ -64,7 +64,7 @@ fn extract_media_parts<'a>(
                             uuid: None,
                         });
                     }
-                    ContentPart::InputAudio { input_audio } => {
+                    ContentPart::InputAudio { input_audio, .. } => {
                         parts.push(MediaContentPart::AudioUrl {
                             url: Arc::new(format!(
                                 "data:audio/{};base64,{}",
@@ -73,7 +73,7 @@ fn extract_media_parts<'a>(
                             uuid: None,
                         });
                     }
-                    ContentPart::VideoUrl { video_url } => {
+                    ContentPart::VideoUrl { video_url, .. } => {
                         let detail = video_url.detail.as_deref().and_then(parse_detail);
                         parts.push(MediaContentPart::VideoUrl {
                             url: Arc::clone(&video_url.url),

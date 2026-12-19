@@ -182,6 +182,7 @@ mod tests {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         }
     }
 
@@ -482,6 +483,7 @@ mod tests {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         }]);
         assert_eq!(declared.kind("f", "owner"), Some(Kind::Object));
         assert_eq!(declared.kind("f", "color"), Some(Kind::String));
@@ -532,6 +534,7 @@ mod tests {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         }]);
         assert_eq!(declared.kind("f", "a"), Some(Kind::String));
         assert_eq!(declared.kind_at("f", &["a", "x"]), None);
@@ -562,6 +565,7 @@ mod tests {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         }]);
         assert_eq!(declared.kind("f", "meta"), Some(Kind::Object));
         assert_eq!(declared.kind_at("f", &["meta", "id"]), Some(Kind::Integer));
@@ -896,6 +900,7 @@ mod tests {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         }
     }
 }

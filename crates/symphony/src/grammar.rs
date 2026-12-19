@@ -2213,6 +2213,7 @@ mod tests {
                 strict,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         }
     }
 

@@ -1,5 +1,6 @@
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::{HashMap, HashSet},
     sync::{Arc, LazyLock},
 };
@@ -553,6 +554,64 @@ pub fn validate_stop(stop: &StringOrArray) -> Result<(), validator::ValidationEr
 }
 
 // ============================================================================
+// Extra Fields (for nested extension keys)
+// ============================================================================
+
+/// The keys of a nested object of a request that its type does not model,
+/// written back in the client's order beside the modelled ones, as `other` is
+/// at the top level.
+///
+/// It is the last flattened field of its type: a flattened struct takes its
+/// own keys, and a flattened map takes every key left. Empty, it holds no
+/// allocation, since every message and every part carries one. A request's
+/// clones share it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "Map<String, Value>")]
+pub struct ExtraFields(Option<Arc<Map<String, Value>>>);
+
+thread_local! {
+    static LEFT_OUT: Cell<bool> = const { Cell::new(false) };
+}
+
+impl ExtraFields {
+    /// Runs `f` with every `ExtraFields` written as no key, and copies nothing
+    /// to do it. A chat template is rendered so: the engines' own chat utils
+    /// pass it no key a message or a part does not model.
+    pub fn left_out<R>(f: impl FnOnce() -> R) -> R {
+        /// Puts the switch back when `f` ends, also by a panic.
+        struct Restore(bool);
+
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                LEFT_OUT.set(self.0);
+            }
+        }
+
+        let _restore = Restore(LEFT_OUT.replace(true));
+        f()
+    }
+}
+
+impl From<Map<String, Value>> for ExtraFields {
+    fn from(fields: Map<String, Value>) -> Self {
+        Self((!fields.is_empty()).then(|| Arc::new(fields)))
+    }
+}
+
+impl From<ExtraFields> for Map<String, Value> {
+    fn from(extra: ExtraFields) -> Self {
+        extra.0.map(Arc::unwrap_or_clone).unwrap_or_default()
+    }
+}
+
+impl Serialize for ExtraFields {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let fields = self.0.as_deref().filter(|_| !LEFT_OUT.get());
+        serializer.collect_map(fields.into_iter().flatten())
+    }
+}
+
+// ============================================================================
 // Content Parts (for multimodal messages)
 // ============================================================================
 
@@ -560,19 +619,49 @@ pub fn validate_stop(stop: &StringOrArray) -> Result<(), validator::ValidationEr
 #[serde(tag = "type")]
 pub enum ContentPart {
     #[serde(rename = "text")]
-    Text { text: String },
+    Text {
+        text: String,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
+    },
     #[serde(rename = "image_url")]
-    ImageUrl { image_url: ImageUrl },
+    ImageUrl {
+        image_url: ImageUrl,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
+    },
     #[serde(rename = "audio_url")]
-    AudioUrl { audio_url: AudioUrl },
+    AudioUrl {
+        audio_url: AudioUrl,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
+    },
     #[serde(rename = "input_audio")]
-    InputAudio { input_audio: InputAudio },
+    InputAudio {
+        input_audio: InputAudio,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
+    },
     #[serde(rename = "video_url")]
-    VideoUrl { video_url: VideoUrl },
+    VideoUrl {
+        video_url: VideoUrl,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
+    },
     /// An assistant turn's refusal, as the public API returns one and a client
     /// replays it in the history; the renderers read it as the turn's text.
     #[serde(rename = "refusal")]
-    Refusal { refusal: String },
+    Refusal {
+        refusal: String,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
+    },
     /// Pass through unknown content objects to HTTP backends; gRPC backends
     /// reject this variant. A known `type` whose body does not fit it is no
     /// unknown part: it refuses with serde's reason for the field.
@@ -586,17 +675,41 @@ pub enum ContentPart {
 #[serde(tag = "type")]
 enum KnownContentPart {
     #[serde(rename = "text")]
-    Text { text: String },
+    Text {
+        text: String,
+        #[serde(flatten)]
+        extra: ExtraFields,
+    },
     #[serde(rename = "image_url")]
-    ImageUrl { image_url: ImageUrl },
+    ImageUrl {
+        image_url: ImageUrl,
+        #[serde(flatten)]
+        extra: ExtraFields,
+    },
     #[serde(rename = "audio_url")]
-    AudioUrl { audio_url: AudioUrl },
+    AudioUrl {
+        audio_url: AudioUrl,
+        #[serde(flatten)]
+        extra: ExtraFields,
+    },
     #[serde(rename = "input_audio")]
-    InputAudio { input_audio: InputAudio },
+    InputAudio {
+        input_audio: InputAudio,
+        #[serde(flatten)]
+        extra: ExtraFields,
+    },
     #[serde(rename = "video_url")]
-    VideoUrl { video_url: VideoUrl },
+    VideoUrl {
+        video_url: VideoUrl,
+        #[serde(flatten)]
+        extra: ExtraFields,
+    },
     #[serde(rename = "refusal")]
-    Refusal { refusal: String },
+    Refusal {
+        refusal: String,
+        #[serde(flatten)]
+        extra: ExtraFields,
+    },
 }
 
 impl KnownContentPart {
@@ -612,12 +725,14 @@ impl KnownContentPart {
 impl From<KnownContentPart> for ContentPart {
     fn from(part: KnownContentPart) -> Self {
         match part {
-            KnownContentPart::Text { text } => Self::Text { text },
-            KnownContentPart::ImageUrl { image_url } => Self::ImageUrl { image_url },
-            KnownContentPart::AudioUrl { audio_url } => Self::AudioUrl { audio_url },
-            KnownContentPart::InputAudio { input_audio } => Self::InputAudio { input_audio },
-            KnownContentPart::VideoUrl { video_url } => Self::VideoUrl { video_url },
-            KnownContentPart::Refusal { refusal } => Self::Refusal { refusal },
+            KnownContentPart::Text { text, extra } => Self::Text { text, extra },
+            KnownContentPart::ImageUrl { image_url, extra } => Self::ImageUrl { image_url, extra },
+            KnownContentPart::AudioUrl { audio_url, extra } => Self::AudioUrl { audio_url, extra },
+            KnownContentPart::InputAudio { input_audio, extra } => {
+                Self::InputAudio { input_audio, extra }
+            }
+            KnownContentPart::VideoUrl { video_url, extra } => Self::VideoUrl { video_url, extra },
+            KnownContentPart::Refusal { refusal, extra } => Self::Refusal { refusal, extra },
         }
     }
 }
@@ -666,7 +781,9 @@ impl ContentPart {
     /// turn's text); none for a media or an unknown part.
     pub fn text(&self) -> Option<&str> {
         match self {
-            ContentPart::Text { text } | ContentPart::Refusal { refusal: text } => Some(text),
+            ContentPart::Text { text, .. } | ContentPart::Refusal { refusal: text, .. } => {
+                Some(text)
+            }
             _ => None,
         }
     }
@@ -697,12 +814,18 @@ pub struct ImageUrl {
     /// connector's positive-multiple-of-28 restriction.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_long_side_pixel: Option<u32>,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub extra: ExtraFields,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 pub struct AudioUrl {
     /// The clip's URL or `data:` URL, shared with its readers.
     pub url: Arc<String>,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub extra: ExtraFields,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
@@ -711,6 +834,9 @@ pub struct InputAudio {
     pub data: Arc<String>,
     /// Encoded audio format. The OpenAI Chat API supports `wav` and `mp3`.
     pub format: String,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub extra: ExtraFields,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
@@ -736,6 +862,9 @@ pub struct VideoUrl {
     /// Must be a multiple of the vision patch factor (28) within 150..=3584.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_long_side_pixel: Option<u32>,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub extra: ExtraFields,
 }
 
 // ============================================================================
@@ -1584,6 +1713,9 @@ mod wire {
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct FunctionChoice {
     pub name: String,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub extra: Map<String, Value>,
 }
 
 /// Tool reference for ToolChoice::AllowedTools
@@ -1661,6 +1793,9 @@ pub struct Tool {
     #[serde(rename = "type")]
     pub tool_type: String, // "function"
     pub function: Function,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub extra: Map<String, Value>,
 }
 
 /// The schema a function declared without `parameters` is read with wherever
@@ -2668,7 +2803,9 @@ mod tests {
             ContentPart::AudioUrl {
                 audio_url: AudioUrl {
                     url: "https://example.com/audio.wav".to_string().into(),
+                    extra: Default::default()
                 },
+                extra: Default::default()
             }
         );
     }
@@ -2715,24 +2852,31 @@ mod tests {
         let samples = [
             ContentPart::Text {
                 text: "t".to_string(),
+                extra: Default::default(),
             },
             ContentPart::ImageUrl {
                 image_url: ImageUrl {
                     url: "u".to_string().into(),
                     detail: None,
                     max_long_side_pixel: None,
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
             ContentPart::AudioUrl {
                 audio_url: AudioUrl {
                     url: "u".to_string().into(),
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
             ContentPart::InputAudio {
                 input_audio: InputAudio {
                     data: "d".to_string().into(),
                     format: "wav".to_string(),
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
             ContentPart::VideoUrl {
                 video_url: VideoUrl {
@@ -2740,10 +2884,13 @@ mod tests {
                     detail: Some("high".to_string()),
                     fps: None,
                     max_long_side_pixel: None,
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
             ContentPart::Refusal {
                 refusal: "r".to_string(),
+                extra: Default::default(),
             },
         ];
         for part in samples {
@@ -2821,7 +2968,9 @@ mod tests {
                 input_audio: InputAudio {
                     data: "UklGRg==".to_string().into(),
                     format: "wav".to_string(),
+                    extra: Default::default()
                 },
+                extra: Default::default()
             }
         );
         assert_eq!(serde_json::to_value(part).unwrap(), value);
@@ -3285,7 +3434,8 @@ mod tests {
         assert_eq!(
             part,
             ContentPart::Refusal {
-                refusal: "I cannot help with that.".to_string()
+                refusal: "I cannot help with that.".to_string(),
+                extra: Default::default()
             }
         );
         assert_eq!(part.text(), Some("I cannot help with that."));

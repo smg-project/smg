@@ -42,6 +42,7 @@ mod tests {
                 ext: Default::default(),
                 content: MessageContent::Text("Hello".to_string()),
                 name: None,
+                extra: Default::default(),
             },
             ChatMessage::Assistant {
                 ext: Default::default(),
@@ -52,6 +53,7 @@ mod tests {
                 function_call: None,
                 tool_calls: None,
                 reasoning: Default::default(),
+                extra: Default::default(),
             },
         ];
 
@@ -108,6 +110,7 @@ mod tests {
             ext: Default::default(),
             content: MessageContent::Text("Test".to_string()),
             name: None,
+            extra: Default::default(),
         }];
 
         // Convert to JSON values
@@ -149,6 +152,7 @@ mod tests {
                 ext: Default::default(),
                 content: MessageContent::Text("Hello".to_string()),
                 name: None,
+                extra: Default::default(),
             },
             ChatMessage::Assistant {
                 ext: Default::default(),
@@ -159,6 +163,7 @@ mod tests {
                 function_call: None,
                 tool_calls: None,
                 reasoning: Default::default(),
+                extra: Default::default(),
             },
         ];
 

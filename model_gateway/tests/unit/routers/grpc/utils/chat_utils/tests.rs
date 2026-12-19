@@ -326,6 +326,47 @@ fn a_replayed_refusal_audio_and_function_call_stay_out_of_the_template() {
     }
 }
 
+/// The keys a message or a part does not model stay out of the template, as
+/// the engines' own chat utils leave them out.
+#[test]
+fn a_messages_and_its_parts_unmodelled_keys_stay_out_of_the_template() {
+    let with: Vec<ChatMessage> = serde_json::from_value(json!([
+        {"role": "system", "content": "Be brief.", "custom_message": 1},
+        {"role": "user", "content": [
+            {"type": "text", "text": "What is this?", "custom_part": 1},
+            {"type": "image_url", "custom_part": 2,
+             "image_url": {"url": "https://example.com/a.png", "min_pixels": 3136}}
+        ], "custom_message": {"k": "v"}},
+        {"role": "assistant", "content": [
+            {"type": "text", "text": "A cat.", "custom_part": true}
+        ], "custom_message": true},
+        {"role": "tool", "content": "18C", "tool_call_id": "c1", "custom_message": null},
+        {"role": "function", "name": "f", "content": "18C", "custom_message": "x"}
+    ]))
+    .unwrap();
+    let without: Vec<ChatMessage> = serde_json::from_value(json!([
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": [
+            {"type": "text", "text": "What is this?"},
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+        ]},
+        {"role": "assistant", "content": [{"type": "text", "text": "A cat."}]},
+        {"role": "tool", "content": "18C", "tool_call_id": "c1"},
+        {"role": "function", "name": "f", "content": "18C"}
+    ]))
+    .unwrap();
+    for format in [
+        ChatTemplateContentFormat::String,
+        ChatTemplateContentFormat::OpenAI,
+    ] {
+        assert_eq!(
+            process_content_format(&with, format, None).unwrap(),
+            process_content_format(&without, format, None).unwrap(),
+            "{format:?}"
+        );
+    }
+}
+
 #[test]
 fn test_transform_messages_string_format() {
     let messages = vec![ChatMessage::User {
@@ -333,19 +374,24 @@ fn test_transform_messages_string_format() {
         content: MessageContent::Parts(vec![
             ContentPart::Text {
                 text: "Hello".to_string(),
+                extra: Default::default(),
             },
             ContentPart::ImageUrl {
                 image_url: ImageUrl {
                     url: "https://example.com/image.jpg".to_string().into(),
                     detail: None,
                     max_long_side_pixel: None,
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
             ContentPart::Text {
                 text: "World".to_string(),
+                extra: Default::default(),
             },
         ]),
         name: None,
+        extra: Default::default(),
     }];
 
     let tokens = placeholders(&[(Modality::Image, "<|image|>")]);
@@ -371,16 +417,20 @@ fn test_transform_messages_string_format_without_placeholders_omits_media() {
         content: MessageContent::Parts(vec![
             ContentPart::Text {
                 text: "Describe this".to_string(),
+                extra: Default::default(),
             },
             ContentPart::ImageUrl {
                 image_url: ImageUrl {
                     url: "https://example.com/image.png".to_string().into(),
                     detail: None,
                     max_long_side_pixel: None,
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
         ]),
         name: None,
+        extra: Default::default(),
     }];
 
     let result =
@@ -396,6 +446,7 @@ fn test_transform_messages_string_format_with_video_placeholder() {
         content: MessageContent::Parts(vec![
             ContentPart::Text {
                 text: "Watch this".to_string(),
+                extra: Default::default(),
             },
             ContentPart::VideoUrl {
                 video_url: VideoUrl {
@@ -403,10 +454,13 @@ fn test_transform_messages_string_format_with_video_placeholder() {
                     detail: None,
                     fps: None,
                     max_long_side_pixel: None,
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
         ]),
         name: None,
+        extra: Default::default(),
     }];
 
     let tokens = placeholders(&[(Modality::Video, "<|video|>")]);
@@ -428,21 +482,27 @@ fn test_transform_messages_string_format_uses_per_modality_placeholders() {
         content: MessageContent::Parts(vec![
             ContentPart::Text {
                 text: "Describe and transcribe".to_string(),
+                extra: Default::default(),
             },
             ContentPart::ImageUrl {
                 image_url: ImageUrl {
                     url: "image".to_string().into(),
                     detail: None,
                     max_long_side_pixel: None,
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
             ContentPart::AudioUrl {
                 audio_url: AudioUrl {
                     url: "audio".to_string().into(),
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
         ]),
         name: None,
+        extra: Default::default(),
     }];
     let tokens = placeholders(&[(Modality::Image, "<image>"), (Modality::Audio, "<audio>")]);
 
@@ -475,15 +535,19 @@ fn test_transform_messages_input_audio_uses_audio_placeholder() {
         content: MessageContent::Parts(vec![
             ContentPart::Text {
                 text: "Transcribe this".to_string(),
+                extra: Default::default(),
             },
             ContentPart::InputAudio {
                 input_audio: InputAudio {
                     data: "UklGRg==".to_string().into(),
                     format: "wav".to_string(),
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
         ]),
         name: None,
+        extra: Default::default(),
     }];
     let tokens = placeholders(&[(Modality::Audio, "<audio>")]);
 
@@ -511,9 +575,12 @@ fn test_transform_messages_string_format_rejects_missing_modality_placeholder() 
         content: MessageContent::Parts(vec![ContentPart::AudioUrl {
             audio_url: AudioUrl {
                 url: "audio".to_string().into(),
+                extra: Default::default(),
             },
+            extra: Default::default(),
         }]),
         name: None,
+        extra: Default::default(),
     }];
     let tokens = placeholders(&[(Modality::Image, "<image>")]);
 
@@ -534,16 +601,20 @@ fn test_transform_messages_openai_format() {
         content: MessageContent::Parts(vec![
             ContentPart::Text {
                 text: "Describe this image:".to_string(),
+                extra: Default::default(),
             },
             ContentPart::ImageUrl {
                 image_url: ImageUrl {
                     url: "https://example.com/image.jpg".to_string().into(),
                     detail: Some("high".to_string()),
                     max_long_side_pixel: None,
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
         ]),
         name: None,
+        extra: Default::default(),
     }];
 
     let result =
@@ -567,6 +638,7 @@ fn test_transform_messages_simple_string_content() {
         ext: Default::default(),
         content: MessageContent::Text("Simple text message".to_string()),
         name: None,
+        extra: Default::default(),
     }];
 
     let tokens = placeholders(&[(Modality::Image, "<|image|>")]);
@@ -591,22 +663,27 @@ fn test_transform_messages_multiple_messages() {
             ext: Default::default(),
             content: MessageContent::Text("System prompt".to_string()),
             name: None,
+            extra: Default::default(),
         },
         ChatMessage::User {
             ext: Default::default(),
             content: MessageContent::Parts(vec![
                 ContentPart::Text {
                     text: "User message".to_string(),
+                    extra: Default::default(),
                 },
                 ContentPart::ImageUrl {
                     image_url: ImageUrl {
                         url: "https://example.com/image.jpg".to_string().into(),
                         detail: None,
                         max_long_side_pixel: None,
+                        extra: Default::default(),
                     },
+                    extra: Default::default(),
                 },
             ]),
             name: None,
+            extra: Default::default(),
         },
     ];
 
@@ -638,9 +715,12 @@ fn test_transform_messages_empty_text_parts() {
                 url: "https://example.com/image.jpg".to_string().into(),
                 detail: None,
                 max_long_side_pixel: None,
+                extra: Default::default(),
             },
+            extra: Default::default(),
         }]),
         name: None,
+        extra: Default::default(),
     }];
 
     let tokens = placeholders(&[(Modality::Image, "<|image|>")]);
@@ -661,22 +741,27 @@ fn test_transform_messages_mixed_content_types() {
             ext: Default::default(),
             content: MessageContent::Text("Plain text".to_string()),
             name: None,
+            extra: Default::default(),
         },
         ChatMessage::User {
             ext: Default::default(),
             content: MessageContent::Parts(vec![
                 ContentPart::Text {
                     text: "With image".to_string(),
+                    extra: Default::default(),
                 },
                 ContentPart::ImageUrl {
                     image_url: ImageUrl {
                         url: "https://example.com/image.jpg".to_string().into(),
                         detail: Some("low".to_string()),
                         max_long_side_pixel: None,
+                        extra: Default::default(),
                     },
+                    extra: Default::default(),
                 },
             ]),
             name: None,
+            extra: Default::default(),
         },
     ];
 
@@ -715,16 +800,20 @@ fn parts_reach_a_parts_template_in_the_requests_order_whatever_the_media_order()
         content: MessageContent::Parts(vec![
             ContentPart::Text {
                 text: "Question: ...\nAnswer with only the option letter.".to_string(),
+                extra: Default::default(),
             },
             ContentPart::ImageUrl {
                 image_url: ImageUrl {
                     url: "data:image/jpeg;base64,XXX".to_string().into(),
                     detail: None,
                     max_long_side_pixel: None,
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
         ]),
         name: None,
+        extra: Default::default(),
     }];
 
     let result =
@@ -742,16 +831,20 @@ fn test_media_hoisted_before_text_string() {
         content: MessageContent::Parts(vec![
             ContentPart::Text {
                 text: "Question?".to_string(),
+                extra: Default::default(),
             },
             ContentPart::ImageUrl {
                 image_url: ImageUrl {
                     url: "data:image/jpeg;base64,XXX".to_string().into(),
                     detail: None,
                     max_long_side_pixel: None,
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
         ]),
         name: None,
+        extra: Default::default(),
     }];
 
     let tokens = placeholders(&[(Modality::Image, "<|image_pad|>")]);
@@ -774,26 +867,33 @@ fn test_media_first_stable_and_multi() {
         content: MessageContent::Parts(vec![
             ContentPart::Text {
                 text: "a".to_string(),
+                extra: Default::default(),
             },
             ContentPart::ImageUrl {
                 image_url: ImageUrl {
                     url: "i1".to_string().into(),
                     detail: None,
                     max_long_side_pixel: None,
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
             ContentPart::Text {
                 text: "b".to_string(),
+                extra: Default::default(),
             },
             ContentPart::ImageUrl {
                 image_url: ImageUrl {
                     url: "i2".to_string().into(),
                     detail: None,
                     max_long_side_pixel: None,
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
         ]),
         name: None,
+        extra: Default::default(),
     }];
 
     let tokens = placeholders(&[(Modality::Image, "<image>")]);
@@ -904,16 +1004,20 @@ fn test_tml_preserves_authored_multipart_order_openai() {
         content: MessageContent::Parts(vec![
             ContentPart::Text {
                 text: "question".to_string(),
+                extra: Default::default(),
             },
             ContentPart::ImageUrl {
                 image_url: ImageUrl {
                     url: "image".to_string().into(),
                     detail: None,
                     max_long_side_pixel: None,
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
         ]),
         name: None,
+        extra: Default::default(),
     }];
 
     let expected = json!([
@@ -948,16 +1052,20 @@ fn the_template_value_leaves_long_media_text_out() {
         content: MessageContent::Parts(vec![
             ContentPart::Text {
                 text: "question".to_string(),
+                extra: Default::default(),
             },
             ContentPart::ImageUrl {
                 image_url: ImageUrl {
                     url: url.into(),
                     detail: None,
                     max_long_side_pixel: None,
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
         ]),
         name: None,
+        extra: Default::default(),
     }];
     let mut result = Vec::new();
     let allocated = bytes_allocated_during(|| {
@@ -992,16 +1100,22 @@ fn text_beside_longer_media_text_is_copied_once() {
     let messages = vec![ChatMessage::User {
         ext: Default::default(),
         content: MessageContent::Parts(vec![
-            ContentPart::Text { text: text.clone() },
+            ContentPart::Text {
+                text: text.clone(),
+                extra: Default::default(),
+            },
             ContentPart::ImageUrl {
                 image_url: ImageUrl {
                     url: url.into(),
                     detail: None,
                     max_long_side_pixel: None,
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
         ]),
         name: None,
+        extra: Default::default(),
     }];
     let mut result = Vec::new();
     let allocated = bytes_allocated_during(|| {
@@ -1044,22 +1158,31 @@ fn the_value_without_media_text_is_the_message_with_its_media_text_emptied() {
         vec![
             ContentPart::Text {
                 text: "question".to_string(),
+                extra: Default::default(),
             },
             ContentPart::ImageUrl {
                 image_url: ImageUrl {
                     url: media(),
                     detail: Some("high".to_string()),
                     max_long_side_pixel: Some(512),
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
             ContentPart::AudioUrl {
-                audio_url: AudioUrl { url: media() },
+                audio_url: AudioUrl {
+                    url: media(),
+                    extra: Default::default(),
+                },
+                extra: Default::default(),
             },
             ContentPart::InputAudio {
                 input_audio: InputAudio {
                     data: media(),
                     format: "wav".to_string(),
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
             ContentPart::VideoUrl {
                 video_url: VideoUrl {
@@ -1067,10 +1190,13 @@ fn the_value_without_media_text_is_the_message_with_its_media_text_emptied() {
                     detail: None,
                     fps: Some(2.0),
                     max_long_side_pixel: None,
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
             ContentPart::Refusal {
                 refusal: "no".to_string(),
+                extra: Default::default(),
             },
             ContentPart::Unknown(serde_json::Map::from_iter([
                 ("type".to_string(), json!("custom")),
@@ -1085,26 +1211,31 @@ fn the_value_without_media_text_is_the_message_with_its_media_text_emptied() {
                 content: content(),
                 name: Some("system".to_string()),
                 ext: Default::default(),
+                extra: Default::default(),
             },
             ChatMessage::User {
                 content: content(),
                 name: Some("user".to_string()),
                 ext: Default::default(),
+                extra: Default::default(),
             },
             ChatMessage::Tool {
                 content: content(),
                 tool_call_id: "call_1".to_string(),
+                extra: Default::default(),
             },
             ChatMessage::Developer {
                 content: content(),
                 name: None,
                 ext: Default::default(),
+                extra: Default::default(),
             },
             ChatMessage::Root {
                 content: content(),
                 name: None,
                 current_date: Some("2026-01-01".to_string()),
                 current_location: Some("here".to_string()),
+                extra: Default::default(),
             },
         ]
     };
@@ -1169,6 +1300,7 @@ fn long_media_text_changes_no_string_format_value() {
         if let Some(text) = text {
             parts.push(ContentPart::Text {
                 text: text.to_string(),
+                extra: Default::default(),
             });
         }
         parts.push(ContentPart::ImageUrl {
@@ -1176,12 +1308,15 @@ fn long_media_text_changes_no_string_format_value() {
                 url: url.to_string().into(),
                 detail: None,
                 max_long_side_pixel: None,
+                extra: Default::default(),
             },
+            extra: Default::default(),
         });
         vec![ChatMessage::User {
             ext: Default::default(),
             content: MessageContent::Parts(parts),
             name: None,
+            extra: Default::default(),
         }]
     };
     let long = format!("data:image/jpeg;base64,{}", "A".repeat(MEDIA_TEXT_LEFT_OUT));
@@ -1370,12 +1505,15 @@ fn a_content_array_without_media_renders_the_same_under_either_order() {
         content: MessageContent::Parts(vec![
             ContentPart::Text {
                 text: "first".to_string(),
+                extra: Default::default(),
             },
             ContentPart::Text {
                 text: "second".to_string(),
+                extra: Default::default(),
             },
         ]),
         name: None,
+        extra: Default::default(),
     }];
     for format in [
         ChatTemplateContentFormat::String,
@@ -1406,16 +1544,20 @@ fn test_tml_preserves_authored_multipart_order_string() {
         content: MessageContent::Parts(vec![
             ContentPart::Text {
                 text: "question".to_string(),
+                extra: Default::default(),
             },
             ContentPart::ImageUrl {
                 image_url: ImageUrl {
                     url: "image".to_string().into(),
                     detail: None,
                     max_long_side_pixel: None,
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
         ]),
         name: None,
+        extra: Default::default(),
     }];
     let tokens = placeholders(&[(Modality::Image, "<image>")]);
 
@@ -1686,6 +1828,7 @@ fn effort_request(reasoning_effort: Option<&str>) -> ChatCompletionRequest {
             ext: Default::default(),
             content: MessageContent::Text("hello".to_string()),
             name: None,
+            extra: Default::default(),
         }],
         reasoning_effort: reasoning_effort.map(str::to_string),
         ..Default::default()
@@ -2070,16 +2213,20 @@ fn test_render_image_before_question_real_template() {
                 text: "Question: Which description is correct?\n\
                            Answer with only the option letter (A/B/C/D)."
                     .to_string(),
+                extra: Default::default(),
             },
             ContentPart::ImageUrl {
                 image_url: ImageUrl {
                     url: "data:image/jpeg;base64,XXX".to_string().into(),
                     detail: None,
                     max_long_side_pixel: None,
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
         ]),
         name: None,
+        extra: Default::default(),
     }];
 
     let tokens = placeholders(&[(Modality::Image, "<|image_pad|>")]);

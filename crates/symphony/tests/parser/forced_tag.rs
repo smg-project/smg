@@ -53,6 +53,7 @@ fn tool(name: &str, parameters: serde_json::Value) -> Tool {
             strict: None,
             extra: Default::default(),
         },
+        extra: Default::default(),
     }
 }
 
