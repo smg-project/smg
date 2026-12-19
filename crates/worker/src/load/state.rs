@@ -38,6 +38,7 @@
 #[cfg(any(test, feature = "test-util"))]
 use std::collections::HashMap;
 use std::{
+    num::NonZeroU32,
     ptr,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -60,7 +61,9 @@ use crate::{
     identity::basic::Worker,
     registry::{Generation, WorkerRegistry},
     value_bounds::MAX_RANKS,
-    worker::{LoadReportSource, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus},
+    worker::{
+        LoadReportSource, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus, WorkerType,
+    },
 };
 
 /// Subscription handle to the published load snapshots. `borrow().clone()`
@@ -110,6 +113,8 @@ pub(super) struct Reading {
     local_at_sample: Option<usize>,
     state: SampleState,
     busy: bool,
+    decode_slot: Option<NonZeroU32>,
+    unmeasured_decode: bool,
 }
 
 impl Reading {
@@ -125,6 +130,20 @@ impl Reading {
             local_at_sample: None,
             state,
             busy,
+            decode_slot: None,
+            unmeasured_decode: false,
+        }
+    }
+
+    /// Assign a slot only to a comparable decode measurement.
+    fn measure_decode(&mut self, worker: &dyn Worker, counts: &mut DecodeCounts) {
+        if worker.worker_type() == &WorkerType::Decode {
+            self.decode_slot = self
+                .load
+                .decode_active_kv_tokens(&worker.metadata().spec)
+                .and_then(|tokens| counts.insert(tokens));
+            self.unmeasured_decode = self.decode_slot.is_none();
+            counts.unmeasured += usize::from(self.unmeasured_decode);
         }
     }
 
@@ -171,12 +190,12 @@ impl LoadEntry {
         ptr::addr_eq(self.source.as_ptr(), Arc::as_ptr(worker))
     }
 
-    fn matches_worker(&self, worker: &Arc<dyn Worker>) -> bool {
+    fn matches_worker(&self, worker: &dyn Worker) -> bool {
         #[cfg(any(test, feature = "test-util"))]
         if Weak::ptr_eq(&self.source, &LoadSnapshot::no_source()) {
             return true;
         }
-        self.came_from(worker)
+        ptr::addr_eq(self.source.as_ptr(), worker)
     }
 
     fn update(&self) -> LoadUpdate<'_> {
@@ -241,6 +260,54 @@ pub struct LoadSample<'a> {
     /// A starting record, which no engine stated: it says the worker is idle,
     /// but not which sends its engine has seen.
     pub starting: bool,
+}
+
+/// One-based positions in this snapshot let scorers read just the rows
+/// they price, even on a draw before the pool has converted its reports.
+/// Pages are shared with older snapshots until written. Vacant positions
+/// link to the next vacant position (zero ends the list), so storage follows
+/// peak concurrent measurements rather than the number of publications.
+#[derive(Clone, Default)]
+struct DecodeCounts {
+    pages: Arc<Vec<Arc<[u32; 256]>>>,
+    used: u32,
+    free: Option<NonZeroU32>,
+    unmeasured: usize,
+}
+
+impl DecodeCounts {
+    /// Copy at most the directory and the touched page on a shared write.
+    fn cell(&mut self, slot: NonZeroU32) -> &mut u32 {
+        let i = (slot.get() - 1) as usize;
+        let pages = Arc::make_mut(&mut self.pages);
+        if i / 256 == pages.len() {
+            pages.push(Arc::new([0; 256]));
+        }
+        &mut Arc::make_mut(&mut pages[i / 256])[i % 256]
+    }
+
+    /// Reuse a withdrawn position before growing the column.
+    fn insert(&mut self, tokens: u32) -> Option<NonZeroU32> {
+        let slot = if let Some(slot) = self.free {
+            self.free = NonZeroU32::new(*self.cell(slot));
+            slot
+        } else {
+            self.used = self.used.checked_add(1)?;
+            NonZeroU32::new(self.used)?
+        };
+        *self.cell(slot) = tokens;
+        Some(slot)
+    }
+
+    /// Every replacement and eviction retires the old sample's position.
+    fn remove(&mut self, entry: &LoadEntry) {
+        let Some(sample) = &entry.sample else { return };
+        self.unmeasured -= usize::from(sample.unmeasured_decode);
+        if let Some(slot) = sample.decode_slot {
+            *self.cell(slot) = self.free.map_or(0, NonZeroU32::get);
+            self.free = Some(slot);
+        }
+    }
 }
 
 /// Number of consecutive incremental publish deltas retained per snapshot.
@@ -367,6 +434,7 @@ impl<'a> Iterator for ChangedKeysIter<'a> {
 #[derive(Clone, Default)]
 pub struct LoadSnapshot {
     entries: PersistentMap<LoadEntry>,
+    counts: DecodeCounts,
     stream: u64,
     sequence: u64,
     delta_len: u8,
@@ -408,7 +476,9 @@ impl LoadSnapshot {
         worker: &Arc<dyn Worker>,
     ) -> Option<(&WorkerLoadResponse, Instant, Option<usize>)> {
         let entry = self.entries.get(worker.url())?;
-        let sample = entry.live().filter(|_| entry.matches_worker(worker))?;
+        let sample = entry
+            .live()
+            .filter(|_| entry.matches_worker(worker.as_ref()))?;
         Some((
             sample.load.as_ref(),
             sample.sampled_at,
@@ -426,6 +496,32 @@ impl LoadSnapshot {
         sample
             .scored()
             .then_some((sample.load.as_ref(), sample.sampled_at))
+    }
+
+    /// Borrow the column once. Positions returned by [`Self::decode_report`]
+    /// are one-based offsets into this snapshot's pages.
+    pub fn decode_pages(&self) -> &[Arc<[u32; 256]>] {
+        &self.counts.pages
+    }
+
+    /// A sufficient condition for any subset to have comparable decoder
+    /// reports. Retired reports awaiting eviction can only make this conservative.
+    pub fn all_decodes_measured(&self) -> bool {
+        self.counts.unmeasured == 0 && !self.counts.pages.is_empty()
+    }
+
+    /// The scoring report and its decode position. Only the worker that
+    /// published a report can use its count, even if its URL was reused.
+    pub fn decode_report(
+        &self,
+        worker: &dyn Worker,
+    ) -> Option<(&WorkerLoadResponse, Instant, Option<NonZeroU32>)> {
+        let entry = self
+            .entries
+            .get(worker.url())
+            .filter(|entry| entry.matches_worker(worker))?;
+        let sample = entry.sample.as_ref().filter(|s| s.scored())?;
+        Some((&sample.load, sample.sampled_at, sample.decode_slot))
     }
 
     /// The live or retained report only if `worker` produced it. The registry
@@ -450,7 +546,7 @@ impl LoadSnapshot {
         let entry = self
             .entries
             .get(worker.url())
-            .filter(|e| e.matches_worker(worker))?;
+            .filter(|e| e.matches_worker(worker.as_ref()))?;
         let sample = entry.sample.as_ref()?;
         sample
             .scored()
@@ -468,7 +564,7 @@ impl LoadSnapshot {
     pub fn update_for(&self, worker: &Arc<dyn Worker>) -> Option<LoadUpdate<'_>> {
         self.entries
             .get(worker.url())
-            .filter(|entry| entry.matches_worker(worker))
+            .filter(|entry| entry.matches_worker(worker.as_ref()))
             .map(LoadEntry::update)
     }
 
@@ -575,6 +671,7 @@ impl LoadSnapshot {
     ) -> Arc<Self> {
         let published_at = Instant::now();
         let publication = next_publication();
+        let mut counts = DecodeCounts::default();
         let entries = loads
             .into_iter()
             .map(|(url, load)| {
@@ -583,7 +680,14 @@ impl LoadSnapshot {
                     None => Self::no_source(),
                 };
                 let at = load.sampled_at.unwrap_or(published_at);
-                let sample = Reading::new(Arc::new(load), at, SampleState::Live);
+                let mut sample = Reading::new(Arc::new(load), at, SampleState::Live);
+                if let Some(worker) = source.upgrade() {
+                    sample.measure_decode(worker.as_ref(), &mut counts);
+                } else {
+                    // URL-only test reports may stand in for a decoder.
+                    sample.unmeasured_decode = true;
+                    counts.unmeasured += 1;
+                }
                 let entry = LoadEntry {
                     source,
                     publication,
@@ -594,6 +698,7 @@ impl LoadSnapshot {
             .collect();
         Arc::new(Self {
             entries,
+            counts,
             ..Self::default()
         })
     }
@@ -863,6 +968,7 @@ impl<G: Generation> LoadState<G> {
                     Some(Reading::new(idle, now, SampleState::Starting))
                 }
                 LoadOutcome::Report(mut report) => {
+                    report.measure_decode(worker.as_ref(), &mut snapshot.counts);
                     worker.record_running_window(&report.load);
                     let earlier = snapshot
                         .entries
@@ -907,6 +1013,7 @@ impl<G: Generation> LoadState<G> {
                     } else {
                         let was_scored = old.is_scored();
                         if let Some(key) = snapshot.entries.key(url) {
+                            snapshot.counts.remove(old);
                             snapshot.entries.remove(url);
                             if was_scored {
                                 touched.push(Arc::clone(&key));
@@ -925,6 +1032,7 @@ impl<G: Generation> LoadState<G> {
             };
             let mut was_scored = false;
             snapshot.entries.upsert(url, entry, |old| {
+                snapshot.counts.remove(old);
                 was_scored = old.is_scored();
             });
             if let Some(key) = snapshot.entries.key(url) {
@@ -982,6 +1090,7 @@ impl<G: Generation> LoadState<G> {
                 }
                 let was_scored = entry.is_scored();
                 if let Some(key) = snapshot.entries.key(url) {
+                    snapshot.counts.remove(entry);
                     if snapshot.entries.remove(url) {
                         if was_scored {
                             cleared.push(Arc::clone(&key));
@@ -1017,6 +1126,7 @@ impl<G: Generation> LoadState<G> {
                         changed.record(Arc::clone(key));
                     }
                 } else {
+                    snapshot.counts.remove(entry);
                     if entry.is_scored() {
                         touched.push(Arc::clone(key));
                     }
@@ -1039,6 +1149,7 @@ impl<G: Generation> LoadState<G> {
         self.rebuild(|snapshot, changed| {
             if !snapshot.entries.is_empty() {
                 snapshot.entries = PersistentMap::default();
+                snapshot.counts = DecodeCounts::default();
                 changed.record_all();
             }
         });
@@ -1573,6 +1684,49 @@ mod tests {
             assert_eq!(listed, ranks, "{pinned:?} of {width}");
             assert!(starts_idle(&start), "{pinned:?} of {width}");
         }
+    }
+
+    #[test]
+    fn decode_slots_survive_reuse_in_a_newer_snapshot() {
+        let (registry, state) = setup();
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://decode:1")
+                .worker_type(WorkerType::Decode)
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&worker)).expect("registered");
+        let publish = |usage| {
+            let mut load = one_rank_load(0, usage, 0.0);
+            load.loads[0].max_total_num_tokens = 128_000;
+            state.publish(vec![(
+                Arc::clone(&worker),
+                LoadOutcome::report(Arc::new(load)),
+            )]);
+            let snapshot = state.snapshot();
+            let (_, _, slot) = snapshot.decode_report(worker.as_ref()).unwrap();
+            (snapshot, slot.unwrap())
+        };
+        state.publish(vec![(Arc::clone(&worker), load(1))]);
+        assert!(!state.snapshot().all_decodes_measured());
+        let (old, before) = publish(0.75);
+        assert!(old.all_decodes_measured());
+        let unknown = LoadSnapshot::from_loads_for_test(vec![(
+            "http://unknown".into(),
+            one_rank_load(0, 0.5, 0.0),
+        )]);
+        assert!(!unknown.all_decodes_measured());
+        state.publish(vec![(Arc::clone(&worker), Empty)]);
+        let (new, after) = publish(0.25);
+        assert_eq!(before, after);
+        assert_eq!(before.get(), 1);
+        assert_eq!(old.decode_pages()[0][0], 96_000);
+        assert_eq!(new.decode_pages()[0][0], 32_000);
+        let other = ready_worker(worker.url(), "m");
+        assert!(old.decode_report(other.as_ref()).is_none());
+        state.clear();
+        assert!(state.snapshot().decode_pages().is_empty());
+        assert_eq!(new.decode_pages()[0][0], 32_000);
     }
 
     #[test]

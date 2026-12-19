@@ -70,14 +70,14 @@ use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
     view::{
-        Candidate, Engines, FixedFacts, Health, LoadRow, OverloadRegime, PoolFacts, Role,
-        WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
+        Candidate, DecodeKv, Engines, FixedFacts, Health, LoadRow, OverloadRegime, Phase,
+        PoolFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
 use crate::{
     document::spec::AppliedSpec,
     load::{load_report::sampled_row, signal_values, ReportSignals, SignalCells, SignalColumn},
-    policies::round_robin::RoundRobin,
+    policies::{least_load::reserve_decode_waits, round_robin::RoundRobin},
 };
 
 /// A worker's id in the engine's own state (a load stage's credit of
@@ -260,6 +260,20 @@ thread_local! {
 }
 
 impl<'a> Live<'a> {
+    /// Lend the worker column for the decode side of a PD placement.
+    pub(crate) fn decode_kv(&self, engine: &Engine, rows: usize) -> Option<DecodeKv<'a>> {
+        if !engine.needs_for_phase(Phase::Decode).loads {
+            return None;
+        }
+        reserve_decode_waits(rows);
+        let loads = self.loads?;
+        let pages = loads.decode_pages();
+        (!pages.is_empty()).then(|| DecodeKv {
+            pages,
+            covered: loads.all_decodes_measured(),
+        })
+    }
+
     /// These reads with each row's overload bit taken from `verdicts` for
     /// the workers of `role` they judge.
     #[must_use]
@@ -713,7 +727,15 @@ fn report_into(
     clock: &DecisionClock,
     row: &mut Candidate,
 ) -> bool {
-    let Some((report, sampled_at)) = loads.report_or_kept_for_worker(worker) else {
+    let (report, sampled_at) = if row.role == Role::Decode {
+        let Some((report, at, slot)) = loads.decode_report(worker.as_ref()) else {
+            return false;
+        };
+        row.decode_slot = slot;
+        (report, at)
+    } else if let Some(report) = loads.report_or_kept_for_worker(worker) {
+        report
+    } else {
         return false;
     };
     let (load, sampled_at_micros) = stated_report(report, sampled_at, row.role, clock);
@@ -1636,6 +1658,12 @@ impl PoolRecords {
     #[must_use]
     pub fn conversions(&self) -> u64 {
         self.conversions.load(Ordering::Relaxed)
+    }
+
+    /// Hold the conversion claim while another decision writes the pool.
+    #[cfg(all(test, feature = "in-process"))]
+    pub(crate) fn hold_conversion(&self) -> impl Drop + '_ {
+        self.converting.lock()
     }
 
     /// The pool's facts beside its records: `reported` is whether every

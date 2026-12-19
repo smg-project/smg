@@ -3292,15 +3292,13 @@ async fn get_tokenizer_streams_a_bundle_the_router_loader_accepts() {
     assert_eq!(last.sha256.len(), 64);
 
     // Reassembled as the Router does, then its own validation and extraction.
-    let bundle = StreamBundle {
-        sha256: last.sha256.clone(),
-        compressed_data: chunks
-            .iter()
-            .flat_map(|chunk| chunk.data.iter().copied())
-            .collect(),
-    };
+    let compressed_data: Vec<u8> = chunks
+        .iter()
+        .flat_map(|chunk| chunk.data.iter().copied())
+        .collect();
+    let bundle = StreamBundle::from_bytes(&compressed_data, last.sha256.clone()).unwrap();
     validate_bundle_sha256(&bundle).expect("fingerprint matches");
-    let mut archive = ZipArchive::new(Cursor::new(bundle.compressed_data.as_slice())).unwrap();
+    let mut archive = ZipArchive::new(Cursor::new(compressed_data.as_slice())).unwrap();
     let names: Vec<String> = (0..archive.len())
         .map(|index| {
             let entry = archive.by_index(index).unwrap();
