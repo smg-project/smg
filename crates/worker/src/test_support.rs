@@ -451,7 +451,7 @@ mod tests {
             let (inner, wrapped) = make(mode);
             assert!(wrapped.is_available(), "{mode}: starts available");
             assert!(!wrapped.is_overloaded(), "{mode}: starts not overloaded");
-            assert_eq!(wrapped.stall_reason(), None, "{mode}: starts unstalled");
+            assert_eq!(wrapped.stall_reason(), None, "{mode}: starts with no stall");
 
             // Inner overload veto is visible through is_overloaded, is_available, and routing_state.
             assert!(inner.set_overloaded(true));
