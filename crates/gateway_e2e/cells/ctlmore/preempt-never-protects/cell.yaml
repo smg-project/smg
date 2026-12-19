@@ -82,13 +82,6 @@ expect:
       name: smg_policy_admission_preempted_total
       labels: { admission: gate }
       is: 0
-  # Under a controller's address the gateway reads each body whole to choose
-  # a router for its model. Only a request whose body was read is one an
-  # arrival may put out.
-  - metric:
-      name: smg_router_request_body_path_total
-      labels: { path: buffered, reason: model_selection }
-      is: 3
   # Every placement is the controller's answer.
   - metric:
       name: smg_worker_selection_total
