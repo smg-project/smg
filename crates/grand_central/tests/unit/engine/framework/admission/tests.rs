@@ -57,7 +57,8 @@ mod signals;
 mod starting;
 mod window;
 pub(super) use interleaved::{
-    refused_step, run_the_crossing_step, run_the_runtime_state_step, run_the_url_step,
+    refused_step, run_the_crossing_step, run_the_rejudge_step, run_the_runtime_state_step,
+    run_the_url_step,
 };
 
 const MODEL: &str = "model-a";
