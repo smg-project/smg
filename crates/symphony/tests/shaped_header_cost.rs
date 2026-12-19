@@ -1,11 +1,11 @@
 //! A call opener that no header follows costs what its bytes cost. A shaped call's header is
 //! read by a pattern after the opener and held while it is undecided, up to the table's hold
-//! cap; an answer that repeats the opener and never writes a header allocates in proportion
-//! to the bytes fed, where every opener handing back all the bytes its header held, to be
-//! copied and read again by the next one, cost the cap's bytes for each opener. And the matcher
-//! of a header asks the allocator as often whatever the length of its program, where a program
-//! written into room that grew asked again each time it outgrew it. A separate executable, so it
-//! can declare the counting allocator the pins need.
+//! cap. Two pins:
+//! - an answer that repeats the opener and never writes a header allocates in proportion to the
+//!   bytes fed, not the cap's bytes for each opener;
+//! - the matcher of a header asks the allocator as often whatever the length of its program.
+//!
+//! A separate executable, so it can declare the counting allocator the pins need.
 
 #![expect(
     unsafe_code,
@@ -27,9 +27,8 @@ use symphony::{
 struct Counting;
 
 thread_local! {
-    /// The bytes the thread asked of the allocator: each test counts its own, whichever run
-    /// beside it. A constant without a destructor, so the count is reached from the allocator
-    /// without one.
+    /// Bytes this thread asked of the allocator, so tests run side by side count their own.
+    /// A constant without a destructor, so the count is reached from the allocator without one.
     static ALLOCATED: Cell<usize> = const { Cell::new(0) };
     /// The times the thread asked the allocator for room, new or grown.
     static ASKED: Cell<usize> = const { Cell::new(0) };
@@ -99,23 +98,21 @@ fn allocated<'d>(engine: &mut Engine, deltas: &[&'d str], out: &mut Events<'d>) 
     ALLOCATED.with(Cell::get) - before
 }
 
-/// The tables whose header reads on over its opener written again, each with that opener: the
-/// header of `muse_spark` names the tool behind other attributes, that of `gpt_oss` begins with
-/// the tool's name.
+/// Tables whose header reads on over its opener written again, with that opener: `muse_spark`'s
+/// header names the tool behind other attributes, `gpt_oss`'s begins with the tool's name.
 const TABLES: [(&str, &str); 2] = [("muse_spark", "<atem:invoke"), ("gpt_oss", "to=functions.")];
 
-/// What each opener of an answer is written behind: nothing, or a tool's name and a blank, which
-/// the header of the opener before reads past and a new header reads as its own name.
+/// What each opener is written behind: nothing, or a tool's name and a blank, which the previous
+/// opener's header reads past and a new header reads as its own name.
 const NAMES: [&str; 2] = ["", "lookup_the_current_weather_in_a_city "];
 
 /// The openers of one answer: their bytes pass the header's hold cap, so the cap decides the
 /// header of most of them and the end of the stream none.
 const OPENERS: usize = 1024;
 
-/// The bytes an answer may allocate for each byte fed. A run of `muse_spark` allocates 31 fed
-/// whole and 27 fed an opener a delta, 63.6 and 60.7 behind a tool name; every opener handing
-/// its header's bytes back allocated 3,081. A run of `gpt_oss` allocates 30 and 27, 19.4 and
-/// 16.6 behind a tool name; it allocated 3,313 fed whole, and 1,314 behind a tool name.
+/// The bytes an answer may allocate for each byte fed. Measured at most: 63.6 for `muse_spark`,
+/// 30 for `gpt_oss`; when every opener handed its header's bytes back for the next to copy and
+/// read again, a run allocated 1,314 to 3,313 for each byte fed.
 const BOUND: usize = 64;
 
 #[test]
