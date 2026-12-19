@@ -2,21 +2,16 @@
 //! parser and the gauge tables of the engine families that expose their
 //! scheduler as gauges, read by the load monitor's HTTP fallback.
 //!
-//! A table answers `None` for a body without the KV-usage gauge: that gauge
-//! is the signal load-aware routing acts on, and without it `token_usage`
-//! would default to `0.0` and make an engine of unknown pressure look idle,
-//! so the read says unavailable instead.
+//! A table answers `None` for a body without the KV-usage gauge: `token_usage` would
+//! default to `0.0` and make an engine of unknown pressure look idle.
 
 use std::collections::HashMap;
 
 use crate::worker::{LoadReportSource, SchedulerLoadSnapshot, WorkerLoadResponse};
 
-/// Minimal Prometheus text-format scraper: metric name -> sample values
-/// (one per label-set). Only the flat `name{labels} value` / `name value`
-/// gauge lines that the engine load readers look up are collected; `#`
-/// comment lines and unparsable values are skipped, and histogram or
-/// summary buckets are simply never queried by name. A name is kept as a
-/// slice of the scraped text: a sample line costs no copy of its name.
+/// Minimal Prometheus text-format scraper: metric name -> sample values (one per
+/// label-set). Only flat `name{labels} value` / `name value` lines are collected; `#`
+/// lines and unparsable values are skipped. A name is a slice of the scraped text.
 pub(super) struct PromScrape<'a> {
     samples: HashMap<&'a str, Vec<f64>>,
 }
@@ -29,12 +24,9 @@ impl<'a> PromScrape<'a> {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            // Line shape: `name{labels} value [timestamp]`. Split the head
-            // (`name{labels}`) from the tail at the end of the label block so
-            // spaces inside quoted label values don't confuse the split; fall
-            // back to the first whitespace for unlabeled metrics. Then take
-            // the FIRST tail token as the value, ignoring any optional
-            // trailing timestamp.
+            // `name{labels} value [timestamp]`: split at the end of the label block so
+            // spaces in quoted label values do not split early; unlabeled metrics split
+            // at the first whitespace. The first tail token is the value.
             let (head, tail) = match line.rfind('}') {
                 Some(close) => (&line[..=close], &line[close + 1..]),
                 None => match line.split_once(char::is_whitespace) {
@@ -48,10 +40,8 @@ impl<'a> PromScrape<'a> {
             let Ok(value) = value.parse::<f64>() else {
                 continue;
             };
-            // A value that is not a finite number is no sample. Kept, it
-            // would pass for a present gauge and poison a sum or a mean, and
-            // a KV usage of NaN converts to zero: an engine of unknown
-            // pressure would look idle.
+            // A non-finite value is no sample: kept, it would pass for a present gauge,
+            // poison a sum or mean, and a NaN KV usage converts to zero (looks idle).
             if !value.is_finite() {
                 continue;
             }
@@ -85,10 +75,8 @@ impl<'a> PromScrape<'a> {
     }
 }
 
-/// The first family's table: the KV-cache usage ratio (0.0 to 1.0) maps
-/// onto `token_usage`; the family renamed the gauge between its v0 and v1
-/// engines (`gpu_cache_usage_perc`, then `kv_cache_usage_perc`), so accept
-/// either.
+/// The first family's table: the KV-cache usage ratio (0.0 to 1.0) maps onto
+/// `token_usage`. Accepts both gauge names (`gpu_cache_usage_perc`, `kv_cache_usage_perc`).
 pub(super) fn vllm(text: &str) -> Option<SchedulerLoadSnapshot> {
     let m = PromScrape::parse(text);
     let kv_usage = ["vllm:gpu_cache_usage_perc", "vllm:kv_cache_usage_perc"]
@@ -103,10 +91,8 @@ pub(super) fn vllm(text: &str) -> Option<SchedulerLoadSnapshot> {
     })
 }
 
-/// The second family's table: the KV-usage ratio (0.0 to 1.0) is
-/// `<prefix>token_usage`, where the family moved from a colon to an
-/// underscore in its metric prefix between releases, so detect whichever
-/// is present and use it throughout.
+/// The second family's table: the KV-usage ratio (0.0 to 1.0) is `<prefix>token_usage`.
+/// The prefix is `sglang:` or `sglang_`, whichever is present.
 pub(super) fn sglang(text: &str) -> Option<SchedulerLoadSnapshot> {
     let m = PromScrape::parse(text);
     let prefix = ["sglang:", "sglang_"]
@@ -123,19 +109,16 @@ pub(super) fn sglang(text: &str) -> Option<SchedulerLoadSnapshot> {
     })
 }
 
-/// A single scheduler snapshot as a one-rank report: `/metrics` already
-/// aggregates across the data-parallel ranks, so one synthetic rank is the
-/// right shape.
+/// A scheduler snapshot as a one-rank report: `/metrics` already aggregates the
+/// data-parallel ranks.
 ///
-/// Such a snapshot carries the KV-usage ratio (`token_usage`) but no
-/// absolute token counts (`max_total_num_tokens` and `num_used_tokens` stay
-/// `0`), so `WorkerLoadResponse::has_absolute_token_data` reports `false`
-/// for it, which keeps it out of a rank cache.
+/// It carries `token_usage` but no absolute token counts (`max_total_num_tokens` and
+/// `num_used_tokens` stay `0`), so `WorkerLoadResponse::has_absolute_token_data` is
+/// `false`, which keeps it out of a rank cache.
 pub(super) fn single_rank(snapshot: SchedulerLoadSnapshot) -> WorkerLoadResponse {
     WorkerLoadResponse {
         dp_rank_count: 1,
-        // `/metrics` aggregates all DP ranks into one synthetic row, so its
-        // `dp_rank_count: 1` is not an authoritative managed scheduler width.
+        // One synthetic row for all DP ranks: `1` is not an authoritative scheduler width.
         dp_rank_count_unverified: true,
         source: LoadReportSource::Scrape,
         loads: vec![snapshot],
@@ -147,8 +130,7 @@ pub(super) fn single_rank(snapshot: SchedulerLoadSnapshot) -> WorkerLoadResponse
 mod tests {
     use super::*;
 
-    // Trimmed sample mirroring the fields of a live engine's `/metrics`
-    // endpoint of the first family.
+    // Trimmed `/metrics` sample of the first family.
     const KV_USAGE_GAUGES: &str = r#"
 # HELP vllm:num_requests_running Number of requests currently running.
 # TYPE vllm:num_requests_running gauge
