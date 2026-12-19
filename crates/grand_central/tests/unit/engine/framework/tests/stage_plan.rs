@@ -1039,7 +1039,7 @@ fn interleaved_hard_and_soft_partition_preserves_order_and_sheds() {
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "index out of bounds")]
 fn planned_at_panics_when_plans_is_shorter_than_profiles() {
     let mut engine = strict_engine();
     engine.plans.pop();
@@ -1048,7 +1048,7 @@ fn planned_at_panics_when_plans_is_shorter_than_profiles() {
 
 #[cfg(debug_assertions)]
 #[test]
-#[should_panic]
+#[should_panic(expected = "stale StagePlan")]
 fn planned_new_rejects_stale_plan_after_filter_added() {
     let mut profile = strict_profile();
     let plan = StagePlan::of(&profile);
