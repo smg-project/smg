@@ -279,6 +279,9 @@ pub struct Router {
     /// Report worker-reported token usage by authenticated tenant on HTTP
     /// workers (`smg_tenant_tokens_total` / `smg_tenant_token_usage_outcomes_total`).
     tenant_token_metrics_enabled: bool,
+    /// Multi-router (IGW) mode: external workers belong to provider routers, so
+    /// a streamed placement on one returns to typed dispatch.
+    enable_igw: bool,
     /// Shared worker HTTP client cache for Gateway API per-pool `BackendTLSPolicy`.
     #[cfg(feature = "gateway-api")]
     worker_client_cache: Arc<WorkerHttpClientCache>,
@@ -351,6 +354,7 @@ impl Router {
             webrtc_stun_server: ctx.webrtc_stun_server.clone(),
             rate_limit_manager: ctx.rate_limit_manager.clone(),
             tenant_token_metrics_enabled: ctx.router_config.tenant_token_metrics_enabled,
+            enable_igw: ctx.router_config.enable_igw,
             #[cfg(feature = "gateway-api")]
             worker_client_cache: ctx.worker_client_cache.clone(),
         })
@@ -755,9 +759,10 @@ impl Router {
     }
 
     /// The line and marker of a refusal this router answers on its own (a
-    /// `no_available_workers` 503, a `model_not_found` 404, the
-    /// `no_policy_plan_for_model` 501 of a request no plan binds): one WARN per
-    /// refusal, rate-limited, with the regular pool's state, through
+    /// `no_available_workers` 503, a `worker_overload_protection_shed` 503, a
+    /// `model_not_found` 404, the `no_policy_plan_for_model` 501 of a request
+    /// no plan binds): one WARN per refusal, rate-limited, with the regular
+    /// pool's state (or O(1) counts for sheds), through
     /// [`placement::report_refusal`]; the access log then keeps quiet about
     /// it. Every other response passes through unchanged.
     fn report_refusal(
@@ -772,6 +777,7 @@ impl Router {
                 function,
                 mode: "Regular",
                 pools: &[("regular", RoutingPool::HttpRegular)],
+                canonical: false,
             },
             // The line is written inside the request's span, which carries
             // the id.
@@ -1171,7 +1177,7 @@ impl Router {
             attempt.model_id,
             self.worker_registry.overload_shed_enabled(),
         ) {
-            return shed;
+            return self.report_refusal(site, route_id, shed);
         }
 
         let mut decision_adapter =
@@ -1383,7 +1389,9 @@ impl Router {
             SelectionRefusal::Ready(response) | SelectionRefusal::OfModel(response) => {
                 self.report_refusal(function, model, response)
             }
-            SelectionRefusal::AllOverloaded => overload::selection_shed(model),
+            SelectionRefusal::AllOverloaded => {
+                self.report_refusal(function, model, overload::selection_shed(model))
+            }
         }
     }
 
@@ -1954,6 +1962,11 @@ impl Router {
             attempt.model_id,
             self.worker_registry.overload_shed_enabled(),
         ) {
+            let resp = self.report_refusal(
+                "Router::route_multipart_transcription",
+                attempt.model_id,
+                resp,
+            );
             outcome.pre_send_error(&resp);
             return resp;
         }
@@ -3953,6 +3966,10 @@ impl Router {
             }
         };
         let worker = placed.worker();
+        if self.enable_igw && worker.metadata().spec.runtime_type == RuntimeType::External {
+            Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_MODEL_SELECTION);
+            return Err(req);
+        }
         if worker.mutates_request() {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_WORKER_MUTATES_BODY);
             return Err(req);
@@ -3961,6 +3978,7 @@ impl Router {
         // sends, before its body is read.
         let shedding = self.worker_registry.overload_shed_enabled();
         if let Some(shed) = overload::shed_if_worker_overloaded(worker.as_ref(), served, shedding) {
+            let shed = self.report_refusal(STREAMED_SITE, served, shed);
             return Ok(self.refused_unread(route, stream_reason, shed));
         }
         Metrics::record_request_body_path(BODY_PATH_STREAMED, stream_reason);
@@ -4109,19 +4127,18 @@ impl StreamBodyState {
             })
     }
 
-    /// The regular HTTP router a request may be streamed through, or the
-    /// reason it is buffered instead: the family's own [`BodyPolicy`], or a
-    /// registration race that turned dispatch model-addressed again (either
-    /// arm of the manager lookup).
-    fn forward_capable_router(&self) -> Result<Arc<dyn RouterTrait>, &'static str> {
-        if let BodyPolicy::MustBuffer(reason) = self.router.request_body_policy() {
-            return Err(reason);
-        }
+    /// The regular HTTP router a request on `route` may be streamed through,
+    /// or the reason it is buffered instead: the family's own [`BodyPolicy`],
+    /// or multi-family dispatch requiring model selection.
+    fn forward_capable_router(&self, route: &str) -> Result<Arc<dyn RouterTrait>, &'static str> {
         let resolved = match self.router.as_any().downcast_ref::<Gateway>() {
-            Some(manager) => manager
-                .select_router_for_request(None)
-                .ok_or(REASON_MODEL_SELECTION)?,
-            None => Arc::clone(&self.router),
+            Some(manager) => manager.forward_capable_router(route)?,
+            None => {
+                if let BodyPolicy::MustBuffer(reason) = self.router.request_body_policy() {
+                    return Err(reason);
+                }
+                Arc::clone(&self.router)
+            }
         };
         if resolved.as_any().downcast_ref::<Router>().is_none() {
             return Err(REASON_MODEL_SELECTION);
@@ -4192,7 +4209,7 @@ where
         let Some(route) = streamable_route(req.uri().path()) else {
             return Either::Left(self.inner.call(req));
         };
-        let resolved = match self.state.forward_capable_router() {
+        let resolved = match self.state.forward_capable_router(route) {
             Ok(resolved) => resolved,
             Err(reason) => {
                 Metrics::record_request_body_path(BODY_PATH_BUFFERED, reason);
@@ -4200,6 +4217,7 @@ where
             }
         };
         let wasm_request_hooks = self.state.wasm_request_hooks();
+        let context = Arc::clone(&self.state.context);
         let cancel = PreemptionGuard::from_extensions(req.extensions());
         // The route service a declined request is handed to is the one that
         // reported ready, as tower's contract has it; the clone stays here.
@@ -4211,9 +4229,11 @@ where
                     let Some(http) = resolved.as_any().downcast_ref::<Router>() else {
                         return route_request(inner, req).await;
                     };
-                    match http
-                        .route_streaming_request(req, route, wasm_request_hooks)
-                        .await
+                    match placement::watched_result(
+                        &context.policy_registry,
+                        http.route_streaming_request(req, route, wasm_request_hooks),
+                    )
+                    .await
                     {
                         Ok(response) => response,
                         Err(req) => route_request(inner, req).await,
@@ -5211,6 +5231,7 @@ mod tests {
             webrtc_stun_server: None,
             rate_limit_manager: None,
             tenant_token_metrics_enabled: false,
+            enable_igw: false,
             #[cfg(feature = "gateway-api")]
             worker_client_cache: test_worker_client_cache(),
         }
@@ -5981,6 +6002,7 @@ mod tests {
             webrtc_stun_server: None,
             rate_limit_manager: None,
             tenant_token_metrics_enabled: false,
+            enable_igw: false,
             #[cfg(feature = "gateway-api")]
             worker_client_cache: test_worker_client_cache(),
         }
@@ -6864,6 +6886,7 @@ mod tests {
             webrtc_stun_server: None,
             rate_limit_manager: None,
             tenant_token_metrics_enabled: false,
+            enable_igw: false,
             #[cfg(feature = "gateway-api")]
             worker_client_cache: test_worker_client_cache(),
         }

@@ -30,8 +30,7 @@ pub enum TokenSpeedWireModality {
 }
 
 impl TokenSpeedWireModality {
-    /// Pad-substitute modality tag (`inputs.py::_modality_pad_tag`):
-    /// IMAGE=0, VIDEO=1, AUDIO=2 — offset from the enum discriminants.
+    /// Pad-substitute modality tag (`inputs.py::_modality_pad_tag`): the discriminant minus one.
     fn pad_tag(self) -> u64 {
         match self {
             Self::Image => 0,
@@ -61,15 +60,15 @@ const MM_PAD_HASH_SLOTS: u64 = 715_494_549;
 /// The result is always within `[1_000_000, 2^31)`.
 pub fn mm_pad_value(modality: TokenSpeedWireModality, hash: u64) -> u32 {
     let value = MM_PAD_BASE + modality.pad_tag() * MM_PAD_HASH_SLOTS + hash % MM_PAD_HASH_SLOTS;
-    // Bounded by 1_000_000 + 2*715_494_549 + 715_494_548 = 2^31 - 3, so the
-    // fallback is unreachable by construction.
+    // The maximum is 1_000_000 + 2*715_494_549 + 715_494_548 = 2^31 - 2, so the fallback is
+    // unreachable.
     u32::try_from(value).unwrap_or(u32::MAX)
 }
 
 /// An item's encode-to-prefill rendezvous under EPD disaggregation: the encode worker that ships
-/// this item's embedding hosts the bootstrap server at `bootstrap_host:bootstrap_port`, and the
-/// prefill receives the embedding on `bootstrap_room`. Rides as the engine's `encode_handshake`
-/// dict (a msgpack map under these three keys), one per item.
+/// the embedding hosts the bootstrap server at `bootstrap_host:bootstrap_port`; the prefill
+/// receives the embedding on `bootstrap_room`. Rides as the engine's `encode_handshake` dict (a
+/// msgpack map under these three keys), one per item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncodeHandshake {
     pub bootstrap_host: String,
@@ -88,13 +87,13 @@ pub struct EncodeHandshake {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TokenSpeedWireMmItem {
     pub modality: TokenSpeedWireModality,
-    /// Content hash: u64 little-endian fold of the gateway content hash. The
-    /// engine uses it for within-batch dedup and as the pad-value seed.
+    /// u64 little-endian fold of the gateway content hash. The engine uses it for within-batch
+    /// dedup and as the pad-value seed.
     pub hash: u64,
     /// Precomputed [`mm_pad_value`]`(modality, hash)`.
     pub pad_value: u32,
-    /// Inclusive `[start, end]` token ranges in the pad-substituted
-    /// `input_ids`, one per placeholder span.
+    /// Inclusive `[start, end]` token ranges in the pad-substituted `input_ids`, one per
+    /// placeholder span.
     pub offsets: Vec<(u64, u64)>,
     /// Primary encoder tensor; its kwarg name (`pixel_values` vs `patches`) is the engine model
     /// integration's concern. `None` when the embedding arrives out of band (see the struct doc).
@@ -169,8 +168,8 @@ impl Serialize for TokenSpeedWireMmInputs {
 }
 
 impl TensorFields for TokenSpeedWireMmInputs {
-    /// The items' tensors, then the position table and the delta: the slot
-    /// order, so a table past the auxiliary-frame bar rides as a frame.
+    /// The items' tensors, then the position table and the delta: the slot order, so a table
+    /// past the auxiliary-frame bar rides as a frame.
     fn for_each_tensor(&self, visit: &mut dyn FnMut(&WireArrayData)) {
         self.mm_items.for_each_tensor(visit);
         self.mrope_positions.for_each_tensor(visit);
@@ -212,8 +211,7 @@ mod tests {
         }
     }
 
-    /// Pinned against `inputs.py::set_pad_value`: `1_000_000 +
-    /// tag * 715_494_549 + hash % 715_494_549`.
+    /// Pinned against `inputs.py::set_pad_value`.
     #[test]
     fn pad_value_matches_engine_formula() {
         assert_eq!(
@@ -229,12 +227,11 @@ mod tests {
             mm_pad_value(TokenSpeedWireModality::Audio, 0),
             1_000_000 + 2 * 715_494_549
         );
-        // Maximum stays within int32, mirroring the engine's guarantee.
+        // The maximum stays within int32, as in the engine.
         assert!(u64::from(mm_pad_value(TokenSpeedWireModality::Audio, 715_494_548)) < (1u64 << 31));
     }
 
-    /// The item is an untagged 10-slot array with nils in the scheduler-local
-    /// slots and the modality as the engine's enum int (IMAGE=1).
+    /// Untagged 10-slot array: nil scheduler-local slots, the modality as the engine's enum int.
     #[test]
     fn item_encodes_as_untagged_ten_slot_array() {
         let encoded = encode_msgpack(&image_item()).unwrap();
@@ -251,7 +248,7 @@ mod tests {
                 Value::from(4u64),
             ])])
         );
-        // feature rides as the (dtype, shape, ext-3) tensor tuple.
+        // The feature is a (dtype, shape, ext-3) tensor tuple.
         let Value::Array(tensor) = &slots[4] else {
             panic!("expected tensor tuple, got {:?}", slots[4]);
         };
@@ -308,8 +305,7 @@ mod tests {
         assert_eq!(visited, 1, "the one side tensor");
     }
 
-    /// The request-level payload is an untagged 7-slot array; without a position table the three
-    /// MRoPE slots and the reserved trailing slot are nil.
+    /// Untagged 7-slot array; without a position table the MRoPE and reserved slots are nil.
     #[test]
     fn inputs_encode_as_untagged_seven_slot_array() {
         let inputs = TokenSpeedWireMmInputs {
@@ -329,8 +325,8 @@ mod tests {
         }
     }
 
-    /// Table `(3, L)` int64 in slot 3, delta `(1, 1)` int64 in slot 4, scalar in slot 5; table and
-    /// delta come after the items' tensors, so a table past the auxiliary-frame bar is a frame.
+    /// Table `(3, L)` int64 in slot 3, delta `(1, 1)` int64 in slot 4, scalar in slot 5; the table
+    /// and delta follow the items' tensors, so a table past the frame bar is a frame.
     #[test]
     fn the_position_table_rides_in_slots_three_to_five() {
         let inputs = TokenSpeedWireMmInputs {

@@ -652,14 +652,14 @@ fn one_router_and_the_encode_mode_say_the_document_they_said() {
 /// policy that reads a setting no document says.
 #[test]
 fn many_routers_keep_the_plan_they_had_where_three_sides_have_no_document() {
-    // A ring of more blocks than a request carries: 257 of the default
+    // A ring of more blocks than a request carries: 4,097 of the default
     // size. The settings name no size for it, and the check refuses it.
     let mut ring = at_flag_defaults("prefix_hash");
     if let PolicySettings::PrefixHash {
         prefix_token_count, ..
     } = &mut ring
     {
-        *prefix_token_count = 4112;
+        *prefix_token_count = 65_552;
     }
     let manual_side = many_routers(RoutingSettings {
         mode: pair_mode(
@@ -1028,7 +1028,7 @@ fn many_routers_plan_one_family_where_the_other_has_no_document() {
     unnamed.mode = ModeSettings::Regular;
     assert_eq!(refusal(&unnamed).0, "routing_key_override.headers");
 
-    // A main prefix ring of 4,112 tokens holds more blocks than a request
+    // A main prefix ring of 65,552 tokens holds more blocks than a request
     // carries, and the controller's check refuses its profile. Beside
     // sides that read the key themselves such a gateway said the pair's
     // own document before the override's rule had one under many routers,
@@ -1038,7 +1038,7 @@ fn many_routers_plan_one_family_where_the_other_has_no_document() {
         prefix_token_count, ..
     } = &mut uncarried
     {
-        *prefix_token_count = 4112;
+        *prefix_token_count = 65_552;
     }
     let mut kept = many_routers(RoutingSettings {
         mode: pair_mode(
@@ -1129,10 +1129,10 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
     for (depth, boundaries, alone) in [
         (15, vec![], false),
         (8, vec![], false),
-        (8, vec![4096], true),
+        (8, vec![65_536], true),
         (16, vec![], false),
-        (4111, vec![], false),
-        (4112, vec![], true),
+        (65_551, vec![], false),
+        (65_552, vec![], true),
         (256, vec![8], true),
     ] {
         let named = format!("a main ring of {depth} tokens over {boundaries:?}");

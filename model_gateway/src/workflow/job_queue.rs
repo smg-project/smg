@@ -32,7 +32,8 @@ use crate::{
     config::{RouterConfig, RoutingMode},
     routers::common::snapshot::WorkerRegistry,
     workflow::{
-        create_mcp_registration_workflow, create_mcp_workflow_data, create_tokenizer_workflow_data,
+        create_mcp_registration_workflow, create_mcp_workflow_data,
+        create_tokenizer_registration_workflow, create_tokenizer_workflow_data,
         create_wasm_module_registration_workflow, create_wasm_registration_workflow_data,
         create_wasm_removal_workflow_data, create_worker_removal_workflow,
         create_worker_removal_workflow_data, create_worker_update_workflow,
@@ -499,6 +500,11 @@ fn wasm_registration_wait() -> Duration {
 /// How often an MCP server registration job logs a run still going.
 fn mcp_registration_wait() -> Duration {
     run_bound(&create_mcp_registration_workflow())
+}
+
+/// How often a tokenizer registration job logs a run still going.
+fn tokenizer_registration_wait() -> Duration {
+    run_bound(&create_tokenizer_registration_workflow())
 }
 
 /// The longest a run of `workflow` spends in its steps: each step's bound
@@ -1064,26 +1070,15 @@ impl JobHost for AppContext {
                     let workflow_data =
                         create_tokenizer_workflow_data(*config.clone(), Arc::clone(context));
 
-                    let instance_id = engines
-                        .tokenizer
-                        .start_workflow(WorkflowId::new("tokenizer_registration"), workflow_data)
-                        .await
-                        .map_err(|e| {
-                            format!("Failed to start tokenizer registration workflow: {e:?}")
-                        })?;
-
-                    debug!(
-                        "Started tokenizer registration workflow for '{}' id={} (instance: {})",
-                        config.name, config.id, instance_id
-                    );
-
-                    // Allow up to 10 minutes for HuggingFace downloads
-                    let timeout_duration = Duration::from_secs(600);
-
-                    engines
-                        .tokenizer
-                        .wait_for_completion(instance_id, &config.id, timeout_duration)
-                        .await
+                    run_workflow_to_its_end(
+                        &engines.tokenizer,
+                        "tokenizer_registration",
+                        "tokenizer registration",
+                        &config.id,
+                        workflow_data,
+                        tokenizer_registration_wait(),
+                    )
+                    .await
                 }
                 .await;
                 note_tokenizer_load_outcome(
