@@ -263,6 +263,9 @@ pub struct InProcess {
     /// The requests placed in the controller's stead, for the engine's life.
     #[cfg(feature = "follower")]
     placed_by_host: series::PlacedByHost,
+    /// What the host's link keeper told last of its controller, for the engine's page.
+    #[cfg(feature = "follower")]
+    followed: Mutex<series::Followed>,
     /// The digest of the document in force, for a link that states it in each hello.
     #[cfg(feature = "follower")]
     digest: Arc<DigestInForce>,
@@ -852,6 +855,8 @@ impl InProcess {
             lists: HandedLists::default(),
             #[cfg(feature = "follower")]
             placed_by_host: series::PlacedByHost::default(),
+            #[cfg(feature = "follower")]
+            followed: Mutex::default(),
             #[cfg(feature = "follower")]
             digest,
             sheds: sheds::Sheds::new(),
