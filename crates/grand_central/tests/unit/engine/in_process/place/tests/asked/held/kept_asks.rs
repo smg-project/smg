@@ -338,7 +338,7 @@ async fn a_queue_that_answers_a_kept_ask_takes_the_place_of_the_hosts_own_ticket
     let ended = host.engine.turn(second).await;
     assert!(matches!(ended, Turn::Waited { .. }), "{ended:?}");
     assert!(began.elapsed() < LEFT, "the wait of the host's own ticket");
-    assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Abandoned));
+    assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Expired));
 }
 
 /// Even after expiry the controller keeps its charge and the local ticket counts as a turn.

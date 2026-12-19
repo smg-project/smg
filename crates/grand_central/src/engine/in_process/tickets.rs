@@ -56,7 +56,7 @@ use self::{
     tenant_fair::TenantFair,
 };
 use super::{document::InForce, put_out, unplaced::Turn, InProcess};
-#[cfg(feature = "follower")]
+#[cfg(any(feature = "follower", feature = "controller"))]
 use crate::tracking::lease::ReleaseReason;
 use crate::{
     document::spec::QueueOrder,
@@ -3429,14 +3429,16 @@ impl Tickets {
         true
     }
 
-    /// [`Self::give_up`] for the gateway `by`, under a controller: another gateway's ticket
-    /// stays. `false` if the call was lent an older spec: it removes nothing, and the caller
-    /// asks once more under the spec in force.
+    /// [`Self::give_up`] for the gateway `by`, under a controller, counted as `end`: another
+    /// gateway's ticket stays. A wait that ran out is counted to the ticket's deadline, as the
+    /// upkeep counts it. `false` if the call was lent an older spec: it removes nothing, and the
+    /// caller asks once more under the spec in force.
     #[cfg(feature = "controller")]
     pub(crate) fn give_up_of(
         &self,
         by: GatewayId,
         id: u64,
+        end: TicketEnd,
         rooms: &impl Rooms,
         now: Instant,
     ) -> bool {
@@ -3448,13 +3450,17 @@ impl Tickets {
             let own = |ticket: &Ticket| ticket.gateway == by;
             if file.tickets.get(&id).is_some_and(own) {
                 file.leave(id).and_then(|(ticket, emptied)| {
-                    let deferred =
-                        file.left(&ticket, emptied, (TicketEnd::Client, now), rooms, now);
+                    let until = if end == TicketEnd::Waited {
+                        ticket.waiter.deadline
+                    } else {
+                        now
+                    };
+                    let deferred = file.left(&ticket, emptied, (end, until), rooms, now);
                     file.spare_waiters.keep(ticket.waiter);
                     deferred
                 })
             } else {
-                file.charged_here.release(id, by, rooms, now);
+                file.charged_here.release(id, by, end, rooms, now);
                 None
             }
         };
@@ -3951,14 +3957,23 @@ impl InProcess {
         until_taken(|| self.tickets.give_up(id, &*self.in_force(), now));
     }
 
-    /// Gives up ticket `id` for `gateway`: its `Released` names it to a controller, or the
-    /// answer that minted it never left. Another gateway's ticket stays, and so does one no
-    /// longer on file. If a spec change lands between this call's read of the spec and the
-    /// file's lock, it asks once more under the spec in force.
+    /// Gives up ticket `id` for `gateway`, by `reason`: its `Released` names it to a controller,
+    /// or the answer that minted it never left. Its longest wait runs on its gateway's clock, so
+    /// only the gateway says that it ran out: as expired, counted `waited`, where any other
+    /// reason counts `client`. Another gateway's ticket stays, and so does one no longer on
+    /// file. If a spec change lands between this call's read of the spec and the file's lock,
+    /// it asks once more under the spec in force.
     #[cfg(feature = "controller")]
-    pub(crate) fn given_up_by(&self, gateway: GatewayId, id: u64) {
+    pub(crate) fn given_up_by(&self, gateway: GatewayId, id: u64, reason: ReleaseReason) {
         let now = Instant::now();
-        once_more(|| self.tickets.give_up_of(gateway, id, &*self.in_force(), now));
+        let end = match reason {
+            ReleaseReason::Expired => TicketEnd::Waited,
+            _ => TicketEnd::Client,
+        };
+        once_more(|| {
+            self.tickets
+                .give_up_of(gateway, id, end, &*self.in_force(), now)
+        });
     }
 
     /// The turn list of `gateway`'s tickets, for its controller session
