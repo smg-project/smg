@@ -5,11 +5,8 @@
 
 use super::*;
 
-/// A pick states its worker's entry of a column the request's host filled,
-/// read as an entry of the engine's own rows is: the larger of its two
-/// readings, the index's on a tie, a miss where the entry holds nothing or
-/// the column ends before the row. The engine names no row for such a
-/// request and reads no table.
+/// A pick states its worker's entry of a host-filled column: the larger of its two readings
+/// (the index's on a tie), a miss where the entry is empty or the column ends before the row.
 #[test]
 fn a_pick_states_its_workers_entry_of_a_column_its_host_filled() {
     let (affinity, host, _) = hosted(true);
@@ -39,9 +36,8 @@ fn a_pick_states_its_workers_entry_of_a_column_its_host_filled() {
     assert!(bed.pool.table.load().is_none(), "no table is read");
 }
 
-/// A pick states its worker's entry of the rows the request's host named in
-/// a column's place: a row named by what it holds, a row not named as a
-/// miss of the request's blocks.
+/// A pick states its worker's entry of the rows its host named, by what the row holds; a row
+/// not named is a miss of the request's blocks.
 #[test]
 fn a_pick_states_its_workers_entry_of_the_rows_its_host_named() {
     let (affinity, host, _) = hosted(true);
@@ -77,11 +73,8 @@ fn a_pick_states_its_workers_entry_of_the_rows_its_host_named() {
     assert_eq!(host.asked.load(Ordering::Relaxed), 0, "no index is asked");
 }
 
-/// A pick that is none of the match's holders states a miss of the
-/// request's blocks, whatever the match holds for another worker: the pick
-/// states what its own worker holds. A gateway's classic policy observes
-/// the match's share of such a request, whoever it chose
-/// (`log_tree_decision` in `model_gateway/src/policies/cache_aware.rs`).
+/// A pick that is no holder of the match states a miss, whatever the match holds for another
+/// worker; the classic policy observes the match's share whoever was chosen (`log_tree_decision`).
 #[test]
 fn a_pick_that_is_no_holder_of_a_trees_match_states_a_miss() {
     let (affinity, _tree) = lending(false);
@@ -99,18 +92,8 @@ fn a_pick_that_is_no_holder_of_a_trees_match_states_a_miss() {
     assert_eq!(stated_in_tree(&bed, &asked, 1), sent);
 }
 
-/// A match under one block names its workers and states the match: the
-/// tree's own two numbers are rounded to no block. Under a tree of
-/// four-token pages, a prompt that shares its first eight tokens with one
-/// the tree holds is named that worker with no block held, and a pick of it
-/// states eight tokens of sixty-four. A prompt shorter than one block
-/// states a miss of its one block while the tree holds it for another
-/// worker, and every token of it once the tree holds it for the worker
-/// picked. A gateway's classic policy divides the tokens matched by the
-/// prompt's tokens (`select_worker_with_tokens` in
-/// `model_gateway/src/policies/cache_aware.rs`), makes every tenant of the
-/// match a candidate whatever its blocks (`select_matched_candidate`), and
-/// observes the same division (`log_tree_decision`).
+/// A match under one block names its workers and states its tokens unrounded to a block, as the
+/// classic policy does (`select_worker_with_tokens`, `select_matched_candidate`).
 #[test]
 fn a_trees_match_under_one_block_names_its_workers_and_states_the_match() {
     const PAGE: usize = 4;
@@ -142,24 +125,14 @@ fn a_trees_match_under_one_block_names_its_workers_and_states_the_match() {
         .is_some_and(|&held| held >= short.len()));
     let whole = holds(12, 12, OverlapSource::Tree);
     assert_eq!(stated_in_tree(&bed, short, 3), whole);
-    // A prompt the tree holds nothing of carries a match of nothing, and
-    // names nobody.
+    // A prompt the tree holds nothing of carries a match of nothing and names nobody.
     let named = bed.keyed_whole(&tokens(9_000, 4), 0, None);
     assert!(named.holders.is_empty());
     assert_eq!(named.tree, Some(TreeMatch::new(0, 64)));
 }
 
-/// A string tree's match is carried in UTF-8 bytes, a partition's marker in
-/// neither count, and no count is rounded to a window. A text of forty
-/// ASCII bytes is under one window: once the tree holds it for a worker, its
-/// rows name that worker with no window held and carry forty of forty, and a
-/// pick of it states them. A text that shares its first hundred bytes with
-/// one the tree holds, a window and a part of the next, carries a hundred
-/// of its own three hundred behind a marker of eighteen chars, where its
-/// holder's row counts one whole window. A text of three bytes a char
-/// carries its UTF-8 bytes too, matching `TEXT_BYTES_PER_TOKEN` and the
-/// classic policy (`select_worker_with_text` in
-/// `model_gateway/src/policies/cache_aware.rs`).
+/// A string tree's match is carried in UTF-8 bytes, the marker in neither count, no count
+/// rounded to a window; agrees with `TEXT_BYTES_PER_TOKEN` and `select_worker_with_text`.
 #[test]
 fn a_string_trees_match_is_carried_in_bytes_behind_the_marker() {
     let (affinity, _tree) = lending_text(false);
@@ -213,13 +186,8 @@ fn a_string_trees_match_is_carried_in_bytes_behind_the_marker() {
     assert_eq!(named.tree, Some(TreeMatch::new(90, 120)));
 }
 
-/// A holder the sample's draw leaves out states a miss. Eight workers hold
-/// the prompt in the tree, and under a sample of four a decision is named
-/// four of them. A pick of one of the four states the match's tokens. A
-/// pick of one the draw left out states a miss of the request's blocks,
-/// though the tree holds the prompt for it. A gateway's classic policy
-/// counts every tenant of the match (`log_tree_decision` in
-/// `model_gateway/src/policies/cache_aware.rs`).
+/// A holder the sample's draw leaves out states a miss though the tree holds the prompt for it;
+/// the classic policy counts every tenant of the match (`log_tree_decision`).
 #[test]
 fn a_holder_the_samples_draw_leaves_out_states_a_miss() {
     let (affinity, _tree) = lending(false);
@@ -267,10 +235,8 @@ fn a_holder_the_samples_draw_leaves_out_states_a_miss() {
     assert!(named_picks > 0 && left_out > 0, "both kinds were picked");
 }
 
-/// A miss inside a tree is counted by the document's block size where the
-/// request states its tokens and no hash of them: sixty-four tokens are
-/// four blocks of sixteen. Once the tree holds the prompt for a worker, a
-/// pick of it states the match's tokens, which no block size counts.
+/// A miss inside a tree is counted by the document's block size where the request states tokens
+/// and no hashes; once the tree holds the prompt, a pick states the match's tokens instead.
 #[test]
 fn a_tree_pick_of_a_request_with_no_hashes_is_counted_by_the_documents_block() {
     let (affinity, _tree) = lending(false);
@@ -291,11 +257,8 @@ fn a_tree_pick_of_a_request_with_no_hashes_is_counted_by_the_documents_block() {
     assert_eq!(bed.stated(&facts, Some(key()), answer), sent);
 }
 
-/// A decision whose profile reads no affinity states nothing, whatever its
-/// host fed: under a document none of whose bindings reads affinity, and
-/// under one where another model's profile does. The reader's pick states.
-/// Nor does it state where its host lends a token tree and names the
-/// request's entry: such a profile is decided inside no tree.
+/// A decision whose profile reads no affinity states nothing, whatever its host fed and even if it
+/// lends a token tree; where another model's profile reads it, only that model's pick states.
 #[test]
 fn a_profile_that_reads_no_affinity_states_nothing() {
     let asked = prompt(1_000, 4);
