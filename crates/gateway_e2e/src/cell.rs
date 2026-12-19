@@ -905,7 +905,11 @@ impl Cell {
                         at()
                     );
                     if answers.attempts.is_some() {
-                        self.check_attempts_ids(of, &at)?;
+                        self.check_receipt_ids(of, "attempts", &at)?;
+                    } else if answers.in_turn == Some(Some(true))
+                        && self.workers.iter().any(Worker::is_pair_side)
+                    {
+                        self.check_receipt_ids(of, "in_turn", &at)?;
                     }
                     for (word, order) in [
                         ("ended_before", &answers.ended_before),
@@ -1046,7 +1050,7 @@ impl Cell {
         request_id_headers(&self.gateway.args)
     }
 
-    fn check_attempts_ids(&self, of: &str, at: &impl Fn() -> String) -> Result<()> {
+    fn check_receipt_ids(&self, of: &str, word: &str, at: &impl Fn() -> String) -> Result<()> {
         let has_grpc = self.workers.iter().any(Worker::speaks_grpc);
         let id_headers = self.request_id_headers();
         let mut ids = Vec::new();
@@ -1079,7 +1083,7 @@ impl Cell {
                     Some(SelectedRequestId::Transport(name)) => {
                         bail!(
                             "{}: the gateway selects HTTP transport header `{name}` as its \
-                             request ID for send `{}`, so `attempts` cannot guarantee unique IDs \
+                             request ID for send `{}`, so `{word}` cannot guarantee unique IDs \
                              across requests",
                             at(),
                             send.name
@@ -1097,7 +1101,7 @@ impl Cell {
                                 send.name != of,
                                 "{}: the send `{of}` carries an empty `body.rid`, and gRPC \
                                  requests carry `body.rid` instead of `x-request-id`, so \
-                                 `attempts` cannot match its receipts",
+                                 `{word}` cannot match its receipts",
                                 at()
                             );
                         }
@@ -1112,7 +1116,7 @@ impl Cell {
                                 send.name != of,
                                 "{}: the send `{of}` carries a non-string `body.rid`, and gRPC \
                                  requests carry `body.rid` instead of `x-request-id`, so \
-                                 `attempts` cannot match its receipts",
+                                 `{word}` cannot match its receipts",
                                 at()
                             );
                         }
@@ -1131,7 +1135,7 @@ impl Cell {
                     ""
                 };
                 bail!(
-                    "{}: the send `{of}` sends one literal {} on every request, so `attempts` \
+                    "{}: the send `{of}` sends one literal {} on every request, so `{word}` \
                      cannot tell its requests apart{note}",
                     at(),
                     left.kind
@@ -1148,7 +1152,7 @@ impl Cell {
                         {
                             bail!(
                                 "{}: the send `{of}` reuses `{shared}` across {} and {}, so \
-                                 `attempts` cannot tell its requests apart",
+                                 `{word}` cannot tell its requests apart",
                                 at(),
                                 left.kind,
                                 right.kind
@@ -1165,7 +1169,7 @@ impl Cell {
                     };
                     bail!(
                         "{}: the send `{of}` shares `{shared}` ({}) with send `{}` ({}), so \
-                         `attempts` cannot tell their requests apart",
+                         `{word}` cannot tell their requests apart",
                         at(),
                         own.kind,
                         other.send,

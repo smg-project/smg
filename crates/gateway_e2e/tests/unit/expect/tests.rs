@@ -461,11 +461,16 @@ fn a_pairs_prefill_workers_are_held_to_their_turns_by_each_requests_receipts() {
     assert_eq!(found(PAIR, &pairs), broken(2, "\"p1\""));
     let mirrored = [(p1, "d1"), (p2, "d2"), (p2, "d1"), (p1, "d2")];
     assert_eq!(found(PAIR, &mirrored), broken(3, "\"p2\""));
-    // A request that no prefill worker received, or two, has no turn.
+    // A request with no prefill receipt, or two, even two of one worker, has no turn.
     let lost = [(p1, "d1"), (&[][..], "d2"), (p1, "d1")];
     assert_eq!(found(PAIR, &lost), broken(2, ""));
     let twice = [(p1, "d1"), (&["p2", "p1"][..], "d2")];
     assert_eq!(found(PAIR, &twice), broken(2, "\"p2\", \"p1\""));
+    let again = [(p1, "d1"), (&["p1", "p1"][..], "d2")];
+    assert_eq!(found(PAIR, &again), broken(2, "\"p1\", \"p1\""));
+    // One prefill worker that serves every request serves rounds of one.
+    let alone = [(p1, "d1"), (p1, "d2"), (p1, "d1"), (p1, "d2")];
+    assert_eq!(found(PAIR, &alone), Vec::<String>::new());
     // Each side is read alone: the decode workers out of turn are the answers' finding.
     let decode = [(p1, "d1"), (p2, "d1"), (p1, "d2"), (p2, "d2")];
     assert_eq!(
@@ -478,43 +483,79 @@ fn a_pairs_prefill_workers_are_held_to_their_turns_by_each_requests_receipts() {
 }
 
 #[test]
-fn a_pairs_requests_that_share_an_id_break_the_prefill_turns() {
+fn a_pairs_prefill_turns_are_not_read_from_an_ambiguous_request_id() {
     use crate::receipts::{Receipt, Receipts};
 
-    let mut receipts = Receipts::default();
-    for number in 0..2 {
-        receipts.issue("burst", number, None, false, Some("same"), None);
-    }
-    receipts.ingest(
-        (1..)
-            .zip(["p1", "d1", "p2", "d2"])
-            .map(|(arrived, worker)| Receipt {
-                worker: worker.to_string(),
+    // Each request's send and ID, and each receipt's worker, header ID and gRPC wire ID.
+    let found = |sent: &[(&str, &str)], received: &[(&str, Option<&str>, &str)]| {
+        let mut receipts = Receipts::default();
+        for (number, (send, id)) in (0..).zip(sent) {
+            receipts.issue(send, number, None, false, Some(id), None);
+        }
+        let records = (1..)
+            .zip(received)
+            .map(|(arrived, (worker, header, wire))| Receipt {
+                worker: (*worker).to_string(),
                 role: None,
                 seq: arrived,
                 arrived_unix_ns: arrived,
-                request_id: String::new(),
-                x_request_id: Some("same".to_string()),
-            }),
-    );
-    let burst = ["d1", "d2"].map(|decode| Answer {
-        id: "same".to_string(),
-        ..answer(200, Some(decode), 2)
-    });
-    let seen = Seen {
-        receipts,
-        ..seen_of(burst.to_vec())
-    };
-    assert_eq!(
+                request_id: (*wire).to_string(),
+                x_request_id: header.map(str::to_string),
+            });
+        receipts.ingest(records);
+        let burst = sent
+            .iter()
+            .filter(|(send, _)| *send == "burst")
+            .map(|(_, id)| Answer {
+                id: (*id).to_string(),
+                ..answer(200, Some("d1"), 2)
+            })
+            .collect();
         findings_among(
             PAIR,
-            &seen,
-            "  - answers: { of: burst, status: 200, in_turn: true }"
+            &Seen {
+                receipts,
+                ..seen_of(burst)
+            },
+            "  - answers: { of: burst, status: 200, in_turn: true }",
+        )
+    };
+    let unread = |id: &str, why: &str| {
+        vec![format!(
+            "`burst`: answer 1 has an ambiguous request id, so `in_turn` cannot tell its prefill \
+             receipts apart (id `{id}`: {why})"
+        )]
+    };
+    // A gRPC request of two prompts: the receipt of its first prompt matches the other
+    // request too and is set aside, which leaves it the one receipt of its second prompt.
+    let first = "job-p0-01945a2b-1234-7def-89ab-cdef01234567";
+    let second = "job-p1-01945a2b-1234-7def-89ab-cdef01234567";
+    assert_eq!(
+        found(
+            &[("burst", "job"), ("other", "job-p0")],
+            &[("p1", None, first), ("p2", None, second)]
         ),
-        [
-            "`burst`: the prefill workers did not serve in turn from answer 1 \
-          (request `same`, prefill receipts of [])"
-        ]
+        unread(
+            "job",
+            &format!("receipt `{first}` matches multiple requests (job, job-p0)")
+        )
+    );
+    // Two requests of one ID, whose prefill workers p1 and p2 served in turn.
+    let same = Some("same");
+    assert_eq!(
+        found(
+            &[("burst", "same"), ("burst", "same")],
+            &[
+                ("p1", same, ""),
+                ("d1", same, ""),
+                ("p2", same, ""),
+                ("d1", same, "")
+            ]
+        ),
+        unread(
+            "same",
+            "request id `same` is shared by 2 requests (same, same)"
+        )
     );
 }
 

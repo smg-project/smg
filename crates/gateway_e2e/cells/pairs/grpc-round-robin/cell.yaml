@@ -25,6 +25,15 @@ expect:
       in_turn: true
       attempts: 2
   - received: { p1: 3, p2: 3, d1: 3, d2: 3 }
+  # The gateway's own count of the requests it sent each prefill worker.
+  - metric:
+      name: smg_worker_requests_total
+      labels: { worker: "${p1}" }
+      is: 3
+  - metric:
+      name: smg_worker_requests_total
+      labels: { worker: "${p2}" }
+      is: 3
   - metric:
       name: smg_worker_selection_total
       labels: { policy: prefill_rr }

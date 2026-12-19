@@ -270,8 +270,9 @@ fn end_times(target: &EndOrder, seen: &Seen) -> Result<Vec<Option<Duration>>, St
     }
 }
 
-/// The finding where a pair's prefill workers did not serve in turn. A request
-/// whose receipts name no prefill worker, or several, breaks the turns there.
+/// The finding where a pair's prefill workers did not serve in turn, or where
+/// an ambiguous request ID leaves their turns unread. A request with no
+/// prefill receipt, or more than one, breaks the turns there.
 fn prefill_out_of_turn(
     of: &str,
     got: &[Answer],
@@ -285,6 +286,16 @@ fn prefill_out_of_turn(
         .collect();
     if prefill.is_empty() {
         return None;
+    }
+    for (index, answer) in got.iter().enumerate() {
+        if let Some(why) = receipts.ambiguity(&answer.id) {
+            return Some(format!(
+                "`{of}`: answer {} has an ambiguous request id, so `in_turn` cannot tell its \
+                 prefill receipts apart (id `{}`: {why})",
+                index + 1,
+                answer.id
+            ));
+        }
     }
     let received = |answer: &Answer| {
         let mut by = receipts.workers_of(&answer.id);
