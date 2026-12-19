@@ -6877,20 +6877,52 @@ mod tests {
                     assert_eq!(placed.url(), URL);
                     placed
                 };
-                let placed = first_controller_pick(counted, &turn).await;
+                // The turn the controller's answer places times one answered
+                // single ask; a late answer leaves that turn to the gateway.
+                let timed_turn = || async {
+                    let [answered, unanswered] = asks_timed(counted, "single");
+                    let pick = turn().await;
+                    if counted_for_the_controller(counted) {
+                        let after = asks_timed(counted, "single");
+                        assert_eq!(after, [answered + 1, unanswered], "one single ask");
+                    }
+                    pick
+                };
+                let placed = first_controller_pick(counted, &timed_turn).await;
                 placed.take_count().count();
                 drop(placed);
                 assert_eq!(placed_without_controller(&app, &[]), 0);
 
                 stop.send(()).expect("the controller still serves");
                 until("the session's end", || !link(&app).stands()).await;
+                let before = asks_timed(counted, "single");
                 let placed = turn().await;
                 assert!(!placed.tells_end());
                 placed.take_count().count();
                 assert_eq!(placed_without_controller(&app, &[]), 1);
+                assert_eq!(asks_timed(counted, "single"), before, "no ask leaves");
             };
             let (served, ()) = tokio::join!(served, gateway);
             served.expect("the controller stops clean");
+        }
+
+        #[test]
+        fn one_cancelled_single_ask_records_one_unanswered_round_trip() {
+            counted_alone(|counted| {
+                over_two_wires(move |app, stage| async move {
+                    let asking = asking(&stage);
+                    let ask = || {
+                        let inputs = PlacementInputs::default();
+                        let pool = RoutingPool::GrpcPipelineRegular;
+                        let stated = placement::Stated::nothing();
+                        asking.ask(&app.worker_registry, MODEL, pool, None, &inputs, stated)
+                    };
+                    drop(ask());
+                    assert_eq!(asks_timed(&counted, "single"), [0, 0], "never polled");
+                    assert!(ask().now_or_never().is_none(), "waiting for the answer");
+                    assert_eq!(asks_timed(&counted, "single"), [0, 1]);
+                })
+            });
         }
 
         /// The stage's ask states the request's caller, as its selection
