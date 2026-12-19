@@ -12,9 +12,9 @@ use std::{
 use tokio::{net::TcpSocket, sync::mpsc::unbounded_channel, time};
 
 use super::{
-    owner,
+    owner, quiet,
     reads_pushes::{answers, engine_under, spec_file, taken},
-    settings, until, LinkKeeper, Serving, WorkerFollowerSettings, WAIT,
+    settings, until, Leading, LinkKeeper, Serving, WorkerFollowerSettings, WAIT,
 };
 use crate::{
     document::operator::test_support::{LEAST_LOAD, RANDOM},
@@ -127,6 +127,36 @@ async fn a_stop_empties_the_cell_first_and_a_request_that_took_its_own_keeps_the
     let counts = || without_controller(engine).is_some_and(|alone| alone > 0.0);
     until("the seconds from the session's end", counts).await;
     controller.stop().await;
+}
+
+/// A stopped keeper's session, held by a request, ends behind the welcome
+/// of a second keeper on the same engine: the page still reads 0 seconds.
+#[tokio::test]
+async fn a_stopped_keepers_late_session_end_does_not_mark_its_replacement_away() {
+    let engine = engine_under(LEAST_LOAD);
+    let mut older = Leading::start(|_| quiet()).await;
+    let (replaced, cell, _) = asked_through(settings(older.address).with_engine(engine));
+    let served = older.session().await;
+    until("the older session", || replaced.link().stands()).await;
+    let own = cell.get().expect("the cell holds what a request asks");
+    replaced.stop().await;
+
+    let newer = Leading::start(|_| quiet()).await;
+    let (keeper, _, _) = asked_through(settings(newer.address).with_engine(engine));
+    until("the newer session", || keeper.link().stands()).await;
+    assert!(own.link.stands(), "the request holds the older session");
+    assert_eq!(without_controller(engine), Some(0.0), "a session stands");
+
+    drop(own);
+    time::timeout(WAIT, served.closed())
+        .await
+        .expect("the older session ends at its controller");
+    let alone = without_controller(engine);
+    assert_eq!(alone, Some(0.0), "the page reads the newer session");
+
+    keeper.stop().await;
+    let counts = || without_controller(engine).is_some_and(|alone| alone > 0.0);
+    until("the seconds from the newer session's end", counts).await;
 }
 
 /// A cell does not outlive its keeper: a keeper dropped unstopped empties

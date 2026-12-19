@@ -170,6 +170,7 @@ impl PlacedByHost {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Followed {
     session: Session,
+    generation: u64,
     list_written: Option<Instant>,
 }
 
@@ -186,15 +187,25 @@ enum Session {
 
 #[cfg(feature = "follower")]
 impl InProcess {
-    /// The host's link keeper says whether its link holds a session from here: none at the
-    /// keeper's start and from each session's end. No request's road calls it.
-    pub(crate) fn controller_session(&self, stands: bool) {
-        let session = if stands {
-            Session::Stands
-        } else {
-            Session::Away(Instant::now())
-        };
-        self.followed.lock().session = session;
+    /// The host's link keeper starts: no session from here. No request's road calls these three.
+    pub(crate) fn link_keeper_started(&self) {
+        self.followed.lock().session = Session::Away(Instant::now());
+    }
+
+    pub(crate) fn controller_session_started(&self) -> u64 {
+        let mut followed = self.followed.lock();
+        followed.session = Session::Stands;
+        followed.generation += 1;
+        followed.generation
+    }
+
+    /// An end that names a session older than the one started last changes nothing: a stopped
+    /// keeper's session, held by a request, can end behind the start of a later keeper's.
+    pub(crate) fn controller_session_ended(&self, generation: u64) {
+        let mut followed = self.followed.lock();
+        if followed.generation == generation {
+            followed.session = Session::Away(Instant::now());
+        }
     }
 
     /// The keeper's watch wrote the host's worker list: a whole list, or one change to it.
@@ -206,6 +217,7 @@ impl InProcess {
         let Followed {
             session,
             list_written,
+            ..
         } = *self.followed.lock();
         let now = Instant::now();
         let since = |then: Instant| now.saturating_duration_since(then).as_secs_f64();

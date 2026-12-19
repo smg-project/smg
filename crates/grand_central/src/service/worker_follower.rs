@@ -408,7 +408,7 @@ impl LinkKeeper {
         if let Some(engine) = settings.engine {
             link.read_spec_from(engine.digest_in_force());
             // The engine's page counts the host's time with no session from here.
-            engine.controller_session(false);
+            engine.link_keeper_started();
         }
         let (progress, first_snapshot) = watch::channel(false);
         let kept = link.clone();
@@ -712,10 +712,10 @@ fn lead_lost(error: &Error) -> bool {
     reason = "the task ends with its session, and a shutdown waits for no gauge"
 )]
 fn standing(engine: &'static InProcess, mut ended: watch::Receiver<()>) -> JoinHandle<()> {
-    engine.controller_session(true);
+    let session = engine.controller_session_started();
     tokio::spawn(async move {
         let _ = ended.changed().await;
-        engine.controller_session(false);
+        engine.controller_session_ended(session);
     })
 }
 

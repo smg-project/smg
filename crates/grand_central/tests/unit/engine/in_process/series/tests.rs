@@ -166,18 +166,27 @@ async fn a_keepers_word_dates_the_two_gauges_of_its_controller() {
     };
     assert_eq!(gauges(), [None, None], "no keeper told the engine");
 
-    engine.controller_session(false);
+    engine.link_keeper_started();
     tokio::time::advance(Duration::from_secs(90)).await;
     assert_eq!(gauges(), [Some(90.0), None], "from the keeper's start");
 
-    engine.controller_session(true);
+    let session = engine.controller_session_started();
     engine.list_written();
     tokio::time::advance(Duration::from_secs(40)).await;
     assert_eq!(gauges(), [Some(0.0), Some(40.0)], "a session stands");
 
-    engine.controller_session(false);
+    engine.controller_session_ended(session);
     tokio::time::advance(Duration::from_millis(1500)).await;
     assert_eq!(gauges(), [Some(1.5), Some(41.5)], "from the session's end");
+
+    let older = engine.controller_session_started();
+    let newer = engine.controller_session_started();
+    engine.controller_session_ended(older);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(gauges()[0], Some(0.0), "the newer session stands");
+    engine.controller_session_ended(newer);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(gauges()[0], Some(2.0), "from the newer session's end");
 }
 
 #[test]
