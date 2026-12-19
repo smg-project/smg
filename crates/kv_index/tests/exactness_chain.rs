@@ -935,3 +935,62 @@ fn twins_never_panic_and_never_overstate_the_reference() {
         );
     }
 }
+
+/// Reduced from the twins case at `KV_INDEX_EXACTNESS_SEED=424242` (320 events, a 65-block
+/// query) to six events, two workers and two distinct blocks. Worker `a` holds one block under
+/// two engine hashes (a twin) and removes the first. Worker `b` stores another block. `a`
+/// stores its block again under the first hash, then removes the twin. The engine still holds
+/// the block under its first hash, so `a` scores 1. The reference used to drop the place with
+/// either hash and answered `{}`.
+#[test]
+fn a_twin_removed_after_its_block_was_stored_again_keeps_the_block() {
+    let production = ChainIndex::new();
+    let mut reference = ReferenceIndexer::new();
+    let a = production.intern_worker("http://a:8000").unwrap();
+    let b = production.intern_worker("http://b:8000").unwrap();
+    let (mut map_a, mut map_b) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let query = vec![content(1, 0)];
+    let block = blocks_of(&query);
+    let twin = [StoredBlock {
+        seq_hash: SequenceHash(block[0].seq_hash.0 ^ 0x7777_0000_0000_0001),
+        content_hash: block[0].content_hash,
+    }];
+    let other = blocks_of(&[content(2, 0)]);
+    // 1. `a` stores the block under its first name.
+    production
+        .apply_stored(a, &block, None, &mut map_a)
+        .unwrap();
+    reference.apply_stored(a, &block, None).unwrap();
+    // 2. `a` stores the same block at the same place under a second name: the twin.
+    production.apply_stored(a, &twin, None, &mut map_a).unwrap();
+    reference.apply_stored(a, &twin, None).unwrap();
+    // 3. `a` removes the first name.
+    production.apply_removed(a, &[block[0].seq_hash], &mut map_a);
+    reference.apply_removed(a, &[block[0].seq_hash]);
+    // 4. `b` stores another block.
+    production
+        .apply_stored(b, &other, None, &mut map_b)
+        .unwrap();
+    reference.apply_stored(b, &other, None).unwrap();
+    // 5. `a` stores the block again under its first name.
+    production
+        .apply_stored(a, &block, None, &mut map_a)
+        .unwrap();
+    reference.apply_stored(a, &block, None).unwrap();
+    // 6. `a` removes the twin name.
+    production.apply_removed(a, &[twin[0].seq_hash], &mut map_a);
+    reference.apply_removed(a, &[twin[0].seq_hash]);
+
+    let produced: BTreeMap<u32, u32> = production
+        .find_matches(&query, false)
+        .scores
+        .into_iter()
+        .collect();
+    // The reference's own list of blocks still holds the block for `a`.
+    assert!(reference
+        .blocks()
+        .iter()
+        .any(|held| held.0 == a && held.2 == query[0]));
+    assert_eq!(produced.get(&a), Some(&1));
+    assert_eq!(produced, reference.find_matches(&query));
+}
