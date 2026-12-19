@@ -1164,3 +1164,186 @@ fn built_vision_processors_are_read_while_another_reader_holds_the_entry() {
         );
     });
 }
+
+/// A local checkpoint directory that ships `tekken.json` with an `image` block
+/// and no `config.json` loads as a Mistral3/Pixtral configuration with
+/// `mistral_common` sizing; a text-only `tekken.json` caches a no-spec config
+/// that yields a path-free 400 `RequestRefusal` on the router (matching a
+/// text-only `config.json`); a malformed `tekken.json` remains an uncached
+/// `DeploymentFault`; and an existing `config.json` keeps precedence.
+#[tokio::test]
+async fn get_or_load_derives_mistral3_config_from_tekken_json_when_config_json_is_absent() {
+    use llm_multimodal::{MediaContentPart, ModelMetadata};
+    use llm_tokenizer::mock::MockTokenizer;
+
+    let tekken_only = TempDir::new().unwrap();
+    fs::write(
+        tekken_only.path().join("tekken.json"),
+        r#"{
+            "config": {"version": "v15"},
+            "vocab": [],
+            "special_tokens": [
+                {"rank": 10, "token_str": "[IMG]", "is_control": true},
+                {"rank": 12, "token_str": "[IMG_BREAK]", "is_control": true},
+                {"rank": 13, "token_str": "[IMG_END]", "is_control": true}
+            ],
+            "image": {
+                "image_patch_size": 14,
+                "max_image_size": 1540,
+                "spatial_merge_size": 2
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let registry = Arc::new(MultimodalConfigRegistry::new());
+    let loaded = registry
+        .get_or_load("tok-tekken", tekken_only.path().to_str().unwrap())
+        .await
+        .expect("tekken.json with image block must load");
+    assert_eq!(loaded.config["model_type"], "mistral3");
+    assert_eq!(loaded.config["spatial_merge_size"], 2);
+    assert_eq!(loaded.config["image_token_index"], 10);
+    assert_eq!(
+        loaded.preprocessor_config.image_processor_type.as_deref(),
+        Some("MistralCommonImageProcessor")
+    );
+
+    let mock =
+        MockTokenizer::new().with_tokens(&[("[IMG]", 10), ("[IMG_BREAK]", 12), ("[IMG_END]", 13)]);
+    let tokenizer = super::super::RegistryTokenizer(&mock);
+    let model_registry = ModelRegistry::default();
+    let spec = model_registry
+        .lookup(&ModelMetadata {
+            model_id: "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+            tokenizer: &tokenizer,
+            config: &loaded.config,
+        })
+        .expect("Mistral3Spec must match tekken-derived config");
+    assert_eq!(spec.name(), "mistral3");
+    let processors = loaded.vision_processors(spec);
+    let image_proc = processors.image().expect("image processor must build");
+    // 1541x29 distinguishes mistral_common `round()` (55x2 = 110 tokens) from HF `floor()` (55x1 = 55).
+    assert_eq!(image_proc.calculate_num_tokens(1541, 29).unwrap(), 110);
+
+    // Text-only tekken.json (no `image` block) caches a no-spec config and
+    // refuses image requests on the router with a path-free 400 RequestRefusal.
+    let text_only = TempDir::new().unwrap();
+    let text_only_tekken = text_only.path().join("tekken.json");
+    fs::write(
+        &text_only_tekken,
+        r#"{"config": {"version": "v15"}, "vocab": []}"#,
+    )
+    .unwrap();
+    let loaded_text = registry
+        .get_or_load("tok-text-only", text_only.path().to_str().unwrap())
+        .await
+        .expect("text-only tekken.json must load and cache a no-spec config");
+    assert!(
+        model_registry
+            .lookup(&ModelMetadata {
+                model_id: "mistralai/Mistral-Text-Only",
+                tokenizer: &tokenizer,
+                config: &loaded_text.config,
+            })
+            .is_none(),
+        "text-only tekken.json must match no multimodal spec"
+    );
+    // Removing the file proves the second call is served from the cache.
+    fs::remove_file(&text_only_tekken).unwrap();
+    let cached_text = registry
+        .get_or_load("tok-text-only", text_only.path().to_str().unwrap())
+        .await
+        .expect("cached text-only tekken entry avoids re-resolution");
+    assert!(Arc::ptr_eq(&loaded_text, &cached_text));
+
+    let mut router_components = MultimodalComponents::new(
+        Arc::clone(&registry),
+        None,
+        None,
+        &MultimodalSettings::default(),
+    )
+    .unwrap();
+    router_components.processing = MmProcessingMode::Router;
+    let plan = super::super::MediaPlan::new([MediaContentPart::ImageUrl {
+        url: Arc::new("https://example.com/a.png".to_string()),
+        detail: None,
+        uuid: None,
+        max_long_side_pixel: None,
+    }]);
+    let refusal = super::super::prepare_placeholder_tokens(
+        &plan,
+        "mistralai/Mistral-Text-Only",
+        &mock,
+        &router_components,
+        "tok-text-only",
+        text_only.path().to_str().unwrap(),
+        &HashMap::new(),
+        |_| true,
+    )
+    .await
+    .expect_err("router mode refuses images for text-only tekken model");
+    assert!(
+        super::super::RequestRefusal::is(&refusal),
+        "text-only tekken model must be RequestRefusal (400): {refusal:#}"
+    );
+    assert!(
+        !DeploymentFault::is(&refusal),
+        "text-only tekken model must not be DeploymentFault (500): {refusal:#}"
+    );
+    let refusal_text = refusal.to_string();
+    assert!(
+        !refusal_text.contains(text_only.path().to_str().unwrap())
+            && !refusal_text.contains("tekken.json"),
+        "refusal message must stay path-free: {refusal_text}"
+    );
+
+    // Malformed tekken.json (invalid JSON or zero image field) remains an
+    // uncached DeploymentFault (500).
+    for (id, body) in [
+        ("tok-bad-json", "{ not json"),
+        (
+            "tok-zero-patch",
+            r#"{"image": {"image_patch_size": 0, "max_image_size": 1540}}"#,
+        ),
+    ] {
+        let malformed = TempDir::new().unwrap();
+        fs::write(malformed.path().join("tekken.json"), body).unwrap();
+        let err = registry
+            .get_or_load(id, malformed.path().to_str().unwrap())
+            .await
+            .expect_err("malformed tekken.json must fail");
+        assert!(
+            DeploymentFault::is(&err),
+            "{id}: malformed tekken.json must be DeploymentFault: {err:#}"
+        );
+        assert!(
+            registry.get(id).is_none(),
+            "{id}: DeploymentFault must not be cached"
+        );
+    }
+
+    // When both config.json and tekken.json exist, config.json takes precedence.
+    let both = TempDir::new().unwrap();
+    fs::write(
+        both.path().join("config.json"),
+        r#"{"model_type": "mistral3", "spatial_merge_size": 2, "vision_config": {"patch_size": 14, "image_size": 1540}}"#,
+    )
+    .unwrap();
+    fs::write(
+        both.path().join("tekken.json"),
+        r#"{"image": {"image_patch_size": 14, "max_image_size": 1540, "spatial_merge_size": 2}}"#,
+    )
+    .unwrap();
+    let loaded_both = registry
+        .get_or_load("tok-both", both.path().to_str().unwrap())
+        .await
+        .expect("config.json must load");
+    assert!(
+        loaded_both
+            .preprocessor_config
+            .image_processor_type
+            .is_none(),
+        "config.json path must not switch to MistralCommonImageProcessor"
+    );
+}
