@@ -1666,10 +1666,134 @@ async fn a_work_that_never_ends_after_its_own_failed_result_is_dropped_at_the_wi
     assert_eq!(registry.in_flight(), 0);
 }
 
+enum WriteAction {
+    Fail(ResponseStorageError),
+    FailGated {
+        reached: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    },
+    CommitThenTimeout(Duration),
+}
+
+struct ScriptedUnstoredStorage {
+    inner: MemoryResponseStorage,
+    read_failures: AtomicUsize,
+    write_actions: Mutex<std::collections::VecDeque<WriteAction>>,
+    update_attempts: AtomicUsize,
+    reject_output_writes: AtomicBool,
+    rejected_attempts: AtomicUsize,
+    expirations: Mutex<Vec<(String, Duration)>>,
+}
+
+impl ScriptedUnstoredStorage {
+    fn new() -> Self {
+        Self {
+            inner: MemoryResponseStorage::new(),
+            read_failures: AtomicUsize::new(0),
+            write_actions: Mutex::new(std::collections::VecDeque::new()),
+            update_attempts: AtomicUsize::new(0),
+            reject_output_writes: AtomicBool::new(false),
+            rejected_attempts: AtomicUsize::new(0),
+            expirations: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn fail_reads(&self, count: usize) {
+        self.read_failures.store(count, Ordering::SeqCst);
+    }
+
+    fn push_write_action(&self, action: WriteAction) {
+        self.write_actions.lock().push_back(action);
+    }
+
+    fn reject_output_writes(&self) {
+        self.reject_output_writes.store(true, Ordering::SeqCst);
+    }
+
+    fn update_attempts(&self) -> usize {
+        self.update_attempts.load(Ordering::SeqCst)
+    }
+
+    fn rejected_attempts(&self) -> usize {
+        self.rejected_attempts.load(Ordering::SeqCst)
+    }
+
+    fn expirations(&self) -> Vec<(String, Duration)> {
+        self.expirations.lock().clone()
+    }
+}
+
+response_storage_over! {
+    ScriptedUnstoredStorage.inner;
+    passes store_response, store_response_if_open, delete_response, list_identifier_responses, delete_identifier_responses;
+    async fn get_response(
+        &self,
+        response_id: &ResponseId,
+    ) -> Result<Option<StoredResponse>, ResponseStorageError> {
+        let left = self.read_failures.load(Ordering::SeqCst);
+        if left > 0 {
+            self.read_failures.store(left - 1, Ordering::SeqCst);
+            return Err(ResponseStorageError::Unavailable(
+                "read connection refused".to_string(),
+            ));
+        }
+        self.inner.get_response(response_id).await
+    }
+
+    async fn update_response_object_if_open(
+        &self,
+        id: &ResponseId,
+        raw_response: Value,
+    ) -> Result<ConditionalStore, ResponseStorageError> {
+        self.update_attempts.fetch_add(1, Ordering::SeqCst);
+        if self.reject_output_writes.load(Ordering::SeqCst)
+            && raw_response["output"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        {
+            self.rejected_attempts.fetch_add(1, Ordering::SeqCst);
+            return Err(ResponseStorageError::Rejected(
+                "hook rejected generated output".to_string(),
+            ));
+        }
+        let action = self.write_actions.lock().pop_front();
+        match action {
+            Some(WriteAction::Fail(err)) => Err(err),
+            Some(WriteAction::FailGated { reached, release }) => {
+                let _ = reached.send(());
+                let _ = release.await;
+                Err(ResponseStorageError::Unavailable(
+                    "connection refused".to_string(),
+                ))
+            }
+            Some(WriteAction::CommitThenTimeout(delay)) => {
+                let _ = self
+                    .inner
+                    .update_response_object_if_open(id, raw_response)
+                    .await?;
+                tokio::time::sleep(delay).await;
+                Err(ResponseStorageError::Timeout(
+                    "index refresh timed out".to_string(),
+                ))
+            }
+            None => self.inner.update_response_object_if_open(id, raw_response).await,
+        }
+    }
+
+    async fn expire_response(
+        &self,
+        response_id: &ResponseId,
+        after: Duration,
+    ) -> Result<(), ResponseStorageError> {
+        self.expirations.lock().push((response_id.0.clone(), after));
+        self.inner.expire_response(response_id, after).await
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unstored_failed_background_response_retries_transient_store_errors() {
-    let flaky = Arc::new(FlakyStorage::new());
-    let storage: Arc<dyn ResponseStorage> = flaky.clone();
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let storage: Arc<dyn ResponseStorage> = scripted.clone();
     let request = unstored_request();
     store_record(
         &storage,
@@ -1683,14 +1807,137 @@ async fn an_unstored_failed_background_response_retries_transient_store_errors()
 
     let registry = Arc::new(BackgroundResponses::new(4));
     let slot = registry.admit("resp_u_fail").unwrap();
-    let flaky_work = flaky.clone();
+    let scripted_work = scripted.clone();
     let store_work = storage.clone();
     let req_work = request.clone();
+    let before = Arc::new(AtomicUsize::new(0));
+    let before_work = before.clone();
     drive(storage.clone(), None, slot, async move {
-        // Two transient storage failures during `finish_unstored`: the first fails
-        // the initial attempt, the second fails retry 1, retry 2 succeeds.
-        flaky_work.fail_next(2);
+        // Two transient conditional-write failures during `finish_unstored`:
+        // attempt 1 fails with Unavailable, attempt 2 fails with Timeout, attempt 3 succeeds.
+        before_work.store(scripted_work.update_attempts(), Ordering::SeqCst);
+        scripted_work.push_write_action(WriteAction::Fail(ResponseStorageError::Unavailable(
+            "connection refused".to_string(),
+        )));
+        scripted_work.push_write_action(WriteAction::Fail(ResponseStorageError::Timeout(
+            "write timed out".to_string(),
+        )));
         let failed = failed_response_with_output("resp_u_fail", &req_work);
+        super::super::utils::persist_response_if_needed(
+            Arc::new(smg_data_connector::MemoryConversationStorage::new()),
+            Arc::new(smg_data_connector::MemoryConversationItemStorage::new()),
+            store_work,
+            std::borrow::Cow::Owned(failed),
+            &req_work,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            scripted_work.update_attempts() - before_work.load(Ordering::SeqCst),
+            3,
+            "finish_unstored must make 3 conditional-write attempts across 2 transient failures"
+        );
+        Ok(())
+    })
+    .await;
+
+    let raw = stored_raw(&storage, "resp_u_fail").await;
+    assert_eq!(raw["status"], "failed", "{raw}");
+    assert_eq!(
+        raw["error"]["code"], "model_not_found",
+        "unstored background response must preserve the original error after retrying transient store errors: {raw}"
+    );
+    assert_eq!(raw["store"], false, "{raw}");
+    assert_eq!(
+        scripted.update_attempts() - before.load(Ordering::SeqCst),
+        3,
+        "drive fallback must not rewrite after finish_unstored succeeded"
+    );
+    assert_eq!(registry.in_flight(), 0);
+
+    tokio::time::sleep(UNSTORED_RETENTION + Duration::from_secs(1)).await;
+    assert_eq!(
+        stored_raw(&storage, "resp_u_fail").await,
+        Value::Null,
+        "retried unstored record is retired after its polling window"
+    );
+
+    // Gate attempt 1 so cancellation lands strictly between attempt 1 and attempt 2.
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let storage: Arc<dyn ResponseStorage> = scripted.clone();
+    store_record(
+        &storage,
+        &queued_response("resp_u_cancel", &request),
+        &request,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let (reached_tx, reached_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    scripted.push_write_action(WriteAction::FailGated {
+        reached: reached_tx,
+        release: release_rx,
+    });
+    let raw_failed =
+        serde_json::to_value(failed_response_with_output("resp_u_cancel", &request)).unwrap();
+    let finish_store = storage.clone();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test awaits the task it spawns"
+    )]
+    let finish_task = tokio::spawn(async move {
+        finish_unstored(&finish_store, "resp_u_cancel", raw_failed, None).await;
+    });
+    reached_rx
+        .await
+        .expect("attempt 1 reaches update_response_object_if_open while record is open");
+    assert_eq!(scripted.update_attempts(), 1);
+    let inner_store: Arc<dyn ResponseStorage> = Arc::new(scripted.inner.clone());
+    assert_eq!(stored_status(&inner_store, "resp_u_cancel").await, "queued");
+    let _ = set_stored_status(&inner_store, "resp_u_cancel", "cancelled", None, None)
+        .await
+        .unwrap();
+    let _ = release_tx.send(());
+    finish_task.await.unwrap();
+    assert_eq!(
+        stored_status(&storage, "resp_u_cancel").await,
+        "cancelled",
+        "retried finish_unstored must not overwrite a record cancelled between attempts"
+    );
+    assert_eq!(
+        scripted.update_attempts(),
+        1,
+        "retry must stop on reading cancelled without a second conditional write"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn finish_unstored_does_not_retry_rejected_writes() {
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    scripted.reject_output_writes();
+    let storage: Arc<dyn ResponseStorage> = scripted.clone();
+    let request = unstored_request();
+    store_record(
+        &storage,
+        &queued_response("resp_u_reject", &request),
+        &request,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let registry = Arc::new(BackgroundResponses::new(4));
+    let slot = registry.admit("resp_u_reject").unwrap();
+    let store_work = storage.clone();
+    let req_work = request.clone();
+    let started = tokio::time::Instant::now();
+    drive(storage.clone(), None, slot, async move {
+        let failed = failed_response_with_output("resp_u_reject", &req_work);
         super::super::utils::persist_response_if_needed(
             Arc::new(smg_data_connector::MemoryConversationStorage::new()),
             Arc::new(smg_data_connector::MemoryConversationItemStorage::new()),
@@ -1706,50 +1953,92 @@ async fn an_unstored_failed_background_response_retries_transient_store_errors()
     })
     .await;
 
-    let raw = stored_raw(&storage, "resp_u_fail").await;
+    assert_eq!(
+        scripted.rejected_attempts(),
+        1,
+        "a storage-hook refusal must be submitted only once"
+    );
+    assert!(
+        started.elapsed() < STATUS_WATCH,
+        "a storage-hook refusal must not block through the retry window: {:?}",
+        started.elapsed()
+    );
+    let raw = stored_raw(&storage, "resp_u_reject").await;
     assert_eq!(raw["status"], "failed", "{raw}");
-    assert_eq!(
-        raw["error"]["code"], "model_not_found",
-        "unstored background response must preserve the original error after retrying transient store errors: {raw}"
-    );
-    assert_eq!(raw["store"], false, "{raw}");
-    assert!(flaky.calls() > 2, "must retry past transient failures");
+    assert_eq!(raw["error"]["code"], "server_error", "{raw}");
     assert_eq!(registry.in_flight(), 0);
+}
 
-    tokio::time::sleep(UNSTORED_RETENTION + Duration::from_secs(1)).await;
-    assert_eq!(
-        stored_raw(&storage, "resp_u_fail").await,
-        Value::Null,
-        "retried unstored record is retired after its polling window"
-    );
-
-    // If a cancel lands while the store was away, the retried write must not overwrite it.
-    let flaky = Arc::new(FlakyStorage::new());
-    let storage: Arc<dyn ResponseStorage> = flaky.clone();
+#[tokio::test(start_paused = true)]
+async fn finish_unstored_schedules_remaining_expiry_after_commit_then_timeout() {
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let storage: Arc<dyn ResponseStorage> = scripted.clone();
+    let request = unstored_request();
     store_record(
         &storage,
-        &queued_response("resp_u_cancel", &request),
+        &queued_response("resp_u_commit_timeout", &request),
         &request,
         None,
         None,
     )
     .await
     .unwrap();
-    flaky.fail_next(1);
-    let inner_store: Arc<dyn ResponseStorage> = Arc::new(flaky.inner.clone());
-    let _ = set_stored_status(&inner_store, "resp_u_cancel", "cancelled", None, None)
-        .await
-        .unwrap();
-    finish_unstored(
+
+    // Initial read fails; retry 1 commits the full result and times out during index refresh;
+    // retry 2 reads Terminal and must schedule expiry for the remaining polling window.
+    let timeout_delay = Duration::from_secs(5);
+    scripted.fail_reads(1);
+    scripted.push_write_action(WriteAction::CommitThenTimeout(timeout_delay));
+    let completed =
+        serde_json::to_value(completed_response("resp_u_commit_timeout", &request)).unwrap();
+    finish_unstored(&storage, "resp_u_commit_timeout", completed, None).await;
+    tokio::task::yield_now().await;
+
+    assert_eq!(scripted.update_attempts(), 1);
+    let expected_remaining = UNSTORED_RETENTION - timeout_delay - STATUS_WATCH;
+    assert_eq!(
+        scripted.expirations(),
+        vec![("resp_u_commit_timeout".to_string(), expected_remaining)],
+        "committed retry must schedule store expiry for the remaining polling window"
+    );
+    let raw = stored_raw(&storage, "resp_u_commit_timeout").await;
+    assert_eq!(raw["status"], "completed", "{raw}");
+    assert_eq!(raw["store"], false, "{raw}");
+
+    tokio::time::sleep(expected_remaining - Duration::from_secs(1)).await;
+    assert_eq!(
+        stored_status(&storage, "resp_u_commit_timeout").await,
+        "completed",
+        "record stays pollable through the remaining polling window"
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        stored_raw(&storage, "resp_u_commit_timeout").await,
+        Value::Null,
+        "record is retired once the remaining polling window elapses"
+    );
+
+    // An external close with a different status must not schedule another expiry.
+    store_record(
         &storage,
-        "resp_u_cancel",
-        serde_json::to_value(failed_response_with_output("resp_u_cancel", &request)).unwrap(),
+        &queued_response("resp_u_ext_cancel", &request),
+        &request,
+        None,
         None,
     )
-    .await;
+    .await
+    .unwrap();
+    let inner_store: Arc<dyn ResponseStorage> = Arc::new(scripted.inner.clone());
+    let _ = set_stored_status(&inner_store, "resp_u_ext_cancel", "cancelled", None, None)
+        .await
+        .unwrap();
+    let completed_cancel =
+        serde_json::to_value(completed_response("resp_u_ext_cancel", &request)).unwrap();
+    finish_unstored(&storage, "resp_u_ext_cancel", completed_cancel, None).await;
+    tokio::task::yield_now().await;
     assert_eq!(
-        stored_status(&storage, "resp_u_cancel").await,
-        "cancelled",
-        "retried finish_unstored must not overwrite a cancelled record"
+        scripted.expirations().len(),
+        1,
+        "external close must not reschedule store expiry"
     );
 }

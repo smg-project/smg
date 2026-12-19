@@ -81,13 +81,23 @@ fn is_result(status: &str) -> bool {
     persistence_utils::is_result_status(status)
 }
 
+fn output_ids(raw: &Value) -> impl Iterator<Item = &str> {
+    let items = raw["output"].as_array().into_iter().flatten();
+    items.filter_map(|i| i["id"].as_str().filter(|id| !id.is_empty()))
+}
+
 /// Only the work itself writes `completed`, `incomplete`, or `failed` with output item ids;
 /// an external close rewrites the open record, whose `output` is empty.
 fn is_own_terminal(raw: &Value) -> bool {
     let status = raw["status"].as_str().unwrap_or("");
-    let has_id = |item: &Value| item["id"].as_str().is_some_and(|id| !id.is_empty());
-    let output = raw["output"].as_array();
-    is_result(status) || (status == "failed" && output.is_some_and(|v| v.iter().any(has_id)))
+    is_result(status) || (status == "failed" && output_ids(raw).next().is_some())
+}
+
+fn is_own_commit(stored: &Value, raw: &Value) -> bool {
+    stored["store"] == false
+        && stored["status"] == raw["status"]
+        && output_ids(stored).eq(output_ids(raw))
+        && (is_own_terminal(raw) || (raw["error"].is_object() && stored["error"] == raw["error"]))
 }
 
 /// The in-flight background responses of this gateway.
@@ -268,13 +278,24 @@ pub(crate) async fn finish_unstored(
     request_context: Option<StorageRequestContext>,
 ) {
     raw["store"] = json!(false);
-    let status = raw["status"].as_str().unwrap_or("").to_string();
-    let write = |_| raw.clone();
-    match transition_retrying(storage, id, &status, request_context, STATUS_WATCH, write).await {
+    let status = raw["status"].as_str().unwrap_or("");
+    let mut wrote_at = None;
+    let write = |_| {
+        wrote_at.get_or_insert_with(tokio::time::Instant::now);
+        raw.clone()
+    };
+    let ctx = request_context.clone();
+    match transition_retrying(storage, id, status, ctx, STATUS_WATCH, write).await {
         Ok(Transition::Moved(_)) => debug!(
             response_id = %id,
             "Unstored background response finished; its record is kept for the polling window"
         ),
+        Ok(Transition::Terminal(stored)) if wrote_at.is_some() && is_own_commit(&stored, &raw) => {
+            let left =
+                UNSTORED_RETENTION.saturating_sub(wrote_at.map_or(Duration::ZERO, |t| t.elapsed()));
+            retire_unstored(storage, request_context, id, &stored, left);
+            debug!(response_id = %id, "Unstored background response committed earlier");
+        }
         Ok(Transition::Terminal(stored)) => debug!(
             response_id = %id,
             stored = stored["status"].as_str().unwrap_or(""),
@@ -322,7 +343,7 @@ async fn transition(
         under_context(request_context.clone(), update).await;
     let transition = transition?;
     if let Transition::Moved(raw) = &transition {
-        retire_unstored(storage, request_context, id, raw);
+        retire_unstored(storage, request_context, id, raw, UNSTORED_RETENTION);
     }
     Ok(transition)
 }
@@ -338,6 +359,7 @@ fn retire_unstored(
     request_context: Option<StorageRequestContext>,
     id: &str,
     raw: &Value,
+    after: Duration,
 ) {
     if raw["store"].as_bool().unwrap_or(true) || !is_terminal(raw["status"].as_str().unwrap_or(""))
     {
@@ -348,7 +370,7 @@ fn retire_unstored(
     tokio::spawn(async move {
         let expire = async {
             storage
-                .expire_response(&ResponseId::from(id.as_str()), UNSTORED_RETENTION)
+                .expire_response(&ResponseId::from(id.as_str()), after)
                 .await
         };
         let expired = under_context(request_context.clone(), expire).await;
@@ -360,7 +382,7 @@ fn retire_unstored(
                 "Failed to set the store's deadline on the unstored background response record; only this gateway's timer retires it"
             );
         }
-        tokio::time::sleep(UNSTORED_RETENTION).await;
+        tokio::time::sleep(after).await;
         let delete = async {
             storage
                 .delete_response(&ResponseId::from(id.as_str()))
@@ -426,7 +448,7 @@ pub(crate) fn spawn_unstored_sweeper(
     })
 }
 
-/// Retry storage errors within [`terminal_write_window`], waiting `every` between attempts.
+/// Retry transient storage errors within [`terminal_write_window`], waiting `every` between attempts.
 /// Warn on the first retry. The caller logs the outcome.
 async fn transition_retrying(
     storage: &Arc<dyn ResponseStorage>,
@@ -436,12 +458,13 @@ async fn transition_retrying(
     every: Duration,
     mut next: impl FnMut(Value) -> Value,
 ) -> Result<Transition, ResponseStorageError> {
+    use smg_data_connector::StorageFailure;
     let deadline = tokio::time::Instant::now() + terminal_write_window(every);
     let mut attempts = 0u32;
     loop {
         match transition(storage, id, request_context.clone(), &mut next).await {
             Ok(transition) => return Ok(transition),
-            Err(e) if tokio::time::Instant::now() < deadline => {
+            Err(e) if e.is_unavailable() && tokio::time::Instant::now() < deadline => {
                 if attempts == 0 {
                     warn!(
                         response_id = %id,
