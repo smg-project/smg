@@ -546,6 +546,7 @@ fn the_stores_counts_render_by_list_from_each_scrapes_own_read() {
             engine_faults: EngineFaults::default(),
         },
         outside: [2, 5],
+        list_unproven: false,
         shadows: None,
     };
     let rendered = metrics.render(
@@ -2021,6 +2022,55 @@ mod worker_loads {
             let controller = page(vec![gw], vec![("http://gw:1".to_owned(), response)]);
             assert_eq!(of(&controller), of(&recorder.handle().render()));
         }
+    }
+
+    /// The gauge counts the workers a breaker holds back: open, inside its timeout. One past
+    /// its timeout is not counted, and a scrape leaves it open for a decision's read to try.
+    #[test]
+    fn the_page_counts_the_workers_whose_circuit_breaker_holds_them_back() {
+        use smg_worker::{
+            health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
+            identity::basic::BasicWorker,
+        };
+
+        let held = |url: &str, timeout: Duration| -> Arc<dyn Worker> {
+            let config = CircuitBreakerConfig {
+                failure_threshold: 2,
+                timeout_duration: timeout,
+                ..CircuitBreakerConfig::default()
+            };
+            let builder = BasicWorkerBuilder::new(url).circuit_breaker_config(config);
+            Arc::new(builder.build())
+        };
+        let hour = Duration::from_secs(3600);
+        let failing = held("http://w:1", hour);
+        let lapsed = held("http://w:2", Duration::ZERO);
+        let sound = held("http://w:3", hour);
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        for worker in [&failing, &lapsed, &sound] {
+            let worker = Arc::clone(worker);
+            registry.register(worker).expect("distinct worker URL");
+        }
+        let metrics = metrics_for(&registry, snapshot(&registry, Vec::new()));
+        let series = "smg_grand_central_circuit_breakers_open";
+        let open = || {
+            let page = scrape(&metrics);
+            let line = page.lines().find(|line| line.starts_with(series));
+            line.map(str::to_owned)
+        };
+        let read = |open: u8| Some(format!("{series} {open}"));
+        assert_eq!(open(), read(0));
+        for worker in [&failing, &lapsed] {
+            worker.record_circuit_breaker_outcome(false);
+            worker.record_circuit_breaker_outcome(false);
+        }
+        assert_eq!(open(), read(1), "one of the two is past its timeout");
+        let object = lapsed.as_any().downcast_ref::<BasicWorker>();
+        let state = object.map(|object| object.circuit_breaker.load().peek_state());
+        assert!(
+            matches!(state, Some(CircuitState::Open)),
+            "a scrape puts no breaker on trial"
+        );
     }
 }
 

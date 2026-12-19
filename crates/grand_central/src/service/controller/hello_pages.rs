@@ -23,7 +23,13 @@
 //!
 //! [`SessionTable::restored`]: crate::engine::sticky_sessions::SessionTable::restored
 
-use std::time::Instant;
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc,
+    },
+    time::Instant,
+};
 
 use rustc_hash::FxHashMap;
 use tonic::Status;
@@ -62,6 +68,26 @@ const _: () = assert!(LEASES_MAX == HELLO_LEASES);
 /// The leases one step of a restore lays ([`Pages::steps`]) and the pins one step hands the session
 /// table ([`Pages::pin_steps`]): the session lets its thread go between two steps.
 const STEP: usize = 512;
+
+/// What the pages of the `Hello`s this replica welcomed listed, counted at each `Welcome` for
+/// a scrape: the leases that stand restored and the rest, then the pins.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RestoreCounts(Arc<[[AtomicU64; 2]; 2]>);
+
+impl RestoreCounts {
+    /// Counts one `Hello`: the leases and pins its pages `listed`, and those that stand `restored`.
+    pub(crate) fn welcomed(&self, listed: [u32; 2], restored: [u32; 2]) {
+        for (([stands, rest], listed), restored) in self.0.iter().zip(listed).zip(restored) {
+            stands.fetch_add(u64::from(restored), Relaxed);
+            rest.fetch_add(u64::from(listed.saturating_sub(restored)), Relaxed);
+        }
+    }
+
+    pub(crate) fn read(&self) -> [[u64; 2]; 2] {
+        let read = |counts: &[AtomicU64; 2]| counts.each_ref().map(|count| count.load(Relaxed));
+        self.0.each_ref().map(read)
+    }
+}
 
 /// One pin a page states that this build restores: a key that is not 0
 /// on a worker that is not 0, at a rank a worker's row can state.

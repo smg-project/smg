@@ -12,7 +12,10 @@ use std::{
     fmt, io,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, Weak},
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        mpsc, Arc, Weak,
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -268,6 +271,36 @@ pub(crate) struct ElectionObservation {
     pub(crate) takeovers: [u64; 2],
 }
 
+/// A step of the election that failed, as the loop counts it ([`StepFailures`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FailedStep {
+    /// The holder's step returned an error: a renewal, or the release it retries in one's place.
+    Renew,
+    /// A renewal landed on a fence that had closed.
+    RenewLate,
+    /// A step of a replica that holds no lease returned an error: its look, or its take.
+    Take,
+}
+
+impl FailedStep {
+    /// The `kind` label of each step, in the order of [`StepFailures::read`].
+    pub(crate) const KINDS: [&str; 3] = ["renew", "renew_late", "take"];
+}
+
+/// How many steps failed, each one counted: the election thread writes, a scrape reads.
+#[derive(Debug, Default)]
+pub(crate) struct StepFailures([AtomicU64; 3]);
+
+impl StepFailures {
+    fn count(&self, step: FailedStep) {
+        self.0[step as usize].fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn read(&self) -> [u64; 3] {
+        self.0.each_ref().map(|count| count.load(Relaxed))
+    }
+}
+
 pub(crate) struct Leader {
     /// The leader's id; empty when nobody is named.
     pub(crate) controller_id: String,
@@ -428,6 +461,7 @@ pub(crate) struct Running {
     words: Arc<mpsc::Sender<Word>>,
     floor_clock: Option<Pace>,
     end: Option<oneshot::Receiver<()>>,
+    failures: Arc<StepFailures>,
 }
 
 impl Running {
@@ -441,6 +475,10 @@ impl Running {
             words: Arc::downgrade(&self.words),
             floor_clock: self.floor_clock.clone(),
         }
+    }
+
+    pub(crate) fn failed_steps(&self) -> Arc<StepFailures> {
+        Arc::clone(&self.failures)
     }
 
     /// Resolves after cleanup on normal exit or a caught loop panic, then at once on later calls.
@@ -547,11 +585,13 @@ pub(crate) fn start(
     let (words, heard) = mpsc::channel();
     let (end, ended) = oneshot::channel();
     let floor_clock = elector.begin_serving().map_err(io::Error::other)?;
+    let failures = Arc::new(StepFailures::default());
+    let counted = Arc::clone(&failures);
     thread::Builder::new()
         .name("election".to_owned())
         .spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| {
-                run_loop(&mut elector, &store, &standing, &heard)
+                run_loop(&mut elector, &store, &standing, &heard, &counted)
             }));
             // Cleanup after unwind is safe. Release closes the fence before I/O, a stale
             // held record only fails the compare-and-swap, and the elector's locks do not poison.
@@ -573,6 +613,7 @@ pub(crate) fn start(
         words: Arc::new(words),
         floor_clock,
         end: Some(ended),
+        failures,
     })
 }
 
@@ -631,6 +672,7 @@ fn run_loop(
     store: &Arc<MemoryStore>,
     standing: &watch::Sender<ElectionObservation>,
     words: &mpsc::Receiver<Word>,
+    failures: &StepFailures,
 ) -> ElectionObservation {
     let period = elector.settings().renew_period;
     let deadline = elector.settings().renew_deadline;
@@ -648,6 +690,7 @@ fn run_loop(
         // Schedule renewals from the step's start to preserve the fence margin.
         // A step that takes a full period or more leaves no scheduled delay.
         let began = Instant::now();
+        let held = elector.is_holder();
         let ticked =
             elector.tick_with_readiness(began, ready, |term, synced| taken(store, term, synced));
         // Before naming a holder, count our own term and every record read, even
@@ -670,6 +713,9 @@ fn run_loop(
                         // The gap since the previous stamp includes store delays and failed steps.
                         let since = stamped.map(|last| last.elapsed());
                         let closed = since.is_some_and(|since| since > deadline);
+                        if closed {
+                            failures.count(FailedStep::RenewLate);
+                        }
                         if closed && !late {
                             warn!(
                                 identity = elector.identity(),
@@ -743,6 +789,11 @@ fn run_loop(
                 }
             }
             Err(error) => {
+                failures.count(if held {
+                    FailedStep::Renew
+                } else {
+                    FailedStep::Take
+                });
                 if !failing {
                     warn!(
                         identity = elector.identity(),

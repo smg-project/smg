@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use super::{
     elector, give_up, identity, publish_end, run_loop, split_identity, start, start_term,
     ElectionConfig, ElectionNotifier, ElectionObservation, LeaseError, LeasePlace, Pace, Running,
-    Word, TERMS_FROM,
+    StepFailures, Word, TERMS_FROM,
 };
 use crate::{
     service::{
@@ -36,6 +36,7 @@ mod named_successor;
 mod slow_store;
 mod standing;
 mod start_term;
+mod step_failures;
 mod stop;
 mod take_step;
 mod takeovers;
@@ -121,7 +122,8 @@ fn run(
     standing: &watch::Sender<ElectionObservation>,
     words: &mpsc::Receiver<Word>,
 ) {
-    let seen = run_loop(&mut elector, store, standing, words);
+    let failed = StepFailures::default();
+    let seen = run_loop(&mut elector, store, standing, words, &failed);
     give_up(&mut elector);
     publish_end(&elector, standing, seen);
 }
