@@ -633,6 +633,12 @@ impl ByteLevelTable {
         (!entry.is_absent()).then_some(entry)
     }
 
+    /// `id`'s entry as stored, [`Entry::ABSENT`] included; `None` past the last id.
+    #[inline(always)]
+    fn packed(&self, id: TokenIdType) -> Option<Entry> {
+        self.entries.get(id as usize).copied()
+    }
+
     /// Reads an oversized entry's `(start, end)` span from [`Self::overflow`].
     #[cold]
     #[inline(never)]
@@ -693,6 +699,17 @@ impl ByteLevelTable {
             self.bytes.as_slice()
         };
         &store[entry.span()]
+    }
+
+    /// The text of a `TEXT` or `SPECIAL_TEXT` entry.
+    #[inline(always)]
+    fn text_at(&self, entry: Entry) -> &str {
+        &self.text[entry.span()]
+    }
+
+    #[inline(always)]
+    fn overflow_text(&self, entry: Entry) -> &str {
+        &self.text[self.overflow_span(entry)]
     }
 
     /// The bytes of `id` from whichever store holds them, and whether it is special. The sizing
@@ -1063,6 +1080,19 @@ impl Withheld {
             | (u64::from(self.seed_fed_hi[2]) << 48)
     }
 
+    #[inline(always)]
+    fn record_seed_fed(&mut self, fed: u64) {
+        let bytes = fed.to_le_bytes();
+        self.seed_fed_lo = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        self.seed_fed_hi = [bytes[4], bytes[5], bytes[6]];
+    }
+
+    #[inline(always)]
+    fn record_low_seed_fed(&mut self, fed: u32) {
+        debug_assert_eq!(self.seed_fed_hi, [0; 3]);
+        self.seed_fed_lo = fed;
+    }
+
     /// Clears `ends_replaced` and all seven `seed_fed` bytes together, so the compiler emits one
     /// 8-byte zero store on `0x20..0x27` when `bytes` is empty (where `ends_replaced` is already
     /// `false`).
@@ -1307,8 +1337,7 @@ impl ByteLevelIncremental {
     #[cold]
     #[inline(never)]
     fn push_overflow_text(&self, entry: Entry, out: &mut String) {
-        let span = self.table.overflow_span(entry);
-        out.push_str(&self.table.text[span]);
+        out.push_str(self.table.overflow_text(entry));
     }
 
     /// Handles a first withheld token (`fast_limit != 0`) that is not a deferred
@@ -1709,9 +1738,7 @@ impl ByteLevelIncremental {
                 "a {seed_len}-id seed leaves bytes withheld after {fed} tokens, past {MAX_SEED_FED}"
             ));
         }
-        let bytes = fed.to_le_bytes();
-        self.pending.seed_fed_lo = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        self.pending.seed_fed_hi = [bytes[4], bytes[5], bytes[6]];
+        self.pending.record_seed_fed(fed);
         Ok(())
     }
 }
@@ -1763,7 +1790,7 @@ fn withhold_into(
 impl IncrementalDecoder for ByteLevelIncremental {
     fn step(&mut self, token_id: TokenIdType) -> Result<String> {
         self.fed += 1;
-        let Some(&entry) = self.table.entries.get(token_id as usize) else {
+        let Some(entry) = self.table.packed(token_id) else {
             return match self.unknown {
                 UnknownId::Drop => Ok(String::new()),
                 UnknownId::Reject => self.reject_unknown(token_id),
@@ -1771,7 +1798,7 @@ impl IncrementalDecoder for ByteLevelIncremental {
         };
         let flag = entry.flag();
         if flag.wrapping_sub(TEXT) < self.fast_limit {
-            return Ok(self.table.text[entry.span()].to_owned());
+            return Ok(self.table.text_at(entry).to_owned());
         }
         if flag >= SPECIAL_TEXT {
             if self.skip_special_tokens && flag != ABSENT {
@@ -1789,7 +1816,7 @@ impl IncrementalDecoder for ByteLevelIncremental {
 
     fn step_into(&mut self, token_id: TokenIdType, out: &mut String) -> Result<bool> {
         self.fed += 1;
-        let Some(&entry) = self.table.entries.get(token_id as usize) else {
+        let Some(entry) = self.table.packed(token_id) else {
             return match self.unknown {
                 UnknownId::Drop => Ok(false),
                 UnknownId::Reject => self.reject_unknown(token_id),
@@ -1797,7 +1824,7 @@ impl IncrementalDecoder for ByteLevelIncremental {
         };
         let flag = entry.flag();
         if flag.wrapping_sub(TEXT) < self.fast_limit {
-            let text = &self.table.text[entry.span()];
+            let text = self.table.text_at(entry);
             // Never taken: `push` admits only non-empty (`settled`) text to the
             // text store. Kept for codegen: with it the compiler drops register
             // spills around `push_str` on this fast path.
@@ -1870,7 +1897,7 @@ impl IncrementalDecoder for ByteLevelIncremental {
         let reject = matches!(self.unknown, UnknownId::Reject);
         let base_fed = self.fed;
         for (offset, &id) in ids.iter().enumerate() {
-            let Some(&entry) = self.table.entries.get(id as usize) else {
+            let Some(entry) = self.table.packed(id) else {
                 if reject {
                     return Err(self.reject_unknown_seed(id));
                 }
@@ -1897,8 +1924,7 @@ impl IncrementalDecoder for ByteLevelIncremental {
         if self.fast_limit != 0 {
             self.pending.clear_empty_seed_fed();
         } else if (self.fed as u64) <= u64::from(u32::MAX) {
-            debug_assert_eq!(self.pending.seed_fed_hi, [0; 3]);
-            self.pending.seed_fed_lo = self.fed as u32;
+            self.pending.record_low_seed_fed(self.fed as u32);
         } else {
             return self.record_high_seed_fed(ids.len());
         }
