@@ -1,6 +1,7 @@
 use std::{sync::mpsc, time::Instant};
 
 use super::*;
+use crate::StorageFailure;
 
 /// A pooled connect a bound gave up on runs on a thread of its own, not
 /// in the runtime's blocking pool: a runtime that shuts down after the
@@ -74,6 +75,78 @@ async fn a_stalled_connect_keeps_its_permit_after_the_bound_dropped_the_wait() {
         .await
         .expect("the permit came back with the thread");
     assert!(next.is_ok(), "the limiter is open again: {next:?}");
+}
+
+/// The error the driver builds from the client library's error information: a text that
+/// starts with `DPI` makes its `DpiError`, any other its `OciError` under the ORA number.
+#[expect(
+    deprecated,
+    reason = "the driver's two variants are its only public way to build a coded error"
+)]
+fn driver_error(code: i32, text: &str) -> oracle::Error {
+    let error = oracle::DbError::new(code, 0, text, "dpiStmt_execute", "execute");
+    if text.starts_with("DPI") {
+        oracle::Error::DpiError(error)
+    } else {
+        oracle::Error::OciError(error)
+    }
+}
+
+fn reads_as_unavailable(code: i32, text: &str) -> bool {
+    ResponseStorageError::from_failure(map_oracle_error(driver_error(code, text))).is_unavailable()
+}
+
+#[test]
+fn a_statement_on_a_connection_that_is_gone_reads_as_unavailable() {
+    let lost = [
+        (3113, "end-of-file on communication channel"),
+        (3114, "not connected to ORACLE"),
+        (3135, "connection lost contact"),
+    ];
+    let mut gone = vec![(0, "DPI-1010: not connected".to_string())];
+    for (code, text) in lost {
+        // On a statement the client library wraps the ORA code: its own error carries code 0.
+        let wrapped = format!("DPI-1080: connection was closed by ORA-{code:05}");
+        gone.push((0, format!("{wrapped}\nORA-{code:05}: {text}")));
+        gone.push((code, format!("ORA-{code:05}: {text}")));
+    }
+    // The client library wraps any error that ended the session, not only the three above.
+    gone.push((
+        0,
+        "DPI-1080: connection was closed by ORA-00028\nORA-00028: your session has been killed"
+            .to_string(),
+    ));
+    let storage_errors: Vec<&str> = gone
+        .iter()
+        .filter(|(code, text)| !reads_as_unavailable(*code, text))
+        .filter_map(|(_, text)| text.lines().next())
+        .collect();
+    assert!(
+        storage_errors.is_empty(),
+        "read as storage errors: {storage_errors:?}"
+    );
+    let (code, text) = &gone[1];
+    assert_eq!(
+        map_oracle_error(driver_error(*code, text)),
+        Failure::Unavailable(format!("Oracle error (code 0): {text}")),
+        "the failure keeps the store's text"
+    );
+}
+
+#[test]
+fn a_statement_the_store_answered_stays_a_storage_error() {
+    for (code, text) in [
+        (1, "ORA-00001: unique constraint (APP.ITEMS_PK) violated"),
+        (942, "ORA-00942: table or view does not exist"),
+        (0, "DPI-1039: statement was already closed"),
+    ] {
+        assert!(!reads_as_unavailable(code, text), "{text}");
+    }
+    let uncoded = oracle::Error::new(ErrorKind::NullValue, "NULL value found");
+    assert_eq!(
+        map_oracle_error(uncoded),
+        Failure::Storage("NULL value found".to_string())
+    );
 }
 
 /// The identifier filter binds the identifier first and the tenant scope
