@@ -199,8 +199,14 @@ impl SecretReloader {
         })
     }
 
+    /// The setting names of the key files this reloader watches, in reload order.
     pub fn watched_names(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.files.names()
+    }
+
+    #[deprecated(note = "use `SecretReloader::watched_names`")]
+    pub fn files(&self) -> &SecretFiles {
+        &self.files
     }
 
     /// Configuration view at startup or after the last accepted reload. Rejections leave it intact.
@@ -333,7 +339,11 @@ impl SecretReloader {
                         "the keys were reloaded from their files"
                     ),
                     Err(BadFile(error)) => {
-                        warn!(trigger, %error, "the keys were not reloaded; the keys in force stand");
+                        warn!(
+                            trigger,
+                            %error,
+                            "the keys were not reloaded; the keys in force stand"
+                        );
                     }
                 }
                 outcome
@@ -350,8 +360,9 @@ impl SecretReloader {
     }
 
     /// `--secrets-auto-reload` runs the route's reload after key file changes settle and on watch
-    /// attachment or recovery. Non-transient watch errors on any directory and missing stable parents
-    /// stop startup. Vanished targets may be retried. The task runs until aborted or server shutdown.
+    /// attachment or recovery. Non-transient watch errors on any directory and missing stable
+    /// parents stop startup. Vanished targets may be retried. The task runs until aborted or
+    /// server shutdown.
     pub fn start_watching(self: Arc<Self>) -> notify::Result<task::JoinHandle<()>> {
         let paths: Vec<PathBuf> = self.files.paths().cloned().collect();
         spawn_file_watch_loop(paths, "key files", move || {
@@ -361,6 +372,19 @@ impl SecretReloader {
             }
         })
     }
+}
+
+#[deprecated(note = "use `SecretReloader::reload_logged`")]
+pub async fn reload_logged(
+    reloader: Arc<SecretReloader>,
+    trigger: &'static str,
+) -> Option<Result<ReloadReport, BadFile>> {
+    reloader.reload_logged(trigger).await
+}
+
+#[deprecated(note = "use `SecretReloader::start_watching`")]
+pub fn start_auto_reload(reloader: Arc<SecretReloader>) -> notify::Result<task::JoinHandle<()>> {
+    reloader.start_watching()
 }
 
 /// Match Linux `MAXSYMLINKS` so loops cannot stall the watcher.

@@ -1104,3 +1104,36 @@ fn startup_watch_survives_ancestor_symlink_rotation_above_parent_dir() {
         "removed rev1/tls directory must be pruned"
     );
 }
+
+#[tokio::test]
+#[expect(
+    deprecated,
+    reason = "the paths of release 1.17 stay until a breaking release"
+)]
+async fn the_deprecated_free_functions_still_reload_and_watch() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let reloader = Arc::new(
+        SecretReloader::new(
+            SecretFiles {
+                api_key: Some(write(dir.path(), "key", "k-one\n")),
+                ..SecretFiles::default()
+            },
+            &sources(SecretSource::File, None),
+            Some("k-one"),
+            &[],
+            KeySets::serving_alone(AuthConfig::new(Some("k-one".into()))),
+        )
+        .expect("a file source"),
+    );
+    assert!(matches!(
+        reload_logged(Arc::clone(&reloader), "route").await,
+        Some(Ok(_))
+    ));
+    assert_eq!(
+        reloader.files().names().collect::<Vec<_>>(),
+        reloader.watched_names().collect::<Vec<_>>()
+    );
+    start_auto_reload(reloader)
+        .expect("the directory is watched")
+        .abort();
+}

@@ -884,6 +884,7 @@ impl TlsReloader {
         }
     }
 
+    /// The setting names of the TLS files this reloader watches.
     pub fn watched_names(&self) -> Vec<&'static str> {
         self.files.names()
     }

@@ -164,8 +164,14 @@ impl WorkerTlsReloader {
         self
     }
 
+    /// The setting names of the worker TLS files this reloader watches.
     pub fn watched_names(&self) -> Vec<&'static str> {
         self.files.names()
+    }
+
+    #[deprecated(note = "use `WorkerTlsReloader::watched_names`")]
+    pub fn files(&self) -> &WorkerTlsFiles {
+        &self.files
     }
 
     /// Accept a snapshot only if canonical paths match before and after reading all files.
@@ -250,6 +256,21 @@ impl WorkerTlsReloader {
             }
         })
     }
+}
+
+#[deprecated(note = "use `WorkerTlsReloader::reload_logged`")]
+pub async fn reload_worker_tls_logged(
+    reloader: Arc<WorkerTlsReloader>,
+    trigger: &'static str,
+) -> Option<Result<bool, String>> {
+    reloader.reload_logged(trigger).await
+}
+
+#[deprecated(note = "use `WorkerTlsReloader::start_watching`")]
+pub fn start_worker_tls_auto_reload(
+    reloader: Arc<WorkerTlsReloader>,
+) -> notify::Result<task::JoinHandle<()>> {
+    reloader.start_watching()
 }
 
 /// Match each recorded source once by the load-time BLAKE3 digest of its PEM, without rereading.
