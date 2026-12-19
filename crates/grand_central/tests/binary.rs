@@ -169,6 +169,39 @@ fn the_served_bench_says_the_starts_word_on_the_recorder() {
     );
 }
 
+/// A thread that decides before it names its stream draws at random, and the perf gate compares
+/// two runs' allocator calls, which follow the draws. Threads on one stream draw the same seeds.
+#[test]
+fn the_in_process_bench_names_each_threads_seeds_before_it_decides() {
+    let bench = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/benches/in_process.rs"
+    ));
+    let clock_runs = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/benches/in_process/runs/threads.rs"
+    ));
+    for (source, opens, stream) in [
+        (bench, "\nfn main()", "0"),
+        (bench, "let one_caller = |caller: u64|", "caller + 1"),
+        (clock_runs, "\nfn one<", "caller + 1"),
+    ] {
+        let first = source
+            .split_once(opens)
+            .and_then(|(_, rest)| rest.split_once("{\n"))
+            .and_then(|(_, body)| {
+                let mut lines = body.lines().map(str::trim);
+                lines.find(|line| !line.is_empty() && !line.starts_with("//"))
+            });
+        let call = format!("smg_grand_central::same_seeds_each_run({stream});");
+        assert_eq!(
+            first,
+            Some(call.as_str()),
+            "the bench's first statement after {opens:?}"
+        );
+    }
+}
+
 fn settings_after<'a>(source: &'a str, name: &str) -> Option<&'a str> {
     let (_, rest) = source.split_once(name)?;
     let (_, rest) = rest.split_once("b\"")?;
