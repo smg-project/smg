@@ -135,9 +135,9 @@ pub(super) struct Made<'r, 'a> {
     /// The decode a pair's request names where the decision counts it behind its picked prefill
     /// ([`Call::named_decode`]); stated as [`Constraints::target_worker`]. `None` otherwise.
     pub(super) named_decode: Option<u32>,
-    /// Present when building a remote controller ask so the sizes it told apply immediately.
+    /// The link of a remote controller ask, and the block size its frame keeps of its ticket.
     #[cfg(feature = "follower")]
-    pub(super) asking: Option<&'r Link>,
+    pub(super) asking: Option<(&'r Link, Option<u32>)>,
 }
 
 /// What a call's maker answered on a decision's targets where the decision
@@ -630,13 +630,8 @@ impl<'r, 'a> Made<'r, 'a> {
     #[inline(always)]
     fn block_size_for(&self, spec: &AppliedSpec, model: &str) -> Option<u32> {
         #[cfg(feature = "follower")]
-        if let Some(link) = self.asking {
-            // A ticket's held blocks were counted, of token ids alone, in the size of the frame
-            // that took it: the frame that hands it back states that size, whatever is told since.
-            let tokens = self.request.prompt.tokens.is_some();
-            let ticket = self.request.ticket.filter(|_| tokens);
-            let size = ticket.and_then(|ticket| self.engine.asked_hashed(ticket.id));
-            let size = size.or_else(|| spec.view_block_size());
+        if let Some((link, kept)) = self.asking {
+            let size = kept.or_else(|| spec.view_block_size());
             let size = size.or_else(|| link.hashing_block_size(model));
             return size.or_else(|| self.engine.affinity.local_block_size(model));
         }

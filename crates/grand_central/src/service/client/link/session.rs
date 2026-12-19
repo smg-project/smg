@@ -203,6 +203,8 @@ fn waited(frame: gateway_frame::Frame, late: bool) -> gateway_frame::Frame {
 }
 
 fn hashing_of(hashing: &[ModelHashing]) -> Option<Arc<ModelBlockSizes>> {
+    #[cfg(test)]
+    super::tests::run_at_the_making();
     let mut map = FxHashMap::default();
     for entry in hashing {
         if entry.model.is_empty() || entry.block_size == 0 {

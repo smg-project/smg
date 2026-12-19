@@ -1,7 +1,8 @@
-//! A ticket's request is hashed once. Its controller counts the blocks that a worker holds of the
-//! request in the size of the frame that took the ticket, and reads that count again at the
-//! ticket's turn. So the frame that hands a ticket back states the block size of that first
-//! frame, whatever size the controller tells since.
+//! A controller counts the blocks that a worker holds of a single request in the size of the
+//! frame that took the request's ticket, and reads that count again of the frame that hands the
+//! ticket back. So that frame states the block size of the frame that took the ticket, whatever
+//! size the controller tells since. A frame that no such count is read of states the size told
+//! last: a pair's, an encode request's, and one that hands no ticket back.
 
 use super::*;
 
@@ -128,4 +129,101 @@ async fn a_ticket_answered_to_a_kept_ask_states_the_block_size_of_that_asks_fram
     let again = host.frame(&mut peer, &stating(Some(ticket)));
     assert_eq!(again.ticket, Some(TICKET), "the ask is the ticket's");
     assert_eq!(hashed(&again), hashed(&first));
+}
+
+/// A pair's frame and an encode request's are decided by no estimate, so no count is read of
+/// their ticket: the frame that hands such a ticket back is hashed by the size told since, as
+/// its controller's index of cache events keeps the blocks.
+#[tokio::test(start_paused = true)]
+async fn a_pairs_ticket_and_an_encode_requests_keep_no_block_size() {
+    let mut handed_back = Vec::new();
+    for encode in [false, true] {
+        let mut peer = Peer::speaking(8, 3);
+        peer.read_hello().await;
+        let presets = if encode {
+            PolicySpec::epd_presets("round_robin", "cache_aware", "round_robin")
+        } else {
+            PolicySpec::pair_presets("cache_aware", "round_robin")
+        };
+        let pair = PairHost::of(holds(presets.expect("presets")), 2, 2, &peer);
+        let host = &pair.host;
+        let prompt: Vec<u32> = (1..=PROMPT).collect();
+        let keys = [Identity::NONE];
+        let items = EncodeItems {
+            keys: &keys,
+            ..EncodeItems::default()
+        };
+        let three = EncodeLists::of(
+            pair.lists(&Open),
+            pair.encoders.lent(),
+            &[HANDS; 2],
+            &[1, 1],
+        );
+        let stating = |ticket| PlaceRequest {
+            request_id: Some(ID),
+            encode: encode.then_some(items),
+            ticket,
+            prompt: Prompt {
+                tokens: Some(&prompt),
+                ..Prompt::NONE
+            },
+            ..PlaceRequest::of(
+                MODEL,
+                if encode {
+                    WorkerLists::Encode(three)
+                } else {
+                    WorkerLists::Pair(pair.lists(&Open))
+                },
+            )
+        };
+        tells(host, &peer, FIRST).await;
+        let told = queued(TICKET);
+        let (first, asked) = host
+            .asked_beside(&mut peer, &stating(None), told, None)
+            .await;
+        let (size, blocks) = hashed(&first);
+        assert_eq!((size, blocks.len()), (FIRST, 8), "encode: {encode}");
+        let ticket = kept_by(asked.place(&stating(None)));
+
+        tells(host, &peer, PUSHED).await;
+        let again = host.frame(&mut peer, &stating(Some(ticket)));
+        assert_eq!(again.ticket, Some(TICKET), "the ask is the ticket's");
+        let (size, blocks) = hashed(&again);
+        handed_back.push((encode, size, blocks.len()));
+    }
+    // The pair's frame, then the encode request's.
+    assert_eq!(handed_back, [(false, PUSHED, 4), (true, PUSHED, 4)]);
+}
+
+/// A session that takes no tickets is handed none back, and its controller keeps no count of the
+/// request: the frame is a new arrival's there, hashed by the size told last.
+#[tokio::test(start_paused = true)]
+async fn a_frame_that_hands_no_ticket_back_states_the_block_size_told_last() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(hashing(false), 2, &peer);
+    let prompt: Vec<u32> = (1..=PROMPT).collect();
+    let stating = |ticket| PlaceRequest {
+        ticket,
+        prompt: Prompt {
+            tokens: Some(&prompt),
+            ..Prompt::NONE
+        },
+        ..host.request()
+    };
+    tells(&host, &peer, FIRST).await;
+    let told = queued(TICKET);
+    let (first, asked) = host
+        .asked_beside(&mut peer, &stating(None), told, None)
+        .await;
+    assert_eq!(hashed(&first).0, FIRST);
+    let ticket = kept_by(asked.place(&stating(None)));
+
+    // The link's next session chose protocol 2, which takes no tickets.
+    drop(peer.redial_speaking(8, 2));
+    tells(&host, &peer, PUSHED).await;
+    let again = host.frame(&mut peer, &stating(Some(ticket)));
+    assert_eq!(again.ticket, None, "the session takes no ticket");
+    let (size, blocks) = hashed(&again);
+    assert_eq!((size, blocks.len()), (PUSHED, 4));
 }

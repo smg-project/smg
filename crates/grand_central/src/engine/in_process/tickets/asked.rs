@@ -696,12 +696,12 @@ impl InProcess {
         Some(until.saturating_duration_since(Instant::now()))
     }
 
-    /// The block size that the frame which took the controller's ticket of
-    /// number `id` stated. Its controller counted the ticket's held blocks
-    /// by it, so the frame that hands the ticket back states it again.
+    /// The block size that the frame which took the ticket of number `id`
+    /// stated. Its controller counted a single request's held blocks by
+    /// it, so such a frame that hands the ticket back states it again.
     pub(in crate::engine::in_process) fn asked_hashed(&self, id: u64) -> Option<u32> {
         let hashed = self.tickets.asked.file.lock().held.get(&id)?.hashed;
-        (wired(id) && hashed != 0).then_some(hashed)
+        (hashed != 0).then_some(hashed)
     }
 
     /// The end of its request's first ask that the ticket of number `id`

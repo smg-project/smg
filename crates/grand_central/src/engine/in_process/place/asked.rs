@@ -561,9 +561,14 @@ fn frame<G: Generation>(
         }
     }
     let rows = tried_rows(objects, lists.into_iter().flatten(), request.tried);
+    let ticket = request.ticket.filter(|_| decode_of.is_none());
+    let ticket = ticket.and_then(|ticket| stated_ticket(link, ticket));
+    // A controller counts by a ticket's held blocks for a single request of token ids alone.
+    let counted = ticket.filter(|_| lists[1].is_none() && request.prompt.tokens.is_some());
+    let kept = counted.and_then(|id| engine.asked_hashed(id));
     let made = Made {
         budget_micros,
-        asking: Some(link),
+        asking: Some((link, kept)),
         ..Made::new(engine, request, &[])
     };
     let again;
@@ -618,9 +623,7 @@ fn frame<G: Generation>(
             let whole = found.is_some_and(|at| decode_named(&document, at, crossing));
             let later = !whole && stated.constraints.decode_later;
             asked.decode_later = link.states_later(later);
-            asked.ticket = request
-                .ticket
-                .and_then(|ticket| stated_ticket(link, ticket));
+            asked.ticket = ticket;
             // The controller issues tickets only to asks that advertise support.
             asked.holds_requests = spec.engine().host_holds();
         }

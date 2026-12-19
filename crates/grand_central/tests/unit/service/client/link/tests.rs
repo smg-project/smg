@@ -2,9 +2,11 @@
 mod leases;
 
 use std::{
+    cell::{Cell, RefCell},
     future::Future,
     mem,
     pin::{pin, Pin},
+    rc::Rc,
     task::{Context, Poll, Waker},
 };
 
@@ -1696,55 +1698,72 @@ async fn a_hashing_push_takes_the_place_of_the_block_sizes_its_welcome_told() {
     assert!(link.stands());
 }
 
-/// The reader makes a push's sizes ahead of the link's lock, which every ask and the reader of
-/// every answer take. The lock keeps the frame's count, so that count moves when the list is
-/// made already, and the sizes follow at once. A reader that made the list under the lock would
-/// hold it, the new count kept and the old sizes told, for the whole of the making.
+thread_local! {
+    /// A case's step, run once in this thread's next making of the block sizes a controller told.
+    static AT_THE_MAKING: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+/// Runs and takes away the case's step: the link calls it where it makes the block sizes of a
+/// welcome or of a push (`session::hashing_of`).
+pub(super) fn run_at_the_making() {
+    if let Some(step) = AT_THE_MAKING.with(RefCell::take) {
+        step();
+    }
+}
+
+/// Whether another thread took the lock of `link` in this thread's next making of block sizes.
+/// The making's step starts a thread that takes the lock, and waits for it [`WAIT`] at the most:
+/// a making under the lock keeps that thread out until it ends. `None` until a making ran.
+fn taken_at_the_making(link: &Link) -> Rc<Cell<Option<bool>>> {
+    const TICK: Duration = Duration::from_millis(1);
+    let (taken, lock) = (Rc::new(Cell::new(None)), link.clone());
+    let told = Rc::clone(&taken);
+    let step = move || {
+        let taker = std::thread::spawn(move || drop(lock.shared.state()));
+        let mut waited = Duration::ZERO;
+        while !taker.is_finished() && waited < WAIT {
+            std::thread::sleep(TICK);
+            waited += TICK;
+        }
+        told.set(Some(taker.is_finished()));
+    };
+    AT_THE_MAKING.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+    taken
+}
+
+/// A session's start makes its welcome's block sizes, and the reader a push's, while the link's
+/// lock is free: every ask and the reader of every answer take that lock, and a list near the
+/// frame's bound takes milliseconds to make.
 #[tokio::test]
-async fn a_hashing_push_is_made_ahead_of_the_links_lock() {
+async fn a_links_block_sizes_are_made_with_its_lock_free() {
     let sized = |block_size| {
-        let of = |at: u32| ModelHashing {
-            model: format!("model-{at}"),
+        vec![ModelHashing {
+            model: "model".to_owned(),
             block_size,
             ..ModelHashing::default()
-        };
-        (0..100_000).map(of).collect::<Vec<_>>()
+        }]
     };
-    let peer = Peer::hashing(1, sized(1));
-    let link = peer.link.clone();
+    let link = Link::idle();
+    let taken = taken_at_the_making(&link);
+    let told = Welcome {
+        hashing: sized(16),
+        ..welcome(1, Duration::ZERO)
+    };
+    let _peer = Peer::session(link.clone(), Endpoint::from_static(NOWHERE), told);
+    let free = "another thread takes the link's lock while the sizes are made";
+    assert_eq!(taken.get(), Some(true), "a welcome's: {free}");
+    assert_eq!(link.hashing_block_size("model"), Some(16));
+
+    let taken = taken_at_the_making(&link);
     let first = link.shared.state().session;
-    let counts = link.gateways();
-    // The looks taken while a frame was read, and how many of them found its count kept and
-    // its sizes not yet told.
-    let read = |count: u32| {
-        let frame = ControllerFrame {
-            term: WELCOME_TERM,
-            gateways: Some(count),
-            frame: Some(controller_frame::Frame::Hashing(HashingPush {
-                models: sized(count),
-            })),
-            ..ControllerFrame::default()
-        };
-        std::thread::scope(|scope| {
-            let reader = scope.spawn(|| link.shared.read_session(first, frame));
-            let (mut looks, mut between) = (0_u64, 0_u64);
-            while !reader.is_finished() {
-                let kept = *counts.borrow() == count;
-                let told = link.hashing_block_size("model-0") == Some(count);
-                looks += 1;
-                between += u64::from(kept && !told);
-            }
-            (looks, between)
-        })
+    let push = ControllerFrame {
+        term: WELCOME_TERM,
+        frame: Some(controller_frame::Frame::Hashing(HashingPush {
+            models: sized(64),
+        })),
+        ..ControllerFrame::default()
     };
-    // The looks count the freeing of the list before and of the frame too, which follow the
-    // lock: a making under it holds a fifth of them and more, one ahead of it a handful. A
-    // reader that loses its processor between the two writes is read again.
-    let reads: Vec<_> = (2..5).map(read).collect();
-    let ahead = |&(looks, between): &(u64, u64)| between * 100 < looks;
-    assert!(
-        reads.iter().any(ahead),
-        "the lock was held while the list was made: (looks, with the lock held) {reads:?}"
-    );
-    assert_eq!(link.hashing_block_size("model-99999"), Some(4));
+    link.shared.read_session(first, push);
+    assert_eq!(taken.get(), Some(true), "a push's: {free}");
+    assert_eq!(link.hashing_block_size("model"), Some(64));
 }
