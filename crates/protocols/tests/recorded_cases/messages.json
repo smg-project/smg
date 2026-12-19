@@ -9,39 +9,30 @@
   "note": "Request refusal cases drive ValidatedJson directly and assert its extractor rejection envelope (status, error.type, error.code, error.param). In the gateway, MessagesErrorEnvelopeLayer rewrites /v1/messages and /v1/messages/count_tokens error bodies into Anthropic's {\"type\":\"error\",\"error\":{\"type\",\"message\"},\"request_id\"} shape, omitting code and param from JSON. The outer HTTP metrics layer exposes the extractor's rejection code in the x-smg-error-code header. Gateway outcomes can also differ because the /v1/messages handler applies validate_with_betas after the extractor. A /v1/messages body the HTTP router streams reaches no extractor and is forwarded without body validation.",
   "departures": [
     {
-      "id": "top_p_zero_refused",
-      "field": "top_p",
-      "today": "top_p 0.0 is refused with invalid_request_error.",
-      "documented": "API version 2026-10-21 removes top_p and returns 400 on every model (see https://platform.claude.com/docs/en/api/versioning and https://platform.claude.com/docs/en/api/migration-2026-10-21). API version 2023-06-01 accepted top_p on models supporting it, but the live Messages page no longer lists top_p or its numeric bounds.",
-      "kind": "by_design",
+      "id": "sampling_params_accepted",
+      "field": "temperature, top_p, top_k",
+      "today": "In-range temperature (0.0..=1.0), top_p ((0, 1] with f32 lower bound and f64 upper bound), and top_k (1..=i32::MAX) are accepted on every request for any valid anthropic-version header.",
+      "documented": "API version 2026-10-21 removes temperature, top_p, and top_k and returns 400 on every model (see https://platform.claude.com/docs/en/api/versioning and https://platform.claude.com/docs/en/api/migration-2026-10-21). API version 2023-06-01 accepted them on models supporting them, but the live Messages page no longer lists these parameters.",
+      "kind": "undecided",
       "source": "https://docs.anthropic.com/en/api/messages",
-      "reason": "Refuses top_p at 0 by design (see crates/protocols/src/messages_validation.rs). Engines reject top_p 0.0, and wire protocols cannot distinguish 0.0 from an omitted field. Like Chat and Responses, the lower bound uses f32 wire precision, while the upper bound v <= 1.0 is judged in f64.",
+      "reason": "Accepted today in crates/protocols/src/messages_validation.rs while MessagesHeaders::check_version in model_gateway/src/endpoints/messages.rs validates only the header date shape and selects no version. Kept until whether the gateway should refuse sampling parameters under API version 2026-10-21 is decided.",
       "case_ids": [
-        "request_top_p_zero_refused"
-      ]
-    },
-    {
-      "id": "top_k_zero_refused",
-      "field": "top_k",
-      "today": "top_k 0 is refused with invalid_request_error.",
-      "documented": "API version 2026-10-21 removes top_k and returns 400 on every model (see https://platform.claude.com/docs/en/api/versioning and https://platform.claude.com/docs/en/api/migration-2026-10-21). API version 2023-06-01 accepted top_k on models supporting it, but the live Messages page no longer lists top_k or its numeric bounds.",
-      "kind": "by_design",
-      "source": "https://docs.anthropic.com/en/api/messages",
-      "reason": "Enforces 1..=i32::MAX by design (see crates/protocols/src/messages_validation.rs). Engines interpret 0 inconsistently, and wire protocols cannot distinguish 0 from an omitted field. Chat and Responses share this positive bound and accept signed -1 as disabled. Messages top_k is unsigned u32, so -1 fails deserialization with integer_below_min_value.",
-      "case_ids": [
-        "request_top_k_zero_refused"
+        "request_temperature_in_range_accepted",
+        "request_top_p_in_range_accepted",
+        "request_top_k_in_range_accepted"
       ]
     },
     {
       "id": "system_role_in_messages_kept",
-      "field": "messages[].role",
+      "field": "messages[].role, messages[].content",
       "today": "A system role inside messages is accepted in any position (including first) and with any content.",
       "documented": "The messages prose describes user and assistant turns with top-level system prompts, while MessageParam includes SystemMessageParam (string or text blocks) for mid-conversation system messages. Per https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages, a system message carrying content cannot be the first entry and returns 400 if placement rules fail. It must directly follow a user turn or an assistant turn ending in a server tool result. It must also precede an assistant turn or end the array, and not sit between a tool_use block and its tool_result.",
       "kind": "by_design",
       "source": "https://docs.anthropic.com/en/api/messages",
       "reason": "Accepted by design for clients that send a system role inside messages. The entry check accepts Role::System in any position (including first) with any content. InputMessage shares InputContent across roles in crates/protocols/src/messages.rs, and validate_message_contents and validate_tool_pairing skip Role::System in crates/protocols/src/messages_validation.rs.",
       "case_ids": [
-        "request_system_role_in_messages_kept"
+        "request_system_role_in_messages_kept",
+        "request_system_role_image_content_kept"
       ]
     },
     {
@@ -203,7 +194,6 @@
       "page": "https://docs.anthropic.com/en/api/messages",
       "read_on": "2026-12-18",
       "field": "top_p",
-      "departure": "top_p_zero_refused",
       "body": {
         "model": "m",
         "max_tokens": 16,
@@ -221,14 +211,14 @@
         "error_type": "invalid_request_error",
         "code": "value_out_of_range",
         "param": null
-      }
+      },
+      "note": "Refuses top_p at 0 by design (crates/protocols/src/messages_validation.rs): engines reject 0.0 and wire protocols cannot distinguish 0.0 from an omitted field. Like Chat and Responses, the lower bound uses f32 wire precision, while the upper bound v <= 1.0 is judged in f64. API version 2026-10-21 also returns 400 for any top_p (see https://platform.claude.com/docs/en/api/versioning)."
     },
     {
       "id": "request_top_k_zero_refused",
       "page": "https://docs.anthropic.com/en/api/messages",
       "read_on": "2026-12-18",
       "field": "top_k",
-      "departure": "top_k_zero_refused",
       "body": {
         "model": "m",
         "max_tokens": 16,
@@ -246,6 +236,79 @@
         "error_type": "invalid_request_error",
         "code": "value_out_of_range",
         "param": null
+      },
+      "note": "Enforces 1..=i32::MAX by design (crates/protocols/src/messages_validation.rs): engines interpret 0 inconsistently and wire protocols cannot distinguish 0 from an omitted field. Chat and Responses share this positive bound and accept signed -1 as disabled. Messages top_k is unsigned u32, so -1 fails deserialization with integer_below_min_value. API version 2026-10-21 also returns 400 for any top_k (see https://platform.claude.com/docs/en/api/versioning)."
+    },
+    {
+      "id": "request_temperature_in_range_accepted",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-19",
+      "field": "temperature",
+      "departure": "sampling_params_accepted",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "temperature": 0.5
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/temperature": 0.5
+        }
+      }
+    },
+    {
+      "id": "request_top_p_in_range_accepted",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-19",
+      "field": "top_p",
+      "departure": "sampling_params_accepted",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "top_p": 0.5
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/top_p": 0.5
+        }
+      }
+    },
+    {
+      "id": "request_top_k_in_range_accepted",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-19",
+      "field": "top_k",
+      "departure": "sampling_params_accepted",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "top_k": 40
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/top_k": 40
+        }
       }
     },
     {
@@ -410,6 +473,46 @@
           "/messages/1/role": "user"
         }
       }
+    },
+    {
+      "id": "request_system_role_image_content_kept",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-19",
+      "field": "messages[].content",
+      "departure": "system_role_in_messages_kept",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          },
+          {
+            "role": "system",
+            "content": [
+              {
+                "type": "image",
+                "source": {
+                  "type": "base64",
+                  "media_type": "image/png",
+                  "data": "iVBORw0KGgo="
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/messages/1/role": "system",
+          "/messages/1/content/0/type": "image",
+          "/messages/1/content/0/source/type": "base64",
+          "/messages/1/content/0/source/media_type": "image/png"
+        }
+      },
+      "note": "Placement follows a user turn and ends the array, which mid-conversation system message rules allow, so this case isolates non-text content acceptance."
     },
     {
       "id": "request_unknown_top_level_field_forwarded",
