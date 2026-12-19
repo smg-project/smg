@@ -751,6 +751,11 @@ impl Cell {
                         }
                         metric.check(&filled, &known_page).with_context(at)?;
                     }
+                    Condition::Ready(of) => ensure!(
+                        of == EACH_GATEWAY || gateways.contains(of),
+                        "{}: no gateway is named `{of}`",
+                        at()
+                    ),
                     unbuilt => {
                         let word = format!("`{}`", unbuilt.word());
                         return Err(not_supported_yet(&word)).with_context(at);
@@ -803,6 +808,9 @@ impl Cell {
                         );
                     }
                 }
+                Step::Pause(process) | Step::Resume(process) => membership
+                    .freeze_or_wake(step, process, &known)
+                    .with_context(at)?,
                 Step::Kill(kill) => {
                     membership.kill(kill, &known).with_context(at)?;
                     if let Some(held) = held_at {
