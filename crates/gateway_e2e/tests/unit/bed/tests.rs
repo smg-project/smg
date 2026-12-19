@@ -196,11 +196,29 @@ pub(crate) async fn timed_out_behind_an_answer(
     loop {
         let cut = run(Instant::now() + within).await.unwrap_err();
         let cut = format!("{cut:#}");
-        if !cut.contains(unanswered) || within > http::CONTROL_TIMEOUT {
+        if !cut.contains(unanswered) || within >= http::CONTROL_TIMEOUT {
             return cut;
         }
-        within *= 2;
+        within = (within * 2).min(http::CONTROL_TIMEOUT);
     }
+}
+
+#[tokio::test]
+async fn a_wait_cut_ahead_of_an_answer_runs_again_up_to_the_control_timeout() {
+    let (mut before, mut longest, mut last) = (Instant::now(), Duration::ZERO, Duration::ZERO);
+    let cut = timed_out_behind_an_answer("no answer", async |deadline| {
+        let at = Instant::now();
+        // The helper set `deadline` between `before` and `at`: the two bounds of the wait's time.
+        longest = longest.max(deadline.saturating_duration_since(at));
+        last = deadline.saturating_duration_since(before);
+        before = at;
+        bail!("no answer")
+    })
+    .await;
+    assert_eq!(cut, "no answer");
+    let cap = http::CONTROL_TIMEOUT;
+    assert!(longest <= cap, "a wait of {longest:?} or more");
+    assert!(last >= cap, "the last wait is {last:?} or less");
 }
 
 #[tokio::test]
