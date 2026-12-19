@@ -135,6 +135,21 @@ const PLACED_WITHOUT_CONTROLLER: Family = Family {
     kind: "counter",
     help: "Requests a gateway under a controller placed by itself, by why.",
 };
+/// The link's keepalive ends a session within ten seconds of its controller's silence.
+#[cfg(feature = "follower")]
+const WITHOUT_CONTROLLER: Family = Family {
+    name: "smg_policy_without_controller_seconds",
+    kind: "gauge",
+    help:
+        "How long a gateway under a controller has had no session with one (0: a session stands).",
+};
+/// A fleet that stands still is told nothing, so the age grows under a session too.
+#[cfg(feature = "follower")]
+const WORKER_LIST_AGE: Family = Family {
+    name: "smg_policy_worker_list_age_seconds",
+    kind: "gauge",
+    help: "How long ago a gateway under a controller last wrote the worker list it follows: a whole list its controller told, or one change.",
+};
 
 /// The scrape's lowercase `reason` values differ from the names on the wire and in explanations.
 const fn shed_reason(reason: ShedReason) -> &'static str {
@@ -196,6 +211,21 @@ impl Engine {
         let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
         for &(reason, count) in rows.iter().filter(|&&(_, count)| count > 0) {
             let _ = writeln!(out, "{name}{{reason=\"{reason}\"}} {count}");
+        }
+    }
+
+    /// Both in seconds. A host that wrote no list yet states no `list_age`: no row of it.
+    #[cfg(feature = "follower")]
+    pub(crate) fn render_followed(alone: f64, list_age: Option<f64>, out: &mut String) {
+        let gauges = [
+            (WITHOUT_CONTROLLER, Some(alone)),
+            (WORKER_LIST_AGE, list_age),
+        ];
+        for (Family { name, kind, help }, seconds) in gauges {
+            if let Some(seconds) = seconds {
+                let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+                let _ = writeln!(out, "{name} {seconds}");
+            }
         }
     }
 

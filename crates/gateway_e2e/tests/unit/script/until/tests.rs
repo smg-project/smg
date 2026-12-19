@@ -326,3 +326,133 @@ async fn a_wait_for_a_metric_reads_the_named_program_or_each_gateway() {
         "within 200 ms `g2`: smg_hosts{} reads 2, where the cell expects 9"
     );
 }
+
+fn readiness(status: &str) -> String {
+    format!("HTTP/1.1 {status}\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}")
+}
+
+#[tokio::test]
+async fn a_wait_for_ready_ends_when_each_gateway_named_answers_ready_and_fails_at_its_time() {
+    let mut bed = bed();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let seen_reads = Arc::clone(&reads);
+    // Not ready at its first two reads.
+    *gateway_of(&mut bed) = writing(move |read| {
+        seen_reads.fetch_add(1, Ordering::SeqCst);
+        readiness(if read < 2 {
+            "503 Service Unavailable"
+        } else {
+            "200 OK"
+        })
+    });
+    let never = writing(|_| readiness("503 Service Unavailable"));
+    add_gateway(&mut bed, "g2", &never, "http://127.0.0.1:4/metrics");
+    let client = http::client().unwrap();
+    let mut open = JoinSet::new();
+
+    until_ready("gateway", 5000, &mut bed, &client, &mut open)
+        .await
+        .unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 3);
+
+    // `each` reads `g2` behind the first gateway in every round, and names the one that
+    // was not ready.
+    let failed = until_ready("each", 300, &mut bed, &client, &mut open)
+        .await
+        .unwrap_err();
+    let failed = format!("{failed:#}");
+    assert!(
+        failed.starts_with(&format!(
+            "within 300 ms `g2` was not ready: GET {never}/readiness: HTTP 503"
+        )),
+        "{failed}"
+    );
+    assert!(reads.load(Ordering::SeqCst) >= 4);
+}
+
+/// A gateway's readiness can go back to not ready: each round reads every
+/// gateway again, and one that was ready before another was does not stand
+/// for ready now.
+#[tokio::test]
+async fn a_wait_for_each_gateway_ends_where_all_answer_ready_in_one_round() {
+    let unready = "503 Service Unavailable";
+    let mut bed = bed();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let seen_reads = Arc::clone(&reads);
+    // Ready at its first read, not at the two behind it, then ready.
+    *gateway_of(&mut bed) = writing(move |read| {
+        seen_reads.fetch_add(1, Ordering::SeqCst);
+        readiness(if matches!(read, 1 | 2) {
+            unready
+        } else {
+            "200 OK"
+        })
+    });
+    // A gateway that is ready from its second read on.
+    let late = || writing(move |read| readiness(if read == 0 { unready } else { "200 OK" }));
+    add_gateway(&mut bed, "g2", &late(), "http://127.0.0.1:4/metrics");
+    let client = http::client().unwrap();
+    let mut open = JoinSet::new();
+    until_ready("each", 5000, &mut bed, &client, &mut open)
+        .await
+        .unwrap();
+    // The fourth round is the first in which both answer ready.
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+
+    // Ready at its first read alone: never in a round with `g2`.
+    let mut bed = self::bed();
+    let first = writing(move |read| readiness(if read == 0 { "200 OK" } else { unready }));
+    *gateway_of(&mut bed) = first.clone();
+    add_gateway(&mut bed, "g2", &late(), "http://127.0.0.1:4/metrics");
+    let apart = until_ready("each", 300, &mut bed, &client, &mut open).await;
+    let apart = apart.expect_err("the gateways were never ready in one round");
+    let apart = format!("{apart:#}");
+    assert!(
+        apart.starts_with(&format!(
+            "within 300 ms `gateway` was not ready: GET {first}/readiness: HTTP 503"
+        )),
+        "{apart}"
+    );
+}
+
+/// The step's time can end while a gateway's answer is awaited: the failure
+/// names that gateway, not one whose earlier answer was not ready.
+#[tokio::test]
+async fn a_wait_for_ready_that_ends_at_its_time_names_the_gateway_it_waits_for() {
+    let mut bed = bed();
+    // Not ready at its first read alone.
+    *gateway_of(&mut bed) = writing(|read| {
+        readiness(if read == 0 {
+            "503 Service Unavailable"
+        } else {
+            "200 OK"
+        })
+    });
+    // An answer that comes after the step's time.
+    let stalled = writing(|_| {
+        std::thread::sleep(Duration::from_secs(5));
+        readiness("200 OK")
+    });
+    add_gateway(&mut bed, "g2", &stalled, "http://127.0.0.1:4/metrics");
+    let client = http::client().unwrap();
+    let mut open = JoinSet::new();
+    let failed = until_ready("each", 1000, &mut bed, &client, &mut open).await;
+    assert_eq!(
+        format!("{:#}", failed.unwrap_err()),
+        "within 1000 ms `g2` did not answer its readiness route"
+    );
+}
+
+#[tokio::test]
+async fn a_wait_for_ready_fails_at_once_where_an_open_request_failed() {
+    let mut bed = bed();
+    *gateway_of(&mut bed) = writing(|_| readiness("503 Service Unavailable"));
+    let client = http::client().unwrap();
+    let mut open = JoinSet::new();
+    open.spawn(async { Err(anyhow!("`queued`: open request 1 ended with status 429")) });
+    let failed = until_ready("gateway", 5000, &mut bed, &client, &mut open).await;
+    assert_eq!(
+        format!("{:#}", failed.unwrap_err()),
+        "`queued`: open request 1 ended with status 429"
+    );
+}
