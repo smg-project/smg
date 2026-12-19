@@ -1,3 +1,8 @@
+use std::{
+    fs::{OpenOptions, Permissions},
+    os::unix::fs::PermissionsExt,
+};
+
 use super::*;
 
 const STATUS: &str = "Name:\tin_process\nVmPeak:\t  200000 kB\nVmHWM:\t    9200 kB\nVmRSS:\t    9100 kB\nRssAnon:\t    5300 kB\nRssFile:\t    3800 kB\nRssShmem:\t       0 kB\nThreads:\t2\n";
@@ -143,6 +148,88 @@ fn a_run_that_fails_says_what_the_program_said() {
     assert!(format!("{error:#}").contains("no result line"), "{error:#}");
     let absent = plain(Path::new("/no/such/program"), &[], None, scratch.path());
     assert!(absent.is_err());
+}
+
+/// A program file of its own, which says `cell=shell`.
+fn script(dir: &Path) -> PathBuf {
+    let path = dir.join("program");
+    fs::write(&path, "#!/bin/sh\necho cell=shell\n").unwrap();
+    fs::set_permissions(&path, Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// While it lives, `program` is open for writing, so no start of it succeeds.
+fn writer(program: &Path) -> File {
+    OpenOptions::new().append(true).open(program).unwrap()
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "Linux refuses to start a file that is open for writing"
+)]
+fn a_plain_run_starts_a_program_whose_file_a_child_still_holds_open_for_writing() {
+    let scratch = tempfile::tempdir().unwrap();
+    let program = script(scratch.path());
+    // The holder lives until its input closes, a moment after the run began.
+    let mut holder = Command::new("cat")
+        .stdin(Stdio::piped())
+        .stdout(writer(&program))
+        .spawn()
+        .unwrap();
+    let busy = Command::new(&program).spawn().unwrap_err();
+    assert_eq!(busy.kind(), ErrorKind::ExecutableFileBusy);
+    let input = holder.stdin.take();
+    let ran = thread::scope(|scope| {
+        scope.spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            drop(input);
+        });
+        plain(&program, &[], None, &scratch.path().join("run"))
+    });
+    assert_eq!(ran.unwrap().words["cell"], "shell");
+    assert!(holder.wait().unwrap().success());
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "Linux refuses to start a file that is open for writing"
+)]
+fn a_start_is_tried_again_only_for_a_busy_program_file_and_only_so_often() {
+    let scratch = tempfile::tempdir().unwrap();
+    let program = script(scratch.path());
+    let mut command = Command::new(&program);
+    command.stdout(Stdio::null());
+
+    // The first pause closes the file: the next try starts the program, and its time begins there.
+    // The pause is a real one, for a child of another test that may hold the file as well.
+    let mut held = Some(writer(&program));
+    let mut freed = None;
+    let (mut child, began) = spawn_past_busy_file_with(&mut command, BUSY_TRIES, || {
+        held = None;
+        freed.get_or_insert_with(Instant::now);
+        thread::sleep(BUSY_PAUSE);
+    })
+    .unwrap();
+    assert!(child.wait().unwrap().success());
+    assert!(freed.is_some_and(|freed| freed <= began));
+
+    // A file that stays busy fails the start after the tries it is given, with the system's error.
+    let _held = writer(&program);
+    let mut pauses = 0;
+    let error = spawn_past_busy_file_with(&mut command, 2, || {
+        pauses += 1;
+        assert!(pauses <= 2, "the start was tried past its bound");
+    })
+    .unwrap_err();
+    assert_eq!((error.kind(), pauses), (ErrorKind::ExecutableFileBusy, 2));
+
+    // Any other error is returned at once.
+    let mut absent = Command::new(scratch.path().join("absent"));
+    let mut pauses = 0;
+    let error = spawn_past_busy_file_with(&mut absent, BUSY_TRIES, || pauses += 1).unwrap_err();
+    assert_eq!((error.kind(), pauses), (ErrorKind::NotFound, 0));
 }
 
 #[test]
