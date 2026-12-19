@@ -2418,8 +2418,9 @@ fn warm_stack() {
 }
 
 fn main() {
-    // So two runs draw alike: the perf gate compares their allocator calls and instructions.
-    smg_grand_central::same_seeds_each_run();
+    // Main draws stream 0 and caller `c` stream `c + 1`, so two runs draw alike: the perf gate
+    // compares their allocator calls and instructions.
+    smg_grand_central::same_seeds_each_run(0);
     let run = run();
     admitted::fits(&run);
     waited::fits(&run);
@@ -2808,6 +2809,7 @@ fn measure(
     let cold = vec![1_u8; run.cold_kb * 1024];
     let wall = thread::scope(|scope| {
         let one_caller = |caller: u64| {
+            smg_grand_central::same_seeds_each_run(caller + 1);
             let seed = |turn: u64| mix(caller << 40 | turn);
             let (took, nanos, allocated) = match run.cell.caller {
                 Some(turns) => turns(host, &start, run.decisions, caller),

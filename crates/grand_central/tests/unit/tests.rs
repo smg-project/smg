@@ -61,13 +61,31 @@ fn two_runs_draw_the_same_seeds_only_where_the_program_asks() {
     const RUN: &str = "SMG_POLICY_SEEDS_RUN";
 
     if let Some(asked) = env::var_os(RUN) {
-        if asked == "same" {
-            same_seeds_each_run();
+        let named = asked != "random";
+        let draws = move |stream: u64| {
+            if named {
+                same_seeds_each_run(stream);
+            }
+            [fresh_seed(), fresh_seed()]
+        };
+        let mut seeds = vec![draws(0)];
+        if asked == "later threads" {
+            // As a caller's receiver does to the callers spawned after it: their IDs move on.
+            thread::spawn(|| ()).join().expect("the thread ends");
         }
-        let (own, next) = (fresh_seed(), fresh_seed());
-        let other = thread::spawn(fresh_seed).join().expect("the thread ends");
-        assert_ne!(own, other, "two threads start apart");
-        println!("seeds {own} {next} {other}");
+        let callers: Vec<_> = (1..4)
+            .map(|caller| thread::spawn(move || draws(caller)))
+            .collect();
+        seeds.extend(
+            callers
+                .into_iter()
+                .map(|caller| caller.join().expect("the caller ends")),
+        );
+        let mut apart = seeds.clone();
+        apart.sort_unstable();
+        apart.dedup();
+        assert_eq!(apart.len(), 4, "two threads start apart: {seeds:?}");
+        println!("seeds {seeds:?}");
         return;
     }
     let seeds = |asked| {
@@ -77,11 +95,12 @@ fn two_runs_draw_the_same_seeds_only_where_the_program_asks() {
             .env(RUN, asked)
             .output()
             .expect("the run's own process");
-        let said = String::from_utf8_lossy(&run.stdout).into_owned();
+        let mut said = String::from_utf8_lossy(&run.stdout).into_owned();
+        said.push_str(&String::from_utf8_lossy(&run.stderr));
         assert!(run.status.success() && said.contains("1 passed"), "{said}");
         let (_, seeds) = said.split_once("seeds ").expect("the run's seeds");
         seeds.lines().next().map(str::to_owned)
     };
-    assert_eq!(seeds("same"), seeds("same"));
+    assert_eq!(seeds("same"), seeds("later threads"));
     assert_ne!(seeds("random"), seeds("random"));
 }

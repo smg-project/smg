@@ -169,6 +169,38 @@ fn the_served_bench_says_the_starts_word_on_the_recorder() {
     );
 }
 
+/// A thread that decides before it names its seeds draws at random again, and the perf gate
+/// compares two runs' allocator calls, which follow the draws.
+#[test]
+fn the_in_process_bench_names_each_threads_seeds_before_it_decides() {
+    const WORD: &str = "smg_grand_central::same_seeds_each_run(";
+    let bench = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/benches/in_process.rs"
+    ));
+    let clock_runs = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/benches/in_process/runs/threads.rs"
+    ));
+    for (source, opens) in [
+        (bench, "\nfn main()"),
+        (bench, "let one_caller = |caller: u64|"),
+        (clock_runs, "\nfn one<"),
+    ] {
+        let first = source
+            .split_once(opens)
+            .and_then(|(_, rest)| rest.split_once("{\n"))
+            .and_then(|(_, body)| {
+                let mut lines = body.lines().map(str::trim);
+                lines.find(|line| !line.is_empty() && !line.starts_with("//"))
+            });
+        assert!(
+            first.is_some_and(|first| first.starts_with(WORD)),
+            "after {opens:?} the bench first says {first:?}"
+        );
+    }
+}
+
 fn settings_after<'a>(source: &'a str, name: &str) -> Option<&'a str> {
     let (_, rest) = source.split_once(name)?;
     let (_, rest) = rest.split_once("b\"")?;

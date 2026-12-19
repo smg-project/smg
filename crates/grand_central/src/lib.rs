@@ -29,11 +29,6 @@
 #![warn(clippy::exhaustive_enums, clippy::exhaustive_structs)]
 
 use std::{cell::Cell, collections::hash_map::RandomState, hash::BuildHasher, thread};
-#[cfg(any(test, feature = "test-util"))]
-use std::{
-    hash::{BuildHasherDefault, DefaultHasher},
-    sync::atomic::{AtomicBool, Ordering},
-};
 
 #[cfg(feature = "controller")]
 mod address;
@@ -128,40 +123,29 @@ impl Draw {
     }
 }
 
-#[cfg(any(test, feature = "test-util"))]
-static SAME_SEEDS_EACH_RUN: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static NEXT: Cell<u64> = Cell::new(RandomState::new().hash_one(thread::current().id()));
+}
 
-/// Starts the seeds of every thread that has drawn none from its ID alone, so two runs of one
-/// program draw alike. A bench that compares two runs calls it first (`test-util`). A serving
-/// process keeps the randomized start.
+/// Starts this thread's seeds from `stream` alone, so two runs of one program draw alike on it
+/// whatever its thread ID. A bench that compares two runs names each thread that places, before
+/// its first decision (`test-util`). Any other thread, as in a serving process, starts at random.
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
-pub fn same_seeds_each_run() {
-    SAME_SEEDS_EACH_RUN.store(true, Ordering::Relaxed);
+pub fn same_seeds_each_run(stream: u64) {
+    NEXT.with(|next| next.set(Draw::new(stream).next_u64()));
 }
 
 /// Requests on this thread get distinct seeds, including for a picker placing on its own.
-/// A fixed seed would repeat a drawing policy's pick on an unchanged pool. The thread ID's
-/// hash varies the starting point across threads, and its random keys across process runs.
+/// A fixed seed would repeat a drawing policy's pick on an unchanged pool. The randomized
+/// thread ID hash varies the starting point across threads and process runs.
 pub(crate) fn fresh_seed() -> u64 {
-    thread_local! {
-        static NEXT: Cell<u64> = Cell::new(first_seed());
-    }
     NEXT.with(|next| {
         let mut draw = Draw::new(next.get());
         let seed = draw.next_u64();
         next.set(draw.state());
         seed
     })
-}
-
-fn first_seed() -> u64 {
-    let id = thread::current().id();
-    #[cfg(any(test, feature = "test-util"))]
-    if SAME_SEEDS_EACH_RUN.load(Ordering::Relaxed) {
-        return BuildHasherDefault::<DefaultHasher>::default().hash_one(id);
-    }
-    RandomState::new().hash_one(id)
 }
 
 #[cfg(test)]
