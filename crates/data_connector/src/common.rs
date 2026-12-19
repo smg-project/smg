@@ -1,26 +1,10 @@
 use serde_json::Value;
 
 use crate::{
+    context::ExtraColumns,
     core::ConversationMetadata,
-    hooks::ExtraColumns,
     schema::{SchemaConfig, TableConfig},
 };
-
-/// Pool errors wrap driver errors that may show only `db error`. Include the server message
-/// from the source chain, skipping causes whose text already ends the message.
-pub(crate) fn describe_error(error: &dyn std::error::Error) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        let cause_text = cause.to_string();
-        if !text.ends_with(&cause_text) {
-            text.push_str(": ");
-            text.push_str(&cause_text);
-        }
-        source = cause.source();
-    }
-    text
-}
 
 /// Oracle and Postgres read by name, so SELECT order is conventional. Only these core
 /// columns may be skipped, and extra columns must not shadow them.
