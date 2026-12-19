@@ -1903,6 +1903,12 @@ async fn an_unstored_failed_background_response_retries_transient_store_errors()
         .unwrap();
     let _ = release_tx.send(());
     finish_task.await.unwrap();
+    tokio::task::yield_now().await;
+    assert!(
+        scripted.expirations().is_empty(),
+        "a record cancelled between attempts keeps its closer's deadline: {:?}",
+        scripted.expirations()
+    );
     assert_eq!(
         stored_status(&storage, "resp_u_cancel").await,
         "cancelled",
@@ -1970,6 +1976,39 @@ async fn finish_unstored_does_not_retry_rejected_writes() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_close_retries_a_storage_error_that_is_not_an_outage() {
+    let error = json!({"code": "model_not_found", "message": "Model not found"});
+    let mut closed = Vec::new();
+    for (id, outcome) in [
+        ("resp_close_failed", Err(error)),
+        ("resp_close_no_result", Ok(())),
+    ] {
+        let scripted = Arc::new(ScriptedUnstoredStorage::new());
+        let storage: Arc<dyn ResponseStorage> = scripted.clone();
+        store_queued(&storage, id).await;
+        let registry = Arc::new(BackgroundResponses::new(4));
+        let slot = registry.admit(id).unwrap();
+        drive(storage.clone(), None, slot, async move {
+            scripted.push_write_action(WriteAction::Fail(ResponseStorageError::StorageError(
+                "statement failed".to_string(),
+            )));
+            outcome
+        })
+        .await;
+        let raw = stored_raw(&storage, id).await;
+        closed.push((raw["status"].clone(), raw["error"]["code"].clone()));
+    }
+    assert_eq!(
+        closed,
+        [
+            (json!("failed"), json!("model_not_found")),
+            (json!("failed"), json!("server_error")),
+        ],
+        "a failed work's close and the close of a work without a stored result both retry"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn finish_unstored_schedules_remaining_expiry_after_commit_then_timeout() {
     let scripted = Arc::new(ScriptedUnstoredStorage::new());
     let storage: Arc<dyn ResponseStorage> = scripted.clone();
@@ -2018,7 +2057,7 @@ async fn finish_unstored_schedules_remaining_expiry_after_commit_then_timeout() 
         "record is retired once the remaining polling window elapses"
     );
 
-    // An external close with a different status must not schedule another expiry.
+    // A record closed elsewhere before any write attempt gets no second expiry.
     store_record(
         &storage,
         &queued_response("resp_u_ext_cancel", &request),

@@ -25,7 +25,8 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 use smg_data_connector::{
     with_request_context, ConditionalStore, RequestContext as StorageRequestContext, ResponseId,
-    ResponseStorage, ResponseStorageError, StoredResponse, TERMINAL_RESPONSE_STATUSES,
+    ResponseStorage, ResponseStorageError, StorageFailure, StoredResponse,
+    TERMINAL_RESPONSE_STATUSES,
 };
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -285,7 +286,9 @@ pub(crate) async fn finish_unstored(
         raw.clone()
     };
     let ctx = request_context.clone();
-    match transition_retrying(storage, id, status, ctx, STATUS_WATCH, write).await {
+    // The run's close still follows this write, so only a timeout or an outage is retried here.
+    let transient = |e: &ResponseStorageError| e.is_unavailable();
+    match transition_retrying(storage, id, status, ctx, STATUS_WATCH, transient, write).await {
         Ok(Transition::Moved(_)) => debug!(
             response_id = %id,
             "Unstored background response finished; its record is kept for the polling window"
@@ -448,23 +451,23 @@ pub(crate) fn spawn_unstored_sweeper(
     })
 }
 
-/// Retry transient storage errors within [`terminal_write_window`], waiting `every` between attempts.
-/// Warn on the first retry. The caller logs the outcome.
+/// Retry the storage errors `retry` accepts within [`terminal_write_window`], waiting `every`
+/// between attempts. Warn on the first retry. The caller logs the outcome.
 async fn transition_retrying(
     storage: &Arc<dyn ResponseStorage>,
     id: &str,
     status: &str,
     request_context: Option<StorageRequestContext>,
     every: Duration,
+    retry: fn(&ResponseStorageError) -> bool,
     mut next: impl FnMut(Value) -> Value,
 ) -> Result<Transition, ResponseStorageError> {
-    use smg_data_connector::StorageFailure;
     let deadline = tokio::time::Instant::now() + terminal_write_window(every);
     let mut attempts = 0u32;
     loop {
         match transition(storage, id, request_context.clone(), &mut next).await {
             Ok(transition) => return Ok(transition),
-            Err(e) if e.is_unavailable() && tokio::time::Instant::now() < deadline => {
+            Err(e) if retry(&e) && tokio::time::Instant::now() < deadline => {
                 if attempts == 0 {
                     warn!(
                         response_id = %id,
@@ -522,7 +525,7 @@ async fn close_retrying(
     every: Duration,
 ) {
     let write = |raw| with_status(raw, status, error.clone());
-    match transition_retrying(storage, id, status, request_context, every, write).await {
+    match transition_retrying(storage, id, status, request_context, every, |_| true, write).await {
         Ok(Transition::Moved(_)) => {}
         Ok(Transition::Terminal(raw)) => debug!(
             response_id = %id,
@@ -737,7 +740,7 @@ async fn drive_watching<F>(
                     "message": "The response ended without a stored result",
                 });
                 let write = |raw| with_status(raw, "failed", Some(error.clone()));
-                match transition_retrying(&storage, &id, "failed", request_context, watch, write)
+                match transition_retrying(&storage, &id, "failed", request_context, watch, |_| true, write)
                     .await
                 {
                     Ok(Transition::Terminal(_)) => debug!(response_id = %id, "Background response finished"),
