@@ -700,7 +700,7 @@ pub(super) fn conversing(
     caller: u64,
 ) -> (u64, u64, u64) {
     let decodes = CONVERSE.get().expect("the run's decodes");
-    let said = conversations::Said::by(host.engine, caller, conversations::prepared_for(decisions));
+    let said = conversations::Said::prepared(host.engine, caller, decisions);
     let (mut carried, mut back, mut last) = (0u64, [0u64; 2], None);
     let turn = |turn: u64| {
         let (prompt, carries) = said.turn(turn);

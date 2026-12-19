@@ -62,7 +62,7 @@ Useful switches of `run`:
 |---|---|
 | `--cells plain,turn-fifo` | Runs these cells with the cell each is read beside, and that cell's own: by the head's table, or the base's where the head's names none. |
 | `--set nightly` | Runs the cells of one set of the head's table in the place of `--cells`. `pull-request`, the default, is the whole run. |
-| `--sizes 8,512` | Runs these pool sizes, or `--sizes full` for 8, 16, 64, 256 and 512. |
+| `--sizes 8,512` | Runs these pool sizes, or `--sizes full` for 8, 16, 64, 256 and 512. A size outside the pools a cell states refuses the run. |
 | `--repeats 5` | Interleaved repeats a side. The default is the gate file's `repeats`, 3. |
 | `--counts 2000,6000` | Two run lengths in the place of the table's. A cell that states its own keeps them. |
 | `--counters off` | Counts no instructions. The default counts them where `perf stat` can. |
@@ -165,6 +165,10 @@ Use `--tenants` with `--admission enforced-queue` or a plain `place` request tha
 The wait requests under `--put-out 2` and `--put-out 3` carry no tenant.
 For counted runs above 65,536 tenants, each caller must cover the warm-up seeds, at least 4,096 or eight per worker, whichever is larger.
 The total across callers must fit 65,536 counters, including each caller's 256 untimed requests.
+
+A cell states its `smallest_size` or `largest_size` where its bench refuses a pool outside it.
+The ticket, turn and eviction cells run at two workers or more, `tenants-new` at 2,532 at the most, and `cache-aware-held` at 1,024 at the most.
+A run asked a size outside refuses before it measures, and names the cell: `cell cache-aware-held runs at 1024 workers at the most, not at 4096`.
 
 A cell's `set` is `pull-request`, the default, or `nightly`.
 A run that names no cell, or `--set pull-request`, runs the pull-request cells, and on the base alone each base pull-request cell that the head leaves out.

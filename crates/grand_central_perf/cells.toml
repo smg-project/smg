@@ -12,7 +12,9 @@
 # A run starts with the named cells or the chosen set, `pull-request` by default.
 # Each cell brings its controls, even across the boundary between sets.
 
-# The pool sizes every cell runs at.
+# The pool sizes every cell runs at. A cell whose bench refuses a pool states the smallest
+# or the largest it runs at (`smallest_size`, `largest_size`): a run asked a size outside
+# refuses before it measures.
 sizes = [8, 64, 512]
 
 # The two run lengths of a cell. What one decision costs in instructions and allocation
@@ -169,11 +171,15 @@ program = "in_process"
 args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced"
 control = "plain"
 
+# A single caller's ticket needs every worker full: a worker's share of the load limit is
+# a request and a half over the pool's size, and one request must exceed it. So this cell
+# and the seven below, by `enforced-reach` or `enforced-turn`, run at two workers or more.
 [[cell]]
 name = "ticket"
 part = "A ticket under `first-fit`: a request finds its load limit full and takes a ticket, and its host gives the ticket up."
 program = "in_process"
 args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced-issue --order first-fit"
+smallest_size = 2
 
 [[cell]]
 name = "scheduler-pass"
@@ -181,6 +187,7 @@ part = "A scheduler's pass: such a ticket, whose give-up wakes the order while t
 program = "in_process"
 args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced-reach --order first-fit"
 control = "ticket"
+smallest_size = 2
 
 [[cell]]
 name = "turn-fifo"
@@ -188,6 +195,7 @@ part = "A queued turn under `fifo`: a request fills the load limit, two take tic
 program = "in_process"
 args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced-turn"
 control = "plain"
+smallest_size = 2
 
 [[cell]]
 name = "turn-first-fit"
@@ -195,6 +203,7 @@ part = "That queued turn under `first-fit`. Its two tickets are equal: the figur
 program = "in_process"
 args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced-turn --order first-fit"
 control = "plain"
+smallest_size = 2
 
 [[cell]]
 name = "turn-best-fit"
@@ -202,6 +211,7 @@ part = "That queued turn under `best-fit`, over two equal tickets."
 program = "in_process"
 args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced-turn --order best-fit"
 control = "plain"
+smallest_size = 2
 
 [[cell]]
 name = "turn-smallest-first"
@@ -209,6 +219,7 @@ part = "That queued turn under `smallest-first`, over two equal tickets."
 program = "in_process"
 args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced-turn --order smallest-first"
 control = "plain"
+smallest_size = 2
 
 [[cell]]
 name = "turn-tenant-fair"
@@ -216,12 +227,14 @@ part = "That queued turn under `tenant-fair`, over two equal tickets of no tenan
 program = "in_process"
 args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced-turn --order tenant-fair"
 control = "plain"
+smallest_size = 2
 
 [[cell]]
 name = "eviction"
 part = "An eviction: a request of the band below fills the load limit, an arrival puts it out and takes a ticket, and the arrival is placed in its turn."
 program = "in_process"
 args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced-turn --put-out 4"
+smallest_size = 2
 
 # Both lengths stand over 37,894 counted requests. A bench from before the untimed
 # request of every session met its 4,096th key at that request, so on such a base too
@@ -355,6 +368,8 @@ part = "That turn over the host's cache-event index and no tree: before the firs
 program = "in_process"
 args = "--cell cache_aware_held --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --prepared 60000"
 counts = [20000, 60000]
+# The bench numbers every worker in its index of cache events, which numbers 1,024.
+largest_size = 1024
 
 [[cell]]
 name = "cache-aware-no-holder"
@@ -644,6 +659,8 @@ program = "in_process"
 args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --limit tenant --tenants 4294967296'
 control = "tenants-1"
 counts = [20000, 60000]
+# The shorter run and its caller's 256 untimed requests cover eight requests a worker.
+largest_size = 2532
 
 [[cell]]
 name = "canary-half"

@@ -475,12 +475,54 @@ class InProcess(unittest.TestCase):
             with self.subTest(cell=name):
                 self.refuses("--prepared", "60", "--cell", name)
         self.refuses("--prepared", "1", "--cell", "cache_aware")
+
+    def test_a_count_past_the_token_ids_is_refused_before_a_caller_starts(self):
+        # The bench is built with no overflow checks: a count that wrapped would pass,
+        # and the caller that then stops alone leaves the run waiting for it.
+        for switch in ("--prepared", "--decisions", "--callers"):
+            with self.subTest(switch=switch):
+                self.refuses(switch, str(2**64 - 1), "--cell", "cache_aware")
+
+    def test_runs_of_two_lengths_prepare_the_same_conversations_under_one_prepared(self):
+        # A caller's 256 untimed turns and the 60 prepared, at 17 turns a conversation: 19.
+        # With no `--prepared`, a run of 2 decisions prepares its own 258 turns: 16.
         for name in ("cache_aware", "cache_aware_held", "pair_cache_aware_conversations"):
-            with self.subTest(cell=name):
-                run = self.bench("--prepared", "60", "--cell", name)
-                self.assertEqual(run.returncode, 0, run.stderr)
-                self.assertIn("prepared=60", run.stdout.split())
-                self.assertIn("decisions=2", run.stdout.split())
+            for switches, built in [
+                ("--prepared 60 --decisions 2", 19),
+                ("--prepared 60 --decisions 60", 19),
+                ("--decisions 2", 16),
+            ]:
+                with self.subTest(cell=name, switches=switches):
+                    run = self.bench("--cell", name, *switches.split())
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    counts = ("conversations=", "indexed=")
+                    index = [f"indexed={built}"] if name == "cache_aware_held" else []
+                    self.assertEqual(
+                        [word for word in run.stdout.split() if word.startswith(counts)],
+                        [f"conversations={built}", *index],
+                    )
+
+    def test_a_cell_runs_at_the_sizes_it_states_and_is_refused_one_past_them(self):
+        table = cells()
+        stated = [
+            (cell, cell[key], past)
+            for cell in table["cell"]
+            for key, past in [("smallest_size", -1), ("largest_size", 1)]
+            if key in cell
+        ]
+        self.assertTrue(stated)
+        for cell, bound, past in stated:
+            short = cell.get("counts", table["counts"])[0]
+            for size in (bound, bound + past):
+                with self.subTest(cell=cell["name"], size=size):
+                    line = cell["args"].replace("{workers}", str(size))
+                    run = self.bench(*line.replace("{count}", str(short)).split())
+                    if size == bound:
+                        self.assertEqual(run.returncode, 0, run.stderr)
+                        self.assertIn(f"decisions={short}", run.stdout.split())
+                    else:
+                        self.assertNotEqual(run.returncode, 0, run.stdout)
+                        self.assertNotIn("decisions=", run.stdout)
 
 
 if __name__ == "__main__":

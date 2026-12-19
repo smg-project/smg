@@ -40,6 +40,10 @@ static RETURNED: AtomicU64 = AtomicU64::new(0);
 /// `--prepared`: the decisions prompts are prepared for; zero prepares for the run's own.
 static PREPARED: AtomicU64 = AtomicU64::new(0);
 
+/// The conversations the callers prepared, and those `held` put in the index.
+static SAID: AtomicU64 = AtomicU64::new(0);
+static INDEXED: AtomicU64 = AtomicU64::new(0);
+
 pub(super) fn prepare(decisions: u64) {
     PREPARED.store(decisions, Ordering::Relaxed);
 }
@@ -49,14 +53,21 @@ pub(super) fn prepares() -> bool {
 }
 
 /// The turns a caller's prompts cover: its untimed ones, then the run's or the prepared.
-pub(super) fn prepared_for(decisions: u64) -> u64 {
-    CALLER_WARM + decisions.max(PREPARED.load(Ordering::Relaxed))
+fn prepared_for(decisions: u64) -> u64 {
+    CALLER_WARM.saturating_add(decisions.max(PREPARED.load(Ordering::Relaxed)))
 }
 
+/// The switch as stated, then what was built: under one `--prepared`, runs of two lengths
+/// report the same conversations.
 pub(super) fn word() -> String {
-    match PREPARED.load(Ordering::Relaxed) {
+    let prepared = match PREPARED.load(Ordering::Relaxed) {
         0 => String::new(),
         decisions => format!(" prepared={decisions}"),
+    };
+    let said = SAID.load(Ordering::Relaxed);
+    match INDEXED.load(Ordering::Relaxed) {
+        0 => format!("{prepared} conversations={said}"),
+        indexed => format!("{prepared} conversations={said} indexed={indexed}"),
     }
 }
 
@@ -79,9 +90,16 @@ pub(super) struct Said {
 }
 
 impl Said {
+    /// A caller's prompts for a run of `decisions`, counted for the run's words.
+    pub(super) fn prepared(engine: &InProcess, caller: u64, decisions: u64) -> Self {
+        let said = Self::by(engine, caller, prepared_for(decisions));
+        SAID.fetch_add(said.hashes.len() as u64, Ordering::Relaxed);
+        said
+    }
+
     /// After the common head, disjoint ID ranges prevent conversations from sharing blocks.
     /// Check the range with `fits` before starting callers.
-    pub(super) fn by(engine: &InProcess, caller: u64, turns: u64) -> Self {
+    fn by(engine: &InProcess, caller: u64, turns: u64) -> Self {
         let conversations = turns.div_ceil(TURNS);
         let first = HEAD as u64 + caller * ids_of(turns);
         let mut last = first as u32 - 1;
@@ -111,11 +129,12 @@ impl Said {
 }
 
 fn ids_of(turns: u64) -> u64 {
-    turns.div_ceil(TURNS) * (FULL - HEAD) as u64
+    turns.div_ceil(TURNS).saturating_mul((FULL - HEAD) as u64)
 }
 
 /// Check all callers together. A caller that stops alone strands the others and the runner
-/// at the start barrier.
+/// at the start barrier. Every count saturates: the bench's profile leaves overflow checks
+/// off, and a count that wrapped would pass.
 pub(super) fn fits(run: &Run) {
     assert!(
         matches!(run.entry.as_str(), "decide_at" | "place" | ruled::ENTRY),
@@ -126,10 +145,10 @@ pub(super) fn fits(run: &Run) {
         prepared == 0 || prepared >= run.decisions,
         "--prepared: the run's decisions at the least"
     );
-    let ids = run.callers as u64 * ids_of(prepared_for(run.decisions));
+    let ids = (run.callers as u64).saturating_mul(ids_of(prepared_for(run.decisions)));
     assert!(
-        HEAD as u64 + ids <= u64::from(u32::MAX),
-        "the callers' prompts outgrow the token ids: fewer callers or decisions"
+        ids.saturating_add(HEAD as u64) <= u64::from(u32::MAX),
+        "the callers' prompts outgrow the token ids: fewer --callers, --decisions or --prepared"
     );
 }
 
@@ -180,6 +199,7 @@ pub(super) fn held(run: &Run, engine: &InProcess) {
             place += 1;
         }
     }
+    INDEXED.store(place as u64, Ordering::Relaxed);
     for place in 0..run.workers {
         indexed::hold(place, &head);
     }
@@ -206,7 +226,7 @@ fn turns<const SIZED: bool>(
     decisions: u64,
     caller: u64,
 ) -> (u64, u64, u64) {
-    let said = Said::by(host.engine, caller, prepared_for(decisions));
+    let said = Said::prepared(host.engine, caller, decisions);
     let by_call = place::asks();
     let (mut carried, mut returned, mut last) = (0u64, 0u64, None);
     let turn = |turn: u64| {

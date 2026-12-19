@@ -413,6 +413,34 @@ fn a_cell_whose_callers_prepare_their_prompts_prepares_the_longer_runs_in_both_r
     assert_eq!(prepared, ["cache-aware", "cache-aware-held"]);
 }
 
+/// A run asked a pool that a cell's bench refuses would stop mid-way, so the cell states
+/// the pools it runs at. A bench refuses by one of three rules.
+#[test]
+fn a_cell_states_the_sizes_outside_which_its_bench_refuses_a_pool() {
+    let table = Table::current().expect("the current table");
+    let tickets =
+        ["issue", "turn", "stopped", "reach", "full"].map(|kind| format!("enforced-{kind}"));
+    for cell in &table.cells {
+        // A single caller's ticket: one request must exceed a worker's share of the limit.
+        let admission = word_behind(cell, "--admission").unwrap_or_default();
+        let ticket = tickets.iter().any(|word| word == admission);
+        assert_eq!(cell.smallest_size, ticket.then_some(2), "{}", cell.name);
+        let tenants = word_behind(cell, "--tenants").and_then(|word| word.parse::<u64>().ok());
+        let largest = if tenants.is_some_and(|tenants| tenants > 65_536) {
+            // Past 65,536 tenants, the shorter run and a caller's 256 untimed requests
+            // cover eight requests a worker.
+            let [short, _] = table.counts_of(cell, None);
+            Some((short + 256) / 8)
+        } else {
+            // Such a bench cell numbers every worker in an index, which numbers 1,024.
+            let holds = "behind: indexed::holds,";
+            let numbered = bench_fields(cell).is_some_and(|fields| fields.contains(holds));
+            numbered.then_some(1_024)
+        };
+        assert_eq!(cell.largest_size.map(u64::from), largest, "{}", cell.name);
+    }
+}
+
 #[test]
 fn the_default_presets_cells_cover_a_holder_in_a_tree_one_in_an_index_and_none() {
     let table = Table::current().expect("the current table");
@@ -1130,6 +1158,15 @@ fn a_table_is_refused_by_what_is_wrong_in_it() {
         ),
         (table(&plain).replace("[8, 64]", "[]"), "sizes"),
         (table(&plain).replace("[8, 64]", "[8, 8]"), "none twice"),
+        // A cell runs at every size of its table.
+        (
+            table(&cell("plain", LINE, "smallest_size = 9")),
+            "cell plain runs at 9 workers at the least, not at 8",
+        ),
+        (
+            table(&cell("plain", LINE, "largest_size = 63")),
+            "cell plain runs at 63 workers at the most, not at 64",
+        ),
         // A side's folder keeps its commit under this name.
         (table(&plain).replace("engine", "commit"), "not `commit`"),
         (
