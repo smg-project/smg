@@ -16,6 +16,8 @@
 //! - The watch and a decision travel apart: a decision can name a row whose
 //!   event the watch has not told yet, and the owner passes that target over
 //!   and asks again.
+//! - Where its settings name an engine, the engine hears of each session's
+//!   start and end and of each write of the list, for its page.
 //! - The owner's requests ask through the keeper's link and that holder, in a
 //!   cell ([`UnderControllerCell`]) the keeper empties where it stops: a
 //!   request behind the stop asks no controller, and one in flight keeps its own.
@@ -405,6 +407,8 @@ impl LinkKeeper {
         link.state_breaker_settings(objects.breaker_settings());
         if let Some(engine) = settings.engine {
             link.read_spec_from(engine.digest_in_force());
+            // The engine's page counts the host's time with no session from here.
+            engine.link_keeper_started();
         }
         let (progress, first_snapshot) = watch::channel(false);
         let kept = link.clone();
@@ -701,6 +705,20 @@ fn lead_lost(error: &Error) -> bool {
     status.code() == Code::Aborted && status.message() == WATCH_LEAD_LOST
 }
 
+/// Tells `engine` that the link holds a session, and that it holds none at that session's own
+/// end: a request in flight can put that end behind the keeper's stop. The task holds no link.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the task ends with its session, and a shutdown waits for no gauge"
+)]
+fn standing(engine: &'static InProcess, mut ended: watch::Receiver<()>) -> JoinHandle<()> {
+    let session = engine.controller_session_started();
+    tokio::spawn(async move {
+        let _ = ended.changed().await;
+        engine.controller_session_ended(session);
+    })
+}
+
 /// The keeper's loop. Each turn dials `link`'s next session and follows the
 /// watch on it until that session ends. Between two turns it waits
 /// ([`Waits`]), but ahead of a leader that a replica named: the next turn
@@ -719,13 +737,25 @@ async fn run<G: Generation>(
     let mut redirect: Option<String> = None;
     // The leaders followed at once since the watch last held a place.
     let mut followed = 0;
+    let engine = settings.engine;
+    let after_event = || {
+        if let Some(engine) = engine {
+            engine.list_written();
+        }
+        after_event();
+    };
     while let Some(address) = redirect.as_deref().or_else(|| addresses.next()) {
         let error = match settings.redial(&link, address).await {
             Ok(()) => {
                 let welcomed = Instant::now();
+                let standing = engine.map(|engine| standing(engine, link.session_end()));
                 let (after, told) = (&after_event, &progress);
                 let ended = kept(&link, &mut watcher, after, told, &mut waits, &mut followed).await;
                 waits.ended(welcomed, Instant::now());
+                // The session is over: the engine hears that ahead of the next one's start.
+                if let Some(standing) = standing {
+                    let _ = standing.await;
+                }
                 ended
             }
             Err(error) => error,

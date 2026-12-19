@@ -2,7 +2,8 @@
 //! an unrenewed lead even without a notification.
 //!
 //! While leading, the replica queues registrations and removals through [`jobs`] as
-//! workers appear in or disappear from the source. See [`event_signal`] for spec changes.
+//! workers appear in or disappear from the source. See [`event_signal`] for how each new
+//! generation restates the cache-event signal of discovered rows.
 
 mod event_signal;
 mod flags;

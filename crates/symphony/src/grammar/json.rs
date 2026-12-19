@@ -15,8 +15,7 @@ use crate::{
 };
 
 /// The arguments a tool's schema accepts, written as free JSON: no engine style, no word left
-/// out, the whitespace between tokens as JSON has it. Every JSON spelling's call puts this grammar
-/// after the tool's name.
+/// out, the whitespace between tokens as JSON has it.
 pub(super) fn arguments(tool: &Tool) -> Grammar {
     arguments_without(tool, &[])
 }
@@ -34,8 +33,7 @@ pub(super) fn arguments_without(tool: &Tool, excludes: &[String]) -> Grammar {
 /// The JSON family: each call is the call markers around one JSON object whose `name` is the
 /// tool's and whose `arguments` the tool's schema accepts. Where the table's layout writes a
 /// call's header and trailer ([`Layout::json_call`]), the object is spelled as they say; a table
-/// that gives none, or a call that does not fit, takes the family's spelling, the Qwen
-/// templates' newlines and blanks.
+/// that gives none, or a call that does not fit, takes the Qwen templates' newlines and blanks.
 pub(super) fn calls(
     markers: &CallMarkers<'_>,
     layout: Option<&Layout>,
@@ -67,20 +65,17 @@ pub(super) fn calls(
     count.triggered(vec![markers.call_open.to_string()], tags)
 }
 
-/// Inkling's named JSON, the tag the gateway's old Inkling parser hand-writes: the marker that says
-/// a message is a call triggers it, inside whatever message the model is writing, the first one
-/// included. The tag is the marker, `{"name":"NAME","args":` as the template writes it, the
-/// arguments the tool's schema accepts, `}` and the message's close (the terminal of the row from
-/// the turn's own state, where a message starts, to the wrapper state a closed message leaves the
-/// engine in).
-/// The tool's name before the marker stays free text: the assembler takes the call's name from the
-/// object and drops the header as the template's framing. The messages before the call (a thought,
-/// the template's empty answer) are free text too, and a thought is a message of its own, so the
-/// tag is the same whether or not the prompt left the model in one.
-/// The tag is wider than the parser at one point, as the gateway's is: a marker outside a
-/// message's header (after an answer's text, or after a message's close with no opener between) is
-/// writable and reads as that message's text, so an output written there satisfies `at_least_one`
-/// and yields no call; the model does not write it, the sequence being off its training.
+/// Inkling's named JSON: the marker that says a message is a call triggers the tag, inside
+/// whatever message the model is writing, the first one included. The tag is the marker,
+/// `{"name":"NAME","args":` as the template writes it, the arguments the tool's schema accepts,
+/// `}` and the message's close (the terminal of the row from the turn's own state to the wrapper
+/// state a closed message leaves the engine in). The tool's name before the marker and the
+/// messages before the call stay free text: the assembler takes the call's name from the object
+/// and drops the header as framing. A thought is a message of its own, so the tag is the same
+/// whether or not the prompt left the model in one.
+/// Wider than the parser at one point: a marker outside a message's header is writable and reads
+/// as that message's text, so an output written there satisfies `at_least_one` and yields no
+/// call; the model does not write it, the sequence being off its training.
 /// `None` for a table whose messages have no close.
 pub(super) fn named_calls(
     format: &Format,
@@ -115,17 +110,15 @@ pub(super) struct NamedArguments<'a> {
     pub(super) between_calls: &'a str,
 }
 
-/// The named-arguments syntax: the call's opener, the tool's name and the marker begin a call, and
-/// the arguments the tool's schema accepts follow. Where the call has a close of its own, the close
-/// ends it. With a block (DeepSeek V3.1's `<｜tool▁call▁begin｜>NAME<｜tool▁sep｜>{…}<｜tool▁call▁end｜>`
-/// inside `<｜tool▁calls▁begin｜>` … `<｜tool▁calls▁end｜>`; V3's fenced call in the same block), the
-/// calls sit between the block's ways in and its close ([`calls::in_block`]), with what the
-/// template writes between two calls before every call after the first (V3's newline). Without a
-/// close of its own (Mistral's `[TOOL_CALLS]NAME[ARGS]{…}`), the opener triggers a tag per tool
-/// whose `end` is nothing, since the template writes no closing marker: the object the schema
-/// accepts ends the tag, and the next opener or the end of the turn follows. That opener is the
-/// terminal of the row from the turn's own state into the arguments state; `None` for a table
-/// without one.
+/// The named-arguments syntax: the call's opener, the tool's name and the marker begin a call,
+/// and the arguments the tool's schema accepts follow. With a block (DeepSeek V3.1's
+/// `<｜tool▁call▁begin｜>NAME<｜tool▁sep｜>{…}<｜tool▁call▁end｜>` inside `<｜tool▁calls▁begin｜>` …
+/// `<｜tool▁calls▁end｜>`; V3's fenced call in the same block), the calls sit between the block's
+/// ways in and its close ([`calls::in_block`]), with what the template writes between two calls
+/// before every call after the first (V3's newline). Without a close of its own (Mistral's
+/// `[TOOL_CALLS]NAME[ARGS]{…}`), the opener triggers a tag per tool whose `end` is nothing, since
+/// the template writes no closing marker. That opener is the terminal of the row from the turn's
+/// own state into the arguments state; `None` for a table without one.
 pub(super) fn named_arguments_calls(
     format: &Format,
     syntax: NamedArguments<'_>,
@@ -211,10 +204,9 @@ fn list_open(tools: &[&Tool], count: Count<'_>) -> Vec<Grammar> {
 /// template spells it (`{"name": "NAME", "arguments": {...}}`, a space after each colon and
 /// comma). With `at_least_one`, the list alone; otherwise the list or prose, since the model
 /// answers in prose instead. The prose is the assembler's rule exactly: its first byte that is
-/// not whitespace is not `[`, and the rest is free, a `[` later in it included (a Markdown link,
-/// in 592 of the 13,085 recorded prose answers). The one place the grammar is narrower than the
-/// assembler: an output that starts with `[` and opens no object is content to the assembler and
-/// not writable here.
+/// not whitespace is not `[`, and the rest is free, a `[` later in it included (a Markdown
+/// link). The one place the grammar is narrower than the assembler: an output that starts with
+/// `[` and opens no object is content to the assembler and not writable here.
 pub(super) fn list_calls(tools: &[&Tool], count: Count<'_>) -> Grammar {
     let list = list(tools, count);
     if count.at_least_one {

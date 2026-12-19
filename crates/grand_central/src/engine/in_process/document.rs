@@ -114,6 +114,7 @@ pub(in crate::engine) struct InForce {
     /// Whether one pick decides a labelled place for a request the engine's call states; a place
     /// charged ahead of its pick is asked behind its `None` ([`FirstAsk::charges_labelled`]).
     pub(super) picks_labelled: bool,
+    pub(super) matches_requests: bool,
     /// Whether one pick may decide a retry's place for a request the engine's call states
     /// ([`super::PoolMembers::pick_retry`]): a profile answers a retry by one
     /// pick ([`Engine::retries_alone`](crate::engine::Engine::retries_alone)), and the document
@@ -368,7 +369,7 @@ pub(super) const fn puts_out_of(words: u8) -> bool {
 }
 
 /// The read depth, in block hashes, at or under which [`InForce::warn_of_estimate_depth`] warns:
-/// the default of `view.max_block_hashes`.
+/// 4,096 tokens at 16 tokens a block, shallow enough that long warm prompts read as nearly whole.
 const ESTIMATE_DEPTH_WARNED: usize = 256;
 
 impl InForce {
@@ -587,6 +588,7 @@ impl InForce {
             labels_road: holds_labels || admits,
             holds_labels,
             picks_labelled: !leases_or_samples && engine.picks_labelled(),
+            matches_requests: engine.matches_requests(),
             picks_retries: !leases_or_samples && engine.some_retry_alone(),
             asks_ahead: needs.signal_cells || holds_labels || admits,
             keepers_read_signals: engine.keepers_read_signals(),

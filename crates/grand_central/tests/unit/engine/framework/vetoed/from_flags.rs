@@ -56,7 +56,7 @@ bindings:
             .digest()
             .expect("the saved policy's digest")
             .to_string(),
-        "sha256:bebde0be848703143a30d748fc084514815be2aa6ace5e1a623142a0674882da"
+        "sha256:1b0574171cb53ed504bc46539bac535641d43d0ec7a4c0474b85432ef33b8b60"
     );
     let before = active.validate().expect("a bare ring");
     let profile = saved

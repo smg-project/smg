@@ -754,6 +754,20 @@ struct MessagesStreamState {
 }
 
 impl MessagesStreamState {
+    fn started(&mut self, usage: Option<&UsageCounts>) {
+        self.saw_start = true;
+        self.apply_usage(usage, true);
+    }
+
+    fn delta(&mut self, usage: Option<&UsageCounts>) {
+        self.saw_delta = true;
+        self.apply_usage(usage, false);
+    }
+
+    fn stopped(&mut self) {
+        self.saw_stop = true;
+    }
+
     fn apply_usage(&mut self, usage: Option<&UsageCounts>, require_input: bool) {
         let Some(usage) = usage else {
             self.invalid = true;
@@ -1158,18 +1172,16 @@ impl SseUsageTracker {
                 match frame.event_type {
                     Some("message_start") => {
                         if let Some(Usage(usage)) = frame.message.and_then(|msg| msg.usage) {
-                            messages.saw_start = true;
-                            messages.apply_usage(usage.as_ref(), true);
+                            messages.started(usage.as_ref());
                         }
                     }
                     Some("message_delta") => {
                         if let Some(Usage(usage)) = frame.usage {
-                            messages.saw_delta = true;
-                            messages.apply_usage(usage.as_ref(), false);
+                            messages.delta(usage.as_ref());
                         }
                     }
                     Some("message_stop") => {
-                        messages.saw_stop = true;
+                        messages.stopped();
                     }
                     _ => {}
                 }

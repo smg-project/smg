@@ -1686,8 +1686,9 @@ pub(crate) struct AskedSingle<'k>(Box<Asked<'k, ModelWorkerSnapshot>>);
 /// Asks the controller this gateway is under for a single request's worker:
 /// the request is made over the pool's list of `snapshot` and its frame
 /// written, and the wait that is answered holds nothing of the request
-/// ([`InProcess::place_asked_overriding`]). The frame states the profile
-/// the request names, where it names one ([`named_profile`]).
+/// ([`InProcess::place_asked_with_cancel`]). The frame states the profile
+/// the request names, where it names one ([`named_profile`]). The ask's
+/// round trip is timed as a pair's is ([`Asking::ask_pair`]).
 /// `REALTIME` is the request's one demand more ([`with_single_request`]):
 /// the frame of a realtime session's set-up states it.
 ///
@@ -1716,17 +1717,32 @@ fn single_ask<'k, const REALTIME: bool>(
     // A single request's ask lends the lender of no worker too, the one a
     // model's first requests are lent: the ask reads places and no worker.
     let ring: Option<&dyn LentRing> = if keyed { Some(&Unfilled) } else { None };
+    let since = Instant::now();
     let asks = |request: &mut PlaceRequest<'_>| {
         apply_demands(request, asking.demands);
-        let wait = controller_wait(asking.wait);
-        engine.place_asked_overriding(&under.link, &under.objects, request, named, wait)
+        engine.place_asked_with_cancel(
+            &under.link,
+            &under.objects,
+            request,
+            named,
+            controller_wait(asking.wait),
+            Some((since, |start| {
+                Metrics::record_controller_ask("single", false, start.elapsed());
+            })),
+        )
     };
     // The ask's frame states the issued id, and its answer is no placed
     // one yet: nothing is put on it here.
     let ask = with_single_request::<REALTIME, _>(
         engine, model_id, snapshot, pool, ring, wire, inputs, stated, asks, no_id,
     );
-    Box::pin(async move { AskedSingle(Box::new(ask.await)) })
+    Box::pin(async move {
+        let asked = ask.await;
+        if let Some(heard) = asked.heard() {
+            Metrics::record_controller_ask("single", heard, since.elapsed());
+        }
+        AskedSingle(Box::new(asked))
+    })
 }
 
 /// [`OwnPlacer::select_single_of`] by the classic policies, out of line: a
@@ -2075,6 +2091,7 @@ fn veto_fallback(
 
 /// Classify a failed single-worker placement from what it said of placing
 /// nobody (`miss`) and the same pool it drew from ([`miss_failure`]).
+#[cfg(test)]
 pub(crate) fn single_failure(
     registry: &WorkerRegistry,
     model_id: &str,
@@ -2425,17 +2442,76 @@ pub(crate) fn watched(
     policies: &PolicyRegistry,
     work: impl Future<Output = Response>,
 ) -> impl Future<Output = Response> {
-    use std::{cell::Cell, task::Poll};
-
     use futures_util::future::Either;
 
     if !policies.engine().is_some_and(InProcess::can_preempt) {
         return Either::Left(work);
     }
-    let watch = async move {
-        let mut work = std::pin::pin!(work);
-        let race = std::future::poll_fn(|cx| {
-            let polled = work.as_mut().poll(cx);
+    Either::Right(watch(work))
+}
+
+/// [`watched`] for a fallible fast path (such as streamed body dispatch) that
+/// returns `Err(back)` to hand an unconsumed request to a fallback route.
+pub(crate) fn watched_result<T>(
+    policies: &PolicyRegistry,
+    work: impl Future<Output = Result<Response, T>>,
+) -> impl Future<Output = Result<Response, T>> {
+    use futures_util::future::Either;
+
+    if !policies.engine().is_some_and(InProcess::can_preempt) {
+        return Either::Left(work);
+    }
+    Either::Right(watch(work))
+}
+
+/// What watched work ends with: an answer, or what a fallible fast path
+/// hands back in an answer's place ([`watched_result`]).
+trait Watched {
+    fn from_answer(answer: Response) -> Self;
+    fn answer_mut(&mut self) -> Option<&mut Response>;
+}
+
+impl Watched for Response {
+    fn from_answer(answer: Response) -> Self {
+        answer
+    }
+
+    fn answer_mut(&mut self) -> Option<&mut Response> {
+        Some(self)
+    }
+}
+
+impl<T> Watched for Result<Response, T> {
+    fn from_answer(answer: Response) -> Self {
+        Ok(answer)
+    }
+
+    fn answer_mut(&mut self) -> Option<&mut Response> {
+        self.as_mut().ok()
+    }
+}
+
+/// The watch around `work`. Its future holds the work once and polls it in
+/// place: an async block would keep the work it was given beside the copy it
+/// pins, and the stream layer boxes this future around a whole dispatch.
+fn watch<W: Future<Output: Watched>>(work: W) -> impl Future<Output = W::Output> {
+    use std::{
+        cell::Cell,
+        task::{Context, Poll},
+    };
+
+    pin_project_lite::pin_project! {
+        struct Watch<W> {
+            #[pin]
+            work: W,
+        }
+    }
+
+    impl<W: Future<Output: Watched>> Future for Watch<W> {
+        type Output = W::Output;
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let polled = self.project().work.poll(cx);
             // The wait that a placing call left, read out of its cell.
             let wait = PUT_OUT.try_with(|(_, kept)| kept.take()).ok().flatten();
             let put_out = match &wait {
@@ -2450,14 +2526,16 @@ pub(crate) fn watched(
                 (Poll::Ready(put_out), _) => {
                     let word = put_out.refusal();
                     let answer = word.and_then(|word| refusal_answer(word, None));
-                    Poll::Ready(answer.unwrap_or_else(|| preempted(Some(NonZeroU16::MIN))))
+                    let answer = answer.unwrap_or_else(|| preempted(Some(NonZeroU16::MIN)));
+                    Poll::Ready(Watched::from_answer(answer))
                 }
                 // The answer's head: its body keeps the wait from here on.
-                (Poll::Pending, Poll::Ready(mut response)) => {
-                    if let Some(wait) = wait {
-                        BodyDuties::hand(&mut response, |duties| duties.placed = Some(wait));
+                // A request handed back lets its wait go: it is listed no more.
+                (Poll::Pending, Poll::Ready(mut ended)) => {
+                    if let (Some(wait), Some(answer)) = (wait, ended.answer_mut()) {
+                        BodyDuties::hand(answer, |duties| duties.placed = Some(wait));
                     }
-                    Poll::Ready(response)
+                    Poll::Ready(ended)
                 }
                 // The wait stays in its cell for the watch's next poll.
                 (Poll::Pending, Poll::Pending) => {
@@ -2467,10 +2545,10 @@ pub(crate) fn watched(
                     Poll::Pending
                 }
             }
-        });
-        race.await
-    };
-    Either::Right(PUT_OUT.scope((Cell::new(false), Cell::new(None)), watch))
+        }
+    }
+
+    PUT_OUT.scope((Cell::new(false), Cell::new(None)), Watch { work })
 }
 
 /// The calling task's request comes to work that no later ask of its client
@@ -2844,6 +2922,8 @@ pub(crate) struct RefusalSite<'a> {
     pub mode: &'static str,
     /// The pools the router draws from for the model, named per role.
     pub pools: &'a [(&'static str, RoutingPool)],
+    /// Read `model_index` only (never aliases), matching pre-resolved gRPC selection.
+    pub canonical: bool,
 }
 
 /// A refusal the gateway answers on its own, with the line it gets and the
@@ -3027,8 +3107,13 @@ fn report_refusal_with_counts(
     };
     let message = kind.message();
     refusal.extensions_mut().insert(ReportedRefusal);
+    let snapshot = if site.canonical {
+        registry.get_canonical_routing_snapshot(model_id)
+    } else {
+        registry.get_routing_snapshot(model_id)
+    };
     // Whether some role has workers for the model (see `Refusal::key`): one
-    // pool lookup per role, no walk over the workers; the 404 needs none.
+    // snapshot lookup per refusal, no walk over the workers; the 404 needs none.
     let registered = matches!(
         kind,
         Refusal::NoAvailableWorkers
@@ -3038,7 +3123,7 @@ fn report_refusal_with_counts(
     ) && site
         .pools
         .iter()
-        .any(|(_, pool)| !registry.get_routing_pool(model_id, *pool).is_empty());
+        .any(|(_, pool)| !snapshot.pool(*pool).is_empty());
     if let Some(admitted) = throttle.admit(kind.key(model_id, registered)) {
         let reason = refusal_reason(&refusal);
         // The request's span carries the id too; the field is for a line
@@ -3055,7 +3140,7 @@ fn report_refusal_with_counts(
                         roles: vec![(role, candidates)],
                     }
                 }
-                None => ShedPoolState::of(registry, model_id, site.pools),
+                None => ShedPoolState::of(&snapshot, site.pools),
             };
             warn!(
                 function = site.function,
@@ -3069,7 +3154,7 @@ fn report_refusal_with_counts(
                 "{message}"
             );
         } else {
-            let pool = PoolState::of(registry, model_id, site.pools);
+            let pool = PoolState::of(&snapshot, site.pools);
             warn!(
                 function = site.function,
                 request_id = request_id,
@@ -3094,15 +3179,11 @@ struct ShedPoolState {
 }
 
 impl ShedPoolState {
-    fn of(
-        registry: &WorkerRegistry,
-        model_id: &str,
-        pools: &[(&'static str, RoutingPool)],
-    ) -> Self {
+    fn of(snapshot: &ModelWorkerSnapshot, pools: &[(&'static str, RoutingPool)]) -> Self {
         Self {
             roles: pools
                 .iter()
-                .map(|(role, pool)| (*role, registry.get_routing_pool(model_id, *pool).len()))
+                .map(|(role, pool)| (*role, snapshot.pool(*pool).len()))
                 .collect(),
         }
     }
@@ -3139,16 +3220,12 @@ struct RoleState {
 }
 
 impl PoolState {
-    fn of(
-        registry: &WorkerRegistry,
-        model_id: &str,
-        pools: &[(&'static str, RoutingPool)],
-    ) -> Self {
+    fn of(snapshot: &ModelWorkerSnapshot, pools: &[(&'static str, RoutingPool)]) -> Self {
         PoolState {
             roles: pools
                 .iter()
                 .map(|(role, pool)| {
-                    let workers = registry.get_routing_pool(model_id, *pool);
+                    let workers = snapshot.pool(*pool);
                     RoleState {
                         role,
                         workers: workers.len(),

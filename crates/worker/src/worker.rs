@@ -476,7 +476,7 @@ pub struct HealthCheckConfig {
     #[serde(default = "default_health_check_interval")]
     pub check_interval_secs: u64,
 
-    /// Number of successful health checks needed to mark worker as healthy (default: 2).
+    /// Consecutive passing health checks a NotReady or Failed worker needs to return to Ready (default: 2).
     #[serde(default = "default_health_success_threshold")]
     pub success_threshold: u32,
 
@@ -1730,7 +1730,9 @@ pub struct WorkerErrorResponse {
 /// Result from flush cache operations across workers
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct FlushCacheResult {
+    /// Workers whose cache flush succeeded, named by `redacted_url()` (display string, not a registry key).
     pub successful: Vec<String>,
+    /// Workers whose cache flush failed, as `(redacted_url, error)` pairs (display string, not a registry key).
     pub failed: Vec<(String, String)>,
     pub total_workers: usize,
     pub http_workers: usize,

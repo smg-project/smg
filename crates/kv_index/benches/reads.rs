@@ -414,30 +414,32 @@ impl Run<'_> {
             }
             let Some(released) = gate.wait_and_release(threads) else {
                 return if join_readers(readers).is_some() {
-                    Err("start gate aborted before all readers arrived".to_string())
+                    Err(format!(
+                        "start gate aborted before all {threads} readers arrived"
+                    ))
                 } else {
-                    Err("a reader panicked before the start gate".to_string())
+                    Err(format!(
+                        "a reader panicked before the start gate at {threads} threads"
+                    ))
                 };
             };
-            let (total, elapsed) = match self.mode {
+            // Timed mode reads its clock before the join; smoke readers stop on their own, so
+            // smoke mode reads its clock from release after the join.
+            let timed = match self.mode {
                 Mode::Timed(time) => {
                     thread::sleep(time / 4);
                     let start = Instant::now();
                     counting.store(true, Ordering::Release);
                     thread::sleep(time);
                     stop.store(true, Ordering::Release);
-                    let elapsed = start.elapsed().as_secs_f64();
-                    let total = join_readers(readers)
-                        .ok_or_else(|| "a reader panicked during measurement".to_string())?;
-                    (total, elapsed)
+                    Some(start.elapsed())
                 }
-                Mode::Smoke(_) => {
-                    let total = join_readers(readers)
-                        .ok_or_else(|| "a reader panicked during measurement".to_string())?;
-                    let elapsed = released.elapsed().as_secs_f64();
-                    (total, elapsed)
-                }
+                Mode::Smoke(_) => None,
             };
+            let total = join_readers(readers).ok_or_else(|| {
+                format!("a reader panicked during measurement at {threads} threads")
+            })?;
+            let elapsed = timed.unwrap_or_else(|| released.elapsed()).as_secs_f64();
             if !elapsed.is_finite() || elapsed <= 0.0 {
                 return Err(format!(
                     "measurement interval must be positive and finite: {elapsed}s"

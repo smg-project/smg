@@ -147,22 +147,22 @@ fn rings_of_unlike_depths_count_in_the_largest_size_they_share() {
 }
 
 /// The settings name a size only where the check takes each depth in it: one
-/// whole block at least, and at most 256 blocks of any size, the most a request
+/// whole block at least, and at most 4,096 blocks of any size, the most a request
 /// carries. So a small depth never makes a request carry more blocks than it
-/// carries at most in the default size. Over a boundary of 4,096 a ring of 8
-/// tokens would count 512: no size is named, and the check refuses its stage.
+/// carries at most in the default size. Over a boundary of 65,536 a ring of 8
+/// tokens would count 8,192: no size is named, and the check refuses its stage.
 #[test]
 fn a_size_past_the_blocks_a_request_carries_is_not_named() {
     /// A ring's depth and its boundaries, then the size the settings name
     /// with the blocks a request carries, or none where they name no size.
     type Row = (usize, &'static [usize], Option<(u32, usize)>);
     let rows: [Row; 7] = [
-        (8, &[2048], Some((8, 256))),
-        (8, &[4096], None),
+        (8, &[32_768], Some((8, 4_096))),
+        (8, &[65_536], None),
         (1, &[], Some((1, 1))),
-        (1, &[256], Some((1, 256))),
-        (1, &[512], None),
-        (2, &[512], Some((2, 256))),
+        (1, &[4_096], Some((1, 4_096))),
+        (1, &[8_192], None),
+        (2, &[8_192], Some((2, 4_096))),
         (12, &[16], Some((4, 4))),
     ];
     for (depth, boundaries, taken) in rows {

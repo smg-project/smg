@@ -4,10 +4,9 @@ use crate::tracking::{
     TransportClass,
 };
 
-/// One profile whose two ring scorers cut a request by two rules has no
-/// one list of heads' places: the engine states no rule for it, and a
-/// request under it is lent no ring. Two scorers of one rule state that
-/// rule.
+/// A profile whose two ring scorers cut a request by two rules has no one list of heads' places:
+/// the engine states no rule for it, and a request under it is lent no ring. Two scorers of one
+/// rule state that rule.
 #[test]
 fn a_profile_whose_ring_scorers_name_two_head_rules_states_none() {
     use crate::policies::{cache_aware::Gates, consistent_hashing::ConsistentHash};
@@ -33,13 +32,10 @@ fn a_profile_whose_ring_scorers_name_two_head_rules_states_none() {
     assert_eq!(depth_of([256, 128]), None);
 }
 
-/// The engine says once, where it is built, whether a single binding names
-/// a shadow profile that reads a ring. A shadow's run asks that word ahead
-/// of its binding's lookup. Under a document whose word is no, the lookup
-/// answers no place for every binding: the run skips nothing it would be
-/// told. Under one whose word is yes each binding answers for itself: the
-/// shadow that reads a ring beside a live profile that reads none, over
-/// rows that take a place.
+/// The engine says once, where it is built, whether a single binding names a shadow profile that
+/// reads a ring; a shadow's run asks that word ahead of its binding's lookup. Where the word is no,
+/// the lookup answers no place for every binding and the run skips nothing it would be told; where
+/// yes, each binding answers for itself.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_engine_says_whether_a_single_binding_names_a_shadow_on_a_ring() {
@@ -91,8 +87,7 @@ fn the_engine_says_whether_a_single_binding_names_a_shadow_on_a_ring() {
     assert!(beside.names_a_shadow_on_a_ring());
     assert_eq!(beside.shadow_ring_profile(0, &facts, &pool), None);
 
-    // One such binding turns the word for its document, and each binding
-    // still answers for itself.
+    // One such binding turns the word for its document, and each binding still answers for itself.
     let other = Binding {
         model: "other".into(),
         ..shadowed(0, 2)
@@ -210,10 +205,9 @@ fn a_hard_filter_that_empties_the_pool_sheds_with_its_name() {
     }
 }
 
-/// A stage that reads the affinity column as a filter alone, or as the
-/// picker alone, counts in the profile's needs as one that scores does:
-/// a host that fills the column where it is declared leaves it empty
-/// only where nothing reads it.
+/// A filter or a picker that reads the affinity column counts in the profile's needs as a scorer
+/// does: a host that fills the column where it is declared leaves it empty only where nothing reads
+/// it.
 #[test]
 fn a_profiles_needs_fold_its_filters_and_its_picker() {
     #[derive(Debug)]
@@ -354,11 +348,10 @@ fn a_request_no_binding_covers_is_declined_by_the_binding() {
     }
 }
 
-/// The scorers are handed the set the picker compares and no other
-/// survivor: the two drawn under a two-draw picker, the fewest in flight
-/// under count-first, every survivor under a picker that does not
-/// narrow. The trace counts the filters' survivors all the same, and its
-/// top rows are of the set compared.
+/// The scorers are handed the set the picker compares and no other survivor: the two drawn under a
+/// two-draw picker, the fewest in flight under count-first, every survivor under a picker that does
+/// not narrow. The trace counts the filters' survivors all the same, and its top rows are of the
+/// set compared.
 #[test]
 fn the_scorers_are_handed_the_set_the_picker_compares() {
     // Five workers up, the first two holding the fewest, and one down.
@@ -441,9 +434,8 @@ fn the_scorers_are_handed_the_set_the_picker_compares() {
     assert!(pairs.len() > 4, "the draw moves the pair: {pairs:?}");
 }
 
-/// A picker whose narrowing names more rows than the survivors hold, of
-/// either kind, costs no decision its process: the engine compares what
-/// there is and lets what there is follow.
+/// A picker whose narrowing names more rows than the survivors hold, of either kind, costs no
+/// decision its process: the engine compares what there is and lets what there is follow.
 #[test]
 fn a_picker_that_claims_more_than_the_survivors_is_held_to_them() {
     /// The first row compared leads; the narrowing claims what it holds.
@@ -504,11 +496,10 @@ fn a_picker_that_claims_more_than_the_survivors_is_held_to_them() {
     }
 }
 
-/// Alternates follow a pick and never stand in for one. A picker that
-/// compares one worker, keeps the rest as alternates and pushes no
-/// target has declined: the decision is a shed that names the picker,
-/// under the profile run and under a sessions rule that delegates, and
-/// no worker it passed over is picked in its place.
+/// Alternates follow a pick and never stand in for one. A picker that compares one worker, keeps
+/// the rest as alternates and pushes no target has declined: the decision is a shed that names the
+/// picker, under the profile run and under a sessions rule that delegates, and no passed-over
+/// worker is picked in its place.
 #[test]
 fn a_narrowing_picker_that_declines_sheds_whatever_it_passed_over() {
     /// Compares the first survivor, keeps the rest and declines.
@@ -603,9 +594,9 @@ fn bindings_match_globs_and_phases_in_order() {
     assert!(!suffix.matches("x-code", Phase::Single));
 }
 
-// A request's binding, found by the engine's table of its bindings and by
-// a walk of them (`ByModel::find`, `Engine::walked`): the two roads answer
-// alike, whatever the document and whatever its count of bindings.
+// A request's binding, found by the engine's table of its bindings and by a walk of them
+// (`ByModel::find`, `Engine::walked`): the two roads answer alike, whatever the document and its
+// count of bindings.
 
 /// A binding of the pattern `model` under `plan`.
 fn bound(model: &str, plan: Plan) -> Binding {
@@ -627,9 +618,8 @@ fn under(bindings: Vec<Binding>) -> Engine {
     )
 }
 
-/// The place of the binding a request of `model` at `phase` resolves to,
-/// asked of both roads: the walk and `by_model`, the table of the engine's
-/// bindings. The two answer one place.
+/// The place of the binding a request of `model` at `phase` resolves to, asked of the walk and of
+/// `by_model` (the engine's table of its bindings); the two answer one place.
 fn place(engine: &Engine, by_model: &ByModel, model: &str, phase: Phase) -> Option<usize> {
     let walked = engine.walked(model, phase);
     let looked = by_model.find(&engine.bindings, model, phase);
@@ -669,13 +659,11 @@ fn orders(count: usize) -> Vec<Vec<usize>> {
     all
 }
 
-/// The index answers as the walk does, and both as the document reads,
-/// for every order of a document's bindings. Six bindings stand in each
-/// of their 720 orders. An id is bound under two plans. A second id,
-/// a prefix, a suffix and a pair catch-all complete the document.
-/// Each order is asked about six ids in every phase. Two are exact ids.
-/// The others exercise the prefix, the suffix, the catch-all and a bound
-/// id with a trailing blank.
+/// The index answers as the walk does, and both as the document reads, for every order of a
+/// document's bindings. Six bindings stand in each of their 720 orders: an id bound under two
+/// plans, a second id, a prefix, a suffix and a pair catch-all. Each order is asked about six ids
+/// in every phase: two exact ids, the others exercising the prefix, the suffix, the catch-all and a
+/// bound id with a trailing blank.
 #[test]
 fn the_index_answers_as_the_walk_for_every_order_of_a_documents_bindings() {
     use Plan::{Epd, PdPair, Single};
@@ -724,12 +712,10 @@ fn the_index_answers_as_the_walk_for_every_order_of_a_documents_bindings() {
     assert!(found > 0 && refused > 0, "{found} found, {refused} not");
 }
 
-/// Three rules of the lookup, each by a document written out with the
-/// place it answers. A pattern ahead of an id's binding wins where it
-/// covers the id. A pattern behind an id's binding does not, though it
-/// covers the id too. A binding whose plan has no profile for a phase
-/// passes it to the next binding that matches. This can be another binding
-/// of the id or a pattern between the two.
+/// Three rules of the lookup, each by a document written out with the place it answers. A pattern
+/// ahead of an id's binding wins where it covers the id; one behind it does not, though it covers
+/// the id too. A binding whose plan has no profile for a phase passes it to the next binding that
+/// matches: another binding of the id, or a pattern between the two.
 #[test]
 fn a_pattern_wins_ahead_of_an_id_and_a_phase_left_out_passes_on() {
     use Plan::{PdPair, Single};
@@ -799,16 +785,13 @@ fn a_pattern_wins_ahead_of_an_id_and_a_phase_left_out_passes_on() {
     }
 }
 
-/// The engine's own lookup answers alike at the two sides of the count
-/// under which a document is walked ([`WALKED_ID_BINDINGS`]): a document
-/// with that many bindings that name an id holds no table, and the same
-/// document with one such binding more holds one. An id is bound twice,
-/// under two plans, ahead of the bindings of other ids, and a
-/// catch-all stands last. Each id of the smaller document, and one that
-/// the catch-all alone covers, resolves to a binding of the same text
-/// under both. The id bound twice resolves by the request's phase under
-/// both: to its first binding, to its second, and to the catch-all where
-/// neither covers the phase.
+/// The engine's own lookup answers alike at the two sides of the count under which a document is
+/// walked ([`WALKED_ID_BINDINGS`]): a document with that many bindings that name an id holds no
+/// table, and the same document with one such binding more holds one. An id is bound twice, under
+/// two plans, ahead of the bindings of other ids, and a catch-all stands last. Each id of the
+/// smaller document, and one that the catch-all alone covers, resolves to a binding of the same
+/// text under both. The id bound twice resolves by the request's phase under both: to its first
+/// binding, to its second, and to the catch-all where neither covers the phase.
 #[test]
 fn the_engines_lookup_answers_alike_at_the_two_sides_of_the_count() {
     use Phase::{Decode, Encode, Prefill, Single};
@@ -868,16 +851,13 @@ fn the_engines_lookup_answers_alike_at_the_two_sides_of_the_count() {
     }
 }
 
-/// Which documents hold a table is told by their bindings that name an id
-/// alone: more of them than the count ([`WALKED_ID_BINDINGS`]), wherever
-/// they stand and whatever patterns stand beside them. Each number of
-/// such bindings, from none to three times the count, stands beside
-/// each number of patterns in that range: a prefix, a suffix and a
-/// catch-all by turns. So do more than a thousand of them. Each pair
-/// stands in four orders: the ids ahead, the ids ahead from the last,
-/// the patterns ahead, and a pattern then an id by turns. Under each
-/// document the engine's own lookup answers every id a binding names,
-/// and one that none names, as the document reads.
+/// Which documents hold a table is told by their bindings that name an id alone: more of them than
+/// the count ([`WALKED_ID_BINDINGS`]), wherever they stand and whatever patterns stand beside them.
+/// Each number of such bindings, from none to three times the count, stands beside each number of
+/// patterns in that range: a prefix, a suffix and a catch-all by turns. So do more than a thousand
+/// of them. Each pair stands in four orders: the ids ahead, the ids ahead from the last, the
+/// patterns ahead, and a pattern then an id by turns. Under each document the engine's own lookup
+/// answers every id a binding names, and one that none names, as the document reads.
 #[test]
 fn a_document_holds_a_table_by_its_bindings_that_name_an_id() {
     let id = |at: usize| bound(&format!("id-{at}"), Plan::Single);
@@ -936,10 +916,9 @@ fn a_document_holds_a_table_by_its_bindings_that_name_an_id() {
     assert!(holding > 0 && walked > 0, "{holding} hold, {walked} do not");
 }
 
-/// A binding's model pattern is read once, when the engine is built: a
-/// request is matched by what the engine read then, and neither the lookup
-/// of a binding nor the one of its position reads the stars of a pattern's
-/// text again.
+/// A binding's model pattern is read once, when the engine is built: a request is matched by what
+/// the engine read then, and neither the lookup of a binding nor the one of its position reads the
+/// stars of a pattern's text again.
 #[test]
 fn a_request_is_matched_by_the_pattern_the_engine_read_at_its_build() {
     let binding = Binding::of("left-*".into(), 0);
@@ -991,8 +970,9 @@ fn a_profile_band_is_the_weighted_sum_of_its_scorers_bands() {
     let pool = [candidate(0, 1), candidate(1, 1)];
     let kept = [0u32, 1];
     let (mut scores, mut stage) = (Vec::new(), Vec::new());
+    let plan = StagePlan::of(&profile);
     let band = combine(
-        &profile,
+        Planned::new(&profile, &plan),
         &RequestFacts::default(),
         &pool,
         &kept,
@@ -1006,11 +986,10 @@ fn a_profile_band_is_the_weighted_sum_of_its_scorers_bands() {
         .all(|&s| (s - (0.75 * 0.5 + 0.25)).abs() < 1e-6));
 }
 
-/// A profile of one stage whose share is the whole sum has that stage
-/// write the scores where they stand, and each value and the band are
-/// still the sum's own terms, bit for bit: a value past either end is
-/// brought in, a negative zero reads as zero, and a weight whose share
-/// of itself does not round to one scores through the sum.
+/// A profile of one stage whose share is the whole sum has that stage write the scores where they
+/// stand, and each value and the band are still the sum's own terms, bit for bit: a value past
+/// either end is brought in, a negative zero reads as zero, and a weight whose share of itself does
+/// not round to one scores through the sum.
 #[test]
 fn a_profile_of_one_stage_scores_as_the_sum_scores_it() {
     /// The values a stage may write, some outside a score's range.
@@ -1047,17 +1026,17 @@ fn a_profile_of_one_stage_scores_as_the_sum_scores_it() {
             picker: Box::new(Best),
         };
         let (mut scores, mut stage) = (Vec::new(), Vec::new());
+        let plan = StagePlan::of(&profile);
         let band = combine(
-            &profile,
+            Planned::new(&profile, &plan),
             &RequestFacts::default(),
             &pool,
             &kept,
             &mut scores,
             &mut stage,
         );
-        // The sum's own terms: a zero plus the stage's share of the
-        // value brought into range. The share is the one a decision in
-        // front of the whole pass writes its scores by.
+        // The sum's own terms: a zero plus the stage's share of the value brought into range. The
+        // share is the one a decision in front of the whole pass writes its scores by.
         let share = profile.scorers[0].sole_share();
         assert_eq!(share.to_bits(), (weight * (1.0 / weight)).to_bits());
         let term = |value: f32| (0.0 + share * value.clamp(0.0, 1.0)).to_bits();
@@ -1071,17 +1050,15 @@ fn a_profile_of_one_stage_scores_as_the_sum_scores_it() {
     assert_ne!(41.0f32 * (1.0 / 41.0f32), 1.0);
 }
 
-/// The list of the stages that keep reports holds a scorer wherever it
-/// stands in its profile. The profile holds 65,536 scorers that keep
-/// none, as many as sixteen bits count, and then one that keeps reports.
-/// The engine says it keeps reports, and a report told to its keepers
-/// reaches that last scorer.
+/// The list of the stages that keep reports holds a scorer wherever it stands in its profile. The
+/// profile holds 65,536 scorers that keep none, as many as sixteen bits count, and then one that
+/// keeps reports. The engine says it keeps reports, and a report told to its keepers reaches that
+/// last scorer.
 #[test]
 fn an_engine_lists_a_keeper_past_sixteen_bits_of_its_profiles_scorers() {
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    /// A scorer that says it keeps reports, and counts the signals it is
-    /// told.
+    /// A scorer that says it keeps reports, and counts the signals it is told.
     #[derive(Debug)]
     struct Keeps(Arc<AtomicU32>);
     impl Lifecycle for Keeps {
@@ -1135,16 +1112,14 @@ fn an_engine_lists_a_keeper_past_sixteen_bits_of_its_profiles_scorers() {
     }
 }
 
-// Who is told a word of a lease at the engine's own entries: the stages
-// that name the word (`Lifecycle::hears`), in the engine's order, and no
-// other stage.
+// Who is told a word of a lease at the engine's own entries: the stages that name the word
+// (`Lifecycle::hears`), in the engine's order, and no other stage.
 
 /// The words told, each beside the name of the stage that was told it.
 type Told = Arc<Mutex<Vec<(&'static str, EventKind)>>>;
 
-/// A stage that writes each word of a lease it is told, and names the
-/// words it is made with. It implements every call: an engine that told
-/// it a word it does not name would show here.
+/// A stage that writes each word of a lease it is told, and names the words it is made with. It
+/// implements every call: an engine that told it a word it does not name would show here.
 #[derive(Debug)]
 struct Writes {
     name: &'static str,
@@ -1228,11 +1203,10 @@ impl Picker for Writes {
     }
 }
 
-/// An engine of two profiles whose stages name different words. The
-/// first holds a scorer that takes the dispatch, one that takes the end
-/// and the release, and a picker that takes every word. The second holds
-/// a scorer that takes the issue and the release, and a picker that names
-/// none. The second decides the case's request.
+/// An engine of two profiles whose stages name different words. The first holds a scorer that takes
+/// the dispatch, one that takes the end and the release, and a picker that takes every word. The
+/// second holds a scorer that takes the issue and the release, and a picker that names none; it
+/// decides the case's request.
 fn written(told: &Told) -> Engine {
     let scorer = |name, takes: &[EventKind]| WeightedScorer {
         scorer: Writes::boxed(name, takes, told),
@@ -1266,27 +1240,23 @@ fn written(told: &Told) -> Engine {
     Engine::new(vec![first, second], bindings, 1, Needs::default())
 }
 
-/// At the engine's own entries each word of a lease is told to the stages
-/// that name it and to no other, in the engine's order: the profiles',
-/// and a profile's scorers ahead of its picker. The request is the second
-/// profile's, and the stages of the first that take a word hear it: a
-/// word's list holds the stages of every profile that take it. Every
-/// stage here implements every call, and a picker that names no word is
-/// told none. The four lists differ, so a word that walked another word's
-/// list would show.
+/// At the engine's own entries each word of a lease is told to the stages that name it and to no
+/// other, in the engine's order: the profiles', and a profile's scorers ahead of its picker. The
+/// request is the second profile's, and the stages of the first that take a word hear it: a word's
+/// list holds the stages of every profile that take it. Every stage here implements every call, and
+/// a picker that names no word is told none. The four lists differ, so a word that walked another
+/// word's list would show.
 ///
-/// A host with a file of leases tells a lease of the engine's own
-/// generation through what stands of the engine ([`Engine::stands`]): the
-/// same stages hear, in the same order.
+/// A host with a file of leases tells a lease of the engine's own generation through what stands of
+/// the engine ([`Engine::stands`]): the same stages hear, in the same order.
 #[test]
 fn a_word_of_a_lease_is_told_to_the_stages_that_name_it_in_the_engines_order() {
     let told = Told::default();
     let engine = written(&told);
     let rows = [candidate(0, 3), candidate(1, 13)];
     let (facts, cx) = (RequestFacts::default(), Constraints::default());
-    // The pool's facts state the engine's generation, as its host states
-    // it: the decision bears it, and the lease its host issues of that
-    // decision bears the decision's.
+    // The pool's facts state the engine's generation, as its host states it: the decision bears it,
+    // and the lease its host issues of that decision bears the decision's.
     let pool = PoolFacts {
         generation: engine.generation(),
         ..PoolFacts::default()
@@ -1339,10 +1309,9 @@ fn a_word_of_a_lease_is_told_to_the_stages_that_name_it_in_the_engines_order() {
     }
 }
 
-/// A word's list holds a scorer wherever it stands in its profile. The
-/// profile holds 65,537 scorers, one more than sixteen bits count, and
-/// the last alone names a word. The document's answer holds that word,
-/// and the engine tells it to that scorer.
+/// A word's list holds a scorer wherever it stands in its profile. The profile holds 65,537
+/// scorers, one more than sixteen bits count, and the last alone names a word. The document's
+/// answer holds that word, and the engine tells it to that scorer.
 #[test]
 fn a_word_reaches_a_scorer_past_sixteen_bits_of_its_profiles_scorers() {
     let told = Told::default();
@@ -1371,9 +1340,8 @@ fn a_word_reaches_a_scorer_past_sixteen_bits_of_its_profiles_scorers() {
     assert_eq!(*told, [("last", Released)]);
 }
 
-/// The build asks each scorer and each picker once what it takes: a
-/// profile's picker ahead of its scorers, the scorers in their order, and
-/// the profiles in theirs.
+/// The build asks each scorer and each picker once what it takes: a profile's picker ahead of its
+/// scorers, the scorers in their order, and the profiles in theirs.
 #[test]
 fn the_build_asks_a_profiles_picker_ahead_of_its_scorers_and_each_once() {
     /// A stage that writes its name where it is asked what it takes.
@@ -1444,9 +1412,8 @@ fn the_build_asks_a_profiles_picker_ahead_of_its_scorers_and_each_once() {
     assert_eq!(*asked, in_order);
 }
 
-/// A change of membership and a signal are no words of a lease: the engine
-/// lists no stage under either, whatever its stages name of a lease's
-/// words.
+/// A change of membership and a signal are no words of a lease: the engine lists no stage under
+/// either, whatever its stages name of a lease's words.
 #[test]
 fn no_stage_is_listed_under_a_word_that_is_none_of_a_lease() {
     let engine = written(&Told::default());

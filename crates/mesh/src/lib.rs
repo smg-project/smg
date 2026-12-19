@@ -10,6 +10,7 @@ mod dialer;
 mod gossip_controller;
 mod gossip_service;
 pub mod kv;
+mod membership;
 mod metrics;
 mod mtls;
 mod partition;
@@ -31,13 +32,14 @@ pub use kv::{
     CrdtNamespace, DrainHandle, MeshKV, PeerSubscription, PeerSubscriptionEvent, StreamConfig,
     StreamDrainFn, StreamNamespace, StreamRouting, Subscription,
 };
+pub use membership::{
+    is_discovered, member_transition_line, status_of, ClusterState, MemberTable, Written,
+};
 pub use metrics::init_mesh_metrics;
 pub use mtls::{MTLSConfig, MTLSManager};
 pub use partition::PartitionDetector;
 pub use service::{
-    gossip, is_discovered, member_transition_line, status_of, ClusterState, MemberTable,
-    MeshServer, MeshServerBuilder, MeshServerConfig, MeshServerHandler, PreparedMeshServer,
-    Written,
+    gossip, MeshServer, MeshServerBuilder, MeshServerConfig, MeshServerHandler, PreparedMeshServer,
 };
 pub use transport::limits::MAX_STREAM_CHUNK_BYTES;
 pub use types::WorkerState;

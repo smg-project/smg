@@ -54,9 +54,7 @@ impl<'a> FrameRequest<'a> {
     /// Reject raw prompt text ([`Checked::has_text`]) first. The maker accepts any checked frame.
     ///
     /// Pass the remaining budget at decision time as `left`. With less than one microsecond
-    /// left, answer without making a request because zero means no stated budget. The engine
-    /// gets whole microseconds capped at `u32::MAX`. By default the maker uses the engine's
-    /// snapshot ([`Self::reading`]) and adds no position limits or vetoes ([`Self::held_to`]).
+    /// left, answer without making a request because zero means no stated budget.
     pub(crate) fn new(
         frame: &'a Checked,
         lists: &'a FrameLists<'a>,
@@ -83,11 +81,10 @@ impl<'a> FrameRequest<'a> {
     /// If the controller's own binding places by key text, lend the ring only if the named
     /// profile does too (see `frame_decision::named_ring`).
     ///
-    /// The walk starts at the first position to match the gateway's choice. Bounded load
-    /// tries positions in order. Without a lent ring or under [`Self::unkeyed`], the stage
-    /// ignores frame positions and uses its own ring. A prefix list cannot tell a key
-    /// treated as a head from the prompt's heads. A host's own engine places an unkeyed
-    /// prefix request by its prompt heads.
+    /// Bounded load tries the positions in order. Without a lent ring or under
+    /// [`Self::unkeyed`], the stage ignores frame positions and uses its own ring. A prefix
+    /// list cannot tell a key treated as a head from the prompt's heads. A host's own engine
+    /// places an unkeyed prefix request by its prompt heads.
     #[must_use]
     pub(crate) fn lending(self, ring: Option<&'a dyn LentRing>) -> Self {
         Self { ring, ..self }

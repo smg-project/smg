@@ -210,7 +210,7 @@ impl HashRing {
 
     /// Find the first healthy URL clockwise at or after the key, checking each worker at
     /// most once. An `O(log n)` search locates the start. Visited marks fit on the stack
-    /// through 512 workers and use one vector beyond that.
+    /// through `64 * INLINE_VISITED_WORDS` (512) workers and use one vector beyond that.
     pub fn find_healthy_url<F>(&self, key: &str, is_healthy: F) -> Option<&str>
     where
         F: Fn(&str) -> bool,

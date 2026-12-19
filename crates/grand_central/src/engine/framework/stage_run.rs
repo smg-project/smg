@@ -4,8 +4,8 @@
 use std::ops::Deref;
 
 use super::{
-    bandless, AscendingMask, Buffers, Candidate, Constraints, Filter, Profile, RequestFacts,
-    TieBand, WeightedScorer,
+    bandless, needs_index, AscendingMask, Buffers, Candidate, Constraints, Filter, Planned,
+    RequestFacts, TieBand, WeightedScorer, WorkerId,
 };
 use crate::stages::filters::RowTests;
 
@@ -107,11 +107,14 @@ pub(super) fn retain_soft_stage<H>(
     cx: &Constraints<'_>,
     intact: &mut bool,
 ) where
-    H: Deref,
-    H::Target: Filter,
+    H: Deref<Target = dyn Filter>,
 {
     if *intact {
-        buf.retain_by(&**soft, facts, candidates, cx);
+        if needs_index(facts.tried, cx.excluded) {
+            buf.retain_soft_indexed(soft, facts, candidates, cx);
+        } else {
+            buf.retain_by(&**soft, facts, candidates, cx);
+        }
         if buf.is_empty() {
             buf.keep_rows(0..candidates.len() as u32);
         } else {
@@ -124,14 +127,15 @@ pub(super) fn retain_soft_stage<H>(
 
 /// Folded whole-pool filter pass writing directly into a pre-sized slice.
 #[inline(always)]
-pub(super) fn keep_folded_rows(
+pub(super) fn keep_folded_rows<const INDEXED: bool>(
     tests: RowTests,
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     cx: &Constraints<'_>,
     kept: &mut Vec<u32>,
+    not_excluded: impl Fn(WorkerId) -> bool,
 ) -> bool {
-    if tests == RowTests::none() {
+    if !INDEXED && tests == RowTests::none() {
         kept.clear();
         kept.extend(0..candidates.len() as u32);
         return !kept.is_empty();
@@ -153,13 +157,13 @@ pub(super) fn keep_folded_rows(
     if masked {
         let mut stalled = AscendingMask::new(cx.stalled);
         for (i, c) in (0u32..).zip(candidates) {
-            if !stalled.contains(i) && tests.keeps(facts, c, cx) {
+            if !stalled.contains(i) && tests.keeps(facts, c, cx) && not_excluded(c.id) {
                 keep_row(i);
             }
         }
     } else {
         for (i, c) in (0u32..).zip(candidates) {
-            if tests.keeps(facts, c, cx) {
+            if tests.keeps(facts, c, cx) && not_excluded(c.id) {
                 keep_row(i);
             }
         }
@@ -232,7 +236,7 @@ fn run_scorer(
 /// `0.0 + clamp` for a sole unit-share scorer, ordered `sum += share * clamp` otherwise.
 #[inline(always)]
 pub(super) fn combine_stages(
-    profile: &Profile,
+    profile: Planned<'_>,
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     kept: &[u32],
@@ -247,15 +251,14 @@ pub(super) fn combine_stages(
     }
     let first = &stages[0];
     let first_band = run_scorer(first, facts, candidates, kept, scores);
-    if stages.len() == 1 && first.weight > 0.0 && first.sole_share() == 1.0 {
+    if stages.len() == 1 && profile.sole_unit() {
         for sum in scores.iter_mut() {
             *sum = 0.0 + sum.clamp(0.0, 1.0);
         }
         return TieBand(0.0 + first_band.0.clamp(0.0, 1.0));
     }
-    let total: f32 = stages.iter().map(|w| w.weight).sum();
-    let norm = if total > 0.0 { 1.0 / total } else { 1.0 };
-    let share0 = first.weight * norm;
+    let shares = profile.shares();
+    let share0 = shares[0];
     let mut band = 0.0f32;
     band += share0 * first_band.0.clamp(0.0, 1.0);
     for sum in scores.iter_mut() {
@@ -266,7 +269,7 @@ pub(super) fn combine_stages(
     }
     combine_rest(
         &stages[1..],
-        norm,
+        &shares[1..],
         facts,
         candidates,
         kept,
@@ -279,11 +282,11 @@ pub(super) fn combine_stages(
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "remaining scorers, weight scale, decision view and scratch buffers"
+    reason = "remaining scorers, precomputed shares, decision view and scratch buffers"
 )]
 fn combine_rest(
     rest: &[WeightedScorer],
-    norm: f32,
+    shares: &[f32],
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     kept: &[u32],
@@ -293,16 +296,14 @@ fn combine_rest(
 ) -> TieBand {
     let len = kept.len();
     let scores = &mut scores[..len];
-    let call = |weighted: &WeightedScorer, out: &mut [f32], band: &mut f32| -> f32 {
-        let share = weighted.weight * norm;
+    let call = |weighted: &WeightedScorer, share: f32, out: &mut [f32], band: &mut f32| {
         let stage_band = run_scorer(weighted, facts, candidates, kept, out);
         *band += share * stage_band.0.clamp(0.0, 1.0);
-        share
     };
     if len > STAGE_BATCH_MAX_ROWS {
-        for weighted in rest {
+        for (weighted, &share) in rest.iter().zip(shares) {
             let out = zero_stage(stage, len);
-            let share = call(weighted, out, &mut band);
+            call(weighted, share, out, &mut band);
             add_one(scores, out, share);
         }
         return TieBand(band);
@@ -313,31 +314,34 @@ fn combine_rest(
         let (c0, tail) = cols.split_at_mut(len);
         let (c1, tail) = tail.split_at_mut(len);
         let (c2, c3) = tail.split_at_mut(len);
-        let k0 = call(&rest[at], c0, &mut band);
-        let k1 = call(&rest[at + 1], c1, &mut band);
-        let k2 = call(&rest[at + 2], c2, &mut band);
-        let k3 = call(&rest[at + 3], c3, &mut band);
+        let (k0, k1, k2, k3) = (shares[at], shares[at + 1], shares[at + 2], shares[at + 3]);
+        call(&rest[at], k0, c0, &mut band);
+        call(&rest[at + 1], k1, c1, &mut band);
+        call(&rest[at + 2], k2, c2, &mut band);
+        call(&rest[at + 3], k3, c3, &mut band);
         add_four(scores, c0, c1, c2, c3, [k0, k1, k2, k3]);
         at += STAGE_BATCH;
     }
     match rest.len() - at {
         1 => {
-            let c0 = zero_stage(stage, len);
-            let k0 = call(&rest[at], c0, &mut band);
+            let (c0, k0) = (zero_stage(stage, len), shares[at]);
+            call(&rest[at], k0, c0, &mut band);
             add_one(scores, c0, k0);
         }
         2 => {
             let (c0, c1) = zero_stage(stage, 2 * len).split_at_mut(len);
-            let k0 = call(&rest[at], c0, &mut band);
-            let k1 = call(&rest[at + 1], c1, &mut band);
+            let (k0, k1) = (shares[at], shares[at + 1]);
+            call(&rest[at], k0, c0, &mut band);
+            call(&rest[at + 1], k1, c1, &mut band);
             add_two(scores, c0, c1, [k0, k1]);
         }
         3 => {
             let (c0, tail) = zero_stage(stage, 3 * len).split_at_mut(len);
             let (c1, c2) = tail.split_at_mut(len);
-            let k0 = call(&rest[at], c0, &mut band);
-            let k1 = call(&rest[at + 1], c1, &mut band);
-            let k2 = call(&rest[at + 2], c2, &mut band);
+            let (k0, k1, k2) = (shares[at], shares[at + 1], shares[at + 2]);
+            call(&rest[at], k0, c0, &mut band);
+            call(&rest[at + 1], k1, c1, &mut band);
+            call(&rest[at + 2], k2, c2, &mut band);
             add_three(scores, c0, c1, c2, [k0, k1, k2]);
         }
         _ => {}
