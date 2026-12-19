@@ -369,7 +369,7 @@ pub(super) const fn puts_out_of(words: u8) -> bool {
 }
 
 /// The read depth, in block hashes, at or under which [`InForce::warn_of_estimate_depth`] warns:
-/// the default of `view.max_block_hashes`.
+/// 4,096 tokens at 16 tokens a block, shallow enough that long warm prompts read as nearly whole.
 const ESTIMATE_DEPTH_WARNED: usize = 256;
 
 impl InForce {

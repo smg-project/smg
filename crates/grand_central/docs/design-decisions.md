@@ -416,7 +416,9 @@ So a worker that had stated a full queue can be drawn again at the first failed 
 The worker's entry stays, and where its report states a running or waiting request, that report stays eligible for scoring.
 The kept report ends when the worker's load call answers again, when a load record of the worker arrives on its event stream, and when the worker leaves or is no longer ready.
 It ends no later than the first poll that finds its sample 30 seconds old: at the default poll of 10 seconds, about 40 seconds after the sample.
-One read gives it, `LoadSnapshot::report_or_kept`, and the engine's rows and signal cells take that read.
+One read gives it for a worker object, `LoadSnapshot::report_or_kept_for_worker`, and the engine's signal cells and every row but a decode worker's take that read.
+A decode worker's row takes `LoadSnapshot::decode_report`, which gives the same report with the row's decode position.
+Both answer only for the worker object that produced the report, so a worker restarted at the same URL reads no report of its last life until the monitor publishes its own.
 Classic's reads, `LoadSnapshot::report` and `LoadSnapshot::get`, give no kept report.
 
 So while a report is kept, the engine and classic can answer differently under the same routing flags.

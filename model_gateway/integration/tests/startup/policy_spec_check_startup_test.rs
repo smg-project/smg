@@ -53,10 +53,12 @@ bindings:
 
 /// A spec that a start's engine warns of twice where it takes it. Its
 /// first binding reads no source of a routing key for its hash ring, and
-/// matches by a request's estimated uncached tokens under the view's
-/// default depth.
+/// matches by a request's estimated uncached tokens under a shallow view
+/// depth (`max_block_hashes: 256`).
 const WARNED: &str = r#"apiVersion: smg.policy/v1
 generation: 1
+view:
+  max_block_hashes: 256
 profiles:
   ring:
     filter: [healthy]
@@ -291,7 +293,7 @@ fn a_spec_that_leaves_requests_out_passes_with_the_starts_warning_on_stderr() {
 }
 
 /// A start's engine warns of a spec where it takes it: of an estimate read
-/// at the view's default depth, and of a hash ring that no request can key.
+/// at a shallow view depth, and of a hash ring that no request can key.
 /// The check starts no engine, and says the same two warnings behind its
 /// pass, each one `WARNING:` row. A start of the same line logs each once.
 #[test]
