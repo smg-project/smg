@@ -180,7 +180,9 @@ edits, so upstream syncs stay conflict-free.
 | `SMG_RUN_AMD_PR_BENCHMARK` | `false` | Advisory AMD performance measurements of `PR Test (SMG)`; also requires `SMG_RUN_AMD_LEGS=true` and a manual run that asks for the [model benchmarks](#benchmark-workflows). Keep off until the native environment, performance budget and shared-host admission are qualified |
 
 GitHub-hosted labels (`ubuntu-latest`, `macos-latest`) are left as-is — every
-fork already has those.
+fork already has those. Hosted jobs queue per label, and the benchmarks hold
+`ubuntu-latest` for up to two hours, so a short check that a pull request waits
+for runs on `ubuntu-24.04`.
 
 Nightly and release gateway images use GitHub-hosted `ubuntu-latest` runners.
 Engine builds default to the same runner. Set `SMG_RUNNER_DOCKER_ENGINE` to

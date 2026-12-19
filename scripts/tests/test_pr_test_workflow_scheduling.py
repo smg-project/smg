@@ -26,6 +26,16 @@ NIGHTLY_BENCHMARK = ROOT / ".github" / "workflows" / "nightly-benchmark-amd.yml"
 NIGHTLY_PD = ROOT / ".github" / "workflows" / "nightly-pd.yml"
 SETUP_RUST_ACTION = ROOT / ".github" / "actions" / "setup-rust" / "action.yml"
 TOOLING_WORKFLOW = ROOT / ".github" / "workflows" / "ci-tooling-tests.yml"
+# The workflows whose hosted jobs take seconds, and which a pull request waits for.
+SHORT_CHECKS = (
+    "api-review-approval.yml",
+    "api-review-events.yml",
+    "fork-pr-policy.yml",
+    "labeler.yml",
+    "pr-naming-check.yml",
+    "pr-test-rust.yml",
+    "shared-amd-scheduling-check.yml",
+)
 
 
 @pytest.fixture(scope="module")
@@ -221,8 +231,16 @@ def test_a_change_of_any_guarded_workflow_or_action_runs_this_suite() -> None:
         NIGHTLY_BENCHMARK,
         NIGHTLY_PD,
         SETUP_RUST_ACTION,
+        *(WORKFLOW.parent / name for name in SHORT_CHECKS),
     ):
         assert guarded.relative_to(ROOT).as_posix() in paths, guarded.name
+
+
+@pytest.mark.parametrize("name", SHORT_CHECKS)
+def test_no_short_check_queues_behind_the_benchmarks(name: str) -> None:
+    """Hosted jobs queue per label, and the benchmarks hold `ubuntu-latest` for up to two hours."""
+    jobs = yaml.safe_load((WORKFLOW.parent / name).read_text())["jobs"]
+    assert "ubuntu-latest" not in [job.get("runs-on") for job in jobs.values()]
 
 
 def test_the_rust_lint_and_test_jobs_build_without_the_rust_cache(workflow: dict) -> None:
