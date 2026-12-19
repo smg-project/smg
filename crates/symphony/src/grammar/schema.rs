@@ -1,15 +1,15 @@
 //! What a tool's JSON schema says about each argument, for the syntaxes that write arguments one
-//! by one with a type of their own (Kimi K3's XTML, the keyed tags): the type a property's schema
-//! pins and the grammar of a value of that type, and the definitions a property's schema carries
-//! along so a `$ref` inside it still resolves when the engine compiles it on its own; and the walk
-//! over a tool's properties the syntaxes share: one argument per property, in the schema's order,
-//! optional unless the schema requires it; and the rule for pairs a separator joins, which stands
-//! between two present pairs only (Olmo 3's `, `, Gemma 4's `,`).
+//! by one with a type of their own (Kimi K3's XTML, the keyed tags):
+//! - the type a property's schema pins and the grammar of a value of that type;
+//! - the definitions a property's schema carries so a `$ref` in it still resolves when the engine
+//!   compiles it on its own;
+//! - the walk over a tool's properties (one argument each, in the schema's order, optional unless
+//!   required) and the rule for pairs a separator joins (Olmo 3's `, `, Gemma 4's `,`).
 //!
-//! A JSON schema leaf goes to the engine as a document of its own, and the grammars copy it (a pair
-//! into every start before it), so the document is kept small: only the definitions its pointers
-//! reach travel with it, and the annotations JSON Schema defines as such (`title`, `description`,
-//! `examples`, `$comment`), which constrain nothing, are dropped at every schema position.
+//! A schema leaf goes to the engine as a document of its own and the grammars copy it (a pair into
+//! every start before it), so the document is kept small: only the definitions its pointers reach
+//! travel with it, and annotations (`title`, `description`, `examples`, `$comment`), which
+//! constrain nothing, are dropped at every schema position.
 
 use std::{collections::HashSet, sync::Arc};
 
@@ -55,12 +55,11 @@ pub(super) fn arguments(
     )
 }
 
-/// `pairs` joined by `separator`, each pair present when its flag says the schema requires it and
-/// otherwise optional. The separator stands between two present pairs only, so the sequence is
-/// one choice per pair that may stand first (every pair up to the first required one), each
-/// followed by the pairs after it, a required one with its separator, an optional one with its
-/// separator inside the option; the whole is optional when no pair is required, and no pairs are
-/// the empty text.
+/// `pairs` joined by `separator`, each required when its flag says the schema requires it, else
+/// optional. The separator stands between two present pairs only, so the sequence is one choice
+/// per pair that may stand first (up to the first required one), each followed by the later
+/// pairs, a required one with its separator, an optional one with its separator inside the
+/// option. The whole is optional when no pair is required; no pairs are the empty text.
 pub(super) fn joined(pairs: &[(Grammar, bool)], separator: &str) -> Grammar {
     let (first_required, may_start) = starts_of(pairs.iter().map(|(_, required)| *required));
     let mut starts: Vec<Grammar> = (0..may_start)
@@ -106,10 +105,10 @@ fn starts_of(required: impl Iterator<Item = bool>) -> (Option<usize>, usize) {
     (first_required, first_required.map_or(count, |at| at + 1))
 }
 
-/// `pairs` as alternatives, any number of them, `separator` between two: what a tool takes
-/// instead of its [`joined`] pairs where [`takes_alternatives`] says so. It grows by the pairs,
-/// not by their square, and holds neither a required pair nor the rule that a pair stands once;
-/// every pair keeps its own value.
+/// `pairs` as any number of alternatives, `separator` between two: what a tool takes instead of
+/// its [`joined`] pairs where [`takes_alternatives`] says so. It grows by the pairs, not their
+/// square, and holds neither a required pair nor the rule that a pair stands once; every pair
+/// keeps its own value.
 pub(super) fn alternatives(pairs: &[(Grammar, bool)], separator: &str) -> Grammar {
     let one = Grammar::Or(pairs.iter().map(|(pair, _)| pair.clone()).collect());
     let more = Grammar::Star(Box::new(Grammar::Sequence(vec![
@@ -120,11 +119,10 @@ pub(super) fn alternatives(pairs: &[(Grammar, bool)], separator: &str) -> Gramma
 }
 
 /// The nodes [`joined`] makes of pairs of the given weights (each a pair's nodes), as
-/// [`Grammar::nodes`] counts them: each pair is copied into every start before it, so the pair at
-/// `i` goes into `i + 1` starts, or into every start when the required pairs leave fewer, each
-/// copy after a start's first with its separator (and its option, when the pair is optional).
-/// Each weight is read once, from the last pair back. A derivation that bounds its tree asks
-/// before joining.
+/// [`Grammar::nodes`] counts them: the pair at `i` is copied into `i + 1` starts, or into every
+/// start when the required pairs leave fewer, each copy after a start's first with its separator
+/// (and its option, when the pair is optional). Each weight is read once, from the last pair back.
+/// A derivation that bounds its tree asks before joining.
 pub(super) fn joined_nodes(pairs: &[(usize, bool)]) -> usize {
     let (first_required, may_start) = starts_of(pairs.iter().map(|(_, required)| *required));
     // `after` is what the pairs after `at` add to a start that opens with it.
@@ -141,27 +139,25 @@ pub(super) fn joined_nodes(pairs: &[(usize, bool)]) -> usize {
     starts + or + optional
 }
 
-/// How many nodes the pairs of one object may take once [`joined`] has copied each into the
-/// starts before it, the objects below them included: an object of objects would multiply the
-/// copies at every level. A builder counts them first ([`joined_nodes`]): past the bound, Gemma's
-/// writes the open form it writes for a schema without properties, and the others take the
-/// pairs as [`alternatives`] where those are fewer nodes ([`takes_alternatives`]) and an end
-/// closes the tag; a tag the stop ends takes no bound.
+/// Most nodes the pairs of one object may take once [`joined`] has copied each into the starts
+/// before it, objects below them included (an object of objects multiplies the copies per level).
+/// A builder counts them first ([`joined_nodes`]): past the bound, Gemma's writes the open form it
+/// writes for a schema without properties; the others take the pairs as [`alternatives`] where
+/// those are fewer nodes ([`takes_alternatives`]) and an end closes the tag. A tag the stop ends
+/// takes no bound.
 pub(super) const NODES: usize = 4_096;
 
-/// Whether pairs of the given weights take the form of [`alternatives`] rather than
-/// [`joined`]: where joined they would pass [`NODES`] and as alternatives, which hold every pair
-/// twice, they take fewer nodes. Pairs whose joined form is already about their sum, as one
-/// heavy required pair, stay joined, with their required pairs and the rule that a pair stands
-/// once.
+/// Whether pairs of the given weights take [`alternatives`] rather than [`joined`]: joined they
+/// would pass [`NODES`], and as alternatives, which hold every pair twice, they take fewer nodes.
+/// Pairs whose joined form is already about their sum (one heavy required pair) stay joined.
 pub(super) fn takes_alternatives(pairs: &[(usize, bool)]) -> bool {
     let joined = joined_nodes(pairs);
     let alternatives = 2 * pairs.iter().map(|(weight, _)| weight).sum::<usize>() + 7;
     joined > NODES && alternatives < joined
 }
 
-/// The schema's own keyword, or its `$ref` target's: a `$ref` lends its target's keywords, and
-/// the property's own win, as in JSON Schema 2020-12.
+/// The schema's own keyword, or its `$ref` target's: a `$ref` lends its target's keywords and the
+/// property's own win, as in JSON Schema 2020-12.
 pub(super) fn keyword<'a>(
     schema: &'a Value,
     target: Option<&'a Value>,
@@ -179,8 +175,7 @@ thread_local! {
 }
 
 /// The names an object schema's `required` list holds, each once and sorted, so whether a
-/// property is required is one search of those names: a list that names a property many times is
-/// read once, not once for every property.
+/// property is required is one binary search however often the list repeats a name.
 pub(super) struct Required<'a>(Vec<&'a str>);
 
 impl<'a> From<Vec<&'a str>> for Required<'a> {
@@ -192,7 +187,6 @@ impl<'a> From<Vec<&'a str>> for Required<'a> {
 }
 
 impl Required<'_> {
-    /// Whether the list names `key`.
     pub(super) fn holds(&self, key: &str) -> bool {
         self.0
             .binary_search_by(|name| {
@@ -204,12 +198,11 @@ impl Required<'_> {
     }
 }
 
-/// The type a property's schema pins, by the name the templates write (`integer` as `number`), a
-/// string `enum` a string; `None` when the schema pins no type the syntaxes have, or a `$ref` in
-/// it points at nothing (a grammar with such a pointer would not compile, and the whole call with
-/// it). What [`shape`] decides before it writes the value's grammar, on its own for a writer that
-/// spells objects and arrays itself and needs no grammar for them. A `$ref` lends its target's
-/// keywords, and the property's own win, as in JSON Schema 2020-12.
+/// The type a property's schema pins, by the name the templates write (`integer` as `number`; a
+/// string `enum` is a string). `None` when the schema pins no type the syntaxes have, or a `$ref`
+/// in it points at nothing (a grammar with such a pointer would not compile, nor the whole call).
+/// What [`shape`] decides before it writes the value's grammar, on its own for a writer that
+/// spells objects and arrays itself and needs no grammar for them.
 pub(super) fn kind(schema: &Value, definitions: Definitions<'_>) -> Option<&'static str> {
     if !definitions.pointers_resolve(schema) {
         return None;
@@ -229,8 +222,7 @@ pub(super) fn kind(schema: &Value, definitions: Definitions<'_>) -> Option<&'sta
     }
 }
 
-/// The words of a string `enum`, where the schema (or its `$ref` target) has one with a word in
-/// it and nothing else.
+/// The values of a non-empty `enum` of strings only, on the schema or its `$ref` target.
 pub(super) fn string_enum<'a>(schema: &'a Value, target: Option<&'a Value>) -> Option<&'a [Value]> {
     keyword(schema, target, "enum")
         .and_then(Value::as_array)
@@ -238,10 +230,10 @@ pub(super) fn string_enum<'a>(schema: &'a Value, target: Option<&'a Value>) -> O
         .map(Vec::as_slice)
 }
 
-/// The type a property's schema pins ([`kind`]) and the grammar of a value of that type: a string
-/// as `text`, the syntax's own spelling of a value written as it is; a string `enum` as one of its
-/// values; a number, an object or an array as JSON the property's schema accepts, the tool's
-/// definitions attached; a boolean as JSON; `null` as the word.
+/// The type a property's schema pins ([`kind`]) and the grammar of a value of that type. A string
+/// is `text`, the syntax's own spelling of a value written as it is; a string `enum` one of its
+/// values; a number, an object or an array JSON the property's schema accepts, the tool's
+/// definitions attached; a boolean JSON; `null` the word.
 pub(super) fn shape(
     schema: &Value,
     definitions: Definitions<'_>,
@@ -268,23 +260,22 @@ pub(super) fn shape(
         },
         "number" | "object" | "array" => json(definitions.attached_to(schema)),
         "boolean" => json(json!({"type": "boolean"})),
-        // The one kind left: `null`.
         _ => Grammar::ConstString("null".to_string()),
     };
     Some((kind, grammar))
 }
 
-/// The definitions at the root of a tool's schema, `$defs` and `definitions`. Each property's
-/// schema goes to the engine as a document of its own, and a `$ref` such as `#/$defs/Node` points
-/// from the root of the document it stands in, so the definitions travel with the property's
-/// schema. A pointer to the root itself, `#`, names the tool's schema in the tool and the property
-/// in the property's document, so it resolves to nothing here, and the property takes any value.
+/// The definitions at the root of a tool's schema, `$defs` and `definitions`. A property's schema
+/// goes to the engine as a document of its own, and a `$ref` such as `#/$defs/Node` points from
+/// the root of the document it stands in, so the definitions travel with the property's schema.
+/// A pointer to the root itself, `#`, names the tool's schema in the tool but the property in its
+/// own document, so it resolves to nothing here, and the property takes any value.
 #[derive(Clone, Copy)]
 pub(super) struct Definitions<'a> {
     defs: Option<&'a Value>,
     definitions: Option<&'a Value>,
-    /// Whether every local pointer anywhere in the root names something, worked out once, so
-    /// the check each property's [`kind`] makes costs nothing when the tool's schema is whole.
+    /// Whether every local pointer anywhere in the root names something, worked out once, so the
+    /// check in each property's [`kind`] costs nothing when the tool's schema is whole.
     whole: bool,
 }
 
@@ -305,8 +296,7 @@ impl<'a> Definitions<'a> {
     }
 
     /// The schema a local pointer names: `#/$defs/Name` or `#/definitions/Name` an entry, with the
-    /// pointer's escapes (`~1` for `/`, `~0` for `~`) undone; `#` itself nothing, since it would
-    /// name the property's own document once the engine compiles it alone.
+    /// pointer's escapes (`~1` for `/`, `~0` for `~`) undone; `#` itself names nothing.
     fn resolve(self, pointer: &str) -> Option<&'a Value> {
         let mut segments = pointer.strip_prefix("#/")?.split('/');
         let mut node = match segments.next()? {
@@ -320,17 +310,16 @@ impl<'a> Definitions<'a> {
         Some(node)
     }
 
-    /// The schema the property's own `$ref` names, one hop: its keywords stand beside the
-    /// property's, and a cycle of definitions is the engine's to expand, not this function's.
+    /// The schema the property's own `$ref` names, one hop; a cycle of definitions is the
+    /// engine's to expand, not this function's.
     pub(super) fn target_of(self, schema: &'a Value) -> Option<&'a Value> {
         self.resolve(schema.get("$ref")?.as_str()?)
     }
 
     /// Whether every local pointer in `schema` names something, and every pointer in what it
-    /// names, as far as the pointers reach: the definitions travel with the property, so a pointer
-    /// at nothing inside one of them reaches the engine too. A definition that names itself is
-    /// followed once. The pointers are followed from a pending list, as [`Self::reached_from`]
-    /// follows them, so a long chain of definitions takes no deeper stack than one of them.
+    /// names, as far as they reach: the definitions travel with the property, so a pointer at
+    /// nothing inside one reaches the engine too. A definition that names itself is followed once.
+    /// A pending list, not recursion, keeps a long chain of definitions to one definition's stack.
     pub(super) fn pointers_resolve(self, schema: &Value) -> bool {
         if self.whole {
             return true;
@@ -350,7 +339,7 @@ impl<'a> Definitions<'a> {
         true
     }
 
-    /// The property's schema as the engine gets it: its annotations dropped, and the root's
+    /// The property's schema as the engine gets it: annotations dropped, and the root's
     /// definitions its pointers reach attached, so a local pointer in it still resolves when the
     /// engine compiles it on its own. A definition the schema declares itself stays; the root's
     /// fill in the names it lacks, those reached and no other, since the grammars copy the leaf.
@@ -393,9 +382,9 @@ impl<'a> Definitions<'a> {
         attached
     }
 
-    /// The root's definitions the pointers in `schema` reach, directly or through one another:
-    /// each as its block (`$defs` or `definitions`) and its name, the first segment after the
-    /// block, since a pointer deeper into an entry needs the whole entry.
+    /// The root's definitions the pointers in `schema` reach, directly or through one another, as
+    /// block (`$defs` or `definitions`) and name, the first segment after the block: a pointer
+    /// deeper into an entry needs the whole entry.
     fn reached_from(self, schema: &Value) -> HashSet<(&'static str, &'a str)> {
         let mut reached: HashSet<(&'static str, &'a str)> = HashSet::new();
         let mut pending: Vec<&Value> = vec![schema];
@@ -412,10 +401,9 @@ impl<'a> Definitions<'a> {
         reached
     }
 
-    /// What a fragment of `schema` would cost, the leaf's schema and the entries
-    /// [`Self::reached_from`] finds each sized by `size`, within `limit`: `None` as soon as the
-    /// running count passes it, so a leaf a budget refuses costs the walk up to the budget and no
-    /// more.
+    /// What a fragment of `schema` would cost: the leaf's schema and the entries
+    /// [`Self::reached_from`] finds, each sized by `size`. `None` as soon as the running count
+    /// passes `limit`, so a leaf the budget refuses costs the walk up to the limit only.
     pub(super) fn reached_within(
         self,
         schema: &Value,
@@ -446,8 +434,8 @@ impl<'a> Definitions<'a> {
         Some(cost)
     }
 
-    /// The block, the entry name and the entry a local pointer names, with the pointer's escapes
-    /// undone (`~1` for `/`, `~0` for `~`), so an entry named `a/b` is followed by its name.
+    /// The block, the entry name and the entry a local pointer names, escapes undone as in
+    /// [`Self::resolve`], so an entry named `a/b` is followed by its name.
     fn entry_of(self, pointer: &str) -> Option<(&'static str, &'a str, &'a Value)> {
         let mut segments = pointer.strip_prefix("#/")?.split('/');
         let (block, entries) = match segments.next()? {
@@ -461,7 +449,6 @@ impl<'a> Definitions<'a> {
     }
 }
 
-/// The keywords that annotate a schema and constrain nothing.
 const ANNOTATIONS: [&str; 4] = ["title", "description", "examples", "$comment"];
 /// The keywords whose value is one schema, or a list of schemas (`items` in its tuple form).
 const ONE_SCHEMA: [&str; 11] = [
@@ -487,7 +474,6 @@ const NAMED_SCHEMAS: [&str; 6] = [
     "$defs",
     "definitions",
 ];
-/// The keywords whose value lists schemas.
 const LISTED_SCHEMAS: [&str; 4] = ["anyOf", "oneOf", "allOf", "prefixItems"];
 
 /// `schema` with its annotations dropped at every schema position (a property named
@@ -560,9 +546,9 @@ fn collect_local_pointers<'v>(schema: &'v Value, pointers: &mut Vec<&'v str>) {
     }
 }
 
-/// About how many bytes `schema` takes as the engine gets it, its annotations dropped
-/// ([`json_bytes`] of [`without_annotations`]): what a number leaf, or a definition it reaches,
-/// costs an invoke's byte budget before it is written.
+/// About how many bytes `schema` takes as the engine gets it ([`json_bytes`] of
+/// [`without_annotations`]): what a number leaf, or a definition it reaches, costs an invoke's
+/// byte budget before it is written.
 pub(super) fn sent_bytes(schema: &Value) -> usize {
     json_bytes(&without_annotations(schema))
 }
@@ -600,7 +586,6 @@ fn json_bytes(value: &Value) -> usize {
     }
 }
 
-/// Whether `key` is one of the keywords that point at another schema.
 fn is_reference(key: &str) -> bool {
     matches!(key, "$ref" | "$dynamicRef" | "$recursiveRef")
 }
@@ -628,8 +613,8 @@ mod tests {
 
     #[test]
     fn a_leaf_carries_the_definitions_its_pointers_reach_and_no_other() {
-        // `count` reaches `Count` alone; `chain` reaches `Chain`, and through it `Deep`; `Unused`
-        // travels with neither, and a `definitions` block is read the same way.
+        // `count` reaches `Count` alone; `chain` reaches `Chain` and through it `Deep`; `Unused`
+        // travels with neither; a `definitions` block is read the same way.
         let root = value!({
             "type": "object",
             "properties": {
