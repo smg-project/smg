@@ -1730,7 +1730,9 @@ pub struct WorkerErrorResponse {
 /// Result from flush cache operations across workers
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct FlushCacheResult {
+    /// Workers whose cache flush succeeded, named by `redacted_url()` (display string, not a registry key).
     pub successful: Vec<String>,
+    /// Workers whose cache flush failed, as `(redacted_url, error)` pairs (display string, not a registry key).
     pub failed: Vec<(String, String)>,
     pub total_workers: usize,
     pub http_workers: usize,

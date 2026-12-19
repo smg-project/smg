@@ -719,7 +719,7 @@ It refuses an id in `tenants`, a binding's tenant or a canary's tenant that no r
 A scorer that answers yes places a request by who holds the prompt's beginning, and a gate of its own bounds where it sends the request by the workers' load: `prefix-affinity` moves a request off that worker once it is loaded well past the others.
 Under a binding that steers, one whose `shed_when_all_vetoed` is false, a pair's prefill profile with such a scorer is decided with the overload filter lifted, so a prompt stays on the prefill that holds its beginning while that worker is over its thresholds.
 The lift rests on that answer alone, as classic's rests on its policy's answer of the same name: `LoadBalancingPolicy::balances_load_against_affinity` (`model_gateway/src/policies/mod.rs`), read where `select_pair` places a pair (`model_gateway/src/routers/common/placement.rs`).
-`prefix-affinity` and `warmup-slice` answer yes, by their spill gate.
+`prefix-affinity` answers yes by its spill gate, and `warmup-slice` by its fewest-in-flight gate.
 What a stage reads says nothing of a gate: a stage that reads the cache records and answers no keeps the filter for its profile, a scorer a program adds answers for itself, and a plugin's stage answers no.
 A filter or a picker has no such word: one that reads the cache records keeps the filter for its profile.
 
